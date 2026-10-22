@@ -275,6 +275,58 @@ impl ProtonUiLocators {
     }
 }
 
+/// A locator's label for a recipe (every locator used here is named).
+fn label(locator: Locator) -> String {
+    locator.accessible_name().unwrap_or_default().to_string()
+}
+
+/// The manual forwarding recipe (§ 6 of the spec; [`super::manual`]) for
+/// Proton Mail, in the labels of [`ProtonUiLocators`] and the values the
+/// playbook chooses: a forwarding rule (paid plans) to the login address
+/// whose conditions are "the sender contains `@mail.anthropic.com`", with
+/// the encryption consequence ([`PROTON_ENCRYPTION_NOTE`]).
+pub fn manual_recipe(domains: &[String]) -> super::manual::ManualRecipe {
+    let values = super::manual::at_domains(domains);
+    super::manual::ManualRecipe::new(
+        MailProvider::ProtonMail.id(),
+        domains,
+        Some(FORWARDING_URL.to_string()),
+        vec![
+            format!("Forwarding rules need a paid Proton plan. {PROTON_ENCRYPTION_NOTE}"),
+            format!(
+                "Open Settings → Proton Mail → Forward emails ({FORWARDING_URL}), choose \"{}\" \
+                 and enter the forwarding address above in \"{}\".",
+                label(ProtonUiLocators::add_rule()),
+                label(ProtonUiLocators::forward_to())
+            ),
+            format!(
+                "For each sender domain choose \"{}\": \"{}\" \"{CONDITION_SENDER}\", \"{}\" \
+                 \"{COMPARATOR_CONTAINS}\", \"{}\" the domain with its @ ({}). With several \
+                 conditions set \"{}\" to \"{MATCH_ANY}\".",
+                label(ProtonUiLocators::add_condition()),
+                label(ProtonUiLocators::condition_type(1)),
+                label(ProtonUiLocators::comparator(1)),
+                label(ProtonUiLocators::keyword(1)),
+                values.join(", "),
+                label(ProtonUiLocators::match_mode())
+            ),
+            format!(
+                "Choose \"{}\", then \"{}\"; Agent Harbor receives the invitation \
+                 (`ah credentials email-forwarding receive <ACCOUNT> --profile \
+                 proton-forwarding-confirmation`).",
+                label(ProtonUiLocators::save()),
+                label(ProtonUiLocators::send_confirmation())
+            ),
+        ],
+        values
+            .iter()
+            .map(|value| format!("{CONDITION_SENDER} {COMPARATOR_CONTAINS} {value}"))
+            .collect::<Vec<_>>()
+            .join(" or "),
+        label(ProtonUiLocators::forward_to()),
+    )
+}
+
 fn mentions(text: &str, address: &str) -> bool {
     text.to_ascii_lowercase().contains(&address.to_ascii_lowercase())
 }

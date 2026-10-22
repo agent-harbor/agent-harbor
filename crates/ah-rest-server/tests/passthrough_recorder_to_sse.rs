@@ -133,6 +133,7 @@ impl PassthroughRecorderTestHarness {
             onboarding: None,
             sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
+            data_access: Default::default(),
             editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),

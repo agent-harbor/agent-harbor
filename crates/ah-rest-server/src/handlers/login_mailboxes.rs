@@ -1360,8 +1360,10 @@ fn checked_record(
             format!("the verification record is incomplete: {why}"),
         )
     };
-    if record.mode != "agent-interactive" {
-        return Err(incomplete("mode must be agent-interactive"));
+    // `verify` (§ 6) runs parts (b) and (c) after the operator confirmed
+    // the expected rule; it has no read-back, but the same probes.
+    if !matches!(record.mode.as_str(), "agent-interactive" | "verify") {
+        return Err(incomplete("mode must be agent-interactive or verify"));
     }
     if !record.operator_confirmed {
         return Err(incomplete("the operator did not confirm the rule"));

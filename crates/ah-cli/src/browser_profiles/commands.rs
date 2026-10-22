@@ -1169,37 +1169,24 @@ fn resolve_cookie_store_dir(
 // discover
 // ---------------------------------------------------------------------------
 
+/// The display name and signed-in email `Local State` records for a Chromium
+/// profile (`profile.info_cache.<profile_name>`), or `(None, None)` when the
+/// file or entry is missing or unreadable. Parsing lives in
+/// `browser_credentials_migration::chromium`, shared with
+/// `ah credentials scan --browsers`.
 fn read_chromium_local_state_info(
     data_dir: &Path,
     profile_name: &str,
 ) -> (Option<String>, Option<String>) {
-    let local_state_path = data_dir.join("Local State");
-    let Ok(bytes) = std::fs::read(&local_state_path) else {
-        return (None, None);
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return (None, None);
-    };
-    let Some(info) = val
-        .get("profile")
-        .and_then(|p| p.get("info_cache"))
-        .and_then(|ic| ic.get(profile_name))
+    let Ok(mut cache) =
+        browser_credentials_migration::chromium::read_local_state_info_cache(data_dir)
     else {
         return (None, None);
     };
-    let display_name = info
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let user_email = info
-        .get("user_name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    (display_name, user_email)
+    match cache.remove(profile_name) {
+        Some(entry) => (entry.display_name, entry.email),
+        None => (None, None),
+    }
 }
 
 fn cmd_discover(json_output: bool) -> Result<()> {
@@ -1351,4 +1338,53 @@ fn detect_services_from_cookies(cookies: &[browser_credentials_migration::Cookie
         }
     }
     services
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_chromium_local_state_info;
+
+    /// `discover` reads names and emails through the shared `Local State`
+    /// parser; this pins the `(display_name, email)` contract it relied on
+    /// before the parser moved into `browser_credentials_migration`.
+    #[test]
+    fn local_state_info_trims_blanks_and_tolerates_missing_or_malformed_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Missing file.
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Default"),
+            (None, None)
+        );
+
+        std::fs::write(
+            dir.path().join("Local State"),
+            r#"{"profile":{"info_cache":{
+                "Default":{"name":"  Personal ","user_name":"alice@example.test"},
+                "Profile 1":{"name":"Work","user_name":"   "}
+            }}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Default"),
+            (
+                Some("Personal".to_string()),
+                Some("alice@example.test".to_string())
+            )
+        );
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Profile 1"),
+            (Some("Work".to_string()), None)
+        );
+        // A profile the cache does not list.
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Profile 2"),
+            (None, None)
+        );
+
+        std::fs::write(dir.path().join("Local State"), b"{ not json").unwrap();
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Default"),
+            (None, None)
+        );
+    }
 }

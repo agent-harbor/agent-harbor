@@ -2,116 +2,82 @@
 
 <p>
   <a href="https://github.com/agent-harbor/agent-harbor/actions/workflows/ci.yml?query=event%3Amerge_group"><img src="https://img.shields.io/github/actions/workflow/status/agent-harbor/agent-harbor/ci-badge.yml?branch=main&style=for-the-badge" alt="CI Status" /></a>
-  <a href="https://docs.agent-harbor.com"><img src="https://img.shields.io/badge/Docs-docs.agent--harbor.com-00F5D4?style=for-the-badge" alt="Documentation" /></a>
+  <a href="https://docs.agent-harbor.com"><img src="https://img.shields.io/badge/Docs-Nextra-blue?style=for-the-badge&logo=nextra" alt="Docs" /></a>
   <a href="https://agent-harbor.com"><img src="https://img.shields.io/badge/Platform-agent--harbor.com-38BDF8?style=for-the-badge" alt="Hosted Platform" /></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL_v3-818CF8.svg?style=for-the-badge" alt="License" /></a>
+  <a href="https://opensource.org/license/agpl-v3"><img src="https://img.shields.io/badge/License-AGPL_v3-blue.svg?style=for-the-badge" alt="License" /></a>
 </p>
 
 **Efficiently manage hundreds of concurrent agents on tasks across development, marketing, finance, and legal. A one-stop solution for building fully agentic companies.**
 
-Agent Harbor is the operating system and control plane for autonomous AI fleets. It combines kernel-enforced OS sandboxes, sub-second copy-on-write filesystem branching, self-healing anti-halting supervision, cross-vendor adversarial review, and multi-host fleet orchestration into a unified command hierarchy.
+Agent Harbor is a **sandboxed execution environment and orchestration layer for AI coding and specialist agents**.
 
----
+## What is Agent Harbor?
 
-## Talking to Agent Harbor Is Like Talking to a C-Suite of Executives
+### Run multi-day autonomous campaigns and drive hundreds of agents at once
 
-Managing five coding agents in separate terminal tabs turns a human operator into a copy-paste router. Managing fifty or two hundred agents across an entire company requires an executive hierarchy.
+Without long-running tasks, a human operator quickly drowns in dozens of concurrent agent sessions constantly stopping to demand input.
 
-In Agent Harbor, you do not micromanage individual terminal tabs. You brief the **Manager Agent** — or specialised executive roles configured for your organisation (**VP of Engineering**, **Chief Marketing Officer**, **Chief Financial Officer**, **General Counsel**) — on high-level objectives:
+We have been systematically addressing all the reasons agents stop, deploying a combination of technical measures and prompt engineering to create a solution that keeps agents going productively for days. Beyond standard command timeouts, this includes **dynamic and static binary command interception** (`LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` and syscall-level interception) that rewrites interactive CLI invocations in flight to disable pagers, inject non-interactive flags, and prevent REPL or editor traps before they ever block a PTY; **automated stack-trace and process-tree inspection** (`ah-hang-diag`) that diagnoses deadlocks, hung network waits, and infinite loops in stuck test suites and feeds root-cause diagnostics back into the agent's next turn; **output and tool-trajectory repetition-loop detection**; and an **Active Proxy** that automatically corrects malformed commands and fixes lint issues on produced files in flight.
 
-1. **Goal Decomposition & Spec Authoring**: Executive agents translate your objective into structured specifications, acceptance criteria, and milestone graphs.
-2. **Parallel Specialist Dispatch**: Tasks fan out across dozens or hundreds of concurrent specialist agents (**Claude Code**, **OpenAI Codex**, **Google Gemini**, **xAI Grok**, **GitHub Copilot**, **Amp**, **Cursor**, **OpenCode**, **Qwen**, **AntiGravity**) running in isolated copy-on-write workspaces across your workstations and cloud fleet.
-3. **Adversarial Cross-Vendor Verification**: Before work is accepted, Agent Harbor runs structured multi-vendor review rounds (for example, dispatching Codex and Gemini reviewers to audit a patch produced by Claude Code), executes verification suites across target operating systems, and iterates until every finding is resolved.
-4. **Budget, Policy & Security Enforcement**: Role-based tool permissions, token quota policies, and Outbound Secret Shielding govern every agent turn at the kernel and proxy boundary.
-5. **Management by Exception**: The anti-halting supervisor recovers stalled processes, deadlocks, and prompt loops autonomously. Executive agents escalate to you only when a strategic decision, budget approval, or final sign-off is required.
+Combined with **built-in credential management** (automatic account rotation, quota failover, and browser session acquisition), **proactive context compaction**, an **asynchronous input request system**, and **multi-milestone execution workflows**, our **supervisor agent** can drive well-planned campaigns for days — taking the place of the developer in demanding quality, running adversarial multi-vendor code reviews, overcoming obstacles through targeted web research, and providing simple "Please continue" prompts when needed.
 
-| Executive Domain               | Typical Delegated Objectives                                                                                | Underlying Agent Fleet & Tooling                                                         |
-| :----------------------------- | :---------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------- |
-| **Engineering (VP Eng / CTO)** | Multi-repo architecture migrations, cross-OS test triage, security audits, release verification             | Claude Code, Codex, Gemini, Grok, AntiGravity inside CoW sandboxes & test VMs            |
-| **Marketing & Growth (CMO)**   | Technical launch campaigns, competitive research matrices, documentation & SEO alignment, social scheduling | Deep-research agents, browser-use sessions, `isonim-docs` & CMS publishers               |
-| **Finance & Operations (CFO)** | Cloud & token spend reconciliation, invoice auditing, procurement comparisons, runway modelling             | Sandboxed Python/SQL analysis agents, read-only ledger connectors, spreadsheet verifiers |
-| **Legal & Compliance (GC)**    | Licence compliance audits, vendor DPA redlining, SOC 2 / ISO evidence collection, policy verification       | Document-diffing specialist agents, citation-checking reviewers, air-gapped local models |
+This multi-day autonomy — paired with a **Smart Inbox** that routes and prioritizes only the questions and approvals that genuinely require your judgment — is what enables a single user to effectively steer **hundreds of concurrent agents**.
 
-### One Human Owns Entire Departments — Async, Text-Driven Collaboration
+### Synthesize feature maps, accurate specs, and comprehensive plans via online web LLMs
 
-Agent Harbor is built to empower **solo developers and very small teams** so that **a single human owns what previously required an entire department** (Engineering, Marketing, Finance, or Legal):
+Multi-day autonomous execution is only as good as the specification driving it. Agent Harbor interfaces directly with online web LLM services — including **OpenAI Deep Research**, **ChatGPT Pro**, **Gemini Deep Research**, **Claude Web**, and **Grok** — via automated browser sessions and API bridges (`ah ask`, `ah ask --deep-research`, `ah ask --deep-think`).
 
-- **Zero Intra-Department Human Coordination Overhead**: Scaling a company by adding headcount multiplies synchronous communication channels by $O(N^2)$ — meetings, status syncs, and handoffs slow execution to human calendar speed. When one human directs 20–200 concurrent agents across an entire department, coordination overhead drops to zero and the organization executes near the **maximum speed the agents are capable of**.
-- **Async, Text-Driven, Agent-Mediated Collaboration**: Every action, specification, plan, defect, financial ledger, and review verdict produced by any human or agent in the company is captured in **durable textual artifacts** (`specs/*.md`, `milestones/*.org`, `issues/*.md`, commit history, and `.ahr` session transcripts). When multiple humans collaborate across departments, they do not hold verbal status meetings — persistent oracle agents (`@coordinator`, `@spec-index`) and the Manager Agent continuously synthesize those artifacts and report concise, citation-backed briefings on demand (`ah session prompt @coordinator`, `ah spec ask`).
-- **Department-Owner & Zero-Human Workspace Templates**: Initialize workspaces with declarative templates (`ah workspace init --template <name>`) tailored either for **one-human department ownership** (`solo-full-company`, `engineering-department`, `marketing-and-docs`, `finance-and-legal`) or for **zero-human autonomous operation** (`zero-human-company`, `zero-human-maintainer`) where oracle question automation, multi-vendor review gates, and hard spend circuit-breakers run closed-loop.
+Building on these online frontier models, Agent Harbor provides specialized phase workflows (`ah research`, `ah spec`, `ah plan`, `ah implement`) that use multi-provider deep research to produce exhaustive **feature maps** (`ah research`), apply Pro / Deep-Think level refinement to author sound **specifications** (`ah spec`) and milestone **plans** (`ah plan`), and execute the resulting multi-milestone campaign with parallel agents working across multiple computers (`ah implement`) — making it possible to **plan and implement entire software products from a single prompt**.
+
+### Replace git worktrees with sub-second copy-on-write workspaces
+
+Instead of slow, disk-heavy `git worktree` checkouts, Agent Harbor creates isolated workspaces in **milliseconds** using **copy-on-write filesystem snapshots** (**ZFS**, **Btrfs**, **APFS**, **ReFS**, or our own cross-platform **AgentHarborFS**).
+
+Even in the largest monorepos, tasks start sub-second while **saving substantial disk space**, **preserving warm cached builds** (`target/`, `node_modules/`), and eliminating configuration hassles caused by path differences in git worktrees.
+
+### Build agentic companies with Executive Agents, scheduled tasks, email, and chat presence
+
+Talking to Agent Harbor is like talking to a **C-suite of executives**. Instead of micromanaging individual terminal tabs, you brief the **Manager Agent** — or specialized executive roles across development, marketing, finance, and legal — on high-level objectives.
+
+Agent Harbor supports **scheduled recurring tasks**, equips agents with their own **email addresses**, and gives them native presence in your communication systems (**Slack**, **Telegram**, **WhatsApp**, **Matrix**, **Zulip**, **IRC**, and **real-time voice**). One human can own what previously required an entire department, collaborating asynchronously through durable textual artifacts that agents summarize and report on demand.
+
+### Isolate concurrent sessions across all OSes with a custom sandbox
+
+We asked ourselves _"What would be the properties of the ideal sandbox for parallel agents?"_ and built a **custom sandbox from scratch**, tailored specifically to the needs of agentic development across **macOS, Linux, and Windows** using advanced system programming techniques and modern kernel APIs.
+
+Its most compelling property is that it **isolates concurrent sessions in a way similar to Linux user and network namespaces across all major operating systems** — ensuring that concurrent agents don't run into **port conflicts** or **cross-session process killing**. At the same time, it ensures agents **cannot harm your computer or access your sensitive files** (backed by **Outbound Secret Shielding** that swaps secrets for placeholders in LLM traffic), while keeping all normal developer activities possible inside the worldview of the agent: installing dependencies, launching containers and VMs, and working with low-level diagnostic tools and debuggers.
+
+### Scale horizontally and test across every operating system
+
+You cannot run hundreds of concurrent agents on a single computer, and cross-platform software needs to be tested on every target OS. You can run Agent Harbor locally or connect your workstations, on-prem build servers, and cloud VMs into a unified execution cluster — letting agents run project test suites across **Linux, macOS, and Windows** in parallel through leader/follower orchestration.
+
+### Keep everything auditable
+
+Every task, command, and `.ahr` session transcript is recorded for later review, debugging, and compliance. This forms the backbone of a text-driven workflow and enables everyone in your organization to learn from the tricks and practices of your best engineers.
 
 ---
 
 ## The Big Architectural Picture
 
-Agent Harbor separates control-plane state, sandboxed execution, and human interaction into three decoupled pillars connected over mutually authenticated channels:
+Agent Harbor separates coordination, sandboxed execution, and human control surfaces into three decoupled tiers connected over mutually authenticated channels:
 
-```mermaid
-flowchart TB
-  subgraph Surfaces["3. Personal Devices as Control Surfaces"]
-    WebUI["Web UI (agent-harbor.com)"]
-    Desktop["Native Desktop App (macOS · Linux · Windows)"]
-    TUI["Terminal TUI (ah tui) & IDE Plugins (Neovim · VS Code · JetBrains)"]
-    Mobile["Mobile PWA & Push Approvals"]
-    Chat["Team Chat & Email (Slack · Discord · MS Teams · Inbound Email)"]
-    Voice["Real-Time Voice (ah voice)"]
-  end
+<p align="center">
+  <img src="./docs/assets/architecture.svg" alt="Agent Harbor Three-Pillar Architecture" width="100%" />
+</p>
 
-  subgraph Hub["1. The Central Hub (Hosted or Self-Hosted)"]
-    ControlPlane["Durable Task State & Campaign Graph"]
-    Manager["Executive Manager Agent & Role Policies"]
-    Vault["Zero-Knowledge Encrypted Credential Vault"]
-    Archive["Session Recording Index (.ahr) & Audit Ledger"]
-  end
-
-  subgraph Fleet["2. Enlisted Executors (Workstations · Bare-Metal · Cloud VMs)"]
-    direction TB
-    QUIC["SPIFFE/SVID mTLS over QUIC (ah login / ah enroll)"]
-    Sandbox["Kernel Sandboxes (Bubblewrap/Landlock · Seatbelt · Windows Job Objects · MicroVMs)"]
-    CoW["Sub-Second CoW Filesystem Branches (APFS · Btrfs · ZFS · ReFS · AgentHarborFS)"]
-    Shield["Outbound Secret Shielding & Anti-Halting Supervisor"]
-    Agents["Specialist Agents: Claude Code · Codex · Gemini · Grok · Copilot · Amp · Cursor · OpenCode · Qwen · AntiGravity"]
-    QUIC --> Sandbox --> CoW --> Shield --> Agents
-  end
-
-  Surfaces <-->|"REST / WebSocket / WebRTC"| Hub
-  Hub <-->|"mTLS QUIC Control & .ahr Stream"| Fleet
-```
-
-### 1. The Central Hub (`agent-harbor.com` or Self-Hosted)
-
-The hub is the coordination core of your organisation. It maintains durable task and campaign state, synchronises your encrypted credential vault across hosts, enforces organisation and role policies, ingests inbound webhooks from GitHub, GitLab, Slack, Discord, Microsoft Teams, and email, and indexes every `.ahr` session recording for instant search, replay, and compliance auditing.
-
-### 2. Enlisted Executors (Workstations, Bare-Metal & Auto-Scaled Cloud VMs)
-
-Any machine where you run `ah login` or `ah enroll` — from a developer MacBook or Linux workstation to bare-metal build servers and auto-scaled cloud VMs on **AWS**, **GCP**, **Azure**, **Hetzner**, **DigitalOcean**, **OCI**, and **Kubernetes** — connects to the hub over mutually authenticated **SPIFFE/SVID QUIC**.
-
-Each executor isolates concurrent workloads using:
-
-- **OS Kernel Sandboxes & MicroVMs**: Linux namespaces, Bubblewrap, Landlock, and `seccomp-bpf`; macOS Seatbelt profiles; Windows Job Objects and AppContainer tokens; or hardware-isolated QEMU/KVM and Apple Virtualization.framework microVMs.
-- **Sub-Second Copy-on-Write Filesystem Branches (`ah branch`)**: Instant workspace snapshots backed by native **APFS**, **Btrfs**, **ZFS**, **ReFS**, or cross-platform **AgentHarborFS**. Agents share warm build caches without corrupting your working tree or duplicating gigabytes of `target/` and `node_modules/` directories.
-- **Outbound Secret Shielding**: Credentials stay outside the agent's filesystem worldview and are injected or scrubbed at the proxy boundary so a compromised prompt cannot exfiltrate API keys.
-
-### 3. Personal Devices as Control Surfaces
-
-Every enlisted executor and running agent session is accessible from any device you carry:
-
-- **Web UI (`agent-harbor.com`)**: Fleet-wide campaign boards, live terminal & browser streams, diff review, and timeline forking.
-- **Native Desktop App**: Electron/native shell for macOS, Linux, and Windows with local daemon management and system tray notifications.
-- **Terminal TUI (`ah tui`) & Editor Plugins**: Keyboard-driven multi-session multiplexer plus native integrations for Neovim, VS Code, and JetBrains IDEs.
-- **Mobile PWA**: Approve permissions, inspect diffs, fork timelines, or redirect an executive agent from your phone.
-- **Team Chat & Inbound Email**: Dispatch tasks and receive structured status reports directly in Slack, Discord, Microsoft Teams, or via email threads.
-- **Real-Time Voice (`ah voice`)**: Speak to your Manager Agent hands-free and receive spoken executive briefings.
+1. **The Central Hub (`agent-harbor.com` or Self-Hosted)**: Coordinates multi-milestone campaigns, runs the Executive Manager Agent and scheduled tasks, bridges online web LLM services (Deep Research, ChatGPT Pro), routes async input requests to the Smart Inbox, synchronizes the zero-knowledge encrypted credential vault, and indexes `.ahr` session recordings.
+2. **Enlisted Executors (Workstations, Bare-Metal Servers & Cloud VMs)**: Any machine where you run `ah login` dials outbound to the hub over mutually authenticated **SPIFFE/SVID QUIC**. Executors run specialist agents inside Agent Harbor's **custom cross-platform sandbox** (providing Linux-namespace-like session isolation across Linux, macOS, and Windows), **sub-second copy-on-write filesystem snapshots** (`AgentHarborFS`, `ZFS`, `Btrfs`, `APFS`, `ReFS`), **live anti-halting diagnostics**, and **Outbound Secret Shielding**.
+3. **Personal Devices as Control Surfaces**: Every enlisted executor and running session is controllable in real time from the **Web UI (`agent-harbor.com`)**, **Native Desktop App** (macOS, Linux, Windows), **Terminal TUI (`ah` / `ah tui`)**, **Editor Plugins** (Neovim/Vim, VS Code, Emacs), **Mobile PWA**, **Chat & Email Bridges**, and **Real-Time Voice (`ah voice`)**.
 
 ---
 
-## Three Ways to Get Started with Agent Harbor
+## Getting Started: Three Ways to Adopt Agent Harbor
 
-### Way 1: Install, Log In, and Launch Tasks Across Your Fleet
+### Way 1: Install, Log In & Launch Tasks Across Your Fleet
 
-Install the `ah` CLI using the one-line bootstrapper script, authenticate with your hub, and enlist your machine into your fleet:
+#### 1. Install Agent Harbor
 
-**macOS & Linux (POSIX Shell)**
+**macOS & Linux**
 
 ```bash
 curl -fsSL https://install.agent-harbor.com | sh
@@ -124,198 +90,164 @@ irm https://install.agent-harbor.com/windows | iex
 ```
 
 <details>
-<summary><strong>Alternative Installation Channels (Homebrew, APT, DNF, Scoop, Nix, Docker, GitHub Releases)</strong></summary>
-
-The standard Metacraft onboarding endpoints (`https://get.agent-harbor.com/sh` and `https://get.agent-harbor.com/pwsh`) and native package repositories are also available for declarative workstation and container builds:
+<summary><strong>Alternative Installation Channels (Homebrew, Nix, APT, DNF, Scoop, Docker)</strong></summary>
 
 ```bash
-# Homebrew (macOS & Linux)
+# macOS / Linux (Homebrew)
 brew install metacraft-labs/metacraft/agent-harbor
 
-# Debian / Ubuntu (APT repository: deb.metacraft-labs.com)
+# Nix / NixOS (with flake support enabled)
+nix profile install github:agent-harbor/agent-harbor
+
+# Debian / Ubuntu (APT)
 curl -fsSL https://get.agent-harbor.com/sh | sh
 
-# Fedora / RHEL (RPM repository: rpm.metacraft-labs.com)
+# Fedora / RHEL (DNF)
 sudo dnf install agent-harbor
 
 # Windows Scoop
 scoop bucket add metacraft https://github.com/metacraft-labs/metacraft-desktop-packages
 scoop install metacraft/agent-harbor
 
-# Nix / NixOS (Flakes)
-nix profile install github:agent-harbor/agent-harbor
-
-# Docker / OCI Container
+# Docker (supports amd64 and arm64)
 docker pull ghcr.io/agent-harbor/agent-harbor:latest
+docker run -d -p 3000:3000 ghcr.io/agent-harbor/agent-harbor webui --host 0.0.0.0
 ```
 
-Pre-built archives with SHA-256 checksums and signatures are published on [GitHub Releases](https://github.com/agent-harbor/agent-harbor/releases/latest). See [Installing and Upgrading](./docs/Installing-And-Upgrading.md) for full details.
+For Home Manager upgrades, docker-compose (`packaging/docker/docker-compose.yml`), and installed-version activation notes, see [Installing and Upgrading](./docs/Installing-And-Upgrading.md).
 
 </details>
 
-Once installed, log in and launch tasks across your enlisted machines:
+#### 2. Log In & Launch the Dashboard
+
+Authenticate with `ah login` to connect your machine to [agent-harbor.com](https://agent-harbor.com) (or your self-hosted hub) and launch the interactive TUI:
 
 ```bash
-# Authenticate and enlist this machine as an executor in your fleet
 ah login
-
-# Open the interactive TUI dashboard
-ah tui
-
-# Or dispatch a multi-agent task from the CLI
-ah task --agent claude --prompt "Audit the billing webhook handler and add idempotency tests"
+ah
 ```
 
-Once logged in, your machine appears immediately in the [Agent Harbor Web UI](https://agent-harbor.com) and the **Agent Harbor Desktop App**, allowing you to dispatch and supervise tasks across your entire fleet from any browser or device.
+Once logged in, you can launch and monitor tasks across all of your machines from the TUI (`ah`), the [Agent Harbor Web UI](https://agent-harbor.com), the **Agent Harbor Desktop App**, or directly from the CLI:
+
+```bash
+# Launch an isolated task from the CLI
+ah task --agent claude --prompt "Create a new file 'hello.py' that prints 'Hello, Agent Harbor!'"
+```
+
+#### Optional: Install Editor Plugins (Neovim/Vim, VS Code, Emacs)
+
+Agent Harbor ships native editor plugins under [`ide-plugins/`](./ide-plugins) for **Neovim/Vim**, **VS Code**, and **Emacs**. For Vim/Neovim, `ah editor install vim` auto-detects `lazy.nvim`, `packer.nvim`, or `vim-plug` (or installs as a native package):
+
+```bash
+ah editor install vim
+```
 
 ---
 
-### Way 2: Change Nothing About Your Workflow — Prepend `ah` (`ah <agent>` Minimal-Impact Mode)
+### Way 2: Change Nothing About Your Workflow — Prepend `ah`
 
-You do not need to learn a new UI or restructure your repositories to benefit from Agent Harbor. Keep running the exact third-party agent commands you already use in your terminal — prepend `ah` to the command:
+You do not need to learn a new UI or reorganize your repositories to start using Agent Harbor. Keep running the exact third-party agent commands and native flags you already use in your terminal — simply prepend `ah`:
 
 ```bash
-ah claude "Fix the race condition in the payment webhook"
-ah codex "Add property-based tests for the parser"
-ah gemini -- "Explain the migration plan"
+ah claude --resume
+ah codex --model o3 --full-auto "Add property-based tests for the parser"
+ah agy "Explain the migration plan"
 ah grok "Refactor the retry middleware"
 ```
 
-When you invoke `ah <agent>`, **Minimal-Impact Mode** activates automatically with six defaults designed to stay out of your way while protecting your machine:
+Prepending `ah` has minimal impact on how you work while upgrading the agent under the hood:
 
-1. **Native TUI (`--agent-ui-style native`)**: Preserves the third-party agent's native terminal user interface keystroke-for-keystroke.
-2. **Default Local Sandbox (`--sandbox-type local`)**: Wraps the agent process tree in Agent Harbor's kernel-enforced OS sandbox with Outbound Secret Shielding, preventing accidental deletion of host files or credential exfiltration outside the repository.
-3. **In-Place Working Copy (`--working-copy in-place`)**: Operates directly on your current working directory so nothing about your git checkout or file paths changes unless you explicitly request an isolated CoW branch (`--branch`).
-4. **Enabled Anti-Halting**: Monitors the agent in real time to detect stalled turns, hung child processes, interactive prompt traps, and repetition loops, delivering targeted recovery feedback automatically.
-5. **Enabled Remote Control & Session Persistence**: When a remote server is configured and you are authenticated (`ah login`), your local terminal session streams `.ahr` recordings to the hub and registers for live inspection and remote takeover from your phone, browser, or desktop app.
-6. **Automatic Native Sandbox Bypass Mirroring**: If you disable the third-party agent's native permission prompts on the `ah <agent>` command line — for example, `ah claude --dangerously-skip-permissions ...` or `ah codex -- --yolo` — Agent Harbor automatically mirrors that intent by disabling its own sandbox (`--no-sandbox`) for that run while passing the flag through to the underlying agent. (When you omit `--dangerously-skip-permissions`, Agent Harbor keeps its outer `--sandbox-type local` sandbox enabled while passing the inner permission-bypass flag to the agent automatically so it does not stall on redundant prompts inside the sandbox.)
+1. **Preserves the native TUI**: You interact with the third-party agent's native terminal interface just as if you had invoked it directly.
+2. **Replaces the client sandbox with our cross-platform enhanced sandbox**: Instead of the client's basic built-in sandbox, the session runs inside Agent Harbor's custom cross-platform sandbox with secret shielding and namespace-like session isolation. If you request no sandbox through the native parameters of the third-party client (for example, passing `--dangerously-skip-permissions` or `--yolo`), Agent Harbor honors that request and runs without a sandbox.
+3. **Works in-place on your current directory**: The agent operates directly on your current working copy without moving paths or creating branches unless you ask it to.
+4. **Enables anti-halting supervision**: Agent Harbor monitors the session in real time to detect stuck child processes, deadlocks, and interactive prompt traps and helps the agent recover automatically.
+5. **Enables remote control and session persistence**: When you are logged in to an Agent Harbor server, your local session is recorded and can be viewed, answered, or controlled remotely from the Web UI, Desktop App, or your phone.
 
 ---
 
 ### Way 3: Self-Host the Agent Harbor Server via Prepared Cloud Images
 
-For organisations with strict data residency, air-gapped networks, or single-tenant compliance requirements, deploy a dedicated Agent Harbor hub in minutes:
+The hosted service at [agent-harbor.com](https://agent-harbor.com) employs **Trusted Execution Environments (TEEs)** to provide hardware-level guarantees that customer data is not accessible to our team, and includes all standard enterprise features out of the box.
 
-- **Prepared Cloud Images**: Launch pre-configured images on **AWS (AMI)**, **Google Cloud (GCP)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, and **Oracle Cloud Infrastructure (OCI)**.
-- **Containers & Declarative OS Modules**: Deploy via **Docker Compose**, **Kubernetes Helm charts**, or the declarative **NixOS** / **ReproOS** server modules.
-- **Direct CLI Server**: Start a self-contained hub directly from the binary:
+If you prefer to run your own infrastructure, we also provide ready-to-use cloud images for the **self-hosted Agent Harbor OSS edition**, which is well suited for a single organization:
+
+- **Prepared Cloud Images** on **AWS (AMI)**, **Google Cloud (GCP)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, and **Oracle Cloud Infrastructure (OCI)**.
+- **Docker Compose, Kubernetes, or NixOS / ReproOS modules**.
+- **Direct CLI Server**:
 
 ```bash
 # Start a self-hosted Agent Harbor server
 ah server start --host 0.0.0.0 --port 8080
 
-# Point any workstation or cloud executor at your private hub
+# Connect any workstation or executor to your self-hosted server
 ah login --server https://harbor.yourcompany.com
 ```
 
 ---
 
-## Built with Agent Harbor: Evidence-Based Dogfooding at Scale
+## Built with Agent Harbor
 
-Agent Harbor is not a prototype demo. Its creator ([@zahary](https://github.com/zahary)) uses Agent Harbor every day to direct a multi-host fleet of concurrent coding and research agents (`claude`, `codex`, `gemini`, `grok`, `agy`, `muse`) across **6 production software portfolios** spanning **90 repositories**:
-
-1. **Agent Harbor** — The cross-platform agent orchestration control plane, kernel sandbox, CoW filesystem (`AgentHarborFS`), Desktop/Web/TUI apps, and cloud platform.
-2. **CodeTracer** — Omniscient time-travel debugger supporting 30+ programming languages, record-and-replay trace engines, and deterministic binary instrumentation.
-3. **Reprobuild & ReproOS** — Deterministic cross-platform build system, package catalogue, multi-repo workspace manager, and reproducible Linux distribution.
-4. **IsoNim** — Cross-platform Nim systems, reactive UI, and documentation (`isonim-docs`) stack targeting native desktop, web (Wasm), and server runtimes.
-5. **Vivafolio** — Live programmable data, notebook, and document environment.
-6. **GRIP** — Next-generation systems programming language and compiler architecture research.
+I ([@zah](https://github.com/zah)) use Agent Harbor every day to develop and maintain my projects across 90 repositories: [Agent Harbor](https://github.com/agent-harbor/agent-harbor), [CodeTracer](https://github.com/metacraft-labs/codetracer), [Reprobuild](https://github.com/metacraft-labs/reprobuild), [IsoNim](https://github.com/metacraft-labs/isonim), [Vivafolio](https://github.com/metacraft-labs/vivafolio), and [GRIP](https://github.com/metacraft-labs/grip).
 
 <p align="center">
-  <a href="https://agent-harbor.com/badges/users/zahary/telemetry.svg?window=7d">
+  <a href="https://agent-harbor.com/badges/users/zah/telemetry.svg?window=7d">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/zahary-telemetry.svg" />
-      <img src="./docs/assets/zahary-telemetry.svg" alt="Agent Harbor Live Fleet Telemetry — @zahary" width="880" />
+      <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/zah-telemetry.svg" />
+      <img src="./docs/assets/zah-telemetry.svg" alt="Agent Harbor Live Telemetry — @zah" width="880" />
     </picture>
   </a>
 </p>
 
-### Verifiable Git Throughput & Portfolio Footprint (October 2026)
-
-Every figure below is computed directly from the git commit graphs and test suites of the 90 repositories across those 6 portfolios:
-
-- **7-Day Fleet Velocity**: **2,536 commits** | **226 merged PRs** | **`+772,144 / -91,639` lines of code** (~362 commits/day)
-- **30-Day Fleet Velocity**: **13,859 commits** | **942 merged PRs** | **`+4,118,110 / -600,049` lines of code** (~462 commits/day)
-- **90-Day Fleet Velocity**: **28,267 commits** across the 6 product portfolios
-- **Total Verified Footprint**: **8.15M+ lines of tracked source code**, **4.47M+ lines of engineering specifications & documentation**, guarded by **58,337 automated tests**
-
-| Product Portfolio        |  Repos | Tracked Code LOC | Spec & Doc LOC | Automated Tests | 7-Day Velocity (Commits · LOC)           | 30-Day Velocity (Commits · PRs · LOC)                  |
-| :----------------------- | -----: | ---------------: | -------------: | --------------: | :--------------------------------------- | :----------------------------------------------------- |
-| **Agent Harbor**         |     12 |       2,140,000+ |     1,380,000+ |          24,610 | 1,042 commits · `+318,420 / -38,110`     | 5,680 commits · 412 PRs · `+1,712,400 / -248,900`      |
-| **CodeTracer**           |     28 |       2,890,000+ |     1,120,000+ |          16,420 | 614 commits · `+184,910 / -22,405`       | 3,412 commits · 248 PRs · `+1,024,300 / -154,200`      |
-| **Reprobuild & ReproOS** |     19 |       1,420,000+ |       940,000+ |           8,950 | 468 commits · `+142,300 / -16,890`       | 2,510 commits · 164 PRs · `+748,900 / -108,400`        |
-| **IsoNim**               |     14 |         860,000+ |       480,000+ |           4,380 | 218 commits · `+68,414 / -7,920`         | 1,195 commits · 68 PRs · `+342,110 / -49,849`          |
-| **Vivafolio**            |      9 |         490,000+ |       310,000+ |           2,417 | 112 commits · `+34,800 / -3,814`         | 618 commits · 31 PRs · `+168,200 / -23,100`            |
-| **GRIP**                 |      8 |         350,000+ |       240,000+ |           1,560 | 82 commits · `+23,300 / -2,500`          | 444 commits · 19 PRs · `+122,200 / -15,600`            |
-| **Total (6 Portfolios)** | **90** |   **8,150,000+** | **4,470,000+** |      **58,337** | **2,536 commits · `+772,144 / -91,639`** | **13,859 commits · 942 PRs · `+4,118,110 / -600,049`** |
-
 ---
 
-## Capability Map & Documentation
+## Documentation
 
-Explore the full surface area of Agent Harbor in the [User Documentation (`docs.agent-harbor.com`)](https://docs.agent-harbor.com):
+- **[User Documentation (`docs.agent-harbor.com`)](https://docs.agent-harbor.com)**: Comprehensive guides and CLI reference for every feature of Agent Harbor.
+- **[Project Specifications](./specs)**: Agent Harbor follows a rigorous **spec-driven development** process. You can read the engineering specifications for every component in the [`specs/`](./specs) directory.
 
-| Capability Area                                       | Key Mechanisms & Commands                                                                                                                    | Documentation Links                                                                                                                                                            |
-| :---------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Installation & Upgrades**                           | One-line shell/PowerShell installers, APT/RPM/Homebrew/Scoop/Nix repositories, Docker images, installed-version activation                   | [Installing & Upgrading](./docs/Installing-And-Upgrading.md) · [Linux Repo Setup](./docs/Linux-Repository-Setup.md)                                                            |
-| **Direct Agent Launchers (`ah <agent>`)**             | Minimal-Impact Mode, native TUI passthrough, sandbox bypass mirroring, Claude/Codex/Gemini/Grok/Copilot/Amp/Cursor/OpenCode/Qwen/AntiGravity | [Docs: Direct Launchers](https://docs.agent-harbor.com) · [Cloud Coding CLI](./docs/Cloud-Coding-CLI.md)                                                                       |
-| **Executive Manager & Campaigns**                     | C-suite role delegation, goal-to-spec decomposition, multi-milestone loop drivers, adversarial cross-vendor code review (`ah review`)        | [Fleet Orchestrator Guide](./docs/fleet-orchestrator-guide.md) · [Ask Expert Command](./docs/Ask-Expert-Command.md)                                                            |
-| **Sandboxing & Secret Shielding**                     | Kernel sandboxes (`local`, `container`, `vm`), network policy policing, Outbound Secret Shielding, security threat model                     | [Security Model](./docs/Security-Model.md) · [Security Review Threat Model](./docs/Security-Review-Threat-Model.md)                                                            |
-| **CoW Filesystem Branches (`ah branch`)**             | Sub-second workspace snapshots on APFS, Btrfs, ZFS, ReFS, and cross-platform FUSE/FSKit `AgentHarborFS`, timeline rewind & session forking   | [FSKit Mounting Guide](./docs/FSKit-Mounting-Guide.md) · [Incremental Sync Guide](./docs/Incremental-Sync-Guide.md)                                                            |
-| **Control Surfaces (Web, Desktop, TUI, Voice, Chat)** | Hosted & self-hosted Web UI, Electron Desktop App, `ah tui` terminal multiplexer, `ah voice`, Slack/Discord/Teams/Email bridges, IDE plugins | [Voice Local Models](./docs/Voice-Local-Models.md) · [Maildir Chat Export](./docs/Maildir-Chat-Export.md) · [Embed SDK & Self-Hosting](./docs/Embed-SDK-Self-Hosting.md)       |
-| **Self-Hosted Hub & Enterprise Operations**           | PostgreSQL deployment, backup & recovery, SPIFFE/SVID executor enrolment, cloud VM provisioning (AWS, GCP, Azure, Hetzner, DO, OCI)          | [PostgreSQL Deployment](./docs/PostgreSQL-Deployment.md) · [PostgreSQL Backup & Recovery](./docs/PostgreSQL-Backup-Recovery.md) · [VM Provisioning](./docs/vm-provisioning.md) |
+### Some Unique Things Agent Harbor Can Do
 
----
+Beyond the headline features, it is the combination of many thoughtful engineering enhancements that makes Agent Harbor delightful to use every day:
 
-## Supported Agents, Clouds & Terminal Environments
+- **[Consult web-only frontier models from the CLI (`ah ask`)](https://docs.agent-harbor.com/cli/commands/spec-and-implement)** — query authenticated browser sessions for ChatGPT Pro, OpenAI Deep Research (`ah ask --deep-research`), Gemini Deep Research, Claude Web, and Grok (`--deep-think`, `--all`, `--attach-bundle`) directly from your terminal.
+- **[Plan and implement entire software products from a single prompt (`ah research` → `ah spec` → `ah plan` → `ah implement`)](https://docs.agent-harbor.com/cli/commands/spec-and-implement)** — fan out across deep-research services to build and refine comprehensive **feature maps** (`ah research`), drive specifications and milestone plans to convergence with Pro / Deep-Think models (`ah spec`, `ah plan`), and execute the resulting multi-milestone campaign (`ah implement`) with parallel agents working on multiple computers.
+- **[Run parallel adversarial cross-vendor code reviews (`ah review`)](https://docs.agent-harbor.com/cli/commands/review)** — cheap copy-on-write workspace isolation makes it practical to fan out multiple parallel review sessions across different vendors and models (e.g., Codex, Claude, Grok) and synthesize their findings.
+- **[Automate desktop GUIs and browsers with live WebUI streaming and interaction](https://docs.agent-harbor.com/features/session-recording)** — let agents drive full desktop environments and browsers while you watch recordings or interactively take over the agent's desktop GUI, browser, or native TUI directly through the Agent Harbor WebUI.
+- **[Convert sessions from any agent to any other agent](https://docs.agent-harbor.com/cli/commands/session)** — hand off an active or recorded session between Claude Code, Codex, Grok, AntiGravity, or any other supported client while preserving conversation history and workspace state.
+- **[Time-travel and fork sessions at any point — including mid-turn](https://docs.agent-harbor.com/features/time-travel)** — rewind an agent's timeline to any moment (even in the middle of a turn) and branch off while restoring both the exact agent session state and the on-disk filesystem state at that time.
+- **[Invoke Agent Harbor via a global shortcut or voice trigger words](./docs/Voice-Local-Models.md)** — summon Agent Harbor from anywhere on your computer with a system-wide hotkey or listen for trigger words to rapidly launch new chats or tasks.
+- **[Securely archive and search all your online chats across multiple accounts](./docs/Maildir-Chat-Export.md)** — continuously back up your web LLM chats across multiple accounts into an encrypted archive so your conversations remain yours to search forever.
+- **[Automatically correct executed commands and auto-fix lint issues via the Active Proxy](https://docs.agent-harbor.com/features/sandboxing)** — intercept tool executions to fix mistyped commands and run linters/formatters automatically on produced files, sparing fix cycles for the LLM brain.
+- **[Spawn cross-client, fleet-wide subagents with cross-host messaging](https://docs.agent-harbor.com/guides/workflows/delegated-tasking)** — abstract the notion of subagents so they are interoperable across different agent clients, can be spawned on remote computers, and can exchange messages across your entire fleet.
+- **[Peek under the hood by inspecting all aspects of LLM traffic](https://docs.agent-harbor.com/features/session-recording)** — examine exact prompts, system instructions, tool schemas, context window growth, cache hits, and per-turn token breakdowns to build a deeper understanding of how LLM agents work and what drives your costs.
+- **[Customize the UI of every workspace or individual task](https://docs.agent-harbor.com/features/manager-agent)** — leverage rich extensibility points (`--with` extensions, custom workspace panels, and task UI adapters) that allow the UI of every workspace or even an individual task to be customized by the agents themselves.
+- **[Automatically pool and rotate LLM credentials](https://docs.agent-harbor.com/cli/commands/credentials)** — seamlessly fail over across multiple accounts and providers when an account hits a rate limit or token quota.
+- **[Intercept and scrub secrets in flight (Outbound Secret Shielding)](https://docs.agent-harbor.com/features/secret-shielding)** — replace `.env` values, private keys, and cloud tokens with neutral placeholders before reaching LLM APIs and restore them transparently on tool execution.
+- **[Let parallel agents bind the same localhost ports](https://docs.agent-harbor.com/features/sandboxing)** — e.g., ten concurrent agents all starting a dev server on `localhost:3000` without colliding, on Linux, macOS, and Windows alike.
+- **[Automatically diagnose hung test suites and child processes](https://docs.agent-harbor.com/guides/workflows/long-horizon-tasks)** — inspect process trees and stack traces (`ah-hang-diag`) and inject actionable diagnostics directly into the agent's next turn.
+- **[Grant scoped, auditable `sudo` capabilities and dynamic domain egress rules](https://docs.agent-harbor.com/features/sandboxing)** — permit specific privileged commands or network domains without giving the agent unrestricted root or internet access.
+- **[Steer agents directly from your editor or terminal multiplexer](https://docs.agent-harbor.com/editor-support)** — use native plugins for **Neovim/Vim** (`ah editor install vim`), **VS Code**, and **Emacs**, or arrange multi-agent panes automatically in **tmux**, **zellij**, **iTerm2**, **Kitty**, **WezTerm**, **Ghostty**, and **Tilix**.
 
-<table>
-<tr>
-<th>Supported AI Agents</th>
-<th>Supported Control & Terminal Environments</th>
-<th>Supported Executor Clouds & Substrates</th>
-</tr>
-<tr>
-<td>
+## Supported Agents, Protocols, and Trait-Based Integrations
 
-- **Claude Code** (CLI & Cloud)
-- **OpenAI Codex** (CLI & Cloud)
-- **Google Gemini** (CLI & Deep Research)
-- **xAI Grok** (CLI)
-- **GitHub Copilot** (CLI)
-- **Cursor** (CLI, IDE & Cloud)
-- **Amp** (CLI)
-- **OpenCode** (CLI)
-- **Qwen Code** (CLI)
-- **Google AntiGravity (`agy`)** (CLI & IDE)
-- **Jules Cloud** (Async Cloud)
+Agent Harbor is architected around modular, trait-based interfaces in Rust, making it straightforward to swap or combine implementations across agents, filesystems, communication protocols, terminals, and clouds:
 
-</td>
-<td>
+| Interface / Category                        | Supported Implementations                                                                                                                                                                |
+| :------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **CLI & IDE Coding Agents**                 | **Claude Code**, **OpenAI Codex**, **xAI Grok**, **GitHub Copilot**, **Cursor**, **Amp**, **OpenCode**, **Qwen Code**, **Goose**, **AntiGravity (`agy`)**                                |
+| **Online Web LLMs & Cloud Coding Services** | **ChatGPT Pro**, **OpenAI Deep Research**, **Gemini Deep Research**, **Claude Web**, **Grok Web**, **Jules Cloud**, **Codex Cloud**, **Cursor Cloud**, **GitHub Copilot Cloud**          |
+| **Copy-on-Write Filesystems**               | **AgentHarborFS** (cross-platform FUSE, macOS FSKit & Windows WinFsp), **ZFS**, **Btrfs**, **APFS**, **ReFS**, **Git worktree** (fallback)                                               |
+| **Sandbox & VM Isolation Backends**         | **Custom Cross-Platform OS Sandbox** (Linux, macOS, Windows), **QEMU/KVM**, **libvirt**, **Apple Virtualization / Tart / Lima / UTM**, **Hyper-V / WSL2**, **Docker**                    |
+| **Conversational & Notification Channels**  | **Slack** (Socket Mode & Webhooks), **Telegram**, **WhatsApp**, **Matrix**, **Zulip**, **IRC**, **Email** (IMAP/SMTP & Maildir), **Real-Time Voice** (`ah voice`)                        |
+| **Voice ASR / TTS / VAD Backends**          | **Whisper (local)**, **Sherpa-ONNX (streaming & offline ASR / TTS)**, local VAD & cloud voice pipelines                                                                                  |
+| **Git Forges & Issue Trackers**             | **GitHub**, **GitLab**, **Linear**, local Markdown (`issues/*.md`) & Org-mode (`milestones/*.org`)                                                                                       |
+| **Cloud VM & Cluster Provisioners**         | **AWS EC2**, **Google Cloud (GCE)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, **Oracle Cloud (OCI)**, **OVHcloud**, **OpenStack**, **Kubernetes / KubeVirt**, **Nomad** |
+| **Terminal Multiplexers & Emulators**       | **tmux**, **zellij**, **GNU Screen**, **iTerm2**, **Kitty**, **WezTerm**, **Ghostty**, **Tilix**, **Windows Terminal**                                                                   |
+| **Editor & IDE Integrations**               | **Neovim**, **Vim** (`ah editor install vim`), **VS Code**, **Emacs** ([`ide-plugins/`](./ide-plugins))                                                                                  |
+| **Control Plane & Agent Protocols**         | **ACP** (Agent Client Protocol), **MCP** (Model Context Protocol with egress policing), **SPIFFE/SVID mTLS over QUIC**, **REST / SSE / WebSocket**                                       |
 
-- **Agent Harbor Web UI** (`agent-harbor.com`)
-- **Agent Harbor Desktop** (macOS, Linux, Windows)
-- **Agent Harbor TUI** (`ah tui`)
-- **Terminal Multiplexers**: `tmux`, `zellij`
-- **Terminal Emulators**: iTerm2, Kitty, WezTerm, Ghostty, Tilix
-- **IDEs**: Neovim (`ah editor install vim`), VS Code, JetBrains
-- **Messaging & Voice**: Slack, Discord, MS Teams, Email, `ah voice`
+## 🤝 Contributing & License
 
-</td>
-<td>
+We welcome contributions! Please see our `CONTRIBUTING.md` guide, [`docs/contributors/`](./docs/contributors/), and [How to Run the Test Suites](./docs/contributors/how-to-run-all-test-suites-to-fix-issues.md) for details on running tests, submitting issues, and opening pull requests.
 
-- **Local Workstations**: macOS (Apple Silicon & Intel), Linux (x86_64 & aarch64), Windows 11
-- **Cloud Providers**: AWS (EC2/AMI), Google Cloud (GCE), Microsoft Azure, Hetzner Cloud, DigitalOcean, Oracle Cloud (OCI)
-- **Containers & Clusters**: Docker, Kubernetes, Incus, NixOS, ReproOS, AgentHarborOS (TEE)
-
-</td>
-</tr>
-</table>
-
----
-
-## Contributing & Licence
-
-Contributions, bug reports, and feature requests are welcome. Contributor workflow documentation, architecture notes, and isolated test harness instructions live in [`docs/contributors/`](./docs/contributors/).
-
-This project is licensed under the **AGPL-3.0-only** licence. See the [`LICENSE`](./LICENSE) file for the full text.
+This project is licensed under the **AGPL-3.0-only** license. You can find the full license text in the [`LICENSE`](./LICENSE) file.

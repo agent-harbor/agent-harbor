@@ -30,6 +30,9 @@ use std::io::BufRead;
 
 use super::phases::RecordProvenance;
 use ah_agents::session_pollution::PollutionFacts;
+use ah_agents::session_watchers::{
+    AntiGravityNoEventReason, AntiGravitySessionWatcher, CodexNoEventReason, CodexSessionWatcher,
+};
 use serde_json::Value;
 
 use crate::session_file_cmd::SessionFileAgent;
@@ -150,6 +153,9 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "db-shm",
     "db-wal",
     "db-journal",
+    // AntiGravity IDE trajectories (`conversations/<id>.pb`) and other
+    // protobuf files under its data roots.
+    "pb",
     "sqlite",
     "sqlite3",
     "sqlite-shm",
@@ -377,6 +383,27 @@ pub(crate) struct LineRecord {
     /// Code, Qwen Code): hashes of its `uuid` and `parentUuid`, never the
     /// values.
     pub(crate) thread: Option<ThreadLink>,
+    /// Why the converter projects this record to no event, when it is a
+    /// documented skip ([`no_event_reason`]). A fixed name, never content.
+    pub(crate) no_event_reason: Option<&'static str>,
+}
+
+/// Why `agent`'s converter deliberately projects `record` to no event, as a
+/// fixed kebab-case name, or `None` when it converts the record or does not
+/// say. The Codex converter ([`CodexNoEventReason`]) and the AntiGravity
+/// converter ([`AntiGravityNoEventReason`]) name their reasons; with them
+/// the audit tells a record skipped by design from a lost one (FSA2 classes
+/// 1, 6 and 7, FSA2m class M9).
+pub(crate) fn no_event_reason(agent: SessionFileAgent, record: &Value) -> Option<&'static str> {
+    match agent {
+        SessionFileAgent::Codex => {
+            CodexSessionWatcher::no_event_reason(record).map(CodexNoEventReason::as_str)
+        }
+        SessionFileAgent::AntiGravity => {
+            AntiGravitySessionWatcher::no_event_reason(record).map(AntiGravityNoEventReason::as_str)
+        }
+        _ => None,
+    }
 }
 
 /// Hashes of a record's `uuid` and `parentUuid` ([`line_hash`] of each).
@@ -445,9 +472,11 @@ pub(crate) fn scan_jsonl(
             continue;
         }
         let mut thread = None;
+        let mut skip_reason = None;
         let kind = match serde_json::from_str::<Value>(trimmed) {
             Ok(record) if record.is_object() => {
                 thread = ThreadLink::of(&record);
+                skip_reason = no_event_reason(agent, &record);
                 if structure.version.is_none() {
                     structure.version = agent_version(agent, &record);
                 }
@@ -466,6 +495,7 @@ pub(crate) fn scan_jsonl(
             kind,
             unterminated,
             thread,
+            no_event_reason: skip_reason,
         });
     }
     Ok(structure)

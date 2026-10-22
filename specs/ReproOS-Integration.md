@@ -57,9 +57,12 @@ The parts of the protocol that bind a provider:
   rests on.
 
 The client can build only provider requests (`hello`, `session.attach`,
-`plan.submit`, `plan.execute`). It has no way to construct a session, an
-intent, a grant or an approval, so an agent using it cannot express a
-self-approval even by mistake.
+`plan.submit`, `plan.execute`, `plan.cancel`). It has no way to construct a
+session, an intent, a grant or an approval, so an agent using it cannot
+express a self-approval even by mistake. The host answers a cancellation as
+soon as it reads it, ahead of the execution it stops, so the client can send
+several requests at once, each with a `requestId`, and match the responses
+to them.
 
 ## Conformance
 
@@ -77,7 +80,10 @@ divergence.
 The protocol also defines a behavioral conformance scenario, `agent-v1`: the
 ReproOS harness runs a real host with a fixture backend, starts the provider
 as a separate process, plays the user at the consent surface, and judges the
-run only from the host's records. Agent Harbor's side is the
+run only from the host's records. Besides checkout, editing, building,
+testing and an approved generation stage, the scenario cancels a running
+build and captures and exports a Remix, the export after the user's
+approval. Agent Harbor's side is the
 `ah-reproos-conformance-provider` binary in the same crate, built from the
 crate's public client and encoders only.
 `test_reproos_conformance_harness_passes_agent_v1` runs the harness against

@@ -16,9 +16,14 @@
 //!
 //! * a daemon signed by a team (a release build) requires
 //!   `anchor apple generic and certificate leaf[subject.OU] = "<team>"`;
-//! * an unsigned or ad-hoc-signed daemon (a developer build) has no team, so
-//!   it requires a validly signed peer whose main executable is the daemon's
-//!   own executable file.
+//! * an unsigned or ad-hoc-signed daemon (a developer build, or the Nix-built
+//!   app) has no team, so it requires a validly signed peer whose main
+//!   executable is the daemon's own executable file, or the CLI built from the
+//!   same revision that the daemon's [same-build CLI record](same_build_cli)
+//!   names by exact path and code-directory hash.
+
+pub mod same_build_cli;
+pub use same_build_cli::{SameBuildCli, attest_unsigned_peer};
 
 /// The code requirement for a peer signed by `team_id`, or `None` when
 /// `team_id` is not a well-formed Apple team identifier (ten upper-case
@@ -33,7 +38,7 @@ pub fn same_team_requirement(team_id: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos {
-    use super::same_team_requirement;
+    use super::{SameBuildCli, attest_unsigned_peer, same_team_requirement};
     use crate::peer::CodeSignatureAttestation;
     use std::ffi::{c_char, c_void};
     use std::os::fd::RawFd;
@@ -75,6 +80,9 @@ pub(crate) mod macos {
         fn CFDictionaryGetValue(dictionary: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFDataGetTypeID() -> usize;
+        fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
+        fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
         fn CFStringCreateWithBytes(
             allocator: CFTypeRef,
             bytes: *const u8,
@@ -100,6 +108,7 @@ pub(crate) mod macos {
     unsafe extern "C" {
         static kSecGuestAttributeAudit: CFTypeRef;
         static kSecCodeInfoTeamIdentifier: CFTypeRef;
+        static kSecCodeInfoUnique: CFTypeRef;
         fn SecCodeCopySelf(flags: SecCSFlags, code: *mut CFTypeRef) -> OSStatus;
         fn SecCodeCopyGuestWithAttributes(
             host: CFTypeRef,
@@ -247,9 +256,7 @@ pub(crate) mod macos {
         Owned::new(guest).ok_or_else(|| "no code for the peer's audit token".to_string())
     }
 
-    /// The team identifier `code` is signed by, if any (none for unsigned and
-    /// ad-hoc-signed code).
-    fn team_identifier(code: &Owned) -> Result<Option<String>, String> {
+    fn signing_information(code: &Owned) -> Result<Owned, String> {
         let mut info: CFTypeRef = std::ptr::null();
         // SAFETY: a `SecCodeRef` is accepted where a `SecStaticCodeRef` is
         // expected; `info` receives a +1 dictionary.
@@ -259,10 +266,43 @@ pub(crate) mod macos {
         if status != 0 {
             return Err(format!("SecCodeCopySigningInformation failed ({status})"));
         }
-        let info = Owned::new(info).ok_or_else(|| "no signing information".to_string())?;
+        Owned::new(info).ok_or_else(|| "no signing information".to_string())
+    }
+
+    /// The team identifier `code` is signed by, if any (none for unsigned and
+    /// ad-hoc-signed code).
+    fn team_identifier(code: &Owned) -> Result<Option<String>, String> {
+        let info = signing_information(code)?;
         // SAFETY: a lookup in a valid dictionary; the value is borrowed.
         let team = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoTeamIdentifier) };
         Ok(rust_string(team))
+    }
+
+    /// The code-directory hash of `code` (`kSecCodeInfoUnique`): the hash of
+    /// the code directory macOS selects for it, the one the kernel validates
+    /// its pages against. Read only after `check_validity` accepted `code`,
+    /// which also confirms that the file on disk is what is running
+    /// (`errSecCSStaticCodeChanged` otherwise).
+    /// <https://developer.apple.com/documentation/security/ksecodeinfounique>
+    fn cdhash(code: &Owned) -> Result<Vec<u8>, String> {
+        let info = signing_information(code)?;
+        // SAFETY: a lookup in a valid dictionary; the value is borrowed.
+        let unique = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoUnique) };
+        // SAFETY: type ids are plain queries on a valid reference.
+        if unique.is_null() || unsafe { CFGetTypeID(unique) != CFDataGetTypeID() } {
+            return Err("the peer's code has no code-directory hash".to_string());
+        }
+        // SAFETY: `unique` is a CFData; its bytes are valid for its length
+        // while `info` holds it.
+        let bytes = unsafe {
+            let length = CFDataGetLength(unique);
+            let pointer = CFDataGetBytePtr(unique);
+            if pointer.is_null() || length < 0 {
+                return Err("the peer's code-directory hash is unreadable".to_string());
+            }
+            std::slice::from_raw_parts(pointer, length as usize).to_vec()
+        };
+        Ok(bytes)
     }
 
     fn executable_path(code: &Owned) -> Result<std::path::PathBuf, String> {
@@ -318,6 +358,15 @@ pub(crate) mod macos {
 
     /// Whether the peer identified by `audit_token` is signed like this process.
     pub(crate) fn attest(audit_token: Option<&[u32; 8]>) -> CodeSignatureAttestation {
+        attest_with(audit_token, SameBuildCli::load_beside)
+    }
+
+    /// [`attest`], with the source of the same-build CLI record supplied, so
+    /// the macOS tests can name a peer of their own choosing.
+    fn attest_with(
+        audit_token: Option<&[u32; 8]>,
+        load_record: impl FnOnce(&std::path::Path) -> Result<Option<SameBuildCli>, String>,
+    ) -> CodeSignatureAttestation {
         let Some(audit_token) = audit_token else {
             return CodeSignatureAttestation::Unknown(
                 "the kernel reported no audit token for the peer".to_string(),
@@ -344,25 +393,92 @@ pub(crate) mod macos {
                 }
             }
             Ok(None) => {
-                // A developer build: no team to compare, so the peer must be
-                // validly signed (ad hoc is enough) and be this executable.
+                // A developer build or the Nix-built app: no team to compare,
+                // so the peer must be validly signed (ad hoc is enough) and be
+                // this executable or the recorded same-build CLI.
                 if let Err(reason) = check_validity(&guest, None) {
                     return CodeSignatureAttestation::Mismatch(reason);
                 }
                 match (executable_path(&own), executable_path(&guest)) {
-                    (Ok(own_path), Ok(peer_path)) if own_path == peer_path => {
-                        CodeSignatureAttestation::SameSigner
+                    (Ok(own_path), Ok(peer_path)) => {
+                        attest_unsigned_peer(&own_path, &peer_path, load_record, || cdhash(&guest))
                     }
-                    (Ok(_), Ok(peer_path)) => CodeSignatureAttestation::Mismatch(format!(
-                        "this unsigned build accepts only its own executable, not {}",
-                        peer_path.display()
-                    )),
                     (Err(reason), _) | (_, Err(reason)) => {
                         CodeSignatureAttestation::Unknown(reason)
                     }
                 }
             }
             Err(reason) => CodeSignatureAttestation::Unknown(reason),
+        }
+    }
+
+    /// The same-build CLI rule against real peers, on macOS CI. The peer is
+    /// `/usr/bin/nc`, a validly signed executable other than this test
+    /// binary (which is an unsigned developer build, so the no-team branch
+    /// applies). The only substitution: the record is handed to
+    /// [`attest_with`] instead of being written beside the test binary in
+    /// `target/`, which other tests share.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::fd::AsRawFd as _;
+
+        fn record(executable: &str, cdhash: &[u8]) -> SameBuildCli {
+            let hex: String = cdhash.iter().map(|byte| format!("{byte:02x}")).collect();
+            SameBuildCli::parse(&format!(
+                "format=1\nexecutable={executable}\ncdhash={hex}\n"
+            ))
+            .expect("record")
+        }
+
+        #[tokio::test]
+        async fn only_the_recorded_same_build_cli_is_signed_like_the_daemon() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("peer.sock");
+            let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+            let mut nc = std::process::Command::new("/usr/bin/nc")
+                .arg("-U")
+                .arg(&path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn /usr/bin/nc");
+            let (server, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                    .await
+                    .expect("nc connects within 10s")
+                    .expect("accept nc");
+            let token = peer_audit_token(server.as_raw_fd()).expect("audit token");
+            let guest = guest_code(&token).expect("nc's code");
+            let nc_path = executable_path(&guest).expect("nc's path");
+            let nc_cdhash = cdhash(&guest).expect("nc's cdhash");
+            assert_eq!(nc_cdhash.len(), crate::codesign::same_build_cli::CDHASH_LEN);
+            let nc_path_text = nc_path.to_str().expect("utf-8 path").to_string();
+
+            let with = |record: Option<SameBuildCli>| attest_with(Some(&token), |_| Ok(record));
+            let unrecorded = with(None);
+            let recorded = with(Some(record(&nc_path_text, &nc_cdhash)));
+            let mut other_hash = nc_cdhash.clone();
+            other_hash[0] ^= 1;
+            let modified = with(Some(record(&nc_path_text, &other_hash)));
+            let elsewhere = with(Some(record("/usr/bin/true", &nc_cdhash)));
+            let _ = nc.kill();
+            let _ = nc.wait();
+
+            assert!(
+                matches!(unrecorded, CodeSignatureAttestation::Mismatch(_)),
+                "without a record another executable is refused: {unrecorded:?}"
+            );
+            assert_eq!(recorded, CodeSignatureAttestation::SameSigner);
+            assert!(
+                matches!(modified, CodeSignatureAttestation::Mismatch(_)),
+                "a different cdhash is refused: {modified:?}"
+            );
+            assert!(
+                matches!(elsewhere, CodeSignatureAttestation::Mismatch(_)),
+                "a record naming another path is refused: {elsewhere:?}"
+            );
         }
     }
 }

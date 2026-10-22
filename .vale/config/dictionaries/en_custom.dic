@@ -1,4 +1,4 @@
-3402
+3417
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -79,12 +79,16 @@ Beaconfuzz
 Bitrise
 Blocklist
 Blocksense
+Bmin
+Bnewer
 Bootability
 Bosa
 Bowser
 Brauner
 Breakpoint
 Broadwell
+Bsince
+Btime
 Btrfs
 Buildroot
 Busyloop
@@ -232,6 +236,7 @@ EWMA
 EXCED
 EXCLUDEFROMCAPTURE
 EXDEV
+EXECPATH
 EXITWOW
 EXTSN
 EXWM
@@ -954,6 +959,7 @@ artefacts
 asar
 asciinema
 ashburn
+asince
 assertable
 astropy
 asuser
@@ -1246,6 +1252,7 @@ crun
 cryptomator
 cscript
 csharp
+csince
 csources
 csrutil
 cstr
@@ -1362,6 +1369,7 @@ dlsym
 dmabuf
 dmarc
 dnsmasq
+doas
 dockerfiles
 dockerhub
 docset
@@ -1426,6 +1434,7 @@ endpointing
 endpointsecurityd
 endswith
 enew
+enode
 entrancy
 enum
 enumset
@@ -1786,6 +1795,7 @@ invokable
 invtsc
 ioctl
 ioctls
+ionice
 iotune
 iovec
 iovlen
@@ -2082,6 +2092,7 @@ mpsc
 msghdr
 msgpack
 msgrcv
+msince
 mstsc
 msvc
 msvcrtd
@@ -2570,6 +2581,7 @@ reflinks
 reflog
 refreshable
 regen
+regextype
 regs
 reimplementation
 reimports
@@ -3070,6 +3082,7 @@ typoo
 ucontext
 ucred
 udata
+ugrep
 uiautomation
 uidmap
 uids
@@ -3352,6 +3365,7 @@ wutime
 xact
 xarray
 xattr
+xattrname
 xattrs
 xcassets
 xcframework
@@ -3359,6 +3373,7 @@ xchacha
 xcodeenv
 xcodeproj
 xcrun
+xdfe
 xdpyinfo
 xfail
 xhci

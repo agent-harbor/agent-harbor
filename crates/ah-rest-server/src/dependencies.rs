@@ -83,8 +83,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// request role only reads it and gets nothing on its id sequence.
 /// `login_requests` is never deleted, and its inserts draw from the owned
 /// `login_requests_id_seq`. `fs_snapshots` (the REST timeline's snapshot
-/// metadata) is only read and inserted, and its inserts need only USAGE on
-/// `fs_snapshots_id_seq`. Only the local daemon writes `cloud_image_intents`
+/// metadata and the registry of executor-held snapshots) is read, inserted and
+/// deleted (an executor-held snapshot's entry, once its executor deleted it),
+/// never updated, and its inserts need only USAGE on `fs_snapshots_id_seq`.
+/// Only the local daemon writes `cloud_image_intents`
 /// and `image_gc_reconciliation_runs`; hosted serving only reads them for the
 /// starting-point image-GC status. No hosted path writes `org_executor_policies`, so
 /// the request role only reads it (a tenant request must not lift its own
@@ -115,7 +117,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
-    ("fs_snapshots", "INSERT,SELECT", "USAGE"),
+    ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     (
         "inbound_login_mailbox_owners",
@@ -4514,6 +4516,45 @@ impl DefaultServerDependencies {
 
         let chat_history_keys =
             crate::state::production_chat_history_keys(config.chat_history_key_storage);
+        // SDS6: data-endpoint reads are budgeted, masked and audited; bursts
+        // and step-up lockouts reach the deployment owner's inbox when the
+        // notification store is wired, the daemon log otherwise.
+        let data_access_alerts: Arc<dyn crate::data_access::DataAccessAlerts> =
+            match (&notification_routes, &notification_resolver) {
+                (Some(store), Some(resolver)) => {
+                    let org_id =
+                        ah_local_db::TenantContext::default().org_id().as_str().to_string();
+                    let router =
+                    ah_notification_routing::BasicNotificationRouter::with_resolver_and_awaiters(
+                        store.clone(),
+                        notification_sinks.clone(),
+                        resolver.clone(),
+                        notification_awaiters.clone(),
+                        org_id.clone(),
+                    );
+                    Arc::new(crate::data_access::NotificationAlerts::new(
+                        Arc::new(router),
+                        org_id,
+                    ))
+                }
+                _ => Arc::new(crate::data_access::LogAlerts),
+            };
+        let step_up_factors = match &config.step_up_factors_path {
+            Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
+            None => crate::data_access::step_up::StepUpFactorStore::in_memory(),
+        };
+        if step_up_factors.is_corrupt() {
+            tracing::error!(
+                "the step-up factor file is unreadable or malformed; step-up by passphrase or \
+                 passkey is unavailable until it is fixed or removed"
+            );
+        }
+        let data_access = Arc::new(crate::data_access::DataAccess::new(
+            config.data_access_policy.clone(),
+            step_up_factors,
+            ah_user_presence::SystemUserPresence::shared(),
+            data_access_alerts,
+        ));
         let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
         let state = AppState {
             db,
@@ -4554,6 +4595,7 @@ impl DefaultServerDependencies {
             onboarding: None,
             sdk_tokens,
             ui_auth: Default::default(),
+            data_access,
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,

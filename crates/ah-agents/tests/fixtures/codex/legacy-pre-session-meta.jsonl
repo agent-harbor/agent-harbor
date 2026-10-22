@@ -1,5 +1,7 @@
 {"id":"0b0e2f8e-1111-4111-8111-00000000c0de","timestamp":"2025-07-01T10:00:00.000Z","instructions":null,"git":{"commit_hash":"0000000000000000000000000000000000000000","branch":"main","repository_url":"https://example.invalid/repo.git"}}
 {"record_type":"state"}
+{"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"<user_instructions>\n\nAlways run the tests.\n\n</user_instructions>"}]}
+{"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/workspace/project</cwd>\n  <approval_policy>on-request</approval_policy>\n  <sandbox_mode>workspace-write</sandbox_mode>\n  <network_access>restricted</network_access>\n  <shell>zsh</shell>\n</environment_context>"}]}
 {"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"List the files."}]}
 {"record_type":"state","previous_response_id":"resp_0001"}
 {"type":"reasoning","id":"rs_0001","summary":[{"type":"summary_text","text":"Listing the directory."}],"content":null,"encrypted_content":"ZW5jcnlwdGVk"}

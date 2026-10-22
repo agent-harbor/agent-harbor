@@ -8,9 +8,13 @@
 //!
 //! Every exec hook in [`crate::posix`] calls [`refuse_before_exec`] first.
 //! For anything outside the destructive class
-//! ([`ah_command_trace_proto::exec_veto::classify`]) that is a basename
-//! comparison and nothing else happens — the common path pays no syscall, no
-//! allocation beyond the argv it already collects, and no round trip. For a
+//! ([`ah_command_trace_proto::exec_veto::classify`]) that is a handful of
+//! basename comparisons and nothing else happens — the common path pays no syscall, no
+//! allocation beyond the argv it already collects, and no round trip. The
+//! exception is an exec whose basename is `find`, `bfs` or `git`, whose class
+//! membership depends on what the arguments say: those are parsed, with the
+//! same parser the server uses, and that parse allocates. Every other exec
+//! leaves `classify` without a single argument having been read. For a
 //! destructive-class command it is a blocking question to the trace server,
 //! carrying the argv **the shell has already expanded**, which is the whole
 //! point: the agent's own check saw `rm -rf $EMPTY/*`, this sees the twenty-one
@@ -134,8 +138,9 @@ pub unsafe fn refuse_before_exec(program: *const c_char, argv: *const *mut c_cha
     }
     let program_bytes = unsafe { CStr::from_ptr(program) }.to_bytes().to_vec();
     let args = unsafe { collect_args(argv) };
-    // The destructive-class test: a basename comparison for most programs,
-    // plus an argv scan for `find` and `git`. Everything else returns here.
+    // The destructive-class test: basename comparisons — the image, then
+    // `argv[0]`, then a wrapper chain — plus an argv scan for `find` and
+    // `git`. Everything else returns here.
     if classify(&program_bytes, &args).is_none() {
         return false;
     }

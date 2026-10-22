@@ -983,12 +983,27 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - The route table is exactly the intercepted provider host set, the same set
   the CA's name constraints come from. `--route HOST=URL` changes the upstream
   of a host already in that set (for simulated providers in tests) and is
-  refused for any other host. `--upstream-ca-cert` adds a CA trusted only by
-  the upstream client.
+  refused for any other host, except the token endpoint hosts of held logins
+  (`auth.openai.com`, `auth.x.ai`): there it redirects only the proxy's own
+  refreshes of held logins and adds no route. `--upstream-ca-cert` adds a CA
+  trusted only by the upstream client (and by those refreshes).
 
 On start the service prints
 `[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
 prints the new fingerprint and `rotated_at`.
+
+◐ **Held rotating logins.** ✓ The service serves Codex ChatGPT and Grok OIDC
+logins that the proxy host holds, refreshing them itself and injecting the
+current access token per request (`ah_credentials::held`,
+`crates/llm-api-proxy/tests/remote_held_logins.rs`). ☐ Planned: it intercepts the
+agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which join the
+route table and the CA's name constraints): a refresh grant carrying the
+device's placeholder refresh token is answered by the proxy and never
+forwarded, the issuer's discovery document is forwarded without credentials,
+and everything else on those hosts is refused (`403`
+`remote_proxy_auth_host_refused`). The capture-session `201` answer gains a
+`placeholder` descriptor, and the registration gains `held_accounts`
+([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
 
 ### Remote-mode launch (device relay)
 

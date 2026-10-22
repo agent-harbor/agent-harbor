@@ -1,0 +1,54 @@
+#+TITLE: The recursive-review executable regression fails: its fake Codex reviewer exits "failed"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ b53194dad0 (credential-automation, = agents of that morning), Linux x86_64 (NixOS)
+  :area: crates/ah-cli/tests/review_recursive_executable.rs (live_review_pins_the_running_ah_when_ambient_path_names_an_older_version); the =ah review= daemon / =ah codex= reviewer launch
+  :END:
+
+* Observed
+
+  #+begin_src text
+  FAIL ah-cli::review_recursive_executable live_review_pins_the_running_ah_when_ambient_path_names_an_older_version
+  panicked at crates/ah-cli/tests/review_recursive_executable.rs:240:5:
+  live review failed; inspect target/test-logs/ah-cli-review-recursive/live-review-pins-running-ah-over-ambient-path-….log
+
+  --- stdout ---
+  Running 1 reviewer(s) with concurrency 1 via ah codex: security
+  --- security reviewer ---
+  ah codex --non-interactive --no-sandbox --home-isolation host
+    security: session <uuid> in <tmp>/repo
+  --- stderr ---
+  Error: security reviewer exited with status failed
+  #+end_src
+
+  The review starts and launches its one reviewer through =ah codex= on the
+  run's private daemon; the reviewer session ends =failed=, so the review
+  exits 1 before the test's assertions on the child's =AH_BIN= and version.
+  It fails on every run (twice, ~25 s each), with and without the
+  Credential-Automation M23 part T2C working-tree changes, which touch no
+  review, daemon or agent-launch code.
+
+* Expected
+
+  The test's contract: the fake Codex (a shell script named by
+  =AH_CODEX_BINARY=) records the =AH_BIN= it was given, runs it with
+  =--version= and writes a passing review report; the review succeeds and its
+  child ran the running build, not the stale =ah= on =PATH= / =AH_BIN=. Why the
+  reviewer session ends =failed= (the fake binary not being launched, a launch
+  check it does not satisfy, or the report not being found) is not
+  established here; the fixture's temp directory, which would hold the
+  session's logs, is removed when the test ends.
+
+* Evidence
+
+  #+begin_src sh
+  # inside the dev shell, in a worktree whose own ah-fs-snapshots daemon runs
+  just test-rust-package ah-cli live_review_pins_the_running_ah
+  #+end_src
+
+  Found while reviewing Credential-Automation M23 part T2C, whose =ah-cli=
+  package run hit it; the same test fails at b53194dad0 with the T2C changes
+  stashed.

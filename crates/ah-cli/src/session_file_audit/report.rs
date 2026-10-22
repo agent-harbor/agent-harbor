@@ -45,8 +45,9 @@ pub(crate) struct Counts {
     pub(crate) unknown_records: u64,
     pub(crate) no_event_records: u64,
     pub(crate) orphan_tool_results: u64,
-    /// Sessions with any `unknown`, `no-event` or `orphan-tool-result`
-    /// record: their AHR does not account for every native record.
+    /// Sessions with any `unknown` or `no-event` record: their AHR does not
+    /// account for every native record. An `orphan-tool-result` reaches the
+    /// AHR as a result without its call, and is counted apart.
     pub(crate) sessions_with_unaccounted_records: u64,
     pub(crate) events: u64,
     pub(crate) ahr_events: u64,
@@ -482,11 +483,11 @@ pub(crate) fn format_report(report: &AuditReport) -> String {
         totals.index_failures
     ));
     out.push_str(&format!(
-        "Records the AHR does not account for: unknown {}, no event {}, orphan tool results {} ({} sessions)\n",
+        "Records the AHR does not account for: unknown {}, no event {} ({} sessions); orphan tool results, kept without their call: {}\n",
         totals.unknown_records,
         totals.no_event_records,
-        totals.orphan_tool_results,
-        totals.sessions_with_unaccounted_records
+        totals.sessions_with_unaccounted_records,
+        totals.orphan_tool_results
     ));
     out.push_str(&format!(
         "Provenance: without cwd {}, without timestamps {}, with git branch {}, with git repository {}, sub-agent transcripts {}\n",
@@ -553,7 +554,7 @@ pub(crate) fn format_report(report: &AuditReport) -> String {
     for (title, failure) in [
         ("Failure classes", true),
         (
-            "Record classes the AHR does not account for (unread: in refused sessions)",
+            "Record classes the AHR does not account for, and orphan tool results (unread: in refused sessions)",
             false,
         ),
     ] {

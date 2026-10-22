@@ -1,6 +1,8 @@
+<!-- cspell:words snorlax -->
+
 # Chat History Sync State: Per-Conversation Envelopes and Bodies
 
-**Status:** ☐ Planned (HBR6)  
+**Status:** ✓ Implemented (HBR6) | ☐ Planned: the §10 live checks of questions 1 and 4 (2 and 3 answered on 2026-10-22)  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-cli` (`chat_history_cmd`), `electron-app` (`browser-automation/chat-history`)  
 **Related Specs:** [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md) (§3.3 schema, §6 backfill, "Moving history between devices"), [`CLI/chat-history.md`](./CLI/chat-history.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md)  
 **Milestone:** HBR6 in [milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org)
@@ -65,10 +67,14 @@ NULL`). That is the only resume state, and it has these consequences:
    two rows for one conversation. Such pairs exist in real databases.
 8. **The Grok and Gemini listings are cut to the chunk size.** The host
    passes the chunk's limit as `maxThreads`, and the Grok listing stops
-   paging once it holds that many conversations (one page of 100), Gemini's
-   once it holds 50; the skip set is applied after the cut. Conversations
-   older than the newest 100 (Grok) or 50 (Gemini) are never listed
+   paging once it holds that many conversations (one page: Grok answers at
+   most 60 a page although 100 are asked for, live check 2026-10-22),
+   Gemini's once it holds 50; the skip set is applied after the cut.
+   Conversations older than the newest 60 (Grok) or 50 (Gemini) are never
+   listed
    (`issues/2026-10-21-grok-and-gemini-backfill-list-only-the-newest-chunk-of-conversations.org`).
+   The HBR5 sweep hit it: one account (P1) lists 399 Grok conversations,
+   of which HBR5 captured 60.
 
 The `chat_backfill_cursors` table (§3.3 of the domain spec) was designed
 as a cursor (`high_watermark_conv_id`, `oldest_backfilled_conv_id`). The
@@ -537,8 +543,9 @@ one place, so an item is listed twice, which the upsert absorbs. A
 conversation that leaves the listing during it (deleted, archived) pulls
 every later item up one place, so an item at a page boundary is skipped.
 To detect this, each ChatGPT page after the first is requested from
-`n − 1`, where `n` is the number of items received so far in this listing,
-so it overlaps the previous page by one item, `X` (that page's last item):
+`n − 1`, where `n` is the offset just past the previous page (its offset
+plus its length), so it overlaps the previous page by one item, `X` (that
+page's last item):
 
 - `X` is on the new page: nothing was skipped at this boundary. Items before
   `X` on the new page were pushed down by a conversation that moved to the
@@ -607,7 +614,19 @@ endpoint caps its answer (§10, question 4). A silent cap would make every
 Claude listing look complete and mark everything beyond the cap gone (the
 "fewer than half" guard catches only a large cut). Until the live check
 answers question 4, a Claude listing marks nothing gone; it still sets the
-other fields above.
+other fields above. The live check of 2026-10-22 did not settle it (§10,
+question 4). The Claude web app itself lists through
+`chat_conversations_v2?limit=30&offset=0&archived=false&consistency=eventual`,
+which answers `{data, has_more, search_incomplete}`; paging that endpoint
+until `has_more` is false would make completeness structural instead of
+resting on the absence of a cap.
+
+**ChatGPT's `total` is not a count before the last page.** On real
+accounts (live check 2026-10-22) every page but the last reports
+`total = offset + n + 1` (one more than it has shown so far), and only the
+last page reports the real count. The end test `offset + n >= total` is
+therefore true only on the last page, which is what §5.4 needs; nothing
+may use `total` as the account's size before the listing ended.
 
 A conversation that stays gone is never deleted locally (§2). Reads are
 not attempted for gone rows.
@@ -670,12 +689,35 @@ What the host does today (`backfill.ts`, `adapters/gemini/`), and what
 that means for the early stop. Rows marked "live check" are assumptions
 the code does not establish; HBR6 confirms them on real accounts (§10).
 
-| Provider | Listing request                                                                                                                                                | Pagination                                                                                                                        | Order                                                                                             | Update time                                             | Created time                                     | Archived                                                                  | Read                                                                                                                                                          | Early stop                                                                |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| ChatGPT  | `/backend-api/conversations?offset=&limit=100&order=updated` per account context (`ChatGPT-Account-Id`), then the same with `&is_archived=true`                | offset; ends at `offset >= total` or a page under 100; offset capped at 5000 per listing                                          | requested as `order=updated`; newest first assumed (live check)                                   | `update_time` (epoch seconds)                           | `create_time`                                    | only by which listing returned it; the items carry no flag the host reads | `/backend-api/conversation/{id}` under the listing's context; one retry per other context on 404                                                              | yes, with the watermark (§5.2) and the shift check (§5.3)                 |
-| Claude   | `/api/bootstrap` (email), `/api/organizations`, then `/api/organizations/{org}/chat_conversations` once per organization                                       | none: one request per organization returns the whole list (live check: no silent cap)                                             | not relied on                                                                                     | `updated_at`                                            | `created_at`                                     | none                                                                      | `…/chat_conversations/{id}?tree=True&rendering_mode=messages&render_all_tools=true`, then without the options if that fails                                   | no: every listing is complete and costs 2 + organizations requests        |
-| Grok     | `/rest/app-chat/conversations?pageSize=100[&pageToken=]`                                                                                                       | `nextPageToken`; capped at 25 pages; **today also stopped at the chunk limit** (§1, item 8)                                       | newest `modifyTime` first assumed (live check)                                                    | `modifyTime`                                            | `createTime`                                     | none                                                                      | `…/{id}/response-node?includeThreads=true`, then `POST …/{id}/load-responses`; a read is complete only when both answer; no response nodes is an `empty` read | yes, with the watermark; no shift check (token paging)                    |
-| Gemini   | the sidebar (scrolled, no times) merged with `MaZiqc` (`batchexecute`, 100 rows a page, filter `[0, null, 1]`); RPC-only rows are appended after the sidebar's | `MaZiqc` next-page token, at most 50 pages; **today also stopped at the chunk limit** (§1, item 8); the sidebar scroll is bounded | the merged list is the sidebar's order followed by RPC-only rows, so it is **not** sorted by time | `MaZiqc` row index 5, when `MaZiqc` answered; else none | none in the listing (the read's oldest exchange) | none                                                                      | `hNvQHb` (`batchexecute`, paged), else the rendered page (no source capture); not retried or throttle-stopped by the paced queue, only spaced                 | no: every run lists in full; a listing without `MaZiqc` times uses §5.6.1 |
+| Provider | Listing request                                                                                                                                                | Pagination                                                                                                                                                                                                                       | Order                                                                                                     | Update time                                             | Created time                                     | Archived                                                                  | Read                                                                                                                                                          | Early stop                                                                |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| ChatGPT  | `/backend-api/conversations?offset=&limit=100&order=updated` per account context (`ChatGPT-Account-Id`), then the same with `&is_archived=true`                | offset, one item back (§5.3); ends at an empty page, at `offset + n >= total`, or at a page holding only the overlap item; offset capped at 5000 per listing. `total` is the count only on the last page (live check 2026-10-22) | `update_time` descending, confirmed (live check 2026-10-22, §10 question 3)                               | `update_time` (epoch seconds)                           | `create_time`                                    | only by which listing returned it; the items carry no flag the host reads | `/backend-api/conversation/{id}` under the listing's context; one retry per other context on 404                                                              | yes, with the watermark (§5.2) and the shift check (§5.3)                 |
+| Claude   | `/api/bootstrap` (email), `/api/organizations`, then `/api/organizations/{org}/chat_conversations` once per organization                                       | none: one request per organization returns the whole list; that it is not capped is **not** confirmed (§10, question 4)                                                                                                          | not relied on                                                                                             | `updated_at`                                            | `created_at`                                     | none                                                                      | `…/chat_conversations/{id}?tree=True&rendering_mode=messages&render_all_tools=true`, then without the options if that fails                                   | no: every listing is complete and costs 2 + organizations requests        |
+| Grok     | `/rest/app-chat/conversations?pageSize=100[&pageToken=]`                                                                                                       | `nextPageToken`; at most 60 a page (the server's; `pageSize=100` is not honoured, live check 2026-10-22); capped at 25 pages, so at most 1500 conversations a listing; **today also stopped at the chunk limit** (§1, item 8)    | `modifyTime` descending, confirmed (live check 2026-10-22, §10 question 3); `createTime` is not monotonic | `modifyTime`                                            | `createTime`                                     | none                                                                      | `…/{id}/response-node?includeThreads=true`, then `POST …/{id}/load-responses`; a read is complete only when both answer; no response nodes is an `empty` read | yes, with the watermark; no shift check (token paging)                    |
+| Gemini   | the sidebar (scrolled, no times) merged with `MaZiqc` (`batchexecute`, 100 rows a page, filter `[0, null, 1]`); RPC-only rows are appended after the sidebar's | `MaZiqc` next-page token, at most 50 pages; **today also stopped at the chunk limit** (§1, item 8); the sidebar scroll is bounded                                                                                                | the merged list is the sidebar's order followed by RPC-only rows, so it is **not** sorted by time         | `MaZiqc` row index 5, when `MaZiqc` answered; else none | none in the listing (the read's oldest exchange) | none                                                                      | `hNvQHb` (`batchexecute`, paged), else the rendered page (no source capture); not retried or throttle-stopped by the paced queue, only spaced                 | no: every run lists in full; a listing without `MaZiqc` times uses §5.6.1 |
+
+**Live checks (2026-10-22).** Read-only, on the executor's managed
+profiles (labelled P1 to P6; no 429, nothing written to any provider):
+
+- ChatGPT, two accounts (P1: 980 conversations in 10 pages; P3: 331 in 4):
+  `update_time` is non-increasing across every page, with no ties and no
+  pair out of order; the one-item overlap was always the next page's
+  first item, so no shift; the archived listing was empty on both; each
+  account has one context. `total` behaves as described in §5.4.
+- ChatGPT projects: the sidebar endpoint
+  `/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=5&limit=20&owned_only=false`
+  shows 3 projects with 2 conversations (P1) and 3 with 6 (P3); every one
+  of them is in the main listing (with a `g-p-` `gizmo_id`).
+- Grok (P1: 399 conversations): at most 60 a page with `pageSize=100`
+  (7 pages; `pageSize=20` gives the same set in the same order);
+  `modifyTime` non-increasing, no ties, none out of order; `createTime`
+  is not monotonic (69 pairs out of order). The 6 workspaces hold 11
+  conversations, all in the main listing.
+- Claude: three profiles' stored sessions were rejected (`/api/organizations`
+  answered 403 `account_session_invalid`). On the two that answered (3 and
+  1 conversations), `chat_conversations` honours `limit`, paging with
+  `limit=1&offset=n` gives the same set in the same order, and no paging
+  header is sent. Too small to show a cap.
 
 Removing the chunk-limit cut is part of HBR6: `listConversationEnvelopes`
 lists without regard to how many conversations will be read.
@@ -698,7 +740,7 @@ A sweep sends the host two kinds of request instead of one
 `backfillThreads` per 50-conversation chunk, all in one host session
 (§5):
 
-- `listConversationEnvelopes { service, profile, context?, archived?,
+- `listConversationEnvelopes { provider, profilePath, context?, archived?,
 pageCursor?, requestSpacingMs, throttledEarlier }` returns **one page**:
   `{ accountEmail?, providerUserId?, contexts, items: [{ id, title?, model?,
 createdAt?, updatedAt?, archived, accountContext }], nextPageCursor?,
@@ -708,7 +750,7 @@ end, total?, listingSource, throttleStop? }`. `contexts` (first call only)
   page token at Grok); `end` says the listing reached its end (§5.4).
   Claude and Gemini answer the whole listing as one page with `end` set.
   The CLI decides the early stop; the host sends no stored state.
-- `fetchConversations { service, profile, items: [{ id, accountContext,
+- `fetchConversations { provider, profilePath, items: [{ id, accountContext,
 otherContexts }], requestSpacingMs, throttledEarlier }` returns
   `threads`, `empty: [{ id }]`, `failures: [{ id, status, kind, error?,
 accountContext? }]`, `deferred` and `throttleStop`, as `backfillThreads`
@@ -720,7 +762,11 @@ accountContext? }]`, `deferred` and `throttleStop`, as `backfillThreads`
   no pacing.
 
 `backfillThreads` stays for one release for older CLIs. Every new field is
-optional on the wire, as in HBR3.
+optional on the wire, as in HBR3. `provider` and `profilePath` are the
+names `backfillThreads` already uses. A read the throttle stop refused is
+reported in `deferred`, not in `failures`, since it leaves the row as it
+was (§5.5); a thread carries the `accountContext` that read it; and the
+ChatGPT cursor after a one-item page is `offset + 1`, so it cannot repeat.
 
 ## 6. Migration
 
@@ -941,7 +987,21 @@ OR session_id`) first resolve an alias, then match a chat session of the
   different accounts on two devices). Among matching rows, the one with the
   equal email is taken, else the group's row without an email. An entry
   without an email whose group holds rows of two or more emails, and no
-  row without one, is inserted as that row, as the merge would leave it;
+  row without one, matches none of them and is inserted as a row of its
+  own, as the merge would leave it, unless the next item applies;
+- an entry or write that matches no row is inserted under its own
+  `session_id`, `profile_name` and conversation id, so it cannot be
+  inserted when a row the email rule refused holds that `session_id` (the
+  primary key) or that `(provider, profile_name,
+provider_conversation_id)` (the unique index below): writing it would
+  overwrite another account's conversation or fail on the index. The
+  bundle import decides this in its planning step, before any write, and
+  reports the entry as **skipped, account-conflict** in a dry run and in
+  the real import alike; nothing is written for it, the stored row is
+  unchanged, and the import goes on. `upsert_session` refuses such a write
+  with an error, through the same check. No new id is invented for the
+  entry: it would need a new profile name too, and the profile is the
+  user's;
 - a session the import or `upsert_session` inserts gets its sync row in
   the same transaction, as the seeding of §6.2 would give it, so invariant
   1 holds between opens too;
@@ -1099,31 +1159,47 @@ servers):
 ## 10. Open Questions
 
 These need live accounts or an operator decision; HBR6 answers the first
-four on real accounts and records the result here.
+four on real accounts and records the result here. The read-only live
+check of 2026-10-22 (§5.6 "Live checks"; its scrubbed per-run results are
+retained in `specs/evidence/chat-history-sync-state/hbr6-live-checks-2026-10-22/`)
+answered questions 2 and 3; questions 1 and 4 are still open, and 5 and 6
+wait for the operator.
 
 1. **Does archiving change `update_time` at ChatGPT?** If not, archived
    flags are current only after a complete listing (§5.2); no body is
    affected.
+   **Still open (2026-10-22):** answering it needs an archive action,
+   which the read-only check did not take.
 2. **Are conversations inside ChatGPT projects in
    `/backend-api/conversations`?** The host lists nothing else. If they are
    not, they are never backfilled today, and one moved into a project
    becomes `gone`. Listing projects would be a separate change.
+   **Answered 2026-10-22: yes.** Every project conversation of two
+   accounts is in the main listing; no listing change is needed.
 3. **Is the ChatGPT listing order exactly `update_time`, and does Grok
    list by `modifyTime`?** The order check (§5.3) makes a wrong assumption
    safe but expensive: the listing then runs to the end every time.
+   **Answered 2026-10-22: yes for both.** ChatGPT lists by `update_time`
+   descending and Grok by `modifyTime` descending, with no ties and nothing
+   out of order (§5.6 "Live checks"). Grok answers at most 60 a page.
 4. **Which changes move the update time** at ChatGPT, Claude and Grok: a
    new turn (assumed everywhere), an edit or regeneration, a rename. A
    rename that moves it costs one read; this design accepts that rather
    than comparing titles. Claude's whole-listing request must also be
    confirmed not to cap its answer; until it is, Claude listings mark
    nothing gone (§5.4).
+   **Still open (2026-10-22).** Not checked for ChatGPT and Grok (the
+   check wrote nothing). For Claude, the accounts that answered were too
+   small to show a cap and three stored sessions were rejected; the web
+   app's `chat_conversations_v2` with `has_more` would settle it
+   structurally (§5.4).
 5. **Email changes.** An account whose email changes appears as a new
    `account_key`; with a provider user id stored, HBR6 detects it and
    stops the sweep (§4.1). Re-keying the old rows is left to an operator
-   decision.
+   decision. **Still open (operator).**
 6. **Grok accounts without an email** in the login label cannot be swept
    (§4.1). If they exist, the fallback must be another provider-issued
-   account identifier, not the profile name.
+   account identifier, not the profile name. **Still open (operator).**
 7. **Unreadable thresholds.** Five attempts with 1 h × 4ⁿ backoff (capped
    at 30 days) is a first guess, to be revised from the HBR5 failures, and
    so is the watermark margin `δ` of ten minutes (§5.2).
@@ -1212,3 +1288,35 @@ Changes made in the independent review the same day:
 - **Gemini ids** (§4.1): stored ids are not uniformly bare.
 - **Tests** (§9): per-account throttle, user activity during a listing,
   and the conflicting-email and re-created-row merge cases.
+
+Changes made during the implementation (HBR6, 2026-10-21):
+
+- **RPC names** (§5.7): the two requests keep the parameter names
+  `backfillThreads` already uses (`provider`, `profilePath`); a read the
+  throttle stop refused is `deferred`, not a failure (§5.5 leaves its row
+  as it was); a thread names the `accountContext` that read it.
+- **Offset overlap** (§5.3): `n` is the offset just past the previous page;
+  counting the overlapping item twice would request one item too far and
+  lose the overlap.
+
+Changes made during the implementation review (HBR6, 2026-10-22):
+
+- **Unversioned refresh** (§5.6.1): an unchanged refresh read keeps the
+  stored body whether or not the read carries a source capture; only a read
+  that would add a capture to a row without one is written. The first
+  implementation rewrote the body of every captured refresh (every Gemini
+  `hNvQHb` read).
+- **Writes that match no row** (§6.4): an entry the email rule matches to
+  no row was said to be "inserted", but a row the rule refused may hold its
+  `session_id` or its `(provider, profile_name,
+provider_conversation_id)`, and then it cannot be: `upsert_session`
+  refused the write, so the bundle import failed as `write-failed` part-way
+  while `--dry-run` reported an insert. The import now plans such an entry
+  as skipped (`account-conflict`, a new skip reason in
+  [CLI/chat-history.md](CLI/chat-history.md)) through the check
+  `upsert_session` uses, so a dry run and the real import agree, the
+  stored row is untouched and the import completes. Inserting it under a
+  new id was not chosen: the unique index would also need a new profile
+  name, which would invent policy over a user-visible attribute. The rule
+  of the HBR4 import (Encrypted-Chat-History-Database.md, "Moving history
+  between devices") gains the same case.

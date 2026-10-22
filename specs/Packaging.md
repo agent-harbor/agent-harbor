@@ -820,6 +820,7 @@ sandbox:
 | `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference. |
 | `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                               |
 | Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                             |
+| Same-build CLI record                   | `Contents/Resources/cli/same-build-cli`: the exact executable path and cdhash of the standalone `ah` package of the same revision, written by `assemble-macos-app.py --same-build-cli` ([below](#same-build-cli)).                                                                                                                                                                               |
 | Signature                               | `rcodesign sign` (ad hoc) over the finished bundle, inside out.                                                                                                                                                                                                                                                                                                                                  |
 
 The alternatives were rejected for these reasons:
@@ -948,20 +949,38 @@ sudo rm -rf "/Applications/Agent Harbor.app"
 sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
 ```
 
-The copied payload has no `/nix/store` references, so garbage-collecting the
-store path afterwards is safe. On nix-darwin, the same copy runs from the
+No code in the copied payload loads anything from `/nix/store`, so
+garbage-collecting the app's store path afterwards is safe. The one store
+path the bundle names is data: the same-build CLI record (below), which keeps
+the standalone `ah` of that revision in the app's closure and simply matches
+nothing if that `ah` is not installed. On nix-darwin, the same copy runs from the
 activation script whenever the pinned revision changes. `Info.plist` carries
 `AgentHarborSourceRevision`, so it differs between revisions:
 
 ```nix
 system.activationScripts.postActivation.text = ''
   app="${inputs.agent-harbor.packages.aarch64-darwin.agent-harbor-macos-app}/Applications/Agent Harbor.app"
-  if ! cmp -s "$app/Contents/Info.plist" "/Applications/Agent Harbor.app/Contents/Info.plist"; then
-    rm -rf "/Applications/Agent Harbor.app"
-    ditto "$app" "/Applications/Agent Harbor.app"
+  dest="/Applications/Agent Harbor.app"
+  if ! cmp -s "$app/Contents/Info.plist" "$dest/Contents/Info.plist"; then
+    if pgrep -f "$dest/Contents/" >/dev/null; then
+      echo "warning: processes are running from $dest; not replacing it." >&2
+      echo "warning: stop them and run the activation again." >&2
+    else
+      rm -rf "$dest"
+      ditto "$app" "$dest"
+    fi
   fi
 '';
 ```
+
+The `pgrep` guard defers the copy while any process runs from the bundle:
+the app, its helpers, the bundled daemon and session runners started by
+`Contents/Resources/cli/ah`, and the sandbox LaunchDaemon if the app installed
+it. The bundle stays at the old revision, the `Info.plist` comparison still
+differs, and the next activation copies the bundle once those processes have
+stopped. The sandbox LaunchDaemon never stops by itself (its plist sets
+`RunAtLoad` and `KeepAlive`), so on a Mac that has it the operator boots it out
+before that activation and bootstraps it again after the copy.
 
 In the [hot-upgrade model](Daemon-Hot-Upgrades.md#macos) the bundle is a
 package source only, and daemons and runners execute from the activated
@@ -969,13 +988,107 @@ payload under `~/Library/Application Support/Agent Harbor/`. That macOS
 activation step is not implemented yet: the app starts `ah` directly from
 `Contents/Resources/cli/` (`electron-app/src/main/ah-webui-subprocess.ts`), so
 an `ah` process started from the bundle may still need files at its path.
-Until activation lands, quit the app and stop such processes before replacing
-the bundle; the `rm -rf` above (and in the snippet) is the interim manual path,
+Quitting the app does not stop these processes. The app runs `ah webui`, which
+starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
+`acp.sock`) as a detached process and then exits. By design
+([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
+every `ah` client and exits by itself only after its idle timeout (24 h by
+default; the `daemon.idleTimeoutSecs` key that spec names is not read yet, so
+the spawned daemon always takes the `--idle-timeout` default). The app's quit
+handler (`stopAhWebui`) signals only the `ah webui` child it spawned, and that
+child has already exited, so quitting stops nothing. Until activation lands, a
+replacement must stop and wait for every process that runs from the bundle,
+in this order: stop or finish its sessions, quit the app, send SIGTERM to the
+daemon (`kill` the `pid=` that `ah server status` prints; the daemon
+has no stop subcommand), unload the sandbox LaunchDaemon if it is installed
+(`launchctl bootout system/com.agentharbor.daemon`), and wait until
+`pgrep -f "/Applications/Agent Harbor.app/Contents/"` finds nothing. The steps
+are in [Installing and Upgrading](../docs/Installing-And-Upgrading.md#macos-app-from-the-nix-flake).
+The `rm -rf` above (and in the snippet) is the interim manual path,
 not the staged, deferred-cleanup install that
 [Daemon-Hot-Upgrades.md § macOS](Daemon-Hot-Upgrades.md#macos) requires of a
 production installer. The CLI that nix-darwin's `services.agent-harbor`
 installs is unaffected, because it comes from the `ah` flake package, not from
 the app.
+
+#### Same-build CLI
+
+**Problem.** On a host with both the flake app and the flake's standalone
+`ah` (`packages.aarch64-darwin.ah`) of one revision, the daemon is usually the
+app's `Contents/Resources/cli/ah`. Both are ad-hoc signed, so the daemon has
+no team to compare and accepted only its own executable: every
+daemon-backed command of the standalone CLI failed with "this unsigned build
+accepts only its own executable, not `<store>/bin/.ah-wrapped`".
+
+**Decision: the app records the identity of the CLI built with it.** The app
+derivation takes the standalone `ah` derivation as an input and passes its
+real executable, `${ah}/bin/.ah-wrapped` (the file the `bin/ah` wrapper
+`exec`s), to `assemble-macos-app.py --same-build-cli`. The script computes
+that file's cdhash at build time (the hash of the code directory with the
+strongest hash type, truncated to 20 bytes, which is what macOS reports as
+`kSecCodeInfoUnique`) and writes, mode `0444`:
+
+```text
+format=1
+executable=/nix/store/<hash>-agent-harbor-cli-<version>/bin/.ah-wrapped
+cdhash=<40 hex digits>
+```
+
+The bundled daemon admits a peer whose resolved executable path is exactly
+that path and whose running code has exactly that cdhash. The rule, the
+record's safety checks and the threat model are in
+[Sensitive-Data-Sources.md § Daemon authentication as implemented
+(SDS5)](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5).
+
+The alternatives were rejected for these reasons:
+
+- **Trusting the Nix store as a location** (any peer under `/nix/store`, or
+  any `agent-harbor-cli` store path). Every local user can build arbitrary
+  derivations into the store, so the location proves nothing about the code.
+- **Path only, without the cdhash.** An input-addressed store path is fixed
+  before its contents exist; the cdhash ties the trust to the bytes that were
+  built, and is what the kernel validates the running pages against.
+- **A hash of the whole file.** It would be computed from the file on disk at
+  connection time, not from the code that is running; the cdhash comes from
+  the kernel-validated process.
+- **Signing both with a shared key.** A signing identity cannot be used in a
+  sandboxed Nix build, and a key baked into the build would be public.
+- **Declaring the app's CLI the only supported CLI on macOS**, with the
+  standalone `ah` handing daemon-backed commands to
+  `/Applications/Agent Harbor.app`. The pinned CLI would then run whatever
+  revision the app happens to be, and it would fail on a host without the
+  app.
+
+The trust is one-directional. A standalone `ah` cannot record the app (the
+app is built from it), so if the daemon is the standalone `ah`, for example a
+nix-darwin `services.agent-harbor` daemon, it still accepts only itself, and
+the app's bundled CLI is refused credentials by it. A team-signed daemon
+(after Developer ID re-signing) ignores the record and requires its team.
+
+**One version.** The app and the CLI derivations carry the same version,
+the Cargo workspace version (`agentHarborVersion` in
+[`nix/packages.nix`](../nix/packages.nix)), which `ah --version` reports.
+The release bump moves it together with `electron-app/package.json`, from
+which electron-builder stamps the DMG; `nix/macos-app.nix` fails evaluation
+if the two differ.
+
+**Installing the pair.** Build both from the same revision, put the CLI on
+`PATH` through the profile (or nix-darwin's `environment.systemPackages`),
+and copy the app as above:
+
+```bash
+rev=<revision>
+nix profile install "github:agent-harbor/agent-harbor/$rev#ah"
+nix build "github:agent-harbor/agent-harbor/$rev#agent-harbor-macos-app" --out-link /tmp/agent-harbor-app
+sudo rm -rf "/Applications/Agent Harbor.app"
+sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
+cat "/Applications/Agent Harbor.app/Contents/Resources/cli/same-build-cli"
+```
+
+The record's `executable=` line must be the target of the `exec` line in
+`$(command -v ah)` (the wrapper). Moving the pin means updating both;
+until then the daemon from the new app refuses the old CLI, and the other
+way round.
 
 #### Verification of the Nix-Built App
 
@@ -984,7 +1097,12 @@ cover two things. The assembly and dylib-closure scripts are unit-tested
 against a synthetic Electron.app and stub Mach-O tools
 ([`scripts/test_assemble_macos_app.py`](../scripts/test_assemble_macos_app.py)).
 The `aarch64-darwin` derivation is also checked to evaluate, which catches a
-missing Electron hash or drift from `electron-builder.yml`. The same check
+missing Electron hash or drift from `electron-builder.yml`. The eval check
+also asserts that the app passes `--same-build-cli` the `.ah-wrapped` path of
+`packages.aarch64-darwin.ah` of the same evaluation and depends on that
+derivation, and that the app and the CLI derivations carry one version. The
+script tests compute the cdhash of synthetic signed Mach-O files and cross-check
+the parser against `rcodesign` on a file `rcodesign` signed. The same check
 asserts, at evaluation time and without import-from-derivation, that the
 darwin `ah` and the app's CLI derivation pass an rpath to their
 `ORT_LIB_LOCATION` to the linker. The script tests cover both an
@@ -1002,7 +1120,12 @@ parts:
   `LC_RPATH` to the Nix `onnxruntime` lib dir, and that `ah` runs with no
   `DYLD_*` variable set;
 - the copied app launches from `/Applications` and starts `ah webui` from
-  `Contents/Resources/cli/ah`.
+  `Contents/Resources/cli/ah`;
+- the `cdhash=` in `Contents/Resources/cli/same-build-cli` equals the
+  `CDHash=` that `codesign -dvvv` prints for the standalone `ah`'s
+  `bin/.ah-wrapped`, and, with the bundled daemon running, the standalone
+  `ah credentials status` succeeds while a copy of `.ah-wrapped` elsewhere is
+  refused.
 
 ### CLI Symlink
 

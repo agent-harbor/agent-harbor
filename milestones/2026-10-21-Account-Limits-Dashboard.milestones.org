@@ -932,30 +932,30 @@
     - test_name: e2e_registry_credentials_provider_lists_real_accounts
       file: crates/ah-rest-server/tests/credentials_api.rs
       description: The production dependency builder with a fixture accounts.toml returns those accounts from GET /api/v1/credentials with limits_summary, never plaintext. The fixture has a Claude OAuth login with a TOTP factor, a Gemini API key, a Cursor browser session, an encrypted login and an account with nothing stored, and store rows of two of them plus a store-only account. Also covers the by-id route, the factor sidecars (never the seed), the browser session's count and origins (never a cookie), the read-only refusals naming the CLI command, 404 for an unknown or store-only account, and the anonymous 401 (=data-auth-required=, even with =X-User-Id=; the reads go with a GUI token since the AL7 review). Every body is scanned for the credential, seed and passphrase markers.
-      status: passing (2026-10-21, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test credentials_api: 7 passed)
+      status: passing (2026-10-22, after merging origin/agents c727f25e12, with the reads behind the data gate: AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test credentials_api: 8 passed)
       falsifying_mutation: Restoring InMemoryCredentialsProvider in DefaultServerDependencies::build makes the list empty and the test red (checked 2026-10-21: left [] against the five registry ids).
     - test_name: e2e_credentials_reads_require_a_data_credential
       file: crates/ah-rest-server/tests/credentials_api.rs
       description: Added by the AL7 review. On the production server over the AL7 fixture registry, every read (list, by id, factors, browser session; GET and HEAD) answers 401 data-auth-required without a data credential (also with only =X-User-Id=, and with an API key the daemon cannot verify), 403 data-source-not-granted for a session token granted nothing or only the history sources, and 200 with the whole registry for the GUI token, a session token granted =account-limits= and the WebUI cookie on a same-origin GET (401 from another origin). The actions are not data endpoints: an anonymous verify reaches the read-only 400, and a granted session token is refused (403) there. A daemon with REST authentication admits its API key (200, five accounts) and refuses a wrong key and no credential. Every body is scanned for the registry's secret markers. The in-memory M12 tests now read through a GUI token (=signed_in_client=) and keep every assertion; =test_credentials_list_returns_per_executor_health_never_plaintext= also checks that =X-User-Id= alone is 401 data-auth-required and that a signed-in read without an owner is still 401.
-      status: passing (2026-10-22, before merging origin/agents: AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test credentials_api --test account_limits_api --test data_endpoint_auth: 19 passed)
+      status: passing (2026-10-22, after merging origin/agents c727f25e12: AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test credentials_api --test account_limits_api --test data_endpoint_auth: 19 passed)
       falsifying_mutation: Dropping the read-only credentials tree from =data_endpoint_sources= turns this test, =e2e_registry_credentials_provider_lists_real_accounts= and =test_credentials_list_returns_per_executor_health_never_plaintext= red (checked 2026-10-22: 5 passed, 3 failed).
     - test_name: the_credentials_reads_are_data_endpoints_of_the_account_limits_source
       file: crates/ah-rest-server/src/data_auth.rs
       description: Added by the AL7 review. The classifier: GET and HEAD of the four credentials read paths serve =account-limits=; POST, DELETE, PUT and PATCH of the same paths and of the action paths are not data endpoints; look-alike prefixes are not either.
-      status: passing (2026-10-22, cargo nextest run -p ah-rest-server --lib data_auth registry_credentials credentials_provider mock_account_limits account_limits: 14 passed)
+      status: passing (2026-10-22, after merging origin/agents c727f25e12: cargo nextest run -p ah-rest-server --lib: 1309 passed, 1 failed — executor::tests::a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode overflows its stack, in executor code AL7 does not touch)
     - test_name: daemon-ui-token injects the GUI token for credentials reads only
       file: electron-app/src/main/__tests__/daemon-ui-token.test.ts
       description: Added by the AL7 review. The GUI window's GET and HEAD of the credentials list, one account and its factors carry the GUI token; its POST, DELETE and PUT, a request of no known method, a longer path segment and another web contents' read do not.
-      status: passing (2026-10-22, electron-app Playwright unit project, daemon-ui-token.test.ts: 8 passed)
+      status: passing (2026-10-22, after merging origin/agents c727f25e12: electron-app Playwright unit project, daemon-ui-token.test.ts: 8 passed)
       falsifying_mutation: An empty =READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES= leaves the reads unsigned; ignoring the method signs the POSTs.
     - test_name: e2e_webui_credentials_page_shows_sign_in_notice_on_401
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
       description: Added by the AL7 review. A browser context that never signed in gets 401 from GET /api/v1/credentials and sees the sign-in notice naming =ah webui --open=, no matrix, no limits badge and no account name.
-      status: pending (to run after merging origin/agents)
+      status: passing (2026-10-22, after merging origin/agents c727f25e12: ./scripts/nix-env.sh -c 'just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts tests/portal/e2e_webui_credentials_page_shows_matrix_and_recovers.spec.ts': 4 passed, 4 skipped — the M13 spec skips itself)
     - test_name: e2e_webui_credentials_page_links_to_account_limits_card
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
       description: The Credentials page shows a limits summary per account, and its link scrolls the dashboard to that account's card. The mock server now holds a credential registry in a temporary directory and serves it through the production provider; the seed adds the accounts with the real ah_credentials::storage. Vacuity guard: without the fragment the target card is below the fold and nothing is marked.
-      status: passing (2026-10-21, ./scripts/nix-env.sh -c 'just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts': 3 passed, with the two AL5 tests)
+      status: passing (2026-10-22, after merging origin/agents c727f25e12: just webui-test over the account limits spec, 4 passed with the two AL5 tests and the sign-in notice test)
     - test_name: e2e_account_removed_from_the_registry_leaves_the_dashboard
       file: crates/ah-rest-server/tests/account_limits_api.rs
       description: Added. A store-only account (window, facts and collector row) is not listed, filtered, served by id (404) or announced over SSE (checked in e2e_account_limits_sse_sees_writes_from_another_process); an account removed from accounts.toml leaves the list while its rows stay in the store, and comes back with them when re-added; a reader without a registry still lists every stored account.
@@ -995,6 +995,7 @@
 *** Outstanding Tasks
     - [ ] Run =just test-rust-package ah-rest-server credentials_api= once this worktree's ah-fs-snapshots daemon runs.
     - [ ] The NEEDS-LIVE step above.
+    - Landing reruns (2026-10-22, after merging origin/agents c727f25e12; cargo nextest inside =scripts/nix-env.sh=, =AH_TEST_RESOURCE_GUARD=1=): =ah-rest-server= =credentials_api= + =account_limits_api= + =data_endpoint_auth= 19 passed; =ah-rest-server --lib= 1309 passed, 1 failed (the executor stack overflow above, not AL7 code); =ah-cli --test credentials_status --test daemon_rest= 25 passed; =ah-credentials= 375 passed, 3 failed (the three known =config_precedence_integration= failures); clippy =-D warnings= on =ah-rest-server= and =ah-credentials= clean; WebUI vitest (app 6739, shared 153), type-check and lint pass; =js-libs/rest-client= 195 passed; Electron =daemon-ui-token.test.ts= 8 passed; =just webui-test= account limits spec 4 passed. PostgreSQL legs not rerun: AL7 changes no store or migration.
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/credentials_provider.rs= =CredentialsProvider=, =InMemoryCredentialsProvider=, =CredentialHealthView=; =dependencies.rs= =DefaultServerDependencies::build=.

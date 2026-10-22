@@ -3,7 +3,11 @@
 Status: RESEARCH — derived empirically from `agy` 1.1.5 on macOS by decoding a
 real installation (44,481 transcript entries across 30 conversations, plus the
 SQLite trajectory stores), and from isolated headless 1.0.15/1.1.10 sessions on
-Linux. Nothing here is taken from vendor documentation; `agy` publishes none.
+Linux. The trajectory stores (`conversations/<id>.db` and the IDE's
+`conversations/<id>.pb`) were re-derived on 2026-10-22 from the protobuf
+descriptors embedded in `agy` 1.3.6 and the Antigravity 2.24.0 language
+server, and checked against the stores on two Macs (structure and counts
+only). Nothing here is taken from vendor documentation; `agy` publishes none.
 Re-run the extraction in
 `PoC/antigravity-spike/` after every `agy` version bump.
 
@@ -26,6 +30,7 @@ Re-run the extraction in
 | `~/.gemini/antigravity-cli/cache/conversation_metadata.json`                            | Conversation-to-workspace metadata                  |
 | `~/.gemini/antigravity-cli/agy[-<AH-session-id>].log`                                   | CLI diagnostics and conversation/project binding    |
 | `~/.gemini/<root>/conversations/<conversation-id>.db`                                   | SQLite trajectory store (authoritative)             |
+| `~/.gemini/<root>/conversations/<conversation-id>.pb`                                   | The IDE's sealed protobuf trajectory (older store)  |
 | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` | Complete transcript mirror (what conversion parses) |
 | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`      | **Lossy** transcript mirror: long fields elided     |
 | `~/.gemini/<root>/presence/<conversation-id>.lock`                                      | `flock`ed while an `agy` owns the conversation      |
@@ -48,12 +53,39 @@ Two layouts occur in practice (observed with `agy` 1.3.6 on macOS, 2026-10):
   that skips symlinks and scans only `antigravity-cli` sees nothing.
 
 Any other `--app_data_dir` value names another root under `~/.gemini`
-(an absolute value is used as is). Agent Harbor's session-file tooling
-searches `antigravity`, `antigravity-cli`, every root given with
-`--agy-data-dir`, and the `--app_data_dir` of every running `agy` that shares
-the caller's Gemini home; directory discovery follows a symlink only when it
-points into one of those roots, and reports each conversation once
-(`specs/Native-Session-Migration.md` R1).
+(an absolute value is used as is).
+
+### Data roots of the Antigravity apps: `antigravity-ide` and `antigravity-backup`
+
+Two more roots occur on macOS (observed on m4, 2026-10, structure only):
+
+- **`antigravity-ide`** is the data root of the _Antigravity IDE_ app
+  (`/Applications/Antigravity IDE.app`, bundle `com.google.antigravity-ide`,
+  VS Code 1.107.0 base). Its extension starts the language server with
+  `--app_data_dir <ideName>` (`extensions/antigravity/dist/extension.js`,
+  `appDataDirectoryName` returns `ideName`; `out/main.js`
+  `getLsArgs.js` does the same), and the IDE's product name is
+  `antigravity-ide`. The _Antigravity_ app 2.24.0
+  (`com.google.antigravity`) writes `antigravity`.
+- **`antigravity-backup`** is where the IDE's _demo mode_ moves the data
+  root: enabling it renames `~/.gemini/<ideName>` to
+  `~/.gemini/antigravity-backup` and starts an empty root (with a
+  `DEMO_MODE.txt`); ending it renames the backup back. A backup left behind
+  is the user's real history.
+
+On m4 all three of `antigravity`, `antigravity-ide` and `antigravity-backup`
+hold the same 22 conversations as `.pb` files: the IDE's and the backup's
+copies are byte-identical, and each copy under `antigravity` is 21 to 39
+bytes longer (the app re-saved them; every copy decrypts, see below). Their
+`brain/<id>/` directories hold only artifacts (images), no transcript.
+
+Agent Harbor's session-file tooling searches `antigravity`,
+`antigravity-cli`, `antigravity-ide`, every root given with `--agy-data-dir`,
+the `--app_data_dir` of every running `agy` that shares the caller's Gemini
+home, and last `antigravity-backup`; directory discovery follows a symlink
+only when it points into one of those roots, and reports each conversation
+once (`specs/Native-Session-Migration.md` R1). Which copy is kept is under
+"Reading a conversation: which source" below.
 
 ### Which transcript is lossy
 
@@ -62,8 +94,37 @@ steps (one line per step). `transcript.jsonl` **elides long fields** and lists
 the elided names in `truncated_fields`; `transcript_full.jsonl` keeps the
 complete content. For one real conversation they were 8.1 MB and 17.7 MB with
 the same 4,003 steps. Conversion and migration therefore read
-`transcript_full.jsonl` and fall back to `transcript.jsonl` only with a
-lossy-input warning (`--require-full` refuses the fallback).
+`transcript_full.jsonl`, then the conversation's trajectory store, and fall
+back to `transcript.jsonl` only when neither exists, with a lossy-input
+warning (`--require-full` refuses the fallback). See "Reading a
+conversation: which source" for why the store outranks the lossy transcript.
+
+What the lossy transcript loses, observed on m4 (2026-10-22, structure and
+counts only) in the one conversation that has `transcript.jsonl` without
+`transcript_full.jsonl`, an `antigravity` conversation written by an older
+`agy` in 2026-05:
+
+- **Long fields are cut.** 55 `content` values end at 4,096 to 4,121
+  characters, with an elision marker appended to the text; no line carries
+  `truncated_fields`, so that release did not list what it cut. The cap was
+  not seen on `thinking` (longest 1,801 characters).
+- **A step is written more than once.** 294 lines hold 241 distinct
+  `step_index` values: 53 steps were appended again as they progressed
+  (`RUNNING`, then `DONE`, 2 `CLEARED`).
+- **The mirror skips a step.** Its store holds 242 steps (0 to 241); the
+  transcript lacks index 4, a `CHECKPOINT`. Each of the three m4
+  conversations with both transcripts lacks the same `CHECKPOINT` in both
+  (158 and 115 lines against 159 and 116 store steps; the third, 2 steps,
+  lacks none).
+
+And what the store loses: 42 of its 242 steps are `CLEARED` (their payloads
+are 159 to about 2,300 bytes, the rest of the content gone). For those steps
+the transcript still holds the content of 20 (tool outputs up to the cap,
+and one 2,048-character prompt), the thinking of one planner step, and the
+calls of 19 planner steps; the store names each of those calls on the step
+that answers it. The transcript was last modified on 2026-05-28 and the
+store on 2026-05-30, so neither file is simply newer and complete: the store
+is the superset of steps, the transcript of cleared content.
 
 The live recorder (`session_watchers/recorder_ingest.rs`) applies the same
 precedence when it picks the file to tail: `transcript_full.jsonl` when its
@@ -163,6 +224,12 @@ have.
 
 ### 1. `conversations/<id>.db` — SQLite + protobuf (authoritative)
 
+Observed in real stores (m4, m3; schema, table names and row counts only):
+every `step_payload` was present and `step_format` was 0; `trajectory_meta`,
+`gen_metadata`, `executor_metadata` and `trajectory_metadata_blob` had rows,
+`parent_references` and `battle_mode_infos` none. One `agy` store on m3 had
+no `steps` rows at all (a conversation that never ran a step).
+
 ```sql
 CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text,
                               trajectory_type integer, source integer,
@@ -181,53 +248,77 @@ CREATE TABLE trajectory_metadata_blob (id text DEFAULT "main", data blob, PRIMAR
 CREATE TABLE battle_mode_infos (idx integer, data blob, PRIMARY KEY (idx));
 ```
 
-Every `blob` column is an **unversioned, undocumented protobuf message** with no
-accompanying `.proto` descriptor. Decoding it structurally (wire format only),
-`step_payload` is:
+Every `blob` column is an **unversioned protobuf message**; no `.proto` is
+published, but both the `agy` 1.3.6 binary and the Antigravity 2.24.0
+language server embed the `FileDescriptorProto`s, from which the field
+numbers below are taken (they agree in both binaries).
+`steps.step_payload` is a `gemini_coder.Step`
+(`third_party/gemini_coder/proto/trajectory.proto`):
 
 ```
-Step {
-  1: varint  step_type          // mirrors the steps.step_type column
-  4: varint  status             // mirrors the steps.status column
-  5: message StepMetadata       // byte-identical to the steps.metadata column
-  30: message TaskDetails       // present only on task-bearing steps
+gemini_coder.Step {
+  1:   enum CortexStepType   type        // mirrors steps.step_type
+  4:   enum CortexStepStatus status      // mirrors steps.status
+  5:   CortexStepMetadata    metadata    // byte-identical to steps.metadata
+  31:  CortexErrorDetails    error
+  148: TaskDetails           task_details
+  oneof step {                          // one member per step type
+    19: CortexStepUserInput user_input            20: CortexStepPlannerResponse planner_response
+    14: CortexStepViewFile view_file              15: CortexStepListDirectory list_directory
+    10: CortexStepCodeAction code_action          13: CortexStepGrepSearch grep_search
+    28: CortexStepRunCommand run_command          34: CortexStepFind find
+    37: CortexStepCommandStatus command_status    40: CortexStepReadUrlContent read_url_content
+    42: CortexStepSearchWeb search_web            47: CortexStepMcpTool mcp_tool
+    24: CortexStepErrorMessage error_message      30: CortexStepCheckpoint checkpoint
+    103: CortexStepEphemeralMessage ephemeral_message
+    111: CortexStepConversationHistory conversation_history
+    112: CortexStepKnowledgeArtifacts knowledge_artifacts
+    113: CortexStepSendCommandInput send_command_input
+    114: CortexStepSystemMessage system_message   140: CortexStepGeneric generic
+    143: CortexStepInvokeSubagent invoke_subagent 154: CortexStepAskQuestion ask_question
+    95: CortexStepCodeAcknowledgement code_acknowledgement   …about 90 more
+  }
 }
 
-StepMetadata {
-  1:  message Timestamp { 1: seconds, 2: nanos }   // created_at
-  3:  varint  status
-  8:  message Timestamp                            // completed_at
-  9:  message GenerationInfo { 1,2,3,6,10: varint; 8: {1:key,2:value}; 11: string request_id }
-  12: string  step_uuid
-  20: message TrajectoryRef { 1: trajectory_id, 2: varint, 3: varint, 4: cascade_id }
-  26: message StatusHistory { repeated 1: { 1: status, 2: Timestamp } }
-  28: message { 2: GenerationInfo }
-  32: message Timestamp
+exa.cortex_pb.CortexStepMetadata {
+  1: Timestamp created_at    3: enum CortexStepSource source
+  4: ChatToolCall tool_call  // the call this step answers
+  8: Timestamp completed_at  …
 }
 
-TaskDetails {
-  4:  string title             // conversation title
-  9:  varint
-  12: varint
-  15: string transcript_uri    // file:// URI of the transcript.jsonl mirror
-  19: string user_request      // the originating prompt
+exa.codeium_common_pb.ChatToolCall { 1: id  2: name  3: arguments_json }
+exa.cortex_pb.CortexStepPlannerResponse {
+  1: response  3: thinking  7: repeated ChatToolCall tool_calls  8: modified_response …
 }
+exa.cortex_pb.CortexStepUserInput { 1: query  2: user_response  3: repeated TextOrScopeItem items … }
 ```
 
-Field 15 of `TaskDetails` is how the mirror below was located: `agy` itself
-records the transcript path in the trajectory.
+An earlier revision of this section, derived from the wire format alone,
+named field 30 `TaskDetails`; the descriptor says field 30 is the
+`checkpoint` member of the oneof and `task_details` is field 148.
 
-**Agent Harbor does not parse the step payloads in this store.** The schema
-carries no version tag, so any `agy` release may silently renumber fields; and
-writing valid protobuf steps (needed for session forking) would require
-reproducing `GenerationInfo` and `StatusHistory` invariants we cannot verify.
-The transcript mirrors below are a supported, stable-enough surface and are
-what the watcher and writer target. Passing the `.db` itself to
-`ah session-file` resolves to the conversation's transcript; a SQLite file is
-never parsed as JSONL.
+`CortexStepType` numbers are not the oneof's field numbers (`FIND` is type
+25 but member 34). The renderer maps the type by its enum name with the
+`CORTEX_STEP_TYPE_` prefix dropped, which is exactly the transcript's `type`
+string. `CortexStepSource` is `MODEL` 2, `USER_IMPLICIT` 3, `USER_EXPLICIT`
+4, `SYSTEM` 5; `CortexStepStatus` adds `CLEARED` 5, `GENERATING` 8,
+`WAITING` 9, `QUEUED` 11 and `INTERRUPTED` 12 to the values below.
 
-Two values are read from the store, because the transcripts do not carry
-them (`specs/Native-Session-Migration.md` R3, R4;
+Two properties of the store matter for conversion, and the transcript has
+neither:
+
+- **Calls have IDs.** `tool_calls[].id` on the planner step, and the same ID
+  in `metadata.tool_call` of the step that answers it. In the `agy` stores on
+  m4 185 of 205 tool steps carry an ID a planner step announced; the other
+  20 answer a planner step whose payload is gone (20 planner rows decode
+  with no `planner_response` member), and name their call only in their own
+  `metadata.tool_call`.
+- **Every step names its source.** A tool step with `source`
+  `USER_EXPLICIT` and no `tool_call` is an action the user ran in the IDE (an
+  edit, a terminal command), not the answer to a model call.
+
+Three values are read from the store besides the steps, because the
+transcripts do not carry them (`specs/Native-Session-Migration.md` R3, R4;
 `crates/ah-agents/src/agy_session/metadata.rs`):
 
 - the conversation ID, from the `trajectory_meta.cascade_id` column (equal to
@@ -240,7 +331,207 @@ CortexWorkspaceMetadata workspaces` (its field 1 is
 workspace_uris`. Both hold percent-encoded `file://` URIs; a
   single-workspace conversation records the same URI in both. The message is
   decoded with `prost` against only these fields, so other fields are
-  skipped, and a blob that does not decode is reported, not guessed at.
+  skipped, and a blob that does not decode is reported, not guessed at;
+- each step's status (`steps.status`), for the live-state rules below.
+
+### 1b. `conversations/<id>.pb` — the IDE's sealed trajectory
+
+The Antigravity IDE (and the app before it moved to SQLite) keeps a
+conversation as one file, `<root>/conversations/<id>.pb`. Its byte entropy
+is about 8 bits/byte because it is encrypted, not compressed. How the
+language server reads it was established from the 2.24.0 binary
+(`Antigravity.app/Contents/Resources/bin/language_server`, a stripped Go
+binary whose function table, `__lrodata_gopcln`, still names every
+function):
+
+- `trajectorystore.(*ProtoStore)` stores trajectories through
+  `proto_saver.(*DiskSaver[…Trajectory])`. Its `Save` and `loadUnlocked` are
+  the only callers of `crypto/aes.NewCipher` and `crypto/cipher.NewGCM` in
+  the jetski packages: the file is **AES-256-GCM**, laid out as a 12-byte
+  nonce, then the ciphertext and its 16-byte tag, with no associated data
+  (`cipher.AEAD.Open(nil, data[:NonceSize()], data[NonceSize():], nil)`);
+- the key is passed by `language_server.setUpTrajectorySaver` (and
+  `setUpImplicitTrajectorySaver`, `jetbox_summaries_store.New`) to
+  `proto_saver.WithEncryptionKey`: a 32-byte constant copied out of the
+  binary's read-only data. It is the same in every build checked, involves no
+  Keychain item, per-user secret or prompt, and decrypts every `.pb` on m4,
+  including the copies written by the older IDE build;
+- the plaintext is an uncompressed `gemini_coder.Trajectory`:
+
+```
+gemini_coder.Trajectory {
+  1: string trajectory_id      6: string cascade_id   // the conversation ID
+  2: repeated Step steps       // the same gemini_coder.Step as step_payload
+  3: repeated CortexStepGeneratorMetadata generator_metadata
+  4: enum CortexTrajectoryType trajectory_type
+  5: repeated CortexTrajectoryReference parent_references
+  7: CortexTrajectoryMetadata metadata   // the workspaces, as above
+  8: enum CortexTrajectorySource source
+  9: repeated ExecutorMetadata executor_metadatas
+}
+```
+
+Reading a `.pb` therefore needs no user interaction: Agent Harbor decrypts it
+in memory with the same key and decodes the steps with the same `Step`
+decoder as the database (`crates/ah-agents/src/agy_session/trajectory.rs`).
+
+**Why the key is compiled into Agent Harbor** rather than read from the
+installed language server at run time (decided in the FSA2m review,
+2026-10-22):
+
+- It protects nothing of the user's. It is one vendor constant shipped
+  identically to every installation, so it is an obfuscation of the file
+  format, not a credential; the files are the user's own conversations on
+  the user's own machine, read for interoperability (conversion to AHR).
+- Reading it at run time would need the Antigravity app installed on the host
+  that reads the store. The stores outlive the app: the demo-mode backup and
+  the data roots stay after it is removed, and the fleet archive reads
+  exactly such left-behind history. Finding the key would also mean locating
+  the app on each OS and picking 32 bytes out of a stripped ~150 MB Go
+  binary's read-only data (by disassembling `setUpTrajectorySaver` or by
+  trial decryption), a heuristic far more fragile than the constant.
+- A release that changes the key is noticed either way: every `.pb` becomes a
+  `store:undecryptable` parse failure in `ah session-file audit`, and the
+  constant is re-extracted as described above.
+
+The constant lives in one place, `PB_ENCRYPTION_KEY` in `trajectory.rs`.
+Tests seal synthetic trajectories (invented steps and IDs) with it, so they
+exercise the real decryption path; no real `.pb` is ever copied into a
+fixture.
+A `.pb` that does not authenticate under the key (another release, or not a
+trajectory) is a reported parse failure (`store:undecryptable`), never
+skipped silently.
+
+Step types seen in the 22 IDE trajectories on m4 (counts only):
+`PLANNER_RESPONSE` 2,938, `EPHEMERAL_MESSAGE` 2,048, `VIEW_FILE` 890,
+`CODE_ACTION` 863, `RUN_COMMAND` 514, `COMMAND_STATUS` 327, `USER_INPUT` 282,
+`ERROR_MESSAGE` 180, `CHECKPOINT` 165, `CONVERSATION_HISTORY` 151,
+`CODE_ACKNOWLEDGEMENT` 117, `GREP_SEARCH` 84, `LIST_DIRECTORY` 61, `FIND` 29,
+`SEND_COMMAND_INPUT` 25, `SEARCH_WEB` 17, `READ_RESOURCE` 13,
+`READ_URL_CONTENT` 10, `VIEW_CODE_ITEM` 10, `MQUERY` 9,
+`KNOWLEDGE_ARTIFACTS` 1. 516 planner steps and some tool steps decode with
+an empty payload (their content was cleared); the tool steps still name
+their call.
+
+### Reading a conversation: which source
+
+A conversation can be held by a transcript, a `.db`, a `.pb`, or several of
+them, and in several data roots. Agent Harbor reads one copy, the most
+complete, by one rule that the resolver (`ah session-file convert|inspect`,
+`ah session migrate`) and directory discovery (`ah session-file list`,
+`convert`, `audit`) share: `AgyCopyCompleteness` and `AgyCopyRank` in
+`crates/ah-agents/src/agy_session/source.rs`
+(`keep_one_copy_per_agy_conversation` in `crates/ah-cli/src/session_file_cmd.rs`
+applies it across roots).
+
+1. **`transcript_full.jsonl`.** Nothing is elided, and it keeps the content
+   of steps the store later cleared, so it holds everything the
+   conversation shows; it lacks only the call IDs and the `CHECKPOINT` steps
+   the mirror skips (which convert to no event). It is what the live
+   recorder tails and what forks write. Its database is consulted for one
+   thing only: the call of a result step that no pending call answers
+   (below).
+2. **The store**: `conversations/<id>.db`, else `conversations/<id>.pb`.
+   Every step, complete, with the call IDs and sub-agent links the
+   transcripts lack, except the steps `agy` cleared (above). Each step is
+   rendered as the transcript record the mirror would hold for it
+   (`step_index`, `source`, `type`, `status`, `created_at`, `content`,
+   `thinking`, `tool_calls`), plus `tool_calls[].id`, `tool_call` (the call
+   the step answers), `error`, `subagent_conversations` and `record_origin`
+   (`conversation-database` or `conversation-protobuf`). One parser, the
+   transcript's, converts both, and a store record's raw form in the AHR is
+   that rendering. `content` is the step's text: the prompt, the response, a
+   file's content with its URI, a command line with its output and exit
+   code, a search's raw output, and so on. A step type without a decoder
+   keeps its `type` and gets no `content`.
+3. **The lossy `transcript.jsonl`**, only when neither of the above exists
+   (reported as a lossy input; `--require-full` refuses it).
+4. **A store file too short to hold a trajectory** (under SQLite's 100-byte
+   header, or a `.pb` shorter than its nonce and tag), only when nothing
+   else exists. Size is all that is checked: discovery ranks every copy and
+   must not open each one.
+
+Neither the store nor the lossy transcript is a superset of the other, so
+the store is never read alone when that transcript sits beside it: the
+reader merges them step by step (`crates/ah-agents/src/agy_session/overlay.rs`,
+used by the converter and by the audit's structure scan alike). The
+transcript is folded to one record per `step_index` (a field a later line
+leaves blank keeps its earlier value). For each store step of the same
+`type`, a text field the store lacks (`content`, `thinking`, `error`) is
+taken from the transcript; a cleared planner step gets back the
+`tool_calls` that no later store step names in its own `tool_call`, so a
+call is never announced twice. The record then carries
+`transcript_fill: {"file": "transcript.jsonl", "fields": [...]}`, and
+`truncated_fields` names the filled fields the transcript elided. A step
+whose type differs between the two is left alone. In a complete read, a
+transcript step the store does not hold is added with `record_origin`
+`transcript`, which covers a store that lags its mirror. A store that cannot
+be read at all (a `.db` that does not open) is replaced by the transcript
+beside it in a complete read, and the store's failure is counted as a
+skipped record; without a transcript it ends the read with an error, as
+before. Reading the store therefore keeps everything the lossy transcript
+held, and the provenance is at least as good: the workspace and
+conversation ID still come from the store's metadata, step times from the
+store, and the store adds the call IDs and sub-agent links.
+
+On m4 this moved the one conversation above from the lossy transcript to its
+`.db`: `lossy inputs` in the audit went from 1 to 0.
+
+**Across roots** the copy with the smallest rank is read: the most complete
+first, then one outside `antigravity-backup`, then the most recently
+modified. `ah session-file audit` counts the others as `duplicate-copy`. A
+bare conversation ID that matches two distinct transcripts tying on the
+first two keys is refused as ambiguous rather than picked. A path reference
+(a transcript, `brain/<id>/` or a store) resolves in its own data root first,
+and a more complete copy in another root replaces it; a named store is never
+swapped for another store. The merge reads the transcript in the store's own
+data root: the demo-mode backup is a renamed copy of a whole root, so its
+stores and transcripts move together.
+
+### Steps that convert to no event
+
+Each is a documented skip; `ah session-file audit` reports it with
+`reason=<name>` (`AntiGravityNoEventReason`):
+
+| Step                                                                       | Reason                      | Why                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CONVERSATION_HISTORY`                                                     | `prior-conversation-digest` | The digest of _other_, earlier conversations `agy` injects as context. The transcript mirror writes it with no `content` at all; carrying the store's text would make this session match the other sessions' text in the index. |
+| `EPHEMERAL_MESSAGE`, `KNOWLEDGE_ARTIFACTS`, `DIRECTORY_RULES`              | `injected-context`          | Context the harness injects for one model call (reminders, knowledge items, rule files), not a turn.                                                                                                                            |
+| `PLANNER_RESPONSE`, `USER_INPUT`, `ASK_QUESTION` with no text and no calls | `empty-step`                | A step whose content was cleared (`status` `CLEARED`) or never generated. It used to convert to `Unknown`, and the result of the call it had made was orphaned.                                                                 |
+| `CODE_ACKNOWLEDGEMENT` without feedback                                    | `code-acknowledgement`      | The user accepted or rejected an edit in the IDE; the decision has no text. Written feedback converts to a user message.                                                                                                        |
+
+`SYSTEM_MESSAGE`, `CHECKPOINT` and `ERROR_MESSAGE` also convert to no event;
+their decision is FSA2's class 10 and they carry no reason name yet. In a
+store, an `ERROR_MESSAGE` whose `metadata.tool_call` names a call is that
+call's failed result.
+
+### Pairing calls with their results
+
+- **Transcript.** No IDs: a result step answers the oldest pending call of
+  the latest planner step, and both carry `agy:<planner step>:<ordinal>`. A
+  call an earlier planner step left pending (a background command left
+  running, a cancelled call) never takes a later step's result, including
+  one that follows a cleared planner step.
+- **Store.** The call IDs are used as they are. A tool step whose call no
+  planner step announced (the planner step was cleared) first yields that
+  call from its own `metadata.tool_call`.
+- **A transcript result with no pending call** is looked up in the
+  conversation database next to the transcript (`steps.idx` equals
+  `step_index`): the call recorded on that step yields the call
+  (`agy:<step>:0:recorded`) before the result. This is the M9 orphan shape:
+  on m4 one `GREP_SEARCH` followed a `CLEARED` planner step with no
+  `content`, `thinking` or `tool_calls`. Without a database the result is
+  kept as a result without its call (R2 of Native-Session-Migration.md).
+- **A tool step the user ran** (`source` `USER_EXPLICIT`, no call) converts
+  to an execution of its own, named after the step type (`run_command`,
+  `code_action`), with `args` `{"initiated_by": "user"}`. On m4 every one
+  of the 166 IDE tool steps without a call was of this kind.
+- **`INVOKE_SUBAGENT`** is the result of the `invoke_subagent` call. From a
+  store it also names the conversations the dispatch started
+  (`results[].conversation_id`, `conversation_id`): the result's text ends
+  with `Sub-agent conversation: <id>` lines and the record carries
+  `subagent_conversations`, so the child is findable from the parent. The
+  child conversation is a conversation of its own and is imported on its own.
 
 ### 2. `brain/<id>/.system_generated/logs/transcript_full.jsonl` and `transcript.jsonl` (what AH parses)
 
@@ -312,7 +603,12 @@ Two properties matter for the adapter:
   call order. The ownership-pinned watcher synthesizes
   `agy:<step_index>:<call-ordinal>` within that session file, and each REST/VM
   projector scopes its correlation state to the file rather than treating this
-  synthetic value as a globally unique native id.
+  synthetic value as a globally unique native id. The value holds no tool
+  name: a result whose call the projector has not seen keeps the whole ID
+  as its execution ID and names its tool `unknown`. Until FSA2 round C2 the
+  REST projection split such an ID at its first `:`, a rule meant for an
+  OpenCode `<tool>:<callID>` that no reader writes any more, and named the
+  tool `agy`.
 
 Observed tool names: `view_file` (2,516), `run_command` (2,112),
 `grep_search` (1,532), `manage_task` (469), `schedule` (453),
@@ -501,17 +797,28 @@ confined to one module and gated on a tested-version allowlist.
 
 ## Open questions
 
-- The protobuf field numbering above is derived from wire-format inspection of
-  one `agy` version. It is sufficient to _locate_ the transcript mirror but is
-  not a stable parsing contract; treat any direct `.db` consumption as
-  unsupported until Google publishes a descriptor.
+- The protobuf field numbers above come from the descriptors embedded in
+  `agy` 1.3.6 and the Antigravity 2.24.0 language server. The schema carries
+  no version tag, so a later release may renumber fields; re-extract the
+  descriptors after a version bump (`FileDescriptorProto`s named
+  `third_party/gemini_coder/proto/trajectory.proto` and
+  `third_party/jetski/cortex_pb/cortex.proto` in the binary) and compare.
+- The `.pb` key is a constant of the language server. A release that changes
+  it makes every `.pb` a `store:undecryptable` parse failure in the audit,
+  which is how the change would be noticed.
 - `has_subtrajectory` / `parent_references` model sub-agent trajectories. The
   transcript mirror flattens them into `INVOKE_SUBAGENT` entries, so AH sees the
-  dispatch but not the sub-agent's own steps.
+  dispatch but not the sub-agent's own steps; a store's dispatch names the
+  child conversation.
 - `AgentLaunchConfig::to_cli_args` passes an AntiGravity fork as
   `--resume <transcript path>`. The 1.3.6 binary documents only
   `--conversation <ID>` and `--continue` for resuming, so that spelling is not
   known to work with a real `agy`.
-- `truncated_fields` marks content elided in `transcript.jsonl`. A session
-  converted or forked from it is lossy; prefer `transcript_full.jsonl`, which
-  carries the same steps without elision.
+- `truncated_fields` marks content elided in `transcript.jsonl`, but the
+  older release observed on m4 cut content without writing it. A session
+  converted or forked from that file alone is lossy; `transcript_full.jsonl`
+  carries the same steps without elision, and the store carries them
+  complete except for the steps it cleared, which the reader fills from the
+  transcript. Whether a current `agy` still clears store steps that
+  `transcript_full.jsonl` keeps, and whether a live store ever lags its
+  mirror by more than one step, has not been measured.

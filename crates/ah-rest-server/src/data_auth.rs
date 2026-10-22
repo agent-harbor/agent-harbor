@@ -123,8 +123,51 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         .find_map(|(prefix, sources)| under(prefix).then_some(*sources))
 }
 
+/// The prefix of the routes only a human UI may call (SDS6): step-up and the
+/// data-source audit view. They serve no content, but they raise or reveal
+/// what a principal may read, so a session token or an unauthenticated
+/// caller never reaches them.
+pub const STEP_UP_PATH: &str = "/api/v1/auth/step-up";
+/// The data-source audit view (`ah audit data-sources`, the WebUI).
+pub const DATA_SOURCE_AUDIT_PATH: &str = "/api/v1/audit/data-sources";
+
+/// Whether `path` is a route only a human UI credential may call.
+pub fn is_human_ui_route(path: &str) -> bool {
+    [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH].iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// A UI credential's identity: the SHA-256 digest of its secret, which is the
+/// key [`UiAuth`] already stores it under. It names one GUI token or one WebUI
+/// session, so a step-up grant can be bound to exactly the credential that
+/// earned it. The digest cannot be turned back into the secret.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UiCredentialId([u8; 32]);
+
+impl UiCredentialId {
+    /// From a digest (tests and the credential store).
+    pub fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
+    /// The first 8 bytes in hex: enough to tell credentials apart in an audit
+    /// record or a log line.
+    pub fn short(&self) -> String {
+        hex::encode(&self.0[..8])
+    }
+}
+
+impl std::fmt::Debug for UiCredentialId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UiCredentialId({})", self.short())
+    }
+}
+
 /// Who a data-endpoint request was authenticated as. Inserted into the
-/// request's extensions for the handlers (and SDS6's audit and budgets).
+/// request's extensions for the handlers, which charge budgets and write
+/// audit records against it (`crate::data_access`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataPrincipal {
     /// An agent session holding a capability token.
@@ -132,8 +175,9 @@ pub enum DataPrincipal {
         session_id: String,
         sources: Vec<String>,
     },
-    /// The user, through the Electron GUI or a signed-in WebUI.
-    HumanUi,
+    /// The user, through the Electron GUI or a signed-in WebUI, holding the
+    /// UI credential `credential`.
+    HumanUi { credential: UiCredentialId },
     /// A REST client with a credential the tenant middleware validated.
     RestCredential,
 }
@@ -249,14 +293,19 @@ impl UiAuth {
 
     /// Whether `secret` is a live WebUI session or GUI token.
     pub fn authenticate(&self, secret: &str) -> bool {
-        let Ok(mut secrets) = self.lock() else {
-            return false;
-        };
+        self.authenticate_credential(secret).is_some()
+    }
+
+    /// The identity of `secret` when it is a live WebUI session or GUI token.
+    pub fn authenticate_credential(&self, secret: &str) -> Option<UiCredentialId> {
+        let mut secrets = self.lock().ok()?;
         let now = Instant::now();
         purge_expired(&mut secrets, now);
+        let digest = digest(secret);
         secrets
-            .get(&digest(secret))
+            .get(&digest)
             .is_some_and(|entry| entry.kind == SecretKind::UiSession)
+            .then_some(UiCredentialId(digest))
     }
 
     fn insert(&self, kind: SecretKind, ttl: Duration) -> Result<String, ServerError> {
@@ -443,15 +492,7 @@ async fn resolve_single_user_data_principal(
         Presented::SessionToken(token) => {
             authorize_session_token(state, token, required).await.map(|p| (p, true))
         }
-        Presented::UiToken(token) => {
-            if state.ui_auth.authenticate(token) {
-                Ok((DataPrincipal::HumanUi, true))
-            } else {
-                Err(ServerError::DataAuthRequired(
-                    "the UI token is invalid or expired".to_string(),
-                ))
-            }
-        }
+        Presented::UiToken(token) => ui_token_principal(state, token).map(|p| (p, true)),
         Presented::SdkToken(_) => Err(ServerError::Forbidden(
             "an SDK token is not a data credential; data endpoints need a session capability \
              token"
@@ -474,28 +515,93 @@ async fn resolve_single_user_data_principal(
             "unsupported Authorization scheme for a data endpoint".to_string(),
         )),
         Presented::None => match ui_session_cookie(headers) {
-            Some(_) if !cookie_request_is_same_origin(headers) => {
-                Err(ServerError::DataAuthRequired(
-                    "the WebUI session cookie is accepted only on the WebUI's own requests"
-                        .to_string(),
-                ))
+            Some(secret) => {
+                // Data endpoints only read: the cookie works for GET and HEAD.
+                if !matches!(*method, Method::GET | Method::HEAD) {
+                    return Err(ServerError::DataAuthRequired(
+                        "the WebUI session cookie reads data endpoints only with GET".to_string(),
+                    ));
+                }
+                ui_cookie_principal(state, headers, method, secret).map(|p| (p, true))
             }
-            Some(secret)
-                if matches!(*method, Method::GET | Method::HEAD)
-                    && state.ui_auth.authenticate(secret) =>
-            {
-                Ok((DataPrincipal::HumanUi, true))
-            }
-            Some(_) => Err(ServerError::DataAuthRequired(
-                "the WebUI session is invalid or expired; sign in again with `ah webui --open`"
-                    .to_string(),
-            )),
             None => Err(ServerError::DataAuthRequired(
                 "data endpoints require a session capability token or a signed-in UI; run \
                  `ah webui --open` to sign in"
                     .to_string(),
             )),
         },
+    }
+}
+
+fn ui_token_principal(state: &AppState, token: &str) -> Result<DataPrincipal, ServerError> {
+    state
+        .ui_auth
+        .authenticate_credential(token)
+        .map(|credential| DataPrincipal::HumanUi { credential })
+        .ok_or_else(|| {
+            ServerError::DataAuthRequired("the UI token is invalid or expired".to_string())
+        })
+}
+
+/// The principal of a request authenticated by the WebUI's cookie.
+///
+/// The cookie is refused on a fetch another site initiated
+/// ([`cookie_request_is_same_origin`]). A request that changes state (a
+/// step-up, enrolling a factor) must in addition *prove* it is the WebUI's own:
+/// `Sec-Fetch-Site: same-origin` is required, not merely tolerated when
+/// absent, so a cross-site form post from a browser without Fetch Metadata
+/// cannot ride the cookie either.
+fn ui_cookie_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    secret: &str,
+) -> Result<DataPrincipal, ServerError> {
+    if !cookie_request_is_same_origin(headers) {
+        return Err(ServerError::DataAuthRequired(
+            "the WebUI session cookie is accepted only on the WebUI's own requests".to_string(),
+        ));
+    }
+    let safe_method = matches!(*method, Method::GET | Method::HEAD);
+    let proven_same_origin = matches!(
+        headers.get("sec-fetch-site").map(|value| value.to_str()),
+        Some(Ok("same-origin"))
+    );
+    if !safe_method && !proven_same_origin {
+        return Err(ServerError::DataAuthRequired(
+            "a WebUI request that changes state must come from the WebUI's own page".to_string(),
+        ));
+    }
+    state
+        .ui_auth
+        .authenticate_credential(secret)
+        .map(|credential| DataPrincipal::HumanUi { credential })
+        .ok_or_else(|| {
+            ServerError::DataAuthRequired(
+                "the WebUI session is invalid or expired; sign in again with `ah webui --open`"
+                    .to_string(),
+            )
+        })
+}
+
+/// Resolve the principal of a request to a human-UI-only route
+/// ([`is_human_ui_route`]): a GUI token, or the WebUI's cookie.
+fn resolve_human_ui_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Result<DataPrincipal, ServerError> {
+    match presented_credential(headers) {
+        Presented::UiToken(token) => ui_token_principal(state, token),
+        Presented::None => match ui_session_cookie(headers) {
+            Some(secret) => ui_cookie_principal(state, headers, method, secret),
+            None => Err(ServerError::DataAuthRequired(
+                "this route requires a signed-in UI; run `ah webui --open` to sign in".to_string(),
+            )),
+        },
+        _ => Err(ServerError::DataAuthRequired(
+            "this route accepts only a signed-in UI (AhUiToken or the WebUI session)".to_string(),
+        )),
     }
 }
 
@@ -519,6 +625,9 @@ pub async fn data_endpoint_auth_middleware(
                 "a session capability token is accepted only on data endpoints".to_string(),
             )
             .into_response();
+        }
+        if is_human_ui_route(&path) {
+            return authorize_human_ui_route(&state, req, next, &path).await;
         }
         return next.run(req).await;
     };
@@ -554,21 +663,7 @@ pub async fn data_endpoint_auth_middleware(
                 "authenticated a data-endpoint request"
             );
             if authenticated_here {
-                let owner = matches!(principal, DataPrincipal::HumanUi);
-                req.extensions_mut().insert(TenantContext::default());
-                req.extensions_mut().insert(TeamContext::new(TenantContext::default(), None));
-                req.extensions_mut().insert(RequestPrincipal::default());
-                // The cooperative `X-User-Id` attribution, as the tenant
-                // middleware's single-user path carries it: the credentials
-                // reads scope their in-memory test provider by it
-                // (Credential-Automation M12), and it is never a credential.
-                let user_id = crate::middleware::tenant::extract_user_id_header(req.headers());
-                req.extensions_mut().insert(AuthenticatedTenantPrincipal {
-                    user_id,
-                    // The human UI acts as the deployment owner, like every
-                    // single-user caller; an agent session gets no org role.
-                    role: owner.then(|| "owner".to_string()),
-                });
+                insert_single_user_context(&mut req, &principal);
             }
             req.extensions_mut().insert(principal);
             next.run(req).await
@@ -593,10 +688,73 @@ pub async fn data_endpoint_auth_middleware(
     }
 }
 
+/// Insert the tenant-zero context for a principal this layer authenticated,
+/// so the tenant middleware's unauthenticated fallback is never what admits
+/// the request.
+///
+/// The principal's `user_id` is the cooperative `X-User-Id` attribution, as
+/// the tenant middleware's single-user path carries it: the credentials reads
+/// (Account-Limits-Dashboard AL7) keep the Credential-Automation M12 owner
+/// scoping, which is by that id. It is a hint, never a credential.
+fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
+    let owner = matches!(principal, DataPrincipal::HumanUi { .. });
+    let user_id = crate::middleware::tenant::extract_user_id_header(req.headers());
+    req.extensions_mut().insert(TenantContext::default());
+    req.extensions_mut().insert(TeamContext::new(TenantContext::default(), None));
+    req.extensions_mut().insert(RequestPrincipal::default());
+    req.extensions_mut().insert(AuthenticatedTenantPrincipal {
+        user_id,
+        // The human UI acts as the deployment owner, like every single-user
+        // caller; an agent session gets no org role.
+        role: owner.then(|| "owner".to_string()),
+    });
+}
+
+/// Admit a request to a human-UI-only route ([`is_human_ui_route`]) only with
+/// a UI credential, and hand the handler its [`DataPrincipal`].
+async fn authorize_human_ui_route(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        Err(ServerError::DataAuthRequired(
+            "step-up and the data-source audit exist only on a single-user daemon".to_string(),
+        ))
+    } else {
+        resolve_human_ui_principal(state, req.headers(), req.method())
+    };
+    match resolved {
+        Ok(principal) => {
+            insert_single_user_context(&mut req, &principal);
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "human_ui_route_refused",
+                path = %path,
+                reason = %error,
+                "refused a request to a human-UI-only route"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhUiToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
 fn principal_label(principal: &DataPrincipal) -> &'static str {
     match principal {
         DataPrincipal::AgentSession { .. } => "agent-session",
-        DataPrincipal::HumanUi => "human-ui",
+        DataPrincipal::HumanUi { .. } => "human-ui",
         DataPrincipal::RestCredential => "rest-credential",
     }
 }

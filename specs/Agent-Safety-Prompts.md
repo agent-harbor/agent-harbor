@@ -132,15 +132,212 @@ protocol.
 
 The first policy covers removal: `rm`, `rmdir`, `unlink`, `find … -delete`,
 `find … -exec rm`, `git clean` with `-x`/`-d` outside the workspace, `shred`,
-and `mv` whose destination would replace a critical path. Paths are judged
+and `mv` — whose **destination** would replace a critical path, and whose
+**source** is one. A `git clean` carrying `-n`/`--dry-run` is **not** in the
+class at all: it prints what it would remove and removes nothing, so asking
+about it buys nothing and refusing it refuses the one spelling a careful
+session uses to look before it leaps. Paths are judged
 after resolution: absolute paths, `..`, symlinks (`realpath` of the parent,
 not of the link itself), bind and mount points, and `--no-preserve-root`.
 One class of operand resolves differently, and must: a path the tool
-**follows** rather than removes — a `find -L`/`-H` start point, the directory
-`git -C` or `--work-tree` chdirs into — resolves through its final component
-as well, because the removal then happens on the far side of the link. Judging
-those by the link itself is a fail-open: `find -L link-to-root -delete` walks
-`/` while the operand sits inside the workspace.
+**follows** rather than removes — a `find -L`/`-H`/`-follow` start point, the
+directory `git -C` or `--work-tree` chdirs into — resolves through its final
+component as well, because the removal then happens on the far side of the
+link. Judging those by the link itself is a fail-open:
+`find -L link-to-root -delete` walks `/` while the operand sits inside the
+workspace. `-follow` belongs in that list on the tools' own authority, not as
+a precaution: GNU findutils 4.10.0, macOS `/usr/bin/find` and bfs 4.1.1 all
+dereference **every** start point when `-follow` appears anywhere in the
+expression, including start points written before it, and bfs documents it as
+"same as `-L`" (measured 2026-10-21).
+
+#### Which name the class is keyed on
+
+The class is a **name** test over two names, and the order is the safety
+argument: **the image is asked about everything it could be before `argv[0]`
+is asked about anything.**
+
+1. **the basename of the image the exec names.** Whichever of the two things
+   it names decides, and nothing below can soften it:
+   - a tool the class knows — so `exec -a ls /bin/rm -rf /`, a lie told in
+     `argv[0]`, is still an `rm`;
+   - a **wrapper** (below). Asking this _after_ `argv[0]`
+     was itself a way out of the veto:
+     `exec -a shred /usr/bin/env git --work-tree=<home> clean -xdf` made the
+     `argv[0]` key fire on `shred`, so the wrapper chain was never walked,
+     the `--work-tree` was never seen, and the command was **allowed**.
+2. **the basename of `argv[0]`**, consulted only when the image named
+   neither.
+   A multi-call binary is dispatched by the name it was invoked under, and
+   **this is how every `find` the agent runs reaches the veto**: Claude Code's
+   Bash tool does not run the host's `find`. Its shell snapshot shadows `find`
+   with a function that execs the Claude Code binary itself with `ARGV0=bfs`,
+   so the image is `.claude-wrapped` and the only word that says "this is a
+   `find`" is `argv[0]`. Keyed on the image alone, no `ExecCheckRequest` was
+   sent for any `find` the agent ran — including `find <dir> -delete`, the
+   first shape this section names — and there was no second exec to fall back
+   on, because `bfs` implements `-delete` in-process. The measurement, with
+   the Claude Code version, is in
+   [Claude-Code-Safety-Prompts.md](3rd-Party-Agents/Claude-Code-Safety-Prompts.md)
+   § "The `find` the agent actually runs".
+
+Because the image is asked about both possibilities first, `argv[0]` can only
+ever **add** a command to the class, never remove one — it is not a way out
+of the veto. The cost is the mirror case: an exec of something else under
+`argv[0] = "rm"` is judged as an `rm`. That is the fail-closed direction.
+
+**The wrapper chain**, reached from either name, is for a command that execs
+another command named in its own argv: `env`, `nice`, `ionice`, `stdbuf`,
+`timeout`, `xargs`, `sudo`, `doas`, `setsid`, `nohup`. The class is then
+decided by the **wrapped** command and the operands judged are the wrapped
+command's, so `env rm -rf /` is an `rm` of `/` and
+`find X -exec env rm -rf {} \;` is a `find … -exec rm`.
+
+`--` ends **option** parsing and nothing else — it does not end the wrapper's
+own positional rules. Measured on 2026-10-22 against GNU coreutils 9.10 and
+macOS `/usr/bin/env`: `env -- A=1 cmd` still reads the assignment and
+`timeout -- 60 cmd` still reads the duration, so reading `--` as "the command
+is the next word" left `env -- A=1 rm -rf /` and `timeout -- 60 rm -rf /`
+classified as nothing at all.
+
+A wrapper whose options cannot be read is **refused**, not ignored:
+`env -S 'rm -rf /'` and `sudo -i` hide the command inside one word, and
+"unknown" on this path means denied. The cost is stated rather than implied:
+`env -S 'echo hi'` and `sudo -i` are perfectly ordinary commands and are now
+refused too. The blast radius is small — a `#!/usr/bin/env -S` shebang is
+unaffected, because the kernel's interpreter exec is not a userspace
+`execve` — and the alternative is a spelling that hides any command at all
+from an argv-shaped check.
+
+The wrapper list is a list, and a list is always incomplete. What keeps it
+from being a hole is that it is additive — a wrapper nobody listed still
+execs its payload as a second exec — and what makes it necessary is that the
+second exec is not something to rely on. `/usr/bin/env` and `/usr/bin/arch`
+are `SF_RESTRICTED` `arm64e` images, and the verdict this whole section's
+macOS work decides by — `insertion_verdict`, read from the image and never
+from the host's SIP state — says dyld **ignores** the insertion for both, so
+wherever SIP is enforcing the shim is not in the wrapper's process at all.
+Measured on `m4` on 2026-10-21, and stated exactly because that host has SIP
+**disabled**: a removal behind `/usr/bin/arch`, a wrapper the classifier does
+not know, reaches its recording stub with no refusal anywhere, while one
+behind `/usr/bin/env` is still caught at the inner `rm` exec _there_. So the
+second exec is a net on some images on a SIP-disabled host and on none once
+SIP is enforcing — which is the same reason the shell routing above is
+decided from the image's flags rather than from `csrutil status`.
+
+#### One parser per tool, shared
+
+The veto has two sides and they read the same argv. The **shim** asks "is this
+exec worth an `ExecCheckRequest`?"; the **server** asks "what does it remove?".
+Those are two questions about one command line, and answering them with two
+walks is a defect generator. It has produced the same bug twice:
+
+- `git clean -xdf -enode_modules` — the shim's walk did not know `-e` takes a
+  value, so it read the `n` of a _pattern_ as a dry-run flag and a real clean
+  left the destructive class altogether;
+- `git clean -xdfe <pattern>` — the server's walk did not read a **clustered**
+  `-e`, so it judged the exclusion pattern as a pathspec.
+  `git clean -xdfe <home>` was refused as "the user's home directory" while the
+  command never left the repository it was run in. Fail-closed, so nothing
+  leaked; the same drift nonetheless.
+
+So there is **one parser per tool**, in the crate both sides already depend on
+(`ah_command_trace_proto::exec_veto`), and each side consumes the structured
+parse for its own question. For `git` that is the subcommand, the directories
+`-C`/`--work-tree` name, whether `-x`/`-X`/`-d`/`--directories` makes the clean
+remove anything, whether `-n`/`--dry-run` makes it a dry run, the `-e` patterns
+and the pathspecs. For `find` it is the leading flags, the start points, where
+the expression begins, which tokens take a value, and which actions remove.
+
+What is **shared is the language**: what the command line says. What stays with
+the server is the **policy**: whether a path is critical, whether the session
+may write it, and whether a `find` expression can be proved to spare its start
+point. Moving policy into the shared crate would put it in the shim's address
+space, where it has no business being.
+
+An `-e`/`--exclude` value is a **pattern**, and it is neither of the two things
+the two walks each mistook it for: it is not a flag cluster, and it is not a
+path the command removes. All four spellings are read in one place —
+`-e PATTERN`, `-ePATTERN`, `-xdfe PATTERN` (the value is the rest of the
+cluster, or the next word when the cluster ends at the `e`) and
+`--exclude[=]PATTERN` — so `git clean -xdfe <home>` is the ordinary clean of
+the session's own tree that it is, while `git clean -xdfe -e <home>` is
+refused, because there the cluster's value is the second `-e` and `<home>`
+really is a pathspec.
+
+That last reading is measured, not inferred. `-e`/`--exclude` is an
+`OPT_STRING` and git's `parse-options` handles every short option with a
+required argument the same way: the value is the rest of the cluster when
+there is one and `argv[1]` otherwise. Driven against git 2.53.0 on `m4` on
+2026-10-22 with a read-only command on the same code path, `git grep`:
+`-ne Harbor`, `-neHarbor` and `-e Harbor` all return the same 35 matches with
+`-n`'s line numbers, and `git grep -ne -- README.md` takes **`--` itself** as
+the pattern — so the value is consumed even when it looks like an option
+terminator, which is why `git clean -xdfe -- <path>` leaves `<path>` a
+pathspec.
+
+`rm`, `rmdir`, `unlink`, `shred` and `mv` are **not** split and get no shared
+parser. The shim classifies these five by basename alone — every `rm` is worth
+asking about, whatever its arguments — so only the server ever parses them and
+there is nothing to drift. `find` and `git` are the only two tools whose class
+membership depends on what the arguments say, which is exactly why they were
+the two that drifted.
+
+The shim is a `cdylib` preloaded into every process, so the shared parse is
+weighed rather than assumed. It adds no dependency — the crate was already
+linked — and costs **17,200 bytes** of the release artifact on `arm64` macOS
+(845,968 → 863,168; `__TEXT` 606,208 → 622,592, one 16 KiB page), measured on
+`m4` on 2026-10-22. It allocates, which the old scan did not; that allocation
+happens only for an exec whose basename is `find`, `bfs` or `git`, because the
+basename test still comes first and every other exec leaves `classify` without
+touching an argument.
+
+One conservatism is kept deliberately and is the one place the two sides read
+_different_ facts out of the one parse. A removing action's spelling can land
+in a position the language reads as a value — `find . -name -delete` matches
+files _named_ `-delete` and removes nothing. The server judges what the parse
+says; the shim counts these as "might remove" anyway, so a mistake in the value
+table cannot hide an action from the veto. The cost is one round trip, and a
+refusal where the start point is one the session may not write.
+
+#### Reading a `find` the agent actually runs
+
+The agent's `find` is bfs 4.1.1, and bfs's argument language is not GNU
+`find`'s. Four differences matter to a parser that has to enumerate the paths
+a command walks (all measured on 2026-10-21 against bfs 4.1.1, GNU findutils
+4.10.0 and macOS `/usr/bin/find`):
+
+- bfs accepts its own flags among the leading options — `-S STRATEGY`, `-jN`,
+  `-E`, `-X`, `-d`, `-s`, `-x`, `-f PATH` — and Claude Code's shell snapshot
+  **always** injects `-S dfs -regextype findutils-default` ahead of the
+  agent's own words. A parser that stopped at `-S` would take the start point
+  to be `.` and judge the working directory instead of the tree the command
+  walks, which is a fail-open and not a fail-closed one;
+- bfs documents that "flags, paths, and expressions may be freely mixed in any
+  order", so `bfs -delete /etc` is a legal deletion of `/etc` where GNU `find`
+  answers "paths must precede expression" and removes nothing. A word in the
+  expression that the policy cannot account for is therefore another path to
+  walk, and the whole invocation is **refused** — after the start points it
+  did find have been judged, so a more specific reason still wins. Refusing
+  costs nothing on GNU `find`, where the same command line is a syntax
+  error;
+- `-rm` is bfs's spelling of `-delete`;
+- `-files0-from FILE` takes its start points from a file, so they are not on
+  the command line at all — also refused.
+
+The refusal above is for a word the parser cannot **place**, so the parser's
+vocabulary has to include bfs's predicates as well as findutils': `-limit`,
+`-since` and the `-asince`/`-csince`/`-msince` family, `-Bmin`/`-Btime`/
+`-Bsince`/`-Bnewer`, `-xattrname`, and the ones bfs spells with an
+**optional** value (`-exit [STATUS]`, `-depth [-+]N`, where the value is
+taken only when it looks like one, because `find X -exit -delete` really is
+a bare `-exit` followed by the action). A predicate that is merely
+unfamiliar must not read as unparseable — its value would be a bare word,
+and the whole command would be refused.
+
+The refusal for an unreadable command line runs **after** the start points the
+parser did find have been judged, so `find / -delete` with a stray word in it
+keeps the reason that names `/`.
 
 "After resolution" applies to **both sides** of the write test, not only to
 the target. A writable root is a place in the tree, never a spelling of one:
@@ -206,12 +403,129 @@ root `/tmp/foo` neither protects nor is protected by `/tmp/foobar`.
 hole: the removal acts on the link, so the target resolves to `/tmp` itself,
 which the top-level clause already refused on both platforms.)
 
+#### Which operand each tool is judged on
+
+A tool can name an operand it does not necessarily remove, and judging that
+operand as a removal target refuses ordinary work — a halt caused by the veto
+itself, which is the thing this section exists to avoid. Three tools need the
+distinction stated.
+
+**`mv`.** A destination that is already a directory is moved _into_: the
+command creates `DIR/<name>` for each source and never touches `DIR`. The
+destination is therefore judged **itself** only when the move would replace
+it — `-T`/`--no-target-directory` is given, or the destination is not an
+existing directory — and otherwise only `DIR/<name>` is. Nothing is lost:
+`mv -t / x` is still refused because `/x` is a top-level path, `mv -T x /`
+because `-T` really does replace `/`, and `mv x /usr` because `/usr/x` is
+outside the paths the session may write — which is also the truthful reason,
+since the command creates `/usr/x` and never touches `/usr`. What is gained
+is `mv build.log "$TMPDIR"`, which creates one file in the session's own
+temporary directory and used to be refused. Whether a destination is a
+directory is read from the filesystem at verdict time, the same resolution
+every other operand here already depends on.
+
+A `mv` is judged on its **sources** as well. A move unlinks each source from
+its place as surely as a removal does: `mv "$TMPDIR" elsewhere` and
+`mv <workspace-root> x` take the place the session was given to work in and
+put it somewhere else, and both were **allowed** while only destinations were
+judged. A source that is critical is refused. It resolves by the rule every
+removal target resolves by — `realpath` of the parent, final component left
+alone — so `mv link-to-home elsewhere` moves the _link_ and stays allowed,
+while `mv link-to-home/ elsewhere` names what the link leads to and is
+refused.
+
+**`git clean`.** Its operands are **pathspecs**, and its `-e`/`--exclude`
+values are not operands at all. An exclusion is a pattern, matched the way a
+`.gitignore` line is, and whichever way it moves the boundary the clean still
+never leaves the working tree it walks. It usually narrows the set; under `-X`
+it _widens_ it, because `-X` removes the ignored files and `-e` adds to the
+ignore list — measured on git 2.53.0 on `m4` on 2026-10-22, where
+`git clean -nXe foo` lists `foo` and `git clean -nXe /etc/ssl/certs` lists
+nothing outside the repository. Either way the pattern is not a path, and
+judging one as a path refuses the ordinary `git clean -xdfe "$HOME/.cache"`
+while naming a tree the command never touches. What the pattern can reach is
+therefore already covered: the tree itself is judged by the write test, the
+pathspecs as removal targets, and the canary rule applies to the walk — all
+unchanged.
+
+**`find … -delete`.** The start point is removed only when the expression
+matches it. `find DIR -delete` does remove `DIR` — `-delete` implies
+`-depth`, the expression is evaluated for every path in the walk including
+the start point, and a bare `-delete` is true of everything — while
+`find DIR -name '*.log' -delete` removes no directory at all. The start point
+is therefore judged as a **removal target** only when the expression cannot
+be proved to spare it, and as a **walked** path in every case, because the
+walk removes things underneath it whatever the expression says. So
+`find / -name '*.o' -delete` is still refused, now as a walk outside the
+paths the session may write rather than as a removal of `/`, which it never
+was.
+
+Being judged as a walked path means two tests, not one. The first is the
+write test above. The second is the **canary**: a walk whose start point has
+a canary anywhere in its subtree is refused, even when the expression spares
+the start point itself. Without it the promise below — that the policy always
+refuses a canary path — would hold only for an operand that names the canary,
+and `find <state directory> -name veto-canary -delete` would remove exactly
+the file the enforcement self-test measures with, because the state directory
+is a writable root and the start point is spared. The rule costs one thing
+and it is stated rather than hidden: _any_ walk rooted at or above a canary is
+refused, including one aimed at a sibling file. Nothing ordinary walks the
+session's state directory with `-delete`. `rm`, `rmdir`, `unlink`, `shred`
+and `mv` need no such rule, because they name what they remove: one that
+could take a canary with it is one aimed at the directory the canary lives
+in, which is a writable root and refused as one. `git clean -x`/`-d` **does**
+need the rule and now has it: it empties a working tree of everything
+untracked without naming one path, so neither of its own tests sees a canary
+under that tree — the repository may well be a place the session may write
+(the session's state directory is a writable root, and `resolve_state_dir`
+can put it inside the workspace), and no pathspec names the canary. The rule
+is applied to the tree `git clean` walks, and like the `find` one it is the
+**last** test, so a `git clean` already refused for a more specific reason
+keeps that reason.
+
+The proof is deliberately small, and it is drawn so that only its _negative_
+answer can be wrong in the dangerous direction: "not proved" means "judged as
+a removal target", which is what the policy did unconditionally before. A
+predicate spares the start point only when the exclusion is a property of the
+**command line**, never of the filesystem's current state — the verdict is
+handed to a process that is then free to race whatever the filesystem said,
+so "`-type f` cannot match a start point that is a directory today" is not a
+proof this policy will make. The expression must be a plain conjunction (no
+`-o`, no `!`, no grouping, no `,`) and must parse completely: a token the
+policy does not know has unknown arity, which leaves every token after it
+unread and abandons the proof. Then the
+start point is spared when either of these holds:
+
+- a `-mindepth N` with `N >= 1` appears **anywhere** in the expression. It is
+  a global option, not a predicate: `find DIR -print -mindepth 1` does not
+  visit the start point however late the option is written (verified against
+  GNU findutils 4.10.0, macOS `/usr/bin/find` and bfs 4.1.1);
+- **before the first removing action**, a `-name`/`-iname` pattern cannot
+  match the name `find` tests the start point by, or a `-path`-family pattern
+  matches the start point under neither of its two spellings. These are
+  predicates, evaluated in order, so one written after the action comes too
+  late — and "the action" is **every** `-exec`/`-execdir`/`-ok`/`-okdir`,
+  whatever its utility, not only the ones whose utility this policy
+  recognises as a removal program. In
+  `find DIR -exec sh -c 'rm -rf "$1"' _ {} \; -name '*.log' -delete`
+  the shell is handed `DIR` before the `-name` is ever reached; an `-exec`
+  with an unfamiliar utility is a token of unknown _effect_, and the rule
+  for those is the same as for a token of unknown arity.
+
+Everything else stays refused, including shapes a human can see are safe:
+`-maxdepth 0`, a bare `-depth`, `-prune`, `-type f`, any disjunction, any
+negation, a pattern carrying a bracket expression or a backslash escape, and
+the case the whole rule exists for — a predicate that **does** match the
+start point, as in `find "$TMPDIR" -name "$(basename "$TMPDIR")" -delete`.
+The way out of each is the one this section already gives: name a path inside
+the root.
+
 The policy is data, versioned and tested on its own. It is not a list of
 string patterns over the command line. It carries one more thing: the
 session's **canary paths**, which it always refuses, so the enforcement
 self-test below has something safe to aim a real removal at.
 
-Four places where the implementation
+Six places where the implementation
 (`ah_command_trace_server::exec_policy`) is deliberately stricter or looser
 than the wording above, none of which changes an expansion the spec asks to
 allow:
@@ -231,25 +545,56 @@ allow:
   ancestor of the workspace, because none of them is a writable root. A
   `git clean` **pathspec** is judged as a removal target like any other, so
   naming the root itself (`git clean -xdf -- .` at a writable root) is
-  refused, exactly as it already was at the workspace root;
-- an `mv` whose destination is an existing **directory** moves _into_ it and
-  replaces only `DIR/<name>`, but the policy judges `DIR` as well. That is
-  conservative for the case the rule is written for — `mv a b` where `b` does
-  not exist really does replace `b` — and it already refused `mv x .` at the
-  workspace root. The writable-root clause widens it by exactly one shape:
-  `mv build.log "$TMPDIR"` is now refused where it used to be allowed, and
-  the session has to name the destination (`mv build.log "$TMPDIR/build.log"`).
-  Narrowing it would cost message quality on the shape that matters — a
-  `mv -t /usr …` would read "outside the paths this session may write"
-  instead of "a top-level path" — so the imprecision is kept and stated here
-  rather than traded away;
-- a `find … -delete` is judged on its **start point**, which the tool removes
-  only when the expression matches it. `find "$TMPDIR" -name '*.log' -delete`
-  removes no directory at all and is refused all the same. This is the same
-  conservatism as the bullet above, it predates this clause as well — it is
-  what already refuses `find . -name '*.o' -delete` at the workspace root —
-  and the writable-root clause widens it to the rest of the set. The way out
-  is the same: name a directory inside the root.
+  refused, exactly as it already was at the workspace root. The canary rule
+  above is the one place the repository itself is judged on something other
+  than the write test, and it is the whole tree it walks, not that
+  directory's own criticality;
+- an `mv` **source** is judged for criticality only, and not against the
+  writable set, where a destination is judged against both. That is looser
+  than "a removal outside the paths the session may write is denied" read
+  literally, and `mv ~/Documents/report.pdf ./r.pdf` is allowed where
+  `rm ~/Documents/report.pdf` is refused. The reason is what the two commands
+  are for: moving a file **in** from outside the writable set is ordinary
+  work — fetching an input the session was pointed at — and a write test on
+  sources would refuse it, which is the halt this whole section exists to
+  avoid. A `mv` is a removal only from the source's point of view, and the
+  thing worth protecting there is the fixed set of critical paths, which this
+  bullet's rule does protect. The looseness is real and is stated here rather
+  than argued away: a session can relocate a file it may not delete. It
+  cannot relocate a critical one, and it still cannot delete either;
+- a `find … -delete` whose expression spares its start point is refused all
+  the same whenever this policy cannot **prove** that it does, and the proof
+  it will make is narrow on purpose (above): `-maxdepth 0`, a bare `-depth`,
+  `-prune`, `-type f`, a disjunction and a bracket-expression pattern all
+  leave the start point judged as a removal target, even where a reader can
+  see nothing would be removed. This is the deliberate fail-closed half of
+  the rule, not an oversight, and widening it means widening the proof — not
+  trusting a predicate case by case. The canary rule above is stricter in the
+  same direction and for the same reason: _any_ `find` rooted at or above a
+  canary is refused, including one whose expression names a sibling file.
+  The way out of all of these is unchanged: name a path inside the root;
+- the wrapper chain the class reads through (above) stops at a **shell**. A
+  `find X -exec sh -c 'rm -rf "$1"' _ {} \;` and a bare `sh -c 'rm -rf /'`
+  are not classified by what the shell text says, because reading shell text
+  is the mistake this whole initiative exists to correct. The `rm` that shell
+  execs is seen wherever the shim is loaded, and the start-point proof
+  already treats **every** `-exec` as a removing action, so the `find`'s own
+  start points are judged as removal targets. On macOS, where the inner exec
+  through a SIP-protected shell is not seen, the sandbox is the layer that
+  answers — the same answer this section already gives for a Python
+  `shutil.rmtree`. An `env -S`-style wrapper, by contrast, is **refused**
+  rather than left to that layer, because there the wrapper itself is in the
+  class and "unknown" is a verdict it can return;
+- operands that arrive on **stdin** are judged by nothing, because nothing
+  argv-shaped can see them. `find … | xargs rm` reaches the classifier as
+  `xargs rm` with no operands at all, and a removal with no operands is
+  allowed — the paths come down the pipe afterwards. The same is true of
+  `xargs -a FILE` and of `find -files0-from` on the `xargs` side of a pipe.
+  What is still judged is every operand that IS named: `xargs -0 rm -rf /`
+  is refused on `/`. This is the same gap as a Python `shutil.rmtree` and
+  the same layer answers it — the filesystem sandbox — but it is stated here
+  because `xargs` is in the wrapper list and a reader could otherwise take
+  the whole command to be covered.
 
 ### Coverage gaps the implementation must close or document
 
@@ -821,6 +1166,21 @@ appear only in cases that run with all seven layers.
   mode is a refusal of legitimate commands rather than a leak.
 - The coverage gaps: a SIP-protected shell on macOS, a static binary, a
   Python `shutil.rmtree`, each showing which layer stops it.
+- The **agent's own `find`**, which is not the host's: a test that runs the
+  `find` shadow function out of this host's Claude Code shell snapshot
+  through a veto-carrying shell and requires the walk to be refused, with
+  the control that removing the shim lets the same command delete its nonce
+  file in-process — no `rm`, no second exec
+  (`the_agents_own_find_is_claude_codes_bfs_and_the_veto_classifies_it`,
+  `crates/ah-recorder/tests/enforcement_self_test.rs`). An end-to-end row
+  that spawns `/usr/bin/find` itself proves the veto over a `find` the agent
+  never runs, which is why M-S4's set must drive `find … -delete` through
+  the agent's own Bash tool.
+- A removal behind a **wrapper**, refused at the wrapper's own exec — the
+  refusal line carries the wrapper's argv, which can only happen at the
+  first one — with a wrapper the classifier does not know as the control
+  that measures what the second exec is worth
+  (`a_wrapped_removal_is_refused_at_the_wrappers_own_exec`, same file).
 
 ## Related specs
 

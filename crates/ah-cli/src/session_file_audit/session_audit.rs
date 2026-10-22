@@ -19,18 +19,22 @@
 //! | `converted`          | produced an event that reaches the AHR timeline            |
 //! | `unknown`            | produced only `Unknown` events (the converter did not know it) |
 //! | `no-event`           | produced no event at all                                   |
-//! | `orphan-tool-result` | produced a tool result that completed no call             |
+//! | `orphan-tool-result` | produced a tool result whose call no record of the file converted to; kept without its call |
 //! | `rejected`           | is JSON the converter failed to parse                      |
 //! | `malformed`          | is not valid JSON                                          |
 //! | `not-an-object`      | is valid JSON but not an object                            |
 //! | `unterminated`       | is the file's last line, without a newline                 |
 //!
-//! The last four are record-level parse failures. The middle three are the
-//! records the AHR timeline does not account for:
+//! The last four are record-level parse failures. `unknown` and `no-event`
+//! are the records the AHR timeline does not account for:
 //! `specs/Fleet-Session-Archive.md` §6 reports them as event-count
 //! mismatches, and FSA2 either converts each class or carries it as a raw
-//! AHR record with the reason documented. SQLite stores and JSON documents
-//! have no lines; for them each parsed entry counts as a record.
+//! AHR record with the reason documented. An `orphan-tool-result` reaches
+//! the AHR as a tool result without its call
+//! ([`ah_core::ObservedEventKind::tool_result_without_call`]); it is counted
+//! apart because a reader must find its call in another file. SQLite stores
+//! and JSON documents have no lines; for them each parsed entry counts as a
+//! record.
 //!
 //! [`read_native_session`]: crate::session_file_cmd::read_native_session
 
@@ -38,8 +42,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_agents::agy_session::overlay as agy_overlay;
+use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
-use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent, SessionWatcherError};
+use ah_agents::session_watchers::{
+    CodexNoEventReason, SessionEntryType, SessionFileEvent, SessionWatcherError,
+};
 use ah_core::ObservedEventKind;
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
@@ -68,6 +76,11 @@ pub(crate) struct AuditJob {
     /// pollution filter even when the read fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) store_cwd: Option<String>,
+    /// The OpenCode version a SQLite store's session row records (its
+    /// `version` column), for the per-version census; a JSON session file
+    /// carries its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) store_version: Option<String>,
     /// How long reading and converting may take.
     pub(crate) timeout_secs: u64,
 }
@@ -111,9 +124,10 @@ impl RecordKind {
         )
     }
 
-    /// A record the AHR timeline does not account for.
+    /// A record the AHR timeline does not account for. An orphan tool result
+    /// is not one: the timeline keeps it as a result without its call.
     pub(crate) fn is_unaccounted(self) -> bool {
-        matches!(self, Self::Unknown | Self::NoEvent | Self::OrphanToolResult)
+        matches!(self, Self::Unknown | Self::NoEvent)
     }
 }
 
@@ -219,6 +233,27 @@ impl ScannedSession {
 
 /// Read the structure of the job's file. A failure is a parse-failure class.
 pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
+    if job.agent == SessionFileAgent::AntiGravity && AgyStoreKind::of_path(&job.path).is_some() {
+        // A conversation read from its trajectory store: its records are the
+        // steps, rendered as the transcript records the converter parses and
+        // filled from the transcript beside the store as the converter fills
+        // them, so they are scanned like transcript lines and every step is
+        // accounted for by signature.
+        let (read, _) = agy_overlay::read_store_filled(&job.path)
+            .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
+        let mut text = String::new();
+        for record in &read.records {
+            text.push_str(&record.json);
+            text.push('\n');
+        }
+        let structure = scan_jsonl(job.agent, text.as_bytes()).map_err(|error| io_class(&error))?;
+        return Ok(ScannedSession {
+            version: structure.version.clone(),
+            pollution: structure.pollution.clone(),
+            provenance: structure.provenance.clone(),
+            structure: Some(structure),
+        });
+    }
     if job.sqlite_session_id.is_some() || is_sqlite_store(&job.path) {
         // A SQLite store has no lines; its records are rows the converter
         // reads. Its session row names the working directory.
@@ -226,6 +261,7 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         if let Some(cwd) = &job.store_cwd {
             scanned.pollution.add_cwd(Path::new(cwd));
         }
+        scanned.version = job.store_version.as_deref().and_then(structure::version);
         return Ok(scanned);
     }
     let file = std::fs::File::open(&job.path).map_err(|error| io_class(&error))?;
@@ -257,6 +293,20 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
 
 fn is_sqlite_store(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "db")
+}
+
+/// A class for a trajectory store that cannot be read, without its message
+/// (which names the file).
+fn agy_store_error_class(error: &agy_trajectory::AgyStoreError) -> &'static str {
+    use agy_trajectory::AgyStoreError;
+    match error {
+        AgyStoreError::NotAStore(_) => "not-a-store",
+        AgyStoreError::Io { .. } => "io",
+        AgyStoreError::Open { .. } => "open",
+        AgyStoreError::Query { .. } => "query",
+        AgyStoreError::Decrypt(_) => "undecryptable",
+        AgyStoreError::Decode { .. } => "undecodable",
+    }
 }
 
 /// Dry-run the import of one session (§6): parse, provenance, AHR
@@ -423,13 +473,16 @@ fn event_kind(event: &SessionFileEvent, orphan: bool) -> RecordKind {
     }
 }
 
-/// The best kind of a record that produced events of `a` and `b`: one event
-/// that reaches the timeline accounts for the record.
+/// The kind of a record that produced events of `a` and `b`: one event that
+/// reaches the timeline accounts for the record. An orphan tool result
+/// reaches it too, and outranks a converted event, so that the orphans a
+/// multi-block record holds (one of several results) are still counted
+/// apart (FSA2 round C2).
 fn better(a: RecordKind, b: RecordKind) -> RecordKind {
     let rank = |kind| match kind {
-        RecordKind::Converted => 0,
-        RecordKind::Unknown => 1,
-        RecordKind::OrphanToolResult => 2,
+        RecordKind::OrphanToolResult => 0,
+        RecordKind::Converted => 1,
+        RecordKind::Unknown => 2,
         _ => 3,
     };
     if rank(b) < rank(a) { b } else { a }
@@ -446,16 +499,52 @@ pub(crate) fn account_records(
     match structure {
         Some(structure) => {
             let mut by_line: HashMap<u64, RecordKind> = HashMap::new();
+            // Lines that produced a user prompt, to check that each Codex
+            // `event_msg/user_message` follows the response item that
+            // converted its prompt.
+            let mut prompt_lines = std::collections::HashSet::new();
+            // The call ID of each line that produced an orphan tool result,
+            // and the records that produced a call.
+            let mut orphan_calls: HashMap<u64, &str> = HashMap::new();
+            let call_records: Vec<&str> = session
+                .events
+                .iter()
+                .filter(|event| matches!(event.entry_type, SessionEntryType::ToolUse { .. }))
+                .filter_map(|event| event.raw_json.as_deref())
+                .collect();
+            // The IDs of the calls the records converted to.
+            let call_ids: std::collections::HashSet<&str> = session
+                .events
+                .iter()
+                .filter_map(|event| match &event.entry_type {
+                    SessionEntryType::ToolUse {
+                        tool_id: Some(id), ..
+                    } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
             for (index, event) in session.events.iter().enumerate() {
                 let Some(raw) = event.raw_json.as_deref() else {
                     continue;
                 };
                 let kind = event_kind(event, orphans.contains(&index));
+                let hash = structure::line_hash(raw);
+                if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
+                    prompt_lines.insert(hash);
+                }
+                if let (
+                    RecordKind::OrphanToolResult,
+                    SessionEntryType::ToolResult { tool_id, .. },
+                ) = (kind, &event.entry_type)
+                {
+                    orphan_calls.insert(hash, tool_id);
+                }
                 by_line
-                    .entry(structure::line_hash(raw))
+                    .entry(hash)
                     .and_modify(|known| *known = better(*known, kind))
                     .or_insert(kind);
             }
+            let mut prompt_since_prompt_event = false;
             let rejected: std::collections::HashSet<u64> =
                 session.rejected_offsets.iter().copied().collect();
             let broken = broken_threads(structure);
@@ -473,21 +562,61 @@ pub(crate) fn account_records(
                             None => RecordKind::NoEvent,
                         };
                         let info = &structure.signatures[signature];
+                        if prompt_lines.contains(&line.hash) {
+                            prompt_since_prompt_event = true;
+                        }
                         // The structural context FSA2 needs to reproduce a
                         // lost record: its `parentUuid` chain leads to a
                         // record the file does not hold, and/or it lies in
-                        // the tail after the last record that was read.
-                        let chain = kind == RecordKind::NoEvent && broken[index];
-                        let tail = kind == RecordKind::NoEvent
-                            && last_read.is_some_and(|last| index > last);
-                        if chain || tail {
+                        // the tail after the last record that was read. And
+                        // the converter's reason when it skips the record by
+                        // design: for a prompt's UI copy, also whether the
+                        // prompt it copies converted before it.
+                        let mut context = String::new();
+                        if kind == RecordKind::OrphanToolResult {
+                            // Where the call is (FSA2 class 8): converted, but
+                            // it already took another result with its ID (a
+                            // duplicate result); in a block of a record that
+                            // converted to another call (the reader skipped
+                            // it); or in no record that produced a call
+                            // (another file).
+                            if broken[index] {
+                                context.push_str(" parentUuid-chain=broken");
+                            }
+                            if let Some(call) = orphan_calls.get(&line.hash) {
+                                let quoted = format!("\"{call}\"");
+                                context.push_str(if call_ids.contains(call) {
+                                    " call=already-paired"
+                                } else if call_records.iter().any(|raw| raw.contains(&quoted)) {
+                                    " call=unread-block"
+                                } else {
+                                    " call=absent"
+                                });
+                            }
+                        }
+                        if kind == RecordKind::NoEvent {
+                            if broken[index] {
+                                context.push_str(" parentUuid-chain=broken");
+                            }
+                            if last_read.is_some_and(|last| index > last) {
+                                context.push_str(" position=after-last-read");
+                            }
+                            if let Some(reason) = line.no_event_reason {
+                                context.push_str(" reason=");
+                                context.push_str(reason);
+                                if reason == CodexNoEventReason::UserMessageEvent.as_str() {
+                                    context.push_str(if prompt_since_prompt_event {
+                                        " paired=yes"
+                                    } else {
+                                        " paired=no"
+                                    });
+                                    prompt_since_prompt_event = false;
+                                }
+                            }
+                        }
+                        if !context.is_empty() {
                             let mut info = info.clone();
-                            if chain {
-                                info.signature.push_str(" parentUuid-chain=broken");
-                            }
-                            if tail {
-                                info.signature.push_str(" position=after-last-read");
-                            }
+                            info.signature.push_str(&context);
                             tally.add(kind, Some(&info));
                             continue;
                         }
@@ -884,6 +1013,115 @@ mod tests {
         );
     }
 
+    /// FSA2 class 8: an orphan tool result says where its call is, so a
+    /// rerun on the fleet tells a call in another file from one the reader
+    /// skipped inside a record that converted to another call, and both from
+    /// a duplicate result whose call converted and took the first one.
+    #[test]
+    fn orphan_tool_results_say_where_their_call_is() {
+        let lines = [
+            r#"{"type":"user","uuid":"r1","parentUuid":"in-the-parent-file","id":"toolu_gone"}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":null,"ids":["toolu_seen","toolu_skipped"]}"#,
+            r#"{"type":"user","uuid":"r2","parentUuid":"a1","id":"toolu_skipped"}"#,
+            r#"{"type":"user","uuid":"r3","parentUuid":"a1","id":"toolu_seen"}"#,
+            r#"{"type":"user","uuid":"r4","parentUuid":"r3","id":"toolu_seen","copy":true}"#,
+        ];
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes())
+            .expect("scan synthetic input");
+        let result = |id: &str, line: &str| {
+            event(
+                SessionEntryType::ToolResult {
+                    tool_id: id.into(),
+                    content: String::new(),
+                    is_error: false,
+                },
+                line,
+            )
+        };
+        let session = session(
+            vec![
+                result("toolu_gone", lines[0]),
+                event(
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".into(),
+                        tool_id: Some("toolu_seen".into()),
+                        args: serde_json::Value::Null,
+                    },
+                    lines[1],
+                ),
+                result("toolu_skipped", lines[2]),
+                result("toolu_seen", lines[3]),
+                result("toolu_seen", lines[4]),
+            ],
+            vec![0, 2, 4],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::OrphanToolResult), Some(&3));
+        let signatures: Vec<(&str, u64)> =
+            classes.iter().map(|class| (class.signature.as_str(), class.records)).collect();
+        assert_eq!(
+            signatures,
+            vec![
+                ("type=user call=already-paired", 1),
+                ("type=user call=unread-block", 1),
+                ("type=user parentUuid-chain=broken call=absent", 1),
+            ]
+        );
+        assert!(
+            !RecordKind::OrphanToolResult.is_unaccounted(),
+            "the AHR keeps an orphan result"
+        );
+    }
+
+    /// FSA2 round C2: a record with several results, of which one pairs with
+    /// its call and one with nothing, still counts as an orphan tool result.
+    /// The paired result accounts for the record in the AHR, but so does the
+    /// orphan, and the audit counts orphans apart; ranking the record as
+    /// converted would hide the orphan.
+    #[test]
+    fn a_record_with_a_paired_and_an_orphan_result_counts_as_an_orphan() {
+        let lines = [
+            r#"{"type":"assistant","uuid":"a1","parentUuid":null,"ids":["toolu_seen"]}"#,
+            r#"{"type":"user","uuid":"r1","parentUuid":"a1","ids":["toolu_seen","toolu_gone"]}"#,
+        ];
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes())
+            .expect("scan synthetic input");
+        let result = |id: &str| {
+            event(
+                SessionEntryType::ToolResult {
+                    tool_id: id.into(),
+                    content: String::new(),
+                    is_error: false,
+                },
+                lines[1],
+            )
+        };
+        let session = session(
+            vec![
+                event(
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".into(),
+                        tool_id: Some("toolu_seen".into()),
+                        args: serde_json::Value::Null,
+                    },
+                    lines[0],
+                ),
+                result("toolu_seen"),
+                result("toolu_gone"),
+            ],
+            vec![2],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::OrphanToolResult), Some(&1));
+        assert_eq!(counts.get(&RecordKind::Converted), Some(&1));
+        let signatures: Vec<&str> = classes.iter().map(|class| class.signature.as_str()).collect();
+        assert_eq!(signatures, vec!["type=user call=absent"]);
+    }
+
     #[test]
     fn records_lost_after_the_last_read_one_are_marked_as_the_tail() {
         let lines = [
@@ -911,6 +1149,62 @@ mod tests {
             "type=assistant position=after-last-read"
         );
         assert_eq!(classes[0].records, 2);
+    }
+
+    /// FSA2 classes 1, 6 and 7: a Codex record the converter skips by design
+    /// is reported with the converter's reason, and a prompt's UI copy
+    /// (`event_msg/user_message`) says whether the response item before it
+    /// converted the prompt. `paired=no` would be a lost prompt.
+    #[test]
+    fn codex_records_skipped_by_design_carry_the_converters_reason() {
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"a"}]}}"#;
+        let copied = r#"{"type":"event_msg","payload":{"type":"user_message","message":"a"}}"#;
+        let uncopied = r#"{"type":"event_msg","payload":{"type":"user_message","message":"b"}}"#;
+        let metadata =
+            r#"{"type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}}"#;
+        let context = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context><cwd>/w</cwd></environment_context>"}]}}"#;
+        let answer = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"c"}]}}"#;
+        let input: String = [prompt, copied, uncopied, metadata, context, answer]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let structure =
+            scan_jsonl(SessionFileAgent::Codex, input.as_bytes()).expect("scan synthetic input");
+        let session = session(
+            vec![
+                event(
+                    SessionEntryType::UserMessage {
+                        content: "a".into(),
+                    },
+                    prompt,
+                ),
+                event(
+                    SessionEntryType::AgentMessage {
+                        content: "c".into(),
+                        is_thinking: false,
+                    },
+                    answer,
+                ),
+            ],
+            vec![],
+            vec![],
+        );
+        let (counts, classes) = account_records(Some(&structure), &session);
+        assert_eq!(counts.get(&RecordKind::Converted), Some(&2));
+        assert_eq!(counts.get(&RecordKind::NoEvent), Some(&4));
+        let mut signatures: Vec<&str> =
+            classes.iter().map(|class| class.signature.as_str()).collect();
+        signatures.sort_unstable();
+        assert_eq!(
+            signatures,
+            vec![
+                "payload.content[].type=input_text payload.role=user payload.type=message \
+                 type=response_item reason=environment-context",
+                "payload.type=user_message type=event_msg reason=user-message-event paired=no",
+                "payload.type=user_message type=event_msg reason=user-message-event paired=yes",
+                "type=inter_agent_communication_metadata reason=inter-agent-metadata",
+            ]
+        );
     }
 
     #[test]

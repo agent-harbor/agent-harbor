@@ -439,9 +439,13 @@ async fn test_agent_catalog_lists_grok() {
         .expect("default catalog must include Grok Build");
 
     assert_eq!(grok.display_name, "Grok Build");
+    // specs/CLI/server.md (`ah agent models`): the catalog lists the Grok
+    // Build CLI's own models, `grok-build` (default) and
+    // `grok-composer-2.5-fast`, not the xAI provider API default that the
+    // launcher passes to `grok -m` (`provider_model("xai")`).
     assert_eq!(
         grok.default_model,
-        ah_domain_types::model_defaults::provider_model("xai")
+        ah_domain_types::model_defaults::identifiers::GROK_BUILD
     );
     assert!(
         !grok.experimental,
@@ -449,15 +453,33 @@ async fn test_agent_catalog_lists_grok() {
     );
     assert_eq!(
         grok.capabilities.supported_models,
-        vec![ah_domain_types::model_defaults::provider_model("xai")]
+        vec![
+            ah_domain_types::model_defaults::identifiers::GROK_BUILD,
+            ah_domain_types::model_defaults::identifiers::GROK_COMPOSER_2_5_FAST,
+        ]
     );
     assert!(grok.capabilities.capabilities.contains(&AgentCapability::CodeGeneration));
     assert!(grok.capabilities.capabilities.contains(&AgentCapability::FileEditing));
     assert!(grok.capabilities.capabilities.contains(&AgentCapability::TerminalAccess));
+    // What `test_default_catalog_per_model_entries` checks of the other
+    // agents: one offline entry, whose choice shows its display name.
+    assert_eq!(
+        catalog
+            .agents
+            .iter()
+            .filter(|entry| entry.agent.software == AgentSoftware::Grok)
+            .count(),
+        1,
+        "one offline policy entry for Grok"
+    );
+    assert_eq!(grok.to_agent_choice().display_name(), grok.display_name);
 }
 
 /// Offline choices and launch defaults share one configurable policy. Actual
 /// additional choices are discovered from the provider, not baked-in old IDs.
+/// Grok Build is not among them: its entry lists the CLI's own model IDs
+/// (specs/CLI/server.md, `ah agent models`), which
+/// `test_agent_catalog_lists_grok` checks.
 #[test]
 fn test_default_catalog_per_model_entries() {
     let catalog = RemoteAgentCatalog::default_catalog();
@@ -467,7 +489,6 @@ fn test_default_catalog_per_model_entries() {
         AgentSoftware::Copilot,
         AgentSoftware::Gemini,
         AgentSoftware::Opencode,
-        AgentSoftware::Grok,
     ] {
         let entries: Vec<_> =
             catalog.agents.iter().filter(|entry| entry.agent.software == software).collect();

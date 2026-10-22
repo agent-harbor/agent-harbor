@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-20
   :observed_in: agent-harbor @ 428470974 (HBR5 run on the executor host, real accounts)
   :area: crates/ah-cli/src/chat_history_cmd.rs (the =skipped_count= computation and the =turns.is_empty()= skip in the chunk loop), crates/ah-local-db/src/chat_history.rs (=captured_conversation_ids=), electron-app/src/main/browser-automation/chat-history/backfill.ts (=finishThread=)
@@ -41,3 +41,17 @@
   - Record empty reads in the store (or in the sweep state) so the next skip set
     includes them, keyed by the provider's =updated_at= so a conversation that
     later gains turns is read again.
+
+* Resolution
+
+  Resolved by HBR6 (specs/Chat-History-Sync-State.md §4.3, §5.5, §7). The
+  host reports a zero-turn read under =empty= instead of dropping it; the
+  store records the conversation as =empty= with the update time it was read
+  at, so it is not read again until the listing reports a newer one; the
+  sweep counts it in =emptyCount=; =skippedExistingCount= counts only
+  conversations already read and unchanged, and a queued conversation the
+  sweep did not reach is =deferredCount=. Regression tests:
+  =e2e_sync_state_empty_conversation_is_not_reread= in
+  crates/ah-cli/tests/chat_history_sync_state_e2e.rs and =claude grok and
+  gemini report empty and unparseable reads= in
+  electron-app/src/main/browser-automation/adapters/__tests__/chat-history-sync-listing.test.ts.

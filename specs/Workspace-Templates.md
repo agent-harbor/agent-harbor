@@ -1,18 +1,21 @@
 ---
 title: Workspace Templates and Async Artifact-Driven Collaboration
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-22
 ---
 
 # Workspace Templates and Async Artifact-Driven Collaboration
 
-<!-- cspell:words redline redlines battlecards -->
+<!-- cspell:words redline redlines battlecards docusign pandadoc quickbooks xero hubspot brex msas depts -->
 
 > **Status:** ☐ Proposed. Composes [Workspaces](Workspaces.md),
+> [Organizational Context](Organizational-Context.md),
 > [Enabled Practices](Enabled-Practices.md),
+> [Department SaaS Connectors](Department-SaaS-Connectors.md),
 > [Persistent Agents](Persistent-Agents.md),
 > [Scheduled Tasks](Scheduled-Tasks.md), and
 > [Trigger Bindings](Trigger-Bindings.md).
+> Tracked in [2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org](../milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org).
 
 ## Summary
 
@@ -35,8 +38,9 @@ Agent Harbor is designed around two organizational principles:
    and synthesize high-signal briefings on demand for each human stakeholder.
 
 A **Workspace Template** packages a complete organizational operating model — its
-enabled practices, persistent agents, artifact directory skeleton, recurring
-schedules, trigger bindings, and autonomy/approval policies — into a single
+enabled practices, organizational roles and escalation chains, persistent agents,
+artifact directory skeleton, recurring schedules, trigger bindings, recommended
+department SaaS connectors, and autonomy/approval policies — into a single
 Extension (`categories = ["workspace-template"]`) that can be applied when
 initializing or enrolling a workspace (`ah workspace init --template <id>`).
 Beyond the default **Department-Owner** templates, Workspace Templates also
@@ -45,6 +49,12 @@ webhook triggers, and multi-vendor consensus gates operate a workspace with zero
 routine human intervention, escalating only when a hard budget or policy
 circuit-breaker trips.
 
+Finally, the **WebUI Org-Chart & Heartbeat View** renders the live organizational
+topology — human department owners, bound `[org.roles]`, deterministic
+`[org.escalation]` chains, `[org.spend]` envelopes and circuit-breakers,
+persistent oracle agents (`@coordinator`, `@spec-index`), and recurring scheduled
+task heartbeats — on a single visual canvas.
+
 ## Goals [status:proposed]
 
 - Codify the **Async Text-Driven Collaboration Contract** so every built-in
@@ -52,28 +62,33 @@ circuit-breaker trips.
   set of durable textual artifacts rather than relying on ephemeral chat or
   verbal synchronization.
 - Deliver **Workspace Templates** as standard [Extensions](Extensions.md)
-  (`categories = ["workspace-template"]`) so they reuse Extension signing,
-  versioning, configuration scoping, and `--explain` provenance without a
-  parallel templating subsystem.
-- Ship built-in **Department-Owner Templates** (`solo-full-company`,
+  (`categories = ["workspace-template"]`) in `ah-lib/extensions/` so they reuse
+  Extension signing, versioning, configuration scoping, and `--explain`
+  provenance without a parallel templating subsystem.
+- Ship 4 built-in **Department-Owner Templates** (`solo-full-company`,
   `engineering-department`, `marketing-and-docs`, `finance-and-legal`) tailored
   for one human owning an entire functional department at maximum agent velocity.
-- Ship built-in **Zero-Human Autonomous Templates** (`zero-human-company`,
+- Ship 2 built-in **Zero-Human Autonomous Templates** (`zero-human-company`,
   `zero-human-maintainer`) that replace interactive human prompts with
   automated question answering
   ([Agent Question Automation](Agent-Question-Automation.md)), adversarial
   multi-vendor review gates, and hard budget/policy circuit-breakers.
-- Expose template selection in `ah workspace init --template <name>`, the WebUI
-  **New Workspace** dialog, and the TUI workspace initializer, with a dry-run
-  preview of all practices, persistent agents, schedules, and directories the
-  template will configure.
+- Expose template selection, listing, parameter overrides (`--set <key=value>`),
+  connector presets (`--with <connector>`), and dry-run previews in
+  `ah workspace init --template <name>`, `ah workspace templates list|show`, the
+  WebUI **New Workspace** dialog, and the TUI workspace initializer.
+- Provide a live **WebUI Org-Chart & Heartbeat View** (`/org-chart`) synthesized
+  directly from `[org.roles]`, `[org.escalation]`, `[org.spend]`, persistent
+  agents, and scheduled tasks so operators can inspect department authority,
+  spend utilization, and recurring heartbeat health at a glance.
 
 ## Non-Goals
 
 - Inventing a second configuration store. Applying a Workspace Template writes
   standard workspace-scoped configuration keys (`extensions.<name>.enabled`,
-  practice options, schedule definitions) into the workspace's configuration
-  source ([Workspace Repositories](Workspace-Repositories.md)).
+  practice options, `[org]` role/escalation/spend blocks, and `[schedules]` /
+  `[triggers]` definitions) into the workspace's configuration source
+  ([Workspace Repositories](Workspace-Repositories.md)).
 - Replacing human authority on irreversible external boundaries unless explicitly
   configured by a Zero-Human template within bounded credentials and spend quotas.
 
@@ -115,7 +130,7 @@ Durable Textual Artifacts in VCS & Workspace Store
   ├── specs/*.md               (canonical contracts & decisions)
   ├── milestones/*.org         (execution state & evidence)
   ├── issues/*.md              (active defects & investigations)
-  ├── reports/**               (financial ledgers, legal redlines, battlecards)
+  ├── departments/**           (financial ledgers, legal redlines, battlecards)
   └── session transcripts      (immutable tool-call & review history)
   │
   │  continuously indexed & summarized by
@@ -131,7 +146,7 @@ Human B (Marketing / Finance / Legal Owner) & Their Manager Agent
    changed this week?"_
 2. **Everything Is a Textual Artifact:** Every meaningful change produces or
    updates a versioned text file in the workspace (`specs/`, `milestones/`,
-   `issues/`, or department report directories) alongside the immutable session
+   `issues/`, or `departments/<dept>/`) alongside the immutable session
    transcript.
 3. **Agents Summarize Across Humans:** Any human (or their Manager Agent) asks
    [`@coordinator`](Coordinator-Agent.md) or [`@spec-index`](Spec-Index-Agent.md)
@@ -141,18 +156,46 @@ Human B (Marketing / Finance / Legal Owner) & Their Manager Agent
 
 ## Workspace Template Architecture
 
-### Extension Manifest (`[[workspace_templates]]`)
+### Extension Manifest (`[workspace_template]`)
 
-A Workspace Template is declared in an Extension's `extension.toml` with
-`categories = ["workspace-template"]` and a `[workspace_template]` table:
+A Workspace Template is declared in an Extension's `extension.toml` under
+`ah-lib/extensions/<template-name>/extension.toml` with
+`categories = ["workspace-template"]` and a `[workspace_template]` table.
+`crates/ah-extensions/src/schema.rs` extends `REGISTERED_CATEGORIES` to include
+`"workspace-template"` and validates the `[workspace_template]` schema with
+`#[serde(deny_unknown_fields)]`:
 
 ```toml
-[extension]
 name = "solo-full-company"
-version = "0.1.0"
+version = "1.0.0"
 title = "Solo Full-Company Operating System"
 description = "One human owning Engineering, Marketing, Finance, and Legal through async textual artifacts."
+readme = "README.md"
 categories = ["workspace-template"]
+
+[[options]]
+key = "promote_target"
+type = "string"
+label = "Target branch for automatic promotion"
+default = "dev"
+
+[[options]]
+key = "min_review_vendors"
+type = "int"
+label = "Minimum independent LLM vendors required for review sign-off"
+default = 2
+
+[[options]]
+key = "daily_briefing_cron"
+type = "string"
+label = "Cron schedule for the cross-department executive briefing"
+default = "0 8 * * *"
+
+[[options]]
+key = "monthly_spend_cap_usd"
+type = "int"
+label = "Monthly autonomous spend envelope in USD (0 = unlimited for solo owner)"
+default = 2500
 
 [workspace_template]
 autonomy_mode = "department-owner" # "department-owner" | "zero-human"
@@ -163,10 +206,17 @@ enabled_practices = [
   "spec-index-agent",
   "cross-vendor-review",
 ]
+recommended_connectors = [
+  "stripe-finance",
+  "mercury-brex-treasury",
+  "google-analytics-search-console",
+  "cms-social-publisher",
+  "docusign-pandadoc-legal",
+]
 
-[workspace_template.options]
-"agents-branch-workflow.promote_target" = "dev"
-"cross-vendor-review.min_vendors" = 2
+[workspace_template.practice_options]
+"agents-branch-workflow.promote_target" = "${options.promote_target}"
+"cross-vendor-review.min_vendors" = "${options.min_review_vendors}"
 
 [[workspace_template.directories]]
 path = "specs"
@@ -192,23 +242,95 @@ readme = "Cloud compute ledgers, token unit economics, and budget forecasts."
 path = "departments/legal"
 readme = "MSA/DPA playbooks, redline reviews, and compliance evidence packs."
 
+[[workspace_template.roles]]
+id = "founder_owner"
+title = "Founder & Full-Company Owner"
+department = "executive"
+grants = ["*"]
+monthly_spend_usd = "${options.monthly_spend_cap_usd}"
+
+[workspace_template.escalation]
+default = ["founder_owner"]
+"requirements.approve" = ["founder_owner"]
+"publication.approve" = ["founder_owner"]
+"spend.approve" = ["founder_owner"]
+"legal.approve" = ["founder_owner"]
+
 [[workspace_template.schedules]]
-name = "daily-cross-department-briefing"
-cron = "0 8 * * *"
+id = "daily-cross-department-briefing"
+title = "Daily Cross-Department Executive Briefing"
+department = "executive"
+cron = "${options.daily_briefing_cron}"
 target = "@coordinator"
-prompt = "Synthesize all commits, spec updates, milestone transitions, and open blockers across Engineering, Marketing, Finance, and Legal from the last 24 hours into a concise executive digest."
+owner_role = "founder_owner"
+prompt = "Synthesize all commits, spec updates, milestone transitions, financial reconciliations, and open blockers across Engineering, Marketing, Finance, and Legal from the last 24 hours into a concise executive digest."
 ```
 
-### Built-In Workspace Templates
+### The Six Built-In Workspace Templates
 
-| Template ID              | Autonomy Mode      | Target Operator                                                          | Bundled Practices, Oracles & Schedules                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------------------ | ------------------ | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `solo-full-company`      | `department-owner` | Solo founder or 2–5 person company running all departments               | Enables `spec-driven-development`, `workspace-coordinator` (`@coordinator`), `spec-index-agent` (`@spec-index`), `agents-branch-workflow`, decoupled `live-docs` / `live-marketing-website` publishing, and daily cross-department executive digests.                                                                                                                                                     |
-| `engineering-department` | `department-owner` | Solo engineering lead owning architecture, implementation, QA & DevOps   | Enables `spec-driven-development`, 18-lens adversarial multi-vendor code review, multi-OS follower testing, `@coordinator`, `@spec-index`, and automated `agents` → `dev` promotion.                                                                                                                                                                                                                      |
-| `marketing-and-docs`     | `department-owner` | Single owner driving docs, website, competitive intelligence & SEO/GEO   | Scaffolds `specs/Marketing/`, competitor matrices, `llms.txt` / `llms-full.txt` validation, link/prose quality gates, and direct publication to `live-docs` and `live-marketing-website`.                                                                                                                                                                                                                 |
-| `finance-and-legal`      | `department-owner` | Single owner governing unit economics, vendor ledgers, MSAs & compliance | Scaffolds `departments/finance/` and `departments/legal/`, schedules recurring token/cloud cost reconciliation, and configures compliance evidence collection and redline review checklists.                                                                                                                                                                                                              |
-| `zero-human-company`     | `zero-human`       | Unattended autonomous company or business unit                           | Enables everything in `solo-full-company` plus **Zero-Human Governance**: routes all agent questions through [Agent Question Automation](Agent-Question-Automation.md) (seeded from `@coordinator` and `@spec-index`), requires 3-vendor consensus before branch promotion, enforces hard daily/monthly spend circuit-breakers, and pages a human channel (Telegram/Slack) only on circuit-breaker trips. |
-| `zero-human-maintainer`  | `zero-human`       | Autonomous open-source or internal repository maintenance                | Watches issue/PR webhooks ([Trigger Bindings](Trigger-Bindings.md)), reproduces bugs in CoW sandboxes, authors verified fixes, runs adversarial review, and merges green changes under a bounded daily token quota.                                                                                                                                                                                       |
+Agent Harbor ships six built-in Workspace Templates under
+`ah-lib/extensions/<template-id>/`, resolved through `BuiltinCatalog`
+(`crates/ah-extensions/src/builtin.rs`):
+
+| Template ID              | Autonomy Mode      | Target Operator                                                          | Directories Scaffolded                                                                                                        | Roles & Escalation Chains                                                                                                          | Persistent Oracles & Recurring Heartbeats                                                                                                                                              |
+| ------------------------ | ------------------ | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `solo-full-company`      | `department-owner` | Solo founder or 2–5 person company running all departments               | `specs/`, `milestones/`, `issues/`, `departments/marketing/`, `departments/finance/`, `departments/legal/`                    | `founder_owner` (`*`), optional `engineering_owner`, `marketing_owner`, `finance_legal_owner`; category-routed escalation          | `@coordinator`, `@spec-index`; `daily-cross-department-briefing` (`0 8 * * *`), `weekly-unit-economics-audit` (`0 9 * * 1`), `weekly-marketing-ops-cycle` (`0 10 * * 1`)               |
+| `engineering-department` | `department-owner` | Solo engineering lead owning architecture, implementation, QA & DevOps   | `specs/`, `milestones/`, `issues/`, `specs/evidence/`                                                                         | `engineering_owner` (`requirements.approve`, `task.create`, `task.steer`, `release.approve`, `spend.approve`)                      | `@coordinator`, `@spec-index`; `continuous-branch-promotion` (`*/15 * * * *`), `daily-engineering-digest` (`0 8 * * 1-5`), `nightly-test-debt-sweep` (`0 2 * * *`)                     |
+| `marketing-and-docs`     | `department-owner` | Single owner driving docs, website, competitive intelligence & SEO/GEO   | `specs/Marketing/`, `departments/marketing/battlecards/`, `departments/marketing/campaigns/`, `departments/marketing/outbox/` | `marketing_owner` (`publication.approve`, `task.create`, `task.steer`, `requirements.approve`)                                     | `@coordinator`, `@spec-index`; `daily-channel-monitor-and-draft` (`0 7 * * *`), `weekly-seo-geo-llms-audit` (`0 9 * * 2`), `competitor-matrix-refresh` (`0 6 * * 4`)                   |
+| `finance-and-legal`      | `department-owner` | Single owner governing unit economics, vendor ledgers, MSAs & compliance | `departments/finance/inbox/`, `departments/finance/ledgers/`, `departments/legal/msas/`, `departments/legal/compliance/`      | `finance_legal_owner` (`spend.approve`, `legal.approve`, `task.create`, `task.steer`)                                              | `@coordinator`, `@spec-index`; `daily-ledger-and-token-reconciliation` (`0 6 * * *`), `weekly-msa-dpa-redline-triage` (`0 8 * * 1`), `monthly-close-and-compliance-pack` (`0 7 1 * *`) |
+| `zero-human-company`     | `zero-human`       | Unattended autonomous company or business unit                           | Same full-company skeleton as `solo-full-company` plus `departments/governance/circuit-breakers/`                             | `autonomous_governor` (3-vendor oracle consensus for routine work) escalating to `human_trustee` only on circuit-breaker trips     | `@coordinator`, `@spec-index`; `autonomous-goal-dispatch` (`*/30 * * * *`), `hourly-spend-and-policy-watchdog` (`0 * * * *`), `daily-trustee-audit-digest` (`0 8 * * *`)               |
+| `zero-human-maintainer`  | `zero-human`       | Autonomous open-source or internal repository maintenance                | `specs/`, `milestones/`, `issues/`, `departments/governance/triage/`                                                          | `autonomous_maintainer` (3-vendor review gate + CoW sandbox verification) escalating to `human_maintainer` on security/budget trip | `@coordinator`, `@spec-index`; `issue-and-pr-webhook-triage` (trigger binding + `*/20 * * * *` fallback sweep), `daily-dependency-and-security-audit` (`0 4 * * *`)                    |
+
+#### Detailed Per-Template Specifications
+
+1. **`solo-full-company` (`department-owner`):**
+   - **Operating Model:** A single founder (or 2–4 co-founders each assigned one
+     department role in `[[org.people]]`) runs Engineering, Marketing, Finance,
+     and Legal in one workspace.
+   - **Bundled Practices:** `spec-driven-development`, `agents-branch-workflow`,
+     `workspace-coordinator`, `spec-index-agent`, `cross-vendor-review`,
+     `marketing-operations`, `accounting-operations`.
+   - **Recommended SaaS Connectors (`--with`):** `stripe-finance`,
+     `mercury-brex-treasury`, `google-analytics-search-console`,
+     `cms-social-publisher`, `docusign-pandadoc-legal`.
+2. **`engineering-department` (`department-owner`):**
+   - **Operating Model:** One Principal/VP of Engineering directs specification
+     authoring, milestone planning, multi-OS sandbox implementation, 18-lens
+     adversarial code review, and automatic `agents` → `dev` branch promotion.
+   - **Bundled Practices:** `spec-driven-development`, `agents-branch-workflow`,
+     `workspace-coordinator`, `spec-index-agent`, `cross-vendor-review`,
+     `reprobuild`.
+3. **`marketing-and-docs` (`department-owner`):**
+   - **Operating Model:** One Growth/Docs lead governs product positioning,
+     competitor matrices, public documentation (`live-docs`), marketing website
+     (`live-marketing-website`), `llms.txt` / `llms-full.txt` validation, and
+     social/community draft generation under the strict `publication.approve`
+     consent gate from [Marketing-Operations](../ah-lib/skills/Marketing-Operations.md).
+   - **Recommended SaaS Connectors (`--with`):** `hubspot-crm`,
+     `google-analytics-search-console`, `cms-social-publisher`.
+4. **`finance-and-legal` (`department-owner`):**
+   - **Operating Model:** One CFO/GC lead governs continuous double-entry ledger
+     reconciliation, cloud/LLM token unit-economics tracking, vendor invoice
+     verification, and MSA/DPA clause redlining against versioned playbooks under
+     `spend.approve` and `legal.approve` gates from
+     [Accounting-Operations](../ah-lib/skills/Accounting-Operations.md).
+   - **Recommended SaaS Connectors (`--with`):** `stripe-finance`,
+     `quickbooks-accounting`, `xero-accounting`, `mercury-brex-treasury`,
+     `docusign-pandadoc-legal`, `google-workspace-docs`.
+5. **`zero-human-company` (`zero-human`):**
+   - **Operating Model:** Full-company template configured with
+     `autonomy_mode = "zero-human"`. Sets
+     `question_automation.mode = "oracle-consensus"`, requires 3 independent
+     model families (`min_review_vendors = 3`) to approve code promotions and
+     outward artifacts, enforces hard `[org.spend]` daily/monthly ceilings, and
+     pages `human_trustee` over Telegram/Slack/email only when a circuit-breaker
+     trips.
+6. **`zero-human-maintainer` (`zero-human`):**
+   - **Operating Model:** Unattended repository maintenance watching GitHub/forge
+     issue and PR webhooks ([Trigger Bindings](Trigger-Bindings.md)),
+     reproducing reported bugs in CoW sandboxes, authoring regression tests and
+     fixes, passing 3-vendor adversarial review, and merging green changes under
+     a bounded daily token quota (`daily_spend_cap_usd = 50`).
 
 ### How `zero-human` Mode Adapts the Workspace Lifecycle
 
@@ -231,40 +353,180 @@ closed-loop mechanisms so tasks never block waiting for a human keystroke:
 4. **Hard Circuit-Breakers:** Enforces strict per-task and per-day token/cost
    ceilings ([Task Resource Management](Task-Resource-Management.md)) and
    [Outbound Secret Shielding](Outbound-Secret-Shielding.md). Any policy
-   violation or budget exhaustion immediately freezes the offending branch and
-   sends an escalation digest to the operator's external notification channel.
+   violation or budget exhaustion immediately freezes the offending branch,
+   marks the department circuit-breaker as `tripped`, and sends an escalation
+   digest to the operator's external notification channel.
 
-## CLI, WebUI, and TUI Surface
+## CLI Surface and Materialization Semantics
 
-### CLI
+### CLI Commands (`crates/ah-cli/src/workspace_cmd.rs`)
 
 ```text
-ah workspace init [--template <NAME>] [--dry-run] [PATH]
+ah workspace init [--template <NAME>] [--list-templates] [--dry-run]
+                  [--set <KEY=VALUE>...] [--with <CONNECTOR>...]
+                  [--name <WORKSPACE_NAME>] [PATH]
 ah workspace templates list [--json]
-ah workspace templates show <NAME>
+ah workspace templates show <NAME> [--json]
 ```
 
-- `ah workspace init --template solo-full-company` creates or updates
-  `.ah-workspace`, enables the template's practices in the workspace
-  configuration, creates any missing artifact directories with their starter
-  `README.md` files, and registers the template's persistent agents and
-  schedules.
-- `--dry-run` prints the exact configuration keys, directories, persistent
-  agents, and schedules that would be written without modifying disk or server
-  state.
+- **`ah workspace init --list-templates`** (and **`ah workspace templates list [--json]`**):
+  Discovers all installed and built-in Extensions carrying
+  `categories = ["workspace-template"]` via `LayeredExtensionStore` and prints a
+  structured table (or JSON array) with `name`, `title`, `autonomy_mode`,
+  `enabled_practices`, `recommended_connectors`, and `description`.
+- **`ah workspace templates show <NAME> [--json]`**:
+  Renders the full manifest breakdown for `<NAME>`: declared `[[options]]` (with
+  types and defaults), enabled practices, directory skeleton, `[org.roles]` and
+  `[org.escalation]` chains, recurring `[schedules]`, `[triggers]`, and
+  recommended `--with` connectors.
+- **`ah workspace init --template <NAME> [options] [PATH]`**:
+  1. **Template & Option Resolution:** Resolves `<NAME>` from
+     `LayeredExtensionStore` (`BuiltinCatalog` fallback). Parses each
+     `--set <KEY=VALUE>` override, validating `<KEY>` against the template's
+     declared `[[options]]` schema (`ExtraManifest::resolve_options`) or nested
+     `<practice>.<option>` keys, failing closed with a clear diagnostic on
+     unknown keys or type mismatches (`int`, `bool`, `enum`, `duration`,
+     `string`).
+  2. **Connector Preset Resolution (`--with <CONNECTOR>`):** Validates each
+     requested SaaS connector Extension (see
+     [Department SaaS Connectors](Department-SaaS-Connectors.md)), records
+     `extensions.<connector>.enabled = true` in the workspace configuration, and
+     reports any missing vault service credentials (`ah credentials add
+--service <svc> --credential <cred> --kind <kind>`) as actionable next-step
+     setup hints without failing workspace initialization.
+  3. **Dry-Run Preview (`--dry-run`):** Computes the exact `WorkspaceTemplatePlan`
+     (target `.ah-workspace` identity, `.agents/workspace.toml` configuration
+     diff, directories and starter `README.md` files to create vs. skip as
+     already existing, `[org]` roles/escalation/spend blocks, persistent agents,
+     and schedules) and prints it in human-readable or `--json` format without
+     writing a single byte to disk or mutating server state.
+  4. **Idempotent Disk & Config Materialization:**
+     - Creates `.ah-workspace` at the workspace root if absent (preserving any
+       existing `ws_<ULID>` identity when re-running on an initialized
+       workspace).
+     - Merges the template's configuration fragment into `.agents/workspace.toml`
+       (`Scope::WorkspaceFile`): `extensions.<template>.enabled = true`,
+       `extensions.<practice>.enabled = true`, interpolated option values,
+       `[org.roles]`, `[org.escalation]`, `[org.spend]`, and `[schedules]`.
+     - Creates each declared `[[workspace_template.directories]]` path and writes
+       its starter `README.md` **only if the file does not already exist**,
+       guaranteeing zero destructive overwrites on existing repositories.
+     - When connected to an enrolled server, reconciles the template's persistent
+       agents (`@coordinator`, `@spec-index`) and recurring scheduled tasks.
 
-### WebUI and TUI
+## WebUI Org-Chart and Heartbeat View
 
-- **New Workspace / Enroll Workspace Dialog:** Presents a template picker card
-  grid grouped into **Department-Owner (1 Human Per Department)** and
-  **Zero-Human Autonomous** templates, with an expandable preview of the bundled
-  practices, persistent oracles (`@coordinator`, `@spec-index`), and artifact
-  layout.
+### Purpose and Design
+
+Competitor platforms often force users to build manual org charts by assigning
+one narrow persona per node (`CEO -> CTO -> Frontend Dev -> QA`). Agent Harbor's
+architecture is fundamentally stronger — one human owns an entire department while
+persistent oracles (`@coordinator`, `@spec-index`) and the Manager Agent
+coordinate parallel worker fleets — yet operators still benefit from a **live,
+visual control plane** that shows:
+
+1. **Who owns which department and approval boundary** (`[org.roles]`,
+   `[[org.people]]`, `[org.escalation]`).
+2. **Which persistent oracles and recurring heartbeats are running**
+   (`@coordinator`, `@spec-index`, `[schedules]`, `[triggers]`).
+3. **Where autonomous spend and circuit-breakers stand right now**
+   (`[org.spend]`, `autonomy_mode`).
+
+### REST API Contract (`GET /api/v1/workspaces/{id}/org-chart`)
+
+`crates/ah-rest-server/` exposes a workspace-scoped projection endpoint
+(`GET /api/v1/workspaces/{id}/org-chart`, response type `WorkspaceOrgChartResponse`
+in `crates/ah-rest-api-contract/src/org.rs`) that deterministically joins:
+
+- The workspace's active template metadata (`template_name`, `template_title`,
+  `autonomy_mode`: `"department-owner"` | `"zero-human"`).
+- The resolved `OrgContext` (`crates/ah-org-context/src/lib.rs`):
+  - `roles`: role ID, title, department tag, granted `RequestCategory` set, and
+    resolved `SpendEnvelope` (`unlimited` or monthly/daily USD cap).
+  - `people`: person ID, display name, bound roles, communication channel badges,
+    and effective spend envelope (`OrgContext::spend_envelope(person_id)`).
+  - `escalation_chains`: ordered role and person chains per `RequestCategory`
+    (`requirements.approve`, `publication.approve`, `spend.approve`,
+    `legal.approve`, `default`) via `OrgContext::escalation_chain` and
+    `OrgContext::escalation_people`.
+- Persistent oracle sessions (`@coordinator`, `@spec-index`) and the workspace
+  Manager Agent: live session status (`active`, `idle`, `compacting`,
+  `hibernated`), last event cursor, and fork cache hit rate.
+- Department Heartbeats (from `ScheduledTaskStore` and `TriggerBindingStore`):
+  each schedule's ID, title, department, cron expression, `owner_role`,
+  `last_run_at`, `last_run_status` (`succeeded`, `running`, `failed`,
+  `misfired`), `next_run_at`, and latest artifact/session link.
+- Spend & Circuit-Breaker status: current period's accumulated spend USD per
+  role/workspace, remaining envelope percentage, and circuit-breaker state
+  (`armed`, `tripped`, `unlimited`).
+
+### WebUI Surface (`webui/app/src/routes/(app)/org-chart.tsx`)
+
+The WebUI navigation bar and workspace switcher include an **Org & Heartbeat**
+view (`/org-chart`) alongside the **New Workspace** template picker dialog:
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Workspace: acme-corp   Template: Solo Full-Company (department-owner)        │
+│ Autonomy: 1 Human / Dept   Circuit Breaker: ARMED ($412 / $2,500 monthly)    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ [1] ORGANIZATIONAL TOPOLOGY & ESCALATION GRAPH                               │
+│                                                                              │
+│        ┌──────────────────────────────────────────────────────┐              │
+│        │  Human Owner: Alice (@alice) — Role: founder_owner   │              │
+│        │  Grants: * (requirements, publication, spend, legal) │              │
+│        │  Spend Envelope: $2,500/mo ($412 used • 16.5%)       │              │
+│        └──────────┬───────────────────────────┬───────────────┘              │
+│                   │ directs & approves        │ queries zero-mutation fork   │
+│                   ▼                           ▼                              │
+│        ┌─────────────────────┐     ┌──────────────────────────────────┐      │
+│        │   Manager Agent     │◀───▶│ Persistent Oracles               │      │
+│        │   Status: Active    │     │ • @coordinator (cursor #1,482)   │      │
+│        │   Active Tasks: 4   │     │ • @spec-index  (142 specs index) │      │
+│        └──────────┬──────────┘     └──────────────────────────────────┘      │
+│                   │ dispatches CoW sandboxed sessions                        │
+│     ┌─────────────┼──────────────┬──────────────────────┐                    │
+│     ▼             ▼              ▼                      ▼                    │
+│ ┌────────┐   ┌──────────┐   ┌──────────┐          ┌──────────┐               │
+│ │  Eng   │   │Marketing │   │ Finance  │          │  Legal   │               │
+│ │specs/  │   │depts/mktg│   │depts/fin │          │depts/lgl │               │
+│ └────────┘   └──────────┘   └──────────┘          └──────────┘               │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ [2] RECURRING HEARTBEATS & TRIGGER CADENCE                                   │
+│ • [● Healthy] daily-cross-department-briefing (0 8 * * *) → @coordinator     │
+│   Last: 2h ago (Succeeded) • Next: in 22h • Artifact: reports/2026-10-22.md  │
+│ • [● Healthy] daily-ledger-reconciliation (0 6 * * *) → Finance              │
+│   Last: 4h ago (Succeeded) • Next: in 20h • Connectors: stripe, mercury      │
+│ • [▲ Pending Approval] weekly-marketing-ops-cycle (0 10 * * 1) → Marketing   │
+│   1 outbound draft held at escalation gate: publication.approve (Alice)      │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+Key interactive capabilities of the WebUI Org-Chart & Heartbeat View:
+
+1. **Department & Role Node Inspection:** Clicking any role or person node opens
+   a side drawer showing their granted `RequestCategory` permissions, bound
+   communication channels (Slack/Telegram/Email), active spend envelope, and
+   pending approval proposals waiting on that role.
+2. **Escalation Path Highlighter:** Selecting a request category filter
+   (`publication.approve`, `spend.approve`, `legal.approve`,
+   `requirements.approve`) highlights the exact deterministic fallback chain
+   across role nodes (`OrgContext::escalation_chain(category)`).
+3. **Heartbeat Timeline & Run Drill-Down:** Each recurring schedule or webhook
+   trigger displays a live health badge (`Healthy`, `Running`, `Misfired`,
+   `Blocked on Approval`), a "Run Now" manual trigger button, and a direct link
+   to the session transcript and textual artifacts produced by the latest tick.
+4. **Template Picker in New/Enroll Workspace Modal:** Grouping templates into
+   **Department-Owner (1 Human Per Department)** and **Zero-Human Autonomous**
+   cards with live previews of directories, roles, schedules, and selectable
+   `--with <connector>` chips.
 
 ## Cross-References
 
 - [Workspaces](Workspaces.md) — workspace detection, identity, and `.ah-workspace`
+- [Organizational Context](Organizational-Context.md) — `[org.roles]`, `[[org.people]]`, `[org.escalation]`, and `[org.spend]`
 - [Enabled Practices](Enabled-Practices.md) — practices as Extensions
+- [Department SaaS Connectors](Department-SaaS-Connectors.md) — turnkey `--with <connector>` presets for Finance, Marketing, and Legal
 - [Persistent Agents](Persistent-Agents.md) — `@coordinator` and `@spec-index` lifecycle and zero-mutation forking
 - [Coordinator Agent](Coordinator-Agent.md) — workspace-wide event feed and conflict intervention
 - [Spec Index Agent](Spec-Index-Agent.md) — materialized spec index and `ah spec ask`

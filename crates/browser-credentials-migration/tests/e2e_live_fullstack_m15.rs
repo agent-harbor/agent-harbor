@@ -10,10 +10,20 @@
 //!   * [`e2e_live_unattended_relogin_all_providers`]
 //!   * [`e2e_live_session_migration_non_device_bound`]
 //!
-//! These are the ONLY tests in the campaign that touch REAL provider accounts.
-//! They are gated by `AH_LIVE_CRED_TESTS=1` plus the presence of the
-//! age-decrypted per-provider secrets on a trusted runner (see
-//! `ah_cred_test_server::live_secret`). When the gate is off or the secrets are
+//! These tests touch REAL provider accounts, each behind the gate of the
+//! secret tier it needs (see `ah_cred_test_server::live_secret`):
+//!   * test 1 needs the account-takeover `hard_secret_refs` (TOTP seeds), so it
+//!     uses the Tier-2b hard gate: `AH_LIVE_CRED_TESTS=1` plus every hard ref of
+//!     an account decrypted on the locked-down `cred-live` runner;
+//!   * test 2 needs only a cached browser session — a `soft_secret_ref` — so it
+//!     uses the Tier-2a soft gate (`AH_LIVE_SOFT_CRED_TESTS=1` or
+//!     `AH_LIVE_CRED_TESTS=1`) and reads the session through `SoftSecrets`,
+//!     which cannot reach a hard reference.
+//!
+//! The Tier-2a cross-host propagation test
+//! (`e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask`) drives the
+//! `ah` binary and the in-process `ah-rest-server` relay, so it lives in
+//! `crates/ah-cli/tests/e2e_live_soft_credentials_m15.rs`. When the gate is off or the secrets are
 //! absent — which is the case in CI and every dev shell — each test **self-skips
 //! cleanly**: it prints the resolved skip reason (naming the unavailable
 //! accounts) and returns OK. It NEVER fakes a passing live result; a skip is the
@@ -37,7 +47,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use ah_authenticator::{RecordingAuditSink, TrustLevel};
-use ah_cred_test_server::live_secret::live_gate_from_env;
+use ah_cred_test_server::live_secret::{hard_live_gate_from_env, soft_live_gate_from_env};
 use ah_cred_test_server::quarantine::{
     FlakeClassifier, ProviderError, QuarantineLedger, RetryOutcome, RetryPolicy,
     run_with_retry_and_quarantine,
@@ -179,7 +189,9 @@ async fn drive_live_recovery(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_live_unattended_relogin_all_providers() {
-    let decision = live_gate_from_env();
+    // Tier 2b: an account is runnable when all of its hard refs (the TOTP seed
+    // the recovery solves) are decrypted.
+    let decision = hard_live_gate_from_env();
     if !decision.run {
         let msg = decision
             .skip_message()
@@ -280,9 +292,11 @@ const MIGRATION_SESSION_REF: &str = "cursor-browser-session";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_live_session_migration_non_device_bound() {
-    let decision = live_gate_from_env();
-    if !decision.run {
-        let msg = decision
+    // The session is a SOFT credential: the soft gate suffices, and its
+    // `SoftSecrets` read path cannot reach any hard reference.
+    let gate = soft_live_gate_from_env();
+    if !gate.run() {
+        let msg = gate
             .skip_message()
             .unwrap_or_else(|| "SKIP live credential suite: gate disabled".to_string());
         eprintln!("{msg}");
@@ -290,26 +304,25 @@ async fn e2e_live_session_migration_non_device_bound() {
     }
 
     // The non-device-bound migration target must itself be available.
-    if !decision.available_accounts().iter().any(|a| a == MIGRATION_ACCOUNT) {
+    let session_ref = gate.secrets().and_then(|s| s.get(MIGRATION_SESSION_REF));
+    let Some(session_ref) = session_ref else {
         let msg = format!(
             "SKIP live session migration: no live session for non-device-bound \
              provider '{MIGRATION_ACCOUNT}' ({MIGRATION_SESSION_REF} unavailable)"
         );
         eprintln!("{msg}");
         skip_void!(&msg);
-    }
+    };
 
     // --- Live path (trusted runner only; never reached in CI/dev) ------------
-    let cred_dir = decision
-        .cred_live_dir
-        .clone()
-        .expect("gate.run implies a resolved cred-live directory");
-
     // Load the REAL captured storageState for the non-device-bound provider.
-    let raw = read_secret(&cred_dir, MIGRATION_SESSION_REF)
-        .expect("cursor-browser-session secret present (account reported available)");
+    let raw = gate
+        .secrets()
+        .expect("a running soft gate exposes its secrets")
+        .read(session_ref)
+        .expect("cursor-browser-session secret readable (reported present)");
     let storage_state: serde_json::Value =
-        serde_json::from_str(&raw).expect("captured session must be storageState JSON");
+        serde_json::from_str(raw.expose()).expect("captured session must be storageState JSON");
 
     // Executor A -> SessionBundle; must be migratable (non-device-bound).
     let bundle = SessionBundle::from_storage_state(

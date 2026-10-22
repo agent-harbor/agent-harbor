@@ -514,6 +514,7 @@ impl DecisionContext {
             access_epoch: self.access_epoch,
             trace_id: self.trace_id.clone(),
             decided_at: chrono::Utc::now().timestamp(),
+            detail: None,
         }
     }
 }

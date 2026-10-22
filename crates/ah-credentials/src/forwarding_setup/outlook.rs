@@ -171,6 +171,58 @@ impl OutlookUiLocators {
     }
 }
 
+/// A locator's label for a recipe (every locator used here is named).
+fn label(locator: Locator) -> String {
+    locator.accessible_name().unwrap_or_default().to_string()
+}
+
+/// The manual forwarding recipe (§ 6 of the spec; [`super::manual`]) for
+/// Outlook on the web, in the labels of [`OutlookUiLocators`] and the values
+/// the playbook adds: a rule "Sender address includes `@mail.anthropic.com`"
+/// with "Redirect to" the login address.
+pub fn manual_recipe(domains: &[String]) -> super::manual::ManualRecipe {
+    let values = sender_contains_values(domains);
+    super::manual::ManualRecipe::new(
+        MailProvider::OutlookM365.id(),
+        domains,
+        Some(PERSONAL_RULES_URL.to_string()),
+        vec![
+            format!(
+                "Open Settings → Mail → Rules ({PERSONAL_RULES_URL}; Microsoft 365: \
+                 {WORK_RULES_URL}) and choose \"{}\".",
+                label(OutlookUiLocators::add_new_rule())
+            ),
+            format!(
+                "In \"{}\" enter {OUTLOOK_RULE_NAME}.",
+                label(OutlookUiLocators::rule_name())
+            ),
+            format!(
+                "In \"{}\" choose \"{CONDITION_SENDER_INCLUDES}\" and add {} (press Enter after \
+                 each value). Add no other condition.",
+                label(OutlookUiLocators::condition_picker()),
+                values.join(" and ")
+            ),
+            format!(
+                "In \"{}\" choose \"{ACTION_REDIRECT}\" and add the forwarding address above \
+                 (press Enter).",
+                label(OutlookUiLocators::action_picker())
+            ),
+            format!(
+                "Leave \"{}\" off and choose \"{}\".",
+                label(OutlookUiLocators::stop_processing()),
+                label(OutlookUiLocators::save())
+            ),
+            format!(
+                "On Settings → Mail → Forwarding ({PERSONAL_FORWARDING_URL}; Microsoft 365: \
+                 {WORK_FORWARDING_URL}) leave \"{}\" off.",
+                label(OutlookUiLocators::forwarding_switch())
+            ),
+        ],
+        format!("{CONDITION_SENDER_INCLUDES} {}", values.join(" or ")),
+        ACTION_REDIRECT.to_string(),
+    )
+}
+
 fn mentions(text: &str, address: &str) -> bool {
     text.to_ascii_lowercase().contains(&address.to_ascii_lowercase())
 }

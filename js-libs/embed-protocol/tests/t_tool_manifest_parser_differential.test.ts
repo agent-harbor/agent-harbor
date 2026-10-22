@@ -101,8 +101,12 @@ import {
 import { MANIFEST_VECTORS } from '../src/generated/manifest-vectors.js';
 import {
   CONFUSABLE_FOLD_COUNT,
+  IMPLEMENTED_SCHEMA_REGISTRY_VERSIONS,
+  MAX_RESULT_BYTES,
   MAX_SAFE_MANIFEST_INTEGER,
   MAX_TOOL_NAME_BYTES,
+  MAX_TOOL_TIMEOUT_MS,
+  MIN_TOOL_TIMEOUT_MS,
   SHIPPED_LIMITS,
   canonicalDocument,
   compareByCodePoint,
@@ -111,6 +115,7 @@ import {
   identifierScripts,
   isHighlyRestrictive,
   isRefusal,
+  maxResultBytesCountsAttachmentBytes,
   parseJson,
   parsePayload,
   parseToolManifest,
@@ -124,6 +129,7 @@ import {
   skeletonPass,
   stringCharAdmitted,
   toCanonicalJson,
+  toolMembersForVersion,
   utf8Length,
   type CanonicalValue,
   type ManifestLimits,
@@ -207,6 +213,39 @@ function pinnedFoldTableArtifact(): {
   );
   return JSON.parse(readFileSync(path, 'utf8'));
 }
+
+/**
+ * The committed conformance-vector artifact, read from the platform repository
+ * by path.
+ *
+ * **(M22 residual 2)** Read rather than imported, for the reason the fold table
+ * is: the `.json` lives in the *other* repository and the `.ts` twin beside this
+ * file is rendered from the same generator run, so comparing this side's
+ * hand-written table to the `.json` is a comparison against the artifact, while
+ * comparing it to the `.ts` would at best compare two renderings of one run.
+ * `just check-cross-tree-generated-artifacts` is what keeps the two copies
+ * byte-identical.
+ *
+ * Only the `registry_versions` section is read here; the vectors themselves come
+ * through the generated module, which is what the vector loop above consumes.
+ */
+function pinnedVectorsArtifact(): {
+  readonly schema: string;
+  readonly registry_versions: readonly {
+    readonly version: number;
+    readonly tool_members: readonly string[];
+    readonly hashes_timeout_ms: boolean;
+    readonly min_tool_timeout_ms: number | null;
+    readonly max_tool_timeout_ms: number | null;
+    readonly max_result_bytes: number;
+    readonly max_result_bytes_counts_attachment_bytes: boolean;
+  }[];
+} {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const path = join(here, '..', '..', '..', 'platform', 'api', 'third-party-manifest-vectors.json');
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
 /**
  * The eleven per-script conformance fixtures — the Rust side's own eleven, fed
  * to this implementation.
@@ -1860,20 +1899,232 @@ describe('t_tool_manifest_parser_differential', () => {
 
   /** The canonical document is built through the one encoder on this side too. */
   it('builds the canonical document through the shared encoder', () => {
-    const parsed = parseToolManifest(
+    // Both versions, because the encoder is now version-parameterised and a
+    // single-version fixture cannot tell a correct filter from no filter.
+    for (const id of ['accepted_one_tool', 'accepted_v2_one_tool']) {
+      const parsed = parseToolManifest(
+        MANIFEST_VECTORS.find(vector => vector.id === id)?.input as string,
+      );
+      expect(isRefusal(parsed), id).toBe(false);
+      if (isRefusal(parsed)) {
+        continue;
+      }
+      expect(canonicalDocument(parsed.tools, parsed.schemaRegistryVersion), id).toBe(
+        parsed.canonicalJson,
+      );
+      // And re-parsing the canonical form reproduces it, which is the stability
+      // the freeze depends on.
+      const round = parseToolManifest(parsed.canonicalJson);
+      expect(isRefusal(round), id).toBe(false);
+      if (!isRefusal(round)) {
+        expect(round.canonicalJson, id).toBe(parsed.canonicalJson);
+        expect(round.schemaRegistryVersion, id).toBe(parsed.schemaRegistryVersion);
+      }
+    }
+  });
+
+  /**
+   * **(M22 residual 2)** The per-version grammar, diffed as SETS against the
+   * generated artifact — in both directions, and never against the Rust source
+   * or against the other implementation.
+   *
+   * # Why a conformance vector cannot carry this
+   *
+   * A vector is an input and an outcome, so the vector loop above establishes
+   * that the two parsers agree **on the inputs someone thought of**. The member
+   * set is the thing nobody thinks of. Two concrete failures the vectors would
+   * miss or mis-diagnose:
+   *
+   * * a transcription that left `timeout_ms` out of version 2's member list
+   *   refuses every version-2 document as `missing_member` — which disagrees
+   *   with the artifact on five accepted vectors, so the vectors DO catch it,
+   *   but they report it as five unrelated failures rather than as the one
+   *   missing member;
+   * * a transcription that put `timeout_ms` in version **1**'s list accepts
+   *   `rejected_v1_timeout_declared` and refuses every *other* version-1
+   *   vector as `missing_member` — 33 failures for one wrong row.
+   *
+   * Either way the set difference names the member, which is the difference
+   * between a failing suite and a diagnosis.
+   */
+  it('diffs the per-version tool member sets as SETS against the committed artifact', () => {
+    const artifact = pinnedVectorsArtifact();
+
+    // ---- Calibrate the reader BEFORE believing any silence from it ---------
+    //
+    // A reader that found no versions would make every set difference empty and
+    // this whole test vacuous, which is the exact shape this campaign keeps
+    // finding. So: a known-present positive and a known-absent negative, both
+    // by hand, both over the ARTIFACT rather than over this side's constants.
+    const byVersion = new Map(artifact.registry_versions.map(row => [row.version, row]));
+    expect(
+      byVersion.get(2)?.tool_members,
+      'the known-present positive: version 2 carries `timeout_ms`',
+    ).toContain('timeout_ms');
+    expect(
+      byVersion.get(1)?.tool_members,
+      'the known-absent negative: version 1 does not',
+    ).not.toContain('timeout_ms');
+    // And the schema, named: a v1 document read as v2 carries no
+    // `registry_versions` at all, so `artifact.registry_versions` would be
+    // `undefined` and every assertion below would throw rather than pass.
+    expect(artifact.schema).toBe('tpwi.manifest.vectors.v2');
+
+    // ---- The version LIST itself, as a set, both directions ---------------
+    const artifactVersions = new Set(artifact.registry_versions.map(row => row.version));
+    const transcribedVersions = new Set(IMPLEMENTED_SCHEMA_REGISTRY_VERSIONS);
+    expect(
+      [...artifactVersions].filter(v => !transcribedVersions.has(v)),
+      'versions the artifact declares and this side does not implement',
+    ).toEqual([]);
+    expect(
+      [...transcribedVersions].filter(v => !artifactVersions.has(v)),
+      'versions this side implements and the artifact does not declare',
+    ).toEqual([]);
+
+    // ---- The MEMBER SET per version, both directions ----------------------
+    for (const row of artifact.registry_versions) {
+      const fromArtifact = new Set(row.tool_members);
+      const fromHere = new Set(toolMembersForVersion(row.version));
+      expect(fromArtifact.size, `v${row.version}: the artifact must carry no duplicate`).toBe(
+        row.tool_members.length,
+      );
+      expect(
+        [...fromArtifact].filter(m => !fromHere.has(m)),
+        `v${row.version}: members the artifact declares and this side does not require`,
+      ).toEqual([]);
+      expect(
+        [...fromHere].filter(m => !fromArtifact.has(m)),
+        `v${row.version}: members this side requires and the artifact does not declare`,
+      ).toEqual([]);
+      // ORDER too, not only membership: the canonical form sorts members, so a
+      // set equality with a different order would pass here and move hashes.
+      expect(row.tool_members, `v${row.version}: canonical member ORDER`).toEqual(
+        [...row.tool_members].sort(compareByCodePoint),
+      );
+
+      // ---- The per-version BOUNDS -----------------------------------------
+      expect(row.hashes_timeout_ms, `v${row.version}: hashes_timeout_ms`).toBe(
+        fromHere.has('timeout_ms'),
+      );
+      // DERIVED controls first, so the bare literals below cannot shadow them.
+      if (row.hashes_timeout_ms) {
+        expect(row.min_tool_timeout_ms, `v${row.version}: timeout floor`).toBe(MIN_TOOL_TIMEOUT_MS);
+        expect(row.max_tool_timeout_ms, `v${row.version}: timeout ceiling`).toBe(
+          MAX_TOOL_TIMEOUT_MS,
+        );
+      } else {
+        // `null`, not the bound: a bound reported for a version that cannot
+        // declare the thing it bounds is a bound a reader will apply.
+        expect(row.min_tool_timeout_ms, `v${row.version}: no floor without the member`).toBeNull();
+        expect(row.max_tool_timeout_ms, `v${row.version}: no ceiling`).toBeNull();
+      }
+      expect(row.max_result_bytes, `v${row.version}: the result ceiling`).toBe(MAX_RESULT_BYTES);
+      expect(
+        row.max_result_bytes_counts_attachment_bytes,
+        `v${row.version}: version 2's changed MEANING for max_result_bytes`,
+      ).toBe(maxResultBytesCountsAttachmentBytes(row.version));
+    }
+
+    // ---- The independently transcribed BARE LITERALS, placed AFTER the
+    // ---- derived controls so they cannot shadow them -----------------------
+    //
+    // Transcribed from `manifest/limits.rs` by hand, so a change to the shipped
+    // constant that reached the artifact and this file together — one edit, two
+    // copies, both derived — still fails here.
+    expect(byVersion.get(2)?.min_tool_timeout_ms, 'the bare literal floor').toBe(1);
+    expect(byVersion.get(2)?.max_tool_timeout_ms, 'the bare literal ceiling').toBe(120000);
+    expect(byVersion.get(1)?.max_result_bytes, 'the bare literal result ceiling').toBe(1048576);
+    expect(byVersion.get(2)?.max_result_bytes, 'the same ceiling under v2').toBe(1048576);
+    expect(byVersion.get(1)?.tool_members, 'the bare literal v1 member set').toEqual([
+      'egress_class',
+      'idempotent',
+      'max_result_bytes',
+      'name',
+      'read_write_class',
+      'schema',
+    ]);
+    expect(byVersion.get(2)?.tool_members, 'the bare literal v2 member set').toEqual([
+      'egress_class',
+      'idempotent',
+      'max_result_bytes',
+      'name',
+      'read_write_class',
+      'schema',
+      'timeout_ms',
+    ]);
+    // Two versions, so neither assertion above is satisfied by the other.
+    expect(artifact.registry_versions).toHaveLength(2);
+  });
+
+  /**
+   * **(M22 residual 2)** The version-2 half of the differential is NOT vacuous,
+   * and a registry bump is a re-consent on this side too.
+   *
+   * The vector loop asserts agreement over whatever the artifact carries, which
+   * is satisfied perfectly by an artifact carrying no version-2 vector at all —
+   * the state M22 residual 2 names. So the distribution is asserted, in both
+   * outcome directions, and the re-consent property is measured rather than
+   * described: the version-1 and version-2 canonical forms of the otherwise
+   * identical tool must DIFFER.
+   */
+  it('covers schema-registry version 2 in both outcome directions', () => {
+    const versionOf = (input: string): number | undefined => {
+      const match = /"schema_registry_version"\s*:\s*(-?\d+)/.exec(input);
+      return match === null ? undefined : Number.parseInt(match[1] as string, 10);
+    };
+    // CALIBRATION of the little reader above, before any count is believed.
+    expect(versionOf('{"schema_registry_version":2,"tools":[]}'), 'known-present').toBe(2);
+    expect(versionOf('{"tools":[]}'), 'known-absent').toBeUndefined();
+
+    const v2 = MANIFEST_VECTORS.filter(vector => versionOf(vector.input) === 2);
+    const v2accepted = v2.filter(vector => vector.outcome === 'accepted');
+    const v2rejected = v2.filter(vector => vector.outcome === 'rejected');
+    expect(v2accepted.length, 'version-2 ACCEPTED vectors').toBeGreaterThanOrEqual(4);
+    expect(v2rejected.length, 'version-2 REFUSED vectors').toBeGreaterThanOrEqual(5);
+    // And version 1 is still covered, so adding version 2 did not displace it.
+    expect(
+      MANIFEST_VECTORS.filter(vector => versionOf(vector.input) === 1).length,
+      'version-1 vectors',
+    ).toBeGreaterThanOrEqual(30);
+
+    // ---- The re-consent property, measured --------------------------------
+    //
+    // One variable changed: the declared version, and the `timeout_ms` version 2
+    // requires and version 1 forbids. If the canonical forms agreed, a grant
+    // frozen under one version would be enforceable under the other, which is
+    // exactly what `RegistryCompatibility` exists to refuse.
+    const v1 = parseToolManifest(
       MANIFEST_VECTORS.find(vector => vector.id === 'accepted_one_tool')?.input as string,
     );
-    expect(isRefusal(parsed)).toBe(false);
-    if (isRefusal(parsed)) {
+    const two = parseToolManifest(
+      MANIFEST_VECTORS.find(vector => vector.id === 'accepted_v2_one_tool')?.input as string,
+    );
+    expect(isRefusal(v1)).toBe(false);
+    expect(isRefusal(two)).toBe(false);
+    if (isRefusal(v1) || isRefusal(two)) {
       return;
     }
-    expect(canonicalDocument(parsed.tools)).toBe(parsed.canonicalJson);
-    // And re-parsing the canonical form reproduces it, which is the stability
-    // the freeze depends on.
-    const round = parseToolManifest(parsed.canonicalJson);
-    expect(isRefusal(round)).toBe(false);
-    if (!isRefusal(round)) {
-      expect(round.canonicalJson).toBe(parsed.canonicalJson);
+    expect(v1.schemaRegistryVersion).toBe(1);
+    expect(two.schemaRegistryVersion).toBe(2);
+    expect(two.canonicalJson, 'a registry bump must move the canonical bytes').not.toBe(
+      v1.canonicalJson,
+    );
+    // ...and the version-1 bytes are UNCHANGED by version 2 existing, which is
+    // what makes "implemented but not default" true rather than asserted: this
+    // is the artifact's own frozen value for the vector, so a version filter
+    // that leaked `timeout_ms` into version 1 fails here.
+    const frozenV1 = MANIFEST_VECTORS.find(vector => vector.id === 'accepted_one_tool');
+    expect(frozenV1?.outcome, 'the v1 control must be an ACCEPTED vector').toBe('accepted');
+    if (frozenV1?.outcome === 'accepted') {
+      expect(v1.canonicalJson).toBe(frozenV1.canonical);
     }
+    // The version-2 document's `timeout_ms` is inside the bytes the hash is over
+    // — the member sorts LAST, after `schema`.
+    expect(two.canonicalJson).toContain('"timeout_ms":45000}');
+    expect(two.tools[0]?.timeoutMs).toBe(45000);
+    // And the v1 tool carries NO timeout at all, rather than a defaulted one.
+    expect(v1.tools[0]?.timeoutMs).toBeUndefined();
+    expect(v1.canonicalJson).not.toContain('timeout_ms');
   });
 });

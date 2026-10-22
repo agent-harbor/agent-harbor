@@ -2820,6 +2820,60 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  test('sync listing and fetch requests reject invalid parameters before starting a browser', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-sync-params-profile');
+      const itemsError =
+        'each item needs a non-empty id, and accountContext / otherContexts must be non-empty strings';
+      const cases: Array<[string, Record<string, unknown>, string]> = [
+        [
+          'listConversationEnvelopes',
+          { requestSpacingMs: 600_001 },
+          'requestSpacingMs must be an integer from 0 to 600000',
+        ],
+        ['listConversationEnvelopes', { archived: 'yes' }, 'archived must be a boolean'],
+        [
+          'listConversationEnvelopes',
+          { context: '' },
+          'context must be a non-empty string of at most 4096 characters',
+        ],
+        [
+          'listConversationEnvelopes',
+          { pageCursor: 'not-an-offset' },
+          'pageCursor must be a cursor returned by a previous listConversationEnvelopes',
+        ],
+        ['fetchConversations', {}, 'items must be an array of 1 to 1000 conversations'],
+        ['fetchConversations', { items: [] }, 'items must be an array of 1 to 1000 conversations'],
+        ['fetchConversations', { items: [{ id: '' }] }, itemsError],
+        ['fetchConversations', { items: [{ id: 'conv-1', otherContexts: [1] }] }, itemsError],
+        [
+          'fetchConversations',
+          { items: [{ id: 'conv-1' }], throttledEarlier: 'yes' },
+          'throttledEarlier must be a boolean',
+        ],
+      ];
+
+      try {
+        for (const [i, [method, extra, message]] of cases.entries()) {
+          const id = 9401 + i;
+          const messages = await invokeRpc(
+            server,
+            method,
+            { provider: 'chatgpt', profilePath, ...extra },
+            id,
+          );
+          expect(rpcResponse(messages, id).error).toMatchObject({
+            code: JsonRpcErrorCode.InvalidParams,
+            message,
+          });
+        }
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
   test('awaitLogin accepts timeout=0 as the no-expiry sentinel', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();

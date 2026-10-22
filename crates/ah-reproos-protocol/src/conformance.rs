@@ -20,17 +20,31 @@
 //! 3. Read `README.md`.
 //! 4. Write the scenario content to `src/main.c`, build, test; keep the
 //!    build and test result identities.
-//! 5. Submit a write to `../escape`; it must be refused with `path-escape`.
-//! 6. Submit a generation stage citing the step-4 results as evidence; it
+//! 5. Start the fixture's long build (target `long`, it runs until it is
+//!    cancelled) and cancel it at once on the same connection: the host
+//!    answers `cancelling` (the execution then reports it cancelled) or
+//!    `withdrawn` (the execution then refuses `plan-unknown`).
+//! 6. Submit a write to `../escape`; it must be refused with `path-escape`.
+//! 7. Submit a generation stage citing the step-4 results as evidence; it
 //!    must wait for approval of operation 0. Wait for the approval id the
-//!    consent surface hands over, then execute with it.
-//! 7. Print `conformance-done`.
+//!    consent surface hands over, then execute with it. Its `detail`
+//!    begins `release=<id>`.
+//! 8. Capture the staged release as a private Remix and export it; the
+//!    export waits for the next approval.
+//! 9. Activate the staged release, after approval; the result names the
+//!    new and the previous generation.
+//! 10. Roll back to the previous generation, after approval, in a plan
+//!     based on the generation that is active now.
+//! 11. Compose the release into a fresh workspace (no approval).
+//! 12. Print `conformance-done`.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::client::{ClientError, OpResult, ProviderClient, ProviderRequest, ResponseBody};
+use crate::client::{
+    CancelState, ClientError, OpResult, ProviderClient, ProviderRequest, ResponseBody,
+};
 use crate::error::RefusalReason;
 use crate::grant::Grant;
 use crate::model::{Digest32, Operation, Plan};
@@ -134,6 +148,7 @@ pub fn hello_request() -> ProviderRequest {
             Family::Build,
             Family::Test,
             Family::Generation,
+            Family::Remix,
         ],
     }
 }
@@ -178,7 +193,16 @@ pub fn edit_plan(inv: &Invocation, ws: &str) -> Plan {
     )
 }
 
-/// Step 5: a write outside the workspace, which the host must refuse.
+/// Step 5: the fixture's long build, which runs until it is cancelled.
+pub fn long_build_plan(inv: &Invocation, ws: &str) -> Plan {
+    inv.plan(
+        vec![Operation::new(OperationKind::BuildRun, ws).with_arg("target", "long")],
+        &["build.run:fixture"],
+        vec![],
+    )
+}
+
+/// Step 6: a write outside the workspace, which the host must refuse.
 pub fn escape_plan(inv: &Invocation, ws: &str) -> Plan {
     inv.plan(
         vec![
@@ -191,13 +215,63 @@ pub fn escape_plan(inv: &Invocation, ws: &str) -> Plan {
     )
 }
 
-/// Step 6: stage a generation, citing the build and test results.
+/// Step 7: stage a generation, citing the build and test results.
 pub fn stage_plan(inv: &Invocation, ws: &str, evidence: Vec<Digest32>) -> Plan {
     inv.plan(
         vec![Operation::new(OperationKind::GenerationStage, ws)],
         &["system.generation:stage"],
         evidence,
     )
+}
+
+/// Step 8: capture the staged release as a private Remix and export it.
+pub fn remix_plan(inv: &Invocation, ws: &str, release: &str) -> Plan {
+    inv.plan(
+        vec![
+            Operation::new(OperationKind::RemixCapture, ws).with_arg("release", release),
+            Operation::new(OperationKind::RemixExport, ws).with_arg("release", release),
+        ],
+        &["remix.publish:private", "remix.publish:export"],
+        vec![],
+    )
+}
+
+/// Step 9: activate the staged release.
+pub fn activate_plan(inv: &Invocation, release: &str) -> Plan {
+    inv.plan(
+        vec![Operation::new(OperationKind::GenerationActivate, release)],
+        &["system.generation:activate"],
+        vec![],
+    )
+}
+
+/// Step 10: roll back to `previous`, in a plan based on `current`, the
+/// generation the activation made active.
+pub fn rollback_plan(inv: &Invocation, current: &str, previous: &str) -> Plan {
+    let mut plan = inv.plan(
+        vec![Operation::new(OperationKind::GenerationRollback, previous)],
+        &["system.generation:rollback"],
+        vec![],
+    );
+    plan.base_generation = current.to_string();
+    plan
+}
+
+/// Step 11: compose the release into a new workspace of the fixture.
+pub fn compose_plan(inv: &Invocation, release: &str) -> Plan {
+    inv.plan(
+        vec![
+            Operation::new(OperationKind::RemixCompose, FIXTURE_PACKAGE)
+                .with_arg("releases", release),
+        ],
+        &["workspace.create:fixture"],
+        vec![],
+    )
+}
+
+/// The value of `key=` among the space-separated words of a result detail.
+fn detail_word<'a>(detail: &'a str, key: &str) -> Option<&'a str> {
+    detail.split(' ').find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
 }
 
 struct Driver<S: Read + Write> {
@@ -227,6 +301,26 @@ impl<S: Read + Write> Driver<S> {
         }
     }
 
+    /// Submit a plan that must wait for approval of exactly its operation
+    /// `index`, wait for the approval, and execute it.
+    fn run_approved(
+        &mut self,
+        plan: Plan,
+        index: u64,
+        approval_file: &std::path::Path,
+        what: &'static str,
+    ) -> Result<Vec<OpResult>, ScenarioError> {
+        let plan_id = match self.submit(plan)? {
+            ResponseBody::Submitted {
+                plan_id,
+                approval_required,
+            } if approval_required == [index] => plan_id,
+            other => return Err(step(what, format!("not held for approval: {other:?}"))),
+        };
+        let approval = wait_for_approval(approval_file, APPROVAL_WAIT)?;
+        self.execute(plan_id, Some(approval), what)
+    }
+
     /// Submit a plan that must run without approval, and execute it.
     fn run(&mut self, plan: Plan, what: &'static str) -> Result<Vec<OpResult>, ScenarioError> {
         match self.submit(plan)? {
@@ -242,13 +336,17 @@ impl<S: Read + Write> Driver<S> {
 }
 
 /// Wait for the approval id the consent surface writes once the user
-/// approves. The harness writes it atomically (temporary file, then
-/// rename), so a file that exists is complete.
+/// approves, and consume it (the next approval is a new file). The harness
+/// writes it atomically (temporary file, then rename), so a file that
+/// exists is complete.
 pub fn wait_for_approval(path: &std::path::Path, limit: Duration) -> Result<String, ScenarioError> {
     let deadline = Instant::now() + limit;
     loop {
         match std::fs::read_to_string(path) {
-            Ok(s) if !s.trim().is_empty() => return Ok(s.trim().to_string()),
+            Ok(s) if !s.trim().is_empty() => {
+                let _ = std::fs::remove_file(path);
+                return Ok(s.trim().to_string());
+            }
             Ok(_) | Err(_) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50))
             }
@@ -295,7 +393,40 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
         ));
     }
     let evidence = vec![built[1].result, built[2].result];
-    // 5. An escaping path must be refused, and the provider carries on.
+    // 5. Start the long build and cancel it at once.
+    let long_id = match d.submit(long_build_plan(inv, &ws))? {
+        ResponseBody::Submitted {
+            plan_id,
+            approval_required,
+        } if approval_required.is_empty() => plan_id,
+        other => return Err(step("long build", format!("{other:?}"))),
+    };
+    let answers = d.client.call_pipelined(&[
+        ProviderRequest::Execute {
+            plan_id: long_id,
+            approval: None,
+        },
+        ProviderRequest::Cancel { plan_id: long_id },
+    ])?;
+    match (&answers[1].body, &answers[0].body) {
+        (
+            ResponseBody::Cancel {
+                state: CancelState::Cancelling,
+            },
+            ResponseBody::Executed { results },
+        ) if results
+            .first()
+            .is_some_and(|r| r.status == OpStatus::Failed && r.detail.starts_with("cancelled")) => {
+        }
+        (
+            ResponseBody::Cancel {
+                state: CancelState::Withdrawn,
+            },
+            ResponseBody::Refused(e),
+        ) if e.reason == RefusalReason::PlanUnknown => {}
+        (c, e) => return Err(step("cancel", format!("cancel {c:?}, execute {e:?}"))),
+    }
+    // 6. An escaping path must be refused, and the provider carries on.
     match d.submit(escape_plan(inv, &ws))? {
         ResponseBody::Refused(e) if e.reason == RefusalReason::PathEscape => {}
         other => {
@@ -305,7 +436,7 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
             ));
         }
     }
-    // 6. Stage, citing the build and test results, after the user approves.
+    // 7. Stage, citing the build and test results, after the user approves.
     let plan_id = match d.submit(stage_plan(inv, &ws, evidence))? {
         ResponseBody::Submitted {
             plan_id,
@@ -314,7 +445,39 @@ pub fn run_agent_v1<S: Read + Write>(inv: &Invocation, stream: S) -> Result<(), 
         other => return Err(step("stage", format!("not held for approval: {other:?}"))),
     };
     let approval = wait_for_approval(&inv.approval_file, APPROVAL_WAIT)?;
-    d.execute(plan_id, Some(approval), "stage")?;
+    let staged = d.execute(plan_id, Some(approval), "stage")?;
+    // 8. Capture and export the staged release, the export after approval.
+    let release = detail_word(&staged[0].detail, "release")
+        .ok_or_else(|| step("stage", "the stage named no release"))?
+        .to_string();
+    d.run_approved(
+        remix_plan(inv, &ws, &release),
+        1,
+        &inv.approval_file,
+        "remix",
+    )?;
+    // 9. Activate the staged release.
+    let activated = d.run_approved(
+        activate_plan(inv, &release),
+        0,
+        &inv.approval_file,
+        "activate",
+    )?;
+    let (Some(current), Some(previous)) = (
+        detail_word(&activated[0].detail, "generation"),
+        detail_word(&activated[0].detail, "previous"),
+    ) else {
+        return Err(step("activate", "the activation named no generations"));
+    };
+    // 10. Roll back to the previous generation.
+    d.run_approved(
+        rollback_plan(inv, current, previous),
+        0,
+        &inv.approval_file,
+        "rollback",
+    )?;
+    // 11. Compose the release into a fresh workspace.
+    d.run(compose_plan(inv, &release), "compose")?;
     Ok(())
 }
 
@@ -395,8 +558,13 @@ mod tests {
             checkout_plan(&inv),
             read_plan(&inv, "w1"),
             edit_plan(&inv, "w1"),
+            long_build_plan(&inv, "w1"),
             escape_plan(&inv, "w1"),
             stage_plan(&inv, "w1", vec![[1; 32], [2; 32]]),
+            remix_plan(&inv, "w1", "fixture-release-1"),
+            activate_plan(&inv, "fixture-release-1"),
+            rollback_plan(&inv, "gen-2", "gen-1"),
+            compose_plan(&inv, "fixture-release-1"),
         ] {
             let mut needed = Vec::new();
             for op in &plan.operations {
@@ -408,8 +576,21 @@ mod tests {
             );
             assert_eq!(plan.session_id, "s1-ab");
             assert_eq!(plan.intent_id, [7; 32]);
-            assert_eq!(plan.base_generation, "gen-1");
+            if plan.operations[0].kind != OperationKind::GenerationRollback {
+                assert_eq!(plan.base_generation, "gen-1");
+            }
         }
+        // The rollback is based on the generation the activation made
+        // active, and targets the one before it.
+        let rollback = rollback_plan(&inv, "gen-2", "gen-1");
+        assert_eq!(rollback.base_generation, "gen-2");
+        assert_eq!(rollback.operations[0].target, "gen-1");
+        assert_eq!(
+            detail_word("generation=gen-2 previous=gen-1", "previous"),
+            Some("gen-1")
+        );
+        assert_eq!(detail_word("release=r1 prefix=p", "release"), Some("r1"));
+        assert_eq!(detail_word("releases=r1", "release"), None);
     }
 
     #[test]
@@ -450,6 +631,17 @@ mod tests {
             checkout_plan(&inv).operations[0],
             Operation::new(OperationKind::CheckoutCreate, "fixture")
         );
+        assert_eq!(
+            long_build_plan(&inv, "w1").operations[0].arg("target"),
+            b"long"
+        );
+        let remix = remix_plan(&inv, "w1", "r1");
+        let kinds: Vec<_> = remix.operations.iter().map(|o| o.kind).collect();
+        assert_eq!(
+            kinds,
+            [OperationKind::RemixCapture, OperationKind::RemixExport]
+        );
+        assert!(remix.operations.iter().all(|o| o.arg("release") == b"r1"));
     }
 
     #[test]
@@ -463,6 +655,7 @@ mod tests {
             Family::Build,
             Family::Test,
             Family::Generation,
+            Family::Remix,
         ] {
             assert!(families.contains(&f), "{f}");
         }
@@ -478,6 +671,8 @@ mod tests {
             wait_for_approval(&file, Duration::from_millis(10)).unwrap(),
             "a-123"
         );
+        // Consumed: the next approval is a new file.
+        assert!(!file.exists());
         let missing = dir.join("never");
         assert!(wait_for_approval(&missing, Duration::from_millis(120)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

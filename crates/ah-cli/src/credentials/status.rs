@@ -126,6 +126,9 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
         None => None,
     };
     let query = options.query();
+    // Held logins (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held
+    // logins): their state comes from this host's registry, not the daemon.
+    let held = HeldCells::load(credentials).await;
     let mut interrupt = Interrupt::install()?;
     let mut out = std::io::stdout();
 
@@ -140,6 +143,7 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
                     connection,
                     &query,
                     selection.as_ref(),
+                    &held,
                     options.json,
                     &mut interrupt,
                 )
@@ -147,7 +151,7 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
             } else {
                 let list = connection.list(&query).await?;
                 let list = select_accounts(list, selection.as_ref())?;
-                print_list(&mut out, &list, options.json)
+                print_list(&mut out, &list, &held, options.json)
             }
         }
         Err(ConnectError::Unreachable(reason)) => {
@@ -159,13 +163,14 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
                     &store,
                     &query,
                     selection.as_ref(),
+                    &held,
                     options.json,
                     &mut interrupt,
                 )
                 .await
             } else {
                 let list = select_accounts(store.list(&query).await?, selection.as_ref())?;
-                print_list(&mut out, &list, options.json)
+                print_list(&mut out, &list, &held, options.json)
             }
         }
         Err(ConnectError::Refused(error)) => Err(error),
@@ -482,15 +487,18 @@ impl Interrupt {
 /// Where a watch writes: NDJSON lines, or a redrawn table.
 struct WatchOutput {
     json: bool,
+    /// The CREDENTIAL cells of held logins.
+    held: HeldCells,
     /// Clear the screen before each redraw (stdout is a terminal).
     terminal: bool,
     selection: Option<AccountSelection>,
 }
 
 impl WatchOutput {
-    fn new(json: bool, selection: Option<&AccountSelection>) -> Self {
+    fn new(json: bool, selection: Option<&AccountSelection>, held: &HeldCells) -> Self {
         Self {
             json,
+            held: held.clone(),
             terminal: std::io::stdout().is_terminal(),
             selection: selection.cloned(),
         }
@@ -526,7 +534,12 @@ impl WatchOutput {
         if let Some(note) = note {
             writeln!(out, "{note}").context("writing to stdout")?;
         }
-        write!(out, "{}", render_table(list, self.terminal)).context("writing to stdout")?;
+        write!(
+            out,
+            "{}",
+            render_table_with(list, self.terminal, &self.held)
+        )
+        .context("writing to stdout")?;
         let updated = chrono::Local::now().format("%H:%M:%S");
         writeln!(out, "updated {updated}; Ctrl-C to quit").context("writing to stdout")?;
         out.flush().context("writing to stdout")
@@ -538,10 +551,11 @@ async fn watch_daemon(
     mut connection: DaemonConnection,
     query: &AccountLimitsQuery,
     selection: Option<&AccountSelection>,
+    held: &HeldCells,
     json: bool,
     interrupt: &mut Interrupt,
 ) -> Result<()> {
-    let output = WatchOutput::new(json, selection);
+    let output = WatchOutput::new(json, selection, held);
     let mut backoff = Duration::from_secs(1);
     loop {
         let ended = tokio::select! {
@@ -770,10 +784,11 @@ async fn watch_offline(
     store: &OfflineStore<'_>,
     query: &AccountLimitsQuery,
     selection: Option<&AccountSelection>,
+    held: &HeldCells,
     json: bool,
     interrupt: &mut Interrupt,
 ) -> Result<()> {
-    let output = WatchOutput::new(json, selection);
+    let output = WatchOutput::new(json, selection, held);
     let mut shown: Option<Vec<AccountLimits>> = None;
     let mut last_redraw = tokio::time::Instant::now();
     loop {
@@ -873,7 +888,12 @@ impl SseParser {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn print_list(out: &mut impl std::io::Write, list: &AccountLimitsList, json: bool) -> Result<()> {
+fn print_list(
+    out: &mut impl std::io::Write,
+    list: &AccountLimitsList,
+    held: &HeldCells,
+    json: bool,
+) -> Result<()> {
     if json {
         let text = serde_json::to_string_pretty(list).context("encoding the list")?;
         writeln!(out, "{text}").context("writing to stdout")?;
@@ -881,16 +901,88 @@ fn print_list(out: &mut impl std::io::Write, list: &AccountLimitsList, json: boo
         write!(
             out,
             "{}",
-            render_table(list, std::io::stdout().is_terminal())
+            render_table_with(list, std::io::stdout().is_terminal(), held)
         )
         .context("writing to stdout")?;
     }
     Ok(())
 }
 
+/// The CREDENTIAL cells of the logins this host holds for the remote LLM
+/// proxy, by account id (`<agent>:<name>`): `held, access ok 52m`, or the
+/// held login's failure state, `held: needs login (reuse detected)`
+/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins, "Where it
+/// surfaces"). Read from this host's registry, which the daemon's account
+/// limits list does not carry.
+#[derive(Debug, Clone, Default)]
+pub struct HeldCells {
+    cells: std::collections::BTreeMap<String, HeldCell>,
+}
+
+#[derive(Debug, Clone)]
+enum HeldCell {
+    /// A failure state (or retirement), shown as is.
+    Label(String),
+    /// A healthy held login and its access-token expiry, if recorded.
+    Access(Option<i64>),
+}
+
+impl HeldCells {
+    /// The cells of every held or retired account of the registry. A
+    /// registry that cannot be read yields no cells: the column then shows
+    /// what the daemon reports.
+    pub async fn load(credentials: &CredentialsConfig) -> Self {
+        let Ok(registry) = ah_credentials::storage::load_registry(credentials).await else {
+            return Self::default();
+        };
+        let mut cells = std::collections::BTreeMap::new();
+        for account in &registry.accounts {
+            let Some(label) = ah_credentials::held::custody_label(account) else {
+                continue;
+            };
+            let cell = if label == "held" {
+                let expiry =
+                    ah_credentials::storage::read_account_credentials(credentials, account, None)
+                        .await
+                        .ok()
+                        .and_then(|payload| {
+                            ah_credentials::held::access_expires_at(account.agent, &payload)
+                        })
+                        .map(|at| at.timestamp_millis());
+                HeldCell::Access(expiry)
+            } else {
+                HeldCell::Label(label)
+            };
+            cells.insert(
+                format!("{}:{}", account.agent.cli_arg(), account.name),
+                cell,
+            );
+        }
+        Self { cells }
+    }
+
+    /// The cell of `account_id` at `now_ms`, if it is held or retired.
+    fn cell(&self, account_id: &str, now_ms: i64) -> Option<String> {
+        Some(match self.cells.get(account_id)? {
+            HeldCell::Label(label) => label.clone(),
+            HeldCell::Access(Some(at)) if *at > now_ms => {
+                format!("held, access ok {}", short_duration(at - now_ms))
+            }
+            HeldCell::Access(Some(_)) => "held, access expired".to_string(),
+            HeldCell::Access(None) => "held".to_string(),
+        })
+    }
+}
+
 /// The table of spec § CLI. `terminal` fits it to the terminal and bolds the
 /// header; otherwise every cell is printed whole and unstyled.
 pub fn render_table(list: &AccountLimitsList, terminal: bool) -> String {
+    render_table_with(list, terminal, &HeldCells::default())
+}
+
+/// [`render_table`] with the CREDENTIAL cell of held logins taken from
+/// `held`.
+pub fn render_table_with(list: &AccountLimitsList, terminal: bool, held: &HeldCells) -> String {
     if list.accounts.is_empty() {
         return "No accounts.\n".to_string();
     }
@@ -909,7 +1001,12 @@ pub fn render_table(list: &AccountLimitsList, terminal: bool) -> String {
         table = table.header_style(ratatui::style::Style::default());
     }
     for account in &list.accounts {
-        table = table.row(account_row(account, list.now_ms));
+        let mut row = account_row(account, list.now_ms);
+        if let Some(cell) = held.cell(&account.account_id, list.now_ms) {
+            // Index 7 is the CREDENTIAL column of the headers above.
+            row[7] = cell;
+        }
+        table = table.row(row);
     }
     table.render()
 }
@@ -1361,6 +1458,38 @@ mod tests {
                 false
             ),
             "No accounts.\n"
+        );
+    }
+
+    /// A held login's CREDENTIAL cell comes from the proxy host's registry
+    /// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins):
+    /// `held, access ok …` while it is healthy, its failure state otherwise.
+    #[test]
+    fn held_logins_show_their_custody_state_in_the_credential_column() {
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+        };
+        let id = list.accounts[0].account_id.clone();
+        let mut held = HeldCells::default();
+        held.cells.insert(id.clone(), HeldCell::Access(Some(NOW + HOUR)));
+        let table = render_table_with(&list, false, &held);
+        assert!(table.contains("held, access ok 1h"), "{table}");
+        held.cells.insert(
+            id.clone(),
+            HeldCell::Label("held: needs login (reuse detected)".into()),
+        );
+        let table = render_table_with(&list, false, &held);
+        assert!(
+            table.contains("held: needs login (reuse detected)"),
+            "{table}"
+        );
+        held.cells.insert(id, HeldCell::Access(Some(NOW - HOUR)));
+        assert!(render_table_with(&list, false, &held).contains("held, access expired"));
+        // Accounts this host does not hold keep the daemon's cell.
+        assert_eq!(
+            render_table_with(&list, false, &HeldCells::default()),
+            render_table(&list, false)
         );
     }
 

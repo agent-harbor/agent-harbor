@@ -422,6 +422,33 @@ impl ImapEndpoint {
     /// connecting per message: providers (Gmail / Google Workspace, Fastmail)
     /// throttle or temporarily lock out an account that logs in repeatedly.
     pub async fn connect(&self) -> Result<ImapMailboxSession, EmailError> {
+        self.open(MailboxAccess::ReadWrite).await
+    }
+
+    /// Connect, log in and open the mailbox **read-only** with `EXAMINE`
+    /// ([RFC 9051 §6.3.3](https://www.rfc-editor.org/rfc/rfc9051#section-6.3.3)):
+    /// nothing done through the session changes the mailbox's permanent
+    /// state, so no message gains `\Seen`. The opt-in IMAP-read fallback of
+    /// the credential broker (`specs/Email-Login-Link-Forwarding.md` § 6)
+    /// reads only through such a session, with
+    /// [`ImapMailboxSession::search_uids`] and
+    /// [`ImapMailboxSession::fetch_peek`]; the unseen-poll surface above is
+    /// not used there.
+    pub async fn examine(&self) -> Result<ImapMailboxSession, EmailError> {
+        self.open(MailboxAccess::ReadOnly).await
+    }
+
+    /// Check the credentials with one `LOGIN` and `LOGOUT` over the
+    /// endpoint's transport, opening no mailbox: [`validate_imap_credentials`]
+    /// for an endpoint that may need implicit TLS.
+    pub async fn validate(&self) -> Result<(), EmailError> {
+        let (mut session, _) = self.login().await?;
+        let _ = tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, session.logout()).await;
+        Ok(())
+    }
+
+    /// Connect (wrapping the stream in TLS when configured) and log in.
+    async fn login(&self) -> Result<(ImapSession, String), EmailError> {
         let connect_addr = format!("{}:{}", self.host, self.port);
         let tcp = tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, TcpStream::connect(&connect_addr))
             .await
@@ -437,21 +464,123 @@ impl ImapEndpoint {
         };
         // The server greeting is consumed by LOGIN, as in the helpers above.
         let client = Client::new(stream);
-        let mut session = tokio::time::timeout(
+        let session = tokio::time::timeout(
             IMAP_VALIDATE_TIMEOUT,
             client.login(&self.username, self.password.as_str()),
         )
         .await
         .map_err(|_| EmailError::Imap(format!("LOGIN to {connect_addr}: timeout")))?
         .map_err(|(err, _)| EmailError::Imap(format!("LOGIN failed: {err}")))?;
-        tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, session.select(&self.mailbox))
-            .await
-            .map_err(|_| EmailError::Imap(format!("SELECT {}: timeout", self.mailbox)))?
-            .map_err(|e| EmailError::Imap(format!("SELECT {}: {e}", self.mailbox)))?;
+        Ok((session, connect_addr))
+    }
+
+    /// [`Self::connect`] (`SELECT`) or [`Self::examine`] (`EXAMINE`).
+    async fn open(&self, access: MailboxAccess) -> Result<ImapMailboxSession, EmailError> {
+        let (mut session, connect_addr) = self.login().await?;
+        let (verb, opened) = match access {
+            MailboxAccess::ReadWrite => (
+                "SELECT",
+                tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, session.select(&self.mailbox)).await,
+            ),
+            MailboxAccess::ReadOnly => (
+                "EXAMINE",
+                tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, session.examine(&self.mailbox)).await,
+            ),
+        };
+        opened
+            .map_err(|_| EmailError::Imap(format!("{verb} {}: timeout", self.mailbox)))?
+            .map_err(|e| EmailError::Imap(format!("{verb} {}: {e}", self.mailbox)))?;
         Ok(ImapMailboxSession {
             session,
             server: connect_addr,
+            access,
         })
+    }
+}
+
+/// How an [`ImapMailboxSession`] opened its mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailboxAccess {
+    /// `SELECT`: flags may change.
+    ReadWrite,
+    /// `EXAMINE`: nothing changes.
+    ReadOnly,
+}
+
+/// The criteria of one [`ImapMailboxSession::search_uids`]: messages that
+/// arrived on or after a date and whose `From:` contains a sender domain
+/// (`SINCE <date> FROM "<domain>"`,
+/// [RFC 9051 §6.4.4](https://www.rfc-editor.org/rfc/rfc9051#section-6.4.4)).
+/// It is built only from a validated DNS name, so no caller-chosen text
+/// reaches the command line, and it cannot express `ALL` or any other
+/// unscoped search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchCriteria {
+    since: chrono::NaiveDate,
+    from_domain: String,
+}
+
+impl SearchCriteria {
+    /// Messages since `since` (the server's date, day granularity) from
+    /// `domain`, a DNS name (letters, digits, `-` and `.`, at least two
+    /// labels; lowercased). Anything else is refused.
+    pub fn since_from(since: chrono::NaiveDate, domain: &str) -> Result<Self, EmailError> {
+        let domain = domain.trim().to_ascii_lowercase();
+        let well_formed = domain.len() <= 253
+            && domain.contains('.')
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !well_formed {
+            return Err(EmailError::Imap(format!(
+                "the sender domain {domain:?} is not a DNS name"
+            )));
+        }
+        Ok(Self {
+            since,
+            from_domain: domain,
+        })
+    }
+
+    /// The domain searched for.
+    pub fn from_domain(&self) -> &str {
+        &self.from_domain
+    }
+
+    /// The `UID SEARCH` arguments: the date in RFC 9051's `date` form
+    /// (`21-Oct-2026`) and the domain as a quoted string.
+    pub fn to_imap(&self) -> String {
+        format!(
+            "SINCE {} FROM \"{}\"",
+            self.since.format("%-d-%b-%Y"),
+            self.from_domain
+        )
+    }
+}
+
+/// A message read with `BODY.PEEK[]`: its UID, the server's arrival time
+/// (`INTERNALDATE`, set by the receiving server, not by the sender) and the
+/// raw RFC 5322 bytes, wiped when dropped. `Debug` prints the size only.
+pub struct PeekedMessage {
+    /// IMAP UID.
+    pub uid: u32,
+    /// `INTERNALDATE`, when the server sent one.
+    pub internal_date: Option<chrono::DateTime<chrono::Utc>>,
+    /// The raw message; it may carry a one-time login link.
+    pub raw: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for PeekedMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeekedMessage")
+            .field("uid", &self.uid)
+            .field("internal_date", &self.internal_date)
+            .field("raw_len", &self.raw.len())
+            .finish()
     }
 }
 
@@ -469,17 +598,83 @@ pub struct ImapMailboxSession {
     session: ImapSession,
     /// `host:port`, for error messages.
     server: String,
+    /// `SELECT` or `EXAMINE`.
+    access: MailboxAccess,
 }
 
 impl std::fmt::Debug for ImapMailboxSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImapMailboxSession")
             .field("server", &self.server)
+            .field("access", &self.access)
             .finish_non_exhaustive()
     }
 }
 
 impl ImapMailboxSession {
+    /// How the mailbox was opened.
+    pub fn access(&self) -> MailboxAccess {
+        self.access
+    }
+
+    /// The UIDs matching `criteria` (`UID SEARCH SINCE … FROM "…"`), in
+    /// ascending order. SEARCH changes no flag.
+    pub async fn search_uids(&mut self, criteria: &SearchCriteria) -> Result<Vec<u32>, EmailError> {
+        let query = criteria.to_imap();
+        let mut uids: Vec<u32> =
+            tokio::time::timeout(IMAP_FETCH_TIMEOUT, self.session.uid_search(&query))
+                .await
+                .map_err(|_| EmailError::Imap(format!("UID SEARCH on {}: timeout", self.server)))?
+                .map_err(|e| EmailError::Imap(format!("UID SEARCH: {e}")))?
+                .into_iter()
+                .collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    /// Fetch exactly `uids`, one `UID FETCH <uid> (UID INTERNALDATE
+    /// BODY.PEEK[])` per UID in the order given. `PEEK` leaves `\Seen` unset
+    /// ([RFC 9051 §6.4.5](https://www.rfc-editor.org/rfc/rfc9051#section-6.4.5)).
+    /// A UID the server no longer has is skipped; nothing outside `uids` is
+    /// fetched, and an unsolicited FETCH response for another message is
+    /// ignored.
+    pub async fn fetch_peek(&mut self, uids: &[u32]) -> Result<Vec<PeekedMessage>, EmailError> {
+        let session = &mut self.session;
+        tokio::time::timeout(IMAP_FETCH_TIMEOUT * 3, async {
+            let mut messages = Vec::with_capacity(uids.len());
+            for &uid in uids {
+                let mut stream = session
+                    .uid_fetch(uid.to_string(), "(UID INTERNALDATE BODY.PEEK[])")
+                    .await
+                    .map_err(|e| EmailError::Imap(format!("UID FETCH {uid}: {e}")))?;
+                let mut found = None;
+                while let Some(item) = stream.next().await {
+                    let item =
+                        item.map_err(|e| EmailError::Imap(format!("UID FETCH {uid}: {e}")))?;
+                    if found.is_some() || item.uid.is_some_and(|u| u != uid) {
+                        continue;
+                    }
+                    if let Some(body) = item.body().filter(|b| !b.is_empty()) {
+                        found = Some(PeekedMessage {
+                            uid,
+                            internal_date: item
+                                .internal_date()
+                                .map(|d| d.with_timezone(&chrono::Utc)),
+                            raw: zeroize::Zeroizing::new(body.to_vec()),
+                        });
+                    }
+                }
+                drop(stream);
+                if let Some(message) = found {
+                    messages.push(message);
+                }
+            }
+            Ok(messages)
+        })
+        .await
+        .map_err(|_| EmailError::Imap(format!("fetching from {}: timeout", self.server)))?
+    }
+
     /// Fetch up to `limit` unseen messages, oldest UID first, **without**
     /// marking them seen (`BODY.PEEK[]`): the caller marks each one with
     /// [`Self::mark_seen`] once it has been handed on, so a message whose
@@ -523,7 +718,13 @@ impl ImapMailboxSession {
     }
 
     /// Mark `uid` seen (`UID STORE <uid> +FLAGS (\Seen)`). Idempotent.
+    /// Refused on a session opened with [`ImapEndpoint::examine`].
     pub async fn mark_seen(&mut self, uid: u32) -> Result<(), EmailError> {
+        if self.access == MailboxAccess::ReadOnly {
+            return Err(EmailError::Imap(
+                "the mailbox is open read-only (EXAMINE); nothing is marked".to_string(),
+            ));
+        }
         let session = &mut self.session;
         tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
             let stream = session
@@ -544,5 +745,39 @@ impl ImapMailboxSession {
     /// already dropped the connection, or does not answer, is not an error.
     pub async fn logout(mut self) {
         let _ = tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, self.session.logout()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date() -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(2026, 10, 1).expect("date")
+    }
+
+    /// The criteria render RFC 9051's date form and a quoted domain, and
+    /// nothing but a DNS name gets onto the command line.
+    #[test]
+    fn search_criteria_accept_only_a_dns_name() {
+        let criteria = SearchCriteria::since_from(date(), " Mail.Anthropic.COM ").expect("ok");
+        assert_eq!(
+            criteria.to_imap(),
+            "SINCE 1-Oct-2026 FROM \"mail.anthropic.com\""
+        );
+        assert_eq!(criteria.from_domain(), "mail.anthropic.com");
+        for bad in [
+            "",
+            "localhost",
+            "mail.anthropic.com\" ALL",
+            "a\r\nb.example.test",
+            "-bad.example.test",
+            "bad-.example.test",
+            "a..example.test",
+            "*.example.test",
+            "ex ample.test",
+        ] {
+            assert!(SearchCriteria::since_from(date(), bad).is_err(), "{bad:?}");
+        }
     }
 }

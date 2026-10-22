@@ -193,9 +193,10 @@ for each session file:
     are the file's bytes up to and including its last newline, so a record
     still being written is never covered. For a session stored in a
     database that holds many sessions (Goose `sessions.db`, OpenCode
-    `opencode.db`, AntiGravity `.db` conversations), they are the session's
-    records as the parser returns them, serialized as JSON Lines in store
-    order.
+    `opencode.db`), or in a trajectory store read as the conversation
+    (an AntiGravity `conversations/<id>.db` or the IDE's sealed `.pb`
+    with no transcript), they are the session's records as the parser
+    returns them, serialized as JSON Lines in store order.
   - The conversion is prefix-stable: converting a prefix of the covered
     bytes yields a prefix of the frames that converting all of them yields,
     with the same sequence numbers (FSA3). This is what makes "upload the
@@ -474,16 +475,23 @@ still the best way to find their bugs, so:
        index builder (`build_session_blind_index`, under a throw-away key);
        text that yields no index entries is a failure.
   - **Records.** Each native record is `converted`, `unknown` (only
-    `Unknown` events), `no-event`, `orphan-tool-result` (a tool result that
-    completed no call), `rejected` (valid JSON the converter refused),
-    `malformed`, `not-an-object`, `unterminated` (the last line, without a
-    newline), or `unread` (in a session the read refused). `rejected`,
-    `malformed`, `not-an-object` and `unterminated` are record-level parse
-    failures; `unknown`, `no-event`
-    and `orphan-tool-result` are the event-count mismatches, the records the
-    AHR does not account for. Records are matched to events by their line,
-    which every line-oriented converter keeps as the event's `raw_json`; a
-    SQLite store's session counts each parsed entry as a record.
+    `Unknown` events), `no-event`, `orphan-tool-result` (a tool result whose
+    call no record of the session converted to), `rejected` (valid JSON the
+    converter refused), `malformed`, `not-an-object`, `unterminated` (the
+    last line, without a newline), or `unread` (in a session the read
+    refused). `rejected`, `malformed`, `not-an-object` and `unterminated` are
+    record-level parse failures; `unknown` and `no-event` are the event-count
+    mismatches, the records the AHR does not account for. An
+    `orphan-tool-result` reaches the AHR as a tool result without its call
+    (Native-Session-Migration.md R2) and is counted apart, because its call
+    must be found in another file. Records are matched to events by their
+    line, which every line-oriented converter keeps as the event's
+    `raw_json`; a SQLite store's session counts each parsed entry as a
+    record. A record that produced several events (a Claude Code record
+    with several content blocks) is `orphan-tool-result` when one of them
+    is an orphan tool result, so that an orphan is never hidden behind a
+    sibling that converted; otherwise `converted` when any of them
+    converted, and `unknown` when all of them are `Unknown`.
   - **Report.** Per agent and agent version: sessions (empty ones apart),
     files, bytes, records and the counts above; then each failure or
     unaccounted class with its structural signature. A record's signature is
@@ -497,7 +505,20 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     record's signature also says `parentUuid-chain=broken` when its
     `parentUuid` chain reaches a record the file does not hold, and
     `position=after-last-read` when it lies after the last record the
-    converter read. A failure class is an error class (`read:<refusal>`,
+    converter read. An orphan tool result says `call=already-paired` when a
+    call with its ID converted and took another result (a duplicate
+    result), `call=absent` when no record that produced a call holds its
+    call ID (the call is in another file), and `call=unread-block` when one
+    does (the reader skipped the block that carries it; since every block
+    converts, FSA2 round C2, this marks a reader defect), plus
+    `parentUuid-chain=broken` as above. A `no-event` record that the
+    converter skips by design says `reason=<name>`, the converter's fixed
+    name for the decision
+    (Codex: `CodexNoEventReason`, documented in the Codex research doc
+    under "Records that convert to no event"). A Codex prompt's UI copy
+    (`reason=user-message-event`) also says `paired=yes` when a converted
+    user prompt came after the previous one, and `paired=no` otherwise,
+    which would be a lost prompt. A failure class is an error class (`read:<refusal>`,
     `io:<kind>`, `watcher:<variant>`) or a panic's source location, never a
     message. An agent version is kept only when it is version-shaped: a
     numeric dotted core, then at most a suffix of numbers, short hex hashes
@@ -512,9 +533,26 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     Workers write no core dumps (they hold transcript content) and log
     nothing.
   - **Exclusions** (§3): test pollution is counted apart, per agent and
-    reason; files written within 60 seconds are left out as `active`. The
+    reason; files written within 60 seconds are left out as `active`; a
+    session that discovery found in more than one copy (an OpenCode
+    session in its JSON storage and a store, an AntiGravity conversation
+    as a transcript and a store or in several data roots) is audited once
+    and every other copy counted as `duplicate-copy`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
+  - **Store files that are no sessions** (Federated-Session-Search.md §4)
+    are never read as sessions and never counted as failures. Each is
+    counted with the files left out, under the reason
+    `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
+    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI).
+    A Grok session directory that holds a `summary.json` and no transcript
+    is a session, and the audit reads its summary. When the summary's message counts (`num_messages`,
+    `num_chat_messages`) are zero, the session is `empty`, and its working
+    directory decides whether it is test pollution. When they are not zero,
+    the transcript is lost, and the session is the failure
+    `read:transcript-missing`. A summary that cannot be read is the failure
+    `read:summary-unreadable`, because it cannot say which of the two the
+    session is.
 - `ah session import <file> [--agent <a>] [--output <ahr>]` exists today and
   converts one native file to a local AHR file
   (`import_native_session_file_to_ahr`). `--upload` (FSA6) extends that
@@ -609,6 +647,12 @@ names what does not exist yet and the milestone that builds it.
   `server.py` (`mock-api-server`). Machine-wide discovery is
   `crates/ah-cli/src/session_file_audit/discovery.rs` (FSA1), over
   `discover_session_files_with` and the SQLite stores' `list_sqlite_sessions`;
+  OpenCode's stores and JSON storage go through `OpenCodeSessionIndex`
+  (`crates/ah-agents/src/session_watchers/opencode_index.rs`, FSA2m), which
+  keeps one copy of each session; the import (FSA3) reads OpenCode through it;
+  store files that are no sessions and Grok session directories without a
+  transcript are recognized in
+  `crates/ah-agents/src/session_watchers/store_layout.rs` (FSA2 round D);
   the pollution filter is `crates/ah-agents/src/session_pollution.rs` (FSA1).
   _Not there:_ `[import]` configuration and the
   `recorded-native-sessions.jsonl` ledger, written by the recorder

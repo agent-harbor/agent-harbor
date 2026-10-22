@@ -1894,24 +1894,29 @@ mod tests {
             "execute-mode Amp must not expose a writable child stdin handle; log={}",
             log.path.display()
         );
-        let status =
-            match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
-                Ok(result) => result.expect("wait for fake Amp stdin probe"),
-                Err(_) => {
-                    log.record("timeout=child-still-waiting-for-stdin");
-                    let kill_result = child.start_kill();
-                    let reap_result =
-                        tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
-                    log.record(format!(
-                        "kill_result={kill_result:?} reap_result={reap_result:?}"
-                    ));
-                    panic!(
-                        "fake Amp remained blocked reading stdin instead of observing EOF; \
+        // A hang guard, not a latency bound: with closed stdin the probe exits
+        // as soon as its shell runs, so only a probe blocked on a held stdin
+        // ever reaches it. Under a loaded test run starting `/bin/sh` alone
+        // can take seconds, so the guard is generous; the passing case never
+        // waits for it.
+        const BLOCKED_ON_STDIN_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+        let status = match tokio::time::timeout(BLOCKED_ON_STDIN_GUARD, child.wait()).await {
+            Ok(result) => result.expect("wait for fake Amp stdin probe"),
+            Err(_) => {
+                log.record("timeout=child-still-waiting-for-stdin");
+                let kill_result = child.start_kill();
+                let reap_result =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
+                log.record(format!(
+                    "kill_result={kill_result:?} reap_result={reap_result:?}"
+                ));
+                panic!(
+                    "fake Amp remained blocked reading stdin instead of observing EOF; \
                          kill_result={kill_result:?}; reap_result={reap_result:?}; log={}",
-                        log.path.display()
-                    );
-                }
-            };
+                    log.path.display()
+                );
+            }
+        };
         let observed = std::fs::read_to_string(&stdin_result).expect("read stdin probe result");
         log.record(format!("status={status} stdin={observed:?}"));
         assert!(

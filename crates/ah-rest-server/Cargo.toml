@@ -102,6 +102,7 @@ ah-project-materializer = { workspace = true }
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
 ah-sudo-broker = { workspace = true }
+ah-user-presence = { workspace = true }
 config-core = { workspace = true }
 
 # Database
@@ -173,6 +174,7 @@ axum-extra = { version = "0.9", features = ["typed-header"] }
 argon2 = { version = "0.5", features = ["std", "password-hash"] }
 base64 = { workspace = true }
 blake3 = "1.8"
+similar = "2.5"
 
 # Time handling
 chrono = { workspace = true }

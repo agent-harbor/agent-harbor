@@ -83,6 +83,24 @@ pub enum CredentialCommands {
         #[arg(long)]
         browser_cmd: Option<String>,
     },
+    /// Survey this machine's personal browser profiles (read-only): per
+    /// profile, its directory, display name, signed-in email, and the
+    /// AI-provider and web-mail sessions it holds. Never reads cookie values,
+    /// never unlocks the OS keystore, never opens saved-password stores. See
+    /// `specs/Credential-Minting-and-Sync.md` § "Browser Scan".
+    Scan {
+        /// Scan installed personal browsers (the only scan source today).
+        #[arg(long)]
+        browsers: bool,
+        /// Resolve browser locations under this directory instead of the
+        /// user's home (env: `AH_PERSONAL_BROWSER_HOME`; the flag wins).
+        #[arg(long, value_name = "DIR")]
+        browser_home: Option<PathBuf>,
+        /// Emit the `ah-browser-scan/v1` JSON document. Accepted here as well
+        /// as before the subcommand, like `resolve --json`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Acquire and store credentials for an agent, or (with `--service`) seal a
     /// named service credential — a secret beyond the agent logins, e.g. a Figma
     /// PAT — into the vault, keyed by `(--credential, --service)`.
@@ -787,6 +805,15 @@ impl CredentialsArgs {
                 .await?;
                 Ok(())
             }
+            CredentialCommands::Scan {
+                browsers,
+                browser_home,
+                json,
+            } => crate::credentials::scan::run_scan(crate::credentials::scan::ScanArgs {
+                browsers,
+                browser_home,
+                json: self.json || json,
+            }),
             CredentialCommands::Add {
                 agent,
                 name,
@@ -2850,12 +2877,12 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
         println!("{} Accounts:", agent);
         for acct in list {
             if compact {
-                println!("- {} [{}]", acct.name, status_label(&acct.status, true));
+                println!("- {} [{}]", acct.name, list_status_label(acct, true));
             } else {
                 println!(
                     "  {} {} (aliases: {})",
                     acct.name,
-                    status_label(&acct.status, false),
+                    list_status_label(acct, false),
                     if acct.aliases.is_empty() {
                         "-".to_string()
                     } else {
@@ -3362,6 +3389,29 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
                 "error".red().to_string()
             }
         }
+        AccountStatus::Retired => {
+            if compact {
+                "retired".to_string()
+            } else {
+                "retired".dark_grey().to_string()
+            }
+        }
+    }
+}
+
+/// The status shown for `account` by `ah credentials list`: its status, and
+/// for a held or retired login its custody state
+/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins, "Where it
+/// surfaces").
+fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String {
+    let status = status_label(&account.status, compact);
+    match ah_credentials::held::custody_label(account) {
+        // A retired account's label already says it.
+        Some(custody) if account.status == AccountStatus::Retired => {
+            format!("{status} {}", custody.trim_start_matches("retired "))
+        }
+        Some(custody) => format!("{status}; {custody}"),
+        None => status,
     }
 }
 
@@ -3405,6 +3455,7 @@ fn account_status_json_label(status: &AccountStatus) -> &'static str {
         AccountStatus::Expired => "expired",
         AccountStatus::Inactive => "inactive",
         AccountStatus::Error => "error",
+        AccountStatus::Retired => "retired",
     }
 }
 
@@ -3449,6 +3500,32 @@ mod tests {
         registry.save().await?;
         write_account_credentials(config, &account, &credentials, None, None).await?;
         Ok(account)
+    }
+
+    /// `ah credentials list` shows a held login's custody state and a
+    /// retired copy's holder (`specs/Remote-LLM-Proxy.md` § Failure
+    /// behaviour of held logins).
+    #[test]
+    fn list_labels_show_held_and_retired_accounts() {
+        let mut account = Account::new("work".into(), AgentSoftware::Codex);
+        assert_eq!(list_status_label(&account, true), "active");
+        account.holder = Some(ah_credentials::HolderRecord::new("device-a", ""));
+        assert_eq!(list_status_label(&account, true), "active; held");
+        account.status = AccountStatus::Expired;
+        if let Some(holder) = account.holder.as_mut() {
+            holder.last_refresh_error = ah_credentials::held::NEEDS_LOGIN.into();
+            holder.last_refresh_error_reason = "invalid_grant".into();
+        }
+        assert_eq!(
+            list_status_label(&account, true),
+            "expired; held: needs login (invalid grant)"
+        );
+        account.status = AccountStatus::Retired;
+        assert_eq!(
+            list_status_label(&account, true),
+            "retired (held by device device-a)"
+        );
+        assert_eq!(account_status_json_label(&account.status), "retired");
     }
 
     #[tokio::test]

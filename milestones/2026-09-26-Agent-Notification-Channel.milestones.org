@@ -858,6 +858,12 @@
       falsifying_mutation: (follow-up) The monitor never using its endpoint (`self.endpoint.as_ref().filter(|_| false)?` in `OwnReaderPresence::ask`): "the note and the monitor both delivered [20, 21, 22, 23, 95, …]"; the monitor not skipping what the note claimed (`if false && event.id <= note_position` in `stream_events_with_presence`): "the note and the monitor both delivered [3, 38, 83, …]"; separately, the claim trusting the floor its peek saw (`if false && delivered.is_some_and(|(last, _)| last > start)` in `claim_unless_monitor_attached`): "the note and the monitor both delivered [16, 18, 19, …]" — the implementation as first submitted had both defects
       file: crates/ah-cli/src/agent/monitor.rs
 
+    - test_name: an_own_monitor_whose_delivery_record_is_not_confirmed_writes_nothing
+      description: Review follow-up (a duplicate the concurrency test above caught once on a loaded Linux host). Under load the sandboxed monitor's endpoint exchange timed out ("no answer within 10s") or a record's write lock stayed held past the busy timeout, and the monitor then read the note's position on its own and wrote the events anyway, so a claim that ran meanwhile was not refused. Made deterministic: the monitor's endpoint refuses every request; the monitor writes nothing while the session is live, and the note then claims all three events once. The concurrency test now also honours `AH_TEST_MONITOR_RACE_SEED`, and a claim whose transaction fails delivers nothing, as `NoteInjector` does, instead of panicking the claimant
+      status: passing
+      falsifying_mutation: Writing after an unconfirmed record (`DeliveryRecord::Unconfirmed` handled like `Unrecordable` in `stream_from`): "the monitor wrote [1, 2, 3] without a confirmed record"
+      file: crates/ah-cli/src/agent/monitor.rs
+
     - test_name: a_claim_loses_to_a_monitor_that_delivered_part_of_the_batch_after_the_peek
       description: Review follow-up. A monitor that attached, recorded writing events 1–2 and withdrew between the note's peek (events 1–4) and its claim leaves no fresh heartbeat; the claim is `Lost` and the position stays 0; a fresh peek starts after 2 and its claim succeeds; the monitor's next `record_delivery` returns the note's position 4 in the same transaction
       status: passing

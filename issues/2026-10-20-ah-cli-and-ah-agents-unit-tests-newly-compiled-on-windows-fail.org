@@ -1,0 +1,56 @@
+#+TITLE: ah-cli and ah-agents unit tests newly compiled on Windows fail
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 54e529cda with Batch E2 stage 1 (the Windows compile fix) applied
+  :area: crates/ah-cli (lib tests), crates/ah-agents (lib tests)
+  :severity: low (test-only; the code under test is not changed by the compile fix)
+  :END:
+
+* Observed
+
+  Until the Batch E2 Windows fix, the =ah-cli= and =ah-agents= library test
+  binaries did not compile on Windows at all, so none of their tests had run
+  there. Once they compile (=cargo nextest run -p ah-cli --lib=, =-p
+  ah-agents --lib=, native Windows 11, pinned toolchain 1.92.0), these fail.
+  The A/B run of the ones in code Batch E2 touches (=session_file_cmd=,
+  =agent::monitor=) fails identically on =54e529cda= + stage 1, so none is
+  caused by E2.
+
+  =ah-cli= library tests (37):
+
+  - =agent::managed_home_env::tests= (3), =agent::start::tests= (6),
+    =agent_launchers::tests= (1), =gc::agent_home_caches::tests= (3),
+    =notification_drain::tests= (3), =sandbox_jobs::tests= (2),
+    =autocomplete::tests= (2): not diagnosed one by one; the ones looked at
+    spell Unix absolute paths in their fixtures (=/home/…=, =/tmp/…=);
+  - =review::merge::tests= (7): submodule gitlink fixtures;
+  - one each in =agent::models=, =agent::monitor=
+    (=the_own_monitor_records_through_the_endpoint_handed_for_its_session=),
+    =agent::repo_llm_policy=, =branch_context= (inode comparison),
+    =lint::rules=, =live_anti_halting=, =session_file_cmd=
+    (=converts_claude_session_file_to_codex_with_existing_infrastructure=),
+    =task= (dirty starting point), =use_cmd::desktop::macos_capture=,
+    =use_cmd::desktop::remote_view_registry=.
+
+  =ah-agents= library tests (8): =notification_capability::hook::tests= (4),
+  =notification_capability::stream::tests= (3),
+  =agy_session::live_source::tests::presence_lock_is_live_only_while_another_holder_has_it=.
+
+  The full lists with their failure output are in the nextest JUnit report of
+  such a run (=just test-results-failures=).
+
+* Expected
+
+  Each test either passes on Windows or is gated to the platforms whose
+  behaviour it asserts, the way Batch E2 gated the Unix-only monitor and
+  live Anti-Halting tests. Per test, decide whether the assertion is
+  Unix-specific (gate it) or the fixture is (spell a platform path, e.g.
+  =std::env::temp_dir()=).
+
+* Related
+
+  =issues/2026-10-20-ah-cli-and-ah-agents-unit-tests-do-not-compile-on-windows.org=
+  (closed by the compile fix).

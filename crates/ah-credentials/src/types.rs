@@ -300,6 +300,61 @@ pub enum AccountStatus {
     Inactive,
     Expired,
     Error,
+    /// The copy of a login that another device now holds
+    /// (`specs/Remote-LLM-Proxy.md` § Retiring the other copies). A retired
+    /// account is never projected, refreshed, imported, pushed or used for a
+    /// launch; `ah credentials remove` deletes it.
+    Retired,
+}
+
+/// The holder record of a rotating login that one vault device holds alone
+/// (`specs/Remote-LLM-Proxy.md` § Holding a login; the `[accounts.holder]`
+/// table of `accounts.toml`).
+///
+/// On the proxy host that holds the login, the remote LLM proxy refreshes it
+/// and serves it; every other copy is retired. The record carries no secret:
+/// the refresh token appears only as the SHA-256 recorded when custody started.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct HolderRecord {
+    /// The vault device id of the device that holds the login (as
+    /// `ah credentials device list` prints it).
+    pub device: String,
+    /// When custody started.
+    #[schemars(with = "String")]
+    pub since: DateTime<Utc>,
+    /// SHA-256 (lowercase hex) of the refresh token handed over when custody
+    /// started; finds the copies to retire.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub handed_over_refresh_token_sha256: String,
+    /// When the holder last committed a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub last_refresh: Option<DateTime<Utc>>,
+    /// The failure code of the last refresh
+    /// (`remote_proxy_held_credential_*`), or empty after a success.
+    #[serde(default)]
+    pub last_refresh_error: String,
+    /// Why the last refresh failed when the code alone does not say: the
+    /// provider's error code, or `interrupted_refresh`. Empty after a success.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_refresh_error_reason: String,
+}
+
+impl HolderRecord {
+    /// A record of custody starting now on `device`.
+    pub fn new(
+        device: impl Into<String>,
+        handed_over_refresh_token_sha256: impl Into<String>,
+    ) -> Self {
+        Self {
+            device: device.into(),
+            since: Utc::now(),
+            handed_over_refresh_token_sha256: handed_over_refresh_token_sha256.into(),
+            last_refresh: None,
+            last_refresh_error: String::new(),
+            last_refresh_error_reason: String::new(),
+        }
+    }
 }
 
 /// Account metadata and configuration
@@ -353,6 +408,12 @@ pub struct Account {
     /// revokes the mailbox there before removing the account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_mailbox_server: Option<String>,
+
+    /// The holder record of a rotating login one device holds alone
+    /// (`specs/Remote-LLM-Proxy.md` § Holding a login). `None` for every
+    /// account that is not held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HolderRecord>,
 }
 
 impl Account {
@@ -371,6 +432,7 @@ impl Account {
             telemetry: HealthTelemetry::default(),
             credential_kind: None,
             login_mailbox_server: None,
+            holder: None,
         }
     }
 

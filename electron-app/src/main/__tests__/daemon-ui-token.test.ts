@@ -121,8 +121,18 @@ test.describe('installDaemonAuthorization', () => {
     expect(dataEndpointPatterns(CREDENTIAL)).toEqual([
       'http://127.0.0.1:3001/api/v1/chat-history*',
       'http://127.0.0.1:3001/api/v1/account-limits*',
+      'http://127.0.0.1:3001/api/v1/auth/step-up*',
+      'http://127.0.0.1:3001/api/v1/audit/data-sources*',
       'http://127.0.0.1:3001/api/v1/credentials*',
     ]);
+    // SDS6: the step-up and audit routes take the token too.
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/auth/step-up',
+      'http://127.0.0.1:3001/api/v1/auth/step-up/passphrase',
+      'http://127.0.0.1:3001/api/v1/audit/data-sources?limit=5',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url), url).toBe(true);
+    }
     expect(isDataEndpointRequest(CREDENTIAL, 'http://127.0.0.1:3001/api/v1/chat-history')).toBe(
       true,
     );
@@ -139,6 +149,8 @@ test.describe('installDaemonAuthorization', () => {
       'http://127.0.0.1:3001/api/v1/account-limits/%2e%2e/sessions',
       'http://127.0.0.1:3001/api/v1/account-limits-admin',
       'http://127.0.0.1:3001/api/v1/sessions',
+      'http://127.0.0.1:3001/api/v1/auth/step-upx',
+      'http://127.0.0.1:3001/api/v1/auth/ui-login',
       'http://127.0.0.1:3002/api/v1/chat-history/sessions',
       'http://example.test/api/v1/chat-history/sessions',
       'not a url',
@@ -154,6 +166,8 @@ test.describe('installDaemonAuthorization', () => {
       urls: [
         'http://127.0.0.1:3001/api/v1/chat-history*',
         'http://127.0.0.1:3001/api/v1/account-limits*',
+        'http://127.0.0.1:3001/api/v1/auth/step-up*',
+        'http://127.0.0.1:3001/api/v1/audit/data-sources*',
         'http://127.0.0.1:3001/api/v1/credentials*',
       ],
     });

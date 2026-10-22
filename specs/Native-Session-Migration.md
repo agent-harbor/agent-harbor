@@ -100,27 +100,61 @@ explicitly (R7).
 
 For AntiGravity, the source argument of `convert`, `inspect`, `list` and
 `migrate` accepts any of the following, and they all resolve to the same
-transcript:
+copy of the conversation:
 
 - a bare conversation ID (UUID);
-- `…/conversations/<id>.db`;
+- `…/conversations/<id>.db`, or the Antigravity IDE's sealed
+  `…/conversations/<id>.pb`;
 - `…/brain/<id>/` (directory or symlink);
 - `…/brain/<id>/.system_generated/logs/transcript.jsonl` or
   `transcript_full.jsonl`.
 
-Resolution order is `transcript_full.jsonl`, then `transcript.jsonl`. Falling
-back to the truncated transcript prints a lossy-input warning naming the
+The copy read is the most complete one (`AgyCopyCompleteness` in
+`crates/ah-agents/src/agy_session/source.rs`; the research doc's "Reading a
+conversation: which source" has the evidence): `transcript_full.jsonl`, then
+the trajectory store (`conversations/<id>.db`, then `conversations/<id>.pb`),
+then the lossy `transcript.jsonl`, and last a store file too short to hold a
+trajectory. Falling back to the truncated transcript, which happens only when
+neither of the first two exists, prints a lossy-input warning naming the
 missing full file. `--require-full` turns that warning into an error.
 
+A store is read step by step, never as JSONL (T1): each step is rendered as
+the transcript record the mirror would hold for it and converted by the same
+parser. A store is complete except for the steps `agy` cleared and any step it
+does not hold yet; the reader fills those from the transcript beside the store
+(`crates/ah-agents/src/agy_session/overlay.rs`): a text field the store lacks
+is taken from the transcript record of the same step and type, a cleared
+planner step gets back the calls no store step records, and a transcript-only
+step is added. Such a record carries `transcript_fill` (and `truncated_fields`
+for what the lossy transcript elided), so reading the store over a lossy
+transcript loses nothing and is not a lossy fallback. A store that cannot be
+read is replaced by the transcript beside it, and the failure is counted. A
+`.pb` is decrypted with the AES-256-GCM key the AntiGravity language server
+compiles in; no Keychain item or user secret is involved. The research doc
+("The trajectory stores") has the format. A transcript's database is also
+read for one thing the transcript can lose: the call a cleared planner step
+made, which the database records on the step that answers it.
+
 A bare ID is searched for under every AntiGravity data root:
-`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, and any root given with
-`--agy-data-dir` (repeatable). The `--app_data_dir` value of a running `agy`
-process names its root. When the ID matches nothing, the error lists the roots
-searched. When it matches in more than one root, the error lists the matches.
+`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`,
+`~/.gemini/antigravity-ide` (the Antigravity IDE app's root), any root given
+with `--agy-data-dir` (repeatable), and last `~/.gemini/antigravity-backup`
+(where the IDE's demo mode moves its root). The `--app_data_dir` value of a
+running `agy` process names its root. When the ID matches nothing, the error
+lists the roots searched. Across roots the same rank applies: the most
+complete copy, then one outside the demo-mode backup, then the most recently
+modified. When two distinct transcripts tie on the first two, the error lists
+the matches. A path reference is resolved in its own data root first, and a
+more complete copy in another root replaces it, so that a path and a bare ID
+read what directory discovery keeps.
 
 Directory discovery follows a symlink when it points to a directory inside a
-known data root, and reports each conversation once, under its resolved
-transcript. With `--from <agent>`, a directory that holds no file that agent's
+known data root, and reports each conversation once, under the copy its
+data root keeps by the rule above. When several roots hold copies of one
+conversation, discovery keeps the most complete copy, a copy outside the
+demo-mode backup, and then the most recently modified copy
+(`AgyCopyRank`); `ah session-file audit` counts the others as
+`duplicate-copy`. With `--from <agent>`, a directory that holds no file that agent's
 discovery accepts fails with an error naming the file names it accepts, for
 example `expected transcript_full.jsonl or transcript.jsonl under brain/<id>/…`.
 
@@ -135,6 +169,18 @@ native store really is SQLite (OpenCode) are exempt.
 A parse is a hard error when it yields zero events, or when more than half of
 the non-empty lines fail to parse. Per-line parse failures are counted and
 reported once in the summary, not logged one per line.
+
+A record in the format's envelope whose type the parser does not know is
+not a parse failure. The agent added the type after the parser was written.
+The parser hands the record on as an unknown entry that keeps its raw line,
+for the audit to report and an import to carry. Such a record is not a
+conversation event either, so a file of only such records is still refused.
+A line outside the envelope still fails to parse. So does a record of a known
+type that does not deserialize. Today this is pinned for Codex: its envelope
+is a string `type` with a `payload`, and its records are listed in
+[docs/research/Codex-Session-File-Format.md](../docs/research/Codex-Session-File-Format.md)
+under "Record types the reader does not know" and "Records that convert to
+no event".
 
 Zero events means no record the source agent is known to write. A file whose
 records are all the agent's own non-conversational ones has nothing to
@@ -178,6 +224,60 @@ the channel until it closes. So the records the causal gate still holds at
 stop reach the recording, in file order
 ([AHR-Event-Fusion.md](AHR-Event-Fusion.md), "Ending a watch").
 
+A record can hold several events, and a reader yields every one of them,
+in the record's order. A Claude Code record's `message.content` holds any
+number of blocks: each `tool_use` is a call, each `tool_result` a result,
+non-empty thinking a thinking message and text a message; adjacent text
+blocks join, as do adjacent thinking blocks. Blocks the reader does not
+know (an image) and redacted thinking (no text) yield nothing. The events
+of one record keep the record's position, and the causal gate holds and
+releases them as a unit, before the records that hang from it. A consumer
+that tells events apart across reads (the in-VM recording, which replays a
+file it partly uploaded live) does so by the record's position and the
+event's place in the record, not by the position alone
+([docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md),
+"Records with several content blocks").
+
+A failed call's result carries the failure message and is marked failed
+(`ToolResult.is_error`), wherever the source keeps the message: OpenCode
+keeps it in a tool part's `state.error`, not in `state.output`
+([docs/research/OpenCode-Session-File-Format.md](../docs/research/OpenCode-Session-File-Format.md),
+"Tool parts"). A writer writes a failed call in its target's own shape.
+
+A tool result completes the call that has its ID, wherever the call stands
+in the read. Every parser gives a call and its result the same ID, the
+source's own call ID (OpenCode: the part's `callID`; Claude Code:
+`tool_use.id` and `tool_use_id`). A result can come before its call: Claude
+Code's causal gate orders records only along `parentUuid`, and a result
+need not hang from the record that carries its call. Such a result waits
+for the later call with its ID, which takes it on arrival. Only as many
+results wait as there are calls with that ID still ahead, so a duplicate
+result never takes a later call's own result. AntiGravity results never
+wait: their IDs are positional, and a later call with the same ID is a
+different call. Nor does a result with an empty ID, which a reader gives a
+call and its result when the source names neither (a Gemini or Qwen call
+without an `id`): every such call shares it.
+
+A result whose ID no call of the read has is kept, not dropped. It becomes
+a tool result without its call, at the result's own place: a
+`ToolExecution` whose `args` is `{"tool_execution_id": <call ID>}` and whose
+tool name is the source's, or `unknown` when the source does not name it
+(Claude Code does not). This is the shape a REST `tool_result` event takes
+in the same conversion. Its call is in another file of the same
+conversation:
+
+- for a Claude Code sub-agent transcript
+  (`<project>/<session-id>/subagents/agent-<agent-id>.jsonl`), the parent
+  session's `<project>/<session-id>.jsonl`;
+- for a forked one, the session its `fork-context-ref` record names
+  (`parentSessionId`);
+- for a resumed or compacted session, the earlier session's file.
+
+A reader that holds both files reconciles the result with its call by that
+ID. A conversion of the one file to another agent writes it as a call named
+`unknown` followed by its result. The import audit counts such a result as
+`orphan-tool-result` (Fleet-Session-Archive.md §6).
+
 ### R3 — Session identity comes from the source (T4)
 
 The session ID is taken from, in order:
@@ -185,7 +285,7 @@ The session ID is taken from, in order:
 1. `--session-id <id>`;
 2. the source's native metadata;
 3. a per-agent path rule. For AntiGravity this is the `<id>` component of
-   `brain/<id>/` or `conversations/<id>.db`.
+   `brain/<id>/` or `conversations/<id>.db` (or `.pb`).
 
 It is never taken from a generic file stem such as `transcript`,
 `transcript_full`, `chat_history` or `events`. A target that requires a UUID

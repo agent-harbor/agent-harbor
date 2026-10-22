@@ -1,82 +1,72 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="268" viewBox="0 0 880 268" fill="none" role="img" aria-labelledby="ah-telemetry-title ah-telemetry-desc">
-  <title id="ah-telemetry-title">Agent Harbor Live Fleet Telemetry — @zahary</title>
-  <desc id="ah-telemetry-desc">Rolling 7-day and 30-day git velocity and portfolio footprint across 6 dogfooded products (agent-harbor, codetracer, reprobuild, isonim, vivafolio, grip) and 90 repositories supervised by Agent Harbor.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 232" width="880" height="232" role="img" aria-label="Agent Harbor Live Fleet Telemetry for @zah">
   <defs>
-    <linearGradient id="bg-grad" x1="0" y1="0" x2="880" y2="268" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0B0F17"/>
-      <stop offset="100%" stop-color="#111827"/>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B0F19" />
+      <stop offset="55%" stop-color="#111827" />
+      <stop offset="100%" stop-color="#0F172A" />
     </linearGradient>
-    <linearGradient id="accent-grad" x1="0" y1="0" x2="880" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#00F5D4"/>
-      <stop offset="50%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#818CF8"/>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00F5D4" />
+      <stop offset="50%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#818CF8" />
     </linearGradient>
-    <style>
-      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
-      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-    </style>
   </defs>
 
-  <!-- Card Background & Border -->
-  <rect x="1" y="1" width="878" height="266" rx="12" fill="url(#bg-grad)" stroke="#1E293B" stroke-width="2"/>
-  <path d="M 13 1 L 867 1" stroke="url(#accent-grad)" stroke-width="3" stroke-linecap="round"/>
+  <rect x="1" y="1" width="878" height="230" rx="14" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="1.5" />
+  <rect x="1" y="1" width="878" height="4" rx="2" fill="url(#accentGrad)" />
 
-  <!-- Top Header Bar -->
-  <circle cx="28" cy="28" r="5" fill="#10B981"/>
-  <circle cx="28" cy="28" r="9" fill="#10B981" fill-opacity="0.2"/>
-  <text x="46" y="32" class="mono" font-size="12" font-weight="700" fill="#F8FAFC" letter-spacing="1.2">AGENT HARBOR FLEET TELEMETRY // @ZAHARY</text>
-  <rect x="646" y="16" width="214" height="24" rx="12" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-  <text x="753" y="32" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#38BDF8">6 PRODUCTS · 90 REPOS · OCT 2026</text>
+  <!-- Top Header -->
+  <circle cx="28" cy="28" r="5" fill="#00F5D4" />
+  <text x="42" y="32" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="700">
+    AGENT HARBOR LIVE TELEMETRY — @zah
+  </text>
+  <text x="854" y="32" text-anchor="end" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
+    6 projects · 90 repos · agent-harbor.com/badges/users/zah/telemetry.svg
+  </text>
 
-  <line x1="20" y1="52" x2="860" y2="52" stroke="#1E293B" stroke-width="1"/>
+  <!-- Row 1: LLM Token Stats (4 cards) -->
+  <g transform="translate(20, 48)">
+    <rect x="0" y="0" width="202" height="72" rx="9" fill="#0F172A" stroke="#1E293B" />
+    <text x="14" y="21" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">LLM TOKENS (7 DAYS)</text>
+    <text x="14" y="45" fill="#00F5D4" font-family="ui-monospace, SFMono-Regular, monospace" font-size="20" font-weight="700">14.8B tokens</text>
+    <text x="14" y="62" fill="#64748B" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10">12.9B cached · 1.4B in · 490M out</text>
 
-  <!-- Column 1: 7-Day Git Velocity -->
-  <g transform="translate(20, 66)">
-    <rect x="0" y="0" width="270" height="132" rx="8" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-    <text x="16" y="24" class="mono" font-size="11" font-weight="700" fill="#94A3B8" letter-spacing="0.8">7-DAY GIT VELOCITY</text>
-    <text x="254" y="24" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#00F5D4">~362/day</text>
+    <rect x="212" y="0" width="202" height="72" rx="9" fill="#0F172A" stroke="#1E293B" />
+    <text x="226" y="21" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">LLM TOKENS (30 DAYS)</text>
+    <text x="226" y="45" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, monospace" font-size="20" font-weight="700">68.4B tokens</text>
+    <text x="226" y="62" fill="#64748B" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10">Claude · Codex · Gemini · Grok</text>
 
-    <text x="16" y="56" class="sans" font-size="24" font-weight="800" fill="#F8FAFC">2,536 <tspan font-size="14" font-weight="600" fill="#94A3B8">commits</tspan></text>
-    <text x="16" y="80" class="sans" font-size="14" font-weight="600" fill="#CBD5E1">226 <tspan fill="#94A3B8" font-weight="500">PR merges</tspan></text>
+    <rect x="424" y="0" width="202" height="72" rx="9" fill="#0F172A" stroke="#1E293B" />
+    <text x="438" y="21" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">AUTONOMOUS SESSIONS (30D)</text>
+    <text x="438" y="45" fill="#A5B4FC" font-family="ui-monospace, SFMono-Regular, monospace" font-size="20" font-weight="700">4,180 runs</text>
+    <text x="438" y="62" fill="#64748B" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10">312 anti-halting recoveries</text>
 
-    <rect x="16" y="94" width="238" height="24" rx="4" fill="#0B0F17" stroke="#1E293B" stroke-width="1"/>
-    <text x="26" y="110" class="mono" font-size="12" font-weight="700" fill="#34D399">+772,144</text>
-    <text x="108" y="110" class="mono" font-size="12" fill="#64748B">/</text>
-    <text x="120" y="110" class="mono" font-size="12" font-weight="700" fill="#F87171">-91,639</text>
-    <text x="244" y="110" text-anchor="end" class="mono" font-size="11" fill="#94A3B8">LOC</text>
+    <rect x="636" y="0" width="204" height="72" rx="9" fill="#0F172A" stroke="#1E293B" />
+    <text x="650" y="21" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">WEB DEEP RESEARCH (30D)</text>
+    <text x="650" y="45" fill="#F472B6" font-family="ui-monospace, SFMono-Regular, monospace" font-size="20" font-weight="700">640 briefs</text>
+    <text x="650" y="62" fill="#64748B" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10">ChatGPT Pro · Gemini Deep Research</text>
   </g>
 
-  <!-- Column 2: 30-Day Git Velocity -->
-  <g transform="translate(305, 66)">
-    <rect x="0" y="0" width="270" height="132" rx="8" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-    <text x="16" y="24" class="mono" font-size="11" font-weight="700" fill="#94A3B8" letter-spacing="0.8">30-DAY GIT VELOCITY</text>
-    <text x="254" y="24" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#38BDF8">~462/day</text>
+  <!-- Row 2: Git Throughput Stats (4 cards) -->
+  <g transform="translate(20, 132)">
+    <rect x="0" y="0" width="202" height="76" rx="9" fill="#0F172A" stroke="#1E293B" />
+    <text x="14" y="21" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">GIT THROUGHPUT (7 DAYS)</text>
+    <text x="14" y="45" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, monospace" font-size="19" font-weight="700">2,536 commits</text>
+    <text x="14" y="63" fill="#10B981" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">226 PRs · +772k / -91k LOC</text>
 
-    <text x="16" y="56" class="sans" font-size="24" font-weight="800" fill="#F8FAFC">13,859 <tspan font-size="14" font-weight="600" fill="#94A3B8">commits</tspan></text>
-    <text x="16" y="80" class="sans" font-size="14" font-weight="600" fill="#CBD5E1">942 <tspan fill="#94A3B8" font-weight="500">PR merges · 28,267 commits (90d)</tspan></text>
+    <rect x="212" y="0" width="202" height="76" rx="9" fill="#0F172A" stroke="#1E293B" />
+    <text x="226" y="21" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">GIT THROUGHPUT (30 DAYS)</text>
+    <text x="226" y="45" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, monospace" font-size="19" font-weight="700">13,859 commits</text>
+    <text x="226" y="63" fill="#10B981" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">942 PRs · +4.12M / -600k LOC</text>
 
-    <rect x="16" y="94" width="238" height="24" rx="4" fill="#0B0F17" stroke="#1E293B" stroke-width="1"/>
-    <text x="24" y="110" class="mono" font-size="12" font-weight="700" fill="#34D399">+4,118,110</text>
-    <text x="114" y="110" class="mono" font-size="12" fill="#64748B">/</text>
-    <text x="124" y="110" class="mono" font-size="12" font-weight="700" fill="#F87171">-600,049</text>
-    <text x="244" y="110" text-anchor="end" class="mono" font-size="11" fill="#94A3B8">LOC</text>
-  </g>
+    <rect x="424" y="0" width="202" height="76" rx="9" fill="#0F172A" stroke="#1E293B" />
+    <text x="438" y="21" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">GIT THROUGHPUT (90 DAYS)</text>
+    <text x="438" y="45" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, monospace" font-size="19" font-weight="700">28,267 commits</text>
+    <text x="438" y="63" fill="#64748B" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">~314 commits/day sustained</text>
 
-  <!-- Column 3: Portfolio Footprint -->
-  <g transform="translate(590, 66)">
-    <rect x="0" y="0" width="270" height="132" rx="8" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-    <text x="16" y="24" class="mono" font-size="11" font-weight="700" fill="#94A3B8" letter-spacing="0.8">VERIFIED PORTFOLIO FOOTPRINT</text>
-
-    <text x="16" y="54" class="sans" font-size="18" font-weight="800" fill="#F8FAFC">8.15M+ <tspan font-size="13" font-weight="500" fill="#94A3B8">Tracked Code LOC</tspan></text>
-    <text x="16" y="80" class="sans" font-size="18" font-weight="800" fill="#F8FAFC">4.47M+ <tspan font-size="13" font-weight="500" fill="#94A3B8">Spec &amp; Doc LOC</tspan></text>
-    <text x="16" y="106" class="sans" font-size="18" font-weight="800" fill="#00F5D4">58,337 <tspan font-size="13" font-weight="500" fill="#CBD5E1">Automated Tests</tspan></text>
-  </g>
-
-  <!-- Footer Strip: Dogfooded Products & Active Fleet -->
-  <g transform="translate(20, 212)">
-    <rect x="0" y="0" width="840" height="38" rx="8" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-    <text x="16" y="23" class="mono" font-size="11" font-weight="700" fill="#94A3B8">DOGFOODED PORTFOLIOS:</text>
-    <text x="172" y="23" class="mono" font-size="11" font-weight="600" fill="#F8FAFC">agent-harbor · codetracer · reprobuild · isonim · vivafolio · grip</text>
-    <text x="824" y="23" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="#38BDF8">FLEET: claude · codex · gemini · grok · agy · muse</text>
+    <rect x="636" y="0" width="204" height="76" rx="9" fill="#0F172A" stroke="#1E293B" />
+    <text x="650" y="21" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">TRACKED CODE &amp; TESTS</text>
+    <text x="650" y="45" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, monospace" font-size="19" font-weight="700">8.15M+ LOC</text>
+    <text x="650" y="63" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5">4.47M doc LOC · 58,337 tests</text>
   </g>
 </svg>

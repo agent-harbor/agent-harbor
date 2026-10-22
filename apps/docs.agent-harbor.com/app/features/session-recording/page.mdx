@@ -1,57 +1,186 @@
----
-title: Session Recording (.ahr) & Live Attach
-description: Record terminal frames, structured tool calls, token telemetry, and filesystem diffs into portable .ahr archives, or attach live from any device.
----
+# Session Recording
 
-# Session Recording (`.ahr`) & Live Attach
+Agent Harbor records every agent session with full PTY capture. Sessions can be replayed for debugging, analysis, and auditing.
 
-Every session launched through Agent Harbor is recorded into an **Agent Harbor Recording (`events.ahr`)** stream. Whether an agent runs interactively in your terminal, detached in the background, or on a remote cloud executor, you have complete visibility into every action it takes.
+## What Gets Recorded
 
-## What `events.ahr` Captures
+The `.ahr` (Agent Harbor Recording) format captures:
 
-Unlike plain terminal screen recordings, `.ahr` is a structured, multiplexed event log that records:
+| Content              | Description                                   |
+| -------------------- | --------------------------------------------- |
+| Terminal output      | Full PTY stream with exact timing             |
+| Input (optional)     | Keystrokes with password redaction            |
+| Resize events        | Terminal size changes                         |
+| Session moments      | Labeled points (auto and manual)              |
+| Filesystem snapshots | References to CoW snapshots                   |
+| Branch metadata      | Parent session, snapshot ID, injected message |
 
-- **PTY Terminal Frames**: High-precision ANSI terminal output and input keystrokes for exact visual playback.
-- **Structured Agent Events**: Parsed prompts, assistant reasoning blocks, tool invocations, exit codes, and MCP calls.
-- **Filesystem & Snapshot Markers**: Links to the CoW filesystem snapshot and unified diff produced at each turn.
-- **Security & Broker Audit Trail**: Every Egress Broker domain decision, Secret Shield substitution count, and Sudo Broker approval.
-- **Token & Cost Telemetry**: Real-time input/output token counts, cache hit ratios, and cost attribution by model and role.
+## Recording Sessions
 
----
-
-## Live Inspection & Attaching (`ah session`)
-
-While an agent session is running locally or on a fleet executor, you can observe or take over control from any terminal:
+### Basic Recording
 
 ```bash
-# List active and recent sessions across your local machine and fleet
-ah session list
-
-# Stream structured logs and tool calls in real time
-ah session view <session-id> --follow
-
-# Attach directly to the live interactive PTY of a local or remote session
-ah session attach <session-id>
-
-# Send a steering prompt or interruption to a running session without attaching
-ah session prompt <session-id> "Stop editing the migration file and run cargo check first"
-
-# Inspect raw stdout/stderr and supervisor logs
-ah session logs <session-id>
+ah agent record -o session.ahr -- ah agent start --agent claude --prompt "Add unit tests"
 ```
 
-When logged in with `ah login`, the same live stream is available simultaneously in the **Web Dashboard (`agent-harbor.com`)**, the **Desktop App (`ah desktop`)**, the **Terminal Dashboard (`ah tui`)**, and the **Mobile PWA**.
+The `--` separates recording options from the command being recorded.
 
----
+### Recording Options
 
-## Standalone Recording & Replay (`ah agent record` / `replay`)
+| Option                  | Description               |
+| ----------------------- | ------------------------- |
+| `-o, --out-file <PATH>` | Output file (.ahr format) |
+| `--headless`            | Disable live viewer       |
+| `--cols <N>`            | Set terminal columns      |
+| `--rows <N>`            | Set terminal rows         |
 
-You can also record arbitrary commands or export portable `.ahr` bundles to share with teammates or attach to pull requests:
+### Headless Recording
+
+For CI/CD or background tasks:
 
 ```bash
-# Record a session explicitly to a standalone .ahr file
-ah agent record --output ./debug-auth-session.ahr -- claude "Diagnose the OAuth token refresh loop"
-
-# Replay a recorded .ahr file in your terminal with variable playback speed
-ah agent replay ./debug-auth-session.ahr --speed 2.0
+ah agent record --headless -o session.ahr -- ah agent start --agent claude --non-interactive --prompt "Run tests"
 ```
+
+### Custom Terminal Size
+
+```bash
+ah agent record --cols 120 --rows 40 -o session.ahr -- ah agent start --agent claude --prompt "Task"
+```
+
+## Replaying Sessions
+
+### Basic Replay
+
+```bash
+ah agent replay session.ahr
+```
+
+### What Replay Shows
+
+- Exact terminal output with original timing
+- Snapshot indicators in the gutter
+- Session moments for navigation
+- Branch points for intervention
+
+### Replay Controls
+
+| Key        | Action                         |
+| ---------- | ------------------------------ |
+| Space      | Pause/resume playback          |
+| `[` / `]`  | Jump to previous/next moment   |
+| `{` / `}`  | Jump to previous/next snapshot |
+| Arrow keys | Scrub through timeline         |
+| `s`        | Seek and inspect snapshot      |
+| `i`        | Intervene (create branch)      |
+| `q`        | Quit                           |
+
+## Session Moments
+
+Moments are labeled points in the timeline for navigation:
+
+### Auto Moments
+
+Created automatically at:
+
+- Tool invocations (agent tool use)
+- Shell command completions
+- Runtime milestones (provisioned, tests passed)
+
+### Manual Moments
+
+Created via:
+
+- TUI keyboard shortcut
+- REST API call
+- CLI command
+
+## Extracting Information
+
+### List Branch Points
+
+```bash
+ah agent branch-points session.ahr
+```
+
+Shows all snapshots with IDs and timestamps.
+
+### Session Timeline
+
+Via REST API:
+
+```bash
+GET /api/v1/sessions/{id}/timeline
+```
+
+Returns moments, snapshots, and recording metadata.
+
+## Storage and Compression
+
+- Brotli compression for efficient storage
+- Streaming format allows incremental writing
+- Typical sessions compress to 10-50% of raw size
+
+## Performance
+
+Recording adds minimal overhead:
+
+- PTY passthrough latency target: under 200ms
+- Throughput target: 90%+ of native terminal
+- Adaptive buffering for interactive vs bulk output
+
+## Use Cases
+
+### Debugging
+
+Replay a failed session to understand what went wrong:
+
+```bash
+ah agent replay failed-session.ahr
+```
+
+Navigate to the failure point, inspect filesystem state, and understand the sequence of events.
+
+### Documentation
+
+Record sessions to document processes:
+
+```bash
+ah agent record -o tutorial.ahr -- ah agent start --agent claude --prompt "Set up dev environment"
+```
+
+### Auditing
+
+Keep records of agent activity for compliance:
+
+```bash
+ah agent record -o audit-$(date +%Y%m%d).ahr -- ah agent start ...
+```
+
+### Intervention
+
+Branch from a recorded session to try a different approach:
+
+```bash
+# Find branch points
+ah agent branch-points session.ahr
+
+# Start from a specific snapshot
+ah agent start --agent claude --from-snapshot <snapshot-id> --prompt "Try alternative"
+```
+
+## Data Retention
+
+Configure retention policies for recordings:
+
+- By count (keep last N recordings)
+- By age (keep for N days)
+- By size (limit total storage)
+
+Policies apply to both recording files and associated snapshots.
+
+## Security Considerations
+
+- **Keystrokes**: When input capture is enabled, password prompts are redacted (based on ECHO off and common prompt patterns)
+- **Access control**: Recordings require same permissions as session access
+- **Encryption**: Encrypt at rest when stored remotely

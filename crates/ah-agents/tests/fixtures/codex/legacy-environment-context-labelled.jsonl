@@ -1,0 +1,6 @@
+{"id":"0b0e2f8e-2222-4222-8222-00000000c0de","timestamp":"2025-08-15T09:00:00.000Z","instructions":null}
+{"record_type":"state"}
+{"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"<environment_context>\nCurrent working directory: /workspace/labelled\nApproval policy: on-request\nSandbox mode: workspace-write\nNetwork access: restricted\n</environment_context>"}]}
+{"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"Say hi."}]}
+{"type":"message","id":"msg_0001","role":"assistant","content":[{"type":"output_text","text":"Hi."}]}
+{"record_type":"state"}

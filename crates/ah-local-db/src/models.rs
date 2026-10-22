@@ -3504,6 +3504,63 @@ impl<'a> FsSnapshotStore<'a> {
         row.as_ref().map(Self::map_row).transpose()
     }
 
+    /// Every record of the current tenant whose `provider` is this, oldest
+    /// first (a hosted deployment's registry of the snapshots its executors
+    /// hold, for `GET /api/v1/snapshots`).
+    pub async fn list_by_provider(&self, provider: &str) -> crate::Result<Vec<FsSnapshotRecord>> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_id = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection}
+            FROM fs_snapshots
+            WHERE provider = ? AND org_id = {org_id}
+            ORDER BY fs_snapshots.ts ASC, fs_snapshots.id ASC
+            "#
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(provider)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
+        rows.iter().map(Self::map_row).collect()
+    }
+
+    /// Delete every record of the current tenant whose `provider` and `ref`
+    /// are these, returning how many there were: the registry entry of a
+    /// snapshot its executor deleted. Another organization's records are
+    /// untouched: the statement runs in the tenant's signed transaction and
+    /// names its organization, under the forced tenant floor.
+    pub async fn delete_by_ref(&self, provider: &str, ref_: &str) -> crate::Result<u64> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let org_id = if crate::db_time::conn_is_postgres(transaction.as_mut()) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                "DELETE FROM fs_snapshots WHERE provider = ? AND ref = ? AND org_id = {org_id}"
+            ),
+        );
+        let deleted = sqlx::query(&sql)
+            .bind(provider)
+            .bind(ref_)
+            .bind(self.tenant.org_id().as_str())
+            .execute(transaction.as_mut())
+            .await?
+            .rows_affected();
+        transaction.commit().await?;
+        Ok(deleted)
+    }
+
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FsSnapshotRecord> {
         Ok(FsSnapshotRecord {
             id: row.try_get(0)?,

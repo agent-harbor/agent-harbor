@@ -1530,35 +1530,6 @@ impl BackfillFailure {
     }
 }
 
-/// Response from the `backfillThreads` RPC.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct BackfillThreadsResponse {
-    #[serde(default)]
-    pub(crate) provider: Option<String>,
-    #[serde(default)]
-    pub(crate) account_email: Option<String>,
-    #[serde(default)]
-    pub(crate) discovered_threads: Vec<ThreadSummary>,
-    #[serde(default)]
-    pub(crate) threads: Vec<BackfillExtractedThread>,
-    /// Listed conversations this call could not read (absent from older hosts).
-    #[serde(default)]
-    pub(crate) failures: Vec<BackfillFailure>,
-    /// Set when the call stopped because the provider throttles the account
-    /// (§6.6); the CLI then asks for no further chunk.
-    #[serde(default)]
-    pub(crate) throttle_stop: Option<BackfillThrottleStop>,
-    /// Listed conversations (not skipped) the call left unread because it
-    /// stopped early, for a later run.
-    #[serde(default)]
-    pub(crate) deferred: Vec<String>,
-    /// `api`, or `page` when the listing endpoint failed and the page was
-    /// scraped instead (absent from older hosts).
-    #[serde(default)]
-    pub(crate) listing_source: Option<String>,
-}
-
 /// Why a `backfillThreads` call stopped reading the account (§6.6).
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1578,6 +1549,115 @@ pub(crate) struct BackfillPacing {
     /// An earlier chunk of the same sweep saw an HTTP 429, so a 403 stops
     /// this one.
     pub(crate) throttled_earlier: bool,
+}
+
+/// One conversation of a `listConversationEnvelopes` page
+/// (`specs/Chat-History-Sync-State.md` §5.7).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnvelopeItem {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) created_at: Option<String>,
+    #[serde(default)]
+    pub(crate) updated_at: Option<String>,
+    /// It came from the archived listing (ChatGPT).
+    #[serde(default)]
+    pub(crate) archived: bool,
+    /// The account context that listed it (`default` when absent).
+    #[serde(default)]
+    pub(crate) account_context: Option<String>,
+}
+
+/// One listing page (`listConversationEnvelopes` result, spec §5.7).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnvelopePageResponse {
+    #[serde(default)]
+    pub(crate) account_email: Option<String>,
+    /// ChatGPT `user.id` / Claude `account.uuid`, when the session gives one.
+    #[serde(default)]
+    pub(crate) provider_user_id: Option<String>,
+    /// The ordered account contexts to list (first call only).
+    #[serde(default)]
+    pub(crate) contexts: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) items: Vec<EnvelopeItem>,
+    /// Opaque: the request for the next page passes it back.
+    #[serde(default)]
+    pub(crate) next_page_cursor: Option<String>,
+    /// The listing reached its end (spec §5.4).
+    #[serde(default)]
+    pub(crate) end: bool,
+    #[serde(default)]
+    pub(crate) total: Option<u64>,
+    /// `api`, or `page` when the conversations were listed from the page.
+    #[serde(default)]
+    pub(crate) listing_source: Option<String>,
+    #[serde(default)]
+    pub(crate) throttle_stop: Option<BackfillThrottleStop>,
+}
+
+/// Which page of which listing to request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EnvelopePageRequest {
+    /// `None` on the first call of a sweep, which also returns the contexts.
+    pub(crate) context: Option<String>,
+    pub(crate) archived: bool,
+    pub(crate) page_cursor: Option<String>,
+}
+
+/// One conversation to read (`fetchConversations` item).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FetchItem {
+    pub(crate) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) account_context: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) other_contexts: Vec<String>,
+}
+
+/// A read that failed, with its kind (spec §4.2 `last_error_kind`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FetchFailure {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) status: u16,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+    #[serde(default)]
+    pub(crate) account_context: Option<String>,
+}
+
+/// A read that succeeded with zero turns.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FetchEmpty {
+    pub(crate) id: String,
+}
+
+/// `fetchConversations` result (spec §5.7).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FetchConversationsResponse {
+    #[serde(default)]
+    pub(crate) threads: Vec<BackfillExtractedThread>,
+    #[serde(default)]
+    pub(crate) empty: Vec<FetchEmpty>,
+    #[serde(default)]
+    pub(crate) failures: Vec<FetchFailure>,
+    #[serde(default)]
+    pub(crate) deferred: Vec<String>,
+    #[serde(default)]
+    pub(crate) throttle_stop: Option<BackfillThrottleStop>,
 }
 
 fn append_cdp_loopback_flags(cmd: &mut Command) {
@@ -2128,36 +2208,6 @@ impl ElectronRpcClient {
             params,
             timeout,
             "Timed out waiting for getThread response",
-        )
-    }
-
-    /// Discover and extract multiple conversation threads in a single browser
-    /// session (`backfillThreads` RPC).
-    pub(crate) fn call_backfill_threads(
-        &mut self,
-        provider: &str,
-        profile_path: &std::path::Path,
-        limit: Option<u64>,
-        skip_session_ids: &[String],
-        pacing: BackfillPacing,
-        timeout: Duration,
-    ) -> Result<BackfillThreadsResponse> {
-        let mut params = serde_json::json!({
-            "provider": provider,
-            "profilePath": profile_path.to_string_lossy(),
-            "skipSessionIds": skip_session_ids,
-            "requestSpacingMs": pacing.request_spacing_ms,
-            "throttledEarlier": pacing.throttled_earlier,
-            "timeout": timeout.as_secs(),
-        });
-        if let Some(limit) = limit {
-            params["limit"] = serde_json::json!(limit);
-        }
-        self.call_rpc(
-            "backfillThreads",
-            params,
-            timeout,
-            "Timed out waiting for backfillThreads response",
         )
     }
 
@@ -3013,29 +3063,186 @@ pub(crate) fn get_thread(
     })
 }
 
-/// Discover and extract multiple conversation threads in a single browser
-/// session (`backfillThreads` RPC).
-pub(crate) fn backfill_threads(
-    service: ChatService,
-    profile_path: &std::path::Path,
-    limit: Option<u64>,
-    skip_session_ids: &[String],
-    pacing: BackfillPacing,
-    timeout_secs: u64,
-    display_session: &crate::display_session::DisplaySession,
-) -> Result<BackfillThreadsResponse> {
-    let provider = service.to_provider_string();
-    let timeout = Duration::from_secs(timeout_secs);
-    with_ready_electron_client(profile_path, display_session, |client| {
-        client.call_backfill_threads(
-            &provider,
-            profile_path,
-            limit,
-            skip_session_ids,
-            pacing,
-            timeout,
-        )
-    })
+/// One request to a [`BackfillHostSession`]'s host thread.
+struct HostCall {
+    method: &'static str,
+    params: serde_json::Value,
+    timeout: Duration,
+    reply: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+}
+
+/// One automation host for a whole backfill sweep
+/// (`specs/Chat-History-Sync-State.md` §5 "One host per sweep"): every
+/// listing page and every read of the sweep goes to the same host process,
+/// so its paced queue (spacing, "a 429 was seen") carries across requests.
+///
+/// The host is driven from a dedicated thread (the Electron RPC client is
+/// blocking); each call hands it one request and awaits its answer, so the
+/// CLI commits each result before it sends the next request. The host is
+/// started on the first call. A host that died is reported as an error by
+/// the next call; [`Self::restart`] starts a new one.
+pub(crate) struct BackfillHostSession {
+    profile_path: std::path::PathBuf,
+    calls: Option<std::sync::mpsc::Sender<HostCall>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Why the host thread ended, when it ended on its own.
+    ended: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl BackfillHostSession {
+    pub(crate) fn new(profile_path: &std::path::Path) -> Self {
+        Self {
+            profile_path: profile_path.to_path_buf(),
+            calls: None,
+            thread: None,
+            ended: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn start(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel::<HostCall>();
+        let profile_path = self.profile_path.clone();
+        let ended = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let ended_by_thread = ended.clone();
+        let thread = std::thread::spawn(move || {
+            let outcome = (|| -> Result<()> {
+                let display_session = crate::display_session::DisplaySession::ensure()?;
+                with_ready_electron_client(&profile_path, &display_session, |client| {
+                    while let Ok(call) = rx.recv() {
+                        let result = client.call_rpc::<serde_json::Value>(
+                            call.method,
+                            call.params,
+                            call.timeout,
+                            &format!("Timed out waiting for {} response", call.method),
+                        );
+                        let failed = result.is_err()
+                            && result.as_ref().err().and_then(automation_rpc_error).is_none();
+                        let _ = call.reply.send(result);
+                        // A transport failure (the host exited, a timeout)
+                        // leaves the client unusable: end this host.
+                        if failed {
+                            anyhow::bail!("the automation host stopped answering");
+                        }
+                    }
+                    Ok(())
+                })
+            })();
+            if let Err(err) = outcome {
+                if let Ok(mut slot) = ended_by_thread.lock() {
+                    *slot = Some(format!("{err:#}"));
+                }
+            }
+        });
+        self.calls = Some(tx);
+        self.thread = Some(thread);
+        self.ended = ended;
+    }
+
+    /// Send `method` with `params` and await its result.
+    pub(crate) async fn call<T: DeserializeOwned>(
+        &mut self,
+        method: &'static str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<T> {
+        if self.calls.is_none() {
+            self.start();
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let sent = self.calls.as_ref().is_some_and(|calls| {
+            calls
+                .send(HostCall {
+                    method,
+                    params,
+                    timeout,
+                    reply,
+                })
+                .is_ok()
+        });
+        let ended = || {
+            self.ended
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .unwrap_or_else(|| "the automation host exited".to_string())
+        };
+        if !sent {
+            anyhow::bail!("{}", ended());
+        }
+        let value = match answer.await {
+            Ok(result) => result?,
+            Err(_) => anyhow::bail!("{}", ended()),
+        };
+        serde_json::from_value(value).with_context(|| format!("Failed to parse {method} response"))
+    }
+
+    /// Stop the current host (if any); the next call starts a new one.
+    pub(crate) async fn restart(&mut self) {
+        self.close_inner().await;
+    }
+
+    /// Shut the host down and wait for it.
+    pub(crate) async fn close(mut self) {
+        self.close_inner().await;
+    }
+
+    async fn close_inner(&mut self) {
+        self.calls = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+    }
+
+    /// One listing page (`listConversationEnvelopes`).
+    pub(crate) async fn list_envelopes(
+        &mut self,
+        provider: &str,
+        page: &EnvelopePageRequest,
+        pacing: BackfillPacing,
+        timeout: Duration,
+    ) -> Result<EnvelopePageResponse> {
+        let mut params = serde_json::json!({
+            "provider": provider,
+            "profilePath": self.profile_path.to_string_lossy(),
+            "requestSpacingMs": pacing.request_spacing_ms,
+            "throttledEarlier": pacing.throttled_earlier,
+            "timeout": timeout.as_secs(),
+        });
+        if let Some(context) = &page.context {
+            params["context"] = serde_json::json!(context);
+            params["archived"] = serde_json::json!(page.archived);
+        }
+        if let Some(cursor) = &page.page_cursor {
+            params["pageCursor"] = serde_json::json!(cursor);
+        }
+        self.call("listConversationEnvelopes", params, timeout).await
+    }
+
+    /// Read conversations (`fetchConversations`); the sweep sends one per call.
+    pub(crate) async fn fetch_conversations(
+        &mut self,
+        provider: &str,
+        items: &[FetchItem],
+        pacing: BackfillPacing,
+        timeout: Duration,
+    ) -> Result<FetchConversationsResponse> {
+        let params = serde_json::json!({
+            "provider": provider,
+            "profilePath": self.profile_path.to_string_lossy(),
+            "items": items,
+            "requestSpacingMs": pacing.request_spacing_ms,
+            "throttledEarlier": pacing.throttled_earlier,
+            "timeout": timeout.as_secs(),
+        });
+        self.call("fetchConversations", params, timeout).await
+    }
+}
+
+impl Drop for BackfillHostSession {
+    fn drop(&mut self) {
+        // Closing the channel ends the host thread, which shuts the host down.
+        self.calls = None;
+    }
 }
 
 #[cfg(test)]
