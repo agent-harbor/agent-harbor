@@ -1,0 +1,96 @@
+#+TITLE: =import --from-browser= seals the managed-profile vault object, not the spec-named =<provider>:browser-session= SessionBundle object
+
+* Issue
+  :PROPERTIES:
+  :status: open (deliberate chunk-2 trade-off; to be reconciled in M21)
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 772a2390 + the Credential-Automation M20 chunk-2 import on branch =credential-acquisition=, found while reviewing the chunk before commit
+  :area: crates/ah-cli/src/credentials/import_browser.rs (=seal_profiles=, =import_one=) and crates/ah-cli/src/credentials/vault_bridge.rs (=seal_browser_profile=, =browser_profile_object_id=)
+  :END:
+
+* Observed
+
+=ah credentials import --from-browser= seals each imported =(profile, provider)=
+session into the vault by reusing =vault_bridge::seal_browser_profile=, which
+writes a =BrowserProfileVaultPayload= (format =ah-browser-profile-session/v1=)
+under the object id =object_id(<slug>, "browser-profile")= — i.e.
+=acct/<slug>/browser-profile=. There is one such object per imported pair
+because each pair maps 1:1 to its own account slug and its own managed Agent
+Browser Profile of the same name, so "distinct sealed sessions per pair" holds;
+only the object *identity and payload shape* differ from the spec.
+
+The =--json= report's =vaultObject= field therefore names
+=acct/<slug>/browser-profile=, and the vault holds no
+=acct/<account>/<provider>:browser-session= object after an import.
+
+* Expected
+
+=specs/Browser-Session-Migration.md= § "The =SessionBundle= Artifact" states the
+sealed artifact is a =SessionBundle=, "encrypted under the account's per-object
+DEK as a =browser-session= vault object (=acct/<account>/<provider>:browser-session=)".
+The M20 deliverable in the same file's § "Planned Changes" and the M20 milestone
+bullet both say "seal each =Migratable= =SessionBundle= into the vault
+(=browser-session=)". =specs/Credential-Minting-and-Sync.md= uses the same object
+name. The implementation seals a different object (=browser-profile=) with a
+different payload (the managed-profile cookie set, not a =SessionBundle=).
+
+* Evidence
+
+- =crates/ah-cli/src/credentials/import_browser.rs=: =seal_profiles= calls
+  =vault_bridge::seal_browser_profile(&mut vault, Path::new(dir))= for each
+  created/refreshed managed-profile directory.
+- =crates/ah-cli/src/credentials/vault_bridge.rs=: =seal_browser_profile= seals
+  a =BrowserProfileVaultPayload= under =browser_profile_object_id(name)= =
+  =object_id(name, "browser-profile")=; =SessionBundle= and the
+  =<provider>:browser-session= object id appear nowhere in the import path.
+- Asserted green by
+  =crates/ah-cli/tests/credentials_import_from_browser.rs::e2e_import_seals_a_distinct_session_bundle_per_profile_into_the_vault=,
+  which opens the sealed =acct/<slug>/browser-profile= object and finds the
+  moved cookie — confirming the object that is actually written.
+
+* Attribution
+
+Deliberate. The implementer chose the managed =browser-profile= object because
+(a) its push/pull reconciliation already exists and works end-to-end
+(=vault_bridge::reconcile_browser_profiles_into_vault=), so an imported session
+round-trips to another executor today; whereas (b) a freshly sealed
+=<provider>:browser-session= object would be orphaned — nothing reconciles it on
+=push=/=pull= — until M21, which =specs/Browser-Session-Migration.md= § "Planned
+Changes" explicitly scopes as "Wire =SessionBundle= vault objects
+(=acct/<account>/<provider>:browser-session=) into =vault_bridge= push/pull
+reconciliation". So this is a trade-off with a cost, not a bug.
+
+* Cost
+
+An M21 implementer who wires =<provider>:browser-session= reconciliation per the
+spec will find no such objects produced by M20 imports; the sessions live under
+=browser-profile= objects instead. Either M21 must also migrate/duplicate them,
+or the spec must be reconciled to adopt the =browser-profile= object as the
+import's sealed form. A reader or tool that expects the spec's object name will
+not find the imported sessions.
+
+* Suggested direction
+
+Reconcile spec and implementation in M21, picking one:
+
+1. *Adopt the =browser-profile= object as the import's sealed form* and update
+   =specs/Browser-Session-Migration.md= (§ "The =SessionBundle= Artifact",
+   M20/M21 bullets) and =specs/Credential-Minting-and-Sync.md= to describe the
+   =SessionBundle= as carried inside the managed-profile object, dropping the
+   separate =<provider>:browser-session= object. This matches the working
+   round-trip path and changes only the spec.
+2. *Keep the spec's =<provider>:browser-session= object* and have M20's import
+   additionally seal it, with M21 wiring its reconciliation. This costs a second
+   sealed object per pair and a migration for anything already imported.
+
+Either is acceptable; option 1 is the smaller change and matches shipped
+behaviour. The decision is M21's and belongs with whoever wires the
+reconciliation.
+
+* Related
+
+- Milestone: =milestones/Credential-Automation.milestones.org= § M20 (the
+  chunk-2 DONE note links here) and § M21.
+- Specs: =specs/Browser-Session-Migration.md=,
+  =specs/Credential-Minting-and-Sync.md=, =specs/CLI/credentials.md= §
+  "ah credentials import --from-browser".
