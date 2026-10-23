@@ -46,7 +46,8 @@ use ah_agents::session_watchers::{
     GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionIndex, OpenCodeSessionWatcher,
     QwenSessionWatcher, SessionEntryType, SessionFileEvent, SessionFileWatcher,
     create_watcher_for_path, holds_recognized_records, infer_agent_type_from_path,
-    non_session_store_file, opencode_index::json_session_storage_dir, read_complete_session_file,
+    jsonl_record_text, non_session_store_file, opencode_index::json_session_storage_dir,
+    read_complete_session_file,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -1871,6 +1872,7 @@ fn scan_jsonl_input(
     };
     let mut line = Vec::new();
     let mut line_number = 0usize;
+    let mut offset = 0u64;
     loop {
         line.clear();
         let read = reader
@@ -1880,8 +1882,11 @@ fn scan_jsonl_input(
             break;
         }
         line_number += 1;
+        let line_offset = offset;
+        offset += read as u64;
         let text = String::from_utf8_lossy(&line);
-        let text = text.trim();
+        // As the parser reads it: a leading BOM is not part of the first line.
+        let text = jsonl_record_text(&text, line_offset);
         if text.is_empty() {
             continue;
         }
@@ -3996,6 +4001,25 @@ mod tests {
             JsonlScan {
                 non_empty_lines: 4,
                 bad_lines: 2
+            }
+        );
+    }
+
+    /// A file that starts with a UTF-8 byte order mark (Windows PowerShell
+    /// 5.1 `Out-File` and `Set-Content -Encoding UTF8` write one,
+    /// <https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding>)
+    /// is JSONL like any other; a BOM later in the file is a bad line.
+    #[test]
+    fn jsonl_sniff_reads_past_a_leading_bom_only() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("bom.jsonl");
+        std::fs::write(&path, "\u{feff}{}\n{}\n\u{feff}{}\n{}\n").expect("write fixture");
+        assert_eq!(
+            scan_jsonl_input(&path, SessionFileAgent::ClaudeCode, &[])
+                .expect("a leading BOM is not refused"),
+            JsonlScan {
+                non_empty_lines: 4,
+                bad_lines: 1
             }
         );
     }

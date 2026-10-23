@@ -62,7 +62,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
-    SqliteStoreSession,
+    SqliteStoreSession, strip_leading_bom,
 };
 
 // The JSONL block shape of Agent Harbor's earlier Goose fixtures, still read
@@ -272,6 +272,10 @@ impl GooseSessionWatcher {
         // `SessionMetadata` header, the file is not held.
         let mut unmatched: HashMap<(String, i64), usize> = HashMap::new();
         let text = std::fs::read_to_string(jsonl_path)?;
+        // The converter reads past a leading byte order mark
+        // (`IncrementalJsonlParser`), so this check does too: the header
+        // line is matched as the header it is.
+        let text = strip_leading_bom(&text);
         for (index, line) in text.lines().filter(|line| !line.trim().is_empty()).enumerate() {
             let value = serde_json::from_str::<serde_json::Value>(line).ok();
             let role = value.as_ref().and_then(|v| v.get("role")).and_then(|r| r.as_str());
@@ -1616,6 +1620,55 @@ mod tests {
                 },
             ]
         );
+        Ok(())
+    }
+
+    /// A legacy JSONL session that Goose 1.10+ imported into `sessions.db`
+    /// is held by the store whether or not the file starts with a UTF-8 byte
+    /// order mark (Windows PowerShell 5.1 writes one when it rewrites a
+    /// file), as the converter reads past one: the BOM-prefixed header is
+    /// still the header. A BOM before a later line is that line's own text,
+    /// which keeps the file a session of its own.
+    #[test]
+    fn a_leading_bom_does_not_unhold_an_imported_legacy_session() -> anyhow::Result<()> {
+        let temp_dir = TempDir::new()?;
+        let db_path = temp_dir.path().join("sessions.db");
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE sessions (\
+                 id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL\
+             );\
+             CREATE TABLE messages (\
+                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                 content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL\
+             );\
+             INSERT INTO sessions (id, working_dir, created_at, updated_at) VALUES \
+                 ('legacy', '/work/a', '2026-08-01 12:00:00', '2026-08-01 12:00:00');\
+             INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES \
+                 ('legacy', 'user', '[]', 1740823000), \
+                 ('legacy', 'assistant', '[]', 1740823005);",
+        )?;
+        drop(conn);
+        let header = r#"{"working_dir":"/work/a","description":"d","message_count":2}"#;
+        let messages = concat!(
+            r#"{"role":"user","created":1740823000,"content":[]}"#,
+            "\n",
+            r#"{"role":"assistant","created":1740823005,"content":[]}"#,
+            "\n",
+        );
+        let legacy = temp_dir.path().join("legacy.jsonl");
+        for prefix in ["", "\u{feff}"] {
+            std::fs::write(&legacy, format!("{prefix}{header}\n{messages}"))?;
+            assert!(
+                GooseSessionWatcher::sqlite_store_holds_legacy_session(&legacy)?,
+                "held with prefix {prefix:?}"
+            );
+        }
+        std::fs::write(&legacy, format!("{header}\n\u{feff}{messages}"))?;
+        assert!(!GooseSessionWatcher::sqlite_store_holds_legacy_session(
+            &legacy
+        )?);
         Ok(())
     }
 

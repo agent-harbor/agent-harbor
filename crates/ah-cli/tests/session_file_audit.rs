@@ -2724,3 +2724,74 @@ fn ide_chat_stores_are_discovered_and_every_record_is_accounted() {
     );
     log.note(&format!("store files: {}", report["store_files"]));
 }
+
+/// A Claude Code transcript and a Codex rollout that start with a UTF-8
+/// byte order mark, as Windows PowerShell 5.1 writes one when a file is
+/// rewritten with `Out-File` or `Set-Content -Encoding UTF8`
+/// (<https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding>),
+/// convert and audit like any other: every record converted, no failure.
+/// The BOM used to get each file refused as
+/// `read:first-line-not-json-object` and its first record counted
+/// malformed, since `str::trim` does not strip U+FEFF.
+#[test]
+fn files_with_a_leading_utf8_bom_convert_and_audit_without_failures() {
+    const BOM: &str = "\u{feff}";
+    let mut log = FailureLog::new("session_file_audit", "leading_bom");
+    let mut fixture = Fixture::new();
+    let claude = fixture.add_claude(
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000000b1.jsonl",
+        "/work/proj",
+        &[],
+    );
+    let content = std::fs::read_to_string(&claude).expect("read the Claude Code fixture");
+    std::fs::write(&claude, format!("{BOM}{content}")).expect("prefix a BOM");
+    *fixture.bytes.entry("claude-code").or_default() += BOM.len() as u64;
+    let id = "0b0e2f8e-2222-4222-8222-0000000000b2";
+    fixture.write(
+        "codex",
+        &format!(".codex/sessions/2026/10/01/rollout-2026-10-01T00-00-00-{id}.jsonl"),
+        &format!(
+            "{BOM}{}",
+            jsonl(&[
+                json!({"timestamp": "2026-10-01T00:00:00Z", "type": "session_meta",
+                       "payload": {"id": id, "cwd": "/work/proj",
+                                   "originator": "codex_cli_rs", "cli_version": CODEX_VERSION,
+                                   "timestamp": "2026-10-01T00:00:00Z"}}),
+                json!({"timestamp": "2026-10-01T00:00:01Z", "type": "response_item",
+                       "payload": {"type": "message", "role": "user",
+                                   "content": [{"type": "input_text", "text": format!("hi {SECRET}")}]}}),
+                json!({"timestamp": "2026-10-01T00:00:02Z", "type": "response_item",
+                       "payload": {"type": "message", "role": "assistant",
+                                   "content": [{"type": "output_text", "text": format!("done {SECRET}")}]}}),
+            ])
+        ),
+    );
+    fixture.settle();
+
+    let (output, report) =
+        fixture.audit_json_with(&mut log, &["--agents", "claude-code,codex"], None);
+    assert_no_content(&output, "audit --json of BOM-prefixed files", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    assert_eq!(report["classes"], json!([]), "{report:#}");
+    for (agent, lines) in [("claude-code", 4), ("codex", 3)] {
+        assert_eq!(fixture.lines[agent], lines, "{agent} fixture lines");
+        let counts = agent_counts(&report, agent);
+        assert_eq!(counts["sessions"], 1, "{agent}: {report:#}");
+        assert_eq!(counts["bytes"], fixture.bytes[agent], "{agent}: {report:#}");
+        assert_eq!(counts["records"], lines, "{agent}: {report:#}");
+        assert_eq!(counts["converted_records"], lines, "{agent}: {report:#}");
+        for key in [
+            "parse_failures",
+            "record_parse_failures",
+            "unknown_records",
+            "no_event_records",
+            "sessions_with_unaccounted_records",
+            "ahr_count_mismatches",
+            "conversion_failures",
+            "provenance_failures",
+            "sessions_without_timestamps",
+        ] {
+            assert_eq!(counts[key], 0, "{agent} {key}: {report:#}");
+        }
+    }
+}

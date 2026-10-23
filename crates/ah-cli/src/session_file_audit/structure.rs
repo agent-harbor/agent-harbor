@@ -34,7 +34,7 @@ use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
     CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher, CopilotSessionWatcher,
     CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher,
-    GrokSessionWatcher, IgnoredRecordReason,
+    GrokSessionWatcher, IgnoredRecordReason, jsonl_record_text,
 };
 use serde_json::Value;
 
@@ -532,7 +532,9 @@ pub(crate) fn scan_jsonl(
         offset += read as u64;
         let unterminated = line.last() != Some(&b'\n');
         let text = String::from_utf8_lossy(&line);
-        let trimmed = text.trim();
+        // As the converters read it: a leading BOM is not part of the first
+        // record, so its hash is that of the converter's `raw_json`.
+        let trimmed = jsonl_record_text(&text, line_offset);
         if trimmed.is_empty() {
             continue;
         }
@@ -780,6 +782,30 @@ mod tests {
             structure.lines[0].hash,
             line_hash(r#"{"type":"user","version":"2.1.1","cwd":"/tmp/x"}"#)
         );
+    }
+
+    /// A file that starts with a UTF-8 byte order mark (Windows PowerShell
+    /// 5.1 writes one) has its first record read without it, at offset 0 and
+    /// with the converter's hash; a BOM later in the file is malformed.
+    #[test]
+    fn a_leading_bom_is_not_part_of_the_first_record() {
+        let first = r#"{"type":"user","version":"2.1.1"}"#;
+        let input = format!("\u{feff}{first}\n\u{feff}{first}\n{first}\n");
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes()).expect("scan");
+        let kinds: Vec<_> = structure.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                LineKind::Object { signature: 0 },
+                LineKind::Malformed,
+                LineKind::Object { signature: 0 },
+            ]
+        );
+        let offsets: Vec<_> = structure.lines.iter().map(|line| line.offset).collect();
+        let line = first.len() as u64 + 4;
+        assert_eq!(offsets, vec![0, line, 2 * line]);
+        assert_eq!(structure.lines[0].hash, line_hash(first));
+        assert_eq!(structure.version.as_deref(), Some("2.1.1"));
     }
 
     #[test]

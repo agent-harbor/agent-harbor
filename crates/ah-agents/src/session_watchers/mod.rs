@@ -1294,6 +1294,41 @@ pub async fn create_watcher_for_path(
     Ok((watcher, agent_type))
 }
 
+/// U+FEFF, the byte order mark, which a UTF-8 file may start with: three
+/// bytes, `EF BB BF`. Windows PowerShell 5.1 writes one when a session file
+/// is rewritten with `Out-File` or `Set-Content -Encoding UTF8`
+/// (<https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding>);
+/// RFC 8259 §8.1 (<https://www.rfc-editor.org/rfc/rfc8259#section-8.1>)
+/// lets a JSON parser ignore it, and `serde_json` does not. `str::trim`
+/// keeps it too: it is not white space.
+pub const UTF8_BOM: char = '\u{feff}';
+
+/// `text`, the start of a file, without one leading [`UTF8_BOM`].
+pub fn strip_leading_bom(text: &str) -> &str {
+    text.strip_prefix(UTF8_BOM).unwrap_or(text)
+}
+
+/// The text of the JSONL record on `line`, a line that starts at byte
+/// `line_offset` of its file: the line trimmed, and for the file's first
+/// line (offset 0) without one leading [`UTF8_BOM`]. The converters
+/// ([`IncrementalJsonlParser`]), `ah session-file`'s input sniff and the
+/// audit's record scan take a session file's records through this, so a
+/// record's text (its `raw_json`, and the audit's line hash) is the same
+/// whoever reads it. A reader that reads a whole file as text strips the
+/// BOM with [`strip_leading_bom`] instead.
+///
+/// The BOM's bytes still count toward the offsets of the lines that follow:
+/// offsets are positions in the file. A BOM anywhere else is the record's
+/// own text and leaves it unparseable, as it is.
+pub fn jsonl_record_text(line: &str, line_offset: u64) -> &str {
+    let line = if line_offset == 0 {
+        strip_leading_bom(line)
+    } else {
+        line
+    };
+    line.trim()
+}
+
 /// Incremental JSONL parser for append-only session files.
 ///
 /// This struct handles the incremental parsing of JSONL files where new
@@ -1350,10 +1385,11 @@ impl IncrementalJsonlParser {
             self.line_buffer[consumed..].iter().position(|byte| *byte == b'\n')
         {
             let newline = consumed + relative_newline;
+            let line_offset = buffered_start + consumed as u64;
             let line = String::from_utf8_lossy(&self.line_buffer[consumed..newline]);
-            let trimmed = line.trim();
+            let trimmed = jsonl_record_text(&line, line_offset);
             if !trimmed.is_empty() {
-                results.push((buffered_start + consumed as u64, trimmed.to_string()));
+                results.push((line_offset, trimmed.to_string()));
             }
             consumed = newline + 1;
         }
@@ -1396,13 +1432,13 @@ impl IncrementalJsonlParser {
     /// which [`Self::parse_new_content`] skips. A partial line that does not
     /// parse (a record still being written) stays buffered.
     pub fn take_complete_partial_line(&mut self) -> Option<(u64, String)> {
+        let start = self.offset.saturating_sub(self.line_buffer.len() as u64);
         let line = String::from_utf8_lossy(&self.line_buffer);
-        let trimmed = line.trim();
+        let trimmed = jsonl_record_text(&line, start);
         if trimmed.is_empty() || serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
             return None;
         }
         let record = trimmed.to_string();
-        let start = self.offset.saturating_sub(self.line_buffer.len() as u64);
         self.line_buffer.clear();
         Some((start, record))
     }
@@ -1796,6 +1832,46 @@ mod tests {
         );
         assert_eq!(parser.offset(), line.len() as u64);
         assert!(!parser.has_partial_line());
+    }
+
+    /// A JSONL file rewritten by Windows PowerShell 5.1 (`Out-File`,
+    /// `Set-Content -Encoding UTF8`) starts with a UTF-8 byte order mark.
+    /// It is not part of the first record, but its three bytes still count
+    /// toward every offset; a BOM anywhere else is the record's own text.
+    #[test]
+    fn a_utf8_bom_is_dropped_only_at_the_start_of_the_file() {
+        let content = "\u{feff}{\"a\":1}\n{\"b\":2}\n\u{feff}{\"c\":3}\n";
+        let expected = vec![
+            (0, "{\"a\":1}".to_string()),
+            (11, "{\"b\":2}".to_string()),
+            (19, "\u{feff}{\"c\":3}".to_string()),
+        ];
+        let mut parser = IncrementalJsonlParser::new(0);
+        assert_eq!(parser.parse_new_content(content.as_bytes()), expected);
+        assert_eq!(parser.offset(), content.len() as u64);
+
+        // The same when every read is one byte, splitting the BOM itself.
+        let mut parser = IncrementalJsonlParser::new(0);
+        let mut results = Vec::new();
+        for byte in content.as_bytes() {
+            results.extend(parser.parse_new_content(std::slice::from_ref(byte)));
+        }
+        assert_eq!(results, expected);
+
+        // A whole file written without a trailing newline.
+        let mut parser = IncrementalJsonlParser::new(0);
+        assert!(parser.parse_new_content("\u{feff}{\"a\":1}".as_bytes()).is_empty());
+        assert_eq!(
+            parser.take_complete_partial_line(),
+            Some((0, "{\"a\":1}".to_string()))
+        );
+
+        // A read resumed past the start of the file keeps what it reads.
+        let mut parser = IncrementalJsonlParser::new(8);
+        assert_eq!(
+            parser.parse_new_content("\u{feff}{\"b\":2}\n".as_bytes()),
+            vec![(8, "\u{feff}{\"b\":2}".to_string())]
+        );
     }
 
     #[test]
