@@ -1,0 +1,136 @@
+#+TITLE: Halt Discovery Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Not started. The spec awaits operator approval.
+  :last_updated: 2026-10-23
+  :current_milestone: H1
+  :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every halt that happens on a real machine ends either absorbed, explained by a known mechanism, or filed as a new one.
+  :related_specs: [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]], [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Prevented-Halts-Metric.md][Prevented-Halts-Metric.md]], [[file:../ah-lib/guides/Recording-Issues.md][Recording-Issues.md]]
+  :END:
+
+  The spec defines the behaviour; each milestone below says what has to exist
+  and how it is proven. Where this file and the spec disagree, the spec wins.
+
+* Campaign Executor Table
+
+  Manager: =anti-halting-mgr= (m1-mini).
+
+  | Milestone | Host | Window | Workspace | State |
+  |-----------+------+--------+-----------+-------|
+  | H1-H4 | =gpu-server-001= | =halt-discovery@anti-halting-mgr= | =~/ah/halt-discovery/agent-harbor= | planned |
+  | H5 (macOS) | =m4= | assigned when H4 lands | | planned |
+
+* Milestones
+
+** H1: Codex provider overload is absorbed by the proxy
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Goal
+    HD-AREQ1, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Provider overload absorption]].
+
+*** Deliverables
+    - [ ] The overload signals in that section are recognised and retried, on
+      both the request-rewriting path and the MITM path.
+    - [ ] Stream hold-back, retry-delay rewrite after output, and the
+      `Retry-After` hand-off when the proxy's budget runs out.
+    - [ ] The non-transient classes reach Codex unchanged.
+    - [ ] Each absorbed overload is counted as a prevented halt.
+    - [ ] Check, and fix if confirmed, that `send_provider_request` does not
+      send OpenAI Responses traffic to `chat/completions`.
+
+*** Verification
+    - The overload-absorption tests in the spec's Testing section, driving the
+      real Codex binary against the scenario LLM server on both proxy paths.
+
+** H2: Full LLM traffic in the session's AHR file
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Goal
+    HD-AREQ5, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § LLM traffic capture in AHR]].
+
+*** Deliverables
+    - [ ] The `[monitoring]` options, AHR events linked to `LlmRequest`,
+      redaction, the size cap and its notice, and the third-party-grant refusal.
+    - [ ] AHR tooling that prints a session's captured exchanges, used later by
+      the investigator.
+
+*** Verification
+    - The capture tests in the spec's Testing section.
+
+** H3: Silent sessions are detected and classified
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Goal
+    HD-AREQ2, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Session silence detection]].
+
+*** Deliverables
+    - [ ] Per-session last-exchange tracking in the proxy and the four silence
+      classes.
+    - [ ] The attended/unattended rule for `turn_ended`.
+    - [ ] Silence incidents in the AHR file and on the notification channel,
+      linked to an open `AntiHaltingMonitor` incident when one explains the
+      silence.
+    - [ ] `[anti_halting.proxy_silence]` configuration, with unsupported keys
+      reported through `settings_notices`.
+
+*** Verification
+    - The silence classification tests in the spec's Testing section.
+
+** H4: Silent sessions are investigated, novel halts are filed
+   :PROPERTIES:
+   :status: planned
+   :depends_on: H2, H3
+   :complexity: high
+   :END:
+
+*** Goal
+    HD-AREQ3 and HD-AREQ4, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Investigation of silent sessions]].
+
+*** Deliverables
+    - [ ] `specs/Halt-Mechanisms.md`, the catalogue, assembled from the specs
+      the section names.
+    - [ ] Investigator launch, its read-only and sandboxed boundary, and its
+      budget, concurrency and cooldown.
+    - [ ] The verdict, recorded and delivered.
+    - [ ] Issue filing with duplicate folding, following Recording-Issues.md.
+
+*** Verification
+    - The investigation tests in the spec's Testing section, including the
+      gated end-to-end run with a real agent as investigator.
+
+** H5: macOS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: H1, H2, H3, H4
+   :complexity: medium
+   :requires: macos
+   :END:
+
+*** Goal
+    H1-H4 hold on macOS.
+
+*** Deliverables
+    - [ ] The H1-H4 tests run on macOS, both proxy paths included, and pass.
+      Any platform-specific gap is fixed, or recorded in the spec's coverage
+      notes.
+
+*** Verification
+    - The same tests, on =m4=.
