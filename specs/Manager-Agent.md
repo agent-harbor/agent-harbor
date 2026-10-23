@@ -175,8 +175,8 @@ start for themselves.
 
 ### FM-AREQ21: Every multiplexer gets the navigation layer
 
-The navigation layer — the tree of live work, tab strips, and the inbox's "needs you"
-and "N active" groups — is available under every multiplexer: natively where the
+The navigation layer — the tree of live work, tab strips, and a manager's sessions in
+three groups: needs you, active, stalled — is available under every multiplexer: natively where the
 multiplexer can nest and group sessions, drawn by Agent Harbor in its own pane where
 it cannot, and in full in Agent Harbor's own multiplexer, which is the reference the
 others approximate. The multiplexer's declared capabilities decide which.
@@ -219,6 +219,22 @@ lists every live manager with its alias, its plans and the manager that started 
 and any manager can message another (`ah agent command message @<alias>`). A campaign
 manager that finds its plan overlapping another's tells that manager and the fleet
 manager rather than resolving it alone.
+
+<a id="a-managers-sessions-in-three-groups"></a>
+
+**A manager's sessions fall in three groups**, which every navigation surface shows
+(FM-AREQ21):
+
+- **needs you** — waiting on the operator: an open inbox item that no manager may
+  answer, in inbox order;
+- **active** — making progress, including a session busy in the background with
+  sub-agents or long-running commands;
+- **stalled** — stopped without waiting on the operator: a concluded halt, an ended
+  turn with work left in its plan, a failed placement. This group is the manager's
+  own to-do list; it is drained by the manager, not by the operator.
+
+The groups are derived from `ah session status` (`state`, `waiting_on`, `blockers`),
+never kept by hand.
 
 **Active work is a tree.** Managers start fleet agents (implementers, reviewers,
 investigators) placed across the executors, and those start sub-agents of their own,

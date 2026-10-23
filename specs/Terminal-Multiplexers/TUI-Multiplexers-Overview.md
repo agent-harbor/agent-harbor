@@ -118,8 +118,8 @@ Design choices and rationale
 
 ☐ Proposed (2026-10-23; FM-AREQ21 in [Manager-Agent.md](../Manager-Agent.md#fm-areq21-every-multiplexer-gets-the-navigation-layer)).
 Operating many sessions needs a **navigation layer** as well as a way to show one
-session: the tree of live work, tab strips over the sessions in a group, and the
-"needs you" / "N active" groups of the inbox. In tmux that layer is built from native
+session: the tree of live work, tab strips over the sessions in a group, and a
+manager's sessions in three groups ([Manager-Agent.md → Session groups](../Manager-Agent.md#a-managers-sessions-in-three-groups)). In tmux that layer is built from native
 nesting and grouped sessions; most multiplexers cannot do that. So each backend
 declares what it supports, and the declaration decides how the layer is provided.
 
