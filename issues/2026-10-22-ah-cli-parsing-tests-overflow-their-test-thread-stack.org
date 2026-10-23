@@ -86,6 +86,14 @@
   to 835,584 bytes. The command line and its help are unchanged. The
   overflowing tests are the regression tests: they pass again, unchanged.
 
+  After merging =agents= (51ca10de5e plus this change), =just
+  test-rust-package ah-cli= gives 4723 passed, 56 failed, 19 skipped, with no
+  stack overflow, and =cli_tests= needs ~1,902,592 bytes. =agents= meanwhile
+  moved the whole-CLI lib unit tests onto the entrypoint stack
+  (=crate::on_ah_main_stack=, bfd94631cb, for Windows' larger frames); the
+  integration tests (=cli_tests=, the parity tests, =agent_branch_cli=) still
+  parse on the test thread, which is what this change keeps within budget.
+
   The margin is now about 190 KiB. Every option added inline to a large
   =Subcommand= enum spends it again; a large new variant should take its
   options from an =Args= struct from the start.

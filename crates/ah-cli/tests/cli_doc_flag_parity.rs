@@ -493,6 +493,10 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Federated cross-executor session search, specified in
     // specs/CLI/session.md but not implemented.
     "ah session search",
+    // Moving stored conversations to another account email, specified in
+    // specs/CLI/chat-history.md and Chat-History-Sync-State.md §6.5 as
+    // Planned (milestone HBR7, f1df01b517) and not implemented yet.
+    "ah chat-history reattribute",
 ];
 
 /// Every command the CLI specs give a heading to must exist.
