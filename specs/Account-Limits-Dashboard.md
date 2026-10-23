@@ -992,9 +992,13 @@ inference); a `429`, or a `503` with `Retry-After`, is `Throttled`.
 A usage answer that names a plan (ChatGPT's `plan_type`, the Code Assist
 tier from `loadCodeAssist`) is returned as credential facts. The scheduler
 changes only the plan tier of this device's stored facts (every other
-fact stays the one AL6 derived), and the recomputation from local metadata
-keeps a stored plan while the metadata names none and the credential's
-kind is unchanged.
+fact stays the one AL6 derived), inside the store transaction that
+holds the row locked (`merge_credential_facts`), so a concurrent AL6
+write is never overwritten with an older copy; the recomputation from
+local metadata keeps a stored plan while the metadata names none and the
+credential's kind is unchanged. The row has one `source`, so after a
+recomputation the kept plan is attributed to `credential_metadata`
+(recorded in the AL12b review).
 
 #### Rank 3: agent output
 
