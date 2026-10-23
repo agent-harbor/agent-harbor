@@ -1863,3 +1863,170 @@ async fn test_scheduler_host_cap_counts_every_call_of_a_collection() {
     manual_refresh_finished(&mut events, &started.refresh_id).await;
     assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE / 2 + 1);
 }
+
+/// A collector that reports the plan `pro` and, before it answers, has a
+/// concurrent writer hold this device's facts row of the account locked and
+/// change its access expiry, committing [`RACE_HOLD`] later: AL6's
+/// recomputation writing while the scheduler records the plan.
+struct RacingPlanCollector {
+    pool: sqlx::AnyPool,
+    writer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// How long the concurrent writer holds the row before it commits.
+const RACE_HOLD: Duration = Duration::from_millis(500);
+
+/// The access expiry the concurrent writer stores.
+const RACED_EXPIRY_MS: i64 = NOW + 9 * HOUR;
+
+#[async_trait]
+impl AccountLimitCollector for RacingPlanCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId("fixture.plan")
+    }
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+    fn supports(&self, _account: &AccountRef) -> bool {
+        true
+    }
+    fn host(&self, _account: &AccountRef) -> String {
+        "plan.example.com".to_string()
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let (locked_tx, locked) = tokio::sync::oneshot::channel();
+        let pool = self.pool.clone();
+        let account_id = account.account_id.clone();
+        let device_id = ctx.device_id.clone();
+        *self.writer.lock().unwrap() = Some(tokio::spawn(async move {
+            let mut tx = pool.begin().await.expect("begin the concurrent write");
+            sqlx::query(
+                "UPDATE account_credential_facts SET access_expires_at_ms = ?, \
+                 observed_at_ms = ? WHERE org_id = ? AND account_id = ? AND device_id = ?",
+            )
+            .bind(RACED_EXPIRY_MS)
+            .bind(NOW - 1)
+            .bind(DEFAULT_TENANT_ID)
+            .bind(account_id)
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await
+            .expect("the concurrent write");
+            locked_tx.send(()).expect("the collector waits");
+            tokio::time::sleep(RACE_HOLD).await;
+            tx.commit().await.expect("commit the concurrent write");
+        }));
+        locked.await.expect("the concurrent writer holds the row");
+        Ok(CollectedLimits {
+            windows: Vec::new(),
+            facts: Some(ah_account_limits::CredentialFacts {
+                account_id: account.account_id.clone(),
+                device_id: ctx.device_id.clone(),
+                signed_in: SignedInState::SignedIn,
+                credential_kind: Some(CredentialKindFact::RotatingToken),
+                access_expires_at_ms: None,
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: Some("pro".into()),
+                last_verified_at_ms: None,
+                last_verify_result: None,
+                refresh_urgency: None,
+                factors: Vec::new(),
+                observed_at_ms: ctx.now_ms,
+                source: LimitSource::ProviderApi,
+                observation_id: ObservationId::generate(ctx.now_ms),
+            }),
+            retry_after: None,
+        })
+    }
+}
+
+/// Review of milestone AL12b: the scheduler records a reported plan tier on
+/// this device's facts row, keeping the row's other facts, which AL6's
+/// recomputation writes. Here a concurrent writer changes the access expiry
+/// and holds the row while the scheduler records the plan. The stored row
+/// must end with both the plan and the concurrent expiry. Before the fix
+/// the scheduler read the row first and upserted its copy after the other
+/// writer committed, so the older expiry came back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scheduler_plan_write_keeps_a_concurrent_facts_change() {
+    let harness = Harness::new().await;
+    let seeded = ah_account_limits::CredentialFacts {
+        account_id: "claude:work-a".into(),
+        device_id: DEVICE.into(),
+        signed_in: SignedInState::SignedIn,
+        credential_kind: Some(CredentialKindFact::RotatingToken),
+        access_expires_at_ms: Some(NOW + HOUR),
+        refresh_expires_at_ms: None,
+        issued_token_expires_at_ms: None,
+        session_expires_at_ms: None,
+        plan_tier: None,
+        last_verified_at_ms: None,
+        last_verify_result: None,
+        refresh_urgency: None,
+        factors: Vec::new(),
+        observed_at_ms: NOW - HOUR,
+        source: LimitSource::CredentialMetadata,
+        observation_id: ObservationId::generate(NOW - HOUR),
+    };
+    assert!(
+        harness
+            .store()
+            .upsert_credential_facts(DEFAULT_TENANT_ID, &seeded, NOW - HOUR)
+            .await
+            .expect("seed the facts row")
+    );
+    let collector = Arc::new(RacingPlanCollector {
+        pool: harness.database.pool().clone(),
+        writer: Mutex::new(None),
+    });
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    );
+
+    let started = std::time::Instant::now();
+    let outcome = scheduler.refresh_account("claude:work-a").await;
+    assert!(
+        matches!(
+            outcome,
+            ManualRefreshOutcome::Called {
+                outcome: CollectorOutcome::Ok,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    // Vacuity guard: the scheduler's write waited for the concurrent one,
+    // so the two really overlapped.
+    assert!(
+        started.elapsed() >= RACE_HOLD / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    let writer = collector.writer.lock().unwrap().take().expect("the writer ran");
+    writer.await.expect("the concurrent writer committed");
+
+    let stored = harness
+        .store()
+        .credential_facts(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the facts")
+        .into_iter()
+        .find(|facts| facts.device_id == DEVICE)
+        .expect("this device's row");
+    assert_eq!(stored.plan_tier.as_deref(), Some("pro"), "{stored:?}");
+    assert_eq!(
+        stored.access_expires_at_ms,
+        Some(RACED_EXPIRY_MS),
+        "the concurrent writer's expiry survives the plan write: {stored:?}"
+    );
+    assert_eq!(stored.source, LimitSource::ProviderApi);
+}

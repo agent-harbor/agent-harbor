@@ -1199,48 +1199,23 @@ impl AccountLimitsScheduler {
             }
         }
         if let Some(collected_facts) = &collected.facts {
-            if let Some(facts) = self.merge_collected_facts(collected_facts, now_ms).await {
-                if let Err(error) =
-                    store.upsert_credential_facts(&self.deps.org_id, &facts, now_ms).await
-                {
-                    warn!(%error, "account limits: collected credential facts were not recorded");
-                }
+            // The merge runs inside the store's transaction on the locked
+            // row, so a concurrent AL6 recomputation's expiries are never
+            // overwritten with a copy read before it committed.
+            if let Err(error) = store
+                .merge_credential_facts(
+                    &self.deps.org_id,
+                    &collected_facts.account_id,
+                    &collected_facts.device_id,
+                    now_ms,
+                    |stored| merge_collected_facts(stored, collected_facts, now_ms),
+                )
+                .await
+            {
+                warn!(%error, "account limits: collected credential facts were not recorded");
             }
         }
         recorded
-    }
-
-    /// What a collector's facts change in this device's stored facts of the
-    /// account: the plan tier, the one fact a usage answer states (ChatGPT's
-    /// `plan_type`, Code Assist's tier; milestone AL12b). Every other fact
-    /// (the expiries, the verification, the factors) is the stored row's,
-    /// derived from local metadata (AL6), so that a collection never blanks
-    /// it. Without a stored row the collector's facts are taken whole; with
-    /// one that already states the same plan, nothing is written (`None`),
-    /// so a routine collection does not announce a credentials change.
-    async fn merge_collected_facts(
-        &self,
-        collected: &CredentialFacts,
-        now_ms: i64,
-    ) -> Option<CredentialFacts> {
-        let stored = self
-            .store()
-            .credential_facts(&self.deps.org_id, Some(&collected.account_id))
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|facts| facts.device_id == collected.device_id);
-        let Some(mut facts) = stored else {
-            return Some(collected.clone());
-        };
-        if collected.plan_tier.is_none() || collected.plan_tier == facts.plan_tier {
-            return None;
-        }
-        facts.plan_tier = collected.plan_tier.clone();
-        facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
-        facts.source = collected.source;
-        facts.observation_id = ObservationId::generate(facts.observed_at_ms);
-        Some(facts)
     }
 
     /// Record `signed_in` in this device's credential facts of `account`,
@@ -1252,36 +1227,44 @@ impl AccountLimitsScheduler {
         signed_in: SignedInState,
         now_ms: i64,
     ) {
-        let store = self.store();
-        let stored = store
-            .credential_facts(&self.deps.org_id, Some(&account.account_id))
+        let source = collector.rank().source();
+        // Merged on the locked row, like the plan tier (`record_collected`).
+        let merge = |stored: Option<&CredentialFacts>| {
+            let mut facts = stored.cloned().unwrap_or_else(|| CredentialFacts {
+                account_id: account.account_id.clone(),
+                device_id: self.deps.device_id.clone(),
+                signed_in: SignedInState::Unknown,
+                credential_kind: account.credential_kind,
+                access_expires_at_ms: account.access_expires_at_ms,
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: None,
+                last_verified_at_ms: None,
+                last_verify_result: None,
+                refresh_urgency: None,
+                factors: Vec::new(),
+                observed_at_ms: now_ms,
+                source,
+                observation_id: ObservationId::generate(now_ms),
+            });
+            facts.signed_in = signed_in;
+            facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
+            facts.source = source;
+            facts.observation_id = ObservationId::generate(facts.observed_at_ms);
+            Some(facts)
+        };
+        if let Err(error) = self
+            .store()
+            .merge_credential_facts(
+                &self.deps.org_id,
+                &account.account_id,
+                &self.deps.device_id,
+                now_ms,
+                merge,
+            )
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|facts| facts.device_id == self.deps.device_id);
-        let mut facts = stored.unwrap_or_else(|| CredentialFacts {
-            account_id: account.account_id.clone(),
-            device_id: self.deps.device_id.clone(),
-            signed_in: SignedInState::Unknown,
-            credential_kind: account.credential_kind,
-            access_expires_at_ms: account.access_expires_at_ms,
-            refresh_expires_at_ms: None,
-            issued_token_expires_at_ms: None,
-            session_expires_at_ms: None,
-            plan_tier: None,
-            last_verified_at_ms: None,
-            last_verify_result: None,
-            refresh_urgency: None,
-            factors: Vec::new(),
-            observed_at_ms: now_ms,
-            source: collector.rank().source(),
-            observation_id: ObservationId::generate(now_ms),
-        });
-        facts.signed_in = signed_in;
-        facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
-        facts.source = collector.rank().source();
-        facts.observation_id = ObservationId::generate(facts.observed_at_ms);
-        if let Err(error) = store.upsert_credential_facts(&self.deps.org_id, &facts, now_ms).await {
+        {
             warn!(%error, "account limits: the signed-in state was not recorded");
         }
     }
@@ -1444,6 +1427,34 @@ impl AccountLimitsScheduler {
         }
         ManualRefreshOutcome::Refused(refusal)
     }
+}
+
+/// What a collector's `collected` facts change in this device's `stored`
+/// facts of the account: the plan tier, the one fact a usage answer states
+/// (ChatGPT's `plan_type`, Code Assist's tier; milestone AL12b). Every other
+/// fact (the expiries, the verification, the factors) is the stored row's,
+/// derived from local metadata (AL6), so that a collection never blanks it.
+/// Without a stored row the collector's facts are taken whole; with one that
+/// already states the same plan, nothing is written (`None`), so a routine
+/// collection does not announce a credentials change. Called by the store on
+/// the locked row (`AccountLimitStore::merge_credential_facts`).
+fn merge_collected_facts(
+    stored: Option<&CredentialFacts>,
+    collected: &CredentialFacts,
+    now_ms: i64,
+) -> Option<CredentialFacts> {
+    let Some(stored) = stored else {
+        return Some(collected.clone());
+    };
+    if collected.plan_tier.is_none() || collected.plan_tier == stored.plan_tier {
+        return None;
+    }
+    let mut facts = stored.clone();
+    facts.plan_tier = collected.plan_tier.clone();
+    facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
+    facts.source = collected.source;
+    facts.observation_id = ObservationId::generate(facts.observed_at_ms);
+    Some(facts)
 }
 
 fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> CollectorStateRow {
