@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// An `AH_HOME` of this test process's own, set before `main`: `support`
+// builds dashboard view models, whose Settings dialog saves to the User
+// scope (`common` carries this module for the binaries that include it).
+#[path = "support/user_config_home.rs"]
+mod user_config_home;
+
 mod support;
 
 use ah_core::SessionEvent;
