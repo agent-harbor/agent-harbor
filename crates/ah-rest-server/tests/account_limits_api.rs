@@ -2242,14 +2242,24 @@ impl UsageProvider {
         self.state.usage_calls().get("anthropic").copied().unwrap_or(0)
     }
 
-    /// Answer `/api/oauth/usage` with the fixture body, its resets moved to
-    /// two hours and three days from now, so the windows are current (the
-    /// stock body's resets are fixed dates, which a real clock passes).
-    fn answer_with_current_windows(&self) {
+    /// Answer `/api/oauth/usage` with the fixture body, its resets moved so
+    /// the windows are current (the stock body's resets are fixed dates,
+    /// which a real clock passes): the 5-hour window to `five_hour_reset_ms`,
+    /// the weekly windows to three days from now.
+    ///
+    /// The 5-hour reset must be the seeded proxy reading's (`seed_store`:
+    /// `seeded_at_ms + 3 h`). The merge rule orders readings by window
+    /// instance, `floor(reset_at / 5 h)`, before observation time, so a reset
+    /// an hour earlier than the seeded one falls in the previous instance
+    /// whenever a 5-hour boundary of the epoch lies between the two (one hour
+    /// in five), and the older proxy reading then stays the latest.
+    fn answer_with_current_windows(&self, five_hour_reset_ms: i64) {
         let mut body = ah_cred_test_server::usage::anthropic_usage_body();
-        let in_two_hours = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let five_hour_reset = chrono::DateTime::from_timestamp_millis(five_hour_reset_ms)
+            .expect("a representable reset")
+            .to_rfc3339();
         let in_three_days = (chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339();
-        body["five_hour"]["resets_at"] = in_two_hours.into();
+        body["five_hour"]["resets_at"] = five_hour_reset.into();
         for key in ["seven_day", "seven_day_opus", "seven_day_sonnet"] {
             body[key]["resets_at"] = in_three_days.clone().into();
         }
@@ -2320,7 +2330,7 @@ async fn e2e_account_limits_manual_refresh_over_rest() {
     let provider = UsageProvider::start().await;
     let server = start_server_with_refresh(&provider.url).await;
     let mut log = FailureLog::new("account_limits_api", "manual_refresh_over_rest");
-    provider.answer_with_current_windows();
+    provider.answer_with_current_windows(server.seeded_at_ms + 3 * HOUR_MS);
     let http = client();
     let gui = format!("AhUiToken {}", server.gui_token());
     let mut events = SseReader::open(&http, &server.url("/events"), &gui).await;
