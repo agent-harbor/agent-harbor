@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m (m4) and FSA2w (eli-pc) continue elsewhere; FSA3 continues on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
-:last_updated: 2026-10-22
+:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m blocked 2026-10-23 (m4 audit clean at de9d1f84a; the m1/m3 re-audits and the first m1-mini audit wait for the operator to restore SSH from m4, see FSA2m "Open item"); FSA2w (eli-pc) continues elsewhere; FSA3 continues on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
+:last_updated: 2026-10-23
 :current_milestone: FSA3
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
@@ -2178,92 +2178,464 @@ as milestones of their own.
 
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
-:status: in_progress
+:status: blocked
 :depends_on: FSA1
 :complexity: medium
 :requires: os.macos
+:blocked_by: SSH from m4 to m1, m3 and m1-mini fails (2026-10-23: connect timeouts on all three; earlier, publickey refusals on m1 and m3 through a missing forwarded-agent socket, and port 22 closed on m1-mini), so the m1 and m3 re-audits and m1-mini's first audit cannot run. Operator: see "Open item" in Implementation Details
 :END:
 
 *** Deliverables
-- [ ] Audit on m4, and read-only over SSH on m1, m3 and m1-mini:
-  AntiGravity =conversations/*.db= and =brain/= stores, Cursor, OpenCode,
-  Grok, and macOS-specific paths (=~/Library/Application Support=).
-- [ ] Fixtures and fixes for each new failure class, as in FSA2. Zero
-  failures on the audited Macs.
+- [x] Audit on m4: AntiGravity =conversations/*.db= and =brain/= stores,
+  Cursor, OpenCode, Grok, and macOS-specific paths (=~/Library/Application
+  Support=). Before on 2026-10-21, after on 2026-10-23 (Implementation
+  Details).
+- [ ] Audit read-only over SSH on m1, m3 and m1-mini. m1 and m3 have their
+  before audit (2026-10-21); their re-audit and m1-mini's first audit are
+  blocked on SSH (see "Open item").
+- [x] Fixtures and fixes for each new failure class, as in FSA2: classes
+  M1–M11 and the residual class of the final m4 audit, each with a
+  synthetic fixture and a test that failed before its fix. Classes a first
+  m1-mini audit might find are not covered by this tick.
+- [x] Zero failures on m4: the final audit (=de9d1f84a=) has zero parse
+  failures, record parse failures, panics, conversion failures, timeouts,
+  AHR count mismatches, provenance and index-text failures, and no
+  =unknown=, =no-event= or orphan record.
+- [ ] Zero failures on m1 and m3 (and m1-mini). Not shown: the re-audits
+  are blocked on SSH.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-agents
   file: Justfile
   description: New macOS-signature fixtures pass on m4
-  status: pending
+  status: failing 2026-10-23 at de9d1f84a on m4; 1741 of 1743 passed, 3 skipped; the 2 failures predate FSA2m and are in tests no FSA2m commit changed (cursor::tests::test_cursor_gui_agent_metadata, pty_running_agent::tests::spawn_injects_shim_and_redirect_env; see "Failures that are not FSA2m's"); every FSA2m test passed
 
 *** Implementation Details
 
-**** Side files left under =~/.cursor= on m4 (operator to decide on clean-up)
+**** Overview
 
-During the M6 survey on 2026-10-22, before the Cursor reader existed in its
-final form, the implementation agent opened m4's Cursor CLI stores
-(=~/.cursor/chats/<workspace-hash>/<chat-id>/store.db=, WAL mode) with a plain
-SQLite read-only open. A read-only connection to a WAL database creates a
-missing =-wal= and =-shm= and writes the WAL index into an existing =-shm=
-(https://www.sqlite.org/wal.html#readonly). Nothing else was written: no
-=store.db= and no non-empty =-wal= changed (sizes and modification times
-checked on 2026-10-23 with =stat=). The rule forbids deleting anything under
-=~/.cursor=, so the files are still in place. =fc5daba13= stops every
-native-store reader from doing this (=ForeignOpenMode::NoSideFiles=, see
-=specs/Fleet-Session-Archive.md= §6 "Read-only on native stores").
+FSA2m is FSA2 for the macOS stores. The audit of FSA1 (=ah session-file
+audit=) ran on m4 locally and on m1 and m3 over SSH on 2026-10-21, with
+the =ah= of =76a976e87= (the claim commit). Its findings were sorted into
+eleven classes new to macOS, M1–M11, below. The FSA1 classes the Macs
+also showed (1–5, 6/7, 8, 10, 11) were FSA2's, and FSA2's fixes landed in
+the same tree; FSA2m built on them.
 
-Created (12 stores: a 0-byte =store.db-wal= and a 32 KiB =store.db-shm=, both
-dated 2026-10-22; nothing was there before). Deleting both files of a pair
-restores the directory, because a 0-byte =-wal= holds no frames. Paths are
-relative to =~/.cursor/chats/=:
+Every class got a minimal synthetic fixture, a test that failed on it, and
+a fix in =ah-agents= / =ah-cli= (=ah-core= and =ah-rest-server= where a
+new agent type or the outside-file result needed it, =ah-foreign-sqlite=
+for the no-side-files open mode). Four new read-only agents came out of it: =cursor=, =copilot-chat=,
+=windsurf= and =zed=. The final m4 audit at =5ebbe39c1= was clean but for
+three residual signatures, fixed in =de9d1f84a=. The audit rerun from
+=de9d1f84a= is clean: zero failures and every record converted or ignored
+under a documented reason.
 
-- =115ed9eccb21e974dd26a85c26420fdc/16680c3c-2647-4ff9-be71-36467258d141/store.db-{wal,shm}=
-- =2b37db29235e4f3b3390565530c3f734/72f64678-286e-499f-898d-38d76f42d38a/store.db-{wal,shm}=
-- =2c4067c1fabb00961c641d5b248e8d3c/1b87fd23-3c03-4e99-aa00-cff1c1fadaf8/store.db-{wal,shm}=
-- =3e1500f6070f4973bd420b7fa0b788da/d8ebe20c-f3a8-40c4-99dc-b15a974bd5aa/store.db-{wal,shm}=
-- =3e1500f6070f4973bd420b7fa0b788da/fc0a7114-67d5-4e8d-8b4a-921d4291fbee/store.db-{wal,shm}=
-- =73f8abcfa2d37adbefff36aed367724f/6a7cbb9f-2e8b-461c-b841-9a0e229e0010/store.db-{wal,shm}=
-- =d8cd3965ea09492007a7fa9d4cbae71f/66c39173-da7f-4ffc-9e00-4803c6fee6c7/store.db-{wal,shm}=
-- =d8cd3965ea09492007a7fa9d4cbae71f/791d0b78-793c-4a6f-bf3c-a1a0f9b065f5/store.db-{wal,shm}=
-- =d8cd3965ea09492007a7fa9d4cbae71f/8fcc787b-4e78-43f9-a8e4-38fcd6990835/store.db-{wal,shm}=
-- =d8cd3965ea09492007a7fa9d4cbae71f/9d9ed8d9-5770-4617-8ad3-468bf013d6ca/store.db-{wal,shm}=
-- =d8cd3965ea09492007a7fa9d4cbae71f/b8532368-efa6-4d22-8461-d87ceb150643/store.db-{wal,shm}=
-- =d8cd3965ea09492007a7fa9d4cbae71f/fc28c0f9-fa17-498e-9dc9-e546bd01c90a/store.db-{wal,shm}=
+m1 and m3 could not be re-audited and m1-mini not audited at all, because
+SSH from m4 to them fails (see "Open item"). That is why the milestone is
+=blocked=.
 
-Rewritten (8 stores: Cursor's own =-wal= with frames, from the date shown, is
-unchanged; the 32 KiB =store.db-shm= WAL index beside it was rewritten on
-2026-10-22). The =-shm= is a rebuildable index (SQLite rebuilds it from the
-=-wal=), so these need no clean-up; deleting the =-shm= would be the only
-way to reset its time stamp. Paths relative to =~/.cursor/chats/=:
+The FSA2m commits on =origin/agents=, in order: =76a976e87= (claim),
+=cbeb0daf5=, =3d894c80e= (M1), =1719d17a9= (M2, M3), =dbb81516f= (M10),
+=e3bf3fd31= (M4, M5, M9), =c727f25e1=, =ad9a27a1f= (M5 follow-up),
+=8caea3221= (M8), =93396c8d7= (M11), =110b037d0= (an FSA1 class 10
+signature), =fc5daba13=, =7d4040ec5= (M6), =eb766d4c2= (docs: the
+=~/.cursor= side files and the browser cookie issue), =1a83f5b83=,
+=5ebbe39c1= (M7) and =de9d1f84a= (the residual class).
 
-- =08eb45b211805bd67844d42df6611544/6a785650-aceb-430c-9329-98d904951e86/store.db-shm= (=-wal= dated 2025-12-09)
-- =3e1500f6070f4973bd420b7fa0b788da/7cde274b-3f42-4198-b864-9135a10e479e/store.db-shm= (=-wal= dated 2026-01-27)
-- =81957d8c29b309c4c3ee5d19fb68fcca/8553d82e-8ec1-46cc-af7b-9ca1927e609a/store.db-shm= (=-wal= dated 2025-08-13)
-- =90cfde6336e23e2deb4ea81859a3cd2b/185f4cba-d4ed-41ac-93af-725c54ffe919/store.db-shm= (=-wal= dated 2025-08-13)
-- =9521201c2899c5cefe4700b7d6732f48/15222507-95a8-4b22-a58a-98c2bfe7290e/store.db-shm= (=-wal= dated 2025-10-27)
-- =a9a9c41711b184015a23893d714f0991/1c85d2cc-5a7c-4d4c-b6d4-1b02bd37d9b6/store.db-shm= (=-wal= dated 2025-11-11)
-- =d3172f8ddaa6daab671e03e5edaabe54/2d2f7f3e-9dfd-4b9c-80b6-c59b0c28b190/store.db-shm= (=-wal= dated 2025-08-26)
-- =d8cd3965ea09492007a7fa9d4cbae71f/8a5c3979-c2e4-4853-b846-4e3821a413c0/store.db-shm= (=-wal= dated 2025-10-20)
+**** How the audits ran
 
-The Cursor IDE's =state.vscdb-wal=/=-shm= under
-=~/Library/Application Support/Cursor/User/globalStorage/= belong to the
-running IDE and are not in either list.
+- *Before (2026-10-21).* =nix build .#ah= on m4 at =76a976e87= (ah
+  0.6.15). The closure was copied to m1 and m3 with =nix copy
+  --no-check-sigs --to ssh-ng://<host>= (all three are arm64). m4 ran
+  =nice -n 19 taskpolicy -b ah session-file audit --json --jobs 2= (1 h
+  53 min). m1 (74 min) and m3 (44 min) ran it over SSH in a =mktemp -d=
+  directory used as =TMPDIR=; the report was fetched with =scp= and the
+  directory removed. All exited 0 with empty stderr. m1-mini answered ping
+  but refused port 22 (Remote Login off) and was not audited.
+- *Per-class re-audits on m4* ran after each fix with =--agents <agent>=;
+  the counts are in the commit messages named below.
+- *After (2026-10-23).* The dev-shell =ah= at =de9d1f84a= (ah 0.6.16), on
+  m4, =nice -n 19 taskpolicy -b ah session-file audit --json --jobs 2=,
+  all agents (1 h 44 min, exit 0, empty stderr).
+- The redacted JSON reports are kept outside the repository on m4, under
+  =~/.local/state/fsa-corpus/audit/=: =fsa2m-before-{m4,m1,m3}.json=,
+  =fsa2m-after-m4.json= (all agents, =5ebbe39c1=),
+  =fsa2m-residuals-after-m4.json= (=--agents claude-code,qwen=, the residual
+  fix before review) and =fsa2m-final-m4.json= (all agents, =de9d1f84a=).
+  They hold counts, versions and structural signatures only.
 
-The browser cookie readers open browser profiles the same way; that is
-outside FSA2m and is recorded as
-=issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=.
+**** Before and after on m4
 
-**** Residuals of the final m4 audit (2026-10-23)
+=refused= are sessions =read_native_session= refused; =failures= add
+record parse failures, panics, conversion failures, timeouts, AHR count
+mismatches, provenance and index-text failures to them (only refusals and
+record parse failures were ever non-zero on m4). =ignored= did not exist
+in the before build, which counted those records as =unknown= or
+=no-event=. =call-outside-file= is the residual class's new count (below);
+the before build had no such column. The stores grow between runs.
+
+| agent | run | sessions | empty | refused | failures | records | converted | ignored | unknown | no-event | orphan | call-outside-file |
+|-+-+-+-+-+-+-+-+-+-+-+-+-|
+| anti-gravity | before | 4 | 0 | 0 | 0 | 569 | 540 | — | 1 | 27 | 1 | — |
+| | after | 26 | 0 | 0 | 0 | 9251 | 5918 | 3333 | 0 | 0 | 0 | 0 |
+| claude-code | before | 2579 | 0 | 2 | 2 | 935562 | 753435 | — | 167825 | 14257 | 8 | — |
+| | after | 2617 | 0 | 0 | 0 | 975199 | 795292 | 179901 | 0 | 0 | 0 | 6 |
+| codex | before | 1037 | 0 | 150 | 150 | 948439 | 321709 | — | 28710 | 588026 | 0 | — |
+| | after | 912 | 0 | 0 | 0 | 946364 | 348123 | 598241 | 0 | 0 | 0 | 0 |
+| copilot | before | 1 | 0 | 0 | 0 | 8 | 2 | — | 0 | 6 | 0 | — |
+| | after | 1 | 0 | 0 | 0 | 8 | 2 | 6 | 0 | 0 | 0 | 0 |
+| copilot-chat | before | not discovered | | | | | | | | | | |
+| | after | 68 | 14 | 0 | 0 | 9569 | 6400 | 3169 | 0 | 0 | 0 | 0 |
+| cursor | before | not discovered | | | | | | | | | | |
+| | after | 27 | 3 | 0 | 0 | 1133 | 1091 | 42 | 0 | 0 | 0 | 0 |
+| gemini | before | 11 | 0 | 0 | 0 | 59 | 30 | — | 0 | 29 | 0 | — |
+| | after | 13 | 0 | 0 | 0 | 65 | 36 | 29 | 0 | 0 | 0 | 0 |
+| goose | before | 385 | 7 | 0 | 2 | 8079 | 8075 | — | 0 | 2 | 0 | — |
+| | after | 384 | 7 | 0 | 0 | 8070 | 8070 | 0 | 0 | 0 | 0 | 0 |
+| grok | before | 1 | 0 | 0 | 0 | 455 | 454 | — | 0 | 1 | 0 | — |
+| | after | 4012 | 4011 | 0 | 0 | 455 | 454 | 1 | 0 | 0 | 0 | 0 |
+| opencode | before | 820 | 405 | 371 | 371 | 641 | 429 | — | 2 | 0 | 210 | — |
+| | after | 437 | 405 | 0 | 0 | 398 | 398 | 0 | 0 | 0 | 0 | 0 |
+| qwen | before | 1 | 0 | 0 | 0 | 2 | 1 | — | 0 | 1 | 0 | — |
+| | after | 1 | 0 | 0 | 0 | 2 | 1 | 1 | 0 | 0 | 0 | 0 |
+| windsurf | before | not discovered | | | | | | | | | | |
+| | after | 3 | 0 | 0 | 0 | 363 | 349 | 14 | 0 | 0 | 0 | 0 |
+| zed | before | not discovered | | | | | | | | | | |
+| | after | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| *total* | before | 4839 | 412 | 523 | 525 | 1893814 | 1084675 | — | 196538 | 602349 | 219 | — |
+| | after | 8501 | 4440 | 0 | 0 | 1950877 | 1166134 | 784737 | 0 | 0 | 0 | 6 |
+
+Provenance of the rows: /before/ is =fsa2m-before-m4.json= (=76a976e87=,
+2026-10-21); /after/ is =fsa2m-final-m4.json= (=de9d1f84a=, 2026-10-23),
+one all-agent run from the current tree. It agrees with the two earlier
+after reports: =fsa2m-after-m4.json= (=5ebbe39c1=, all agents) was clean
+for every agent but claude-code (2,130 =unknown=, 6 orphans) and qwen (1
+=no-event=), and =fsa2m-residuals-after-m4.json= (=--agents
+claude-code,qwen= at the residual fix) cleared those two.
+
+Excluded as test pollution and not read: codex mock-agent-originator 1445 and temporary-cwd 190, opencode temporary-cwd 8282 and test-dataset-cwd 63, goose temporary-cwd 104, claude-code temporary-cwd 8, qwen 3, grok 1 and cursor 1 temporary-cwd; none of them had a failure (before: 1,437 of the codex mock-agent sessions and 264 opencode ones had). Skipped as copies or non-sessions: opencode =duplicate-copy= 8717, anti-gravity 44, cursor 6, goose 1; copilot-chat =not-a-session:chat-editing-state= 1119; gemini =not-a-session:project-root-marker= 6 and =not-a-session:prompt-log= 2; grok =not-a-session:search-index= 1; windsurf =not-a-session:implicit-trajectory= 1; zed =empty-store= 2. Not read (written to within 60 s): claude-code 1, grok 3.
+
+*Grok's 4,011 empty sessions* are FSA1 class 11, which FSA2 settled
+(=15ed9d3f3=, after the before build): Grok writes =<session>/summary.json=
+when a session starts and =chat_history.jsonl= only with its first message,
+so a directory with only a summary is an =empty= session, not a failure.
+The before build did not discover those directories, hence 1 session then.
+Every summary-only directory under m4's =~/.grok/sessions= counts
+=num_messages= = =num_chat_messages= = 0 (checked structurally on
+2026-10-23); the one Grok transcript converts (454 records, 1 =system=
+record ignored as =instructions=). Nothing about Grok is open on m4.
+
+**** m1 and m3: before only
+
+As measured on 2026-10-21 (=fsa2m-before-m1.json=,
+=fsa2m-before-m3.json=), with the same columns. There is no after run yet
+(see "Open item"). m1's failures are 97 refusals, 6,864 record parse
+failures and 1 timeout; m3's are 14,543 record parse failures (FSA1 class
+1). Both hosts have a =~/.grok= and a =~/.gemini= store with no session the
+before build read; a summary-only Grok session (class 11) was not
+discovered then, so the re-audit is the first to count them.
+
+| host | agent | sessions | empty | refused | failures | records | converted | ignored | unknown | no-event | orphan |
+|-+-+-+-+-+-+-+-+-+-+-+-|
+| m1 | anti-gravity | 151 | 0 | 0 | 0 | 89329 | 59622 | — | 18 | 29646 | 43 |
+| m1 | claude-code | 988 | 0 | 61 | 61 | 391474 | 206655 | — | 115477 | 52295 | 5 |
+| m1 | codex | 1132 | 0 | 30 | 6895 | 963559 | 91962 | — | 51525 | 646791 | 0 |
+| m1 | goose | 13 | 5 | 0 | 0 | 162 | 162 | — | 0 | 0 | 0 |
+| m1 | opencode | 21 | 13 | 6 | 6 | 4 | 4 | — | 0 | 0 | 0 |
+| m1 | *total* | 2305 | 18 | 97 | 6962 | 1444528 | 358405 | — | 167020 | 728732 | 48 |
+| m3 | anti-gravity | 1 | 0 | 0 | 0 | 2 | 2 | — | 0 | 0 | 0 |
+| m3 | claude-code | 655 | 0 | 0 | 0 | 424629 | 263400 | — | 124532 | 36696 | 1 |
+| m3 | codex | 460 | 0 | 0 | 14543 | 11091119 | 261712 | — | 125244 | 10689620 | 0 |
+| m3 | goose | 42 | 42 | 0 | 0 | 0 | 0 | — | 0 | 0 | 0 |
+| m3 | opencode | 66 | 54 | 0 | 0 | 24 | 24 | — | 0 | 0 | 0 |
+| m3 | *total* | 1224 | 96 | 0 | 14543 | 11515774 | 525138 | — | 249776 | 10726316 | 1 |
+
+**** The classes
+
+Counts are from the before reports unless a commit is named. Test names
+are the guarding tests; each failed before its fix (the commit messages
+record how).
+
+***** M1: Codex rollouts older than =session_meta=
+
+- *Signature.* =read:no-events= refusals, version =unrecorded=: m4 150
+  sessions, 4,375 header records, every record =unread=. The first line is
+  =<no-discriminant>= with =git git.branch git.commit_hash
+  git.repository_url id instructions timestamp=; =record_type= state lines
+  sit between bare items (=type=message=, =function_call=,
+  =function_call_output=, =reasoning=), not wrapped in =response_item=.
+  Codex wrote this before 0.32.
+- *Fix.* =cbeb0daf5=: the Codex watcher reads the untyped first line as
+  the session header, projects bare items as =response_item= payloads, and
+  =record_type: "state"= to no event (any other =record_type= is refused,
+  not dropped); audit provenance reads the legacy =git= fields.
+  =3d894c80e=: the cwd, which the legacy header lacks, comes from the
+  injected =<environment_context>= (both forms); every injected fragment
+  (environment context, user instructions, =<skill>=,
+  =<user_shell_command>=, =<turn_aborted>=, =<subagent_notification>=) is
+  classified and none becomes a user prompt.
+  =docs/research/Codex-Session-File-Format.md= documents the format.
+- *Tests.* =codex::tests::test_parse_legacy_pre_session_meta_rollout=,
+  =test_legacy_labelled_environment_context_names_the_cwd=,
+  =test_header_without_cwd_is_held_only_until_conversation_or_end=,
+  =test_one_shot_read_releases_the_legacy_header=,
+  =test_injected_user_instructions_are_not_user_prompts=,
+  =test_injected_session_activity_is_not_a_user_prompt=;
+  =session_file_cmd::tests::legacy_codex_rollout_without_session_meta_is_read=,
+  =legacy_codex_environment_context_names_the_cwd=;
+  =session_file_audit::phases::tests::legacy_codex_header_names_branch_and_repository=.
+
+***** M2: OpenCode sessions audited twice
+
+- *Signature.* Discovery (duplication). OpenCode 1.2's one-time
+  JSON-to-SQLite migration leaves the legacy =storage/= JSON in place, and
+  each release channel keeps its own store. m4: all 8,717 JSON sessions
+  were counted again as =opencode-stable.db= rows (820 opencode sessions,
+  16,552 temporary-cwd exclusions mostly doubled).
+- *Fix.* =1719d17a9=: =session_watchers::opencode_index=
+  (=OpenCodeSessionIndex=) keys every store row and JSON session by id and
+  keeps one copy (readable metadata, then later =time_updated=, then more
+  messages, then store row over JSON); the others are skipped as
+  =duplicate-copy=. =session-file list/convert= drop shadowed JSON files
+  too. Documented in =docs/research/OpenCode-Session-File-Format.md=
+  ("Storage Migration").
+- *Tests.* =opencode_index::tests= (8, the revert case among them);
+  =discovery::tests::opencode_session_in_json_storage_and_store_is_audited_once=,
+  =opencode_session_in_two_stores_is_audited_once=;
+  =session_file_cmd::tests::opencode_listing_shows_each_session_once=.
+- *Effect.* m4 opencode sessions 820 → 437, =duplicate-copy= 8,717.
+
+***** M3: OpenCode JSON sessions without messages refused
+
+- *Signature.* =read:no-events=, 0 records, OpenCode 1.0.61, 1.0.105,
+  1.0.133 and 1.1.23: m4 371 sessions, m1 6.
+- *Fix.* =1719d17a9=: a JSON session with no =storage/message/<id>/= files
+  is =empty= with its version, as a store row without messages already was.
+- *Tests.* =discovery::tests::opencode_json_session_without_messages_is_empty=.
+- *Effect.* m4 opencode refusals 371 → 0; m1 6 → 0 (per-class re-audit in
+  the commit message).
+
+***** M4: AntiGravity IDE conversations (=.pb=) not discovered
+
+- *Signature.* Discovery (missing): m4 22 =conversations/*.pb= (108 MiB)
+  under =~/.gemini/antigravity=, the same 22 under =antigravity-ide= and
+  =antigravity-backup=, neither of which was searched. Byte entropy 7.997
+  bits/byte.
+- *Fix.* =e3bf3fd31=: the =.pb= is AES-256-GCM (12-byte nonce, ciphertext,
+  16-byte tag) over a =gemini_coder.Trajectory= protobuf.
+  =agy_session::trajectory= decrypts it in memory and renders its steps as
+  transcript-equivalent records; one that does not decrypt is the parse
+  failure =store:undecryptable=. =antigravity-ide= is a default data root;
+  =antigravity-backup= (demo mode) is searched last and shadowed by a live
+  copy. See "Decisions" for the key.
+- *Tests.* =trajectory= unit tests (6, e.g.
+  =a_sealed_protobuf_trajectory_decrypts_and_renders=,
+  =a_protobuf_sealed_otherwise_is_a_decrypt_error=);
+  =agy::m4_a_sealed_ide_trajectory_converts_from_its_steps=,
+  =a_complete_read_of_an_undecryptable_store_fails_instead_of_waiting=;
+  =source::backup_root_is_searched_last_and_shadowed=;
+  =tests/session_file_audit.rs=
+  =antigravity_trajectory_stores_are_discovered_once_and_convert=.
+
+***** M5: AntiGravity conversation =.db= without a transcript invisible
+
+- *Signature.* Discovery (missing): m1 3 of 154 conversations, m3 1 of 2.
+  Discovery walked only =<root>/brain=.
+- *Fix.* =e3bf3fd31=: discovery walks =brain/= and =conversations/= in
+  every root and keeps one copy per conversation; the store's =steps= are
+  rendered through the same parser as a transcript; a store-only id, =.db=
+  or =.pb= reference resolves to its store.
+- *Follow-up, the lossy transcript* (m4, 1 session, =lossy inputs 1=: a
+  =transcript.jsonl= with content cut at about 4 KiB and repeated steps,
+  beside a =.db= that held every step but the ones agy cleared).
+  =c727f25e1=: one rank picks the copy of a conversation
+  (=AgyCopyCompleteness= / =AgyCopyRank=: =transcript_full.jsonl=, =.db=,
+  =.pb=, lossy transcript), and =agy_session/overlay.rs= fills the store
+  step by step from the transcript beside it. =ad9a27a1f=: a cleared
+  planner step regains exactly the calls no store step records
+  (=match_recorded_calls=), the transcript is found in any root, and agy's
+  silent cuts are listed in =truncated_fields=.
+- *Tests.* =agy::m5_a_database_only_conversation_converts_from_its_steps=,
+  =source::store_only_conversation_resolves_to_its_store=,
+  =session_file_cmd::tests::agy_discovery_lists_store_only_conversations_once_across_roots=;
+  follow-up: =source::a_store_outranks_the_lossy_transcript_but_not_the_full_one=,
+  =agy::a_store_is_filled_from_the_transcript_beside_it=,
+  =an_unreadable_store_falls_back_to_the_transcript_beside_it=,
+  =a_store_is_filled_from_the_transcript_in_another_root=,
+  =overlay::two_calls_of_one_tool_are_told_apart_when_only_one_is_recorded=,
+  =a_call_is_regained_exactly_when_no_recorded_call_accounts_for_it=,
+  =agys_cut_is_recognized_by_its_exact_shape=;
+  =tests/session_file_audit.rs= =antigravity_lossy_transcript_yields_to_its_store=.
+- *Effect.* m4 anti-gravity 4 → 26 sessions, 44 =duplicate-copy=; lossy
+  inputs 1 → 0.
+
+***** M6: Cursor has no reader
+
+- *Signature.* Discovery (no format), m4 only: 20 Cursor CLI
+  =~/.cursor/chats/<hash>/<id>/store.db= (=blobs=, =meta=; 3,921 blobs, 55
+  MiB), 11 IDE =agent-transcripts/<id>/<id>.jsonl=, and the IDE
+  =state.vscdb= (=cursorDiskKV=, 3 =composerData=).
+  =ah session-file audit --agents cursor= was refused.
+- *Fix.* =fc5daba13= first (see "Decisions": the survey of these stores
+  left side files, and every native-store reader could do the same).
+  =7d4040ec5=: =cursor_session= (a protobuf wire reader, the
+  =ConversationStateStructure= checkpoint, the CLI store, the IDE
+  =state.vscdb= composers) and =CursorSessionWatcher=; =AgentType::Cursor=
+  and =SessionFileAgent::Cursor= (read-only: =convert --to cursor= is
+  refused). A transcript is a duplicate copy of a readable store.
+  Documented in =docs/research/Cursor-Session-File-Format.md=.
+- *Tests.* =cursor_session= and watcher tests, e.g.
+  =a_cli_store_converts_to_a_paired_conversation_with_every_record_accounted=,
+  =a_live_store_emits_each_message_once_across_checkpoints_and_compaction=,
+  =ide_composers_convert_from_bubbles_and_agent_state=,
+  =a_transcript_yields_to_a_readable_store_of_its_conversation=,
+  =reading_a_store_creates_and_writes_no_file_beside_it=;
+  =tests/session_file_audit.rs=
+  =cursor_stores_are_discovered_once_and_every_record_is_accounted=;
+  =tests/session_migration_cli.rs= =test_cursor_sources_inspect_list_and_convert=.
+- *Effect.* m4 cursor 27 sessions, 1,133 records, 1,091 converted, 42
+  ignored (=7d4040ec5=).
+
+***** M7: macOS IDE chat stores outside the agent list
+
+- *Signature.* Discovery (missing), m4: VS Code Copilot Chat
+  =workspaceStorage/*/chatSessions/*.json= (56 window sessions, 3
+  empty-window sessions, Code - Insiders as well), Windsurf
+  =~/.codeium/windsurf= (=.pb=), and Zed =threads/threads.db=.
+- *Fix.* =1a83f5b83=: the read-only agent =copilot-chat=
+  (=copilot_chat_session/=: the flat =ISerializableChatData= document and
+  the VS Code 1.109+ =.jsonl= mutation log); =windsurf=, whose
+  =cascade/<id>.pb= decrypts with the same vendor key and decodes with the
+  AntiGravity trajectory decoder; Zed located and counted. =5ebbe39c1=:
+  =zed_session/= converts =threads.db= (=DbThread= 0.3.0 and the legacy
+  =SerializedThread= versions), the legacy LMDB store (a bounds-checked
+  pure-Rust read, no =lock.mdb=) and text threads; the shared
+  =session_watchers/rendered.rs= serves Copilot Chat and Zed. Documented in
+  =docs/research/{VSCode-Copilot-Chat-Session-Format,Windsurf-Session-Format,Zed-Agent-Thread-Format}.md=.
+- *Tests.* =tests/session_file_audit.rs=
+  =ide_chat_stores_are_discovered_and_every_record_is_accounted=;
+  =tests/session_migration_cli.rs= =test_ide_chat_sources_inspect_list_and_convert=;
+  =agy::m7_retrieve_memory_steps_are_injected_context=;
+  =copilot_chat_session::paths= =the_workspace_folder_comes_from_workspace_json=;
+  =copilot_chat_tests::a_live_watcher_emits_a_grown_markdown_run_and_a_late_tool_result=,
+  =log_lines_that_do_not_apply_are_carried_as_unknown=; Zed:
+  =a_db_thread_converts_every_message_and_tool_call=,
+  =legacy_lmdb_threads_convert_with_their_overflow_values=,
+  =a_crafted_lmdb_file_never_panics_the_reader=,
+  =reading_the_lmdb_store_creates_and_changes_no_file=,
+  =the_threads_db_reader_leaves_the_store_untouched=.
+- *Effect.* m4 copilot-chat 68 sessions (14 empty), windsurf 3, zed 0
+  sessions (2 =empty-store=).
+
+***** M8: Goose legacy JSONL session, two rejected records
+
+- *Signature.* Record parse failures, m4, 1 session: a
+  =<no-discriminant>= header (=accumulated_*_tokens description
+  input_tokens message_count output_tokens total_tokens working_dir=) and
+  =role=assistant content[].type=toolRequest= with =content[].id
+  content[].toolCall=.
+- *Fix.* =8caea3221=: Goose 1.0–1.9's =sessions/<stamp>.jsonl= is read with
+  its =SessionMetadata= header (the file stem is the id), and its messages
+  through the =sessions.db= block converter, =toolCall=/=toolResult= in the
+  ={"status","value"|"error"}= envelope. A file Goose 1.10+ imported is
+  =duplicate-copy= only when the store holds every one of its messages.
+  Documented in =docs/research/Goose-Session-File-Format.md=.
+- *Tests.* =goose::tests::legacy_jsonl_session_converts_header_and_enveloped_tool_calls=;
+  =tests/session_file_audit.rs= =goose_legacy_jsonl_sessions_convert_and_are_audited_once=.
+
+***** M9: AntiGravity planner, history and sub-agent steps
+
+- *Signature.* =type=CONVERSATION_HISTORY= without an event (m1 and m4, 31
+  sessions, 88 records); =type=PLANNER_RESPONSE= with cleared content
+  becoming =Unknown= (18 sessions, 19 records); orphan tool results of
+  type =GENERIC|VIEW_FILE|FIND|LIST_DIRECTORY|GREP_SEARCH= behind it (m1 43
+  in 29 sessions, m4 1); =INVOKE_SUBAGENT=.
+- *Fix.* =e3bf3fd31=: a cleared planner step is the no-event =empty-step=,
+  and its result's call is recovered from the conversation database or the
+  result is kept standalone; store results pair by call id, transcript
+  results with the latest planner step. =CONVERSATION_HISTORY= is
+  =prior-conversation-digest=; =EPHEMERAL_MESSAGE=, =KNOWLEDGE_ARTIFACTS=
+  and =DIRECTORY_RULES= =injected-context=; =INVOKE_SUBAGENT= is its call's
+  result and names the child conversations.
+- *Tests.* =agy::m9_cleared_planner_steps_call_is_recovered_from_the_database=,
+  =m9_without_a_database_the_result_is_kept_without_its_call=,
+  =m9_skipped_steps_name_their_reason=,
+  =results_take_a_multi_call_steps_calls_in_order=,
+  =a_result_after_a_cleared_planner_step_takes_no_earlier_call=,
+  =a_user_run_tool_step_is_its_own_execution=;
+  =trajectory::an_invoke_subagent_step_links_its_conversations=.
+- *Effect.* m4 anti-gravity unknown 1 → 0, orphans 1 → 0.
+
+***** M10: Codex response items carried as =Unknown=
+
+- *Signature.* =response_item= payloads with no arm: =custom_tool_call= /
+  =custom_tool_call_output= (all three Macs, about 1,200 sessions, 82,280
+  + 82,240 records: the freeform tools such as =apply_patch=, so tool calls
+  and their outputs were lost), =agent_message= with
+  =payload.content[].type=encrypted_content|input_text= and
+  =payload.author/recipient= (0.144.1–0.159.2, m1 and m3, 630 sessions,
+  21,400 records), =web_search_call=, =ghost_snapshot=,
+  =tool_search_call=/=_output=. m4: 23,883 =unknown=.
+- *Fix.* =dbb81516f=: freeform calls and outputs are =ToolUse= /
+  =ToolResult= paired by =call_id= (the whole input in =args.input=);
+  hosted tools (=web_search_call=, =image_generation_call=,
+  =tool_search_*=) are paired executions; =agent_message= and
+  =<subagent_notification>= are agent messages; =ghost_snapshot=,
+  =additional_tools=, =configuration_update= and =compaction*= are
+  no-event under named reasons; =thread_rolled_back= and =event_msg/error=
+  keep their raw record as =Unknown=.
+- *Tests.* =crates/ah-agents/tests/codex_response_items.rs=:
+  =m10_freeform_tool_calls_convert_and_pair_with_their_outputs=,
+  =m10_hosted_tool_items_are_paired_tool_executions=,
+  =m10_agent_messages_and_non_conversational_items_are_decided=;
+  =tests/session_file_audit.rs= =codex_freeform_and_hosted_tool_items_convert_and_pair=.
+- *Effect.* m4 Codex M10 unknowns 23,883 → 0.
+
+***** M11: Gemini CLI bookkeeping records
+
+- *Signature.* m4, 11 sessions, 29 =no-event= records: a
+  =<no-discriminant>= object with =<redacted> <redacted>.lastUpdated= (24;
+  Gemini CLI's ={"$set":{"lastUpdated"}}=, the =$set= key redacted as
+  ID-shaped) and =type=info|error= notices (4 + 1).
+- *Fix.* =93396c8d7=: a stateful =GeminiRecordReader= tells the
+  append-only log's records apart as Gemini CLI replays them: =$set=
+  =metadata-update=, notices, a message appended again that adds nothing
+  =message-update=; =$rewindTo= and =$patch= stay =Unknown= markers and
+  drop the rewound messages. Pre-0.4x =chats/session-*.json= are read;
+  =logs.json= and =checkpoint-*.json= are not sessions. The audit's
+  redaction keeps one leading =$=.
+- *Tests.* =gemini::tests::appended_again_messages_and_bookkeeping_convert_once=,
+  =rewinds_and_rewrites_drop_messages_from_the_resumed_history=,
+  =legacy_session_document_reads_as_a_session=;
+  =tests/session_file_audit.rs=
+  =gemini_bookkeeping_records_legacy_documents_and_project_files_are_settled=.
+
+***** Also fixed: an FSA1 class 10 signature seen on m4
+
+OpenCode 1.0.105, 1 =unknown= record, =source.type=file type=file=: the
+=file= part (an =@= mention or a pasted image). =110b037d0= converts it to
+=[attached file: …]= without its bytes. Tests:
+=opencode::tests::file_parts_convert_to_attachment_references_without_their_bytes=,
+=tests/session_file_audit.rs= =opencode_file_parts_convert_as_attachments=.
+
+The other FSA1 classes the Macs showed (1, 3, 4, 2, 5, 6/7, 8, 10, 11;
+the before audit's notes list their macOS counts) were fixed by FSA2. On
+m4 the after audit shows them cleared; on m1 and m3 that is not yet
+shown.
+
+***** Residual class of the final m4 audit (2026-10-23)
 
 The audit built from =5ebbe39c1= (=fsa2m-after-m4.json=) had zero failures
-and three residual classes. Structure was surveyed in place (key paths and
-value kinds; booleans for cross-record checks), with the Claude Code 2.1.300
-bundle for semantics.
+and three residual signatures. Structure was surveyed in place (key paths
+and value kinds; booleans for cross-record checks), with the Claude Code
+2.1.300 bundle for semantics. All three are fixed in =de9d1f84a=.
 
 *Claude Code records without a reason* (2,130 =unknown=, three sessions,
-2.1.198–2.1.280). Decided as ignored, the records still handed on as
-=Unknown= with their raw line:
+2.1.198–2.1.280: =frame-link= 2,090, =attachment/diagnostics= 21,
+=attachment/plan_file_reference= 9, =artifact-autoreact-ledger= 5,
+=attachment/plan_mode= 2, =plan_mode_exit= 2, =artifact-comment-monitor=
+1). Decided as ignored, the records still handed on as =Unknown= with
+their raw line:
 - =frame-link=, =artifact-autoreact-ledger=, =artifact-comment-monitor=:
   the artifact panel's bookkeeping, session state beside the thread in the
   bundle's record table: =session-metadata=. Also added to
@@ -2324,12 +2696,200 @@ call" guard each fail it. The class 8
 test =class8_a_result_whose_call_is_in_another_file_is_kept= now asserts the
 provenance instead of the orphan.
 
-Re-audit (=--agents claude-code,qwen=, =fsa2m-residuals-after-m4.json=): 0
-failures; claude-code 2,615 sessions, 973,522 records, 794,624 converted
-(793,869 before; the store grew by 2 sessions and 3,231 records), 178,892
-ignored, 0 =unknown=, 0 =no-event=, 0 orphans, 6
-=result-call-outside-file=, 0 unaccounted sessions; qwen 1 converted, 1
-ignored (=telemetry=), 0 =no-event=.
+Re-audit at the residual fix (=--agents claude-code,qwen=,
+=fsa2m-residuals-after-m4.json=): 0 failures; claude-code 2,615 sessions,
+973,522 records, 794,624 converted (793,869 before; the store grew by 2
+sessions and 3,231 records), 178,892 ignored, 0 =unknown=, 0 =no-event=, 0
+orphans, 6 =result-call-outside-file=, 0 unaccounted sessions; qwen 1
+converted, 1 ignored (=telemetry=), 0 =no-event=. =de9d1f84a=, pushed after
+that run, only tightened the outside-file rule; its review re-checked that
+the same 6 m4 results still qualify, and the final all-agent audit above
+counts them.
+
+**** Decisions
+
+*The AntiGravity/Codeium =.pb= key is compiled in* (=e3bf3fd31=, FSA2m
+review 2026-10-22). The IDE seals each conversation with AES-256-GCM under
+a 32-byte constant compiled into the Antigravity language server
+(=setUpTrajectorySaver=, =proto_saver.WithEncryptionKey=). It is one
+vendor constant, identical in every build checked, not a user secret: no
+Keychain item, per-user key or prompt is involved, and it protects nothing
+of the user's. Windsurf's Codeium language server uses the same constant
+for =cascade/*.pb= (=1a83f5b83=). Reading it from the installed app at run
+time would require the app on the reading host, while the stores outlive
+it (the backup and data roots stay after removal), and would mean picking
+32 bytes out of a stripped Go binary. A release that changes the key shows
+up as =store:undecryptable= parse failures in the audit. The constant lives
+once, =PB_ENCRYPTION_KEY= in =crates/ah-agents/src/agy_session/trajectory.rs=;
+tests seal synthetic trajectories with it, and no real =.pb= is copied into
+a fixture. The rationale is in
+=docs/research/AntiGravity-Session-File-Format.md= and
+=docs/research/Windsurf-Session-Format.md=.
+
+*Native SQLite stores are opened without side files* (=fc5daba13=,
+=specs/Fleet-Session-Archive.md= §6 "Read-only on native stores"). A
+read-only connection to a WAL-mode database creates a missing =-wal= and
+=-shm= and writes the WAL index into an existing =-shm=
+(https://www.sqlite.org/wal.html#readonly); the M6 survey did exactly that
+under =~/.cursor= (below). Every reader of a native SQLite store
+(OpenCode, Goose, AntiGravity =conversations/*.db=, Cursor =store.db= and
+=state.vscdb=, Zed =threads.db=) opens it through =ah_foreign_sqlite= with
+=ForeignOpenMode::NoSideFiles=: with a =-wal=, =mode=ro&readonly_shm=1=
+(the =-shm= is read, never written), else an immutable snapshot; a
+rollback-journal store gets a plain read-only open. The one cost is
+staleness: a =-wal= whose =-shm= is gone is read as a snapshot without its
+frames. Zed's LMDB store is read without creating =lock.mdb=. Ad-hoc
+surveys use =immutable=1=, never plain =mode=ro=. Tests:
+=crates/ah-foreign-sqlite/tests/no_side_files.rs= (closed store, stray
+empty side files, =-wal= without =-shm=, a live writer in another process,
+a crashed writer, rollback journal; every byte of the directory compared)
+and one per store kind through
+=test_support::assert_reads_leave_store_untouched=.
+
+**** Side files left under =~/.cursor= on m4 (operator to decide on clean-up)
+
+During the M6 survey on 2026-10-22, before the Cursor reader existed in its
+final form, the implementation agent opened m4's Cursor CLI stores
+(=~/.cursor/chats/<workspace-hash>/<chat-id>/store.db=, WAL mode) with a plain
+SQLite read-only open. A read-only connection to a WAL database creates a
+missing =-wal= and =-shm= and writes the WAL index into an existing =-shm=
+(https://www.sqlite.org/wal.html#readonly). Nothing else was written: no
+=store.db= and no non-empty =-wal= changed (sizes and modification times
+checked on 2026-10-23 with =stat=). The rule forbids deleting anything under
+=~/.cursor=, so the files are still in place. =fc5daba13= stops every
+native-store reader from doing this (=ForeignOpenMode::NoSideFiles=, see
+=specs/Fleet-Session-Archive.md= §6 "Read-only on native stores").
+
+Created (12 stores: a 0-byte =store.db-wal= and a 32 KiB =store.db-shm=, both
+dated 2026-10-22; nothing was there before). Deleting both files of a pair
+restores the directory, because a 0-byte =-wal= holds no frames. Paths are
+relative to =~/.cursor/chats/=:
+
+- =115ed9eccb21e974dd26a85c26420fdc/16680c3c-2647-4ff9-be71-36467258d141/store.db-{wal,shm}=
+- =2b37db29235e4f3b3390565530c3f734/72f64678-286e-499f-898d-38d76f42d38a/store.db-{wal,shm}=
+- =2c4067c1fabb00961c641d5b248e8d3c/1b87fd23-3c03-4e99-aa00-cff1c1fadaf8/store.db-{wal,shm}=
+- =3e1500f6070f4973bd420b7fa0b788da/d8ebe20c-f3a8-40c4-99dc-b15a974bd5aa/store.db-{wal,shm}=
+- =3e1500f6070f4973bd420b7fa0b788da/fc0a7114-67d5-4e8d-8b4a-921d4291fbee/store.db-{wal,shm}=
+- =73f8abcfa2d37adbefff36aed367724f/6a7cbb9f-2e8b-461c-b841-9a0e229e0010/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/66c39173-da7f-4ffc-9e00-4803c6fee6c7/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/791d0b78-793c-4a6f-bf3c-a1a0f9b065f5/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/8fcc787b-4e78-43f9-a8e4-38fcd6990835/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/9d9ed8d9-5770-4617-8ad3-468bf013d6ca/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/b8532368-efa6-4d22-8461-d87ceb150643/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/fc28c0f9-fa17-498e-9dc9-e546bd01c90a/store.db-{wal,shm}=
+
+Rewritten (8 stores: Cursor's own =-wal= with frames, from the date shown, is
+unchanged; the 32 KiB =store.db-shm= WAL index beside it was rewritten on
+2026-10-22). The =-shm= is a rebuildable index (SQLite rebuilds it from the
+=-wal=), so these need no clean-up; deleting the =-shm= would be the only
+way to reset its time stamp. Paths relative to =~/.cursor/chats/=:
+
+- =08eb45b211805bd67844d42df6611544/6a785650-aceb-430c-9329-98d904951e86/store.db-shm= (=-wal= dated 2025-12-09)
+- =3e1500f6070f4973bd420b7fa0b788da/7cde274b-3f42-4198-b864-9135a10e479e/store.db-shm= (=-wal= dated 2026-01-27)
+- =81957d8c29b309c4c3ee5d19fb68fcca/8553d82e-8ec1-46cc-af7b-9ca1927e609a/store.db-shm= (=-wal= dated 2025-08-13)
+- =90cfde6336e23e2deb4ea81859a3cd2b/185f4cba-d4ed-41ac-93af-725c54ffe919/store.db-shm= (=-wal= dated 2025-08-13)
+- =9521201c2899c5cefe4700b7d6732f48/15222507-95a8-4b22-a58a-98c2bfe7290e/store.db-shm= (=-wal= dated 2025-10-27)
+- =a9a9c41711b184015a23893d714f0991/1c85d2cc-5a7c-4d4c-b6d4-1b02bd37d9b6/store.db-shm= (=-wal= dated 2025-11-11)
+- =d3172f8ddaa6daab671e03e5edaabe54/2d2f7f3e-9dfd-4b9c-80b6-c59b0c28b190/store.db-shm= (=-wal= dated 2025-08-26)
+- =d8cd3965ea09492007a7fa9d4cbae71f/8a5c3979-c2e4-4853-b846-4e3821a413c0/store.db-shm= (=-wal= dated 2025-10-20)
+
+The Cursor IDE's =state.vscdb-wal=/=-shm= under
+=~/Library/Application Support/Cursor/User/globalStorage/= belong to the
+running IDE and are not in either list.
+
+**** Failures that are not FSA2m's
+
+Two =ah-agents= tests fail on m4 at every FSA2m commit and failed on
+=origin/agents= before the first fix (=cbeb0daf5='s message records both).
+No FSA2m commit changes either test.
+
+- =cursor::tests::test_cursor_gui_agent_metadata= asserts the installed
+  Cursor's version equals the hard-coded =3.11.19=; m4 has 3.14.7. The
+  assertion dates from =395cc135c= (2026-07-18, the Cursor GUI launcher).
+  =fc5daba13= touched =cursor.rs= only for the credential lookup's open
+  mode.
+- =pty_running_agent::tests::spawn_injects_shim_and_redirect_env= (=sh
+  agent should exit cleanly=: exit =-1=, expected 0). No FSA2m commit
+  touches =pty_running_agent.rs=.
+
+Outside FSA2m as well: the browser cookie readers open browser profiles
+with the plain read-only open and can create or write =-wal=/=-shm= there.
+Recorded as
+=issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=
+(=eb766d4c2=); the operator decides separately whether to fix it.
+
+**** Open item: the m1, m3 and m1-mini audits (blocked)
+
+SSH from m4 fails, so the m1 and m3 re-audits and m1-mini's first audit
+cannot run:
+- On 2026-10-23 =ssh -o BatchMode=yes -o ConnectTimeout=10 <host> true=
+  timed out on connect for m1, m3 and m1-mini alike (rechecked at 08:33
+  UTC).
+- Earlier, m1 and m3 answered =Permission denied (publickey)=: m4's
+  =SSH_AUTH_SOCK= names a forwarded-agent socket that no longer exists
+  (still so on 2026-10-23), and no key is loaded in another agent.
+- m1-mini had port 22 closed on 2026-10-21 (=Connection refused=; Remote
+  Login off).
+
+What the operator needs to do:
+- m1 and m3: make them reachable from m4 again, and give m4 a working key:
+  either load the key into an agent on m4 (=eval "$(ssh-agent)"= and
+  =ssh-add=, so =SSH_AUTH_SOCK= names a live socket) or reconnect to m4
+  with agent forwarding (=ssh -A=).
+- m1-mini: enable Remote Login (System Settings → General → Sharing →
+  Remote Login, or =sudo systemsetup -setremotelogin on=), and make it
+  reachable from m4.
+
+The commands to run then, from m4 at the current =agents= head, as in the
+before audit:
+
+#+begin_src sh
+# On m4: build the closure (all three hosts are arm64) and ship it.
+cd ~/ah/fsa-mac/agent-harbor && git pull --ff-only
+P=$(nix build .#ah --no-link --print-out-paths)
+for h in m1 m3 m1-mini; do nix copy --no-check-sigs --to ssh-ng://$h "$P"; done
+
+# On each host (over SSH), read-only, in a scratch TMPDIR:
+ssh <host> "T=\$(mktemp -d /tmp/fsa2m-audit.XXXXXX); echo \$T; \
+  TMPDIR=\$T nice -n 19 taskpolicy -b $P/bin/ah session-file audit --json --jobs 2 \
+  > \$T/report.json 2> \$T/stderr; echo rc=\$?"
+
+# Back on m4: fetch the report, then remove the scratch directory.
+scp <host>:<T>/report.json ~/.local/state/fsa-corpus/audit/fsa2m-after-<host>.json
+ssh <host> rm -rf <T>
+#+end_src
+
+Then check each report as Round F did (no =/=, =\=, =~= or quote in any key
+or value), add the after rows for m1 and m3 and the first table for
+m1-mini, and fix any class they show as above. FSA2m is completed when the
+m1, m3 and m1-mini reports show zero failures and no =unknown=,
+=no-event= or orphan record.
+
+*** Key Source Files
+- crates/ah-agents/src/session_watchers/codex.rs - legacy rollouts and injected fragments (M1), response items (M10)
+- crates/ah-agents/src/session_watchers/opencode_index.rs - one copy per OpenCode session (M2)
+- crates/ah-cli/src/session_file_audit/discovery.rs - store discovery, =duplicate-copy=, message-less JSON sessions (M2, M3)
+- crates/ah-agents/src/agy_session/trajectory.rs - =.pb= decryption and the step decoder (M4, M7 Windsurf)
+- crates/ah-agents/src/agy_session/source.rs - AntiGravity roots and the copy rank (M4, M5)
+- crates/ah-agents/src/agy_session/overlay.rs - a store filled from its lossy transcript (M5)
+- crates/ah-agents/src/session_watchers/agy.rs - AntiGravity steps and pairing (M5, M9)
+- crates/ah-foreign-sqlite/src/lib.rs - =ForeignOpenMode::NoSideFiles=
+- crates/ah-agents/src/cursor_session/mod.rs - the Cursor stores (M6)
+- crates/ah-agents/src/session_watchers/cursor.rs - the Cursor watcher (M6)
+- crates/ah-agents/src/copilot_chat_session/mod.rs - VS Code Copilot Chat (M7)
+- crates/ah-agents/src/zed_session/mod.rs - Zed threads, LMDB and text threads (M7)
+- crates/ah-agents/src/session_watchers/rendered.rs - the shared rendered-record watcher (M7)
+- crates/ah-agents/src/session_watchers/goose.rs - legacy JSONL sessions (M8)
+- crates/ah-agents/src/session_watchers/gemini.rs - =GeminiRecordReader= (M11)
+- crates/ah-agents/src/session_watchers/claude_code.rs - the residual record reasons, =transcript_record_uuids=
+- crates/ah-cli/src/session_file_cmd.rs - tool-result pairing and the outside-file result
+- crates/ah-cli/tests/session_file_audit.rs - the audit's integration tests per class
+
+*** Outstanding Tasks
+- [ ] Operator: restore SSH from m4 to m1, m3 and m1-mini (a key in a live agent or a forwarded one; Remote Login on m1-mini).
+- [ ] Re-audit m1 and m3 and audit m1-mini with the commands in "Open item"; record their tables.
+- [ ] Fix any class those audits show, as above.
+- [ ] Operator: decide whether to clean up the =~/.cursor= side files listed above.
 
 ** FSA2w: Converter fixes from the Windows stores
 :PROPERTIES:
