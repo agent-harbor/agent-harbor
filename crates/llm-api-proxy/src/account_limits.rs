@@ -192,6 +192,8 @@ pub struct IngestBufferSink {
     /// One flush at a time, so batches reach the daemon in `local_seq` order.
     flushing: tokio::sync::Mutex<()>,
     dropped: std::sync::atomic::AtomicU64,
+    /// Observations the listener refused for good ([`Self::rejected`]).
+    rejected: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -207,6 +209,7 @@ impl fmt::Debug for IngestBufferSink {
             .field("token", &"<redacted>")
             .field("capacity", &self.capacity)
             .field("dropped", &self.dropped())
+            .field("rejected", &self.rejected())
             .finish_non_exhaustive()
     }
 }
@@ -248,12 +251,19 @@ impl IngestBufferSink {
             }),
             flushing: tokio::sync::Mutex::new(()),
             dropped: std::sync::atomic::AtomicU64::new(0),
+            rejected: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
     /// How many observations the buffer dropped because it was full.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many observations the listener refused for good (a `4xx` other
+    /// than `408` and `429`) and the buffer therefore dropped.
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// How many observations wait for the listener.
@@ -298,9 +308,18 @@ impl IngestBufferSink {
     }
 
     /// Post everything buffered, oldest first, in batches of at most 500.
-    /// Stops at the first failure, keeping the rest.
+    /// Stops at the first failure that may pass (the listener unreachable or
+    /// slow, a `5xx`, `408` or `429`), keeping the rest for the next flush. A
+    /// batch the listener refuses for good (any other `4xx`: a malformed
+    /// observation, an account the token may not write, a token whose launch
+    /// has ended) is dropped and counted ([`Self::rejected`]), and the flush
+    /// goes on: retried, it would be refused again, and at the head of the
+    /// buffer it would hold back every later observation of the session
+    /// until the buffer overflowed. The refusal is still returned, after the
+    /// rest is flushed, so the recorder logs it.
     pub async fn flush(&self) -> anyhow::Result<()> {
         let _flushing = self.flushing.lock().await;
+        let mut refusal: Option<anyhow::Error> = None;
         loop {
             let batch: Vec<(i64, WindowObservation)> = {
                 let buffer = self.lock_buffer()?;
@@ -312,7 +331,7 @@ impl IngestBufferSink {
                     .collect()
             };
             let Some(last_seq) = batch.last().map(|(seq, _)| *seq) else {
-                return Ok(());
+                return refusal.map_or(Ok(()), Err);
             };
             let body = ah_rest_api_contract::AccountLimitObservationsBatch {
                 sent_at_ms: unix_now_ms(),
@@ -334,6 +353,23 @@ impl IngestBufferSink {
                 // reqwest's error names the URL, never the header.
                 .context("post limit observations to the session listener")?;
             let status = response.status();
+            if is_permanent_refusal(status) {
+                let removed = self.remove_through(last_seq)?;
+                let total = self
+                    .rejected
+                    .fetch_add(removed, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(removed);
+                debug!(
+                    %status,
+                    removed,
+                    total,
+                    "account limits: the session listener refused a batch for good; dropped it"
+                );
+                refusal = Some(anyhow::anyhow!(
+                    "the session listener refused {removed} limit observations: {status}"
+                ));
+                continue;
+            }
             if !status.is_success() {
                 anyhow::bail!("the session listener refused the limit observations: {status}");
             }
@@ -345,12 +381,30 @@ impl IngestBufferSink {
                     ack.acked_through_seq
                 );
             }
-            let mut buffer = self.lock_buffer()?;
-            while buffer.entries.front().is_some_and(|(seq, _)| *seq <= ack.acked_through_seq) {
-                buffer.entries.pop_front();
-            }
+            self.remove_through(ack.acked_through_seq)?;
         }
     }
+
+    /// Remove every buffered observation numbered `seq` or lower; returns
+    /// how many were removed.
+    fn remove_through(&self, seq: i64) -> anyhow::Result<u64> {
+        let mut buffer = self.lock_buffer()?;
+        let mut removed = 0u64;
+        while buffer.entries.front().is_some_and(|(entry, _)| *entry <= seq) {
+            buffer.entries.pop_front();
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+
+/// Whether the session listener's `status` refuses a batch for good: a
+/// client error, except `408 Request Timeout` and `429 Too Many Requests`,
+/// which say "later" (RFC 9110 § 15.5.9, RFC 6585 § 4).
+fn is_permanent_refusal(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+        && status != reqwest::StatusCode::REQUEST_TIMEOUT
+        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
 impl AccountLimitSink for IngestBufferSink {

@@ -1832,3 +1832,81 @@ async fn e2e_proxy_buffer_sink_flushes_to_session_listener() {
     );
     assert_no_credential_stored(&database).await;
 }
+
+/// Sink (b) against the real daemon's session listener: a batch the daemon
+/// refuses for good does not block the session's later observations. The
+/// token names `claude:work-ingest`; an observation for another account is
+/// refused (`403`, the account is not the session's), and the next
+/// observation, for the token's own account, still reaches the daemon store.
+/// Kept at the head of the buffer, the refused batch would be posted (and
+/// refused) again with every later one until the buffer overflowed, so the
+/// session would record nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_buffer_sink_drops_a_refused_batch_and_keeps_recording() {
+    use llm_api_proxy::account_limits::{AccountLimitSink as _, IngestBufferSink};
+    let dir = TestDir::new("ingest-refused");
+    let database = dir.path().join("daemon.sqlite");
+    let daemon = Daemon::start(&database).await;
+    let account = "claude:work-ingest";
+    let token = daemon
+        .sdk_tokens
+        .mint_limit_ingest_token(
+            "agent-start-al15-refused",
+            &[account.to_string()],
+            ah_rest_server::sdk_auth::LimitIngestBinding::Detached,
+        )
+        .expect("mint a limit-ingest token")
+        .token;
+    let sink = IngestBufferSink::new(&daemon.session_url, token, 100).expect("the sink");
+    let observed_at = now_secs() * 1_000;
+    let observation =
+        |account_id: &str, used_percent: f64, salt: u8| ah_account_limits::WindowObservation {
+            values: ah_account_limits::WindowValues {
+                account_id: account_id.to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: Some("5h".to_string()),
+                used_percent: Some(used_percent),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(observed_at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: observed_at,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".to_string()),
+                device_id: DEVICE.to_string(),
+                observation_id: ah_account_limits::ObservationId::derived(observed_at, &[salt]),
+            },
+            observed_at_raw_ms: observed_at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        };
+
+    let refused = sink
+        .record(vec![observation("claude:work-not-the-sessions", 40.0, 1)])
+        .await
+        .expect_err("the daemon refuses an account the token does not name");
+    assert!(refused.to_string().contains("403"), "{refused:#}");
+    assert_eq!(
+        (sink.pending(), sink.rejected(), sink.dropped()),
+        (0, 1, 0),
+        "the refused batch is dropped and counted, not kept"
+    );
+
+    sink.record(vec![observation(account, 52.0, 2)])
+        .await
+        .expect("the next batch is acknowledged");
+    assert_eq!(sink.pending(), 0);
+    let rows = wait_for_windows(&database, account, |rows| {
+        has_kind(rows, WindowKind::Rolling5h)
+    })
+    .await;
+    assert_close(
+        window(&rows, WindowKind::Rolling5h, "").values.used_percent,
+        52.0,
+    );
+    assert_no_credential_stored(&database).await;
+}
