@@ -203,7 +203,7 @@ pub fn canonical_remote_time(raw: Option<&str>) -> Option<String> {
     raw.and_then(parse_chat_timestamp).map(format_chat_timestamp)
 }
 
-fn canonical_now(now: DateTime<Utc>) -> String {
+pub(super) fn canonical_now(now: DateTime<Utc>) -> String {
     format_chat_timestamp(now)
 }
 
@@ -647,11 +647,11 @@ impl CandidateRow {
     }
 }
 
-const CANDIDATE_COLUMNS: &str = "session_id, provider, account_email, origin_kind, updated_at, \
+pub(super) const CANDIDATE_COLUMNS: &str = "session_id, provider, account_email, origin_kind, updated_at, \
      ahr_session_id, ahr_path, \
      CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source";
 
-fn candidate_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<CandidateRow> {
+pub(super) fn candidate_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<CandidateRow> {
     Ok(CandidateRow {
         session_id: row.try_get("session_id")?,
         account_email: row.try_get("account_email")?,
@@ -665,7 +665,7 @@ fn candidate_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<CandidateRow
 
 /// Compare two stored times chronologically; an unparsable time sorts first
 /// (oldest), and equal-parsing times fall back to the text.
-fn time_cmp(a: &str, b: &str) -> Ordering {
+pub(super) fn time_cmp(a: &str, b: &str) -> Ordering {
     match (parse_chat_timestamp(a), parse_chat_timestamp(b)) {
         (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => Ordering::Greater,
@@ -701,7 +701,7 @@ pub(super) fn merge_sets(group: Vec<CandidateRow>) -> (Vec<Vec<CandidateRow>>, b
 }
 
 /// The key of the sync row linking `session_id`, if one does.
-async fn sync_key_of_session(
+pub(super) async fn sync_key_of_session(
     conn: &mut AnyConnection,
     session_id: &str,
 ) -> ChatHistoryResult<Option<(String, String, String)>> {
@@ -724,7 +724,7 @@ async fn sync_key_of_session(
 
 /// Delete a sync row and its listing rows (explicitly: the foreign key's
 /// cascade applies only when the connection enforces foreign keys).
-async fn delete_sync_row(
+pub(super) async fn delete_sync_row(
     conn: &mut AnyConnection,
     provider: &str,
     account_key: &str,
@@ -839,7 +839,7 @@ pub(super) async fn merge_set(
 }
 
 /// Load the merge candidates with the given session ids (one conversation).
-async fn load_candidates(
+pub(super) async fn load_candidates(
     conn: &mut AnyConnection,
     session_ids: &[String],
 ) -> ChatHistoryResult<Vec<CandidateRow>> {
@@ -861,7 +861,7 @@ async fn load_candidates(
 
 /// Delete every FTS snapshot: a sealed snapshot may name a merged-away id
 /// (spec §6.3). It is rebuilt by the next `save_fts_snapshot`.
-async fn drop_fts_snapshots(conn: &mut AnyConnection) -> ChatHistoryResult<()> {
+pub(super) async fn drop_fts_snapshots(conn: &mut AnyConnection) -> ChatHistoryResult<()> {
     sqlx::query("DELETE FROM chat_fts_snapshots").execute(&mut *conn).await?;
     Ok(())
 }
@@ -1526,15 +1526,15 @@ async fn rekey_sync_row(
 
 /// The columns of one sync row the store logic needs.
 #[derive(Debug, Clone)]
-struct SyncRow {
-    remote_updated_at: Option<String>,
-    remote_archived: bool,
-    body_state: SyncBodyState,
-    fetched_remote_updated_at: Option<String>,
-    session_id: Option<String>,
+pub(super) struct SyncRow {
+    pub(super) remote_updated_at: Option<String>,
+    pub(super) remote_archived: bool,
+    pub(super) body_state: SyncBodyState,
+    pub(super) fetched_remote_updated_at: Option<String>,
+    pub(super) session_id: Option<String>,
 }
 
-async fn load_sync_row(
+pub(super) async fn load_sync_row(
     conn: &mut AnyConnection,
     provider: &str,
     account_key: &str,
@@ -1675,7 +1675,7 @@ impl EncryptedChatHistoryStore {
         })
     }
 
-    fn envelope_key(
+    pub(super) fn envelope_key(
         &self,
         provider: &str,
         account_key: &str,

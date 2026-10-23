@@ -99,15 +99,14 @@ OUTPUT
            timeoutSecs       the limit of a browser-unreachable or
                              timed-out sweep (planned), else null
            accountRekeyed    the email change this sweep re-keyed
-                             (Chat-History-Sync-State.md §4.1.2; planned),
+                             (Chat-History-Sync-State.md §4.1.2),
                              else null: {"from", "to" (the old and the new
                              email, lowercased), "sessionsMoved",
                              "conversationsMoved", "sessionsMerged"}
          skippedExistingCount counts only conversations already read and
          unchanged; a queued conversation the sweep did not read is in
          deferredCount, never skipped.
-  Text: a sweep that re-keyed prints one more line under its own
-         (planned):
+  Text: a sweep that re-keyed prints one more line under its own:
            "    account email changed: <from> -> <to>; moved <c> conversations
            (<m> merged with copies already stored under <to>)"
          The clause in parentheses is printed only when <m> is not 0. One
@@ -117,10 +116,8 @@ OUTPUT
 A sweep for which no account email can be resolved (from the provider
 session, or the profile's recorded email for that provider under the rules
 of Chat-History-Sync-State.md §4.1.1) ends `error`
-(`account identity unknown`) and records nothing. As implemented, so does
-a sweep whose provider user id is recorded under another email: an email
-change, reason `account-email-changed` (Chat-History-Sync-State.md §4.1).
-Planned (§4.1.2): a ChatGPT or Claude sweep whose user id is recorded
+(`account identity unknown`) and records nothing. Since HBR7 phase 2
+(Chat-History-Sync-State.md §4.1.2), a ChatGPT or Claude sweep whose user id is recorded
 unambiguously under one other email re-keys that account's stored rows to
 the new email in one transaction, reports `accountRekeyed`, and continues.
 Its outcome is that of the rest of the sweep. Only an ambiguous match
@@ -138,9 +135,9 @@ account opened it.
 > below. The remedies of kinds 1 to 3 are those of the review note of
 > 2026-10-23. The data model behind it is
 > [Chat-History-Sync-State.md](../Chat-History-Sync-State.md) §7.1.
-> ☐ Planned (HBR7, spec revision of 2026-10-23): kind 1's new remedy
-> line, the closing line of detail section 5, detail section 8 and the
-> JSON `accountRekeys`, each marked "(planned)" below.
+> ✓ Implemented too (HBR7 phase 2, 2026-10-23, spec revision of the same
+> day): kind 1's new remedy line, the closing line of detail section 5,
+> detail section 8 and the JSON `accountRekeys`.
 
 ```text
 ah chat-history status [--details] [--json]
@@ -239,21 +236,21 @@ reason shared by twenty profiles is one entry naming twenty profiles, and
 no error text is repeated. Raw error messages, URLs and RPC codes are
 never printed in the default output.
 
-| Kind (order)              | First line                                                                                                                 | Remedy line                                                                                                                                                                                                                                                      |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1 `account-email-changed` | `<Provider> account <old> now reports the email <new> (<profiles>); nothing is synced for it`                              | `It could not be moved to <new> automatically: the store's records of this account are ambiguous; see ah chat-history status --details` (planned; implemented: `Nothing is synced for <new> until the change is resolved; see ah chat-history status --details`) |
-| 2 `conflicting-accounts`  | `<n> conversations are stored under two account emails (<Provider> <n>, …): <email>, <email>`                              | `These come from an older release; see ah chat-history status --details`                                                                                                                                                                                         |
-| 3 `unconfirmed-account`   | `<n> conversations are stored under <email>, which no backfill has confirmed (<Provider> <n>, …; recorded via <profiles>)` | `If you don't recognise it: ah chat-history list --browser-profile <email>`                                                                                                                                                                                      |
-| 4 `signed-out`            | `<n> <Provider> profiles are signed out: <profiles>`                                                                       | `Sign in to each: ah desktop login-session --service <p> --profile <profile>` (one profile: the literal command)                                                                                                                                                 |
-| 4 `signed-out` (imported) | as above, for profiles whose `metadata.json` names a source browser                                                        | `Re-import each from its browser: ah browser-profiles import-cookies --profile <profile> --from "<browser>:<source profile>"`                                                                                                                                    |
-| 5 `account-unknown`       | `<n> <Provider> profiles are signed in, but the provider did not name the account: <profiles>`                             | `Run the backfill again; if it persists, sign in again: ah desktop login-session --service <p> --profile <profile>`                                                                                                                                              |
-| 6 `browser-unreachable`   | `<n> <Provider> profiles: couldn't start or connect to the browser (<limit>s limit): <profiles>`                           | `Retry: ah chat-history backfill --service <p> --browser-profile <list>; if it persists: ah health`                                                                                                                                                              |
-| 7 `timed-out`             | `<n> <Provider> profiles: the backfill did not finish within <limit>s: <profiles>`                                         | `Retry with more time: ah chat-history backfill --service <p> --browser-profile <list> --timeout <2 × limit>`                                                                                                                                                    |
-| 8 `listing-failed`        | `<n> <Provider> profiles: the provider did not return the conversation list: <profiles>`                                   | `Retry later: ah chat-history backfill --service <p> --browser-profile <list>`                                                                                                                                                                                   |
-| 9 `store-error`           | `<n> <Provider> profiles: the history store could not be read or written: <profiles>`                                      | `See ah chat-history status --details`                                                                                                                                                                                                                           |
-| 10 `host-error`           | `<n> <Provider> profiles: the backfill failed: <profiles>`                                                                 | `See ah chat-history status --details`                                                                                                                                                                                                                           |
-| 11 `unreadable`           | `<n> <Provider> conversations of <email> could not be read after 5 attempts`                                               | `Try them again: ah chat-history backfill --service <p> --retry-unreadable`                                                                                                                                                                                      |
-| 12 `throttled`            | `<Provider> account <email> is rate-limited until <time> (<profiles>); <d> conversations deferred`                         | `Nothing to do: the next backfill after <time> resumes`                                                                                                                                                                                                          |
+| Kind (order)              | First line                                                                                                                 | Remedy line                                                                                                                             |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 `account-email-changed` | `<Provider> account <old> now reports the email <new> (<profiles>); nothing is synced for it`                              | `It could not be moved to <new> automatically: the store's records of this account are ambiguous; see ah chat-history status --details` |
+| 2 `conflicting-accounts`  | `<n> conversations are stored under two account emails (<Provider> <n>, …): <email>, <email>`                              | `These come from an older release; see ah chat-history status --details`                                                                |
+| 3 `unconfirmed-account`   | `<n> conversations are stored under <email>, which no backfill has confirmed (<Provider> <n>, …; recorded via <profiles>)` | `If you don't recognise it: ah chat-history list --browser-profile <email>`                                                             |
+| 4 `signed-out`            | `<n> <Provider> profiles are signed out: <profiles>`                                                                       | `Sign in to each: ah desktop login-session --service <p> --profile <profile>` (one profile: the literal command)                        |
+| 4 `signed-out` (imported) | as above, for profiles whose `metadata.json` names a source browser                                                        | `Re-import each from its browser: ah browser-profiles import-cookies --profile <profile> --from "<browser>:<source profile>"`           |
+| 5 `account-unknown`       | `<n> <Provider> profiles are signed in, but the provider did not name the account: <profiles>`                             | `Run the backfill again; if it persists, sign in again: ah desktop login-session --service <p> --profile <profile>`                     |
+| 6 `browser-unreachable`   | `<n> <Provider> profiles: couldn't start or connect to the browser (<limit>s limit): <profiles>`                           | `Retry: ah chat-history backfill --service <p> --browser-profile <list>; if it persists: ah health`                                     |
+| 7 `timed-out`             | `<n> <Provider> profiles: the backfill did not finish within <limit>s: <profiles>`                                         | `Retry with more time: ah chat-history backfill --service <p> --browser-profile <list> --timeout <2 × limit>`                           |
+| 8 `listing-failed`        | `<n> <Provider> profiles: the provider did not return the conversation list: <profiles>`                                   | `Retry later: ah chat-history backfill --service <p> --browser-profile <list>`                                                          |
+| 9 `store-error`           | `<n> <Provider> profiles: the history store could not be read or written: <profiles>`                                      | `See ah chat-history status --details`                                                                                                  |
+| 10 `host-error`           | `<n> <Provider> profiles: the backfill failed: <profiles>`                                                                 | `See ah chat-history status --details`                                                                                                  |
+| 11 `unreadable`           | `<n> <Provider> conversations of <email> could not be read after 5 attempts`                                               | `Try them again: ah chat-history backfill --service <p> --retry-unreadable`                                                             |
+| 12 `throttled`            | `<Provider> account <email> is rate-limited until <time> (<profiles>); <d> conversations deferred`                         | `Nothing to do: the next backfill after <time> resumes`                                                                                 |
 
 Wording and ordering rules:
 
@@ -326,10 +323,10 @@ browser-profiles import-cookies --profile <profile>` (interactive
   default line is unchanged: it is one remedy line, and the procedure is
   not a command.
 - An email change at ChatGPT or Claude that the store re-keys
-  automatically (Chat-History-Sync-State.md §4.1.2, planned) forms no
+  automatically (Chat-History-Sync-State.md §4.1.2) forms no
   group: nothing is left for the user to do. Kind 1 remains for an
   ambiguous match only, and its message no longer suggests that the user
-  can resolve it from the CLI (planned).
+  can resolve it from the CLI.
 
 #### Example
 
@@ -406,7 +403,7 @@ needed to answer "is history syncing?".
    `<session id> (<email | no email>, <profile>, <updated_at>)`, joined
    by a semicolon and a space. No command is printed: the repair is
    the one-time procedure for stores written by older releases. When the
-   section lists a group, it ends with the line (planned)
+   section lists a group, it ends with the line
    `Repair: the one-time procedure in specs/Chat-History-Attribution-Repair.md of the Agent Harbor repository`.
    That line is removed in the revision that retires the procedure
    (Chat-History-Attribution-Repair.md §7).
@@ -420,7 +417,7 @@ needed to answer "is history syncing?".
    disagree with each other and with the sweeps above (a tail reached by
    an old sweep and a failure recorded by a later old sweep); the heading
    says why, and the default output never uses them.
-8. **Account email changes** (planned). One line per row of
+8. **Account email changes**. One line per row of
    `chat_account_rekeys` (Chat-History-Sync-State.md §4.1.2), newest
    first, as
    `<Provider> <from> -> <to> at <time> (via <profile>): moved <c> conversations, <s> sessions, merged <m>`.
@@ -467,7 +464,7 @@ needed to answer "is history syncing?".
     "conflictingAccounts": [{"provider", "providerConversationId",
       "sessions": [{"sessionId", "accountEmail", "profileName",
       "updatedAt"}]}],
-    "accountRekeys" (planned): [{"provider", "from", "to" (emails),
+    "accountRekeys": [{"provider", "from", "to" (emails),
       "rekeyedAt", "profileName", "sessionsMoved", "conversationsMoved",
       "sessionsMerged"}]}
 ```
@@ -478,7 +475,7 @@ of one conversation that this open of the store merged
 (Chat-History-Sync-State.md §6.3); every command that opens the store also
 prints those counts on stderr. `conflictingAccountGroups` is the number of
 entries of `conflictingAccounts`.
-`accountRekeys` (planned) lists the automatic re-keys of email changes
+`accountRekeys` lists the automatic re-keys of email changes
 (Chat-History-Sync-State.md §4.1.2), the same rows as detail section 8. A
 re-key is never an `attention` entry.
 

@@ -515,6 +515,55 @@ pub struct ProfileSweepReport {
     pub reason: Option<SweepReason>,
     /// The limit of a `browser-unreachable` or `timed-out` sweep, when known.
     pub timeout_secs: Option<u64>,
+    /// The email change this sweep re-keyed
+    /// (`specs/Chat-History-Sync-State.md` §4.1.2), else `null`.
+    pub account_rekeyed: Option<AccountRekeyedReport>,
+}
+
+/// `accountRekeyed` of a sweep entry (`specs/CLI/chat-history.md` § "ah
+/// chat-history backfill"): the old and the new email, lowercased, and what
+/// moved.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRekeyedReport {
+    pub from: String,
+    pub to: String,
+    pub sessions_moved: u64,
+    pub conversations_moved: u64,
+    pub sessions_merged: u64,
+}
+
+impl AccountRekeyedReport {
+    fn of(record: &ah_local_db::chat_history::AccountRekeyRecord) -> Self {
+        Self {
+            from: record.from_email().to_string(),
+            to: record.to_email().to_string(),
+            sessions_moved: record.sessions_moved,
+            conversations_moved: record.conversations_moved,
+            sessions_merged: record.sessions_merged,
+        }
+    }
+
+    /// The text report's line under the sweep's own.
+    fn text_line(&self) -> String {
+        let conversations = if self.conversations_moved == 1 {
+            "1 conversation".to_string()
+        } else {
+            format!("{} conversations", self.conversations_moved)
+        };
+        let merged = if self.sessions_merged == 0 {
+            String::new()
+        } else {
+            format!(
+                " ({} merged with copies already stored under {})",
+                self.sessions_merged, self.to
+            )
+        };
+        format!(
+            "    account email changed: {} -> {}; moved {conversations}{merged}",
+            self.from, self.to
+        )
+    }
 }
 
 impl ProfileSweepReport {
@@ -553,6 +602,7 @@ impl ProfileSweepReport {
             empty_count: 0,
             reason: outcome.implied_reason(),
             timeout_secs: None,
+            account_rekeyed: None,
         }
     }
 
@@ -918,6 +968,72 @@ pub(crate) fn persist_profile_metadata_email(profile_path: &Path, provider: &str
     }
     if let Ok(serialized) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
         let _ = std::fs::write(&meta_path, format!("{serialized}\n"));
+    }
+}
+
+/// Replace `providerEmails.<provider>` in `<profile_dir>/metadata.json` with
+/// `new` when it records `old` (compared case-insensitively). Every other
+/// field is kept. Returns whether the file was rewritten; a missing or
+/// unparsable file records nothing and is left alone.
+pub(crate) fn replace_recorded_provider_email(
+    profile_dir: &Path,
+    provider: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool> {
+    let meta_path = profile_dir.join("metadata.json");
+    let Some(mut obj) = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return Ok(false);
+    };
+    let Some(entry) = obj
+        .get_mut("providerEmails")
+        .and_then(|m| m.as_object_mut())
+        .and_then(|m| m.get_mut(provider))
+    else {
+        return Ok(false);
+    };
+    if !entry.as_str().is_some_and(|e| e.trim().eq_ignore_ascii_case(old.trim())) {
+        return Ok(false);
+    }
+    *entry = serde_json::Value::String(new.to_string());
+    let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+    std::fs::write(&meta_path, format!("{serialized}\n"))
+        .with_context(|| format!("write {}", meta_path.display()))?;
+    Ok(true)
+}
+
+/// After an automatic re-key of `provider`'s account from `old` to `new`
+/// (`specs/Chat-History-Sync-State.md` §4.1.2 "After the commit"): the
+/// managed profiles on this device that the store tied to the account
+/// (`tied`: they listed the old key, or their last resolved email was `old`)
+/// and that record `old` for the provider now record `new`. The sweeping
+/// profile (`sweeping`) records the reported email itself. A profile that
+/// only names `old` in its metadata is not in `tied` and is left alone. A
+/// file that cannot be written is a warning: the store is already consistent.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn rewrite_rekeyed_profile_emails(
+    tied: &[String],
+    sweeping: &str,
+    provider: &str,
+    old: &str,
+    new: &str,
+) {
+    for name in tied {
+        if name == sweeping || validate_profile_name(name).is_err() {
+            continue;
+        }
+        let Ok(dir) = resolve_profile_dir(Some(name)) else {
+            continue;
+        };
+        if let Err(err) = replace_recorded_provider_email(&dir, provider, old, new) {
+            eprintln!(
+                "[chat-history] Warning: provider={provider} profile={name}: the re-keyed account's new email could not be recorded in its metadata.json: {err:#}"
+            );
+        }
     }
 }
 
@@ -1413,6 +1529,8 @@ pub async fn execute_backfill(
                 report.deferred_count =
                     usize::try_from(sweep.recorded_deferred).unwrap_or(usize::MAX);
                 report.retry_not_before = Some(until);
+                report.account_rekeyed =
+                    sweep.account_rekeyed.as_ref().map(AccountRekeyedReport::of);
                 reports.push(report);
                 continue;
             }
@@ -1575,6 +1693,7 @@ pub async fn execute_backfill(
                 empty_count: sweep.empty_count,
                 reason,
                 timeout_secs,
+                account_rekeyed: sweep.account_rekeyed.as_ref().map(AccountRekeyedReport::of),
             };
             // After the window rules above, by its own statement, also for a
             // sweep whose account is unknown or changed (§7.1).
@@ -1602,6 +1721,9 @@ pub async fn execute_backfill(
         );
         for report in &reports {
             println!("{}", report.text_line());
+            if let Some(rekeyed) = &report.account_rekeyed {
+                println!("{}", rekeyed.text_line());
+            }
         }
     }
 
@@ -1962,6 +2084,7 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
             .collect(),
         throttles: store.list_account_throttles().await?,
         conflicts: store.conflicting_account_conversations().await?,
+        rekeys: store.list_account_rekeys().await?,
         this_device: gethostname::gethostname().to_string_lossy().trim().to_string(),
         login_session_available: cfg!(target_os = "linux"),
     };
@@ -2009,6 +2132,7 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
             "profiles": report.profiles,
             "attention": report.attention,
             "conflictingAccounts": report.conflicting_accounts,
+            "accountRekeys": report.account_rekeys,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());

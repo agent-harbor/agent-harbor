@@ -25,6 +25,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ah_local_db::chat_history::{
+    AccountEmailChange, AccountRekeyRecord, AccountRekeyRequest, AccountRekeyResult,
     BackfillSweepState, ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatSurface,
     CompleteListing, EncryptedChatHistoryStore, EnvelopeInput, EnvelopePage, PageComparison,
     SweepReason, SyncAccountState, SyncFailureKind, SyncQueueOptions, SyncReadFailure,
@@ -221,6 +222,8 @@ pub(crate) struct SyncSweep {
     pub(crate) account_window: Option<String>,
     /// For a sweep that did not run: the deferred count the account recorded.
     pub(crate) recorded_deferred: u64,
+    /// The email change this sweep re-keyed (§4.1.2), if it did.
+    pub(crate) account_rekeyed: Option<AccountRekeyRecord>,
 }
 
 /// Run one sweep. Never fails: what went wrong is in [`SyncSweep::stop`].
@@ -333,6 +336,132 @@ async fn fetch_one(
     }
 }
 
+/// The `account-email-changed` stop, naming the condition that failed
+/// (`specs/Chat-History-Sync-State.md` §4.1.2).
+fn email_changed_stop(
+    provider: &str,
+    old_key: Option<&str>,
+    new_email: &str,
+    why: &str,
+) -> SweepStop {
+    let change = match old_key {
+        Some(k) => format!(
+            "this {provider} account was recorded as {}, and the session now reports {new_email}",
+            email_of_account_key(k).unwrap_or(k)
+        ),
+        None => format!(
+            "the session now reports {new_email} for a {provider} account recorded under another \
+             email"
+        ),
+    };
+    SweepStop::identity(
+        SweepReason::AccountEmailChanged,
+        format!(
+            "the account's email changed: {change}; it was not re-keyed automatically because \
+             {why}, so nothing was recorded"
+        ),
+    )
+}
+
+/// §4.1.2: the session reported user id `user_id` with the account key `key`.
+/// When the store records the user id under one other key, unambiguously,
+/// the account's rows are re-keyed to `key` and the sweep goes on; when the
+/// match is ambiguous, the sweep stops `account-email-changed` and records
+/// nothing. After a re-key, the other profiles the store tied to the account
+/// record the new email.
+// A re-key is reported on stderr with the sweep's other progress lines.
+#[allow(clippy::disallowed_methods)]
+async fn handle_email_change(
+    store: &EncryptedChatHistoryStore,
+    settings: &SweepSettings<'_>,
+    user_id: &str,
+    key: &str,
+    reported: Option<&str>,
+    sweep: &mut SyncSweep,
+) -> Result<(), SweepStop> {
+    let provider = settings.provider;
+    let new_email = email_of_account_key(key).unwrap_or(key).to_string();
+    let from_key = match store
+        .account_email_change(provider, user_id, key)
+        .await
+        .map_err(|e| SweepStop::store("read the recorded accounts", &e))?
+    {
+        AccountEmailChange::Unchanged => return Ok(()),
+        AccountEmailChange::Ambiguous(why) => {
+            return Err(email_changed_stop(
+                provider,
+                why.old_account_key(),
+                &new_email,
+                &why.describe(),
+            ));
+        }
+        AccountEmailChange::Rekey { from_account_key } => from_account_key,
+    };
+    // Condition 1: only an email the session reported moves an account. A
+    // recorded email is accepted only for the key the user id is recorded
+    // under (§4.1.1), so this holds by construction; it is still checked.
+    let Some(reported) = reported else {
+        return Err(email_changed_stop(
+            provider,
+            Some(&from_key),
+            &new_email,
+            "the new email was not reported by the provider session",
+        ));
+    };
+    if !SESSION_EMAIL_PROVIDERS.contains(&provider) {
+        return Err(email_changed_stop(
+            provider,
+            Some(&from_key),
+            &new_email,
+            "only ChatGPT and Claude accounts are re-keyed by their user id",
+        ));
+    }
+    let request = AccountRekeyRequest {
+        provider,
+        provider_user_id: user_id,
+        new_email: reported,
+        profile_name: settings.profile_name,
+        now: Utc::now(),
+    };
+    match store
+        .rekey_account(&request)
+        .await
+        .map_err(|e| SweepStop::store("re-key the account whose email changed", &e))?
+    {
+        // Another sweep of the account re-keyed it first (§4.1.2 "What moves").
+        AccountRekeyResult::Unchanged => Ok(()),
+        AccountRekeyResult::Ambiguous(why) => Err(email_changed_stop(
+            provider,
+            why.old_account_key(),
+            &new_email,
+            &why.describe(),
+        )),
+        AccountRekeyResult::Rekeyed(outcome) => {
+            let record = outcome.record;
+            crate::chat_history_cmd::rewrite_rekeyed_profile_emails(
+                &outcome.tied_profiles,
+                settings.profile_name,
+                provider,
+                record.from_email(),
+                record.to_email(),
+            );
+            if settings.progress {
+                eprintln!(
+                    "[chat-history]   -> account email changed: {} -> {}; moved {} conversation(s) \
+                     and {} session(s), merged {}",
+                    record.from_email(),
+                    record.to_email(),
+                    record.conversations_moved,
+                    record.sessions_moved,
+                    record.sessions_merged
+                );
+            }
+            sweep.account_rekeyed = Some(record);
+            Ok(())
+        }
+    }
+}
+
 // Progress lines go to stderr, as the rest of the backfill's do.
 #[allow(clippy::disallowed_methods)]
 async fn sweep_with_host(
@@ -413,23 +542,7 @@ async fn sweep_with_host(
     sweep.resolved_email = Some(email.to_lowercase());
     let key = account_key_for_email(Some(&email));
     if let Some(user_id) = &provider_user_id {
-        let keys = store
-            .sync_accounts_with_user_id(provider, user_id)
-            .await
-            .map_err(|e| SweepStop::store("read the recorded accounts", &e))?;
-        if let Some(old) = keys.iter().find(|k| **k != key) {
-            return Err(SweepStop::identity(
-                SweepReason::AccountEmailChanged,
-                format!(
-                    "the account's email changed: this {provider} account was recorded as {}, and \
-                     the session now reports {}; nothing was recorded (re-keying the earlier \
-                     conversations is an operator decision, specs/Chat-History-Sync-State.md §10 \
-                     question 5)",
-                    email_of_account_key(old).unwrap_or(old),
-                    email.to_lowercase()
-                ),
-            ));
-        }
+        handle_email_change(store, settings, user_id, &key, reported.as_deref(), sweep).await?;
     }
     sweep.account_key = Some(key.clone());
     if let Some(reported) = &reported {
