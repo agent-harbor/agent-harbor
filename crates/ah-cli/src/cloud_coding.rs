@@ -708,6 +708,84 @@ pub(crate) fn automation_rpc_error(error: &anyhow::Error) -> Option<&AutomationR
     error.chain().find_map(|cause| cause.downcast_ref::<AutomationRpcError>())
 }
 
+/// JSON-RPC `BrowserUnavailable`: the automation host could not launch the
+/// profile's browser, attach to it, or load the provider's page within its
+/// timeout (`JsonRpcErrorCode.BrowserUnavailable` in
+/// `electron-app/src/main/automation-rpc.ts`;
+/// `specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons").
+pub(crate) const RPC_BROWSER_UNAVAILABLE: i32 = -32006;
+
+/// JSON-RPC `InternalError`, which the host answers a failed listing with.
+pub(crate) const RPC_INTERNAL_ERROR: i32 = -32603;
+
+/// A deadline of the Electron RPC client passed with no answer.
+///
+/// Carried as the source of the `anyhow::Error`, so a caller tells a timeout
+/// from other failures by its type, never by its message
+/// (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons"). Its `Display`
+/// is the message callers printed before the type existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RpcDeadlineElapsed(pub(crate) String);
+
+impl std::fmt::Display for RpcDeadlineElapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RpcDeadlineElapsed {}
+
+/// How a backfill automation host failed outside JSON-RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostFailureKind {
+    /// The host could not be started (no Electron, no display, spawn failed).
+    Start,
+    /// The host did not report ready (in time, or at all before it exited).
+    NotReady,
+    /// The host exited, or its stdio broke, while a request was in flight.
+    Exited,
+    /// A request was not answered within the CLI's `--timeout`.
+    CallTimeout,
+}
+
+/// A backfill host failure the RPC client observed, as the source of the
+/// `anyhow::Error` a [`BackfillHostSession`] call returns. The backfill maps
+/// it to a reason by [`Self::kind`] (`browser-unreachable` or `timed-out`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostTransportError {
+    pub(crate) kind: HostFailureKind,
+    pub(crate) message: String,
+    /// The limit that elapsed, when one did.
+    pub(crate) timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Display for HostTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HostTransportError {}
+
+/// The [`HostTransportError`] anywhere in `error`'s chain, if there is one.
+pub(crate) fn host_transport_error(error: &anyhow::Error) -> Option<&HostTransportError> {
+    error.chain().find_map(|cause| cause.downcast_ref::<HostTransportError>())
+}
+
+/// Whether `error` is an elapsed deadline of the RPC client.
+fn is_deadline_elapsed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<RpcDeadlineElapsed>())
+}
+
+/// How long to wait for the automation host's `ready` notification
+/// (`AH_ELECTRON_READY_TIMEOUT_SECS`, default 120 s).
+fn electron_ready_timeout_secs() -> u64 {
+    std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120)
+}
+
 /// JSON-RPC 2.0 notification (no id field).
 #[derive(Debug, Deserialize)]
 pub(crate) struct JsonRpcNotification {
@@ -1171,17 +1249,18 @@ fn recv_electron_stdout_line(
     deadline: Instant,
     timeout_message: &str,
 ) -> Result<Option<String>> {
+    let elapsed = || anyhow::Error::new(RpcDeadlineElapsed(timeout_message.to_string()));
     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        anyhow::bail!("{timeout_message}");
+        return Err(elapsed());
     };
     if remaining.is_zero() {
-        anyhow::bail!("{timeout_message}");
+        return Err(elapsed());
     }
 
     match rx.recv_timeout(remaining) {
         Ok(Ok(line)) => Ok(Some(line)),
         Ok(Err(err)) => Err(anyhow!(err)),
-        Err(RecvTimeoutError::Timeout) => anyhow::bail!("{timeout_message}"),
+        Err(RecvTimeoutError::Timeout) => Err(elapsed()),
         Err(RecvTimeoutError::Disconnected) => Ok(None),
     }
 }
@@ -3063,6 +3142,104 @@ pub(crate) fn get_thread(
     })
 }
 
+/// Drive one backfill automation host: start it, wait for `ready`, and answer
+/// `calls` until the channel closes or the host fails outside JSON-RPC.
+///
+/// Every way the host can fail is told apart by where it happened and by the
+/// type of the RPC client's error, never by its message
+/// (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons"): a host that
+/// cannot be started is [`HostFailureKind::Start`], one that does not report
+/// ready [`HostFailureKind::NotReady`] (with the ready limit when it elapsed),
+/// an elapsed call [`HostFailureKind::CallTimeout`] (with the call's
+/// `--timeout`), and any other broken stdio [`HostFailureKind::Exited`]. A
+/// call that fails so is answered with that error and ends the host, since
+/// the client is no longer usable; the returned error is what later calls
+/// report. A JSON-RPC error answer leaves the host running.
+fn run_backfill_host(
+    profile_path: &std::path::Path,
+    calls: &std::sync::mpsc::Receiver<HostCall>,
+) -> std::result::Result<(), HostTransportError> {
+    let failure = |kind, err: anyhow::Error, timeout_secs| HostTransportError {
+        kind,
+        message: format!("{err:#}"),
+        timeout_secs,
+    };
+    let display_session = crate::display_session::DisplaySession::ensure()
+        .map_err(|e| failure(HostFailureKind::Start, e, None))?;
+    let electron_config = find_electron_for_automation().map_err(|e| {
+        failure(
+            HostFailureKind::Start,
+            anyhow!(
+                "Could not find Electron: {e}\n\
+                 The command requires the Agent Harbor GUI to be installed,\n\
+                 or to be run from a dev workspace with a built electron-app."
+            ),
+            None,
+        )
+    })?;
+    let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, &display_session)
+        .map_err(|e| failure(HostFailureKind::Start, e, None))?;
+    let ready_secs = electron_ready_timeout_secs();
+    if let Err(err) = client.wait_for_ready(Duration::from_secs(ready_secs)) {
+        let _ = client.shutdown();
+        let limit = is_deadline_elapsed(&err).then_some(ready_secs);
+        return Err(failure(HostFailureKind::NotReady, err, limit));
+    }
+    let mut outcome = Ok(());
+    while let Ok(call) = calls.recv() {
+        let result = client.call_rpc::<serde_json::Value>(
+            call.method,
+            call.params,
+            call.timeout,
+            &format!("Timed out waiting for {} response", call.method),
+        );
+        let (result, ended) = match result {
+            Err(err) if automation_rpc_error(&err).is_none() => {
+                let transport = if is_deadline_elapsed(&err) {
+                    Some(failure(
+                        HostFailureKind::CallTimeout,
+                        err,
+                        Some(call.timeout.as_secs()),
+                    ))
+                } else if err.chain().any(|c| c.is::<serde_json::Error>()) {
+                    // An answer that does not parse is the host's fault, not
+                    // the transport's: reported as it is (`host-error`).
+                    None
+                } else {
+                    Some(failure(HostFailureKind::Exited, err, None))
+                };
+                match transport {
+                    Some(transport) => {
+                        (Err(anyhow::Error::new(transport.clone())), Some(transport))
+                    }
+                    None => (
+                        Err(anyhow!(
+                            "the automation host answered {} unreadably",
+                            call.method
+                        )),
+                        Some(HostTransportError {
+                            kind: HostFailureKind::Exited,
+                            message: "the automation host stopped answering".to_string(),
+                            timeout_secs: None,
+                        }),
+                    ),
+                }
+            }
+            other => (other, None),
+        };
+        let _ = call.reply.send(result);
+        // A transport failure leaves the client unusable: end this host.
+        if let Some(ended) = ended {
+            outcome = Err(ended);
+            break;
+        }
+    }
+    if let Err(e) = client.shutdown() {
+        debug!(error = %e, "Error during Electron shutdown (non-fatal)");
+    }
+    outcome
+}
+
 /// One request to a [`BackfillHostSession`]'s host thread.
 struct HostCall {
     method: &'static str,
@@ -3086,7 +3263,7 @@ pub(crate) struct BackfillHostSession {
     calls: Option<std::sync::mpsc::Sender<HostCall>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Why the host thread ended, when it ended on its own.
-    ended: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    ended: std::sync::Arc<std::sync::Mutex<Option<HostTransportError>>>,
 }
 
 impl BackfillHostSession {
@@ -3105,31 +3282,9 @@ impl BackfillHostSession {
         let ended = std::sync::Arc::new(std::sync::Mutex::new(None));
         let ended_by_thread = ended.clone();
         let thread = std::thread::spawn(move || {
-            let outcome = (|| -> Result<()> {
-                let display_session = crate::display_session::DisplaySession::ensure()?;
-                with_ready_electron_client(&profile_path, &display_session, |client| {
-                    while let Ok(call) = rx.recv() {
-                        let result = client.call_rpc::<serde_json::Value>(
-                            call.method,
-                            call.params,
-                            call.timeout,
-                            &format!("Timed out waiting for {} response", call.method),
-                        );
-                        let failed = result.is_err()
-                            && result.as_ref().err().and_then(automation_rpc_error).is_none();
-                        let _ = call.reply.send(result);
-                        // A transport failure (the host exited, a timeout)
-                        // leaves the client unusable: end this host.
-                        if failed {
-                            anyhow::bail!("the automation host stopped answering");
-                        }
-                    }
-                    Ok(())
-                })
-            })();
-            if let Err(err) = outcome {
+            if let Err(failure) = run_backfill_host(&profile_path, &rx) {
                 if let Ok(mut slot) = ended_by_thread.lock() {
-                    *slot = Some(format!("{err:#}"));
+                    *slot = Some(failure);
                 }
             }
         });
@@ -3159,19 +3314,24 @@ impl BackfillHostSession {
                 })
                 .is_ok()
         });
+        // The host thread ended: the error says why, with its kind.
         let ended = || {
-            self.ended
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone())
-                .unwrap_or_else(|| "the automation host exited".to_string())
+            anyhow::Error::new(
+                self.ended.lock().ok().and_then(|slot| slot.clone()).unwrap_or_else(|| {
+                    HostTransportError {
+                        kind: HostFailureKind::Exited,
+                        message: "the automation host exited".to_string(),
+                        timeout_secs: None,
+                    }
+                }),
+            )
         };
         if !sent {
-            anyhow::bail!("{}", ended());
+            return Err(ended());
         }
         let value = match answer.await {
             Ok(result) => result?,
-            Err(_) => anyhow::bail!("{}", ended()),
+            Err(_) => return Err(ended()),
         };
         serde_json::from_value(value).with_context(|| format!("Failed to parse {method} response"))
     }

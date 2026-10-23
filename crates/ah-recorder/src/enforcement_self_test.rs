@@ -642,15 +642,41 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_sip_protected_shell_is_not_veto_live_and_is_never_run() {
+        // Settled first, so the verdict `prepare` reaches is the same one the
+        // expectation below is derived from (see `settled_injection_verdict`).
+        let zsh = std::ffi::CString::new("/bin/zsh").expect("path");
+        let verdict = crate::agent_shell::settled_injection_verdict(&zsh);
         let dir = tempfile::tempdir().expect("tempdir");
         let test = EnforcementSelfTest::prepare(dir.path().join("state"), "/bin/zsh")
             .expect("prepare the canary");
+        // `/bin/zsh` is an `SF_RESTRICTED` image, so dyld drops the insertion
+        // wherever SIP is enforcing. That is a property of the file and is
+        // asserted as one.
         assert_eq!(
-            test.shell_rejection(),
-            Some(&crate::agent_shell::ShellRejection::InsertionIgnored(
+            exec_image_compat::insertion_verdict(&zsh),
+            exec_image_compat::InsertionVerdict::Ignored(
                 exec_image_compat::InsertionIgnored::SystemIntegrityProtected
-            ))
+            )
         );
+        // Which of the two refusals is reported follows the order the spec
+        // fixes (`specs/Agent-Safety-Prompts.md`, M-S5: "would inserting the
+        // shim kill it" before "would dyld ignore the insertion"), and the
+        // first depends on a decision the kernel makes per macOS version:
+        // whether it runs this `arm64e` image with pointer authentication
+        // enabled. It did not when this test was written; on macOS 26.5.1
+        // with SIP enabled it does, and the shell is refused one step
+        // earlier. Either way it is refused, before the canary runs, for the
+        // reason the image really has; the expectation is derived the same
+        // way `agent_shell`'s system-shell test derives it.
+        let expected = match verdict {
+            exec_image_compat::Verdict::Incompatible(why) => {
+                crate::agent_shell::ShellRejection::WouldBeKilled(why)
+            }
+            _ => crate::agent_shell::ShellRejection::InsertionIgnored(
+                exec_image_compat::InsertionIgnored::SystemIntegrityProtected,
+            ),
+        };
+        assert_eq!(test.shell_rejection(), Some(&expected));
 
         // `run` is handed a command that would succeed loudly if it ran: it
         // must not run at all, which is what the marker file proves.
@@ -669,7 +695,15 @@ mod tests {
         assert!(test.canary().is_file());
         let rejection = outcome.shell_rejection.as_deref().expect("a recorded rejection");
         assert!(rejection.contains("/bin/zsh"), "{rejection}");
-        assert!(rejection.contains("SF_RESTRICTED"), "{rejection}");
+        assert_eq!(rejection, expected.describe(Path::new("/bin/zsh")));
+        if matches!(
+            expected,
+            crate::agent_shell::ShellRejection::InsertionIgnored(_)
+        ) {
+            assert!(rejection.contains("SF_RESTRICTED"), "{rejection}");
+        } else {
+            assert!(rejection.contains("pointer authentication"), "{rejection}");
+        }
         assert!(outcome.reason.contains("was not run"), "{}", outcome.reason);
         // The host's SIP state is recorded beside the verdict, because it is
         // what explains the measurement later — and never what decides it:

@@ -31,6 +31,7 @@ use crate::config::ConfigResult;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::credentials::custody;
+use crate::credentials::sync_policy;
 use crate::credentials::vault_bridge;
 use crate::credentials::vault_unlock;
 use crate::login::session::SessionStore;
@@ -135,6 +136,8 @@ pub async fn run_sync_command(
     // the rest of the bridge report, and make the command fail once the objects
     // that could be sealed have been uploaded.
     let mut skipped_profiles: Vec<String> = Vec::new();
+    // Same for the enrolled hard factors the factor store could not be read for.
+    let mut skipped_factors: Vec<String> = Vec::new();
     if pushes {
         if vault.is_unlocked() {
             let (skip, handed_over) = hand_over_held_logins(
@@ -173,6 +176,23 @@ pub async fn run_sync_command(
                     bridge.skipped.push(reason);
                 }
             }
+            // Enrolled hard factors sync by default (they are what lets another
+            // executor renew the soft credential unattended). A factor-store
+            // failure is unexpected, so it fails the push like a skipped profile.
+            match sync_policy::reconcile_factors_into_vault(
+                &mut vault,
+                credentials_config,
+                passphrase.as_deref(),
+            )
+            .await
+            {
+                Ok(factor_report) => bridge.merge(factor_report),
+                Err(e) => {
+                    let reason = format!("hard factors: {e:#}");
+                    skipped_factors.push(reason.clone());
+                    bridge.skipped.push(reason);
+                }
+            }
         } else {
             bridge.warnings.push(
                 "vault is locked, so credentials added or refreshed since they were last sealed \
@@ -193,39 +213,38 @@ pub async fn run_sync_command(
 
     let report = client.sync_once(&mut vault, direction).await?;
 
+    // Service credentials (static keys) are sealed when they are added and are
+    // read from the vault at launch, so the registry bridge never sees them;
+    // record what the pass did with each so the report accounts for them too.
+    for id in report.pushed.iter().filter(|id| id.starts_with("svc_")) {
+        bridge.note(
+            id.clone(),
+            "static-key",
+            sync_policy::OutcomeStatus::Synced,
+            None,
+        );
+    }
+    for id in report.pulled.iter().filter(|id| id.starts_with("svc_")) {
+        bridge.note(
+            id.clone(),
+            "static-key",
+            sync_policy::OutcomeStatus::Materialized,
+            Some("held in the vault; read at launch".to_string()),
+        );
+    }
+
     if pulls && vault.is_unlocked() {
-        let mut to_materialize = report.pulled.clone();
-        // An unchanged browser-profile object is materialized again only when
-        // its profile is missing on this device; an existing local profile may
-        // hold newer cookies than the vault copy.
-        if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
-            for id in &report.unchanged {
-                if vault_bridge::browser_profile_missing_locally(&mut vault, &profiles_dir, id) {
-                    to_materialize.push(id.clone());
-                }
-            }
-        }
-        let materialized = vault_bridge::materialize_into_registry(
-            &mut vault,
+        let applied = apply_pulled_objects(
+            &client,
             credentials_config,
-            &to_materialize,
+            &mut vault,
+            &report,
             &previous,
             passphrase.as_deref(),
         )
-        .await
-        .context("materialize pulled credentials into the registry")?;
-        bridge.materialized = materialized.materialized;
-        bridge.kept_local = materialized.kept_local;
-        bridge.skipped.extend(materialized.skipped);
-        bridge.warnings.extend(materialized.warnings);
-        bridge.unchanged.extend(materialized.unchanged);
-
-        let handovers =
-            take_handovers(&client, credentials_config, &mut vault, &report.pulled).await?;
-        bridge.materialized.extend(handovers.taken);
-        bridge.skipped.extend(handovers.skipped);
-        bridge.warnings.extend(handovers.warnings);
-        if let Some(error) = handovers.failure {
+        .await?;
+        bridge.merge(applied.bridge);
+        if let Some(error) = applied.failure {
             vault.lock();
             print_report(&report, Some(&bridge), &server, args.json, "sync")?;
             return Err(error);
@@ -234,10 +253,17 @@ pub async fn run_sync_command(
     vault.lock();
 
     print_report(&report, Some(&bridge), &server, args.json, "sync")?;
-    ensure_no_skipped_profiles(&skipped_profiles)
+    ensure_no_skipped_profiles(&skipped_profiles)?;
+    if !skipped_factors.is_empty() {
+        anyhow::bail!(
+            "hard factors were not pushed:\n  {}",
+            skipped_factors.join("\n  ")
+        );
+    }
+    Ok(())
 }
 
-/// The push side of single-holder custody (`specs/Remote-LLM-Proxy.md`
+/// The push side of single-holder custody (`specs/Remote-LLM-Proxy-Held-Login-Custody.md`
 /// § How a login reaches the proxy host, § Sync of held logins), run before
 /// the registry is sealed:
 ///
@@ -353,6 +379,143 @@ struct HandoverReport {
     skipped: Vec<String>,
     warnings: Vec<String>,
     failure: Option<anyhow::Error>,
+}
+
+/// What one [`run_background_pass`] did.
+pub struct BackgroundPassReport {
+    /// The object-level sync outcome (pushed / pulled / conflicts).
+    pub sync: SyncReport,
+    /// What materializing the pulled objects did, when the vault was unlocked.
+    pub bridge: vault_bridge::BridgeReport,
+}
+
+/// One pass of the daemon's background credential sync (Self-Hosted-Fleet G9a):
+/// seal the removals recorded while the vault was locked, sync both ways, and
+/// materialize what was pulled into the registry, exactly as `ah credentials
+/// pull` does ([`apply_pulled_objects`]), including the deletion tombstones
+/// other devices uploaded.
+///
+/// With the vault unlocked, a pass leaves a pulled account launchable with
+/// `ah agent start --account` without anyone running `ah credentials pull`.
+/// With it locked (no passphrase, keystore or passphrase file the daemon can
+/// use without a prompt) the pass only pulls: it installs the opaque ciphertext,
+/// and materialization waits for a pass that can open it.
+///
+/// The registry → vault reconcile of a `push` is deliberately NOT run here:
+/// sealing registry entries is the operator's explicit act (`push`, or the seal
+/// `mint`/`add`/`import` do), and the daemon must not start fanning a login out
+/// that the sync policy or a proxy's custody keeps local.
+pub async fn run_background_pass(
+    client: &VaultSyncClient,
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    passphrase: Option<&str>,
+) -> Result<BackgroundPassReport> {
+    let unlocked = vault.is_unlocked();
+    if unlocked {
+        vault_bridge::apply_pending_removals(vault, credentials_config).await?;
+    }
+    let previous = if unlocked {
+        vault_bridge::snapshot_registry_objects(vault)?
+    } else {
+        Default::default()
+    };
+    // A locked vault only pulls: a push that meets a version conflict has to open
+    // the local object to resolve it, which a locked vault cannot do (the pass
+    // would fail before it pulled anything).
+    let direction = if unlocked {
+        SyncDirection::Both
+    } else {
+        SyncDirection::Pull
+    };
+    let sync = client.sync_once(vault, direction).await?;
+    let mut bridge = vault_bridge::BridgeReport::default();
+    if unlocked {
+        // Re-apply EVERY registry envelope the vault holds, not only the objects
+        // this pass pulled: the sync ledger advances when an object is installed,
+        // before it is materialized, so an object whose materialization failed
+        // once would otherwise never be tried again
+        // (issues/2026-10-20-a-pull-that-fails-to-materialize-...). Materializing
+        // an envelope that already matches the registry is a no-op.
+        let mut to_apply = sync.clone();
+        for id in previous.keys() {
+            if !to_apply.pulled.contains(id) {
+                to_apply.pulled.push(id.clone());
+            }
+        }
+        let applied = apply_pulled_objects(
+            client,
+            credentials_config,
+            vault,
+            &to_apply,
+            &previous,
+            passphrase,
+        )
+        .await?;
+        bridge.merge(applied.bridge);
+        if let Some(error) = applied.failure {
+            return Err(error);
+        }
+    }
+    Ok(BackgroundPassReport { sync, bridge })
+}
+
+/// What [`apply_pulled_objects`] did with the objects a pull installed.
+pub(crate) struct PullApplication {
+    /// The registry / profile / factor outcomes, and the handovers taken.
+    pub bridge: vault_bridge::BridgeReport,
+    /// A failure of the custody step that must end the pass in an error after
+    /// the report is printed; the outcomes above still stand.
+    pub failure: Option<anyhow::Error>,
+}
+
+/// Apply the objects a pull installed to this device: materialize account
+/// logins, managed browser profiles and hard factors, apply deletion
+/// tombstones, and take custody of handover objects addressed here.
+///
+/// The one implementation behind `ah credentials sync|pull` and the daemon's
+/// background sync (Self-Hosted-Fleet G9a), so both leave the registry in the
+/// same state. `vault` must be unlocked (the objects are opened under the UMK)
+/// and `previous` is the pre-pull snapshot of
+/// [`vault_bridge::snapshot_registry_objects`], which tells a local entry that
+/// is unchanged since the last sync from one edited here.
+pub(crate) async fn apply_pulled_objects(
+    client: &VaultSyncClient,
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    report: &SyncReport,
+    previous: &BTreeMap<String, ah_credentials::RegistryVaultPayload>,
+    passphrase: Option<&str>,
+) -> Result<PullApplication> {
+    let mut to_materialize = report.pulled.clone();
+    // An unchanged browser-profile object is materialized again only when its
+    // profile is missing on this device; an existing local profile may hold
+    // newer cookies than the vault copy.
+    if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
+        for id in &report.unchanged {
+            if vault_bridge::browser_profile_missing_locally(vault, &profiles_dir, id) {
+                to_materialize.push(id.clone());
+            }
+        }
+    }
+    let mut bridge = vault_bridge::materialize_into_registry(
+        vault,
+        credentials_config,
+        &to_materialize,
+        previous,
+        passphrase,
+    )
+    .await
+    .context("materialize pulled credentials into the registry")?;
+
+    let handovers = take_handovers(client, credentials_config, vault, &report.pulled).await?;
+    bridge.materialized.extend(handovers.taken);
+    bridge.skipped.extend(handovers.skipped);
+    bridge.warnings.extend(handovers.warnings);
+    Ok(PullApplication {
+        bridge,
+        failure: handovers.failure,
+    })
 }
 
 /// Take custody of every handover object addressed to this device that is
@@ -583,6 +746,27 @@ fn print_report(
                     println!("  {label}: {}", items.join(", "));
                 }
             }
+            if !bridge.outcomes.is_empty() {
+                println!("  per-credential outcomes:");
+                for outcome in &bridge.outcomes {
+                    print!(
+                        "    {:<12} {} [{}]",
+                        status_word(outcome.status),
+                        outcome.label,
+                        outcome.tier
+                    );
+                    if let Some(reason) = &outcome.reason {
+                        print!(" - {reason}");
+                    }
+                    println!();
+                    for dropped in &outcome.dropped {
+                        println!(
+                            "                 dropped {} {}: {}",
+                            dropped.kind, dropped.what, dropped.reason
+                        );
+                    }
+                }
+            }
             for skipped in &bridge.skipped {
                 eprintln!("  skipped {skipped}");
             }
@@ -592,4 +776,19 @@ fn print_report(
         }
     }
     Ok(())
+}
+
+/// The word the text report prints for an outcome (the JSON uses the
+/// kebab-case serde name of the same status).
+fn status_word(status: sync_policy::OutcomeStatus) -> &'static str {
+    use sync_policy::OutcomeStatus::*;
+    match status {
+        Synced => "synced",
+        Unchanged => "unchanged",
+        Materialized => "materialized",
+        KeptLocal => "kept-local",
+        Removed => "removed",
+        Skipped => "skipped",
+        Refused => "REFUSED",
+    }
 }

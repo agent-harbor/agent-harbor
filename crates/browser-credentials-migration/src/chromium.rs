@@ -94,22 +94,51 @@ fn pbkdf2_hmac_sha1_16(password: &[u8], salt: &[u8], iterations: u32) -> Option<
     t[..16].try_into().ok()
 }
 
+/// Environment variable carrying an explicit Chromium Safe Storage password.
+/// When it is set and non-empty it is the *only* source of the Safe Storage
+/// key: the OS keychain is not consulted. That makes a run reproducible on a
+/// machine whose keychain must not be touched (CI, a hermetic test) and gives
+/// an operator a way to supply the password without a keychain prompt.
+pub const SAFE_STORAGE_PASSWORD_ENV: &str = "AH_CHROME_SAFE_STORAGE_PASSWORD";
+
+/// How many times this process resolved the Safe Storage key (see
+/// [`keystore_unlock_count`]).
+static KEYSTORE_UNLOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The number of times this process has resolved the Safe Storage key.
+///
+/// The key is resolved lazily on the first `v10` value and cached for the rest
+/// of the process, so the value is `0` before any such value was decrypted and
+/// `1` afterwards. On macOS the resolution is the Keychain lookup (an unlock can
+/// be an interactive OS prompt) unless [`SAFE_STORAGE_PASSWORD_ENV`] is set, in
+/// which case the key is derived from that password and counted the same way.
+/// The import report exposes it so a run can show the lookup happened once and
+/// not once per profile; two profiles of one installation are tested, several
+/// installations in one run are not.
+pub fn keystore_unlock_count() -> usize {
+    KEYSTORE_UNLOCKS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Return cached macOS Chromium Safe Storage AES-128 keys derived from the user's
 /// login Keychain (`PBKDF2-HMAC-SHA1(password, "saltysalt", 1003, 16)`).
 fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
     static KEYS: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
     KEYS.get_or_init(|| {
+        // Counted inside the one-time initializer: this is the unlock.
+        KEYSTORE_UNLOCKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut keys = Vec::new();
-        if let Ok(env_pw) = std::env::var("AH_CHROME_SAFE_STORAGE_PASSWORD") {
-            let trimmed = env_pw.trim();
-            if !trimmed.is_empty() {
-                if let Some(key) = pbkdf2_hmac_sha1_16(trimmed.as_bytes(), b"saltysalt", 1003) {
-                    keys.push(key);
-                }
+        let env_pw = std::env::var(SAFE_STORAGE_PASSWORD_ENV).unwrap_or_default();
+        let env_pw = env_pw.trim();
+        // Only the macOS branch below consults a keychain; elsewhere the flag is moot.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let explicit_password = !env_pw.is_empty();
+        if explicit_password {
+            if let Some(key) = pbkdf2_hmac_sha1_16(env_pw.as_bytes(), b"saltysalt", 1003) {
+                keys.push(key);
             }
         }
         #[cfg(target_os = "macos")]
-        {
+        if !explicit_password {
             for (account, service) in [
                 ("Chrome", "Chrome Safe Storage"),
                 ("Chromium", "Chromium Safe Storage"),

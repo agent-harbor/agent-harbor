@@ -513,6 +513,57 @@ mod form_browser {
     pub struct FormBrowser {
         client: reqwest::Client,
         state: Mutex<State>,
+        /// The cookie jar of [`FormBrowser::with_cookies`]: `None` for the
+        /// default browser, which keeps no cookies.
+        jar: Option<Mutex<CookieJar>>,
+    }
+
+    /// The cookies a [`FormBrowser::with_cookies`] browser holds, per
+    /// `host:port` (a loopback mock has one origin per port): name and
+    /// value only. Attributes other than `Max-Age=0` (deletion) are
+    /// ignored, which is enough for the loopback mocks it serves.
+    #[derive(Default)]
+    struct CookieJar {
+        by_host: std::collections::HashMap<String, Vec<(String, String)>>,
+    }
+
+    impl CookieJar {
+        fn key(url: &Url) -> String {
+            format!(
+                "{}:{}",
+                url.host_str().unwrap_or_default(),
+                url.port_or_known_default().unwrap_or_default()
+            )
+        }
+
+        /// The `Cookie` header value for `url`, if it has any cookie.
+        fn header_for(&self, url: &Url) -> Option<String> {
+            let cookies = self.by_host.get(&Self::key(url))?;
+            (!cookies.is_empty()).then(|| {
+                cookies.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ")
+            })
+        }
+
+        /// Store the `Set-Cookie` headers of a response from `url`.
+        fn store(&mut self, url: &Url, headers: &reqwest::header::HeaderMap) {
+            let cookies = self.by_host.entry(Self::key(url)).or_default();
+            for value in headers.get_all(reqwest::header::SET_COOKIE) {
+                let Ok(value) = value.to_str() else { continue };
+                let mut parts = value.split(';');
+                let Some((name, val)) = parts.next().and_then(|p| p.trim().split_once('=')) else {
+                    continue;
+                };
+                let deleted = parts.any(|attr| {
+                    attr.trim()
+                        .split_once('=')
+                        .is_some_and(|(k, v)| k.eq_ignore_ascii_case("max-age") && v.trim() == "0")
+                });
+                cookies.retain(|(n, _)| n != name);
+                if !deleted {
+                    cookies.push((name.to_string(), val.to_string()));
+                }
+            }
+        }
     }
 
     /// A loaded page: its URL, markup and tree.
@@ -570,7 +621,83 @@ mod form_browser {
             Ok(Self {
                 client,
                 state: Mutex::new(State::default()),
+                jar: None,
             })
+        }
+
+        /// A browser that keeps cookies, like a real browser profile: it
+        /// stores the `Set-Cookie` of every response (redirect hops
+        /// included, so it follows redirects itself, loopback only) and
+        /// sends them back to the same `host:port`. The sign-in mock that
+        /// tells browser contexts apart by a cookie needs it (the Claude
+        /// email-login driver's); the web-mail mocks do not.
+        pub fn with_cookies() -> Result<Self, BrowserError> {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| BrowserError::Navigation(e.to_string()))?;
+            Ok(Self {
+                client,
+                state: Mutex::new(State::default()),
+                jar: Some(Mutex::new(CookieJar::default())),
+            })
+        }
+
+        /// Send `request`: directly, or through the cookie jar, following
+        /// redirects by hand (at most 10, loopback only; a 301, 302 or 303
+        /// becomes a GET as browsers make it,
+        /// <https://fetch.spec.whatwg.org/#http-redirect-fetch>).
+        async fn send(
+            &self,
+            request: reqwest::RequestBuilder,
+        ) -> Result<reqwest::Response, BrowserError> {
+            let Some(jar) = &self.jar else {
+                return request.send().await.map_err(|e| BrowserError::Navigation(e.to_string()));
+            };
+            let lock = || jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut request =
+                request.build().map_err(|e| BrowserError::Navigation(e.to_string()))?;
+            for _ in 0..=10 {
+                let url = request.url().clone();
+                let cookies = lock().header_for(&url);
+                if let Some(value) =
+                    cookies.and_then(|c| reqwest::header::HeaderValue::from_str(&c).ok())
+                {
+                    request.headers_mut().insert(reqwest::header::COOKIE, value);
+                }
+                let response = self
+                    .client
+                    .execute(request)
+                    .await
+                    .map_err(|e| BrowserError::Navigation(e.to_string()))?;
+                lock().store(&url, response.headers());
+                let status = response.status();
+                if !status.is_redirection() {
+                    return Ok(response);
+                }
+                if !matches!(status.as_u16(), 301..=303) {
+                    return Err(BrowserError::Navigation(format!(
+                        "{url} answered {}, which this browser does not follow",
+                        status.as_u16()
+                    )));
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        BrowserError::Navigation(format!("{url} redirected without a Location"))
+                    })?;
+                let next =
+                    url.join(location).map_err(|e| BrowserError::Navigation(e.to_string()))?;
+                let next = checked_url(next.as_str())?;
+                request = self
+                    .client
+                    .get(next)
+                    .build()
+                    .map_err(|e| BrowserError::Navigation(e.to_string()))?;
+            }
+            Err(BrowserError::Navigation("too many redirects".to_string()))
         }
 
         fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -588,8 +715,7 @@ mod form_browser {
             &self,
             request: reqwest::RequestBuilder,
         ) -> Result<PageSnapshot, BrowserError> {
-            let response =
-                request.send().await.map_err(|e| BrowserError::Navigation(e.to_string()))?;
+            let response = self.send(request).await?;
             let url = response.url().to_string();
             checked_url(&url)?;
             let status = response.status();

@@ -67,7 +67,17 @@ const CODEX_NO_DAEMON_FLAG: &str = "--no-daemon";
 /// prints clap's usage text (about 0.1 s for Codex 0.159.2), so this bound
 /// only matters for a wedged binary. A timeout is not cached, so a binary that
 /// hangs costs this much on every launch; keep it short.
-const CODEX_HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Unit tests probe `#!/bin/sh` stand-ins while the rest of the suite is
+/// spawning hundreds of processes; on a loaded macOS host a probe has taken
+/// longer than five seconds, and a timed-out probe answers "unsupported",
+/// which the tests (correctly) read as the wrong decision. No test exercises
+/// the timeout itself, so under `cfg(test)` the bound is only a hang guard.
+const CODEX_HELP_PROBE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(120)
+} else {
+    Duration::from_secs(5)
+};
 
 /// Whether `help` (the output of `codex --help`) lists `flag` as an option.
 ///
@@ -579,6 +589,15 @@ fn explicit_codex_home() -> Option<PathBuf> {
         .filter(|path| !path.as_os_str().is_empty())
 }
 
+/// The `CODEX_HOME` a host-home launch runs with: one named in the launch's
+/// own environment (`ah agent start` names the projection home of a selected
+/// stored account there), else the caller's explicit one, else
+/// `<home>/.codex`.
+fn host_launch_codex_home(config: &AgentLaunchConfig) -> PathBuf {
+    crate::resumed_session::child_env(config, "CODEX_HOME")
+        .unwrap_or_else(|| config.home_dir.join(".codex"))
+}
+
 async fn copy_from_explicit_codex_home(
     source_codex_home: &Path,
     destination_codex_home: &Path,
@@ -822,7 +841,7 @@ pub async fn launch_has_native_credential(config: &AgentLaunchConfig) -> bool {
             codex_homes.extend(ah_core::resolve_real_user_home().map(|home| home.join(".codex")));
         }
     } else if config.api_server.is_none() && CodexAgent::inherited_api_server().is_none() {
-        codex_homes.push(explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex")));
+        codex_homes.push(host_launch_codex_home(config));
     }
     for codex_home in codex_homes {
         if auth_json_holds_usable_credential(&codex_home.join("auth.json")).await {
@@ -1768,7 +1787,7 @@ impl AgentExecutor for CodexAgent {
         } else if api_server.is_some() {
             host_home_custom_api_codex_home(&config.home_dir)?
         } else {
-            explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex"))
+            host_launch_codex_home(&config)
         };
 
         // A resumed launch continues the thread its fork seeded: carry the

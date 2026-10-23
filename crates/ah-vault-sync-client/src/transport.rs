@@ -16,7 +16,10 @@ use reqwest::{Client, StatusCode};
 use url::Url;
 
 use crate::error::{Result, SyncError};
-use crate::wire::{GetObjectResponse, ListObjectsResponse, PutObjectRequest, PutObjectResponse};
+use crate::wire::{
+    EnrollmentEntry, GetObjectResponse, ListEnrollmentsResponse, ListObjectsResponse,
+    PutObjectRequest, PutObjectResponse,
+};
 
 const REDACTED_RESPONSE_BODY: &str = "response body redacted";
 
@@ -164,6 +167,104 @@ impl VaultSyncTransport {
             return Err(server_error(status, resp).await);
         }
         Ok(resp.json::<ListObjectsResponse>().await?)
+    }
+
+    fn enrollment_url(&self, request_id: Option<&str>, grant: bool) -> Result<Url> {
+        let path = match request_id {
+            None => "/api/v1/vault/enrollments".to_string(),
+            Some(id) => {
+                // The id becomes a URL path segment: only the alphanumeric
+                // device ids `ah-vault` generates are accepted.
+                if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    return Err(SyncError::Malformed(format!(
+                        "enrollment request id {id:?} is invalid"
+                    )));
+                }
+                if grant {
+                    format!("/api/v1/vault/enrollments/{id}/grant")
+                } else {
+                    format!("/api/v1/vault/enrollments/{id}")
+                }
+            }
+        };
+        Ok(self.base_url.join(&path)?)
+    }
+
+    /// `POST /api/v1/vault/enrollments` — post a joining device's enrollment
+    /// request (Self-Hosted-Fleet M7, G2). The relay stores it verbatim.
+    pub async fn post_enrollment_request(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<EnrollmentEntry> {
+        let url = self.enrollment_url(None, false)?;
+        let resp = self
+            .authed(self.http.post(url))
+            .json(&serde_json::json!({ "request": request }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(server_error(status, resp).await);
+        }
+        Ok(resp.json::<EnrollmentEntry>().await?)
+    }
+
+    /// `GET /api/v1/vault/enrollments` — the pending requests an enrolled
+    /// device may approve.
+    pub async fn list_enrollment_requests(&self) -> Result<Vec<EnrollmentEntry>> {
+        let url = self.enrollment_url(None, false)?;
+        let resp = self.authed(self.http.get(url)).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(server_error(status, resp).await);
+        }
+        Ok(resp.json::<ListEnrollmentsResponse>().await?.requests)
+    }
+
+    /// `GET /api/v1/vault/enrollments/{id}` — the request and, once approved,
+    /// its grant. A 404 (never posted, expired or removed) yields `Ok(None)`.
+    pub async fn get_enrollment(&self, request_id: &str) -> Result<Option<EnrollmentEntry>> {
+        let url = self.enrollment_url(Some(request_id), false)?;
+        let resp = self.authed(self.http.get(url)).send().await?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(server_error(status, resp).await);
+        }
+        Ok(Some(resp.json::<EnrollmentEntry>().await?))
+    }
+
+    /// `PUT /api/v1/vault/enrollments/{id}/grant` — post the approver's grant.
+    pub async fn put_enrollment_grant(
+        &self,
+        request_id: &str,
+        grant: &serde_json::Value,
+    ) -> Result<()> {
+        let url = self.enrollment_url(Some(request_id), true)?;
+        let resp = self
+            .authed(self.http.put(url))
+            .json(&serde_json::json!({ "grant": grant }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(server_error(status, resp).await);
+        }
+        Ok(())
+    }
+
+    /// `DELETE /api/v1/vault/enrollments/{id}` — remove an entry (idempotent).
+    pub async fn delete_enrollment(&self, request_id: &str) -> Result<()> {
+        let url = self.enrollment_url(Some(request_id), false)?;
+        let resp = self.authed(self.http.delete(url)).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(server_error(status, resp).await);
+        }
+        Ok(())
     }
 
     /// The configured base URL (used by the SSE subscriber).

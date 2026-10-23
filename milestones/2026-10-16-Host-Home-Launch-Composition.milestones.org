@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start HL5 (host-home credential projection; HL4 landed default capture). HL7 and HL8 can run in parallel.
+  :next_steps: Start HL6 (agy, opencode and amp carriers; HL5 left notes there). HL7 and HL8 can run in parallel.
   :last_updated: 2026-10-21
-  :current_milestone: HL5
-  :executive_summary: HL1-HL4 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, recordings report request capture only when it ran, and capture is on by default with the helpers shipped in the package. 3 of 9 gaps (G6, G8, G9) remain.
+  :current_milestone: HL6
+  :executive_summary: HL1-HL5 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, recordings report request capture only when it ran, capture is on by default with the helpers shipped in the package, and claude, codex and grok launch with the host HOME either with their own login (no account picker) or with a projected `--account` that never touches the HOME. 2 of 9 gaps (G8, G9) remain, plus G6 for agy, opencode and amp (HL6).
   :END:
 
 * Introduction
@@ -577,102 +577,255 @@
 
 ** HL5: Managed-credential projection with the host HOME (claude, codex, grok)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL4
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Specify, in specs/Credentials-Management.md, how =--account= combines
-      with =--home-isolation host=. The credential travels only in the agent's
-      environment, or in an AH-owned config directory that holds only the auth
-      file. Nothing is written under the real HOME. Token refreshes made by the
-      agent are re-imported into the registry, as for managed homes.
-    - [ ] Replace the bail at =start.rs:9097-9104= with that projection for
-      claude (setup-token and OAuth), codex (API key and ChatGPT auth through a
-      =CODEX_HOME= holding only =auth.json=) and grok (=XAI_API_KEY= or
-      =GROK_HOME=).
-    - [ ] Projected credentials take precedence over ambient host credentials,
-      and they reach the provider through the capture proxy.
-    - [ ] With =--home-isolation host= and no =--account=, ah does not stop at
-      the interactive "Select account (1-N)" picker. claude, codex and grok
-      launch with the agent's own host login, as they would without Agent
-      Harbor.
+    - [X] Specified in specs/Credentials-Management.md §"Stored accounts with
+      the host HOME" how =--account= combines with =--home-isolation host=. The
+      credential travels only in the agent's environment, or in an AH-owned
+      config directory that holds only the auth file. Nothing is written under
+      the real HOME. Token refreshes made by the agent are re-imported into the
+      registry, as for managed homes. Without =--account=, an active stored
+      account is chosen by the selection policy and projected, never by a
+      prompt, and only an agent with no active account keeps its host login.
+      specs/CLI/direct-launchers.md's =--account= entry points there.
+    - [X] Replaced the host-home bail with that projection for claude
+      (setup-token and OAuth), codex (API key and ChatGPT auth through a
+      =CODEX_HOME= holding only =auth.json=) and grok (=GROK_HOME= holding the
+      account's =auth.json=, plus =XAI_API_KEY= for an API key).
+    - [X] Projected credentials take precedence over ambient host credentials,
+      and they reach the provider through the capture proxy, which is on by
+      default.
+    - [X] With =--home-isolation host= and no =--account=, ah never stops at
+      the interactive "Select account (1-N)" picker, whatever its stdin is.
+      Operator decision (2026-10-22): agents are to run on vault-managed
+      credentials, so when the registry has active accounts for claude, codex
+      or grok, one is chosen without a prompt by the Multi-Account Selection
+      Policy (session affinity / re-bound account, task hint, configured
+      default, then =auto= unless another strategy is configured, all within
+      the repository LLM policy) and projected exactly like an explicit
+      =--account=. Only an agent with no active registry account keeps its own
+      host login, which in practice means codex and grok while their logins
+      stay per host.
 
 *** Verification
     - test_name: e2e_host_home_in_place_launch_projects_credential_and_records
-      description: To be written in the new file crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs. `ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <test account>` runs from a temporary git repository with a temporary HOME and AH_HOME, a stored test account carrying a marker token, and a stand-in claude (`AH_CLAUDE_BINARY`) that sends one `/v1/messages` request through default request capture (no opt-in variable; routed with the existing `AH_REQUEST_CAPTURE_ROUTES` / `AH_REQUEST_CAPTURE_ORIGINS` overrides to the `start_upstream_https` / `start_backend_http` fixtures). Asserts that the agent ran in the current directory, the backend saw the account's marker token, nothing was written under the temporary HOME's agent directories, and the AHR at `AH_RECORD_OUT_FILE` has a full monitoring capability and one `LlmRequest`.
-      status: pending
-      negative_control: The same launch without `--account` must not carry the marker token.
-      falsifying_mutation: Restoring the host-home bail must fail the test at launch.
-    - test_name: host_home_account_projection_never_writes_real_home
-      description: For claude, codex and grok, a host-home `--account` launch leaves the temporary HOME's native credential paths byte-identical.
-      file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
-    - test_name: host_home_projected_credential_wins_over_ambient_env
-      description: An ambient provider key in the caller environment does not displace the selected account.
-      file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
-    - test_name: host_home_launch_without_account_never_prompts_for_account
-      description: With two active stored accounts for the agent, a temporary HOME holding the agent's own (fake) login, and no `--account`, `ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host` against `fake_agent_cli` runs the stand-in within the timeout for claude, codex and grok, with no keystroke written to stdin and no human terminal. Its combined output never contains "Select account", and the stand-in sees the host login, not a stored account's credential. Run once with stdin on a pseudo-terminal the test allocates and once with stdin not a terminal.
+      description: `ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <test account>` runs from a temporary git repository with a temporary HOME and AH_HOME, a stored test account carrying a marker token, an exported `ANTHROPIC_API_KEY`, and a stand-in claude (`AH_CLAUDE_BINARY`) that sends one `/v1/messages` request with the credential it was given through default request capture (no opt-in variable; `AH_REQUEST_CAPTURE_ROUTES` / `AH_REQUEST_CAPTURE_ORIGINS` route it to the `start_backend_http` fixture). Asserts that the agent ran in the current directory, the backend saw the account's marker token and not the exported key, nothing under the temporary HOME's agent directories changed, the projection directory is gone after the session, and the AHR at `AH_RECORD_OUT_FILE` has full monitoring (request capture, full event fusion) and one `LlmRequest`.
       file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
-      status: pending
-      falsifying_mutation: Letting `resolve_credentials` run implicit stored-account resolution for a host-home launch again (today's behaviour) shows the picker on the pseudo-terminal run, which then blocks until the timeout and fails.
+      status: passing 2026-10-21 (with its negative control); fails with the host-home bail restored ("the launch succeeds": ah exits non-zero at launch)
+      negative_control: The same launch without `--account` and with no stored account carries no marker token; the backend sees the exported key instead. Passes in the same test.
+      falsifying_mutation: Restoring the host-home bail fails the test at launch.
+    - test_name: host_home_account_projection_never_writes_real_home
+      description: For claude (OAuth and setup token), codex (ChatGPT and API key) and grok (API key), a host-home `--account` launch, through the real resolution, `build_agent_config` and the agent's adapter, carries the account through its carrier, keeps the projection home 0700 and its credential 0600, leaves the temporary HOME's native agent paths byte-identical (the transient `agent-harbor-prompts` stdin file excepted), and the projection home is gone after release.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      status: passing 2026-10-21; fails with the host-home bail restored (config build refuses the first case)
+    - test_name: host_home_projected_credential_wins_over_ambient_env
+      description: With every credential spelling of the three agents exported in the caller's environment, each case's carrier holds the selected account and no ambient value reaches the agent.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      status: passing 2026-10-21; fails with the Claude adapter's projection precedence reverted (`ANTHROPIC_AUTH_TOKEN` is not the account's)
+    - test_name: host_home_launch_without_account_never_prompts_for_account
+      description: The operator repro. With two active stored accounts for the agent, the agent's own (fake) login and the managed home's stored Claude setup token in the temporary HOME, and no `--account`, `ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host` runs with stdin on a pseudo-terminal the test allocates (answering only cursor-position queries; no keystroke is written), for claude, codex and grok. It never shows "Select account", finishes on its own, and the agent gets an auto-selected stored account through its carrier (Claude's stand-in sends it through default capture and the backend sees that account's marker token; codex and grok get the stored key and a `CODEX_HOME` / `GROK_HOME` in the projection directory), never the managed setup token; the projection directory is gone afterwards.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-22 (claude, codex, grok); fails with the prompt restored for host-home launches (interactive resolution, `default` strategy): the pseudo-terminal claude run is still running at the 90 s timeout
+      falsifying_mutation: Restoring the prompt for host-home launches (interactive resolution with the `default` strategy) stops the pseudo-terminal run at the picker until the timeout.
+    - test_name: host_home_non_tty_launch_with_several_accounts_auto_selects_without_prompting
+      description: The same matrix with stdin not a terminal: the agent starts with an auto-selected stored account and no prompt text appears on its output.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-22; fails with host-home launches falling back to the host login instead of selecting (the agent's bearer is not a stored account's)
+    - test_name: host_home_launch_without_stored_accounts_keeps_the_host_login
+      description: With no stored account for the agent, on a pseudo-terminal and without one, the launch never prompts and the agent keeps its host login: no stored credential and no managed setup token reach its environment or (Claude) the provider, and nothing points it into `AH_HOME`.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-22; fails with the managed home's setup token given to host-home Claude launches again (`CLAUDE_CODE_OAUTH_TOKEN` carries it)
+    - test_name: host_home_launch_without_account_auto_selects_and_honours_the_rebound_account
+      description: An interactive host-home claude launch with two active accounts and no `--account` resolves an account without prompting and projects it; with a continuation's re-bound account (session affinity), that account is chosen every time and its setup token reaches the agent.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      status: passing 2026-10-22; fails with the re-bound account ignored for host-home launches (the policy's choice wins)
+    - test_name: host_home_auto_selection_skips_accounts_that_need_a_passphrase
+      description: Safety check for auto-selection. With only an encrypted Claude account, a host-home launch without `--account` keeps the host login instead of failing on "Passphrase required"; with an encrypted and a usable account it picks the usable one every time; an explicit `--account` still names the encrypted one.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      status: passing 2026-10-22
+    - test_name: host_home_projection_reimports_refreshes_and_reclaims_abandoned_homes
+      description: A refresh written into the projected `CODEX_HOME` is re-imported when the session ends; a second live launch keeps the shared projection home (and the refresh is still re-imported); once that launcher has died, the next host-home launch re-imports and removes the home.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      status: passing 2026-10-21; fails with the re-import removed from the release (the registry keeps the stale token)
 
 *** Implementation Details
-    Run: =just test-rust-package ah-command-trace-e2e-tests e2e_host_home_in_place_launch_projects_credential_and_records=
-    (it needs =ah=, =llm-api-proxy= and the command-trace shim from
-    =target/debug=; after one full run,
-    =just test-rust-package-focused ah-command-trace-e2e-tests e2e_host_home= is
-    enough), and =just test-rust-package-focused ah-cli host_home_=.
+    Run: =just test-rust-package ah-command-trace-e2e-tests host_home_=
+    (it needs =ah=, =llm-api-proxy=, the command-trace shim and
+    =fake_agent_cli= from =target/debug=; after one full run, rebuild =ah=
+    and use =just test-rust-package-focused ah-command-trace-e2e-tests host_home_=),
+    and =just test-rust-package-focused ah-cli host_home_=.
 
-    Test fixtures to reuse:
-    - Account storage: =store_claude_account= in
-      =tests/e2e-tests/review-harness/src/review_run.rs:97-131= or
-      =ah_credentials_tests::TestCredentialsFixture=.
-    - Hermetic credential environment: =review_run.rs:271-320=.
-    - Fixtures and AHR helpers in
-      =crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs=:
-      =start_upstream_https=, =start_backend_http=, =session_events_from_ahr=,
-      =monitoring_capabilities= and =llm_request_events=.
+    - Account picker and implicit selection: for a host-home launch without
+      =--account=, =AgentStartArgs::resolve_credentials= runs =resolve_account=
+      with =allow_interactive= off, so =prompt_account_selection= is never
+      reached whatever stdin is, and replaces the prompting =default= strategy
+      with =auto= (a configured rotation strategy is kept). The re-bound
+      account, task hint, configured default and repository LLM policy apply
+      as for any launch; with no permitted account the policy refusal stands.
+      The account it returns is projected like an explicit =--account=; an
+      unreadable implicit registry credential falls back to the host login, and
+      implicit candidates skip encrypted accounts (=has_launch_readable_credential_file=
+      in =account_resolution.rs=): a launch reads the registry without a
+      passphrase, so picking one would turn a launch that ran on the host
+      login into a failure (HL10's finding). Accounts known only to the
+      daemon's background sync are not registry accounts and never candidates.
+      This also applies to isolated launches, which fail the same way. An
+      agent without a host-home carrier (=host_home_projection::has_host_home_carrier=)
+      and a sandboxed launch skip resolution and keep the host login (refused
+      under a restricting policy, as an unreadable registry is). The old
+      "ignoring implicit stored credential account" branch is gone. The Claude
+      adapter no longer gives a host-home launch the managed home's stored
+      =claude setup-token= (=stored_claude_setup_token=), which would have
+      displaced the host login.
+    - Projection: =crates/ah-cli/src/agent/start_host_home_projection.rs=
+      (=host_home_projection=, a child module of =start.rs=).
+      =AgentStartArgs::project_host_home_account= replaces the bail; it refuses
+      agents other than claude, codex and grok (HL6) and sandboxed launches
+      with a typed message. The account is projected by the existing
+      =copy_registry_credentials= into
+      =$AH_HOME/host-home-credentials/<agent>-<account key>/=, laid out like a
+      managed home (credential file, projection marker), directories 0700 and
+      files 0600. Concurrent launches of one account share the directory; each
+      registers its PID under =.agent-harbor/sessions/= while holding a lock
+      on the root (=fs2=).
+    - Carriers (=apply_projected_account_env=, now shared with managed homes,
+      and =apply_host_home_config_dirs=): claude setup token as
+      =CLAUDE_CODE_OAUTH_TOKEN=, claude OAuth as =AH_CLAUDE_CREDENTIALS_JSON_FILE=
+      → =ANTHROPIC_AUTH_TOKEN= (refreshed by the launch preflight if expired);
+      codex as =CODEX_HOME= = the projection's =.codex= (only =auth.json=),
+      an API key also as the configured key, except for a launch with its own
+      endpoint (=--llm-api=, =--llm-api-proxy-url=), which keeps the adapter's
+      API-key home; grok as =GROK_HOME= = the projection's =.grok= and, for a
+      key, =XAI_API_KEY=. The Codex adapter's host branch and
+      =launch_has_native_credential= read =CODEX_HOME= from the launch
+      environment, so HL3's capture keeps a projected login as native auth.
+      The Grok adapter prepares the =GROK_HOME= the launch environment names
+      instead of =~/.grok=.
+    - Precedence: the other spellings of the agent's credential are blanked in
+      the launch environment (=ANTHROPIC_API_KEY=, =ANTHROPIC_AUTH_TOKEN=,
+      =ANTHROPIC_API_KEY_FILE=; =OPENAI_API_KEY=, =CODEX_API_KEY=,
+      =OPENAI_API_KEY_FILE= for a ChatGPT login; =XAI_API_KEY=,
+      =GROK_CODE_XAI_API_KEY=). The Claude adapter uses a projection named in
+      the launch's own environment even when an ambient credential is
+      exported, and removes the other spellings from the command; this also
+      applies to an isolated =--account= launch, where the account is tier 1
+      by the spec too. The Grok adapter treats a key the launch environment
+      sets blank as unset rather than falling back to the process value.
+    - Re-import and clean-up: the launch reads the account through the
+      projection home (=read_stored_account_credentials_for_launch= consults
+      it in host mode), so a fresher copy written by a concurrent launch or by
+      the preflight is re-imported by the managed-home rules
+      (=should_prefer_agent_home_credentials=). A launch holding a projection
+      never takes the raw =exec= path, even with capture off; after the agent
+      exits, =run_prepared_command_and_exit= (and the desktop spawn path)
+      re-imports, unregisters and deletes the directory when no live launch
+      remains. Every host-home launch first reclaims directories whose
+      launchers are gone (PID positively dead), re-importing them before
+      deleting. The root and the credential store are pinned per process when
+      the projection is made, because =scrub_internal_env_vars= removes
+      =AH_HOME= from the launcher's own environment before the agent exits
+      (found by the e2e test: the directory was left behind).
+    - Shared e2e fixtures moved from =transparent_capture_ahr.rs= to
+      =crates/ah-command-trace-e2e-tests/tests/support/capture_ahr.rs=, used by
+      both test binaries.
+    - No new flag, subcommand or environment variable. =ah gemini= is
+      unchanged (a host-home gemini =--account= is still refused, now by the
+      HL6 refusal).
+    - Package suites (2026-10-21/22, =just test-rust-package <crate>=
+      in the dev shell): ah-credentials 332/335, ah-agents 1556/1558,
+      ah-command-trace-e2e-tests 75/75, launcher-commands-e2e 34/39,
+      review-harness 13/18, ah-tui 2106/2119, ah-cli 4467/4528. Every failure
+      is classified:
+      - ah-cli: =direct_acp_socket_launch_prepares_grok_env_and_preserves_config_env=
+        was an HL5 regression (the Grok adapter prepared a stale launch
+        =GROK_HOME= in an isolated launch). Fixed: only a host-home launch
+        prepares the =GROK_HOME= its environment names. It passes now. The
+        other 60 were re-run as one filterset on an unmodified worktree of
+        =99bc7826a6= (the HL5 base at that time): 59 fail there too (SSH
+        remote-agent matrix, live anti-halting, ZFS =branch_exec=,
+        AgentHarborFS interpose, launched sub-session notifications, review
+        detach, single-user executor, milestone lint, VM recipe and others,
+        as in HL4). The 60th, =remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs=,
+        passed there and passes on the HL5 tree when run alone: flaky under
+        suite load, in a family that fails on the baseline.
+      - ah-agents: the two known =sandbox_integration= tests (an earlier run on
+        =232a1280b5= also had the known live anti-halting test).
+      - ah-credentials (no HL5 change; it depends on no crate HL5 changed):
+        =test_config_precedence_repo_over_user= and
+        =test_config_precedence_user_over_system= fail on the baseline too;
+        =test_credentials_config_extraction_from_merged_config= failed only in
+        the full-suite run and passes when the three run alone, on both trees.
+      - launcher-commands-e2e: the five known =launcher_empty_start= tests.
+      - review-harness: five =review_gate_cells= tests ("could not freeze the
+        session's Git diff"), which fail identically on the baseline worktree.
+      - ah-tui: the known arena-opponent, default-label, ds030, model
+        viewmodel, PRD mouse and cursor/goose/gutter snapshot-indicator tests.
+      After the rebase onto =86c82f780d= (upstream touched =claude.rs=,
+      =start.rs=, =start_tests.rs= and the spec): ah-cli =agent::start::=
+      281/281, ah-agents =claude::= 68/68, =grok::= 37/37, =codex::= 105/105,
+      and the HL5 e2e tests 2/2.
+      After the operator's stored-account-else-host-login rule (2026-10-22),
+      re-run on =edc80d03bd= (rebased onto =52e88d76f5=; upstream touched
+      =codex.rs=, =start.rs= and the spec): HL5 e2e 4/4, ah-agents =codex::=
+      106/106, ah-cli 4525/4711 in the package suite. Of the 186 ah-cli
+      failures, 128 are =SIGABRT= stack overflows in 124 tests that parse the
+      CLI (=cli_tests=, =agent_enroll_*=, =agent_followers_*=,
+      =standalone_binary_parity_test=, =agent_branch_cli= and others;
+      "thread ... has overflowed its stack" in =Cli::try_parse_from=). All 124
+      fail the same way on an unmodified worktree of =52e88d76f5=, so they
+      come from upstream, not HL5 (HL5 adds no CLI argument). Of the other 58,
+      55 are the classified set above. The remaining three
+      (=t_ah_rest_direct_launch_isolation=,
+      =w6g_member_create_exec_static_workspace_commits=,
+      =test_cli_renews_oss_session_with_refresh_token=) passed on the baseline
+      and pass on the HL5 tree when run alone: flaky under suite load. The
+      encrypted-account safety check was added after that run; its test and
+      the =account_resolution::= unit tests pass (18/18 with the =host_home_=
+      tests). Clippy (=-D warnings=, all targets) on ah-cli, ah-agents and
+      ah-command-trace-e2e-tests, rustfmt and prek are clean.
+    - Found on the way: the Grok host-home config write of
+      issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org
+      (item 1) was re-measured and now also happens without =--llm-api=; the
+      issue is updated. HL5 removes it for =--account= launches only.
 
     Account picker (found 2026-10-19). The prompt is
     =prompt_account_selection= in =crates/ah-cli/src/agent/account_resolution.rs=,
-    reached from =resolve_account=. =AgentStartArgs::resolve_credentials= in
-    =start.rs= calls =resolve_account= for every launch without =--llm-api=,
-    before =build_agent_config= looks at the home mode. With no =--account=,
-    at least two active stored accounts for the agent, an interactive launch
-    (no =--non-interactive=), stdin on a terminal and the default selection
-    strategy, it prompts. The answer is then discarded: the host branch of
-    =build_agent_config= logs "--home-isolation host ignoring implicit stored
-    credential account" and launches with =copy_credentials(false)=. The
-    picker therefore blocks a host-home launch for a choice that has no
-    effect. Because it is gated on stdin being a terminal, the verification
-    test needs a pseudo-terminal to see it; a run with piped stdin alone
-    would pass with or without the fix.
+    reached from =resolve_account=. Before HL5, =AgentStartArgs::resolve_credentials=
+    called =resolve_account= for every launch without =--llm-api=, before
+    =build_agent_config= looked at the home mode, and the host branch then
+    discarded the answer. Because the picker is gated on stdin being a
+    terminal, the verification test needs a pseudo-terminal to see it.
 
-    Operator repros against the pinned ah 0.6.12-dev:
+    Operator repros against the pinned ah 0.6.12-dev, both fixed:
     - (a) =ah claude --no-sandbox --working-copy in-place --fs-snapshots
-      disable --home-isolation host= without =--account= stops at the
-      "Select account (1-N)" picker instead of using the host's own claude
-      login.
-    - (b) The same launch with =--account <name>= refuses, because Agent
-      Harbor would have to materialize the stored credentials in the real
-      HOME. That is the bail the second deliverable replaces.
+      disable --home-isolation host= without =--account= stopped at the
+      "Select account (1-N)" picker. The real case was
+      =ai --ah-lite claude -p "..." </dev/null= on a host with 20 Claude
+      accounts: the wrapper gives =ah= a pseudo-terminal, so the stdin check
+      did not suppress the picker, and the launch waited until a 300 s
+      timeout. It now auto-selects one of the accounts.
+    - (b) The same launch with =--account <name>= refused, because Agent
+      Harbor would have had to materialize the stored credentials in the real
+      HOME.
 
-    Verification of the dotfiles FC5 milestone (=ai --ah-lite=) waits on HL5
-    and HL6.
+    Verification of the dotfiles FC5 milestone (=ai --ah-lite=) waits on HL6
+    for agy, opencode and amp; claude, codex and grok are usable from a real
+    host now.
 
 *** Key Source Files
-    - crates/ah-cli/src/agent/start.rs - =build_agent_config= host branch and =copy_registry_credentials=.
-    - crates/ah-cli/src/agent/account_resolution.rs - =resolve_account= and the =prompt_account_selection= picker.
-    - crates/ah-agents/src/claude.rs - Projected credential file and OAuth environment.
-    - crates/ah-agents/src/codex.rs - =CODEX_HOME= handling.
-    - crates/ah-agents/src/grok.rs - Credential environment.
-    - specs/Credentials-Management.md - Host-home projection rules.
+    - crates/ah-cli/src/agent/start_host_home_projection.rs - Projection home, registration, release, reclaim, re-import.
+    - crates/ah-cli/src/agent/start.rs - =resolve_credentials= host skip, =project_host_home_account=, =apply_projected_account_env=, exec/spawn decision.
+    - crates/ah-agents/src/claude.rs - Projection precedence; no managed setup token in host mode.
+    - crates/ah-agents/src/codex.rs - =CODEX_HOME= from the launch environment in host mode.
+    - crates/ah-agents/src/grok.rs - =GROK_HOME= from the launch environment; blank means unset.
+    - specs/Credentials-Management.md - §"Stored accounts with the host HOME".
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - None.
 
 ** HL6: Credential projection for agy, opencode and amp
    :PROPERTIES:
@@ -690,9 +843,13 @@
       leaves the host HOME untouched, fail with a typed error that names the
       agent and the reason. Never write into the host HOME.
     - [ ] With =--home-isolation host= and no =--account=, agy, opencode and
-      amp also skip the "Select account (1-N)" picker and launch with their
-      own host login (HL5's =host_home_launch_without_account_never_prompts_for_account=,
-      extended to these three agents).
+      amp follow HL5's rule: never the "Select account (1-N)" picker; an
+      active registry account chosen by the selection policy and projected
+      when the agent has a carrier; the host login only when it has no active
+      account (or no carrier). HL5's =host_home_launch_without_account_never_prompts_for_account=,
+      =host_home_non_tty_launch_with_several_accounts_auto_selects_without_prompting=
+      and =host_home_launch_without_stored_accounts_keeps_the_host_login=,
+      extended to these three agents.
 
 *** Verification
     - test_name: host_home_account_projection_covers_agy_opencode_amp
@@ -702,6 +859,42 @@
 
 *** Implementation Details
     Run: =just test-rust-package-focused ah-cli host_home_account_projection_covers_agy_opencode_amp=.
+
+    What HL5 left in place for HL6 (2026-10-21):
+    - The host-home projection is =host_home_projection= in
+      =crates/ah-cli/src/agent/start_host_home_projection.rs=, a child module
+      of =start.rs=. =AgentStartArgs::project_host_home_account= refuses every
+      agent other than claude, codex and grok with "Agent Harbor has no
+      credential carrier for that agent that leaves the real HOME untouched".
+      HL6 widens that match and adds the agent's carrier to
+      =apply_host_home_config_dirs=. The projection home is laid out like a
+      managed home (=agent_home_credential_relative_path=, the projection
+      marker), so moving agy/opencode/amp off =.credentials/<agent>.json= also
+      changes where their host-home projection lands.
+    - Re-import, the shared per-account home, release at session end and the
+      reclaim of dead launchers are agent-independent; a new agent needs no
+      change there.
+    - The no-prompt rule is agent-independent: =resolve_credentials= never
+      prompts for a host-home launch. Implicit selection is gated on
+      =has_host_home_carrier=; until an agent is added there it keeps its host
+      login even with registry accounts. Adding a carrier therefore also turns
+      on auto-selection for that agent; extend =AGENTS= in
+      =host_home_credential_capture.rs= with agy, opencode and amp.
+    - agy has no host-home carrier that HL5's mechanism can use as is. Its CLI
+      stack reads =<GEMINI_DIR>/antigravity-cli/antigravity-oauth-token=, but
+      the login / language-server stack reads
+      =$HOME/.gemini/jetski-standalone-oauth-token= and ignores =GEMINI_DIR=,
+      and agy 1.4.x keeps the host login in the OS keyring (service =gemini=,
+      account =antigravity=) and prefers it to a token file. The managed home
+      keeps agy off the keyring with the keyring-unavailable markers
+      (=mark_os_keyring_unavailable=), but those markers live under
+      =$HOME/.gemini=: in host mode that is the caller's real HOME, so
+      touching them would write there and would also switch the caller's own
+      agy to file-only for an hour. See
+      issues/2026-10-20-agy-account-launches-stay-off-the-os-keyring-only-for-an-hour-and-only-locally.org.
+      Unless agy offers an environment or config-directory carrier for both
+      stacks and the keyring choice, the HL6 answer for agy in host mode is the
+      typed refusal of the second deliverable.
 
 *** Key Source Files
     - crates/ah-cli/src/agent/start.rs - =agent_home_credential_relative_path=.
@@ -744,83 +937,198 @@
 
 ** HL8: Documented permission bypass and native model choices in unsandboxed launches
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL2
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Owner decision (2026-10-16): unsandboxed launches keep forcing each
-      agent's permission bypass (=start.rs:9165-9168=), unchanged.
-      specs/CLI/direct-launchers.md states this explicitly and names each
-      agent's bypass argument: =--dangerously-skip-permissions= (claude, agy),
+    - [X] Owner decision (2026-10-16): unsandboxed launches keep forcing each
+      agent's permission bypass (=config.unrestricted(true)= in
+      =build_agent_config=), unchanged. specs/CLI/direct-launchers.md
+      §"Permission posture" states this and names each agent's bypass
+      argument: =--dangerously-skip-permissions= (claude, agy),
       =--dangerously-bypass-approvals-and-sandbox= (codex),
-      =--always-approve= (grok) and
-      =--dangerously-allow-all= (amp).
-    - [ ] When the arguments after =--= already contain the same bypass flag
-      (as =--flag value= or =--flag=value=), the launcher does not emit it a
-      second time, because some agent CLIs reject a repeated flag.
-    - [ ] The policy model is not injected when it names a provider for which
-      the agent has no credential, as in opencode with no native configuration,
-      or when native configuration or passthrough arguments already choose a
-      model.
+      =--always-approve= (grok) and =--dangerously-allow-all= (amp). OpenCode
+      gets none from Agent Harbor (its default permissions allow its tools);
+      the operator's own =--auto= after =--= reaches it once.
+    - [X] When the arguments after =--= already contain the same bypass flag
+      (as =--flag= or =--flag=value=, before any inner =--=), the launcher does
+      not emit it a second time. Claude and Codex already did this (from
+      =baab9f4090=); agy, grok and amp now do too, through
+      =ah_agents::passthrough_args::contains_option=.
+    - [X] The policy model is not injected when it names a provider for which
+      the agent has no credential: OpenCode with no native configuration gets
+      the policy =provider/model= only when that provider's key variable
+      (models.dev =env=: =OPENAI_API_KEY=, =ANTHROPIC_API_KEY=,
+      =GOOGLE_GENERATIVE_AI_API_KEY= / =GEMINI_API_KEY=, =XAI_API_KEY=,
+      =OPENROUTER_API_KEY=) is set in the launch environment, or its
+      =auth.json= names the provider (unchanged). Native configuration and
+      passthrough arguments already suppressed it (HL2 and earlier); spec'd in
+      specs/Configuration.md §"Quality-first model defaults".
 
 *** Verification
     - test_name: unsandboxed_launch_permission_posture_matches_spec
-      description: For each of the six agents, a `--no-sandbox` launch carries its permission-bypass argument exactly once, both when the passthrough arguments omit it and when they already supply the same flag.
+      description: For each of the six agents, a `--no-sandbox` launch carries its permission-bypass argument exactly once, both when the passthrough arguments omit it and when they already supply the same flag (`--flag` or `--flag=value`). OpenCode carries none from Agent Harbor and the operator's `--auto` exactly once.
       file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
+      status: passing 2026-10-23; fails with agy's de-duplication removed (`--dangerously-skip-permissions` appears twice)
     - test_name: opencode_policy_model_requires_matching_credential
-      description: With no native configuration and no provider credential, the opencode launch carries no `--model`.
+      description: With no native configuration and no provider credential, the opencode launch carries no `--model`; a blank key or another provider's key does not count; the provider's key (in the launch or the inherited environment) admits the policy model, including a deployment override naming another provider.
       file: crates/ah-agents/src/native_model_policy.rs
-      status: pending
+      status: passing 2026-10-23; fails with the unconditional fallback restored (`Some("openai/gpt-6-astra")` with no credential)
 
 *** Implementation Details
     Run: =just test-rust-package-focused ah-cli unsandboxed_launch_permission_posture_matches_spec=
     and =just test-rust-package-focused ah-agents opencode_policy_model_requires_matching_credential=.
 
+    - =crates/ah-agents/src/antigravity.rs=, =grok.rs=, =amp.rs=: the bypass
+      is emitted only when =contains_option= does not find it in
+      =config.passthrough_args= (=DANGEROUSLY_SKIP_PERMISSIONS=,
+      =ALWAYS_APPROVE=, =DANGEROUSLY_ALLOW_ALL=).
+    - =crates/ah-agents/src/native_model_policy.rs=: the final OpenCode
+      fallback is filtered on =opencode_provider_env_keys= of the model's
+      =provider/= prefix. =native_model_policy_preserves_configured_provider_and_model=
+      (ah-cli) now exports a fake =OPENAI_API_KEY= for its "no configuration"
+      case, which is exactly the rule.
+    - Installed opencode 1.19.0 has no bypass flag Agent Harbor could add
+      unconditionally; =opencode run --help= lists =--auto= ("auto-approve
+      permissions that are not explicitly denied").
+    - No new flag, subcommand or environment variable.
+    - Package suites (2026-10-23, =just test-rust-package <crate>= in the dev
+      shell, on 0ab5e16e01 plus HL8): ah-agents 1695/1698, the two known
+      =sandbox_integration= tests and the known live anti-halting
+      =test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick=.
+      ah-cli 4577/4747. Of the 170 failures, 109 are =SIGABRT= stack overflows
+      in tests that parse the whole CLI
+      (issues/2026-10-22-parsing-the-whole-ah-cli-overflows-a-debug-test-threads-2-mib-stack.org), and 51 are
+      in the families HL4 and HL5 classified (SSH remote-agent matrix, live
+      anti-halting, ZFS =branch_exec=, AgentHarborFS interpose, launched
+      sub-session notifications, review detach, single-user executor,
+      milestone lint, VM recipe, session-recording directory, session-new,
+      task-scenario, unsandboxed stop, dirty starting point). The other ten
+      were re-run as one filterset on an unmodified worktree of 0ab5e16e01:
+      eight fail there too (=background_proc_cli=, =branch_view_live_ah_state=,
+      =chat_history_backfill_outcomes_e2e=, =cli_doc_flag_parity= (an
+      undocumented =ah chat-history reattribute=), =complete_rest_m18_cli=,
+      =review_recursive_executable=, =server::session_identity=,
+      =spec::tests::a_stub_review_is_recorded_unreadable_not_clean=).
+      The remaining two (=daemon_reconnect=
+      =events_ahr_contiguous_after_daemon_restart= and =sub_session_reporting=
+      =r6_sandbox_observation_survives_scrub_without_recorder=) passed there
+      and pass on the HL8 tree when run alone: flaky under suite load; neither
+      launches an agent through a changed adapter.
+      Clippy (=-D warnings=, all targets) on ah-agents, ah-cli and
+      ah-command-trace-e2e-tests and rustfmt are clean.
+
 *** Key Source Files
     - crates/ah-cli/src/agent/start.rs - =config.unrestricted(true)=.
     - crates/ah-agents/src/ - Per-agent bypass arguments (claude.rs, codex.rs, antigravity.rs, grok.rs, amp.rs).
     - crates/ah-agents/src/native_model_policy.rs - Policy model fallback.
-    - specs/CLI/direct-launchers.md - Permission posture of direct launchers.
+    - specs/CLI/direct-launchers.md - §"Permission posture".
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - None.
 
 ** HL9: Composition acceptance across the six agents
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: HL5 HL6 HL7 HL8
    :complexity: medium
    :END:
 
+   Operator priority (2026-10-23): fleet launches switch to
+   =ai --ah-lite <agent> -p hi= once that works on every host for the six
+   agents, so the non-interactive subset of this milestone was done first.
+   The rest is deferred, not dropped; the milestone stays open.
+
 *** Deliverables
-    - [ ] One parameterised e2e test drives the full flag set for each of the
+    - [-] One parameterised e2e test drives the full flag set for each of the
       six agents with stand-in agent binaries. It asserts that recording is on,
       the viewer status row is present when a terminal exists, capture is
       either on or truthfully degraded, the passthrough arguments arrive, and
       the credential is projected.
-    - [ ] specs/CLI/direct-launchers.md documents =--working-copy=,
+      - [X] Non-interactive subset: =host_home_launch_composition_matrix=
+        drives the wrapper's flag set with each agent's one-shot arguments as
+        the dotfiles =ai --ah-lite= wrapper passes them (claude and agy
+        =--dangerously-skip-permissions -p hi=, codex
+        =--dangerously-bypass-approvals-and-sandbox --search exec hi=, grok
+        =-p hi=, opencode =run hi=, amp =-x hi=) with stdin not a terminal,
+        without =--account= and, for an agent with a carrier, with it.
+      - [ ] DEFERRED: the viewer status row on a terminal (a TTY run of the
+        same matrix). It needs the interactive path, which HL7 also changes.
+    - [ ] DEFERRED: specs/CLI/direct-launchers.md documents =--working-copy=,
       =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer= for
       direct launchers.
+    - [X] Fixed the one defect the matrix exposed for a non-interactive
+      launch: an interactive OpenCode launch appended the TUI's positional
+      project directory after the arguments after =--=, so =ah opencode -- run
+      hi= ran =opencode run hi <workspace>= and the workspace path became part
+      of the message. The directory is now left out when the passthrough
+      arguments hold a positional (a subcommand or the operator's own path);
+      the child's working directory and =$PWD= are the working copy either
+      way.
 
 *** Verification
     - test_name: host_home_launch_composition_matrix
-      description: All six agents with the wrapper's flag set against stand-in binaries and local provider fixtures, in the new file crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs.
+      description: For claude, codex, grok, agy, opencode and amp, `ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host [--account <agent>-one] -- <one-shot args>` with stdin not a terminal, stand-in agents (`fake_agent_cli` through each binary override; Claude's sends one inference request through default capture to the local backend fixture), two stored accounts where the registry can hold the agent's accounts and the agent's own login in a temporary HOME. Asserts that the launch finishes without a prompt and succeeds, the agent runs with the caller's HOME in the working copy, its argv ends with the wrapper's arguments verbatim, the AHR has monitoring enabled, request capture is claimed only for an agent the capture wrapper ran (`AH_REQUEST_CAPTURE_ACTIVE=1`) and never reported off beside captured requests (Claude's request is captured), and the credential is the stored account through the agent's carrier (the named account with `--account`) or else the host login with no stored credential; the projection directory is gone afterwards.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-23 (non-interactive subset); fails with OpenCode's project directory appended unconditionally (opencode's argv ends with the workspace path)
+    - test_name: one_shot_passthrough_subcommand_ends_the_interactive_argv
+      description: An interactive OpenCode launch with `run hi` after `--` ends its argv with `run hi`; without passthrough positionals the TUI keeps its project directory.
+      file: crates/ah-agents/src/opencode.rs
+      status: passing 2026-10-23; fails with the project directory appended unconditionally
+    - test_name: viewer status row on a terminal
+      description: DEFERRED (TTY/viewer checks).
       status: pending
 
 *** Implementation Details
-    Run: =just test-rust-package ah-command-trace-e2e-tests host_home_launch_composition_matrix=.
-    The test goes in the file HL5 creates,
+    Run: =just test-rust-package ah-command-trace-e2e-tests host_home_launch_composition_matrix=
+    (after one full run, rebuild =ah= and use =just test-rust-package-focused
+    ah-command-trace-e2e-tests host_home_launch_composition_matrix=).
+    The test goes in the file HL5 created,
     =crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs=.
 
+    - The stand-in now also logs its argv (=FakeAgentCli::argv_log=, the last
+      invocation's) and =AH_REQUEST_CAPTURE_ACTIVE=, =OPENCODE_AUTH_CONTENT=
+      and =AMP_API_KEY=.
+    - Capture truthfulness: a stand-in that sends nothing (all but Claude's)
+      can still run under the wrapper, and HL3 then truthfully keeps the claim
+      (the recorder connected to the capture socket). The assertion is
+      therefore "claimed only when wrapped, never off beside captured
+      requests", not "claimed exactly when requests were captured" (the first
+      run, which asserted that, failed on codex with claim=true, requests=0).
+    - Checked against the installed CLIs: codex 0.162.1 parses
+      =--no-alt-screen --model … --dangerously-bypass-approvals-and-sandbox
+      --search exec …= and its =exec= inherits the root =--model= and bypass
+      (=SharedCliOptions::inherit_exec_root_options= in
+      third-party/codex); opencode 1.19.0 applies a top-level =--model= given
+      before =run= (an unknown provider then fails with
+      =ProviderModelNotFoundError=).
+    - Before HL6 the registry could not hold OpenCode or Amp accounts
+      (=AgentSoftware::supports_credentials=), so the matrix stores accounts
+      only where it can, and those two agents keep their host login; HL6
+      updates their expected carriers.
+    - Package suites (2026-10-23, =just test-rust-package <crate>= in the dev
+      shell, on 0ba789c602 plus HL9): ah-command-trace-e2e-tests 78/78,
+      ah-agents 1746/1748 (the two known =sandbox_integration= tests),
+      launcher-commands-e2e 34/39 (the five known =launcher_empty_start=
+      tests). Clippy (=-D warnings=, all targets) on ah-agents and
+      ah-command-trace-e2e-tests needed one fix outside this milestone:
+      upstream's =session_watchers/cursor.rs= (=7d4040ec50=) tripped
+      =clippy::unnecessary_lazy_evaluations= (=then_some= now). rustfmt is
+      clean.
+
 *** Key Source Files
-    - crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs - Provider fixtures and AHR helpers to reuse.
-    - specs/CLI/direct-launchers.md - Flag documentation.
+    - crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs - The matrix.
+    - crates/ah-command-trace-e2e-tests/tests/support/capture_ahr.rs - Provider fixtures and AHR helpers.
+    - crates/ah-agents/src/opencode.rs - Positional project directory.
+    - specs/CLI/direct-launchers.md - Flag documentation (deferred).
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - [ ] DEFERRED: the viewer status-row assertion with a terminal (needs the
+      interactive path; see HL7).
+    - [ ] DEFERRED: direct-launcher documentation of =--working-copy=,
+      =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer=.
 
 ** HL10: Credential materialization for synced vault objects and .enc accounts (placeholder)
    :PROPERTIES:
@@ -872,6 +1180,15 @@
     - crates/ah-cli/src/credentials/vault_bridge.rs - Registry ⇄ vault bridge.
     - crates/ah-cli/src/daemon/vault_sync_startup.rs - Background sync.
     - crates/ah-credentials/src/storage.rs - Encrypted account read.
+
+    NOTE (2026-10-23, Self-Hosted-Fleet M7): the registry-read seam, the daemon
+    background materialization and deletion tombstones landed there
+    (=vault_bridge::read_account_credentials_for_launch=, =sync::run_background_pass=):
+    an =.enc= account now launches through the unlocked vault (=AH_VAULT_PASSPHRASE=,
+    passphrase file or OS keystore; a locked vault fails naming the remedy) and
+    daemon-synced accounts are written into the registry. What remains here is
+    the host-HOME half: re-check that a pulled account launches in host mode
+    once HL5 lands, and the =e2e_pulled_account_launches_with_host_home= test.
 
 *** Outstanding Tasks
     - [ ] Decide whether this blocks the wrapper's launches once HL5 lands.

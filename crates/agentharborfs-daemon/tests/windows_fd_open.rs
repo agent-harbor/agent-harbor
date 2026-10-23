@@ -2033,3 +2033,147 @@ fn test_daemon_windows_branch_dir_is_made_in_the_branch_not_on_the_host() {
         "the host workspace root's (entries, LastWriteTime, ChangeTime) changed"
     );
 }
+
+// ── A created file is made by the open the program holds ───────────────────
+
+/// What the open `handle` reports of its file: (`EndOfFile`,
+/// `AllocationSize`) from `FileStandardInfo`.
+fn handle_sizes(handle: windows_sys::Win32::Foundation::HANDLE) -> (i64, i64) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+    // SAFETY: plain-data out structure, filled by the call below.
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is live for the call and `info` is writable for its size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    assert_ne!(
+        ok,
+        0,
+        "FileStandardInfo: {}",
+        std::io::Error::last_os_error()
+    );
+    (info.EndOfFile, info.AllocationSize)
+}
+
+/// Write `data` through `handle`.
+fn write_handle(handle: windows_sys::Win32::Foundation::HANDLE, data: &[u8]) {
+    let mut written = 0u32;
+    // SAFETY: `data` is readable for its length and `handle` open for writing.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::WriteFile(
+            handle,
+            data.as_ptr(),
+            data.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "WriteFile: {}", std::io::Error::last_os_error());
+}
+
+/// **A file a forwarded open creates is made by that open**, so the file
+/// system lays it out as the host's file a program creates and writes
+/// (`Local-Sandboxing-on-Windows.md` § 5.8 "File size and times").
+///
+/// A file written through the handle that created it and one written
+/// through a reopen of a file created and closed are allocated differently
+/// on ReFS: 4 bytes report an allocation size of 1024 and 4 (measured
+/// 2026-10-10 on the `D:` Dev Drive; NTFS reports 8 for both). The resolver
+/// used to make the copy and close it, so the program wrote through a
+/// reopen (agent-harbor-pm
+/// `issues/2026-10-10-a-file-the-session-creates-is-made-by-an-open-the-program-does-not-hold.md`).
+/// Here every creating disposition writes 4 bytes through the forwarded
+/// handle, and the file reports what a file a `CREATE_NEW` open created and
+/// wrote reports on the same volume. On NTFS both layouts agree, so the
+/// test proves the fix only with the temp root on ReFS.
+#[test]
+fn test_daemon_windows_a_created_file_is_made_by_the_forwarded_open() {
+    const TEST: &str = "test_daemon_windows_a_created_file_is_made_by_the_forwarded_open";
+    let Some(daemon_bin) = try_daemon_binary() else {
+        skip(TEST, "agentharborfs-daemon binary not found");
+        return;
+    };
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let Some((_daemon, pipe_path)) = start_daemon(&daemon_bin, lower.path(), backstore.path())
+    else {
+        skip(TEST, "agentharborfs-daemon failed to start");
+        return;
+    };
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(TEST, &format!("handshake failed: {e}"));
+            return;
+        }
+    };
+
+    // What the host's file system makes of a file its creating open writes,
+    // beside the backstore (the same volume).
+    let control = tempfile::tempdir().expect("create control tempdir");
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        control
+            .path()
+            .join("host.txt")
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    };
+    // SAFETY: `wide` is NUL-terminated and live for the call.
+    let host = unsafe {
+        windows_sys::Win32::Storage::FileSystem::CreateFileW(
+            wide.as_ptr(),
+            nt::GENERIC_WRITE | nt::FILE_READ_ATTRIBUTES,
+            0,
+            std::ptr::null(),
+            windows_sys::Win32::Storage::FileSystem::CREATE_NEW,
+            attr::NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        host,
+        windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+        "control CreateFileW: {}",
+        std::io::Error::last_os_error()
+    );
+    write_handle(host, b"open");
+    let want = handle_sizes(host);
+    // SAFETY: opened above, closed once.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(host) };
+
+    for (name, flags) in [
+        ("excl.txt", o::O_RDWR | o::O_CREAT | o::O_EXCL),
+        ("always.txt", o::O_RDWR | o::O_CREAT | o::O_TRUNC),
+        ("openif.txt", o::O_RDWR | o::O_CREAT),
+    ] {
+        let path = lower.path().join(name);
+        let reply = match send_fd_open(&mut stream, &path.to_string_lossy(), flags, 0o644)
+            .expect("FdOpen round-trip")
+        {
+            Response::FdOpenWindows(reply) => reply,
+            other => panic!("{name}: expected FdOpenWindows, got {other:?}"),
+        };
+        assert!(reply.created, "{name}: the open made the file");
+        let handle = reply.handle as windows_sys::Win32::Foundation::HANDLE;
+        write_handle(handle, b"open");
+        let got = handle_sizes(handle);
+        // SAFETY: the daemon duplicated the HANDLE into this process; closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        assert_eq!(
+            got, want,
+            "{name}: (EndOfFile, AllocationSize) of a file the forwarded open created and \
+             wrote, against one a CREATE_NEW open created and wrote on the same volume"
+        );
+        assert!(!path.exists(), "{name}: the branch's, not the host's");
+    }
+}

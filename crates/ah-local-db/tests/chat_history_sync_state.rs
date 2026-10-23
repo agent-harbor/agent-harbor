@@ -36,9 +36,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ah_local_db::chat_history::{
-    ChatAeadCipher, ChatConversationPayload, ChatHistoryKeyHierarchy, ChatOrigin, ChatRole,
-    ChatSourceCapture, ChatSurface, ChatTurn, EncryptedChatHistoryStore, KEY_LEN, SymmetricKey,
-    UpsertChatSessionRequest, build_session_aad, decrypt_and_decompress_bytes,
+    BackfillOutcomeRecord, ChatAeadCipher, ChatConversationPayload, ChatHistoryKeyHierarchy,
+    ChatOrigin, ChatRole, ChatSourceCapture, ChatSurface, ChatTurn, EncryptedChatHistoryStore,
+    KEY_LEN, SweepReason, SymmetricKey, UpsertChatSessionRequest, build_session_aad,
+    decrypt_and_decompress_bytes,
 };
 use ah_local_db::{Database, PoolConfig};
 use sqlx::Row;
@@ -758,4 +759,209 @@ async fn test_sync_state_database_opens_with_previous_release() {
         ["conv-new|stale", "conv-old|fetched"],
         "the copied row has no source capture: it is seeded stale"
     );
+}
+
+/// The six §7.1 columns of `chat_backfill_cursors`, in the order added.
+const STATUS_COLUMNS: [&str; 6] = [
+    "last_outcome_at",
+    "last_reason",
+    "last_timeout_secs",
+    "last_error_detail",
+    "last_success_at",
+    "last_account_email",
+];
+
+async fn cursor_columns(database: &Database) -> Vec<String> {
+    strings(
+        database,
+        "SELECT name FROM pragma_table_info('chat_backfill_cursors') ORDER BY cid",
+    )
+    .await
+}
+
+/// HBR7 (`specs/Chat-History-Sync-State.md` §7.1, §6.1): a store whose
+/// `chat_backfill_cursors` is the HBR6 table gains the six status columns on
+/// open, by `ALTER TABLE` guards; a second open changes nothing; an outcome
+/// written before them reads with the legacy mapping; and the HBR6 schema
+/// code (verbatim copies of its cursor queries, the tree at `6e0365aaaf`)
+/// still reads and writes the migrated table.
+///
+/// The HBR6 table is made by dropping the six columns from a table this
+/// release created (SQLite `ALTER TABLE … DROP COLUMN`), which leaves exactly
+/// the HBR6 column list, checked below.
+#[tokio::test]
+async fn test_backfill_cursor_status_columns_added_and_old_release_opens() {
+    let mut log = TestLog::new("test_backfill_cursor_status_columns_added_and_old_release_opens");
+    let db = TestDb::new();
+    let (database, store) = db.open().await;
+    drop(store);
+    for column in STATUS_COLUMNS {
+        sqlx::query(&format!(
+            "ALTER TABLE chat_backfill_cursors DROP COLUMN {column}"
+        ))
+        .execute(database.pool())
+        .await
+        .expect("drop a status column");
+    }
+    let hbr6_columns = cursor_columns(&database).await;
+    assert_eq!(
+        hbr6_columns,
+        [
+            "provider",
+            "profile_name",
+            "high_watermark_conv_id",
+            "oldest_backfilled_conv_id",
+            "backfill_complete",
+            "total_synced_conversations",
+            "consecutive_failures",
+            "last_error",
+            "last_sync_started_at",
+            "last_sync_completed_at",
+            "next_eligible_sync_at",
+            "throttled_until",
+            "last_outcome",
+            "deferred_count",
+        ]
+    );
+    // An HBR6 sweep's outcome (its `record_backfill_sweep_outcome`, verbatim),
+    // over a pre-HBR6 cursor row.
+    sqlx::query(
+        "INSERT INTO chat_backfill_cursors (provider, profile_name, backfill_complete, \
+         consecutive_failures, last_error, last_sync_started_at) \
+         VALUES ('chatgpt', 'profile-3', 1, 1, 'invented old error', '2026-10-10T08:00:00Z')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("write a pre-HBR6 cursor");
+    let hbr6_record = r#"
+            INSERT INTO chat_backfill_cursors (
+                provider, profile_name, throttled_until, last_outcome, deferred_count
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(provider, profile_name) DO UPDATE SET
+                throttled_until = excluded.throttled_until,
+                last_outcome    = excluded.last_outcome,
+                deferred_count  = excluded.deferred_count
+            "#;
+    sqlx::query(hbr6_record)
+        .bind("chatgpt")
+        .bind("profile-3")
+        .bind(None::<String>)
+        .bind("not-authenticated")
+        .bind(0i64)
+        .execute(database.pool())
+        .await
+        .expect("write an HBR6 outcome");
+    database.pool().close().await;
+
+    // Open: the six columns are added, after the HBR6 ones.
+    let (database, store) = db.open().await;
+    let migrated = cursor_columns(&database).await;
+    assert_eq!(migrated[..hbr6_columns.len()], hbr6_columns[..]);
+    assert_eq!(migrated[hbr6_columns.len()..], STATUS_COLUMNS);
+    let statuses = store.list_backfill_profile_statuses().await.expect("statuses");
+    assert_eq!(statuses.len(), 1);
+    let legacy = &statuses[0];
+    assert_eq!(legacy.last_outcome_at, None);
+    assert_eq!(legacy.effective_reason(), Some(SweepReason::SignedOut));
+    assert_eq!(legacy.effective_outcome(), Some("not-authenticated"));
+    assert!(legacy.has_legacy_values());
+    drop(store);
+    database.pool().close().await;
+
+    // A second open changes nothing.
+    let (database, store) = db.open().await;
+    assert_eq!(cursor_columns(&database).await, migrated);
+    assert_eq!(
+        store.list_backfill_profile_statuses().await.expect("statuses"),
+        statuses
+    );
+
+    // An HBR7 `no-cookies` sweep: its reason is read, though `last_outcome`
+    // (the window state) stays `not-authenticated`; a later sweep that
+    // resolved no email keeps the one recorded before.
+    let at = chrono::DateTime::parse_from_rfc3339("2026-10-22T09:00:00Z")
+        .expect("time")
+        .with_timezone(&chrono::Utc);
+    store
+        .record_backfill_sweep_report(
+            "chatgpt",
+            "profile-3",
+            &BackfillOutcomeRecord {
+                outcome_at: at,
+                reason: None,
+                timeout_secs: None,
+                error: None,
+                account_email: Some(AVERY.to_string()),
+            },
+        )
+        .await
+        .expect("record an ok sweep");
+    store
+        .record_backfill_sweep_report(
+            "chatgpt",
+            "profile-3",
+            &BackfillOutcomeRecord {
+                outcome_at: at + chrono::Duration::minutes(5),
+                reason: Some(SweepReason::NoCookies),
+                timeout_secs: None,
+                error: Some(format!("{}\nsecond line", "x".repeat(400))),
+                account_email: None,
+            },
+        )
+        .await
+        .expect("record a no-cookies sweep");
+    let now = &store.list_backfill_profile_statuses().await.expect("statuses")[0];
+    assert_eq!(now.last_outcome.as_deref(), Some("not-authenticated"));
+    assert_eq!(now.effective_reason(), Some(SweepReason::NoCookies));
+    assert_eq!(now.last_success_at.as_deref(), Some("2026-10-22T09:00:00Z"));
+    assert_eq!(now.last_account_email.as_deref(), Some(AVERY));
+    assert_eq!(
+        now.last_error_detail.as_deref().map(|d| d.chars().count()),
+        Some(300)
+    );
+    drop(store);
+
+    // The HBR6 code reads and writes the migrated table: its sweep-state and
+    // cursor queries, verbatim.
+    sqlx::query(hbr6_record)
+        .bind("chatgpt")
+        .bind("profile-3")
+        .bind(Some("2026-10-22T10:00:00Z"))
+        .bind("throttled")
+        .bind(4i64)
+        .execute(database.pool())
+        .await
+        .expect("the HBR6 outcome write");
+    let row = sqlx::query(
+        "SELECT throttled_until, last_outcome, deferred_count FROM chat_backfill_cursors \
+             WHERE provider = ? AND profile_name = ?",
+    )
+    .bind("chatgpt")
+    .bind("profile-3")
+    .fetch_one(database.pool())
+    .await
+    .expect("the HBR6 sweep-state read");
+    assert_eq!(
+        row.try_get::<String, _>("last_outcome").expect("text"),
+        "throttled"
+    );
+    assert_eq!(row.try_get::<i64, _>("deferred_count").expect("int"), 4);
+    let cursors = sqlx::query(
+        r#"
+            SELECT provider, profile_name, high_watermark_conv_id, oldest_backfilled_conv_id,
+                   backfill_complete, total_synced_conversations, consecutive_failures,
+                   last_error, last_sync_started_at, last_sync_completed_at, next_eligible_sync_at
+            FROM chat_backfill_cursors
+            ORDER BY provider ASC, profile_name ASC
+            "#,
+    )
+    .fetch_all(database.pool())
+    .await
+    .expect("the HBR6 cursor list");
+    assert_eq!(cursors.len(), 1);
+    assert_eq!(
+        cursors[0].try_get::<String, _>("last_error").expect("text"),
+        "invented old error"
+    );
+    log.record("status columns added idempotently; HBR6 queries read and write the table");
 }

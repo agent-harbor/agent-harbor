@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Held rotating logins: the proxy host's side of single-holder ownership
-//! (`specs/Remote-LLM-Proxy.md` § Planned Changes, "Single-holder ownership
-//! of rotating logins", decisions Q17-Q27).
+//! (`specs/Remote-LLM-Proxy-Held-Logins.md`, decisions Q17-Q27).
 //!
 //! A Codex ChatGPT login or a `grok login` OIDC login rotates its refresh
 //! token on every refresh, and the provider revokes the token family when a
@@ -76,9 +75,12 @@ pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// The issuer of `grok login` OIDC logins.
 pub const GROK_ISSUER: &str = "https://auth.x.ai";
-/// The token endpoint hosts of the held login shapes. `serve-remote --route`
-/// may point them at a simulated provider.
-pub const HELD_LOGIN_AUTH_HOSTS: [&str; 2] = ["auth.openai.com", "auth.x.ai"];
+/// The token endpoint hosts of the logins the proxy refreshes: the held
+/// login shapes, and Google's for agy logins
+/// ([`crate::google_login`]). `serve-remote --route` may point them at a
+/// simulated provider; one [`RefreshEndpoints`] carries those overrides for
+/// both.
+pub const HELD_LOGIN_AUTH_HOSTS: [&str; 3] = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS;
 
 /// Codex refreshes when the access token's JWT `exp` is at most this far
 /// away (`CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES`).
@@ -428,7 +430,7 @@ impl std::fmt::Debug for TokenResponse {
 impl TokenResponse {
     /// Parse a `2xx` answer body. `None` when it carries no access token
     /// (an unparseable answer is a transient failure, never a commit).
-    fn parse(body: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(body: &[u8]) -> Option<Self> {
         let value: Value = serde_json::from_slice(body).ok()?;
         let text = |field: &str| string_at(&value, &[field]).map(str::to_string);
         let response = Self {
@@ -444,7 +446,7 @@ impl TokenResponse {
 }
 
 /// The write-ahead refresh journal, `keys/<account>/.<agent>.refresh.json`
-/// (`specs/Remote-LLM-Proxy.md` § Refreshing a held login, "Write-ahead
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held login, "Write-ahead
 /// journal"). `Debug` never shows a token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
@@ -529,7 +531,7 @@ pub async fn remove_journal(config: &CredentialsConfig, account: &Account) -> cr
 // ---------------------------------------------------------------------------
 
 /// Why a held login cannot be served now
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins). The
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins). The
 /// messages name no token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeldFailure {
@@ -622,7 +624,7 @@ impl HeldFailure {
 
 /// How a provider exchange failed.
 #[derive(Debug)]
-enum ExchangeError {
+pub(crate) enum ExchangeError {
     /// Known to precede delivery of the grant (name resolution, connect, TLS
     /// handshake, or a failed discovery before the grant was sent).
     BeforeDelivery(String),
@@ -803,6 +805,45 @@ impl RefreshEndpoints {
         }
     }
 
+    /// Send a form-encoded refresh grant (`form`) to `url` (its host's
+    /// override applied), classified like every other grant: a `2xx` answer
+    /// with an access token, or the [`ExchangeError`] of the failure. Used by
+    /// [`crate::google_login`], whose grant shape is agy's own.
+    pub(crate) async fn send_form_grant(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+    ) -> Result<TokenResponse, ExchangeError> {
+        let endpoint = self.resolve(url)?;
+        let request = self.client.post(endpoint).timeout(self.exchange_timeout).form(form);
+        self.answer_of(request).await
+    }
+
+    /// Send `request` (a refresh grant) and classify the answer.
+    async fn answer_of(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<TokenResponse, ExchangeError> {
+        let response = request.send().await.map_err(|error| {
+            let kind = error_kind(&error);
+            if before_delivery(&error) {
+                ExchangeError::BeforeDelivery(format!("token endpoint unreachable: {kind}"))
+            } else {
+                ExchangeError::AfterSend(format!("token request failed: {kind}"))
+            }
+        })?;
+        let status = response.status().as_u16();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| ExchangeError::AfterSend("token answer was cut off".into()))?;
+        if !(200..300).contains(&status) {
+            return Err(classify_rejection(status, &body));
+        }
+        TokenResponse::parse(&body)
+            .ok_or_else(|| ExchangeError::AfterSend("token answer does not parse".into()))
+    }
+
     /// Send the refresh grant for `refresh_token` to `endpoint`.
     async fn send_grant(
         &self,
@@ -822,24 +863,7 @@ impl RefreshEndpoints {
                 ("client_id", client_id.as_str()),
             ]),
         };
-        let response = request.send().await.map_err(|error| {
-            let kind = error_kind(&error);
-            if before_delivery(&error) {
-                ExchangeError::BeforeDelivery(format!("token endpoint unreachable: {kind}"))
-            } else {
-                ExchangeError::AfterSend(format!("token request failed: {kind}"))
-            }
-        })?;
-        let status = response.status().as_u16();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|_| ExchangeError::AfterSend("token answer was cut off".into()))?;
-        if !(200..300).contains(&status) {
-            return Err(classify_rejection(status, &body));
-        }
-        TokenResponse::parse(&body)
-            .ok_or_else(|| ExchangeError::AfterSend("token answer does not parse".into()))
+        self.answer_of(request).await
     }
 }
 
@@ -913,7 +937,7 @@ fn unavailable(reason: impl Into<String>) -> HeldFailure {
 
 /// Refresh `account`, a held login, if it is due (or `request.force`), under
 /// the cross-process credential-file lock and through the write-ahead
-/// journal (`specs/Remote-LLM-Proxy.md` § Refreshing a held login).
+/// journal (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held login).
 ///
 /// In order, under the lock:
 ///

@@ -18,7 +18,18 @@
 //!   [`availability`] and the availability sort;
 //! * [`headers`]: the provider limit-header table ([`parse_limit_headers`]),
 //!   shared by the proxy's passive recorder and the credential switcher's
-//!   fault classifier (milestone AL2).
+//!   fault classifier (milestone AL2);
+//! * [`bodies`]: the parsers of the providers' usage-endpoint bodies
+//!   ([`parse_usage_body`]), shared by the proxy's passive recorder of the
+//!   agents' own usage calls (milestone AL8) and the provider API collectors
+//!   (AL12);
+//! * [`collector`]: the [`AccountLimitCollector`] trait every active
+//!   collector implements, the [`AccountRef`] it is handed (never a refresh
+//!   token) and its typed [`CollectError`] (milestone AL10);
+//! * [`schedule`]: the refresh scheduler's arithmetic: the adaptive,
+//!   jittered interval, the backoff and `Retry-After` (AL10);
+//! * [`api_collectors`]: the rank-2 provider API collectors (AL10 brings
+//!   `anthropic.oauth_usage`; AL12 the others).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -26,15 +37,33 @@
 //! start a login (spec § Never logs in). `tests/dependency_closure.rs`
 //! enforces it.
 
+pub mod api_collectors;
+pub mod bodies;
+pub mod collector;
 pub mod freshness;
 pub mod headers;
 pub mod merge;
 pub mod model;
+pub mod schedule;
 
+pub use api_collectors::{ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector};
+pub use collector::{
+    AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
+    CollectedLimits, CollectorId, CollectorRank,
+};
+pub use schedule::{
+    IntervalBounds, IntervalReason, NextCollection, exponential_backoff_ms, next_collection,
+    parse_retry_after,
+};
+
+pub use bodies::{
+    BodyWindow, UsageBodyError, UsageEndpoint, parse_anthropic_oauth_usage,
+    parse_chatgpt_wham_usage, parse_gemini_retrieve_user_quota, parse_usage_body,
+};
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,
     MIN_FRESHNESS_BUDGET_MS, WindowView, availability, availability_order, classify_freshness,
-    freshness_budget_ms, peak_used_percent, sort_by_availability, view_window,
+    freshness_budget_ms, latest_held_window, peak_used_percent, sort_by_availability, view_window,
 };
 pub use headers::{HeaderFamily, HeaderWindow, ObservedAccount, parse_limit_headers};
 pub use merge::{

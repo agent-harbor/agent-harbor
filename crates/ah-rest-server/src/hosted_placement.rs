@@ -578,6 +578,7 @@ pub fn execute_agent_request(
         // Filled in by the durable dispatch, which moves `credential_env`
         // behind a single-use reference (`executor_routing`).
         credential_reference: None,
+        credential_projection: None,
         output_files: Vec::new(),
     }
 }

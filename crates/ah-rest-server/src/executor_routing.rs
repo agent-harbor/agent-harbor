@@ -1534,6 +1534,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let first_client = client.clone();

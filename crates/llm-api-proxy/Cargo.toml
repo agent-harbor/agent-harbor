@@ -62,6 +62,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
 
 # Configuration
+brotli-decompressor = "5.0"
 config = "0.15"
 # Canonicalize scenario workspace roots WITHOUT the Windows `\\?\` verbatim
 # prefix, which no agent accepts for its own project directory. Aliases
@@ -89,6 +90,7 @@ reqwest = { version = "0.12", default-features = false, features = [
   "gzip",
 ] }
 rustls-pemfile = { workspace = true }
+zstd = { workspace = true }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -135,7 +137,12 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # M3 (remote LLM proxy): the server-introspection tests run the real Agent
 # Harbor server in-process (`test_harness::rest_harness::RestHarness`).
 ah-rest-server = { workspace = true }
+# Test fixtures spelled absolute on every platform (`platform_absolute`): a
+# rooted Unix path is not absolute on Windows.
+ah-test-paths = { workspace = true }
 base64 = "0.22"
+# Encodes the `br` fixture bodies of the usage-body decoding tests (AL8).
+brotli = "8.0"
 # TPWI M20: a missing multi-UID user namespace is a recorded SKIP, not a silent
 # pass — it has to show up in the skip report rather than vanishing.
 ci-skip-tracker = { workspace = true }

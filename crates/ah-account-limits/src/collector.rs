@@ -1,0 +1,336 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The collector framework (`specs/Account-Limits-Dashboard.md` § Collectors;
+//! milestone AL10 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! Every active collector (the provider API collectors of rank 2 and the
+//! browser collector of rank 4) implements [`AccountLimitCollector`]. The
+//! caller, the daemon's refresh scheduler or the manual-refresh path, reads
+//! the registry and hands the collector an [`AccountRef`]: the account's
+//! identity, its limit provider, the account-bound request headers and the
+//! access credential's expiry. An [`AccountRef`] never holds a refresh token,
+//! so a collector has nothing to refresh with, and this crate cannot name a
+//! login driver (`tests/dependency_closure.rs`).
+//!
+//! A collector answers with [`CollectedLimits`] or a typed [`CollectError`].
+//! No error carries a provider response body: [`CollectError`]'s variants
+//! hold only typed values, so its `Display` cannot quote one.
+
+use std::fmt;
+use std::time::Duration;
+
+use ah_domain_types::AgentSoftware;
+use async_trait::async_trait;
+
+use crate::model::{
+    CredentialFacts, CredentialKindFact, LimitProvider, LimitSource, WindowKind, WindowObservation,
+};
+
+/// A collector's stable id, the `collector` column of
+/// `account_limit_collector_state` (`anthropic.oauth_usage`, …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CollectorId(pub &'static str);
+
+impl CollectorId {
+    /// The id's text.
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for CollectorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// A collector's cost rank (spec § Collectors). A more expensive collector
+/// runs only when no cheaper one has produced a fresh observation of the
+/// account. Ranks 1 and 3 are passive (they record whatever traffic or
+/// output passes) and are never scheduled; they are listed so that the order
+/// is the spec's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CollectorRank {
+    /// Rank 1: the proxy's header and body recording.
+    Passive = 1,
+    /// Rank 2: one small authenticated HTTPS call to a provider usage API.
+    ProviderApi = 2,
+    /// Rank 3: an agent's printed limit message.
+    AgentOutput = 3,
+    /// Rank 4: a headless browser session on the account's profile.
+    BrowserPage = 4,
+}
+
+impl CollectorRank {
+    /// The rank's spelling in `credentials.account-limits.collectors`
+    /// (`provider_api`, `browser_page`), for the scheduled ranks; `None` for
+    /// the passive ranks, which no configuration turns off.
+    pub fn config_name(self) -> Option<&'static str> {
+        match self {
+            CollectorRank::ProviderApi => Some("provider_api"),
+            CollectorRank::BrowserPage => Some("browser_page"),
+            CollectorRank::Passive | CollectorRank::AgentOutput => None,
+        }
+    }
+
+    /// The source the observations of a collector of this rank carry.
+    pub fn source(self) -> LimitSource {
+        match self {
+            CollectorRank::Passive => LimitSource::ProxyHeader,
+            CollectorRank::ProviderApi => LimitSource::ProviderApi,
+            CollectorRank::AgentOutput => LimitSource::AgentOutput,
+            CollectorRank::BrowserPage => LimitSource::BrowserPage,
+        }
+    }
+}
+
+/// The account-bound request headers that present an account's stored
+/// credential (`ah_credentials::provider_headers::provider_headers`:
+/// `authorization`, `x-api-key`, `chatgpt-account-id`). The values are
+/// credential material: `Debug` prints the header names only, and nothing
+/// serializes them.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AccountHeaders(Vec<(String, String)>);
+
+impl AccountHeaders {
+    /// Headers from `(name, value)` pairs; names are lower-cased and the
+    /// pairs sorted by name, so two equal sets compare equal.
+    pub fn new(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut pairs: Vec<(String, String)> = pairs
+            .into_iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+            .collect();
+        pairs.sort();
+        Self(pairs)
+    }
+
+    /// The headers, to be sent on the collector's request and nowhere else.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    /// The value of the header `name` (any case).
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether no header is present.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for AccountHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| format!("{name}: <redacted>")))
+            .finish()
+    }
+}
+
+/// What one collection of one account needs, and nothing more (spec
+/// § Collectors). Built by `ah_credentials::account_limits::account_ref_for`
+/// from the registry; it never holds a refresh token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountRef {
+    /// `<agent>:<name>` ([`crate::account_id`]).
+    pub account_id: String,
+    /// The account's agent.
+    pub agent: AgentSoftware,
+    /// The registry account name.
+    pub account_name: String,
+    /// Who enforces the account's limits.
+    pub limit_provider: LimitProvider,
+    /// The stored credential's kind, when classified.
+    pub credential_kind: Option<CredentialKindFact>,
+    /// The account-bound request headers.
+    pub headers: AccountHeaders,
+    /// When the stored access credential expires, Unix milliseconds, when it
+    /// states it. A collector does not use an expired rotating credential
+    /// ([`CollectError::CredentialExpiredAwaitingAgentRefresh`]).
+    pub access_expires_at_ms: Option<i64>,
+}
+
+impl AccountRef {
+    /// The account as observations name it.
+    pub fn observed_account(&self) -> crate::headers::ObservedAccount {
+        crate::headers::ObservedAccount {
+            account_id: self.account_id.clone(),
+            agent: self.agent.cli_arg().to_string(),
+            limit_provider: self.limit_provider,
+        }
+    }
+
+    /// Whether the access credential has expired at `now_ms`.
+    pub fn access_expired(&self, now_ms: i64) -> bool {
+        self.access_expires_at_ms.is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+    }
+}
+
+/// The caller's context of one collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectContext {
+    /// The observing device.
+    pub device_id: String,
+    /// The caller's clock, Unix milliseconds: the observations' time.
+    pub now_ms: i64,
+}
+
+/// What a successful collection produced.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CollectedLimits {
+    /// One observation per window the provider reported.
+    pub windows: Vec<WindowObservation>,
+    /// Credential facts the response stated (a plan tier), if any.
+    pub facts: Option<CredentialFacts>,
+    /// A throttling hint the provider sent with a successful answer
+    /// (`Retry-After`): no call before it has passed.
+    pub retry_after: Option<Duration>,
+}
+
+/// Why a collection produced nothing (spec § Collectors). The provider
+/// response body never appears in an error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CollectError {
+    /// The account is signed out (a login page, or no session).
+    #[error("the account is signed out")]
+    SignedOut,
+    /// The provider refused the credential (401/403, or revoked).
+    #[error("the provider refused the account's credential")]
+    Invalid,
+    /// The provider throttled the call (429, or a `Retry-After`).
+    #[error("the provider throttled the collector")]
+    Throttled {
+        /// How long the provider asked to wait, when it said.
+        retry_after: Option<Duration>,
+    },
+    /// The response no longer has the shape the parser knows (the existing
+    /// `USAGE_DOM_DRIFT` generalized).
+    #[error("the {surface} response does not have the known shape")]
+    Drift {
+        /// The collector id or page that drifted.
+        surface: &'static str,
+    },
+    /// The collector does not support this account.
+    #[error("the collector does not support this account")]
+    Unsupported,
+    /// The stored access token has expired and only its agent may refresh it
+    /// (spec § Rank 2: a collector never refreshes a rotating credential).
+    #[error("the stored access credential has expired; its agent refreshes it")]
+    CredentialExpiredAwaitingAgentRefresh,
+    /// The call failed on the way (connection, timeout, a 5xx).
+    #[error("the collector's call failed in transport ({code})")]
+    Transport {
+        /// A typed code: `connect`, `timeout`, `status_5xx`, `status_other`,
+        /// `body`.
+        code: &'static str,
+    },
+}
+
+impl CollectError {
+    /// The typed code stored as `last_error_code`, never a body.
+    pub fn code(&self) -> &'static str {
+        match self {
+            CollectError::SignedOut => "signed_out",
+            CollectError::Invalid => "invalid",
+            CollectError::Throttled { .. } => "throttled",
+            CollectError::Drift { .. } => "drift",
+            CollectError::Unsupported => "unsupported",
+            CollectError::CredentialExpiredAwaitingAgentRefresh => {
+                "credential_expired_awaiting_agent_refresh"
+            }
+            CollectError::Transport { code } => code,
+        }
+    }
+}
+
+/// One active collector (spec § Collectors).
+#[async_trait]
+pub trait AccountLimitCollector: Send + Sync {
+    /// The collector's id (`anthropic.oauth_usage`).
+    fn id(&self) -> CollectorId;
+
+    /// Its cost rank.
+    fn rank(&self) -> CollectorRank;
+
+    /// Whether it can collect `account`.
+    fn supports(&self, account: &AccountRef) -> bool;
+
+    /// The host its calls for `account` go to: the scheduler allows one
+    /// in-flight call and a bounded rate per host and device.
+    fn host(&self, account: &AccountRef) -> String;
+
+    /// The account-wide windows a collection of `account` produces, as
+    /// `(kind, scope)`. When a fresh rank-1 observation of each already
+    /// exists the scheduler skips the call (spec § Refresh scheduler, rule
+    /// 5). Empty means "unknown", and the call is never skipped.
+    fn expected_windows(&self, account: &AccountRef) -> Vec<(WindowKind, String)> {
+        let _ = account;
+        Vec::new()
+    }
+
+    /// Collect `account`'s limits. Never logs in, never prompts, never opens
+    /// a visible window.
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Header values never reach `Debug`, and neither does anything an
+    /// `AccountRef` prints.
+    #[test]
+    fn account_headers_debug_redacts_values() {
+        let marker = "sk-ant-oat01-AL10MARKER-redaction-7f3a";
+        let headers =
+            AccountHeaders::new([("Authorization".to_string(), format!("Bearer {marker}"))]);
+        assert_eq!(
+            headers.get("authorization"),
+            Some(format!("Bearer {marker}").as_str())
+        );
+        let account = AccountRef {
+            account_id: "claude:work-a".into(),
+            agent: AgentSoftware::Claude,
+            account_name: "work-a".into(),
+            limit_provider: LimitProvider::Anthropic,
+            credential_kind: Some(CredentialKindFact::RotatingToken),
+            headers,
+            access_expires_at_ms: Some(1_000),
+        };
+        let printed = format!("{account:?}");
+        assert!(
+            !printed.contains(marker),
+            "the header value must not be printed"
+        );
+        assert!(printed.contains("authorization: <redacted>"));
+        assert!(account.access_expired(1_000));
+        assert!(!account.access_expired(999));
+    }
+
+    /// Every error's code is a fixed identifier.
+    #[test]
+    fn error_codes_are_typed() {
+        assert_eq!(
+            CollectError::Throttled { retry_after: None }.code(),
+            "throttled"
+        );
+        assert_eq!(
+            CollectError::Transport { code: "timeout" }.code(),
+            "timeout"
+        );
+        assert_eq!(
+            CollectError::CredentialExpiredAwaitingAgentRefresh.code(),
+            "credential_expired_awaiting_agent_refresh"
+        );
+    }
+}

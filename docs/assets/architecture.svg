@@ -143,8 +143,8 @@
         <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#312E81"/>
         <text x="124.5" y="24" text-anchor="middle" fill="#A5B4FC" font-size="12" font-weight="700">Online Web LLM Bridge</text>
         <line x1="20" y1="33" x2="229" y2="33" stroke="#1E1B4B" stroke-width="1"/>
-        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">OpenAI Deep Research · ChatGPT Pro</text>
-        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Gemini Deep Research · Claude Web</text>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">ChatGPT: Pro &amp; Deep Research</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Gemini: Deep Think &amp; Deep Research</text>
         <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Feature maps, specs &amp; milestone plans</text>
       </g>
 

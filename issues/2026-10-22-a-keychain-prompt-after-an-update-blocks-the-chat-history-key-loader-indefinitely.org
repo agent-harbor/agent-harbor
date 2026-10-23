@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved -- bounded keystore waits for the history key; the per-update prompt of ad-hoc builds is kept by decision; the vault's os-keychain unlock is not covered yet
+  :status: open -- the indefinite wait and the "denied" wording are fixed and Mac-verified at 07c2485f07; remaining: the vault os-keychain unlock and three Mac checks (see * Mac verification)
   :recorded: 2026-10-22
   :observed_in: a Nix-built (ad-hoc-signed) =ah= on macOS, right after a flake pin bump; code cited from agent-harbor @ e3bf3fd315
   :area: =crates/ah-local-db/src/chat_history_keys.rs= (=ChatHistoryMasterKeyLoader::load_or_provision=), =crates/ah-local-db/src/chat_history.rs= (=open_with_key_source=), =crates/ah-cli/src/chat_history_cmd.rs= (=history_key_source=), =crates/ah-rest-server/src/state.rs= (=production_chat_history_keys=)
@@ -87,3 +87,178 @@
   read the key. The vault's =os-keychain= unlock and the reads of other
   applications' Keychain items (agent credential imports) do not go through
   the bounded call yet.
+
+* Reopened 2026-10-22: a 51-second refusal reported as a denial
+
+** Observed
+
+   A Mac re-check with a desktop session used =ah= built from b2564a3115, a
+   build this Keychain had never approved. It ran
+   =ah chat-history status </dev/null= from a non-terminal shell (standard
+   input =/dev/null=, standard error a pipe). The run failed with rc=1 and
+   the remedy, but the message said access "was denied", although nobody
+   had chosen Deny. The first run took 51 seconds. The two identical runs
+   after it took 0.1 seconds each. The bound for a caller that may not ask
+   is 10 seconds. An older =ah= had a Keychain dialog open at the time.
+
+** Analysis
+
+   1. /The wording./ With =SecKeychainSetUserInteractionAllowed(false)=, the
+      legacy keychain reads an item with null item credentials instead of the
+      "prompt" credentials (=Globals::itemCredentials=,
+      https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/Globals.cpp,
+      reached from =SecKeychainFindGenericPassword= through
+      =ItemImpl::getData= and =ItemImpl::getContent=). =securityd= asks
+      =SecurityAgent= only while it validates a keychain-prompt ACL subject
+      against a prompt sample (=KeychainPromptAclSubject::validate=,
+      https://github.com/apple-oss-distributions/securityd/blob/main/src/acl_keychain.cpp).
+      Null credentials carry no such sample, so the access list does not
+      match, no dialog is raised or queued, and the read fails at once with
+      =errSecAuthFailed= (-25293), not =errSecInteractionNotAllowed=. The
+      loader classified -25293 as "Denied" whatever the interaction mode.
+      Confidence: high. The source is unambiguous, and the 0.1-second runs
+      show a refusal with no wait. The same reasoning means the macOS
+      =#[ignore]= test, which expected the "may not ask" text, would have
+      failed against a real Keychain.
+   2. /The 51 seconds./ They were not spent in the bounded key load.
+      =PendingKeystoreCall::wait= is a condition-variable wait with a
+      deadline, the store call runs on its own detached thread, and nothing
+      else in =load_or_provision= blocks. Had the read still been blocked
+      after 10 seconds, the run would have reported "did not answer within 10
+      seconds". It reported a refusal, which the worker delivers only when the
+      read has returned. The CLI's runtime drop joins only the
+      =spawn_blocking= task that waits, and that task had returned. The time
+      was spent outside the loader, and only on the first run of a new
+      build. Candidates, most likely first: the system's first-launch
+      assessment of a new, large, ad-hoc-signed executable (a scan before it
+      runs, unless the terminal has the "Developer Tools" permission), and
+      =Database::open_daemon_default=, which then ran *before* the key load
+      (first-open migrations of a new build, the unbounded migration lock, a
+      60-second SQLite busy timeout while the daemon writes). Confidence that
+      the time was outside the loader: high. Which of these it was: not
+      determined, because the code cannot show it. The re-check below
+      separates them.
+   3. /The other program's open dialog./ For a caller that may not ask, the
+      open dialog is not on the path: no prompt sample means no
+      =SecurityAgent= request to queue behind it. It can matter only to a
+      caller that may ask, whose dialog can wait behind the open one; the
+      timeout message now says so.
+
+** Changes
+
+   - =crates/ah-vault/src/keystore_prompt.rs=: =KeystoreRefusal= distinguishes
+     =AuthFailed= and =UserCanceled= (formerly one variant, =Denied=), and
+     =KeystoreRefusal::is_explicit_denial= is true only after a dialog the
+     caller let the store show. The module documentation cites the sources
+     above. It also explains why the worker is a plain thread: dropping a
+     tokio runtime joins its blocking tasks.
+   - =crates/ah-local-db/src/chat_history_keys.rs=: refusals and timeouts say
+     "denied" only on that evidence. A caller that may not ask gets "did not
+     grant this build of ah access ... no one has approved this build yet,
+     the keychain is locked, or the request was refused ... so no dialog was
+     shown", followed by the same remedy.
+   - =crates/ah-local-db/src/chat_history.rs=: =open_default_daemon= loads the
+     key before it opens the database, and both steps log their duration at
+     debug level.
+   - Tests: wording for every outcome; a store that never answers, opened
+     through =open_with_key_source= on a runtime built as =ah='s =main=
+     builds it and then dropped, returns within the bound; the macOS
+     =#[ignore]= test times the first access and requires no "denied".
+
+** Mac re-check recipe
+
+   Use a desktop session, a new build of =ah= that this Keychain has not
+   approved (any rebuild, for example after a pin bump), and a shell whose
+   standard error is not a terminal. Commands are in a fenced block for
+   copying:
+
+   #+begin_src sh
+   AH=/path/to/new/ah
+   # 1. The executable's first launch, apart from any Keychain access.
+   #    A long first run here and a short second one show it was the
+   #    system's assessment of the new binary.
+   /usr/bin/time -p "$AH" --version </dev/null 2>&1 | cat
+   /usr/bin/time -p "$AH" --version </dev/null 2>&1 | cat
+   # 2. The command, with timings: look for "chat history master key load
+   #    finished" (elapsed_ms, expected well under 10000) and note whether
+   #    "opened the daemon database" appears (it should not when the key is
+   #    refused, because the key now comes first). RUST_LOG would override
+   #    --log-level, so it is unset; the debug lines go to standard error
+   #    unless an ah config file sets log-file or log-dir.
+   env -u RUST_LOG /usr/bin/time -p "$AH" --log-level debug chat-history status </dev/null 2>&1 | cat
+   # Expected: rc=1 within about a second; the message says "did not grant
+   # this build of ah access" and "no dialog was shown", never "denied";
+   # no Keychain dialog appears.
+   #+end_src
+
+   To reproduce with another program's dialog pending: run an older, also
+   unapproved =ah= /in a terminal/ (so it may ask), for example
+   =/path/to/older/ah chat-history status=, and leave its Keychain dialog
+   open. While it is open, run step 2 with the new build from another
+   shell. Expected: the same quick "did not grant" result. Then run the new
+   build in a terminal too (it may ask). Its dialog may wait behind the open
+   one, and after 120 seconds it reports "did not answer within 120 seconds
+   ... may be queued behind another program's pending Keychain dialog".
+   Choosing "Always Allow" on the new build's dialog and rerunning step 2
+   shows the status.
+
+   On the same Mac, run the real-Keychain test, which prints how long the
+   first access took:
+   =cargo test -p ah-local-db --lib -- --ignored macos_real_keychain_untrusted_build_is_refused_without_a_dialog --nocapture=.
+
+* Mac verification 2026-10-22 (07c2485f07)
+
+** Setup
+
+   A desktop (GUI-logged-in) aarch64-darwin Mac, =ah= built from 07c2485f07,
+   a build this Keychain had never approved. The non-terminal runs used
+   standard input =/dev/null= and standard error a pipe, as in the recipe
+   above.
+
+** Results
+
+   1. /First launch./ =ah --version= from a non-terminal shell: the first run
+      took 0.39 s, the second 0.04 s. The system's first-launch assessment of
+      the new binary does not explain the earlier 51 seconds.
+   2. /Before approval./
+      =ah --log-level debug chat-history status </dev/null= (standard error a
+      pipe): rc=1 in 0.14 s real. The log shows "chat history master key load
+      finished elapsed_ms=40 ok=false" and no "opened the daemon database"
+      line. No dialog appeared. The message says "did not grant this build of
+      ah access" and "no dialog was shown", and never "denied".
+   3. /Approval./ Run in a terminal (so it may ask), the build showed the
+      Keychain dialog. "Always Allow" was chosen. The run took 8.7 s,
+      including the click, and returned rc=0.
+   4. /After approval./ The same non-terminal command: rc=0 in 1.18 s real.
+      The log shows "chat history master key load finished elapsed_ms=42
+      ok=true" and "opened the daemon database for the chat history store
+      elapsed_ms=24". The app and its bundled daemon, of the same revision,
+      were running.
+
+** Conclusion
+
+   - Expected item 1 is met for a caller that may not ask: it is refused at
+     once, without a dialog and without the word "denied", and the key is
+     loaded before the database is opened.
+   - The database open is fast (24 ms with the daemon running). The 51-second
+     first call observed at b2564a3115 is recorded as a one-off from the
+     earlier state: an older build's Keychain dialog was pending at the time,
+     and b2564a3115 opened the database before loading the key. It was not
+     reproduced, and its cause is not determined.
+   - Expected item 2 is unchanged: an ad-hoc-signed build is prompted once per
+     update per binary, by design (=specs/Encrypted-Chat-History-Database.md=
+     § "Keystore prompts and updates").
+
+** Not yet verified on a Mac
+
+   - The behaviour while another build's Keychain dialog is pending. No
+     unapproved older build was left on the Mac to reproduce it.
+   - The in-terminal 120-second timeout for a dialog queued behind another
+     program's pending dialog.
+   - The =#[ignore]= real-Keychain test
+     (=macos_real_keychain_untrusted_build_is_refused_without_a_dialog=) in a
+     desktop session.
+
+   The vault's =os-keychain= unlock and the reads of other applications'
+   Keychain items still do not go through the bounded call (see * Proposed
+   resolution).

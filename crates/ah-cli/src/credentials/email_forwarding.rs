@@ -878,6 +878,94 @@ pub enum EmailForwardingCommands {
         #[arg(long)]
         server: Option<String>,
     },
+    /// Sign the account's Claude browser profile in through its email
+    /// channel: request Claude's sign-in mail, take it from the login
+    /// mailbox (or the IMAP-read inbox) and complete the sign-in in a visible
+    /// window over the profile (the live Claude email-login driver).
+    Login {
+        /// Account name (a Claude account in the local registry).
+        account: String,
+        /// The driver's options (boxed: they make the variant large).
+        #[command(flatten)]
+        args: Box<super::email_login::ClaudeLoginArgs>,
+    },
+}
+
+/// Set up `local`'s login mailbox on `client`'s server and record the server
+/// (not secret) on the account so `remove` revokes there. Shared by `setup`
+/// and the email-channel enrollment ([`LoginMailboxEnrollment`]).
+async fn create_and_record(
+    client: &LoginMailboxClient,
+    registry: &AccountRegistry,
+    local: &ah_credentials::Account,
+    slug: Option<&str>,
+) -> Result<LoginMailboxAddressResponse> {
+    let created = client
+        .create(&local.name, slug)
+        .await
+        .map_err(anyhow::Error::new)
+        .with_context(|| format!("set up the login mailbox on {}", client.base_url()))?;
+    registry
+        .set_login_mailbox_server(
+            &local.name,
+            &local.agent,
+            Some(client.base_url().to_string()),
+        )
+        .await?;
+    registry.save().await?;
+    Ok(created)
+}
+
+/// The email-channel driver of hard-credential enrollment
+/// (Credential-Automation M17, `specs/Hard-Credential-Enrollment-and-Transfer.md`
+/// § 1.5): an intent with `enroll: [email_channel]` registers the account's
+/// login mailbox exactly as `ah credentials email-forwarding setup --mode
+/// manual` does — the same server route, the same recorded server — and
+/// hands the minted address back once, for the forwarding rule.
+#[derive(Debug, Clone)]
+pub struct LoginMailboxEnrollment {
+    client: LoginMailboxClient,
+    credentials_config: CredentialsConfig,
+    slug: Option<String>,
+}
+
+impl LoginMailboxEnrollment {
+    /// Register mailboxes through `client` for accounts of the local registry
+    /// under `credentials_config`, with the server's default slug.
+    pub fn new(client: LoginMailboxClient, credentials_config: CredentialsConfig) -> Self {
+        Self {
+            client,
+            credentials_config,
+            slug: None,
+        }
+    }
+
+    /// Use `slug` in the minted address instead of the account-derived one.
+    pub fn with_slug(mut self, slug: impl Into<String>) -> Self {
+        self.slug = Some(slug.into());
+        self
+    }
+}
+
+#[async_trait]
+impl ah_credentials::LoginMailboxRegistrar for LoginMailboxEnrollment {
+    async fn register(
+        &self,
+        account: &str,
+    ) -> ah_credentials::Result<ah_credentials::RegisteredLoginMailbox> {
+        let registered = async {
+            let (registry, local) = local_account(&self.credentials_config, account).await?;
+            create_and_record(&self.client, &registry, &local, self.slug.as_deref()).await
+        }
+        .await
+        // The chain names the route's problem code and detail, never the
+        // address.
+        .map_err(|error| ah_credentials::Error::LoginFlow(format!("{error:#}")))?;
+        Ok(ah_credentials::RegisteredLoginMailbox {
+            address: zeroize::Zeroizing::new(registered.address),
+            server: self.client.base_url().to_string(),
+        })
+    }
 }
 
 /// The local account's name and its recorded login-mailbox server.
@@ -1245,25 +1333,16 @@ pub async fn run_email_forwarding(
                 Some(plan) => open_setup_window(plan).await?,
                 None => None,
             };
-            let created = match client.create(&local.name, slug.as_deref()).await {
+            let created = match create_and_record(&client, &registry, &local, slug.as_deref()).await
+            {
                 Ok(created) => created,
                 Err(error) => {
                     if let Some(browser) = browser {
                         let _ = browser.close().await;
                     }
-                    return Err(anyhow::Error::new(error)
-                        .context(format!("set up the login mailbox on {}", client.base_url())));
+                    return Err(error);
                 }
             };
-            // Record the server (not secret) so `remove` can revoke there.
-            registry
-                .set_login_mailbox_server(
-                    &local.name,
-                    &local.agent,
-                    Some(client.base_url().to_string()),
-                )
-                .await?;
-            registry.save().await?;
             let Some(plan) = plan else {
                 let recipe = recipe.as_ref();
                 print_address(&created, "set up", json, recipe)?;
@@ -1438,6 +1517,10 @@ pub async fn run_email_forwarding(
             let server = server_for(credentials_config, &account, server).await;
             let client = resolve_client(server.as_deref(), config, credentials_config)?;
             receive(&client, &account, &profile, timeout_seconds, reveal, json).await
+        }
+        EmailForwardingCommands::Login { account, args } => {
+            super::email_login::run_login_command(config, credentials_config, &account, *args, json)
+                .await
         }
     }
 }

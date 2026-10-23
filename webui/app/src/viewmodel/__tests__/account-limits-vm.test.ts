@@ -15,6 +15,7 @@
 import { describe, expect, it } from 'vitest';
 import type {
   AccountCredentialFacts,
+  AccountCredentialSummary,
   AccountLimitWindow,
   AccountLimits,
   AccountLimitsList,
@@ -29,6 +30,7 @@ import {
   availabilityAt,
   collectorNote,
   compareByAvailability,
+  COUNTDOWN_HORIZON_MS,
   DEFAULT_FILTERS,
   filterAccounts,
   formatAge,
@@ -40,6 +42,8 @@ import {
   sortByAvailability,
   stateFromList,
   toAccountCardModel,
+  toCredentialDeviceModel,
+  toCredentialSummaryModel,
   toDashboardModel,
   toLimitsSummaryModel,
   toWindowMeterModel,
@@ -508,7 +512,10 @@ describe('account-limits view model groups, sorts by availability and presumes r
       const unobservedCard = toAccountCardModel(unobserved, NOW, UTC);
       expect(unobservedCard.noLimitSource).toBe(false);
       expect(unobservedCard.noObservations).toBe(true);
-      expect(unobservedCard.availability.label).toBe('Unknown (no observations yet)');
+      // AL4b: a readable source with nothing observed yet is "No data yet",
+      // the CLI's wording; "Unknown" is kept for providers with no source.
+      expect(unobservedCard.availability.label).toBe('No data yet');
+      expect(unobservedCard.availability.tone).toBe('unknown');
       expect(unobservedCard.provenance).toBeNull();
     });
   });
@@ -544,7 +551,9 @@ describe('account-limits view model groups, sorts by availability and presumes r
         expect(row.severity).toBe(expirySeverity(new Date(at).toISOString(), new Date(NOW)));
       }
       expect(card.credential!.signedInLabel).toBe('Signed in');
-      expect(card.credential!.kindLabel).toBe('Rotating token');
+      // No server summary: the stored kind's coarse label, in the CLI's words.
+      expect(card.credential!.kindLabel).toBe('OAuth');
+      expect(card.credentialSummary).toBeNull();
       expect(card.credential!.planTier).toBe('max');
       expect(card.credential!.lastVerifiedLabel).toBe('2h ago (success)');
     });
@@ -953,5 +962,146 @@ describe('account-limits view model summarizes an account for the Credentials pa
     const rendered = JSON.stringify(toLimitsSummaryModel(polluted, NOW, UTC));
     expect(rendered).not.toContain('invented-access-token-al7');
     expect(rendered).not.toContain('invented-cookie-al7');
+  });
+});
+
+// =============================================================================
+// AL4b: the credential summary in the CLI's words
+// =============================================================================
+
+function summary(overrides: Partial<AccountCredentialSummary> = {}): AccountCredentialSummary {
+  return {
+    agent_credential: { kind: 'setup_token', label: 'setup token', device_id: 'device-a' },
+    soft: { present: true, expires_at_ms: NOW + 9 * DAY + 4 * HOUR, device_id: 'device-a' },
+    hard: { factor_kinds: ['totp', 'passkey'], factor_count: 2 },
+    plan_tier_source: null,
+    ...overrides,
+  };
+}
+
+describe('account-limits view model names credentials as the CLI does (AL4b)', () => {
+  it('draws the soft session and the hard factors of the server summary', () => {
+    expect(toCredentialSummaryModel(summary(), NOW)).toEqual({
+      agentLabel: 'Setup token',
+      softLabel: 'session 9d',
+      hardLabel: 'TOTP + passkey',
+    });
+    expect(
+      toCredentialSummaryModel(
+        summary({
+          agent_credential: { kind: 'oauth', label: 'OAuth', device_id: 'device-a' },
+          soft: { present: true, expires_at_ms: NOW - MINUTE, device_id: 'device-a' },
+          hard: { factor_kinds: ['email', 'hardware-key'], factor_count: 2 },
+        }),
+        NOW,
+      ),
+    ).toEqual({
+      agentLabel: 'OAuth',
+      softLabel: 'session expired',
+      hardLabel: 'email + hardware-key',
+    });
+    expect(
+      toCredentialSummaryModel(
+        summary({
+          agent_credential: { kind: null, label: null, device_id: null },
+          soft: { present: false, expires_at_ms: null, device_id: null },
+          hard: { factor_kinds: [], factor_count: 0 },
+        }),
+        NOW,
+      ),
+    ).toEqual({ agentLabel: null, softLabel: 'none', hardLabel: 'none enrolled' });
+    expect(
+      toCredentialSummaryModel(
+        summary({ soft: { present: true, expires_at_ms: null, device_id: 'device-b' } }),
+        NOW,
+      ).softLabel,
+    ).toBe('session');
+  });
+
+  it('does not count down an expiry more than a year ahead (the CLI horizon)', () => {
+    // 2100-01-01 00:00 UTC: an access token "expiring" there is implausible.
+    const YEAR_2100_MS = 4_102_444_800_000;
+    const device = toCredentialDeviceModel(
+      facts({
+        credential_kind: 'rotating-token',
+        access_expires_at_ms: YEAR_2100_MS,
+        refresh_expires_at_ms: NOW + 2 * 365 * DAY,
+        session_expires_at_ms: null,
+      }),
+      NOW,
+    );
+    const byKind = Object.fromEntries(device.expiries.map(row => [row.kind, row]));
+    expect(byKind.access).toMatchObject({ value: 'Implausible (2100-01-01)', severity: 'warn' });
+    expect(byKind.refresh).toMatchObject({ value: 'in >1y', severity: 'ok' });
+    // Exactly at the horizon it is still a countdown.
+    const atHorizon = toCredentialDeviceModel(
+      facts({ access_expires_at_ms: NOW + COUNTDOWN_HORIZON_MS }),
+      NOW,
+    );
+    expect(atHorizon.expiries.find(row => row.kind === 'access')!.value).toBe('in 365d');
+    expect(
+      toCredentialSummaryModel(
+        summary({ soft: { present: true, expires_at_ms: NOW + 399 * DAY, device_id: 'd' } }),
+        NOW,
+      ).softLabel,
+    ).toBe('session >1y');
+  });
+
+  it("labels the summary's device with the summary's label and others coarsely", () => {
+    const card = toAccountCardModel(
+      account('claude:work-a', {
+        credential_summary: summary(),
+        credentials: [
+          facts({
+            device_id: 'device-a',
+            credential_kind: 'long-lived-issued-token',
+            observed_at_ms: NOW - MINUTE,
+          }),
+          facts({
+            device_id: 'device-b',
+            credential_kind: 'static-key',
+            observed_at_ms: NOW - HOUR,
+          }),
+        ],
+      }),
+      NOW,
+      UTC,
+    );
+    expect(card.credential!.kindLabel).toBe('Setup token');
+    expect(card.otherDevices[0]!.kindLabel).toBe('API key');
+    expect(card.credentialSummary).toEqual({
+      agentLabel: 'Setup token',
+      softLabel: 'session 9d',
+      hardLabel: 'TOTP + passkey',
+    });
+  });
+
+  it('replaces the summary on credentials_updated and drops it when the event has none', () => {
+    const list: AccountLimitsList = {
+      now_ms: NOW,
+      accounts: [account('claude:work-a', { credential_summary: summary() })],
+    };
+    const update = {
+      account_id: 'claude:work-a',
+      signed_in: 'signed_in',
+      plan_tier: null,
+      availability: list.accounts[0]!.availability,
+      credentials: [facts()],
+      now_ms: NOW,
+    };
+    const replaced = applyCredentialsUpdated(
+      stateFromList(list, NOW),
+      {
+        ...update,
+        credential_summary: summary({
+          hard: { factor_kinds: ['totp'], factor_count: 1 },
+        }),
+      },
+      NOW,
+    );
+    expect(replaced.state.accounts[0]!.credential_summary!.hard.factor_kinds).toEqual(['totp']);
+    const dropped = applyCredentialsUpdated(stateFromList(list, NOW), update, NOW);
+    expect(dropped.state.accounts[0]!.credential_summary).toBeUndefined();
+    expect(toAccountCardModel(dropped.state.accounts[0]!, NOW, UTC).credentialSummary).toBeNull();
   });
 });

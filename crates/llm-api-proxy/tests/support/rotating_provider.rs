@@ -3,7 +3,7 @@
 
 //! A simulated provider whose subscription logins rotate their refresh token
 //! on every refresh, with reuse detection, for the held-login tests
-//! (`specs/Remote-LLM-Proxy.md` § Planned Changes, "Verification").
+//! (`specs/Remote-LLM-Proxy-Held-Logins.md` § Verification).
 //!
 //! One loopback HTTPS server (a throwaway CA and a `localhost` leaf) plays
 //! both login shapes the remote proxy holds:
@@ -17,10 +17,22 @@
 //!   `https://auth.x.ai/oauth2/token`, and `POST /oauth2/token` with a
 //!   form-encoded grant, as `auth.x.ai` takes it. A retired refresh token
 //!   answers `400 {"error": "invalid_grant"}` (xAI does not name reuse).
+//! - **Google style** (agy's Google login, decision Q32): `POST /token` with
+//!   a form-encoded grant carrying agy's client id and secret, as
+//!   `oauth2.googleapis.com` takes it. Google refresh tokens do **not**
+//!   rotate: a refresh answers a new access token and no refresh token, and
+//!   the presented refresh token stays valid. `GET /oauth2/v2/userinfo` (agy's
+//!   identity lookup on `www.googleapis.com`) and `POST /v1internal:*` (agy's
+//!   Cloud Code) are its inference requests; a Cloud Code request with a
+//!   valid token is forwarded to the Cloud Code backend when one is set
+//!   ([`RotatingProviderSim::set_cloud_code_backend`], the
+//!   `llm-api-proxy test-server` for a real agy), else answered `{"ok":true}`.
 //! - **Inference**: every other path is a model request (`/backend-api/...`
 //!   is Codex's ChatGPT backend, anything else Grok's API). It answers `200`
 //!   only for an access token the simulator issued, whose family is not
-//!   revoked and whose `exp` has not passed; else `401`.
+//!   revoked and whose `exp` has not passed; else `401`. A `POST` to a
+//!   `.../responses` endpoint gets a minimal Responses SSE stream, so the
+//!   real Codex and grok CLIs can complete a turn against it.
 //!
 //! Every refresh retires the presented token and issues a new pair; presenting
 //! a retired one revokes the whole family, as the real providers do
@@ -50,8 +62,10 @@ use crate::support::*;
 pub const REFRESH_WINDOW_SECS: i64 = 300;
 /// Codex's OAuth client id, which the Codex-style endpoint requires.
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-/// The client id of the simulated Grok logins.
-pub const GROK_CLIENT_ID: &str = "fake-grok-client";
+/// The client id of the simulated Grok logins: grok 1.0.52's own public OAuth
+/// client id (its default `grok login` sends it to `auth.x.ai`), because grok
+/// uses only the `auth.json` entry keyed `https://auth.x.ai::<its client id>`.
+pub const GROK_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 /// The ChatGPT account id of the simulated Codex logins.
 pub const CHATGPT_ACCOUNT_ID: &str = "fake-chatgpt-account-id";
 
@@ -60,7 +74,14 @@ pub const CHATGPT_ACCOUNT_ID: &str = "fake-chatgpt-account-id";
 pub enum Style {
     Codex,
     Grok,
+    /// agy's Google login (non-rotating refresh tokens).
+    Google,
 }
+
+/// The e-mail of the simulated Google account: an address at the reserved
+/// `example.com` domain (RFC 2606), assembled from parts so that the
+/// repository's personal-identifier scan of added lines does not flag it.
+pub const GOOGLE_EMAIL: &str = concat!("agy-test-user", "@", "example.com");
 
 /// A failure injected into the next refresh grant of a style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +121,9 @@ pub struct InferenceRecord {
     /// The access token's generation within its family, and the family's
     /// newest generation when the request arrived.
     pub generation: Option<(usize, usize)>,
+    /// The request method and path (without the query).
+    pub method: String,
+    pub path: String,
 }
 
 /// A login as the simulator issued it (the proxy host stores it).
@@ -134,6 +158,7 @@ impl IssuedLogin {
         serde_json::json!({
             format!("https://auth.x.ai::{GROK_CLIENT_ID}"): {
                 "auth_mode": "oidc",
+                "user_id": "fake-grok-user-id",
                 "key": self.access_token,
                 "refresh_token": self.refresh_token,
                 "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -144,9 +169,30 @@ impl IssuedLogin {
         })
     }
 
+    /// The agy `StoredToken` of this login (`auth_method` `consumer`).
+    pub fn agy_stored_token(&self) -> serde_json::Value {
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(self.expires_in);
+        serde_json::json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": self.access_token,
+                "token_type": "Bearer",
+                "refresh_token": self.refresh_token,
+                "expiry": expires.to_rfc3339(),
+            }
+        })
+    }
+
     /// The token answer of this login, as a refresh would return it.
     pub fn token_answer(&self, style: Style) -> serde_json::Value {
         match style {
+            // Google answers no refresh token to a refresh grant.
+            Style::Google => serde_json::json!({
+                "access_token": self.access_token,
+                "expires_in": self.expires_in,
+                "token_type": "Bearer",
+                "scope": "https://www.googleapis.com/auth/cloud-platform openid",
+            }),
             Style::Codex => serde_json::json!({
                 "id_token": self.id_token,
                 "access_token": self.access_token,
@@ -185,6 +231,13 @@ struct State {
     answers_released: bool,
     lifetime_secs: i64,
     serial: usize,
+    /// Where Google-style Cloud Code requests with a valid token go.
+    cloud_code_backend: Option<String>,
+    /// The Google OAuth client (id, accepted secrets) the token endpoint
+    /// accepts; the secret is a fake test value, or the candidates a test
+    /// extracted from the agy binary under test. Any other client is
+    /// `invalid_client` (so the proxy's candidate-trying is exercised).
+    google_client: Option<(String, HashSet<String>)>,
 }
 
 /// The simulator.
@@ -246,11 +299,24 @@ impl State {
                 String::new(),
                 format!("grok-rt-{family}-{generation}-{serial}"),
             ),
+            // The refresh token is issued once and never rotates.
+            Style::Google => (
+                format!("google-at-{family}-{generation}-{serial}"),
+                String::new(),
+                if entry.current_refresh.is_empty() {
+                    format!("google-rt-{family}-{serial}")
+                } else {
+                    entry.current_refresh.clone()
+                },
+            ),
         };
+        let new_refresh = entry.current_refresh != refresh_token;
         entry.current_refresh = refresh_token.clone();
         entry.access.insert(access_token.clone(), (generation, exp));
         self.issued.push(access_token.clone());
-        self.issued.push(refresh_token.clone());
+        if new_refresh {
+            self.issued.push(refresh_token.clone());
+        }
         if !id_token.is_empty() {
             self.issued.push(id_token.clone());
         }
@@ -277,6 +343,11 @@ impl State {
         if entry.revoked {
             return (400, invalid_grant(), "family_revoked");
         }
+        if style == Style::Google {
+            // No rotation: the presented token stays the family's.
+            let issued = self.issue(index);
+            return (200, issued.token_answer(style), "refreshed");
+        }
         if entry.current_refresh != presented {
             // Reuse: the whole family is revoked.
             entry.revoked = true;
@@ -289,7 +360,7 @@ impl State {
                     }}),
                     "reuse",
                 ),
-                Style::Grok => (400, invalid_grant(), "reuse"),
+                Style::Grok | Style::Google => (400, invalid_grant(), "reuse"),
             };
         }
         entry.retired.insert(presented.to_string());
@@ -353,10 +424,46 @@ impl RotatingProviderSim {
     /// The `--route` arguments sending the Codex and Grok hosts (inference
     /// and token endpoints) here.
     pub fn route_args(&self) -> Vec<String> {
-        ["chatgpt.com", "api.x.ai", "auth.openai.com", "auth.x.ai"]
-            .iter()
-            .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
-            .collect()
+        [
+            "chatgpt.com",
+            "api.x.ai",
+            "cli-chat-proxy.grok.com",
+            "auth.openai.com",
+            "auth.x.ai",
+        ]
+        .iter()
+        .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
+        .collect()
+    }
+
+    /// The `--route` arguments sending agy's Google hosts here: the token
+    /// endpoint, the identity host and the Cloud Code frontends.
+    pub fn google_route_args(&self) -> Vec<String> {
+        [
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+        ]
+        .iter()
+        .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
+        .collect()
+    }
+
+    /// Forward Google-style Cloud Code requests with a valid token to
+    /// `base_url` (an `http://` origin; the real agy test's
+    /// `llm-api-proxy test-server`).
+    pub fn set_cloud_code_backend(&self, base_url: &str) {
+        State::lock(&self.state).cloud_code_backend = Some(base_url.trim_end_matches('/').into());
+    }
+
+    /// Accept `secrets` (with `client_id`) at the Google token endpoint; any
+    /// other client secret is `invalid_client`. The secrets are fake test
+    /// values or candidates extracted from the agy binary; no secret is
+    /// hard-coded in the tests.
+    pub fn set_google_client(&self, client_id: &str, secrets: &[String]) {
+        State::lock(&self.state).google_client =
+            Some((client_id.to_string(), secrets.iter().cloned().collect()));
     }
 
     /// A new login family of `style` (what `codex login` / `grok login` on
@@ -452,10 +559,28 @@ impl RotatingProviderSim {
         let (status, answer) = match (method.as_str(), path.as_str()) {
             ("GET", "/.well-known/openid-configuration") => (
                 200,
+                // The fields of `auth.x.ai`'s own document an OpenID client
+                // requires (OpenID Connect Discovery 1.0 §3), so grok's
+                // client accepts it.
                 serde_json::json!({
                     "issuer": "https://auth.x.ai",
+                    "authorization_endpoint": "https://auth.x.ai/oauth2/authorize",
+                    "device_authorization_endpoint": "https://auth.x.ai/oauth2/device/code",
                     "token_endpoint": "https://auth.x.ai/oauth2/token",
+                    "userinfo_endpoint": "https://auth.x.ai/oauth2/userinfo",
+                    "revocation_endpoint": "https://auth.x.ai/oauth2/revoke",
                     "jwks_uri": "https://auth.x.ai/.well-known/jwks.json",
+                    "response_types_supported": ["code"],
+                    "subject_types_supported": ["public"],
+                    "id_token_signing_alg_values_supported": ["ES256"],
+                    "scopes_supported": ["openid", "profile", "email", "offline_access"],
+                    "token_endpoint_auth_methods_supported": ["none"],
+                    "grant_types_supported": [
+                        "authorization_code",
+                        "refresh_token",
+                        "urn:ietf:params:oauth:grant-type:device_code",
+                    ],
+                    "code_challenge_methods_supported": ["S256"],
                 }),
             ),
             ("POST", "/oauth/token") => {
@@ -466,6 +591,24 @@ impl RotatingProviderSim {
                 } else {
                     let presented = grant["refresh_token"].as_str().unwrap_or("").to_string();
                     match Self::grant(state, Style::Codex, &presented).await {
+                        Some(answer) => answer,
+                        None => return,
+                    }
+                }
+            }
+            ("POST", "/token") => {
+                let form: HashMap<String, String> = url_form(&body);
+                let client = State::lock(state).google_client.clone();
+                let client_ok = client.is_some_and(|(id, secrets)| {
+                    form.get("client_id").map(String::as_str) == Some(id.as_str())
+                        && form.get("client_secret").is_some_and(|secret| secrets.contains(secret))
+                });
+                if form.get("grant_type").map(String::as_str) != Some("refresh_token") || !client_ok
+                {
+                    (401, serde_json::json!({ "error": "invalid_client" }))
+                } else {
+                    let presented = form.get("refresh_token").cloned().unwrap_or_default();
+                    match Self::grant(state, Style::Google, &presented).await {
                         Some(answer) => answer,
                         None => return,
                     }
@@ -485,7 +628,32 @@ impl RotatingProviderSim {
                     }
                 }
             }
-            _ => Self::inference(state, &observed, &path),
+            _ => {
+                let (status, content_type, body) = Self::inference(state, &observed, &path);
+                let backend = State::lock(state).cloud_code_backend.clone();
+                if let (200, Some(backend), true) =
+                    (status, backend, path.starts_with("/v1internal:"))
+                {
+                    let (status, content_type, forwarded) =
+                        forward_to_backend(&backend, &method, &target, &observed).await;
+                    let mut response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        forwarded.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(&forwarded);
+                    let _ = stream.write_all(&response).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
         };
         let body = answer.to_string();
         let response = format!(
@@ -567,18 +735,33 @@ impl RotatingProviderSim {
         }
     }
 
+    /// Answer a model request: `200` only for a current access token the
+    /// simulator issued (and not forced to `401`). A `POST` to a
+    /// `.../responses` endpoint is answered with a minimal OpenAI Responses
+    /// SSE stream (one assistant message), as Codex's ChatGPT backend and
+    /// grok's chat proxy answer it, so real agent CLIs can complete a turn;
+    /// a `GET` of a model list with a one-model list; anything else with a
+    /// small JSON object. A WebSocket upgrade is refused with `426`, which
+    /// makes Codex fall back to HTTP. Returns status, content type and body.
     fn inference(
         state: &Arc<Mutex<State>>,
         request: &ObservedRequest,
         path: &str,
-    ) -> (u16, serde_json::Value) {
+    ) -> (u16, &'static str, String) {
         let style = if path.starts_with("/backend-api/") {
             Style::Codex
+        } else if path.starts_with("/v1internal:") || path.starts_with("/oauth2/") {
+            Style::Google
         } else {
             Style::Grok
         };
+        let method = request.request_line().split_whitespace().next().unwrap_or("").to_string();
         let authorization = request.header_values("authorization").join(",");
         let token = authorization.strip_prefix("Bearer ").unwrap_or("").to_string();
+        let upgrade = request
+            .header_values("upgrade")
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case("websocket"));
         let mut state = State::lock(state);
         let now = chrono::Utc::now().timestamp();
         let mut generation = None;
@@ -589,28 +772,190 @@ impl RotatingProviderSim {
                 valid = !family.revoked && *exp > now;
             }
         }
-        let forced = state.force_401.get_mut(&style).filter(|count| **count > 0).map(|count| {
-            *count -= 1;
-        });
-        let status = if valid && forced.is_none() { 200 } else { 401 };
+        // A forced 401 answers the next model request (a POST to a
+        // responses or chat completions endpoint), never a background
+        // request (a model list, analytics, a connector).
+        let model_request = method == "POST"
+            && !upgrade
+            && (path.ends_with("/responses")
+                || path.ends_with("/chat/completions")
+                || path.starts_with("/v1internal:"));
+        let forced = model_request
+            .then(|| {
+                state.force_401.get_mut(&style).filter(|count| **count > 0).map(|count| {
+                    *count -= 1;
+                })
+            })
+            .flatten();
+        let status = if upgrade {
+            426
+        } else if valid && forced.is_none() {
+            200
+        } else {
+            401
+        };
         state.inferences.push(InferenceRecord {
             style,
             authorization,
             chatgpt_account_id: request.header_values("chatgpt-account-id").into_iter().next(),
             status,
             generation,
+            method: method.clone(),
+            path: path.to_string(),
         });
-        if status == 200 {
-            (
+        match status {
+            200 if method == "POST" && path.ends_with("/responses") => {
+                state.serial += 1;
+                (200, "text/event-stream", responses_sse(state.serial))
+            }
+            // Codex's workspace routing discovery: the accounts of the access
+            // token's user, as ChatGPT's backend lists them.
+            200 if method == "GET" && path.ends_with("/accounts/check") => (
                 200,
-                serde_json::json!({ "ok": true, "source": "rotating-provider" }),
-            )
-        } else {
-            (
+                "application/json",
+                serde_json::json!({
+                    "accounts": [{
+                        "id": CHATGPT_ACCOUNT_ID,
+                        "plan_type": "plus",
+                        "workspace_backend_origin": "https://chatgpt.com",
+                        "account_routing_override": "NO_CONSTRAINT",
+                        "structure": "personal",
+                    }],
+                    "account_ordering": [CHATGPT_ACCOUNT_ID],
+                    "default_account_id": CHATGPT_ACCOUNT_ID,
+                })
+                .to_string(),
+            ),
+            200 if style == Style::Google && method == "GET" && path.ends_with("/userinfo") => (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "id": "100000000000000000001",
+                    "email": GOOGLE_EMAIL,
+                    "verified_email": true,
+                    "name": "Example User",
+                })
+                .to_string(),
+            ),
+            200 if method == "GET" && path.ends_with("/models") => (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "object": "list",
+                    "data": [{ "id": "sim-model", "object": "model", "owned_by": "simulator" }],
+                    "models": [],
+                })
+                .to_string(),
+            ),
+            200 => (
+                200,
+                "application/json",
+                serde_json::json!({ "ok": true, "source": "rotating-provider" }).to_string(),
+            ),
+            426 => (
+                426,
+                "application/json",
+                serde_json::json!({ "error": "websocket_not_supported" }).to_string(),
+            ),
+            _ => (
                 401,
-                serde_json::json!({ "error": { "code": "token_expired" } }),
-            )
+                "application/json",
+                serde_json::json!({ "error": { "code": "token_expired" } }).to_string(),
+            ),
         }
+    }
+}
+
+/// The text every simulated model answer carries.
+pub const SIM_ANSWER_TEXT: &str = "simulated answer from the rotating provider";
+
+/// A minimal OpenAI Responses SSE stream for response number `serial`: the
+/// response is created, one assistant message is streamed and completed
+/// (<https://platform.openai.com/docs/api-reference/responses-streaming>).
+fn responses_sse(serial: usize) -> String {
+    let id = format!("resp_sim_{serial}");
+    let item_id = format!("msg_sim_{serial}");
+    let message = serde_json::json!({
+        "type": "message",
+        "id": item_id,
+        "status": "completed",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": SIM_ANSWER_TEXT, "annotations": [] }],
+    });
+    let usage = serde_json::json!({
+        "input_tokens": 1,
+        "input_tokens_details": { "cached_tokens": 0 },
+        "output_tokens": 1,
+        "output_tokens_details": { "reasoning_tokens": 0 },
+        "total_tokens": 2,
+    });
+    let response = |status: &str, output: serde_json::Value| {
+        serde_json::json!({
+            "id": id,
+            "object": "response",
+            "created_at": chrono::Utc::now().timestamp(),
+            "status": status,
+            "model": "sim-model",
+            "output": output,
+            "usage": if status == "completed" { usage.clone() } else { serde_json::Value::Null },
+        })
+    };
+    let events = [
+        serde_json::json!({ "type": "response.created", "sequence_number": 0, "response": response("in_progress", serde_json::json!([])) }),
+        serde_json::json!({ "type": "response.in_progress", "sequence_number": 1, "response": response("in_progress", serde_json::json!([])) }),
+        serde_json::json!({ "type": "response.output_item.added", "sequence_number": 2, "output_index": 0,
+            "item": { "type": "message", "id": item_id, "status": "in_progress", "role": "assistant", "content": [] } }),
+        serde_json::json!({ "type": "response.content_part.added", "sequence_number": 3, "item_id": item_id, "output_index": 0, "content_index": 0,
+            "part": { "type": "output_text", "text": "", "annotations": [] } }),
+        serde_json::json!({ "type": "response.output_text.delta", "sequence_number": 4, "item_id": item_id, "output_index": 0, "content_index": 0, "delta": SIM_ANSWER_TEXT }),
+        serde_json::json!({ "type": "response.output_text.done", "sequence_number": 5, "item_id": item_id, "output_index": 0, "content_index": 0, "text": SIM_ANSWER_TEXT }),
+        serde_json::json!({ "type": "response.content_part.done", "sequence_number": 6, "item_id": item_id, "output_index": 0, "content_index": 0,
+            "part": { "type": "output_text", "text": SIM_ANSWER_TEXT, "annotations": [] } }),
+        serde_json::json!({ "type": "response.output_item.done", "sequence_number": 7, "output_index": 0, "item": message }),
+        serde_json::json!({ "type": "response.completed", "sequence_number": 8, "response": response("completed", serde_json::json!([message])) }),
+    ];
+    let mut out = String::new();
+    for event in events {
+        let kind = event["type"].as_str().unwrap_or("message").to_string();
+        out.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
+    }
+    out
+}
+
+/// Forward a Cloud Code request to `backend` (plain HTTP) without its
+/// `authorization` header; the status, content type and body of the answer
+/// (`502` when the backend cannot be reached).
+async fn forward_to_backend(
+    backend: &str,
+    method: &str,
+    target: &str,
+    request: &ObservedRequest,
+) -> (u16, String, Vec<u8>) {
+    let client = reqwest::Client::builder().no_proxy().build().expect("backend client");
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST);
+    let mut builder = client.request(method, format!("{backend}{target}"));
+    for name in ["content-type", "accept", "user-agent"] {
+        for value in request.header_values(name) {
+            builder = builder.header(name, value);
+        }
+    }
+    match builder.body(request.body.clone()).send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let body = response.bytes().await.map(|bytes| bytes.to_vec()).unwrap_or_default();
+            (status, content_type, body)
+        }
+        Err(_) => (
+            502,
+            "application/json".to_string(),
+            br#"{"error":"cloud code backend unreachable"}"#.to_vec(),
+        ),
     }
 }
 

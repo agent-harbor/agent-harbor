@@ -59,9 +59,9 @@ use ah_local_db::{
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
     ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability, AccountCredentialFactor,
-    AccountCredentialFacts, AccountCredentialsUpdated, AccountLimitCollector, AccountLimitWindow,
-    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
-    AccountLimitsSort,
+    AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
+    AccountLimitCollector, AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits,
+    AccountLimitsList, AccountLimitsQuery, AccountLimitsSort,
 };
 use axum::{
     Extension, Json,
@@ -386,6 +386,14 @@ fn collector_view(row: &CollectorStateRow) -> AccountLimitCollector {
     }
 }
 
+/// The account's credential summary (AL4b), computed by the contract's one
+/// rule over the facts as served, so the list, the event and every client
+/// agree on it.
+fn credential_summary(rows: &AccountRows) -> AccountCredentialSummary {
+    let facts: Vec<AccountCredentialFacts> = rows.facts.iter().map(facts_view).collect();
+    AccountCredentialSummary::of(&rows.agent, &facts)
+}
+
 fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLimits {
     let expected = rows.expected_interval_ms();
     let limit_provider = rows.limit_provider();
@@ -405,6 +413,7 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         credentials: rows.facts.iter().map(facts_view).collect(),
         collectors: rows.collectors.iter().map(collector_view).collect(),
         no_limit_source: !limit_provider.has_limit_source(),
+        credential_summary: Some(credential_summary(rows)),
     }
 }
 
@@ -752,6 +761,7 @@ impl Feed {
                     signed_in: rows.signed_in().as_str().to_string(),
                     plan_tier: rows.plan_tier(),
                     availability: account_availability.clone(),
+                    credential_summary: Some(credential_summary(rows)),
                     credentials: rows.facts.iter().map(facts_view).collect(),
                     now_ms: now,
                 };

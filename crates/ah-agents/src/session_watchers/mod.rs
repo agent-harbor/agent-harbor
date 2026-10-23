@@ -40,7 +40,11 @@
 //! | GitHub Copilot | `<COPILOT_HOME or ~/.copilot>/session-state/<session-id>/events.jsonl` |
 //! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
-//! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
+//! | OpenCode | `<data>/opencode.db` (current) or `<data>/storage/session/{projectID}/ses_*.json` (1.1.x), `<data>` = `$XDG_DATA_HOME/opencode` on every platform (default `~/.local/share/opencode`; see `ah_core::agent_paths`) |
+//! | Cursor | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI store), `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` (lossy transcript), or one conversation of `<Cursor user dir>/globalStorage/state.vscdb` (IDE); see `crate::cursor_session` |
+//! | VS Code Copilot Chat | `<VS Code user dir>/workspaceStorage/<window>/chatSessions/<id>.json` (flat, before 1.109) or `.jsonl` (mutation log), or `globalStorage/emptyWindowChatSessions/<id>.json[l]`; see `crate::copilot_chat_session` |
+//! | Windsurf | `~/.codeium/windsurf/cascade/<id>.pb` (a sealed Cascade trajectory, read as AntiGravity's IDE `.pb`; `crate::windsurf_session`) |
+//! | Zed | `<Zed data dir>/threads/threads.db` (many threads), the legacy `threads/threads-db.1.mdb/data.mdb` (LMDB), or a text thread `conversations/*.zed.json`; see `crate::zed_session` |
 //! | AntiGravity (`agy`) | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` (complete) or `transcript.jsonl` (lossy: long fields elided); `<root>` is `antigravity-cli` by default, else the `--app_data_dir` value (`antigravity-cli/brain/<id>` is then a symlink into it) |
 //!
 //! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
@@ -78,9 +82,12 @@ pub mod agy;
 pub mod claude_code;
 pub mod codex;
 pub mod copilot;
+pub mod copilot_chat;
+pub mod cursor;
 pub mod gemini;
 pub mod goose;
 pub mod grok;
+pub mod ignored;
 pub mod one_shot;
 #[cfg(test)]
 mod one_shot_tests;
@@ -88,7 +95,9 @@ pub mod opencode;
 pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
+pub mod rendered;
 pub mod store_layout;
+pub mod zed;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -108,9 +117,15 @@ pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
-pub use gemini::GeminiSessionWatcher;
+pub use copilot_chat::CopilotChatSessionWatcher;
+pub use cursor::CursorSessionWatcher;
+pub use gemini::{
+    GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher, is_legacy_session_document,
+    is_migrated_legacy_session_document, legacy_session_document_records,
+};
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
+pub use ignored::IgnoredRecordReason;
 pub use one_shot::{holds_recognized_records, read_complete_session_file};
 pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession, OpenCodeSqliteSessionRow};
 pub use opencode_index::{
@@ -121,6 +136,7 @@ pub use store_layout::{
     GrokSessionSummary, GrokTranscriptlessSession, NonSessionStoreFile,
     grok_sessions_without_transcript, non_session_store_file, read_grok_session_summary,
 };
+pub use zed::ZedSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -135,12 +151,26 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// populated JSONL file. An already-open descriptor then remains at EOF on the
 /// old inode forever. Reopening at the last safe offset handles both that case
 /// and ordinary truncation without replaying bytes that were already consumed.
+///
+/// A file that only **grew** is never reopened: the caller's EOF read and this
+/// check are not atomic, so the agent can append in between, and the open
+/// descriptor will simply read those bytes next. Reopening there was a data
+/// loss, because the caller resets its line parser on a reopen and so dropped
+/// the partial line it had buffered (the start of a record still being
+/// written) while keeping the offset past it. The path is measured *before*
+/// the descriptor: for one file that only grows, the descriptor's size is then
+/// at least the path's, so a growth landing between the two measurements is
+/// still seen as unread bytes on the open file and not as a replacement.
 async fn reopen_session_file_if_size_changed(
     session_path: &Path,
+    open: &File,
     current_offset: u64,
 ) -> std::io::Result<Option<(File, u64)>> {
     let path_len = tokio::fs::metadata(session_path).await?.len();
     if path_len == current_offset {
+        return Ok(None);
+    }
+    if open.metadata().await?.len() > current_offset {
         return Ok(None);
     }
 
@@ -425,6 +455,26 @@ pub struct SqliteStoreSession {
     /// How many messages the store holds for it. A session with none has
     /// nothing to convert.
     pub message_count: u64,
+    /// The times the store records for it, in milliseconds since the Unix
+    /// epoch, earliest first ([`recorded_time_span_ms`]): Goose's first and
+    /// last message `created_timestamp` (stored in seconds), OpenCode's
+    /// `time_created` and `time_updated`, the Cursor IDE composer's
+    /// `lastUpdatedAt` (else `createdAt`). Empty when the store records none.
+    /// The rows themselves are not the records a reader converts, so a
+    /// reader that reports when a session happened (`ah session-file
+    /// audit`'s provenance) takes them from here.
+    pub recorded_times_ms: Vec<i64>,
+}
+
+/// The times a store records for one session, as
+/// [`SqliteStoreSession::recorded_times_ms`] holds them: earliest first,
+/// each once, without the unset ones (`None`, or at or before the Unix
+/// epoch, which no session was written at).
+pub fn recorded_time_span_ms(times: impl IntoIterator<Item = Option<i64>>) -> Vec<i64> {
+    let mut times: Vec<i64> = times.into_iter().flatten().filter(|millis| *millis > 0).collect();
+    times.sort_unstable();
+    times.dedup();
+    times
 }
 
 /// Counts the entries a line-oriented watcher could not parse.
@@ -983,6 +1033,45 @@ impl ParentChainGate {
     }
 }
 
+/// Whether `path_str` (with `/` separators) is a session file in an OpenCode
+/// data directory, wherever that directory is.
+///
+/// OpenCode's data directory is `$XDG_DATA_HOME/opencode` on every platform
+/// (`~/.local/share/opencode` by default, `%LOCALAPPDATA%\opencode` on a
+/// Windows host that sets `XDG_DATA_HOME` to `%LOCALAPPDATA%`; see
+/// `ah_core::agent_paths`), so its location is arbitrary and only its name
+/// and inner layout identify it. Accepted, under a directory named exactly
+/// `opencode`:
+///
+/// - `opencode.db`, or `opencode-<channel>.db` of another release channel's
+///   builds (the SQLite store of OpenCode >= 1.2;
+///   [`opencode_index::is_opencode_sqlite_store_name`]);
+/// - `storage/session/<projectID>/ses_*.json` (OpenCode 1.1.x);
+/// - `sessions/<session-id>.json` (older OpenCode).
+fn is_opencode_store_path(path_str: &str) -> bool {
+    let data_dir = format!("/{}/", ah_core::agent_paths::OPENCODE_APP_DIR_NAME);
+    // A leading `/` lets a relative path that starts at the data directory
+    // match as well.
+    let rooted = if path_str.starts_with('/') {
+        std::borrow::Cow::Borrowed(path_str)
+    } else {
+        std::borrow::Cow::Owned(format!("/{path_str}"))
+    };
+    let Some((before_name, file_name)) = rooted.rsplit_once('/') else {
+        return false;
+    };
+    if opencode_index::is_opencode_sqlite_store_name(file_name) {
+        return format!("{before_name}/").ends_with(&data_dir);
+    }
+    file_name.ends_with(".json")
+        && [
+            format!("{data_dir}storage/session/"),
+            format!("{data_dir}sessions/"),
+        ]
+        .iter()
+        .any(|layout| rooted.contains(layout.as_str()))
+}
+
 /// Infer the agent type from a session file path.
 ///
 /// This function examines the file path to determine which agent created
@@ -1094,28 +1183,12 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Goose;
     }
 
-    // OpenCode SQLite stores: ~/.local/share/opencode/opencode.db, or
-    // opencode-<channel>.db for a build of another release channel
-    // (opencode-stable.db, opencode-local.db, …); see
-    // `opencode_index::is_opencode_sqlite_store_name`.
-    if path_str.contains(".local/share/opencode/")
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(opencode_index::is_opencode_sqlite_store_name)
-    {
-        return AgentType::OpenCode;
-    }
-
-    // OpenCode 1.1.x: ~/.local/share/opencode/storage/session/{projectID}/ses_*.json
-    // The session files are named with a "ses_" prefix.
-    if path_str.contains(".local/share/opencode/storage/session/") && path_str.ends_with(".json") {
-        return AgentType::OpenCode;
-    }
-
-    // OpenCode (legacy): ~/.local/share/opencode/sessions/<session-id>.json
-    // Keep for backwards compatibility with older OpenCode versions.
-    if path_str.contains(".local/share/opencode/sessions/") && path_str.ends_with(".json") {
+    // OpenCode: its SQLite stores (`opencode.db`, or `opencode-<channel>.db`
+    // for a build of another release channel; see
+    // `opencode_index::is_opencode_sqlite_store_name`) and session JSON files
+    // under any data directory named `opencode` (`~/.local/share/opencode`,
+    // `$XDG_DATA_HOME/opencode`, `%LOCALAPPDATA%\opencode`).
+    if is_opencode_store_path(&path_str) {
         return AgentType::OpenCode;
     }
 
@@ -1164,6 +1237,35 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     if crate::agy_session::source::is_agy_store_path(path) {
         return AgentType::AntiGravity;
     }
+
+    // Cursor: the CLI's per-conversation store
+    // (`chats/<md5(cwd)>/<id>/store.db`), its agent transcripts
+    // (`agent-transcripts/<id>/<id>.jsonl`, `…/<parent>/subagents/<id>.jsonl`)
+    // and the IDE's `Cursor/User/globalStorage/state.vscdb`
+    // (`crate::cursor_session::paths`).
+    if crate::cursor_session::CursorSourceKind::of_path(path).is_some() {
+        return AgentType::Cursor;
+    }
+
+    // VS Code Copilot Chat: `workspaceStorage/<window>/chatSessions/<id>.json[l]`
+    // and the global `emptyWindowChatSessions/` and `transferredChatSessions/`
+    // (`crate::copilot_chat_session::paths`).
+    if crate::copilot_chat_session::CopilotChatSourceKind::of_path(path).is_some() {
+        return AgentType::CopilotChat;
+    }
+
+    // Windsurf: a Cascade trajectory, `.codeium/windsurf*/cascade/<uuid>.pb`
+    // (`crate::windsurf_session`).
+    if crate::windsurf_session::is_cascade_path(path) {
+        return AgentType::Windsurf;
+    }
+
+    // Zed: `threads/threads.db`, the legacy `threads/threads-db.<n>.mdb/data.mdb`
+    // and `conversations/*.zed.json` (`crate::zed_session`).
+    if crate::zed_session::ZedStoreFile::of_path(path).is_some_and(|kind| kind.is_session_source())
+    {
+        return AgentType::Zed;
+    }
     if crate::agy_session::source::is_agy_transcript_path(path)
         || (path_str.contains("antigravity-cli/brain/")
             && path
@@ -1205,6 +1307,12 @@ pub async fn create_watcher_for_path(
         AgentType::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
         AgentType::Copilot => Box::new(CopilotSessionWatcher::new(path.to_path_buf())),
         AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path.to_path_buf())),
+        AgentType::Cursor => Box::new(CursorSessionWatcher::new(path.to_path_buf())),
+        AgentType::CopilotChat => Box::new(CopilotChatSessionWatcher::new(path.to_path_buf())),
+        AgentType::Windsurf => {
+            Box::new(AntiGravitySessionWatcher::for_windsurf(path.to_path_buf()))
+        }
+        AgentType::Zed => Box::new(ZedSessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }
@@ -1216,6 +1324,41 @@ pub async fn create_watcher_for_path(
     };
 
     Ok((watcher, agent_type))
+}
+
+/// U+FEFF, the byte order mark, which a UTF-8 file may start with: three
+/// bytes, `EF BB BF`. Windows PowerShell 5.1 writes one when a session file
+/// is rewritten with `Out-File` or `Set-Content -Encoding UTF8`
+/// (<https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding>);
+/// RFC 8259 §8.1 (<https://www.rfc-editor.org/rfc/rfc8259#section-8.1>)
+/// lets a JSON parser ignore it, and `serde_json` does not. `str::trim`
+/// keeps it too: it is not white space.
+pub const UTF8_BOM: char = '\u{feff}';
+
+/// `text`, the start of a file, without one leading [`UTF8_BOM`].
+pub fn strip_leading_bom(text: &str) -> &str {
+    text.strip_prefix(UTF8_BOM).unwrap_or(text)
+}
+
+/// The text of the JSONL record on `line`, a line that starts at byte
+/// `line_offset` of its file: the line trimmed, and for the file's first
+/// line (offset 0) without one leading [`UTF8_BOM`]. The converters
+/// ([`IncrementalJsonlParser`]), `ah session-file`'s input sniff and the
+/// audit's record scan take a session file's records through this, so a
+/// record's text (its `raw_json`, and the audit's line hash) is the same
+/// whoever reads it. A reader that reads a whole file as text strips the
+/// BOM with [`strip_leading_bom`] instead.
+///
+/// The BOM's bytes still count toward the offsets of the lines that follow:
+/// offsets are positions in the file. A BOM anywhere else is the record's
+/// own text and leaves it unparseable, as it is.
+pub fn jsonl_record_text(line: &str, line_offset: u64) -> &str {
+    let line = if line_offset == 0 {
+        strip_leading_bom(line)
+    } else {
+        line
+    };
+    line.trim()
 }
 
 /// Incremental JSONL parser for append-only session files.
@@ -1274,10 +1417,11 @@ impl IncrementalJsonlParser {
             self.line_buffer[consumed..].iter().position(|byte| *byte == b'\n')
         {
             let newline = consumed + relative_newline;
+            let line_offset = buffered_start + consumed as u64;
             let line = String::from_utf8_lossy(&self.line_buffer[consumed..newline]);
-            let trimmed = line.trim();
+            let trimmed = jsonl_record_text(&line, line_offset);
             if !trimmed.is_empty() {
-                results.push((buffered_start + consumed as u64, trimmed.to_string()));
+                results.push((line_offset, trimmed.to_string()));
             }
             consumed = newline + 1;
         }
@@ -1302,6 +1446,34 @@ impl IncrementalJsonlParser {
     pub fn has_partial_line(&self) -> bool {
         !self.line_buffer.is_empty()
     }
+
+    /// The offset just past the last complete line: [`Self::offset`] less the
+    /// buffered partial line. A reader whose progress marker must not count
+    /// bytes it has not turned into records yet reports this one.
+    pub fn complete_offset(&self) -> u64 {
+        self.offset.saturating_sub(self.line_buffer.len() as u64)
+    }
+
+    /// Take the buffered partial line, with its offset, when it is already a
+    /// complete JSON value: the last record of a file written whole without a
+    /// trailing newline (Cursor's agent transcripts are, `crate::cursor_session`).
+    ///
+    /// A JSON value that parses cannot grow into another record without a
+    /// newline first, so taking it never splits a record a writer is still
+    /// appending; the newline that may follow it later yields an empty line,
+    /// which [`Self::parse_new_content`] skips. A partial line that does not
+    /// parse (a record still being written) stays buffered.
+    pub fn take_complete_partial_line(&mut self) -> Option<(u64, String)> {
+        let start = self.offset.saturating_sub(self.line_buffer.len() as u64);
+        let line = String::from_utf8_lossy(&self.line_buffer);
+        let trimmed = jsonl_record_text(&line, start);
+        if trimmed.is_empty() || serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
+            return None;
+        }
+        let record = trimmed.to_string();
+        self.line_buffer.clear();
+        Some((start, record))
+    }
 }
 
 /// Content hash for deduplication with PTY-detected messages.
@@ -1323,6 +1495,74 @@ pub fn content_hash(content: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session file that merely grew between a watcher's EOF read and its
+    /// size check is not reopened. Reopening resets the line parser, so the
+    /// partial line it had buffered (the first half of a record the agent
+    /// was still writing) was dropped while the offset stayed past it: the
+    /// record's second half was then parsed alone and the record was lost.
+    /// That is the race behind the occasional
+    /// `c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole`
+    /// failure; this pins the decision itself, without the timing.
+    #[tokio::test]
+    async fn a_file_that_grew_after_the_eof_read_is_not_reopened() {
+        use tokio::io::AsyncReadExt as _;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("growing.jsonl");
+        std::fs::write(&path, b"{\"complete\":1}\n{\"partial\":").expect("write");
+        let mut file = File::open(&path).await.expect("open");
+        let mut consumed = Vec::new();
+        file.read_to_end(&mut consumed).await.expect("read to EOF");
+        let offset = consumed.len() as u64;
+
+        // The writer finishes the record after the read hit EOF and before
+        // the watcher checks the path.
+        let mut appender = std::fs::OpenOptions::new().append(true).open(&path).expect("open");
+        std::io::Write::write_all(&mut appender, b"2}\n").expect("append");
+        drop(appender);
+
+        let reopened = reopen_session_file_if_size_changed(&path, &file, offset)
+            .await
+            .expect("check the path");
+        assert!(
+            reopened.is_none(),
+            "the open descriptor still has the appended bytes to read; reopening would discard \
+             the buffered partial line"
+        );
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).await.expect("read the rest");
+        assert_eq!(rest, b"2}\n");
+    }
+
+    /// The case reopening exists for still reopens: the path now names a
+    /// different, populated file while the open descriptor sits at EOF on
+    /// the old one (an empty placeholder atomically replaced), and a
+    /// truncated file is reopened at its new end.
+    #[tokio::test]
+    async fn a_replaced_or_truncated_file_is_reopened() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("replaced.jsonl");
+        std::fs::write(&path, b"").expect("placeholder");
+        let placeholder = File::open(&path).await.expect("open");
+        let staged = dir.path().join("staged.jsonl");
+        std::fs::write(&staged, b"{\"a\":1}\n").expect("stage");
+        std::fs::rename(&staged, &path).expect("replace");
+        let (_, resume) = reopen_session_file_if_size_changed(&path, &placeholder, 0)
+            .await
+            .expect("check")
+            .expect("a replaced file is reopened");
+        assert_eq!(resume, 0);
+
+        let truncated = dir.path().join("truncated.jsonl");
+        std::fs::write(&truncated, b"{\"a\":1}\n{\"b\":2}\n").expect("write");
+        let open = File::open(&truncated).await.expect("open");
+        std::fs::write(&truncated, b"{\"c\":3}\n").expect("truncate and rewrite");
+        let (_, resume) = reopen_session_file_if_size_changed(&truncated, &open, 16)
+            .await
+            .expect("check")
+            .expect("a truncated file is reopened");
+        assert_eq!(resume, 8);
+    }
 
     // ========================================================================
     // Agent Type Inference Tests
@@ -1387,6 +1627,64 @@ mod tests {
             let result = infer_agent_type_from_path(Path::new(path));
             assert_eq!(result, AgentType::OpenCode, "Failed for path: {}", path);
         }
+    }
+
+    /// OpenCode stores outside `~/.local/share` (FSA2w W1): on Windows a host
+    /// that sets `XDG_DATA_HOME=%LOCALAPPDATA%` keeps OpenCode's store at
+    /// `%LOCALAPPDATA%\opencode`, and any `XDG_DATA_HOME` moves it on every
+    /// platform. The audit's discovery recognizes OpenCode files by this
+    /// inference alone, so before the fix such a store was never discovered.
+    /// Windows separators are classified on every host (paths may come from
+    /// another machine), and look-alikes that are not an OpenCode data
+    /// directory stay unknown.
+    #[test]
+    fn test_infer_agent_type_opencode_outside_the_xdg_default() {
+        let log_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/session-watchers")
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("infer_agent_type_opencode_outside_the_xdg_default.log");
+        let opencode = [
+            r"C:\Users\dev\AppData\Local\opencode\opencode.db",
+            r"C:\Users\dev\AppData\Local\opencode\opencode-stable.db",
+            r"C:\Users\dev\AppData\Local\opencode\opencode-local.db",
+            r"C:\Users\dev\AppData\Local\opencode\storage\session\global\ses_123.json",
+            r"C:\Users\dev\AppData\Local\opencode\sessions\session-123.json",
+            "C:/Users/dev/AppData/Local/opencode/opencode.db",
+            "/srv/xdg-data/opencode/opencode.db",
+            "/srv/xdg-data/opencode/storage/session/0123abcd/ses_456.json",
+            "opencode/opencode.db",
+        ];
+        let not_opencode = [
+            // The store's name, outside a data directory named `opencode`.
+            r"C:\Users\dev\AppData\Local\notopencode\opencode.db",
+            "/srv/data/opencode.db",
+            "/srv/data/opencode-old/opencode.db",
+            // Other files of the data directory.
+            r"C:\Users\dev\AppData\Local\opencode\storage\message\ses_1\msg_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\storage\part\msg_1\prt_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\storage\session_diff\ses_1.json",
+            r"C:\Users\dev\AppData\Local\opencode\models.json",
+            r"C:\Users\dev\AppData\Local\opencode\other.db",
+        ];
+        let mut log = String::new();
+        let mut misclassified = Vec::new();
+        for (paths, expect_opencode) in [(&opencode[..], true), (&not_opencode[..], false)] {
+            for path in paths {
+                let result = infer_agent_type_from_path(Path::new(path));
+                log.push_str(&format!("{path} => {result:?}\n"));
+                if (result == AgentType::OpenCode) != expect_opencode {
+                    misclassified.push(*path);
+                }
+            }
+        }
+        let written = std::fs::create_dir_all(log_path.parent().expect("log dir"))
+            .and_then(|()| std::fs::write(&log_path, &log));
+        assert!(
+            misclassified.is_empty(),
+            "misclassified {misclassified:?}; log: {} ({} bytes, written: {written:?})",
+            log_path.display(),
+            log.len()
+        );
     }
 
     #[test]
@@ -1566,6 +1864,60 @@ mod tests {
         );
         assert_eq!(parser.offset(), line.len() as u64);
         assert!(!parser.has_partial_line());
+    }
+
+    /// A store's session times are kept earliest first, each once, without
+    /// the unset ones: OpenCode's `time_created` comes before its
+    /// `time_updated` whichever order a reader passes them in.
+    #[test]
+    fn recorded_time_spans_are_ordered_and_skip_unset_times() {
+        assert_eq!(recorded_time_span_ms([Some(50), Some(5)]), vec![5, 50]);
+        assert_eq!(recorded_time_span_ms([Some(7), Some(7)]), vec![7]);
+        assert_eq!(
+            recorded_time_span_ms([None, Some(0), Some(-3), Some(9)]),
+            vec![9]
+        );
+        assert_eq!(recorded_time_span_ms([None, None]), Vec::<i64>::new());
+    }
+
+    /// A JSONL file rewritten by Windows PowerShell 5.1 (`Out-File`,
+    /// `Set-Content -Encoding UTF8`) starts with a UTF-8 byte order mark.
+    /// It is not part of the first record, but its three bytes still count
+    /// toward every offset; a BOM anywhere else is the record's own text.
+    #[test]
+    fn a_utf8_bom_is_dropped_only_at_the_start_of_the_file() {
+        let content = "\u{feff}{\"a\":1}\n{\"b\":2}\n\u{feff}{\"c\":3}\n";
+        let expected = vec![
+            (0, "{\"a\":1}".to_string()),
+            (11, "{\"b\":2}".to_string()),
+            (19, "\u{feff}{\"c\":3}".to_string()),
+        ];
+        let mut parser = IncrementalJsonlParser::new(0);
+        assert_eq!(parser.parse_new_content(content.as_bytes()), expected);
+        assert_eq!(parser.offset(), content.len() as u64);
+
+        // The same when every read is one byte, splitting the BOM itself.
+        let mut parser = IncrementalJsonlParser::new(0);
+        let mut results = Vec::new();
+        for byte in content.as_bytes() {
+            results.extend(parser.parse_new_content(std::slice::from_ref(byte)));
+        }
+        assert_eq!(results, expected);
+
+        // A whole file written without a trailing newline.
+        let mut parser = IncrementalJsonlParser::new(0);
+        assert!(parser.parse_new_content("\u{feff}{\"a\":1}".as_bytes()).is_empty());
+        assert_eq!(
+            parser.take_complete_partial_line(),
+            Some((0, "{\"a\":1}".to_string()))
+        );
+
+        // A read resumed past the start of the file keeps what it reads.
+        let mut parser = IncrementalJsonlParser::new(8);
+        assert_eq!(
+            parser.parse_new_content("\u{feff}{\"b\":2}\n".as_bytes()),
+            vec![(8, "\u{feff}{\"b\":2}".to_string())]
+        );
     }
 
     #[test]

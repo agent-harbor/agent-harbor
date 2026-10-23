@@ -24,40 +24,25 @@ on:
   # Enable option to manually run the action:
   workflow_dispatch:
 
-  # Work lands on `agents` directly and reaches `dev` through a promotion PR.
-  # A push to `agents` runs the always-on set -- `lint`, the Rust test shard
-  # (with the Linux integration step), `sandbox-isolation` and the `Rust
-  # tests` gate over them -- so a regression is attributed to the commit that
-  # introduced it while its author still has the context. Every other job
-  # carries `if: github.event_name != 'push'` (or depends on one that does)
-  # and runs on the promotion PR and in the merge queue: at ~45 pushes a day
-  # the full fan-out would starve a runner fleet that already queues. The
-  # other workflows do not run on push to `agents` at all: nix-ci.yml deploys
-  # the install script to Cloudflare Pages under the branch name, and
-  # durable-ha-ci.yml runs a KVM job. Pinned by
+  # No push trigger, and no pull requests into `agents`: no CI runs on
+  # `agents` (metacraft-dev-guidelines policies/branching-policy.md,
+  # "`agents` Has No CI: Local Gates Only", operator decision 2026-09-29).
+  # Its gates are local; the full suite below runs on the promotion PR from
+  # `agents-to-dev-<date>` into `dev` and in the merge queue, and anyone can
+  # still run it on `agents` by hand through workflow_dispatch. Pinned by
   # tests/agents_branch_ci_contract.py.
-  push:
-    branches:
-      - agents
-
-  # Run on PRs that target `dev` or `agents`:
+  #
+  # Run on PRs that target `dev`:
   pull_request:
     branches:
       - dev
-      - agents
 
   # Run the pipeline for each PR part of merge queues as well
   merge_group:
 
-# One run per pull request, the newest cancelling the one it supersedes. A
-# push to `agents` is keyed by its commit and never cancelled: a shard runs up
-# to 180 minutes and the branch sees tens of pushes a day, so a group keyed by
-# the branch ref would cancel most push runs and pin a failure to a range of
-# commits -- the opposite of what the `push` trigger is for. The cost is one
-# run of the always-on set per push. Pinned by tests/agents_branch_ci_contract.py.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CHECK_MERMAID: ${{ vars.CHECK_MERMAID }}
@@ -251,7 +236,7 @@ jobs:
       - name: Verify complete Extras CI coverage
         run: just test-extras-ci-coverage-contract
 
-      - name: Verify agents-branch CI coverage
+      - name: Verify agents-branch CI policy
         run: just test-agents-branch-ci-contract
 
       - name: Verify content-bound large-file hook policy
@@ -532,6 +517,29 @@ jobs:
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just test-rust-package-focused sandbox-fs
 
+      # TPWI M23 residual 4: the ah-vault `tpm` feature's tests. They are NOT
+      # in the default-feature `--lib` shard below, because `tpm` is off by
+      # default and `tests/tpwi_m23_tpm_pcr_binding.rs` is
+      # `#![cfg(tpm_backend)]`. Before this step
+      # `grep -rn "features tpm|all-features" .github/workflows/*.yml Justfile`
+      # printed NOTHING: `.pre-commit-config.yaml`'s clippy hook sets
+      # `FEATURES="--all-features"` on Linux, so these tests were COMPILED at
+      # every commit and RUN by nothing. The PCR refusal is the only assertion
+      # that distinguishes a TPM-bound pin policy from a file, so a
+      # compile-only gate leaves it as a check that exists and is never called.
+      #
+      # Linux and shard 1 only: `nix/devshell.nix` lists `pkgs.swtpm` and
+      # `pkgs.tpm2-tools` inside its `linuxPackages` block, so the software TPM
+      # exists on these runners through `devshell: default` and on no macOS
+      # one. The suite needs no Postgres, daemon, display or privilege: it
+      # starts its own `swtpm` on loopback ports in its own TempDir. It REFUSES
+      # rather than skips when swtpm or a `tpm2_*` tool is unreachable, so a
+      # runner image that loses them fails loudly here instead of going
+      # vacuously green.
+      - name: Run ah-vault TPM seal/unseal and PCR-binding tests (swtpm, --features tpm)
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        run: just test-rust-package-focused ah-vault --locked --features tpm --retries 0
+
       - name: Check compilation
         if: matrix.shard == 1
         run: just check
@@ -698,10 +706,6 @@ jobs:
   # Postgres path FAILS here instead of skipping green.
   # --------------------------------------------------------------------------
   commercial-platform-pg:
-    # Not on pushes to `agents` (see the `push` trigger above): this leg
-    # compiles the platform workspace; the `Rust tests` gate accepts it as
-    # skipped on push and requires it everywhere else.
-    if: github.event_name != 'push'
     name: Commercial platform Postgres tests
     # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
@@ -977,7 +981,7 @@ jobs:
     if: always()
     steps:
       # tests/agents_branch_ci_contract.py runs this script over every
-      # combination of results and events; keep it free of other expressions.
+      # combination of results; keep it free of other expressions.
       - name: Check shard results
         run: |
           if [ "${{ needs.test.result }}" != "success" ]; then
@@ -988,17 +992,8 @@ jobs:
             echo "::error::sandbox-isolation failed (result: ${{ needs.sandbox-isolation.result }})"
             exit 1
           fi
-          # commercial-platform-pg is off pushes to `agents` (its `if`), so on
-          # a push it reports `skipped`; a failed or cancelled leg is red on
-          # every event, and on every other event it must have run.
-          platform="${{ needs.commercial-platform-pg.result }}"
-          if [ "${{ github.event_name }}" = "push" ]; then
-            if [ "$platform" != "success" ] && [ "$platform" != "skipped" ]; then
-              echo "::error::commercial-platform-pg failed (result: $platform)"
-              exit 1
-            fi
-          elif [ "$platform" != "success" ]; then
-            echo "::error::commercial-platform-pg failed (result: $platform)"
+          if [ "${{ needs.commercial-platform-pg.result }}" != "success" ]; then
+            echo "::error::commercial-platform-pg failed (result: ${{ needs.commercial-platform-pg.result }})"
             exit 1
           fi
 
@@ -1029,8 +1024,6 @@ jobs:
   # suite, and no two steps in a job overlap.
   # --------------------------------------------------------------------------
   typescript:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     name: TypeScript tests | ${{ matrix.name }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -1094,8 +1087,7 @@ jobs:
     needs: [typescript]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
-    # always(): inspect a failed suite; not on push, where the suites are off.
-    if: always() && github.event_name != 'push'
+    if: always()
     steps:
       - name: Check suite results
         run: |
@@ -1178,8 +1170,6 @@ jobs:
         run: just test-cloud-automation-playwright-mock
 
   commitlint:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
 
@@ -1250,8 +1240,6 @@ jobs:
         run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
 
   webui:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
     # `nix build`, so Attic cannot cache its output — only a persistent
     # CARGO_TARGET_DIR can. Bare-metal hosts keep that cache warm across runs;
@@ -1334,8 +1322,6 @@ jobs:
       #     BASE_URL: http://localhost:3000
 
   editor-support-benchmarks:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     name: Editor support benchmarks (warning-only)
     # `bare-metal`: timing-sensitive; measured without container overhead.
     # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
@@ -1393,8 +1379,6 @@ jobs:
   # preflight job, so a saturated fleet does not queue a job twice.
   build-electron-windows:
     name: Build Electron Windows packages
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung build instead of holding a runner.
     timeout-minutes: 120
@@ -1602,8 +1586,6 @@ jobs:
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
     name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung shard instead of holding a runner.
     timeout-minutes: 240
@@ -1880,8 +1862,6 @@ jobs:
   # so its failures do not heal by re-running.
   # --------------------------------------------------------------------------
   cache-substitution-windows:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     name: Cache substitution | windows-x64
     # Self-hosted, and deliberately NOT through the CI_RUNNER_MODE switch: the
     # shared cache is reachable only from the fleet (repro-cache resolves to a
@@ -2160,8 +2140,6 @@ jobs:
   # Build Linux packages once, then test across multiple distros
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     name: Build Linux packages
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 150
@@ -2218,8 +2196,10 @@ jobs:
   verify-deb-packages:
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2265,8 +2245,10 @@ jobs:
   verify-rpm-packages:
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2310,8 +2292,10 @@ jobs:
   verify-archlinux-packages:
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     steps:
@@ -2346,8 +2330,10 @@ jobs:
   verify-alpine-packages:
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     steps:
@@ -2384,8 +2370,10 @@ jobs:
   verify-install-script:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false

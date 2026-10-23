@@ -58,6 +58,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::task::TaskTracker;
 
+use ah_account_limits::UsageEndpoint;
 use ah_config_types::secret_shielding::SecretShieldMode;
 use ah_domain_types::monitor_bootstrap::SYNTHETIC_TOOL_USE_ID_PREFIX;
 
@@ -219,14 +220,76 @@ fn record_account_limit_headers<'h>(
     else {
         return;
     };
-    let account = active.map(|credential| credential.id.as_str()).or(context
+    if let Some(account) = limit_attributed_account(context, active) {
+        recorder.record_response(account, None, headers);
+    }
+}
+
+/// The account a response's limits are attributed to: the rewriter's active
+/// profile (the credential the request actually carried), else the
+/// launcher's `--credential-account`.
+fn limit_attributed_account<'a>(
+    context: &'a MitmProxyContext,
+    active: Option<&'a ActiveAccountCredential>,
+) -> Option<&'a str> {
+    active.map(|credential| credential.id.as_str()).or(context
         .cost_capture
         .attribution
         .credential_account
-        .as_deref());
-    if let Some(account) = account {
-        recorder.record_response(account, None, headers);
+        .as_deref())
+}
+
+/// Record the body of an agent's own usage call (Account Limits Dashboard
+/// AL8, spec § Rank 1, "Bodies"): Claude Code's `/api/oauth/usage`, Codex's
+/// `/backend-api/wham/usage` or Gemini CLI's `retrieveUserQuota`, matched by
+/// host, method and path ([`UsageEndpoint::for_request`]), attributed like
+/// the limit headers ([`limit_attributed_account`]).
+///
+/// Only a successful response is read, and only when `response_summary` holds
+/// the whole body (`response_body_bytes` of it; a usage body is a few
+/// kilobytes, far below the summary's bound). The body is parsed in memory by
+/// [`AccountLimitRecorder::record_usage_body`]; it is never stored.
+fn record_account_usage_body(
+    context: &MitmProxyContext,
+    active: Option<&ActiveAccountCredential>,
+    capture: &MitmCapture,
+    headers: &http::HeaderMap,
+    response_summary: &[u8],
+) {
+    let Some(recorder) = context.account_cache.limits.as_ref() else {
+        return;
+    };
+    let Some(endpoint) =
+        UsageEndpoint::for_request(&capture.origin_host, &capture.method, &capture.path)
+    else {
+        return;
+    };
+    if !(200..300).contains(&capture.status) {
+        return;
     }
+    if !summary_is_whole_body(capture.response_body_bytes, response_summary) {
+        tracing::debug!(
+            endpoint = endpoint.path(),
+            body_bytes = capture.response_body_bytes,
+            "account limits: a usage body larger than the response summary is not recorded"
+        );
+        return;
+    }
+    let Some(account) = limit_attributed_account(context, active) else {
+        return;
+    };
+    let content_encoding = headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok());
+    recorder.record_usage_body(account, endpoint, content_encoding, response_summary);
+}
+
+/// Whether a response summary is the whole body of `body_bytes` bytes. Both
+/// checks are needed: an overflowed summary is its head, a `\n\n` marker and
+/// part of its tail (`ResponseSummary::finish`), and that can come to exactly
+/// the body's length while not being the body.
+fn summary_is_whole_body(body_bytes: usize, summary: &[u8]) -> bool {
+    body_bytes <= RESPONSE_SUMMARY_BYTES && body_bytes == summary.len()
 }
 
 /// `(name, value)` pairs of a response header map, skipping values that are
@@ -580,7 +643,7 @@ pub struct TlsMitmProxy {
 /// unrelated traffic. The remote proxy (`crate::remote`) serves many devices
 /// and injects real credentials, so it must not be a general-purpose relay:
 /// it refuses unrouted targets without dialing them
-/// (`specs/Remote-LLM-Proxy.md` § Device authentication).
+/// (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectPolicy {
     /// Relay an unrouted target as an opaque TCP tunnel (local capture).
@@ -1130,6 +1193,23 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// query-string credentials such as `?key=`).
     fn rewrite_upstream_url(&self, url: &mut reqwest::Url);
 
+    /// Answer a request without sending anything upstream: `Some(answer)` is
+    /// written to the agent as the response and nothing is forwarded; `None`
+    /// forwards the request as usual. Called once the whole request body has
+    /// been read, before any other stage. The remote proxy answers the token
+    /// endpoint hosts of held logins this way (`crate::remote::auth_host`);
+    /// the answer's body must be secret-free.
+    fn answer_locally<'a>(
+        &'a self,
+        _origin_host: &'a str,
+        _method: &'a str,
+        _target: &'a str,
+        _headers: &'a [(String, String)],
+        _body: &'a [u8],
+    ) -> futures::future::BoxFuture<'a, Option<UpstreamRefusal>> {
+        Box::pin(async { None })
+    }
+
     /// The headers to send upstream for a request to `origin_host`, in place
     /// of the agent's `headers`, looked up for this request (a held login's
     /// access token can change while a tunnel is open). An `Err` refuses the
@@ -1167,8 +1247,10 @@ pub(crate) struct UpstreamHeaders {
     pub(crate) credential_generation: Option<u64>,
 }
 
-/// A request refused before anything was sent upstream: the status, an
-/// optional `Retry-After` (seconds) and a secret-free body.
+/// A request refused (or answered by the proxy itself, see
+/// [`UpstreamRequestHooks::answer_locally`]) before anything was sent
+/// upstream: the status, an optional `Retry-After` (seconds) and a
+/// secret-free body.
 #[derive(Debug, Clone)]
 pub(crate) struct UpstreamRefusal {
     pub(crate) status: u16,
@@ -1383,6 +1465,21 @@ where
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
     }
+    if let Some(hooks) = &context.upstream_hooks {
+        if let Some(answer) = hooks
+            .answer_locally(
+                &origin_host,
+                &request.method,
+                &request.target,
+                &request.headers,
+                &request.body,
+            )
+            .await
+        {
+            answer.write_http11(stream).await?;
+            return Ok(());
+        }
+    }
 
     if is_websocket_upgrade(&request) {
         return proxy_http11_websocket(
@@ -1577,6 +1674,14 @@ where
             rate_limit_wait_ms: 0,
         },
     };
+    // Account Limits Dashboard AL8: an agent's own usage call.
+    record_account_usage_body(
+        &context,
+        active_credential.as_ref(),
+        &capture,
+        &headers,
+        &response_summary,
+    );
     publish_capture(&context, &capture);
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
@@ -1702,6 +1807,21 @@ async fn handle_h2_request(
             .flow_control()
             .release_capacity(chunk.len())
             .context("release h2 flow-control window")?;
+    }
+    if let Some(hooks) = &context.upstream_hooks {
+        if let Some(answer) = hooks
+            .answer_locally(
+                &origin_host,
+                &method,
+                target,
+                &request_headers,
+                &request_body,
+            )
+            .await
+        {
+            answer.send_h2(&mut respond)?;
+            return Ok(());
+        }
     }
 
     // Agent Notification Channel M9: see the HTTP/1.1 path.
@@ -1879,6 +1999,14 @@ async fn handle_h2_request(
             rate_limit_wait_ms: 0,
         },
     };
+    // Account Limits Dashboard AL8: an agent's own usage call.
+    record_account_usage_body(
+        &context,
+        active_credential.as_ref(),
+        &capture,
+        &headers,
+        &response_summary,
+    );
     publish_capture(&context, &capture);
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
@@ -6146,6 +6274,28 @@ mod tests {
     use std::io::Write;
     use std::time::SystemTime;
     use x509_parser::extensions::ParsedExtension;
+
+    /// A usage body is read only from a summary that is the whole body. An
+    /// overflowed summary whose length happens to equal the body's (the tail
+    /// window's first line ends at its second byte, so `finish` drops two
+    /// bytes and adds the two-byte marker) is not the body.
+    #[test]
+    fn an_overflowed_response_summary_is_never_a_whole_usage_body() {
+        let mut body = vec![b' '; RESPONSE_SUMMARY_BYTES];
+        body.extend_from_slice(b"7\n  \"used_percent\": 1}");
+        let mut summary = ResponseSummary::default();
+        summary.append(&body);
+        let summary = summary.finish();
+        assert_eq!(summary.len(), body.len(), "the colliding length");
+        assert_ne!(summary, body);
+        assert!(!summary_is_whole_body(body.len(), &summary));
+
+        let small = br#"{"plan_type": "plus"}"#;
+        let mut whole = ResponseSummary::default();
+        whole.append(small);
+        assert!(summary_is_whole_body(small.len(), &whole.finish()));
+        assert!(!summary_is_whole_body(small.len() + 1, small));
+    }
 
     struct TestLog {
         file: std::fs::File,

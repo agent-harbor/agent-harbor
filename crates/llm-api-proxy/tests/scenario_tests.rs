@@ -32,30 +32,26 @@ use llm_api_proxy::{
     },
 };
 
-/// Decode every `base64.b64decode("...")` literal embedded in a generated
-/// `python3 -c` command back to its UTF-8 string.
+/// Decode every base64 argument of a generated `python3 -c '<code>' '<arg>'...`
+/// command back to its UTF-8 string.
 ///
-/// Codex file-effect commands embed paths and content as base64 so the
-/// single-quoted command body never needs shell quote escaping — it must be
-/// valid under PowerShell as well as POSIX `sh`. Tests therefore assert on the
-/// *decoded* path/content the command operates on, not on a literal substring.
+/// Codex file-effect commands hand their paths and content to Python as
+/// base64 arguments, so the single-quoted code holds no quote at all — it
+/// must mean the same under Windows PowerShell 5.1, which strips the double
+/// quotes inside a native program's argument, as under POSIX `sh`. Tests
+/// therefore assert on the *decoded* path/content the command operates on,
+/// not on a literal substring. Every word after `-c` is single-quoted and
+/// holds no single quote, so the quoted words are the odd pieces between
+/// quotes; the first is the code.
 fn decoded_b64_payloads(cmd: &str) -> Vec<String> {
     use base64::Engine as _;
-    let marker = "b64decode(\"";
-    let mut out = Vec::new();
-    let mut rest = cmd;
-    while let Some(start) = rest.find(marker) {
-        rest = &rest[start + marker.len()..];
-        let Some(end) = rest.find('"') else { break };
-        let token = &rest[..end];
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(token) {
-            if let Ok(text) = String::from_utf8(bytes) {
-                out.push(text);
-            }
-        }
-        rest = &rest[end..];
-    }
-    out
+    cmd.split('\'')
+        .skip(1)
+        .step_by(2)
+        .skip(1)
+        .filter_map(|token| base64::engine::general_purpose::STANDARD.decode(token).ok())
+        .filter_map(|bytes| String::from_utf8(bytes).ok())
+        .collect()
 }
 
 /// Tests Claude tool profiles map runCmd to Bash correctly.

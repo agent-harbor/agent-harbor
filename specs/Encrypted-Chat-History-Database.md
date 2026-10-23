@@ -197,16 +197,49 @@ bounded time. The caller decides whether the store may ask the user:
 
 - When the store may not ask, the loader turns the Keychain's user interface
   off for the call (`SecKeychainSetUserInteractionAllowed(false)`, reference
-  counted so that concurrent calls do not turn it back on early). A read that
-  needs approval then fails at once with `errSecInteractionNotAllowed`, as
-  does a read of a locked keychain, which would otherwise ask for the login
-  password; the error names both causes. The 10-second bound covers a store that waits anyway, such as a locked Secret
-  Service collection.
-- A refusal (`errSecInteractionNotAllowed`) or a denial (`errSecAuthFailed`,
+  counted so that concurrent calls do not turn it back on early). No dialog
+  can then appear for that read. With the switch off, the legacy keychain
+  sends the read with null item credentials instead of the "prompt"
+  credentials (`Globals::itemCredentials` in Apple's
+  [`libsecurity_keychain`](https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/Globals.cpp),
+  reached from `SecKeychainFindGenericPassword` through
+  `ItemImpl::getContent`). `securityd` asks `SecurityAgent` only while it
+  validates the access list's keychain-prompt subject against a prompt
+  sample
+  ([`KeychainPromptAclSubject::validate`](https://github.com/apple-oss-distributions/securityd/blob/main/src/acl_keychain.cpp)).
+  Without the sample the access list does not match and the read fails at
+  once with `errSecAuthFailed` (-25293). That status is therefore the
+  ordinary answer to an unapproved build that may not ask. It is not
+  evidence that anybody chose "Deny", and no dialog was queued.
+  `errSecInteractionNotAllowed` (-25308) is the answer of a session without a
+  window server (SSH) and of a locked keychain, which would otherwise ask for
+  the login password. The 10-second bound covers a store that waits anyway,
+  such as a locked Secret Service collection or a `securityd` that does not
+  answer.
+- A refusal (`errSecInteractionNotAllowed`, `errSecAuthFailed`,
   `errSecUserCanceled`) is reported as `KeyUnavailable`. The message names the
   entry and the remedy: run `ah chat-history status` in a terminal and choose
   "Always Allow". It is never treated as a missing key: no new key is
   provisioned and no key file is used, because either would split the history.
+- The message says "denied" only on evidence that a person refused: an
+  `errSecAuthFailed` or `errSecUserCanceled` that follows a dialog the caller
+  let the store show (`KeystoreRefusal::is_explicit_denial`). For a caller
+  that may not ask, every refusal is reported as "did not grant this build of
+  ah access … no one has approved this build yet, the keychain is locked, or
+  the request was refused … so no dialog was shown". For a caller that may ask
+  but gets `errSecInteractionNotAllowed`, the message says the Keychain could
+  not ask in this session or is locked. A timeout never says "denied" either.
+- `EncryptedChatHistoryStore::open_default_daemon` loads the key before it
+  opens the daemon database. Opening the database can wait on other
+  processes: the migration lock, SQLite's 60-second busy timeout while the
+  daemon writes, and the first-open migrations of a new build. A caller whose
+  key is not released learns it within the key loader's bound, not after
+  those waits. Both steps log their duration at debug level
+  (`ah --log-level debug chat-history status`).
+- The store call runs on a plain detached thread, not on the async runtime's
+  blocking pool. `ah` drops its tokio runtime before it exits, and that drop
+  waits for every blocking task. Only the bounded wait runs on the pool, so
+  neither the command nor its exit waits for a stuck Keychain call.
 - A wait that reaches its bound is reported the same way. The store call
   keeps running, because a blocked Security-framework call cannot be
   cancelled. Later loads through the same loader wait on that call rather
@@ -216,6 +249,33 @@ bounded time. The caller decides whether the store may ask the user:
   again.
 - The daemon's history endpoints answer `503 history-unavailable` with that
   reason (§7.1) instead of holding the request.
+
+**Field report: a refusal that took 51 seconds.** On a Mac with a desktop
+session, the first non-interactive `ah chat-history status` of a newly
+built, never-approved `ah` (standard input from `/dev/null`, standard error
+a pipe) took 51 seconds. It reported the denial wording that this section
+has since replaced. The next two identical runs took 0.1 seconds each. An
+older `ah` had a Keychain dialog open at the time. Analysis:
+
+- The refusal was `errSecAuthFailed` with no dialog, as described above.
+  That accounts for the 0.1-second runs and for the wrong word "denied".
+  Since no prompt sample reaches `securityd`, the read does not wait for
+  `SecurityAgent`, so the other program's open dialog cannot hold it in a
+  queue.
+- The 51 seconds were not spent in the bounded key load. The loader's wait
+  ends after 10 seconds whatever the store does. Had the read still been
+  blocked then, the command would have reported "did not answer within 10
+  seconds", not a refusal. The refusal message shows that the read finished,
+  and finished with `errSecAuthFailed`. The time was spent outside the
+  loader, and only on the first run of the new build. The candidates, in
+  order of likelihood: the system's first-launch assessment of a new,
+  large, ad-hoc-signed executable (a malware scan of the binary before it
+  runs, unless the terminal has the "Developer Tools" permission), the
+  database open (first-open migrations of a new build, the migration lock,
+  or the busy timeout while the daemon writes), and process start-up before
+  the command runs. The key-first order and the debug timings above
+  separate these on the next occurrence. The re-check recipe is in the issue
+  file.
 
 **Decision: the item stays bound to the approved builds.** Six alternatives
 were weighed against the goal of stopping the prompt at a pin bump:
@@ -815,6 +875,46 @@ the request never completed), and `throttledCount`. Later chunks skip the
 conversations earlier chunks failed to read, so one sweep reads each
 conversation at most once; a conversation that fails in one chunk and is read
 in a later one is not counted as failed.
+
+#### Reasons
+
+> **Status:** ✓ Implemented (HBR7, 2026-10-23). Consumed by `ah
+chat-history status` ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+> §7.1).
+
+Every outcome other than `ok` also carries a **reason**: a stable code that
+says why, so that a report can group sweeps by cause and name one remedy
+per cause without showing the error text. The CLI decides the reason from
+where the failure arose and from the RPC error code, never by matching
+message text.
+
+| `reason`                | Outcome             | Decided by                                                                                                                                                                                                   | Data          |
+| ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
+| `signed-out`            | `not-authenticated` | RPC `-32003`                                                                                                                                                                                                 |               |
+| `no-cookies`            | `no-cookies`        | the profile holds no cookies for the provider                                                                                                                                                                |               |
+| `throttled`             | `throttled`         | a throttle stop, throttled reads, or an open window (§6.6)                                                                                                                                                   | `until`       |
+| `incomplete`            | `partial`           | failed reads, deferred reads, scraped conversations or a page listing (the `partial` row above)                                                                                                              |               |
+| `browser-unreachable`   | `error`             | the CLI could not start the automation host, the host did not report ready in time, or exited; or the host answered `-32006` (below)                                                                         | `timeoutSecs` |
+| `timed-out`             | `error`             | a request to the host was not answered within the CLI's `--timeout`                                                                                                                                          | `timeoutSecs` |
+| `listing-failed`        | `error`             | RPC `-32603` from a listing on a page the re-check sees as signed in (§6.5 "Login check after the listing")                                                                                                  |               |
+| `account-unknown`       | `error`             | no account email could be resolved (Chat-History-Sync-State.md §4.1.1)                                                                                                                                       |               |
+| `account-email-changed` | `error`             | the provider user id is recorded under another email (Chat-History-Sync-State.md §4.1); planned: only when that match is ambiguous, since an unambiguous one is re-keyed (Chat-History-Sync-State.md §4.1.2) |               |
+| `store-error`           | `error`             | a store read or write failed, including a sweep state not recorded (§6.6)                                                                                                                                    |               |
+| `host-error`            | `error`             | any other failure                                                                                                                                                                                            |               |
+
+The automation host answers **`-32006` (`BrowserUnavailable`)** when it
+cannot launch the profile's browser, attach to it, or load the
+provider's page within its timeout, with `data: {"stage": "launch" |
+"attach" | "page-load", "timeoutMs"}`; `timeoutSecs` is `timeoutMs`
+rounded up. It is the next free code of the host's `JsonRpcErrorCode` (`automation-rpc.ts`; `-32005` is `StreamingError`); the `-32006` of Agent-Messaging-and-Presence-Adapters.md §14.2 belongs to another protocol. The CLI's own
+start-up, ready and call timeouts are told apart by the type of the error
+its RPC client returns, not by its message.
+
+Each `backfill --json` sweep entry gains `reason` (null for `ok`) and
+`timeoutSecs` (null when not applicable); the text line of a sweep names
+the reason in place of the first line of the error. The `error` field is
+unchanged. The newest reason of each `(provider, profile)` is recorded
+with its outcome (Chat-History-Sync-State.md §7.1).
 
 **Report.** `--json` prints one object whose `sweeps` array has an entry per
 sweep, printed even when a single-profile sweep fails:

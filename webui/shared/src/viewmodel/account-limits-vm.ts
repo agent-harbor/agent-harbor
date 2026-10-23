@@ -37,6 +37,7 @@
 import type {
   AccountAvailability,
   AccountCredentialFacts,
+  AccountCredentialSummary,
   AccountCredentialsUpdated,
   AccountLimitCollector,
   AccountLimitWindow,
@@ -140,7 +141,9 @@ export function applyCredentialsUpdated(
 ): UpdateResult {
   const index = state.accounts.findIndex(account => account.account_id === update.account_id);
   if (index < 0) return { state, applied: false };
-  const account = state.accounts[index]!;
+  // The summary is replaced with the event's; an event without one (a
+  // server that predates AL4b) drops it rather than keeping a stale one.
+  const { credential_summary: _stale, ...account } = state.accounts[index]!;
   const accounts = state.accounts.slice();
   accounts[index] = {
     ...account,
@@ -148,6 +151,7 @@ export function applyCredentialsUpdated(
     plan_tier: update.plan_tier,
     availability: update.availability,
     credentials: update.credentials,
+    ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
   };
   return {
     state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
@@ -583,6 +587,12 @@ export interface AccountCardModel {
   noLimitSource: boolean;
   /** No window observed yet, for a provider that does have a source. */
   noObservations: boolean;
+  /**
+   * The account's credentials at a glance, from the server's
+   * `credential_summary` (AL4b), in the CLI's words; `null` from a server
+   * that predates it.
+   */
+  credentialSummary: CredentialSummaryModel | null;
   meters: WindowMeterModel[];
   provenance: ProvenanceModel | null;
   /** The newest device's facts, shown expanded. */
@@ -736,6 +746,11 @@ function availabilityModelOf(
       stale: false,
     };
   }
+  // A provider with a readable source that has not been observed yet has
+  // no data yet, which is not "unknown" (AL4b; the CLI's "no data yet").
+  if (!noLimitSource && availability.reason === 'no_source') {
+    return { state: 'unknown', label: 'No data yet', tone: 'unknown', stale: availability.stale };
+  }
   const reason =
     noLimitSource && availability.reason === 'no_source'
       ? 'no limit source'
@@ -755,12 +770,81 @@ const SIGNED_IN_LABELS: Record<string, string> = {
   unknown: 'Sign-in state unknown',
 };
 
+/**
+ * The coarse label of a stored `credential_kind`, in the words of the
+ * server's `credential_summary` labels (AL4b) so the card and the CLI agree.
+ * The summary's own label, which also tells a Claude setup token and a
+ * Google OAuth login apart, wins for the device it describes.
+ */
 const CREDENTIAL_KIND_LABELS: Record<string, string> = {
-  'static-key': 'Static key',
+  'static-key': 'API key',
   'long-lived-issued-token': 'Long-lived token',
-  'rotating-token': 'Rotating token',
+  'rotating-token': 'OAuth',
   'browser-session': 'Browser session',
 };
+
+/**
+ * How far ahead a credential expiry is still counted down: 365 days, as in
+ * the CLI (`COUNTDOWN_HORIZON_MS` in `crates/ah-cli/src/credentials/status.rs`;
+ * `specs/Account-Limits-Dashboard.md` § CLI). A Claude setup token lasts one
+ * year and a browser cookie at most 400 days (RFC 6265bis § 5.6.1), so
+ * beyond it the card says "in >1y"; an OAuth access token (hours to days in
+ * practice) expiring beyond it is called implausible: a placeholder or a
+ * timestamp in the wrong unit, not a 73-year countdown.
+ */
+export const COUNTDOWN_HORIZON_MS = 365 * 24 * 60 * 60 * 1000;
+
+/** The credential summary of a card, ready to draw (AL4b). */
+export interface CredentialSummaryModel {
+  /** `Setup token`, `OAuth`, `API key`, `Browser session`; `null` with no kind. */
+  agentLabel: string | null;
+  /** `session 9d`, `session >1y`, `session expired`, `session`, or `none`. */
+  softLabel: string;
+  /** `TOTP + passkey`, or `none enrolled`. */
+  hardLabel: string;
+}
+
+/** `setup token` → `Setup token`; `OAuth` and `API key` stay as they are. */
+function sentenceCase(label: string): string {
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+const FACTOR_KIND_SHORT_LABELS: Record<string, string> = {
+  totp: 'TOTP',
+  passkey: 'passkey',
+  email: 'email',
+};
+
+/**
+ * The drawable form of a server's `credential_summary` at `nowMs`: the CLI's
+ * SOFT/HARD badge in words (`Soft: session 9d · Hard: TOTP + passkey`).
+ */
+export function toCredentialSummaryModel(
+  summary: AccountCredentialSummary,
+  nowMs: number,
+): CredentialSummaryModel {
+  let softLabel = 'none';
+  if (summary.soft.present) {
+    const at = summary.soft.expires_at_ms;
+    if (at === null) {
+      softLabel = 'session';
+    } else if (at <= nowMs) {
+      softLabel = 'session expired';
+    } else if (at - nowMs > COUNTDOWN_HORIZON_MS) {
+      softLabel = 'session >1y';
+    } else {
+      // `formatExpiry` rounds down to one unit, as the CLI's badge does.
+      softLabel = `session ${formatExpiry(new Date(at).toISOString(), new Date(nowMs)).replace(/^in /, '')}`;
+    }
+  }
+  const kinds = summary.hard.factor_kinds.map(kind => FACTOR_KIND_SHORT_LABELS[kind] ?? kind);
+  return {
+    agentLabel:
+      summary.agent_credential.label === null ? null : sentenceCase(summary.agent_credential.label),
+    softLabel,
+    hardLabel: kinds.length === 0 ? 'none enrolled' : kinds.join(' + '),
+  };
+}
 
 function expiryRow(
   kind: ExpiryRowModel['kind'],
@@ -768,6 +852,14 @@ function expiryRow(
   atMs: number,
   nowMs: number,
 ): ExpiryRowModel {
+  // Past the countdown horizon the time left is not counted in days, and an
+  // access token that far ahead is implausible (`COUNTDOWN_HORIZON_MS`).
+  if (atMs - nowMs > COUNTDOWN_HORIZON_MS) {
+    const date = new Date(atMs).toISOString().slice(0, 10);
+    return kind === 'access'
+      ? { kind, label, value: `Implausible (${date})`, severity: 'warn' }
+      : { kind, label, value: 'in >1y', severity: 'ok' };
+  }
   // `credentials-vm.ts` takes ISO timestamps and an injectable `now`; the
   // dashboard reuses its formatting and severity rather than a second rule.
   const iso = new Date(atMs).toISOString();
@@ -775,10 +867,15 @@ function expiryRow(
   return { kind, label, value: formatExpiry(iso, now), severity: expirySeverity(iso, now) };
 }
 
-/** Build the drawable facts of one device at `nowMs`. */
+/**
+ * Build the drawable facts of one device at `nowMs`. `summaryLabel` is the
+ * server summary's label of this device's credential (AL4b), which names it
+ * more precisely than the stored kind alone.
+ */
 export function toCredentialDeviceModel(
   facts: AccountCredentialFacts,
   nowMs: number,
+  summaryLabel: string | null = null,
 ): CredentialDeviceModel {
   const expiries: ExpiryRowModel[] = [];
   if (facts.access_expires_at_ms !== null) {
@@ -803,9 +900,11 @@ export function toCredentialDeviceModel(
     signedIn: facts.signed_in,
     signedInLabel: SIGNED_IN_LABELS[facts.signed_in] ?? facts.signed_in,
     kindLabel:
-      facts.credential_kind === null
-        ? null
-        : (CREDENTIAL_KIND_LABELS[facts.credential_kind] ?? facts.credential_kind),
+      summaryLabel !== null
+        ? sentenceCase(summaryLabel)
+        : facts.credential_kind === null
+          ? null
+          : (CREDENTIAL_KIND_LABELS[facts.credential_kind] ?? facts.credential_kind),
     planTier: facts.plan_tier,
     lastVerifiedLabel:
       facts.last_verified_at_ms === null
@@ -865,10 +964,19 @@ export function toAccountCardModel(
       best === null || window.observed_at_ms > best.observed_at_ms ? window : best,
     null,
   );
+  const summary = account.credential_summary ?? null;
   const devices = account.credentials
     .slice()
     .sort((a, b) => b.observed_at_ms - a.observed_at_ms)
-    .map(facts => toCredentialDeviceModel(facts, nowMs));
+    .map(facts =>
+      toCredentialDeviceModel(
+        facts,
+        nowMs,
+        summary && summary.agent_credential.device_id === facts.device_id
+          ? summary.agent_credential.label
+          : null,
+      ),
+    );
   const collectorNotes = account.collectors
     .map(collector => collectorNote(collector, nowMs, options.clock))
     .filter((note): note is string => note !== null);
@@ -883,6 +991,7 @@ export function toAccountCardModel(
     availability: toAvailabilityModel(account, nowMs),
     noLimitSource: account.no_limit_source,
     noObservations: !account.no_limit_source && account.windows.length === 0,
+    credentialSummary: summary === null ? null : toCredentialSummaryModel(summary, nowMs),
     meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
     provenance:
       newest === null

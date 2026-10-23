@@ -28,9 +28,9 @@ OT8_MILESTONE = ROOT / "milestones" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"
-PLATFORM_REV = "4707ee035eab2678c84e8199f4dfccd706d620f7"
-PLATFORM_NAR = "sha256-EcpZGI9y28ZGjG+zKrG30UMC/XRLNFNiOoqKi7SgAUk="
-PLATFORM_LAST_MODIFIED = 1792659313
+PLATFORM_REV = "d048c1df01181e107e09fa4bf65655eee491421d"
+PLATFORM_NAR = "sha256-qUHW5Lsb2cDvIDhtVvxvTuiTTiusOZTiiqmqKKKHQWQ="
+PLATFORM_LAST_MODIFIED = 1792730757
 LEGACY_PLATFORM_REV = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3"
 LEGACY_PLATFORM_NAR = "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s="
 LEGACY_PLATFORM_LAST_MODIFIED = 1784621798
@@ -253,11 +253,11 @@ def validate_workflow(text: str) -> None:
     pull_request = triggers.get("pull_request")
     require(isinstance(pull_request, dict), "workflow: pull_request must be a mapping")
     branches = pull_request.get("branches")
-    # `dev` is the mainline; `agents` is where work lands before its
-    # promotion PR to `dev` (tests/agents_branch_ci_contract.py).
+    # `dev` is the mainline; no CI runs on `agents`
+    # (tests/agents_branch_ci_contract.py).
     require(
-        branches == ["dev", "agents"],
-        "workflow: Nix pull-request gate must target exactly the dev mainline and agents",
+        branches == ["dev"],
+        "workflow: Nix pull-request gate must target exactly the dev mainline",
     )
     # Build devshell / Build package are required checks on `dev`, which merges
     # through a merge queue: the workflow must report on merge_group commits.
@@ -966,8 +966,8 @@ def validate_mutations(script: str, workflow: str, justfile: str) -> int:
     workflow_mutations = {
         "retarget-away-from-dev": replace_once(
             workflow,
-            "pull_request:\n    branches: [dev, agents]",
-            "pull_request:\n    branches: [main, agents]",
+            "pull_request:\n    branches: [dev]",
+            "pull_request:\n    branches: [main]",
         ),
         "run-gate-on-darwin": replace_once(
             workflow,

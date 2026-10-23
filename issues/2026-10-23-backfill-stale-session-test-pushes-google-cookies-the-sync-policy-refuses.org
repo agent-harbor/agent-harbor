@@ -1,0 +1,54 @@
+#+TITLE: =backfill_names_stale_session_to_refresh= pushes Google session cookies, which the sync policy now refuses as device-bound
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ 6e0365aaaf (fails there and with the HBR7 changes on top; first failing since 52fe58a750)
+  :area: crates/ah-cli/tests/chat_history_backfill_outcomes_e2e.rs (=backfill_names_stale_session_to_refresh=)
+  :END:
+
+* Observed
+
+  The HBR2 end-to-end test =backfill_names_stale_session_to_refresh=
+  fails at its first precondition. It writes two managed profiles whose
+  sessions are Google cookies (=SID=, =__Secure-1PSIDTS=, and a =NID= for
+  the second profile), pushes both with =ah credentials --json push= to a
+  mock vault relay, and asserts that both object ids are in =pushed=. The
+  push instead reports them under =registry.refused=:
+
+  #+begin_example
+  dana.example@example.test/browser-profile: device-bound (DBSC) session (SID and 1 more item(s)); it cannot authenticate on another host, so it is never synced. …
+  dropped: SID, __Secure-1PSIDTS — device-bound-by-policy: cookie domain .google.com is DBSC default-on
+  #+end_example
+
+  so =pushed= is empty and the assertion at the push step fails. The test
+  never reaches the staleness cases it exists for (the vault holds a newer
+  push; the source browser holds a newer session; neither).
+
+  Run with =cargo nextest run -p ah-cli --profile single -E
+  'binary(chat_history_backfill_outcomes_e2e) &
+  test(=backfill_names_stale_session_to_refresh)'=; it fails identically at
+  =6e0365aaaf= (a clean worktree) and with the HBR7 working copy, so it is
+  not caused by HBR7.
+
+* Expected
+
+  =specs/Credential-Minting-and-Sync.md= makes refusing a device-bound
+  (DBSC) cookie jar on push a rule of the tier table, and =52fe58a750=
+  ("enforce the sync policy by tier on push and pull") implemented it: the
+  refusal is correct and the test's fixture is what is out of date. The
+  vault half of the staleness assessment
+  (=specs/Encrypted-Chat-History-Database.md= §6.5, the staleness
+  =refreshCommand=) still has to be covered by a profile whose session the
+  policy syncs.
+
+* Suggested fix
+
+  Re-base the test's two profiles on a provider whose session cookies are
+  not device-bound by policy (for example ChatGPT or Claude cookies, with
+  a backfill of that provider), keeping the three cases and the refresh
+  run; or, if the staleness assessment of a Gemini profile is meant to
+  report the vault as never holding a copy, assert that instead and cover
+  the vault case with another provider. Either way the test must keep
+  failing when the staleness assessment ignores a newer vault copy.

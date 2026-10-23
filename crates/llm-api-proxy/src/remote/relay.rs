@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The device relay: the device side of a remote-proxy launch
-//! (`specs/Remote-LLM-Proxy.md` § Client side; decisions Q6, Q8 and Q15 of
+//! (`specs/Remote-LLM-Proxy-Launch.md` § Client side; decisions Q6, Q8 and Q15 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
 //! `llm-api-proxy raw-tls-mitm-launch --remote-proxy URL ...` binds a loopback
@@ -22,7 +22,10 @@
 //!   `Proxy-Authorization: Basic base64(capture_session_id:token)` (Q15). Any
 //!   `Proxy-Authorization` the agent sent is dropped, never forwarded. The
 //!   agent never holds the token: not in its environment, its argv or any file
-//!   (Q6).
+//!   (Q6). Google's OAuth and API hosts
+//!   ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`]) are forwarded
+//!   only when the launcher names them (`--remote-proxy-session-host`), for
+//!   a session whose placeholder login needs them (decision Q32).
 //! - **tunnels every other `CONNECT` target locally** (Q8): the remote proxy
 //!   refuses non-provider targets, so the agent's other HTTPS traffic must not
 //!   traverse it.
@@ -391,7 +394,17 @@ pub fn load_verified_ca(path: &Path, sha256: &str, proxy_host: &str) -> Result<S
     }
     let public_name: PublicName =
         proxy_host.parse().map_err(|error: ca::CaError| ca_error(error.to_string()))?;
-    ca::require_name_constrained(&inspected, &[public_name])
+    // `ah` verified this certificate against the server's report (whose
+    // declared public names it checked) and pinned it by fingerprint; the
+    // relay re-checks the same structure with the certificate's own extra
+    // names as the declared ones (`specs/Remote-LLM-Proxy-Trust.md` § Certificate
+    // distribution, decision Q30).
+    let declared = inspected
+        .name_constraints
+        .as_ref()
+        .map(|extension| ca::declared_public_names(&extension.constraints))
+        .unwrap_or_default();
+    ca::require_proxy_ca(&inspected, &public_name, &declared)
         .map_err(|error| ca_error(error.to_string()))?;
     Ok(pem)
 }
@@ -433,12 +446,21 @@ pub struct DeviceRelay {
 
 impl DeviceRelay {
     /// Bind the relay on `listen` (a loopback address; port 0 picks one),
-    /// forwarding provider tunnels to `target`.
-    pub async fn bind(listen: SocketAddr, target: RelayTarget) -> Result<Self, RelayError> {
+    /// forwarding provider tunnels to `target`. `session_hosts` names the
+    /// session-scoped hosts this session's placeholder login needs
+    /// ([`ah_domain_types::remote_proxy_relay_hosts`]): without them,
+    /// Google's OAuth and API hosts are tunnelled locally like any other
+    /// host, so the processes of a session the proxy serves no Google login
+    /// for keep reaching them with the device's own credentials.
+    pub async fn bind<S: AsRef<str>>(
+        listen: SocketAddr,
+        target: RelayTarget,
+        session_hosts: &[S],
+    ) -> Result<Self, RelayError> {
         Self::bind_with_hosts(
             listen,
             target,
-            ah_domain_types::remote_proxy_intercept_hosts()
+            ah_domain_types::remote_proxy_relay_hosts(session_hosts)
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
@@ -647,6 +669,15 @@ async fn handle_connection(inner: &RelayInner, mut agent: TcpStream) -> std::io:
     }
 }
 
+/// Test seam: with this variable set to `1` the relay refuses every target
+/// it would tunnel from the device directly (`502`
+/// `remote_relay_tunnel_refused`) instead of dialing it. The real-binary
+/// checks set it so an agent's background traffic to hosts the remote proxy
+/// does not intercept (agy's feature catalog, telemetry and updater) never
+/// leaves the test host. It is not a setting: it only removes a capability,
+/// and the relay still logs every such target ("tunnelling locally").
+pub const REFUSE_LOCAL_TUNNELS_TEST_ENV: &str = "_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS";
+
 /// Q8: a non-provider target is tunnelled from this device directly.
 async fn tunnel_locally(
     mut agent: TcpStream,
@@ -654,6 +685,15 @@ async fn tunnel_locally(
     port: u16,
     early: Vec<u8>,
 ) -> std::io::Result<()> {
+    if std::env::var_os(REFUSE_LOCAL_TUNNELS_TEST_ENV).is_some_and(|value| value == "1") {
+        return respond(
+            &mut agent,
+            "502 Bad Gateway",
+            "remote_relay_tunnel_refused",
+            "this relay tunnels nothing from the device directly (test seam)",
+        )
+        .await;
+    }
     let dial = tokio::time::timeout(STEP_TIMEOUT, TcpStream::connect((host, port))).await;
     let mut upstream = match dial {
         Ok(Ok(stream)) => stream,
@@ -829,6 +869,9 @@ pub struct RelayLaunch {
     /// Strip `AH_CMDTRACE_SKIP_REWRITE` from the child, as the local launch
     /// does for native agents.
     pub strip_cmdtrace_skip_guard: bool,
+    /// The session-scoped hosts the session's placeholder login needs
+    /// (`--remote-proxy-session-host`; [`DeviceRelay::bind`]).
+    pub session_hosts: Vec<String>,
     /// The agent command and its arguments.
     pub command: Vec<String>,
 }
@@ -851,6 +894,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         child_env,
         inherit_child_stdio,
         strip_cmdtrace_skip_guard,
+        session_hosts,
         command,
     } = launch;
     let Some(program) = command.first() else {
@@ -869,6 +913,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
             credential,
             dial,
         },
+        &session_hosts,
     )
     .await?;
     let relay_addr = relay.local_addr()?;

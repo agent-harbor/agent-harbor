@@ -8,17 +8,15 @@
 name: Nix CI
 
 on:
-  # `agents` is where work lands before its periodic promotion PR to `dev`, so
-  # a pull request into it runs this workflow like one into `dev`. NOT on
-  # pushes to `agents`: `build-install-script` deploys to Cloudflare Pages
-  # under the branch name, an external side effect the always-on push set in
-  # ci.yml deliberately excludes (along with the package builds). Pinned by
+  # Not on `agents`, by push or by pull request: no CI runs there
+  # (metacraft-dev-guidelines policies/branching-policy.md, "`agents` Has No
+  # CI: Local Gates Only"). The promotion PR into `dev` runs it. Pinned by
   # tests/agents_branch_ci_contract.py and
   # tests/ah_migrate_reproducibility_contract.py.
   push:
     branches: [dev]
   pull_request:
-    branches: [dev, agents]
+    branches: [dev]
   # `dev` merges through a GitHub merge queue. Build devshell / Build package
   # are required checks there, so they must also report on the queue's
   # temporary merge commit, or every queued PR waits for them forever.
@@ -512,10 +510,9 @@ jobs:
     needs:
       - generate-test-matrix
       - build-install-script
-    # `nixos`: docker-test.sh drives a Docker daemon, which only the
-    # persistent NixOS hosts carry today (ephemeral GPU-host images lack it);
-    # drop it once the ephemeral images ship Docker again.
-    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","nixos"]') }}
+    # docker-test.sh drives a Docker daemon; the generic ephemeral pools'
+    # golden image carries one (probed 2026-10-23), so no `nixos` label.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}

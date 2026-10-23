@@ -747,6 +747,17 @@ impl Device {
         std::fs::write(self.ah_home.join("config.toml"), text).expect("config");
     }
 
+    /// Append `lines` to the `[llm-proxy]` section [`Device::write_config`]
+    /// wrote last (the section ends the file).
+    fn append_llm_proxy(&self, lines: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.ah_home.join("config.toml"))
+            .expect("config");
+        file.write_all(lines.as_bytes()).expect("append config");
+    }
+
     /// The device token `ah` cached (owner-only), to prove it is absent
     /// everywhere else.
     fn cached_token(&self) -> Option<String> {
@@ -833,6 +844,39 @@ struct LaunchOptions {
     sandboxed: bool,
     /// `--account`: in remote mode, an account of the proxy host's registry.
     account: Option<&'static str>,
+    /// Further `ah agent start` options (the plain launch only).
+    extra_args: Vec<&'static str>,
+}
+
+/// `ah` as the device runs it: free of the test runner's own session,
+/// credentials and proxy variables, with the device's homes, configuration
+/// and proxy state (token store, verified CA) and its working copy as the
+/// current directory.
+fn device_ah(device: &Device) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    for (name, _) in std::env::vars_os() {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let ambient = ["AH_", "_AH_", "ANTHROPIC_", "CLAUDE", "XDG_", "OPENAI_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || name.to_ascii_lowercase().ends_with("_proxy")
+            || name == "LLM_API_PROXY";
+        if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
+            command.env_remove(name);
+        }
+    }
+    command
+        .current_dir(&device.work)
+        .env("HOME", &device.home)
+        .env("XDG_CONFIG_HOME", device.home.join(".config"))
+        .env("XDG_DATA_HOME", device.home.join(".local/share"))
+        .env("XDG_CACHE_HOME", device.home.join(".cache"))
+        // The device's proxy state (token, verified CA) outside the agent's home.
+        .env("XDG_STATE_HOME", &device.state)
+        .env("AH_HOME", &device.ah_home);
+    command
 }
 
 /// Run `ah agent start --agent claude` on `device` with the probe agent.
@@ -880,21 +924,7 @@ async fn launch(
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
-    // Free the launch from the test runner's own session and credentials.
-    for (name, _) in std::env::vars_os() {
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let ambient = ["AH_", "_AH_", "ANTHROPIC_", "CLAUDE", "XDG_", "OPENAI_"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-            || name.to_ascii_lowercase().ends_with("_proxy")
-            || name == "LLM_API_PROXY";
-        if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
-            command.env_remove(name);
-        }
-    }
+    let mut command = device_ah(device);
     // Before any positional prompt.
     let account_args: Vec<&str> =
         options.account.map(|account| vec!["--account", account]).unwrap_or_default();
@@ -929,6 +959,7 @@ async fn launch(
                 ])
                 .arg(&device.work)
                 .args(&account_args)
+                .args(&options.extra_args)
                 .args([
                     "--session-id",
                     &format!("ses-remote-e2e-{run}"),
@@ -958,14 +989,6 @@ async fn launch(
         }
     }
     command
-        .current_dir(&device.work)
-        .env("HOME", &device.home)
-        .env("XDG_CONFIG_HOME", device.home.join(".config"))
-        .env("XDG_DATA_HOME", device.home.join(".local/share"))
-        .env("XDG_CACHE_HOME", device.home.join(".cache"))
-        // The device's proxy state (token, verified CA) outside the agent's home.
-        .env("XDG_STATE_HOME", &device.state)
-        .env("AH_HOME", &device.ah_home)
         .env("AH_CLAUDE_BINARY", &claude)
         .env(
             "AH_LLM_API_PROXY_BIN",
@@ -2030,4 +2053,329 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
             ),
         );
     }
+}
+
+/// Run `ah --json servers proxy register` on `device` (no `--server`: the
+/// `[llm-proxy] server` the launches use) and return its exit status and
+/// parsed JSON output.
+async fn register(device: &Device, log: &mut TestLog) -> (std::process::ExitStatus, Value) {
+    let output = timeout(
+        STEP_TIMEOUT,
+        device_ah(device)
+            .args(["--json", "servers", "proxy", "register"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("ah servers proxy register finished")
+    .expect("run ah servers proxy register");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.line(format!(
+        "register: {}\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    (
+        output.status,
+        serde_json::from_str(&stdout).unwrap_or(Value::Null),
+    )
+}
+
+/// Decision Q28 end to end with the real binaries: `ah servers proxy
+/// register` stores the device's token where launches read it; a launch then
+/// uses exactly that token and mints none; revoking it makes every launch
+/// fail with a diagnostic (no second token is minted); registering again
+/// heals the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_launch_uses_registered_token_and_revocation_holds() {
+    let mut log =
+        TestLog::new("e2e_remote_proxy_launch_uses_registered_token_and_revocation_holds");
+    let (_work, server, provider, _proxy, mut device) = topology(&mut log).await;
+
+    // ---- register ----
+    let (status, registered) = register(&device, &mut log).await;
+    log.check(status.success(), "ah servers proxy register succeeds");
+    let token_id = registered["token_id"].as_str().unwrap_or_default().to_string();
+    log.check(!token_id.is_empty(), "register reports the token id");
+    log.check(
+        registered.get("token").is_none(),
+        "register does not print the token value",
+    );
+    let stored = device.cached_token().unwrap_or_default();
+    log.check(
+        stored.starts_with("ahpx_"),
+        "the token is in the device token store",
+    );
+    let tokens = server.device_tokens().await;
+    log.check(
+        tokens.len() == 1 && tokens[0]["token_id"] == token_id.as_str(),
+        format!(
+            "the server issued exactly the registered token: {} rows",
+            tokens.len()
+        ),
+    );
+
+    // ---- launches use it and mint nothing ----
+    for round in 1..=2 {
+        let run = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+        log.check(
+            run.status.success() && run.report()["request"]["status"] == 200,
+            format!("launch {round} succeeds: {}", run.describe()),
+        );
+        let tokens = server.device_tokens().await;
+        log.check(
+            tokens.len() == 1 && tokens[0]["token_id"] == token_id.as_str(),
+            format!("launch {round} minted no token: {} rows", tokens.len()),
+        );
+        log.check(
+            device.cached_token().as_deref() == Some(stored.as_str()),
+            format!("launch {round} kept the registered token in the store"),
+        );
+        log.check(
+            !run.stdout.contains(&stored) && !run.stderr.contains(&stored),
+            format!("launch {round} does not print the token"),
+        );
+    }
+    let accepted = provider.accepted();
+
+    // ---- revoked: launches fail with a diagnostic, nothing is minted ----
+    let (status, body) = server
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/tokens/{token_id}"),
+            None,
+        )
+        .await;
+    log.check(status == 200, format!("revoke: {body}"));
+    for round in 1..=2 {
+        let refused = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+        log.check(
+            !refused.status.success(),
+            format!(
+                "launch {round} after the revocation fails: {}",
+                refused.describe()
+            ),
+        );
+        log.check(
+            refused.stderr.contains(&token_id)
+                && refused.stderr.contains("ah servers proxy register"),
+            format!("launch {round}'s diagnostic names the token and the remedy"),
+        );
+        log.check(
+            refused.report.is_none(),
+            format!("launch {round}: the agent never started"),
+        );
+        log.check(
+            server.device_tokens().await.len() == 1,
+            format!("launch {round} minted no second token"),
+        );
+    }
+    log.check(
+        provider.accepted() == accepted,
+        "the refused launches caused no provider connection",
+    );
+
+    // ---- registering again heals the device ----
+    let (status, again) = register(&device, &mut log).await;
+    log.check(status.success(), "registering again succeeds");
+    log.check(
+        again["replaced"]["token_id"] == token_id.as_str(),
+        format!("it reports the replaced token: {}", again["replaced"]),
+    );
+    let healed = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        healed.status.success() && healed.report()["request"]["status"] == 200,
+        format!(
+            "the launch after registering succeeds: {}",
+            healed.describe()
+        ),
+    );
+    let tokens = server.device_tokens().await;
+    let active: Vec<&Value> = tokens.iter().filter(|token| token["active"] == true).collect();
+    log.check(
+        tokens.len() == 2 && active.len() == 1 && active[0]["token_id"] == again["token_id"],
+        format!(
+            "two tokens issued in all, only the new one active: {} rows",
+            tokens.len()
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Decision Q31: which agents remote mode applies to
+// ---------------------------------------------------------------------------
+
+/// The capture sessions the proxy has issued (one log directory each).
+fn capture_session_count(proxy: &Proxy) -> usize {
+    std::fs::read_dir(proxy.state_dir.join("capture-sessions"))
+        .map(|entries| entries.flatten().filter(|entry| entry.path().is_dir()).count())
+        .unwrap_or(0)
+}
+
+/// Whether `launch` ran directly with the device's own login: the agent had
+/// the operator's key, no relay, and connected to the provider address
+/// itself. (The probe does not trust the simulated provider's throwaway CA
+/// without the proxy's trust environment, so its TLS handshake there fails
+/// and the launch exits non-zero; the TCP connection is what counts.)
+fn launched_directly(launch: &Launch) -> bool {
+    let report = launch.report();
+    report["env"]["ANTHROPIC_API_KEY"] == OPERATOR_KEY
+        && report["env"].get("HTTPS_PROXY").is_none_or(Value::is_null)
+        && report["request"]["route"]
+            .as_str()
+            .is_some_and(|route| route.starts_with("direct "))
+}
+
+/// Spec § Which agents remote mode applies to (Q31), with remote mode on for
+/// the whole device (`[llm-proxy] url`):
+///
+/// 1. an agent in `llm-proxy.direct-agents` launches directly with its own
+///    login, announced on stderr, and the proxy issues no capture session;
+/// 2. with `llm-proxy.unserved-agents = "direct"`, an agent the proxy has no
+///    account for (its default account removed on the proxy host) launches
+///    directly, with the line naming `remote_proxy_no_account`;
+/// 3. the same agent goes through the proxy again once the proxy host serves
+///    it (the vacuity guard: the setting does not bypass a servable agent);
+/// 4. a refusal outside that class still fails the launch: an `--account`
+///    the proxy does not have, and a revoked device token, each with no
+///    provider connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents() {
+    let mut log =
+        TestLog::new("e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents");
+    let (work, server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let direct = || LaunchOptions {
+        // A direct launch would otherwise start the local capture proxy;
+        // without it the probe reaches the simulated provider itself.
+        extra_args: vec!["--no-monitoring"],
+        ..LaunchOptions::default()
+    };
+
+    // ---- 1. direct-agents ----
+    device.append_llm_proxy("direct-agents = [\"claude\"]\n");
+    let sessions = capture_session_count(&proxy);
+    let accepted = provider.accepted();
+    let listed = launch(&mut device, &provider, direct(), &mut log).await;
+    log.check(
+        launched_directly(&listed),
+        format!(
+            "a listed agent launches directly with its own login: {}",
+            listed.describe()
+        ),
+    );
+    log.check(
+        listed.stderr.contains(
+            "ah: llm-proxy: claude is listed in llm-proxy.direct-agents; it launches directly",
+        ),
+        "the launch says why it is direct",
+    );
+    log.check(
+        capture_session_count(&proxy) == sessions,
+        "the proxy issued no capture session",
+    );
+    log.check(
+        provider.accepted() == accepted + 1,
+        "the agent connected to the provider itself",
+    );
+
+    // ---- 2. unserved-agents = "direct", the proxy serves no claude account ----
+    device.write_config(&server, Some(&proxy.url()), None);
+    device.append_llm_proxy("unserved-agents = \"direct\"\n");
+    let proxy_config = work.path().join("proxy-host-config.toml");
+    let served_config = std::fs::read_to_string(&proxy_config).expect("proxy-host config");
+    std::fs::write(&proxy_config, "[credentials.default-accounts]\n").expect("unserve claude");
+    let accepted = provider.accepted();
+    let unserved = launch(&mut device, &provider, direct(), &mut log).await;
+    log.check(
+        launched_directly(&unserved),
+        format!(
+            "an agent the proxy serves no account of launches directly: {}",
+            unserved.describe()
+        ),
+    );
+    log.check(
+        unserved.stderr.contains("serves no claude account (remote_proxy_no_account)")
+            && unserved.stderr.contains("llm-proxy.unserved-agents = \"direct\""),
+        "the line names the refusal and the setting",
+    );
+    log.check(
+        provider.accepted() == accepted + 1,
+        "the agent connected to the provider itself",
+    );
+
+    // ---- 3. a servable agent still goes through the proxy ----
+    std::fs::write(&proxy_config, &served_config).expect("serve claude again");
+    let sessions = capture_session_count(&proxy);
+    let served = launch(&mut device, &provider, direct(), &mut log).await;
+    log.check(
+        served.status.success()
+            && served.report()["request"]["status"] == 200
+            && served.report()["env"]["ANTHROPIC_API_KEY"] == PLACEHOLDER,
+        format!(
+            "a servable agent goes through the proxy: {}",
+            served.describe()
+        ),
+    );
+    log.check(
+        provider.seen().last().map(|seen| seen.header_values("x-api-key"))
+            == Some(vec![HOST_CLAUDE_KEY.to_string()]),
+        "its request carried the proxy-host key",
+    );
+    log.check(
+        capture_session_count(&proxy) == sessions + 1,
+        "one capture session, opened before the agent was prepared and joined by the launch",
+    );
+    log.check(
+        !served.stderr.contains("ah: llm-proxy:"),
+        "a routed launch prints no direct-launch line",
+    );
+
+    // ---- 4. refusals that never fall back ----
+    let accepted = provider.accepted();
+    let named = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            account: Some("no-such-account"),
+            ..direct()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        !named.status.success()
+            && named.stderr.contains("remote_proxy_account_not_found")
+            && named.report.is_none(),
+        format!(
+            "an --account the proxy lacks fails before the agent starts: {}",
+            named.describe()
+        ),
+    );
+    let tokens = server.device_tokens().await;
+    let id = tokens
+        .first()
+        .and_then(|token| token["token_id"].as_str())
+        .expect("the device registered a token")
+        .to_string();
+    let (status, body) = server.call(reqwest::Method::DELETE, &format!("/tokens/{id}"), None).await;
+    assert_eq!(status, 200, "revoke: {body}");
+    std::fs::write(&proxy_config, "[credentials.default-accounts]\n").expect("unserve claude");
+    let revoked = launch(&mut device, &provider, direct(), &mut log).await;
+    log.check(
+        !revoked.status.success() && revoked.report.is_none(),
+        format!(
+            "a revoked token fails the launch even with unserved-agents = \"direct\": {}",
+            revoked.describe()
+        ),
+    );
+    log.check(
+        revoked.stderr.contains("ah servers proxy register")
+            && !revoked.stderr.contains("launches directly"),
+        "the diagnostic names the token fix and no fallback happens",
+    );
+    log.check(
+        provider.accepted() == accepted,
+        "neither refused launch connected to the provider",
+    );
 }

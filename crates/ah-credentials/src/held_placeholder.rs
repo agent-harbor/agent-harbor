@@ -1,0 +1,700 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The placeholder login a device's agent runs with while the remote LLM
+//! proxy holds the real login (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the
+//! device's agent sees, decisions Q20 and Q27).
+//!
+//! The proxy host is the only holder of a Codex ChatGPT or `grok login` OIDC
+//! login ([`crate::held`]). A device whose agent uses such a login runs the
+//! agent with a **placeholder** in the agent's own login format: it starts the
+//! agent in the right mode (Codex in ChatGPT mode rather than API-key mode),
+//! carries no secret, and refreshes only through the proxy:
+//!
+//! - its refresh token is [`PLACEHOLDER_REFRESH_TOKEN`], which the proxy
+//!   answers itself on the intercepted token endpoint hosts and never
+//!   forwards;
+//! - its access (and id) tokens are unsigned JWT-shaped placeholders whose
+//!   `exp` is [`PLACEHOLDER_LIFETIME`] ahead, so neither agent refreshes
+//!   proactively during a session.
+//!
+//! The proxy describes the login's non-secret shape in the capture-session
+//! answer ([`PlaceholderDescriptor`]); this module turns a descriptor into
+//! the agent's native login file ([`PlaceholderDescriptor::native_login`])
+//! and builds the answer the proxy gives a placeholder refresh
+//! ([`refresh_answer`]), so the device and the proxy cannot disagree on the
+//! format. Nothing here reads or produces a real token.
+//!
+//! agy's Google login is not held (it does not rotate; [`crate::google_login`],
+//! decision Q32), but the device's agy runs with a placeholder of the same
+//! kind for the same reason, so its shape ([`PlaceholderDescriptor::AgyGoogle`])
+//! lives here too.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::held::{GROK_ISSUER, HeldLoginShape, jwt_exp};
+use crate::types::AgentSoftware;
+
+/// The refresh token of every placeholder login. The proxy answers a refresh
+/// grant carrying it and never forwards it. The same literal as the
+/// placeholder API key a remote-mode launch hands other agents
+/// (`ah_agents::llm_credentials::PROXY_PLACEHOLDER_API_KEY`).
+pub const PLACEHOLDER_REFRESH_TOKEN: &str = "ah-proxy-managed";
+
+/// The Codex `tokens.account_id` of a placeholder login whose held login
+/// records none. Codex's recovery after a `401` reloads `auth.json` only when
+/// the stored account id matches the one it holds
+/// (`reload_if_account_id_matches`), so the placeholder always carries one.
+/// A held login that records its ChatGPT account id hands that id on instead
+/// ([`PlaceholderDescriptor::CodexChatgpt::account_id`]).
+pub const CODEX_PLACEHOLDER_ACCOUNT_ID: &str = "ah-proxy-managed";
+
+/// The `user_id` of a grok placeholder entry. grok 1.0.52 refuses an
+/// `auth.json` entry without one ("missing field `user_id`", after which it
+/// reports "Not signed in"), but sends it nowhere, so the placeholder carries
+/// a placeholder rather than the held login's principal (decision Q27,
+/// settled by the real-binary check of `held_login_remote_launch_e2e`).
+pub const GROK_PLACEHOLDER_USER_ID: &str = "ah-proxy-managed";
+
+/// How far ahead the placeholder tokens expire: one year, so an agent never
+/// refreshes proactively during a session (Codex refreshes five minutes
+/// before the access token's `exp`, grok 300 seconds before `expires_at`).
+pub const PLACEHOLDER_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// The `iss` claim of the placeholder tokens: marks them as Agent Harbor's.
+const PLACEHOLDER_ISSUER: &str = "agent-harbor-llm-proxy-placeholder";
+
+/// The literal signature segment of the placeholder tokens. Codex requires
+/// three non-empty segments and never checks the signature
+/// (`codex-rs/login/src/token_data.rs`, `decode_jwt_payload`).
+const PLACEHOLDER_SIGNATURE: &str = "ah-proxy-managed";
+
+/// The non-secret shape of a held login, sent to the device in the
+/// capture-session `201` answer (`"placeholder": {...}`), from which the
+/// device writes the placeholder login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "shape", deny_unknown_fields)]
+pub enum PlaceholderDescriptor {
+    /// A Codex ChatGPT login
+    /// (`{"shape": "codex-chatgpt", "plan_type": "plus", "account_id": "…"}`).
+    #[serde(rename = "codex-chatgpt")]
+    CodexChatgpt {
+        /// The held login's ChatGPT account (workspace) id, `tokens.account_id`.
+        /// Codex selects its workspace by this id: before a model request it
+        /// looks the id up in the backend's account list
+        /// (`GET /backend-api/wham/accounts/check`, workspace routing
+        /// discovery) and fails with "selected workspace missing from routing
+        /// discovery" when the list, which the backend answers for the held
+        /// login, does not name it. It is a workspace identifier, not a
+        /// credential, and the proxy sends it upstream as `ChatGPT-Account-ID`
+        /// anyway.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        /// The `chatgpt_plan_type` of the held login's id token, when it has
+        /// one: Codex selects plan-dependent behaviour (model defaults, the
+        /// workspace features) from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_type: Option<String>,
+    },
+    /// A `grok login` OIDC login
+    /// (`{"shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": "…"}`).
+    #[serde(rename = "grok-oidc")]
+    GrokOidc {
+        /// The OIDC issuer (always `https://auth.x.ai` for a held login).
+        issuer: String,
+        /// The OAuth client id the login was issued to.
+        client_id: String,
+    },
+    /// An agy Google-account login the proxy serves and refreshes
+    /// (`{"shape": "agy-google", "auth_method": "consumer"}`; decision Q32).
+    #[serde(rename = "agy-google")]
+    AgyGoogle {
+        /// The login's `auth_method` (always `consumer`, the one served).
+        auth_method: String,
+    },
+}
+
+/// Why a [`PlaceholderDescriptor`] is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlaceholderError {
+    /// The descriptor is for another agent than the one launched.
+    #[error("the proxy described a {shape} login, which `{agent}` cannot use")]
+    WrongAgent {
+        /// The descriptor's shape.
+        shape: &'static str,
+        /// The agent being launched.
+        agent: String,
+    },
+    /// A field holds a value a placeholder login cannot carry.
+    #[error("the placeholder descriptor's {field} is not valid")]
+    InvalidField {
+        /// The field.
+        field: &'static str,
+    },
+}
+
+/// Whether `value` is a short identifier (`[A-Za-z0-9._-]`, 1-128 bytes).
+/// The descriptor's strings end up in a JSON key and in JWT claims of a file
+/// the device writes, so nothing else is accepted from the proxy.
+fn is_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+impl PlaceholderDescriptor {
+    /// The descriptor of a held login: its shape and the non-secret fields
+    /// the placeholder needs (never a token, an e-mail or a user id).
+    pub fn of_held(shape: &HeldLoginShape, payload: &Value) -> Self {
+        match shape {
+            HeldLoginShape::CodexChatgpt => Self::CodexChatgpt {
+                account_id: codex_account_id(payload).filter(|id| is_identifier(id)),
+                plan_type: codex_plan_type(payload).filter(|plan| is_identifier(plan)),
+            },
+            HeldLoginShape::GrokOidc { client_id, .. } => Self::GrokOidc {
+                issuer: GROK_ISSUER.to_string(),
+                client_id: client_id.clone(),
+            },
+        }
+    }
+
+    /// The descriptor of an agy Google login the proxy serves
+    /// ([`crate::google_login::GoogleLogin`]).
+    pub fn agy_google() -> Self {
+        Self::AgyGoogle {
+            auth_method: crate::google_login::AGY_CONSUMER_AUTH_METHOD.to_string(),
+        }
+    }
+
+    /// The token endpoint host the agent's own refresh of this placeholder
+    /// goes to. The proxy intercepts it and answers the refresh itself, so
+    /// it must be among the hosts the proxy's CA permits (decision Q26 as
+    /// amended by Q32).
+    pub fn auth_host(&self) -> &'static str {
+        match self {
+            Self::CodexChatgpt { .. } => "auth.openai.com",
+            Self::GrokOidc { .. } => "auth.x.ai",
+            Self::AgyGoogle { .. } => crate::google_login::GOOGLE_TOKEN_HOST,
+        }
+    }
+
+    /// Every host beyond the provider hosts the proxy must intercept for an
+    /// agent running with this placeholder: [`Self::auth_host`], and for agy
+    /// its identity host (`www.googleapis.com`, whose user info agy needs
+    /// before it starts; [`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]).
+    /// The proxy refuses the capture session when its CA does not permit one
+    /// of them (decision Q26, per host).
+    pub fn proxy_hosts(&self) -> Vec<&'static str> {
+        let mut hosts = vec![self.auth_host()];
+        if let Self::AgyGoogle { .. } = self {
+            hosts.extend(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS);
+        }
+        hosts
+    }
+
+    /// The shape's name (`codex-chatgpt`, `grok-oidc`).
+    pub fn shape(&self) -> &'static str {
+        match self {
+            Self::CodexChatgpt { .. } => "codex-chatgpt",
+            Self::GrokOidc { .. } => "grok-oidc",
+            Self::AgyGoogle { .. } => "agy-google",
+        }
+    }
+
+    /// The agent whose login this is.
+    pub fn agent(&self) -> AgentSoftware {
+        match self {
+            Self::CodexChatgpt { .. } => AgentSoftware::Codex,
+            Self::GrokOidc { .. } => AgentSoftware::Grok,
+            Self::AgyGoogle { .. } => AgentSoftware::AntiGravity,
+        }
+    }
+
+    /// Check a descriptor received from the proxy before anything is written
+    /// from it: it must be for `agent`, and its fields must be what a held
+    /// login can have (the issuer is `https://auth.x.ai`, the identifiers
+    /// short and plain).
+    pub fn validate_for(&self, agent: AgentSoftware) -> Result<(), PlaceholderError> {
+        if self.agent() != agent {
+            return Err(PlaceholderError::WrongAgent {
+                shape: self.shape(),
+                agent: agent.cli_arg().to_string(),
+            });
+        }
+        match self {
+            Self::CodexChatgpt {
+                account_id,
+                plan_type,
+            } => {
+                if plan_type.as_deref().is_some_and(|plan| !is_identifier(plan)) {
+                    return Err(PlaceholderError::InvalidField { field: "plan_type" });
+                }
+                if account_id.as_deref().is_some_and(|id| !is_identifier(id)) {
+                    return Err(PlaceholderError::InvalidField {
+                        field: "account_id",
+                    });
+                }
+            }
+            Self::GrokOidc { issuer, client_id } => {
+                if issuer.trim_end_matches('/') != GROK_ISSUER {
+                    return Err(PlaceholderError::InvalidField { field: "issuer" });
+                }
+                if !is_identifier(client_id) {
+                    return Err(PlaceholderError::InvalidField { field: "client_id" });
+                }
+            }
+            Self::AgyGoogle { auth_method } => {
+                if auth_method != crate::google_login::AGY_CONSUMER_AUTH_METHOD {
+                    return Err(PlaceholderError::InvalidField {
+                        field: "auth_method",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The file name of the agent's login in its configuration directory
+    /// (`CODEX_HOME`, `GROK_HOME`; agy's `~/.gemini/antigravity-cli`).
+    pub fn native_login_file(&self) -> &'static str {
+        match self {
+            Self::CodexChatgpt { .. } | Self::GrokOidc { .. } => "auth.json",
+            Self::AgyGoogle { .. } => "antigravity-oauth-token",
+        }
+    }
+
+    /// The placeholder login in the agent's own format, written at `now`:
+    ///
+    /// - **Codex** `auth.json`: `auth_mode` `chatgpt`, `OPENAI_API_KEY`
+    ///   `null`, `tokens.refresh_token` [`PLACEHOLDER_REFRESH_TOKEN`],
+    ///   `tokens.account_id` the held login's account id (else
+    ///   [`CODEX_PLACEHOLDER_ACCOUNT_ID`]), `last_refresh` `now`, and
+    ///   JWT-shaped `id_token` / `access_token` whose `exp` is a year ahead
+    ///   (the id token carries the plan type and the account id, and no
+    ///   e-mail or user id).
+    /// - **Grok** `auth.json`: one `https://auth.x.ai::<client-id>` entry
+    ///   with `auth_mode` `oidc`, a JWT-shaped `key`, `refresh_token`
+    ///   [`PLACEHOLDER_REFRESH_TOKEN`], `expires_at` a year ahead,
+    ///   `create_time` `now`, the issuer and client id, and `user_id`
+    ///   [`GROK_PLACEHOLDER_USER_ID`] (grok requires the field; Q27). No
+    ///   e-mail, name or principal fields.
+    /// - **agy** `StoredToken`: `auth_method` `consumer`, and a `token` with
+    ///   a JWT-shaped `access_token`, `token_type` `Bearer`, `refresh_token`
+    ///   [`PLACEHOLDER_REFRESH_TOKEN`] and an RFC 3339 `expiry` a year ahead
+    ///   (agy refreshes only once `expiry` has passed; Q32).
+    pub fn native_login(&self, now: DateTime<Utc>) -> Value {
+        self.native_login_expiring(now, PLACEHOLDER_LIFETIME)
+    }
+
+    /// [`PlaceholderDescriptor::native_login`] whose tokens expire `lifetime`
+    /// after `now` instead of a year later. A short lifetime makes the agent
+    /// refresh its placeholder at once, which the proxy answers: the
+    /// real-binary checks use it to drive the agents' own refresh path.
+    pub fn native_login_expiring(&self, now: DateTime<Utc>, lifetime: Duration) -> Value {
+        let expires = now + chrono_lifetime(lifetime);
+        match self {
+            Self::CodexChatgpt {
+                account_id,
+                plan_type,
+            } => {
+                let account_id = account_id.as_deref().unwrap_or(CODEX_PLACEHOLDER_ACCOUNT_ID);
+                let mut auth = json!({ "chatgpt_account_id": account_id });
+                if let Some(plan) = plan_type {
+                    auth["chatgpt_plan_type"] = Value::String(plan.clone());
+                }
+                let id_token =
+                    jwt_until(now, expires, json!({ "https://api.openai.com/auth": auth }));
+                json!({
+                    "auth_mode": "chatgpt",
+                    "OPENAI_API_KEY": null,
+                    "tokens": {
+                        "id_token": id_token,
+                        "access_token": jwt_until(now, expires, json!({})),
+                        "refresh_token": PLACEHOLDER_REFRESH_TOKEN,
+                        "account_id": account_id,
+                    },
+                    "last_refresh": now.to_rfc3339_opts(SecondsFormat::Micros, true),
+                })
+            }
+            Self::GrokOidc { issuer, client_id } => {
+                let issuer = issuer.trim_end_matches('/');
+                json!({
+                    format!("{issuer}::{client_id}"): {
+                        "auth_mode": "oidc",
+                        "user_id": GROK_PLACEHOLDER_USER_ID,
+                        "key": jwt_until(now, expires, json!({})),
+                        "refresh_token": PLACEHOLDER_REFRESH_TOKEN,
+                        "expires_at": expires.to_rfc3339_opts(SecondsFormat::Millis, true),
+                        "create_time": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+                        "oidc_issuer": issuer,
+                        "oidc_client_id": client_id,
+                    }
+                })
+            }
+            Self::AgyGoogle { auth_method } => json!({
+                "auth_method": auth_method,
+                "token": {
+                    "access_token": jwt_until(now, expires, json!({})),
+                    "token_type": "Bearer",
+                    "refresh_token": PLACEHOLDER_REFRESH_TOKEN,
+                    "expiry": expires.to_rfc3339_opts(SecondsFormat::Secs, true),
+                }
+            }),
+        }
+    }
+}
+
+/// [`PLACEHOLDER_LIFETIME`] as a chrono duration.
+fn placeholder_lifetime() -> chrono::Duration {
+    chrono_lifetime(PLACEHOLDER_LIFETIME)
+}
+
+/// `lifetime` as a chrono duration (a year when it does not fit).
+fn chrono_lifetime(lifetime: Duration) -> chrono::Duration {
+    chrono::Duration::from_std(lifetime).unwrap_or(chrono::Duration::days(365))
+}
+
+/// The ChatGPT account id of a Codex login: `tokens.account_id`, else the
+/// id token's `chatgpt_account_id` claim.
+fn codex_account_id(payload: &Value) -> Option<String> {
+    let tokens = payload.get("tokens")?;
+    if let Some(id) = tokens.get("account_id").and_then(Value::as_str).map(str::trim) {
+        if !id.is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    let claims = jwt_claims(tokens.get("id_token")?.as_str()?)?;
+    claims
+        .get("https://api.openai.com/auth")?
+        .get("chatgpt_account_id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The `chatgpt_plan_type` claim of a Codex login's id token.
+fn codex_plan_type(payload: &Value) -> Option<String> {
+    let id_token = payload.get("tokens")?.get("id_token")?.as_str()?;
+    let claims = jwt_claims(id_token)?;
+    claims
+        .get("https://api.openai.com/auth")?
+        .get("chatgpt_plan_type")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The claims of a JWT-shaped token, read without verifying a signature.
+fn jwt_claims(token: &str) -> Option<Value> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// An unsigned JWT-shaped placeholder token issued at `now`, expiring
+/// [`PLACEHOLDER_LIFETIME`] later, with `extra` claims merged in. Header
+/// `{"alg":"none"}`, a literal non-empty signature segment.
+pub fn placeholder_jwt(now: DateTime<Utc>, extra: Value) -> String {
+    jwt_until(now, now + placeholder_lifetime(), extra)
+}
+
+/// A placeholder token issued at `now` and expiring at `expires`, with
+/// `extra` claims merged in.
+fn jwt_until(now: DateTime<Utc>, expires: DateTime<Utc>, extra: Value) -> String {
+    let encode = |value: &Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string().as_bytes())
+    };
+    let mut claims = json!({
+        "iss": PLACEHOLDER_ISSUER,
+        "iat": now.timestamp(),
+        "exp": expires.timestamp(),
+    });
+    if let (Some(claims), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
+        for (name, value) in extra {
+            claims.insert(name.clone(), value.clone());
+        }
+    }
+    format!(
+        "{}.{}.{PLACEHOLDER_SIGNATURE}",
+        encode(&json!({ "alg": "none", "typ": "JWT" })),
+        encode(&claims)
+    )
+}
+
+/// The placeholder access token issued at `now`.
+pub fn placeholder_access_token(now: DateTime<Utc>) -> String {
+    placeholder_jwt(now, json!({}))
+}
+
+/// Whether `token` is a placeholder token of this module (its `iss` claim).
+pub fn is_placeholder_token(token: &str) -> bool {
+    token == PLACEHOLDER_REFRESH_TOKEN
+        || (jwt_exp(token).is_some()
+            && jwt_claims(token)
+                .and_then(|claims| claims.get("iss").and_then(Value::as_str).map(str::to_string))
+                .is_some_and(|issuer| issuer == PLACEHOLDER_ISSUER))
+}
+
+/// The proxy's answer to a refresh grant carrying the placeholder, at `now`:
+/// a new placeholder access token, the placeholder refresh token again, and
+/// a one-year `expires_in`. There is no `id_token`, which Codex keeps when
+/// the answer omits it (`persist_tokens`); grok stores `key`,
+/// `refresh_token` and `expires_at` from it.
+pub fn refresh_answer(now: DateTime<Utc>) -> Value {
+    json!({
+        "access_token": placeholder_access_token(now),
+        "refresh_token": PLACEHOLDER_REFRESH_TOKEN,
+        "token_type": "Bearer",
+        "expires_in": PLACEHOLDER_LIFETIME.as_secs(),
+    })
+}
+
+/// Whether `payload`, an `agent` login (a native login file or a stored
+/// registry payload), is placeholder material: its refresh token is
+/// [`PLACEHOLDER_REFRESH_TOKEN`]. Such a login is never imported, re-imported
+/// from an agent home or projected (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the
+/// device's agent sees, "The placeholder is never imported").
+pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
+    let is_placeholder = |value: Option<&Value>| {
+        value.and_then(Value::as_str).map(str::trim) == Some(PLACEHOLDER_REFRESH_TOKEN)
+    };
+    match agent {
+        AgentSoftware::Codex => {
+            is_placeholder(payload.get("tokens").and_then(|tokens| tokens.get("refresh_token")))
+        }
+        AgentSoftware::Grok => payload.as_object().is_some_and(|entries| {
+            entries.values().any(|entry| is_placeholder(entry.get("refresh_token")))
+        }),
+        AgentSoftware::AntiGravity => {
+            is_placeholder(payload.get("token").and_then(|token| token.get("refresh_token")))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-10-22T09:00:00Z")
+            .expect("time")
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn agy_placeholder_is_a_consumer_login_a_year_from_expiry() {
+        let descriptor = PlaceholderDescriptor::agy_google();
+        assert_eq!(
+            serde_json::to_value(&descriptor).expect("json"),
+            json!({"shape": "agy-google", "auth_method": "consumer"})
+        );
+        descriptor.validate_for(AgentSoftware::AntiGravity).expect("valid for agy");
+        assert!(descriptor.validate_for(AgentSoftware::Codex).is_err());
+        assert!(
+            PlaceholderDescriptor::AgyGoogle {
+                auth_method: "gcp".into()
+            }
+            .validate_for(AgentSoftware::AntiGravity)
+            .is_err()
+        );
+        assert_eq!(descriptor.auth_host(), "oauth2.googleapis.com");
+        assert_eq!(descriptor.native_login_file(), "antigravity-oauth-token");
+        let login = descriptor.native_login(now());
+        assert_eq!(login["auth_method"], "consumer");
+        assert_eq!(login["token"]["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(login["token"]["token_type"], "Bearer");
+        assert_eq!(login["token"]["expiry"], "2027-10-22T09:00:00Z");
+        assert!(is_placeholder_token(
+            login["token"]["access_token"].as_str().expect("access")
+        ));
+        assert!(is_placeholder_login(AgentSoftware::AntiGravity, &login));
+        // The proxy recognises the placeholder as a served Google shape, but
+        // its refresh token is the placeholder, never a real one.
+        assert!(
+            crate::google_login::GoogleLogin::of(AgentSoftware::AntiGravity, &login)
+                .is_some_and(|login| login.is_ok())
+        );
+    }
+
+    #[test]
+    fn codex_placeholder_is_a_chatgpt_login_that_never_refreshes_proactively() {
+        let descriptor = PlaceholderDescriptor::CodexChatgpt {
+            account_id: Some("workspace-1".into()),
+            plan_type: Some("plus".into()),
+        };
+        let login = descriptor.native_login(now());
+        assert_eq!(login["auth_mode"], "chatgpt");
+        assert!(login["OPENAI_API_KEY"].is_null());
+        assert_eq!(login["tokens"]["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        // The held login's workspace, which Codex's routing discovery looks up.
+        assert_eq!(login["tokens"]["account_id"], "workspace-1");
+        // Without one, the placeholder still carries an account id (Codex's
+        // `401` recovery reloads `auth.json` only when it matches).
+        let anonymous = PlaceholderDescriptor::CodexChatgpt {
+            account_id: None,
+            plan_type: None,
+        }
+        .native_login(now());
+        assert_eq!(
+            anonymous["tokens"]["account_id"],
+            CODEX_PLACEHOLDER_ACCOUNT_ID
+        );
+        // The shape the proxy itself recognises as a held Codex login...
+        assert_eq!(
+            HeldLoginShape::of(AgentSoftware::Codex, &login),
+            Some(HeldLoginShape::CodexChatgpt)
+        );
+        // ...outside the refresh window for a year.
+        let shape = HeldLoginShape::CodexChatgpt;
+        assert!(!shape.refresh_due(&login, now() + chrono::Duration::days(364)));
+        assert!(shape.refresh_due(&login, now() + chrono::Duration::days(366)));
+        let id_claims = jwt_claims(login["tokens"]["id_token"].as_str().expect("id")).expect("id");
+        assert_eq!(
+            id_claims["https://api.openai.com/auth"]["chatgpt_plan_type"],
+            "plus"
+        );
+        assert_eq!(
+            id_claims["https://api.openai.com/auth"]["chatgpt_account_id"],
+            "workspace-1"
+        );
+        assert!(id_claims.get("email").is_none());
+        assert!(is_placeholder_login(AgentSoftware::Codex, &login));
+        assert!(is_placeholder_token(
+            login["tokens"]["access_token"].as_str().expect("access")
+        ));
+        // The descriptor travels as the spec's JSON.
+        assert_eq!(
+            serde_json::to_value(&descriptor).expect("json"),
+            json!({ "shape": "codex-chatgpt", "plan_type": "plus", "account_id": "workspace-1" })
+        );
+    }
+
+    #[test]
+    fn grok_placeholder_is_one_oidc_entry_with_a_placeholder_user_id() {
+        let descriptor = PlaceholderDescriptor::GrokOidc {
+            issuer: "https://auth.x.ai".into(),
+            client_id: "fake-client".into(),
+        };
+        let login = descriptor.native_login(now());
+        let entry = &login["https://auth.x.ai::fake-client"];
+        assert_eq!(entry["auth_mode"], "oidc");
+        assert_eq!(entry["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(entry["oidc_client_id"], "fake-client");
+        // grok refuses an entry without `user_id`; it gets a placeholder.
+        assert_eq!(entry["user_id"], GROK_PLACEHOLDER_USER_ID);
+        for field in ["principal_type", "principal_id", "team_id", "email"] {
+            assert!(entry.get(field).is_none(), "{field}");
+        }
+        let shape = HeldLoginShape::of(AgentSoftware::Grok, &login).expect("grok shape");
+        assert!(!shape.refresh_due(&login, now() + chrono::Duration::days(364)));
+        assert!(is_placeholder_login(AgentSoftware::Grok, &login));
+        assert_eq!(
+            serde_json::from_value::<PlaceholderDescriptor>(json!({
+                "shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": "fake-client"
+            }))
+            .expect("parse"),
+            descriptor
+        );
+    }
+
+    #[test]
+    fn descriptors_from_the_proxy_are_validated_before_use() {
+        let codex = PlaceholderDescriptor::CodexChatgpt {
+            account_id: None,
+            plan_type: None,
+        };
+        assert!(codex.validate_for(AgentSoftware::Codex).is_ok());
+        assert!(matches!(
+            codex.validate_for(AgentSoftware::Grok),
+            Err(PlaceholderError::WrongAgent { .. })
+        ));
+        for (issuer, client_id, field) in [
+            ("https://evil.example", "client", "issuer"),
+            ("https://auth.x.ai", "a\"b", "client_id"),
+            ("https://auth.x.ai", "", "client_id"),
+        ] {
+            let grok = PlaceholderDescriptor::GrokOidc {
+                issuer: issuer.into(),
+                client_id: client_id.into(),
+            };
+            assert_eq!(
+                grok.validate_for(AgentSoftware::Grok),
+                Err(PlaceholderError::InvalidField { field })
+            );
+        }
+        let plan = PlaceholderDescriptor::CodexChatgpt {
+            account_id: None,
+            plan_type: Some("plus\n".into()),
+        };
+        assert!(plan.validate_for(AgentSoftware::Codex).is_err());
+        let account = PlaceholderDescriptor::CodexChatgpt {
+            account_id: Some("../x y".into()),
+            plan_type: None,
+        };
+        assert_eq!(
+            account.validate_for(AgentSoftware::Codex),
+            Err(PlaceholderError::InvalidField {
+                field: "account_id"
+            })
+        );
+        assert!(
+            serde_json::from_value::<PlaceholderDescriptor>(json!({ "shape": "other" })).is_err()
+        );
+    }
+
+    #[test]
+    fn descriptor_of_a_held_login_carries_no_secret_or_personal_field() {
+        let id_claims = json!({
+            "email": "fake-email-claim-value",
+            "https://api.openai.com/auth": { "chatgpt_plan_type": "pro", "chatgpt_user_id": "u" },
+        });
+        let id_token = format!(
+            "e30.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id_claims.to_string())
+        );
+        let payload = json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "id_token": id_token, "access_token": "a.b.c", "refresh_token": "real-rt",
+                "account_id": "workspace-7",
+            },
+        });
+        let descriptor = PlaceholderDescriptor::of_held(&HeldLoginShape::CodexChatgpt, &payload);
+        assert_eq!(
+            descriptor,
+            PlaceholderDescriptor::CodexChatgpt {
+                account_id: Some("workspace-7".into()),
+                plan_type: Some("pro".into())
+            }
+        );
+        let text = serde_json::to_string(&descriptor).expect("json");
+        for secret in ["real-rt", "fake-email-claim-value", "\"u\""] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+        assert!(!is_placeholder_login(AgentSoftware::Codex, &payload));
+    }
+
+    #[test]
+    fn refresh_answer_is_a_placeholder_pair() {
+        let answer = refresh_answer(now());
+        assert_eq!(answer["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(answer["token_type"], "Bearer");
+        assert!(answer.get("id_token").is_none());
+        let access = answer["access_token"].as_str().expect("access");
+        assert!(is_placeholder_token(access));
+        assert_eq!(
+            jwt_exp(access),
+            Some(now() + placeholder_lifetime()),
+            "exp one year ahead"
+        );
+        assert!(!is_placeholder_token("e30.e30.sig"));
+    }
+}

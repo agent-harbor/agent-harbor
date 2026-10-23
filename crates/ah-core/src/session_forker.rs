@@ -606,6 +606,16 @@ impl AgentLaunchConfig {
                         // session writer/fork registration exists yet. Do not
                         // invent a file-path resume spelling here.
                     }
+                    AgentType::Cursor => {
+                        // Cursor sessions are read (`cursor_session`), but
+                        // there is no Cursor session writer to resume from.
+                    }
+                    AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
+                        // IDE chat stores Agent Harbor reads
+                        // (`copilot_chat_session`, the Windsurf Cascade
+                        // trajectories, `zed_session`) but has no writer
+                        // for: there is no CLI to resume them with.
+                    }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
                             args.push("--resume".to_string());
@@ -1030,6 +1040,28 @@ pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
         AgentType::Copilot => AgentRestoreSupport::Stateless {
             reason: "Agent Harbor has no Copilot session writer to produce a session for \
                      copilot --resume",
+        },
+        // `cursor-agent --resume <id>` reads its own `chats/<md5>/<id>/store.db`,
+        // which Agent Harbor reads but does not write.
+        AgentType::Cursor => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Cursor session writer to produce a store for \
+                     cursor-agent --resume",
+        },
+        // VS Code reopens a Copilot Chat session from its own
+        // `chatSessions/<id>.json[l]`, and Windsurf a Cascade from its sealed
+        // `cascade/<id>.pb`; Agent Harbor reads both and writes neither.
+        AgentType::CopilotChat => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no VS Code Copilot Chat session writer; chat sessions \
+                     are reopened in VS Code",
+        },
+        AgentType::Windsurf => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Windsurf Cascade writer; Cascade conversations are \
+                     reopened in Windsurf",
+        },
+        // Zed reopens a thread from its own `threads.db`; Agent Harbor reads
+        // it and writes none.
+        AgentType::Zed => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Zed thread writer; agent threads are reopened in Zed",
         },
     }
 }
@@ -1768,10 +1800,16 @@ impl SessionForker {
                 // first launch). The filename MUST be exactly `opencode.db`.
                 //
                 // Keep in sync with `ah_agents::opencode_session::OpenCodeSessionWriter`:
-                // `file_extension()` == "db" and `storage_pattern()` ==
-                // `~/.local/share/opencode`. See the Goose note above for why these
-                // are mirrored rather than derived from the writer trait.
-                base.join(".local").join("share").join("opencode").join("opencode.db")
+                // `file_extension()` == "db" and `storage_pattern()` == OpenCode's
+                // data dir. The fork is written in the workspace's spelling of a
+                // home, at the home-relative default of `crate::agent_paths`
+                // (OpenCode's data dir when `XDG_DATA_HOME` is unset, on every
+                // platform); the launcher then hands it to `opencode import`
+                // (`ah_agents::resumed_session`), which takes it into the store
+                // of the home the agent runs with. See the Goose note above for
+                // why the stem is mirrored rather than derived from the writer
+                // trait.
+                base.join(crate::agent_paths::opencode_data_dir_relative()).join("opencode.db")
             }
             AgentType::Grok => {
                 let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
@@ -1815,6 +1853,12 @@ impl SessionForker {
             }
             AgentType::Copilot => {
                 return Err(ForkError::UnsupportedAgent(AgentType::Copilot));
+            }
+            AgentType::Cursor => {
+                return Err(ForkError::UnsupportedAgent(AgentType::Cursor));
+            }
+            AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
+                return Err(ForkError::UnsupportedAgent(agent_type.clone()));
             }
             AgentType::AntiGravity => {
                 // A fork materializes in agy's transcript layout,
@@ -4057,11 +4101,17 @@ mod account_affinity_tests {
         }
     }
 
-    /// A Claude account with `remaining` of 100 requests left this week.
-    fn claude_account(name: &str, remaining: u64) -> ah_credentials::Account {
-        let mut account =
+    /// A Claude account with `remaining` of 100 requests left this week, its
+    /// usage seeded into `limits` as the weekly and rolling 5-hour windows
+    /// (one merged snapshot fed both before the account limits store, AL9).
+    fn claude_account(
+        name: &str,
+        remaining: u64,
+        limits: &mut ah_credentials::InMemoryLimitSnapshots,
+    ) -> ah_credentials::Account {
+        let account =
             ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
-        account.telemetry.rate_limits = Some(ah_credentials::RateLimitInfo {
+        let reading = ah_credentials::RateLimitInfo {
             requests_used: Some(100 - remaining),
             requests_limit: Some(100),
             requests_remaining: Some(remaining),
@@ -4071,7 +4121,13 @@ mod account_affinity_tests {
             usage_percent: Some(u8::try_from(100 - remaining).unwrap_or(100)),
             available_resets: 0,
             reset_expiries: Vec::new(),
-        });
+        };
+        for kind in [
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::account_limits::WindowKind::Rolling5h,
+        ] {
+            limits.insert(account.agent, name, kind, "", reading.clone());
+        }
         account
     }
 
@@ -4111,14 +4167,16 @@ mod account_affinity_tests {
 
         // Non-vacuity: corp-account-b has far more unused quota, so stateless
         // selection would move the child off the parent's warm cache.
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
         let accounts = [
-            claude_account("corp-account-a", 5),
-            claude_account("corp-account-b", 95),
+            claude_account("corp-account-a", 5, &mut limits),
+            claude_account("corp-account-b", 95, &mut limits),
         ];
         let unconstrained = ah_credentials::select_assignments(
             &ah_credentials::candidates_with_live_counts(
                 &accounts,
                 &ah_credentials::LiveSessionCounts::new(),
+                &limits,
             ),
             1,
             &ah_credentials::PolicyWeights::default(),

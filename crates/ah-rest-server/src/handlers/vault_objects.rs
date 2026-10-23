@@ -90,7 +90,7 @@ fn vault_objects_dir() -> PathBuf {
 }
 
 /// A single path segment that cannot escape its directory.
-fn safe_segment(s: &str) -> bool {
+pub(crate) fn safe_segment(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."

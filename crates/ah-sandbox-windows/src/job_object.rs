@@ -23,11 +23,11 @@ mod windows_impl {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-        TerminateJobObject,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
 
     /// CPU rate control information class for `SetInformationJobObject`.
@@ -115,6 +115,19 @@ mod windows_impl {
         pub process_memory_limit: usize,
         /// CPU rate limiting mode (None = no limit).
         pub cpu_rate: Option<CpuRateLimit>,
+        /// Set `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`: a member that
+        /// raises an unhandled SEH exception (an access violation, a stack
+        /// overflow) is terminated with the exception code as its exit
+        /// status, without Windows Error Reporting being invoked, so no WER
+        /// dump of its memory is written. The job also forces
+        /// `SEM_NOGPFAULTERRORBOX` into each member's error mode, which a
+        /// member can clear again; the termination in
+        /// `UnhandledExceptionFilter` it cannot undo (measured on Windows 11,
+        /// FSA2w W4). It does not cover a fail-fast termination
+        /// (`__fastfail`, heap corruption) once a member cleared that error
+        /// mode: those never reach `UnhandledExceptionFilter`.
+        /// <https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information>
+        pub die_on_unhandled_exception: bool,
     }
 
     /// A Windows Job Object container for process containment.
@@ -157,6 +170,11 @@ mod windows_impl {
 
             // Always set KILL_ON_JOB_CLOSE for atomic cleanup
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+            if config.die_on_unhandled_exception {
+                info.BasicLimitInformation.LimitFlags |=
+                    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            }
 
             if config.active_process_limit > 0 {
                 info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
@@ -547,6 +565,57 @@ mod windows_impl {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The limit flags the job was created with, read back from the
+        /// kernel.
+        fn limit_flags(job: &JobObjectContainer) -> u32 {
+            // SAFETY: a plain-data C struct, for which all zeroes is valid.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut returned = 0u32;
+            // SAFETY: `info` is a writable buffer of the size passed, and the
+            // job handle is valid for `job`'s lifetime.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    job.handle(),
+                    JobObjectExtendedLimitInformation,
+                    &mut info as *mut _ as *mut std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    &mut returned,
+                )
+            };
+            assert_ne!(
+                ok,
+                0,
+                "QueryInformationJobObject: {}",
+                std::io::Error::last_os_error()
+            );
+            info.BasicLimitInformation.LimitFlags
+        }
+
+        /// `die_on_unhandled_exception` sets the kernel limit, next to the
+        /// `KILL_ON_JOB_CLOSE` every container has, and only when asked.
+        #[test]
+        fn die_on_unhandled_exception_is_set_only_when_requested() {
+            let plain = JobObjectContainer::create("plain", &JobObjectConfig::default())
+                .expect("create a job");
+            let flags = limit_flags(&plain);
+            assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+            assert_eq!(flags & JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, 0);
+
+            let config = JobObjectConfig {
+                die_on_unhandled_exception: true,
+                ..JobObjectConfig::default()
+            };
+            let dying = JobObjectContainer::create("dying", &config).expect("create a job");
+            let flags = limit_flags(&dying);
+            assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+            assert_ne!(flags & JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, 0);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -584,6 +653,7 @@ pub struct JobObjectConfig {
     pub active_process_limit: u32,
     pub process_memory_limit: usize,
     pub cpu_rate: Option<CpuRateLimit>,
+    pub die_on_unhandled_exception: bool,
 }
 
 #[cfg(not(windows))]

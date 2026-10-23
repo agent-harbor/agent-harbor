@@ -1696,6 +1696,16 @@ asks for `cow-overlay` is told which of `snapshot.zfs`, `snapshot.btrfs` and
 advertises, and — separately, because the remedy differs — which are present
 and `unavailable` with the reason the operator gave.
 
+**`vault.device` is a non-canonical convention in use today.** An executor
+whose host is a device of the user's credential vault
+([Self-Hosted-Fleet.md §3.6](Self-Hosted-Fleet.md#36-credentials-on-every-executor))
+advertises `vault.device` (version `1.0.0`, `SystemWide`, `Available`) with the
+attribute `deviceId`, the host's vault device id. The enrollment daemon adds it
+to the Hello's features after the probes and the manifest merge, from the
+host's `vault/this-device.json`; only the id is read, never a key. A launching
+device reads it (`GET /api/v1/executors/{id}/features`) to seal a credential for
+that executor. A host that is not a vault device advertises nothing.
+
 | Group       | Name                   | Attributes                                                                                                                                  | Notes                                                                            |
 | ----------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
 | `browser`   | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                 | Backed by `ah browser`.                                                          |

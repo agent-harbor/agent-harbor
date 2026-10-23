@@ -13,7 +13,7 @@
 //! single SQLite database at:
 //!
 //! ```text
-//! <XDG_DATA_HOME>/opencode/opencode.db   (Linux: ~/.local/share/opencode/opencode.db)
+//! <XDG_DATA_HOME>/opencode/opencode.db   (default, every platform: ~/.local/share/opencode/opencode.db)
 //! ```
 //!
 //! The pre-1.2 multi-file JSON layout (`storage/{session,message,part}/*.json`)
@@ -963,8 +963,10 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
 
     fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
         // OpenCode stores its SQLite session store at
-        // ~/.local/share/opencode/opencode.db
-        dirs_home().join(".local").join("share").join("opencode")
+        // `<data dir>/opencode.db`, the data dir being `$XDG_DATA_HOME/opencode`
+        // on every platform (default `~/.local/share/opencode`); see
+        // `ah_core::agent_paths`.
+        ah_core::agent_paths::opencode_data_dir_for_current_env(&dirs_home())
     }
 }
 
@@ -1180,14 +1182,27 @@ mod tests {
         assert_eq!(writer.agent_type(), clone.agent_type());
     }
 
+    /// The writer targets the data directory OpenCode itself would use in
+    /// this environment: `$XDG_DATA_HOME/opencode` when that is set (as on a
+    /// Windows host that sets it to `%LOCALAPPDATA%`), else
+    /// `~/.local/share/opencode`, on every platform.
     #[test]
     fn test_storage_pattern_points_at_opencode_db_dir() {
         let writer = OpenCodeSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
         let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        let expected_tail = match ah_core::agent_paths::rooted_env_dir(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+        ) {
+            Some(data_home) => format!(
+                "{}/opencode",
+                data_home.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+            ),
+            None => ".local/share/opencode".to_string(),
+        };
         assert!(
-            pattern_str.ends_with(".local/share/opencode"),
-            "unexpected storage pattern: {pattern_str}"
+            pattern_str.ends_with(&expected_tail),
+            "unexpected storage pattern: {pattern_str} (expected ...{expected_tail})"
         );
     }
 

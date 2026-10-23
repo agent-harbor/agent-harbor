@@ -16,11 +16,14 @@
 //! directory; only [`Vault::create`] / [`Vault::seal_registry_credential`] do.
 
 use crate::device::{
-    DeviceRecord, DeviceRoster, EnrollmentRequest, EnrollmentUpload, Fingerprint, GeneratedDevice,
-    PassphraseBackend, ThisDevice, generate_device, sign_device_invite,
+    DeviceRecord, DeviceRoster, ENROLLMENT_GRANT_FORMAT, EnrollmentGrant, EnrollmentRequest,
+    EnrollmentUpload, Fingerprint, GeneratedDevice, PassphraseBackend, ThisDevice, generate_device,
+    sign_device_invite, verify_device_invite,
 };
 use crate::error::{Result, VaultError};
-use crate::object::{SealedObject, SyncState, object_id, svc_object_id, validate_object_id};
+use crate::object::{
+    SealedObject, SyncState, object_id, projection_object_id, svc_object_id, validate_object_id,
+};
 use crate::paths::VaultPaths;
 use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
 use crate::session::SessionCache;
@@ -388,8 +391,11 @@ impl Vault {
         let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
 
         config.upsert(
-            WrappedUnlockEntry::new(UnlockMethod::Tpm, wrapped_umk)
-                .with_tpm_blob(sealed.public, sealed.private),
+            WrappedUnlockEntry::new(UnlockMethod::Tpm, wrapped_umk).with_tpm_blob(
+                sealed.public,
+                sealed.private,
+                sealed.pcrs,
+            ),
         );
         UnlockConfig::check_coenrollment(&config.all_methods())?;
         self.ensure_vault_dir()?;
@@ -427,6 +433,7 @@ impl Vault {
             UnlockMethod::Tpm => crate::unlock::TpmBackend::new(
                 entry.tpm_sealed_public.clone(),
                 entry.tpm_sealed_private.clone(),
+                entry.tpm_pcr_binding.clone(),
             )
             .root_unlock_key()?,
             UnlockMethod::Password | UnlockMethod::Auto => {
@@ -583,6 +590,170 @@ impl Vault {
 
         let wrapped = self.read_wrapped()?;
         Ok(EnrollmentUpload::from_record(&record, &wrapped))
+    }
+
+    /// [`approve_enrollment`](Self::approve_enrollment), returning the whole
+    /// [`EnrollmentGrant`] the joining device needs (not only the roster
+    /// upload): the identity private keys wrapped under the UMK and the
+    /// updated roster ride along. Ciphertext and public keys only.
+    pub fn approve_enrollment_grant(
+        &mut self,
+        request: &EnrollmentRequest,
+        confirmed_fingerprint: &Fingerprint,
+    ) -> Result<EnrollmentGrant> {
+        let upload = self.approve_enrollment(request, confirmed_fingerprint)?;
+        let wrapped = self.read_wrapped()?;
+        Ok(EnrollmentGrant {
+            format: ENROLLMENT_GRANT_FORMAT.to_string(),
+            upload,
+            wrapped_x25519_secret: wrapped.wrapped_x25519_secret.clone(),
+            wrapped_ed25519_seed: wrapped.wrapped_ed25519_seed.clone(),
+            roster: self.read_devices()?,
+        })
+    }
+
+    /// Become a device of an existing vault from an approver's
+    /// [`EnrollmentGrant`] (Self-Hosted-Fleet G2): the joining half of
+    /// [`approve_enrollment_grant`](Self::approve_enrollment_grant).
+    ///
+    /// `generated` is the keypair whose [`EnrollmentRequest`] was approved. The
+    /// grant is checked end to end before anything is written: it must name
+    /// `generated`'s id, the UMK wrapped to it must open under its private key,
+    /// the identity keys must open under that UMK and regenerate the published
+    /// public keys, and the inviter signature over this device's keys must
+    /// verify against the vault identity. This device then protects the UMK
+    /// under `passphrase` (a fresh Secret Key stays local), seals its device
+    /// keypair at rest under the same Root Unlock Key, writes the roster and a
+    /// sync ledger, and leaves the session unlocked.
+    ///
+    /// Fails with [`VaultError::AlreadyExists`] on a host that already has a
+    /// vault, so a join never overwrites one.
+    pub fn join_with_grant(
+        &mut self,
+        generated: GeneratedDevice,
+        grant: &EnrollmentGrant,
+        passphrase: &str,
+    ) -> Result<()> {
+        if self.is_initialized() {
+            return Err(VaultError::AlreadyExists);
+        }
+        if grant.format != ENROLLMENT_GRANT_FORMAT {
+            return Err(VaultError::Malformed("unsupported enrollment grant format"));
+        }
+        let upload = &grant.upload;
+        if upload.device_id != generated.id
+            || upload.x25519_public != generated.x25519_public()
+            || upload.ed25519_public != generated.ed25519_public()
+        {
+            return Err(VaultError::Malformed(
+                "the enrollment grant is for another device",
+            ));
+        }
+        // The inviter signs this device's keys with the vault identity key;
+        // verifying it against the grant's own identity key proves the grant
+        // was made by a holder of that identity (the operator still compares
+        // the vault fingerprint out of band).
+        verify_device_invite(
+            &upload.identity_ed25519_public,
+            &upload.x25519_public,
+            &upload.ed25519_public,
+            &upload.inviter_signature,
+        )?;
+        let umk = ah_vault_crypto::wrap::unwrap_with_recipient(
+            &generated.keypair.x25519,
+            &upload.wrapped_umk,
+        )?;
+        let (wrapped, unlocked) = WrappedVault::join(
+            passphrase,
+            &umk,
+            grant.wrapped_x25519_secret.clone(),
+            grant.wrapped_ed25519_seed.clone(),
+            upload.identity_x25519_public,
+            upload.identity_ed25519_public,
+        )?;
+        if !grant.roster.contains(&upload.device_id) {
+            return Err(VaultError::Malformed(
+                "the enrollment grant's roster does not list this device",
+            ));
+        }
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+        let (this_device, _keypair) = generated.seal_at_rest(&ruk)?;
+
+        self.ensure_vault_dir()?;
+        self.write_wrapped(&wrapped)?;
+        self.write_sync_state(&SyncState::default())?;
+        self.write_devices(&grant.roster)?;
+        self.write_this_device(&this_device)?;
+        self.store_unlocked(unlocked)?;
+        self.session_passphrase = Some(passphrase.to_string());
+        Ok(())
+    }
+
+    /// Seal `plaintext` for one enrolled device without storing it anywhere:
+    /// the **projection envelope** a launching device hands a remote executor
+    /// (Self-Hosted-Fleet G-projection, `specs/Self-Hosted-Fleet.md` § 3.6).
+    ///
+    /// The same two layers as [`seal_handover`](Self::seal_handover): the
+    /// plaintext is sealed under the UMK, and that is sealed again under a
+    /// fresh DEK wrapped only to `target_device`'s X25519 key, so the relay
+    /// (which knows the target's public key) cannot plant a projection, and
+    /// no other device can open one. `context` (an opaque non-secret string,
+    /// the session or launch id) is bound as the envelope's object id, so an
+    /// envelope cannot be replayed for a different launch.
+    pub fn seal_projection(
+        &mut self,
+        target_device: &str,
+        context: &str,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        let roster = self.read_devices()?;
+        let target = roster
+            .get(target_device)
+            .ok_or_else(|| VaultError::DeviceNotFound(target_device.to_string()))?;
+        let recipient = RecipientPublicKey::from_bytes(target.x25519_public);
+        let id = projection_object_id(context);
+        let umk = self.unlocked()?.umk.clone();
+        let inner = SealedObject::seal(id.clone(), &umk, plaintext)?;
+        let inner_bytes = serde_json::to_vec(&inner)?;
+        let dek = ah_vault_crypto::envelope::generate_dek();
+        let outer = SealedObject {
+            version: inner.version,
+            id,
+            wrapped_dek: wrap_to_recipient(&recipient, &dek)?,
+            sealed_secret: ah_vault_crypto::envelope::seal_secret(&dek, &inner_bytes)?,
+        };
+        Ok(serde_json::to_vec(&outer)?)
+    }
+
+    /// Open a [`seal_projection`](Self::seal_projection) envelope addressed to
+    /// THIS device for `context`. Needs the session unlocked with the
+    /// passphrase, because the device private key is sealed at rest under the
+    /// passphrase-derived Root Unlock Key (as for
+    /// [`open_handover`](Self::open_handover)). An envelope for another device
+    /// or another `context`, or one a holder of the UMK did not write, fails.
+    pub fn open_projection(&mut self, context: &str, envelope: &[u8]) -> Result<Vec<u8>> {
+        let id = projection_object_id(context);
+        let outer: SealedObject = serde_json::from_slice(envelope)?;
+        if outer.id != id {
+            return Err(VaultError::Malformed(
+                "the projection envelope is for another launch",
+            ));
+        }
+        let passphrase = self.session_passphrase()?;
+        let wrapped = self.read_wrapped()?;
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, &passphrase).root_unlock_key()?;
+        let keypair = self.read_this_device()?.unlock(&ruk)?;
+        let dek =
+            ah_vault_crypto::wrap::unwrap_with_recipient(&keypair.x25519, &outer.wrapped_dek)?;
+        let inner_bytes = ah_vault_crypto::envelope::open_secret(&dek, &outer.sealed_secret)?;
+        let inner: SealedObject = serde_json::from_slice(&inner_bytes)?;
+        if inner.id != id {
+            return Err(VaultError::Malformed(
+                "the projection envelope names another launch inside",
+            ));
+        }
+        let umk = self.unlocked()?.umk.clone();
+        inner.open(&umk)
     }
 
     /// Revoke a device by id and **rotate the UMK** (design §"Device
@@ -778,7 +949,7 @@ impl Vault {
 
     /// Seal `plaintext` (a registry credential envelope) as a **handover
     /// object** addressed to the enrolled device `target_device`
-    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host),
+    /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host),
     /// persist it under [`handover_object_id`](crate::object::handover_object_id)
     /// and record it in the sync ledger. Returns the object id.
     ///

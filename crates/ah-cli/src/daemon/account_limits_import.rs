@@ -12,13 +12,17 @@
 //! derived from `(account_id, observed_at)`, so every later start records
 //! nothing new; running on every start is what makes the import happen "on
 //! the first daemon start after the migration" without a marker of its own.
-//! Until milestone AL9 the existing writers still replace the snapshot, and a
-//! replaced snapshot (a new `observed_at`) derives a new id, so it is
-//! imported once as well and merged at the lowest source rank.
 //!
-//! The import never fails the daemon and never writes `accounts.toml`: a
-//! missing or unreadable registry, an unresolvable device identity or a
-//! database error is logged and the daemon serves on.
+//! Once the store holds a snapshot, it is removed from `accounts.toml`
+//! (`ah_credentials::account_limits::clear_imported_snapshots`, milestone
+//! AL9): nothing writes the snapshot any more, so a saved registry then has no
+//! `rate-limits` table, and every other field is kept. A snapshot that changed
+//! after the import read it is kept for the next start.
+//!
+//! The import never fails the daemon: a missing or unreadable registry, an
+//! unresolvable device identity or a database error is logged and the daemon
+//! serves on, and `accounts.toml` is only changed after the store recorded
+//! the snapshots.
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +38,7 @@ pub fn spawn_legacy_import(database_path: PathBuf) -> tokio::task::JoinHandle<()
                 windows_recorded = report.windows_recorded,
                 windows_already_recorded = report.windows_already_recorded,
                 facts_written = report.facts_written,
+                snapshots_cleared = report.snapshots_cleared,
                 "account limits: imported the accounts.toml usage snapshot"
             ),
             Ok(None) => debug!("account limits: no accounts.toml usage snapshot to import"),
@@ -77,10 +82,19 @@ fn credentials_config_of(
     Ok(credentials)
 }
 
-/// Read the registry this daemon's configuration names, and record its
-/// snapshot as observations of this device. `None` when there is nothing to
-/// import.
-async fn run_legacy_import(database_path: &Path) -> Result<Option<ah_local_db::ImportReport>> {
+/// What one import did.
+struct LegacyImportReport {
+    windows_recorded: usize,
+    windows_already_recorded: usize,
+    facts_written: usize,
+    /// Accounts whose recorded snapshot was removed from `accounts.toml`.
+    snapshots_cleared: usize,
+}
+
+/// Read the registry this daemon's configuration names, record its snapshot
+/// as observations of this device, then remove the recorded snapshots from
+/// `accounts.toml`. `None` when there is nothing to import.
+async fn run_legacy_import(database_path: &Path) -> Result<Option<LegacyImportReport>> {
     let config = crate::config::load_config(None, None, None)
         .context("load configuration for the account limits import")?;
     let credentials = credentials_config_of(&config)?;
@@ -107,5 +121,15 @@ async fn run_legacy_import(database_path: &Path) -> Result<Option<ah_local_db::I
         )
         .await
         .context("record the imported observations")?;
-    Ok(Some(report))
+    database.close().await;
+    let snapshots_cleared =
+        ah_credentials::account_limits::clear_imported_snapshots(&credentials, &import)
+            .await
+            .context("remove the imported usage snapshots from accounts.toml")?;
+    Ok(Some(LegacyImportReport {
+        windows_recorded: report.windows_recorded,
+        windows_already_recorded: report.windows_already_recorded,
+        facts_written: report.facts_written,
+        snapshots_cleared,
+    }))
 }

@@ -39,7 +39,10 @@ executions.
 
 ## Non-goals
 
-- Install a global CA root by default.
+- Install a global CA root by default. The one exception is the
+  name-constrained proxy CA that installation trusts on macOS
+  ([RLP-AREQ2](Remote-LLM-Proxy.md#rlp-areq2-on-macos-installing-agent-harbor-makes-the-proxy-ca-trusted));
+  a launch never changes trust settings.
 - Require provider base URL override flags as the production monitoring path.
 - Route all provider-host traffic to a custom backend.
 - Make live OpenAI/Anthropic/Gemini/etc. calls part of ordinary CI.
@@ -349,6 +352,10 @@ Supported mechanisms are runtime- and agent-specific:
 
 Trust injection must be scoped to the launched agent process tree. Agent
 Harbor should not install a global root CA as part of normal monitoring setup.
+The exception is macOS, where installation (and `ah health fix-proxy-trust`)
+trusts the proxy CA, name-constrained and with its key in the Keychain, so
+that agents verifying only against the system trust settings can be served
+([Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
 If a client cannot be made to trust a local CA safely, that agent/platform
 combination should expose a degraded monitoring capability instead of silently
 disabling TLS verification.
@@ -980,19 +987,23 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   route table is answered `403`, a path without the prefix `404`, and a path that would
   resolve to another origin (`//...`, a backslash) is refused. Requests whose
   upstream URL leaves the route's origin are not forwarded on either path.
-- The route table is exactly the intercepted provider host set, the same set
-  the CA's name constraints come from. `--route HOST=URL` changes the upstream
-  of a host already in that set (for simulated providers in tests) and is
-  refused for any other host, except the token endpoint hosts of held logins
-  (`auth.openai.com`, `auth.x.ai`): there it redirects only the proxy's own
-  refreshes of held logins and adds no route. `--upstream-ca-cert` adds a CA
-  trusted only by the upstream client (and by those refreshes).
+- The route table is exactly the intercepted host set, the same set the CA's
+  name constraints come from: the provider hosts plus the token endpoint
+  hosts of the logins the proxy refreshes (`auth.openai.com`, `auth.x.ai`,
+  `oauth2.googleapis.com`), on which nothing is forwarded (below), and agy's
+  identity host `www.googleapis.com`, on which only the user-info lookup of
+  an agy Google login is forwarded. `--route HOST=URL` changes the upstream of a host
+  already in that set (for simulated providers in tests) and is refused for
+  any other host; for an auth host it redirects the proxy's own refreshes of
+  held logins and its fetches of the issuer's discovery document.
+  `--upstream-ca-cert` adds a CA trusted only by the upstream client (and by
+  those refreshes and fetches).
 
 On start the service prints
 `[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
 prints the new fingerprint and `rotated_at`.
 
-◐ **Held rotating logins.** ✓ The service serves Codex ChatGPT and Grok OIDC
+✓ **Held rotating logins.** The service serves Codex ChatGPT and Grok OIDC
 logins that the proxy host holds, refreshing them itself and injecting the
 current access token per request (`ah_credentials::held`,
 `crates/llm-api-proxy/tests/remote_held_logins.rs`). ✓ At start it marks the
@@ -1001,19 +1012,43 @@ the store's vault device), and its registration carries `vault_device`,
 `vault_fingerprint` and `held_accounts`, pushed again when a held login is
 added or removed or its state changes (`ah_credentials::proxy_store`,
 `llm_api_proxy::remote::custody`;
-`serve_remote_marks_its_store_and_registers_held_accounts`). ☐ Planned: it intercepts the
-agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which join the
-route table and the CA's name constraints): a refresh grant carrying the
-device's placeholder refresh token is answered by the proxy and never
-forwarded, the issuer's discovery document is forwarded without credentials,
-and everything else on those hosts is refused (`403`
-`remote_proxy_auth_host_refused`). The capture-session `201` answer gains a
-`placeholder` descriptor
-([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
+`serve_remote_marks_its_store_and_registers_held_accounts`). ✓ It intercepts the
+agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which are in the
+route table and the CA's name constraints) and answers every request there
+itself (`llm_api_proxy::remote::auth_host`): a refresh grant carrying the
+device's placeholder refresh token is answered once the held account has a
+current token pair and is never forwarded (a held login that needs a login
+answers its `502` code), a refresh grant carrying any other refresh token is
+refused (`403` `remote_proxy_device_refresh_token_refused`), the issuer's
+discovery document and JWKS are fetched by the proxy without any header of
+the agent's (a `token_endpoint` naming another host is moved to the issuer
+host), and everything else on those hosts is refused (`403`
+`remote_proxy_auth_host_refused`). These answers are logged in the capture
+session's `requests.jsonl` like forwarded exchanges. For a held account the
+capture-session `201` answer carries a `placeholder` descriptor, and a CA
+generated before the auth hosts joined the set makes the proxy refuse that
+capture session (`502` `remote_proxy_ca_rotation_required`) until `rotate-ca`
+while it keeps serving everything else
+([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md);
+`device_agent_refresh_is_answered_by_the_proxy_and_never_forwarded`,
+`held_logins_need_a_ca_that_permits_the_auth_hosts`).
+
+✓ **agy's Google login.** The service also serves an agy Google-account
+login without custody (Google refresh tokens do not rotate): it refreshes the
+access token at `oauth2.googleapis.com` itself, keeps it in memory, injects
+it on agy's Cloud Code hosts and for the user-info lookup on
+`www.googleapis.com` (every other path there is refused, `403`
+`remote_proxy_identity_path_refused`), and answers agy's own placeholder
+refresh on `oauth2.googleapis.com` like the other auth hosts. The CA check of
+the hosts added after the first CAs is per host: a CA that lacks the Google
+hosts refuses an agy Google session with
+`remote_proxy_ca_rotation_required` and keeps serving held Codex and grok
+logins ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md);
+`crates/llm-api-proxy/tests/remote_google_login.rs`).
 
 ### Remote-mode launch (device relay)
 
-When a launch is in remote mode ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)
+When a launch is in remote mode ([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)
 § Client side: `[llm-proxy] url` is set, or `--llm-api-proxy-url` is given
 while `[llm-proxy]` configures `url`, `server` or `ca-sha256`), `ah` does not
 start a local MITM. It prepares the remote proxy and starts the agent behind a
@@ -1038,6 +1073,20 @@ provider traffic goes.
    one the proxy does not have fails the launch before the agent starts
    (`remote_proxy_account_not_found`). The device's own registry is not
    consulted.
+
+   When the proxy's `201` answer carries a `placeholder` descriptor (the
+   account is a Codex ChatGPT or grok login the proxy host holds), the
+   adapter is given no API key at all, and `ah` writes the placeholder login
+   in the agent's own format into a session-scoped configuration directory
+   (`held-login-<id>`, `0700`, under `.agent-harbor/held-login/` of the
+   agent's isolated session home, else under the relay directory) that links
+   every other entry of the agent's own configuration directory, and points
+   `CODEX_HOME` / `GROK_HOME` at it
+   ([Remote-LLM-Proxy-Placeholder-Logins.md § What the device's agent sees](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees);
+   `e2e_held_login_launch_writes_the_placeholder_and_scrubs_credentials`). A
+   recorded launch hands the descriptor to the inner launch with the capture
+   session (`AH_RECORD_LLM_PROXY`); it is not recorded.
+
 3. `ah` runs the relay in place of the agent:
 
    ```text
@@ -1074,7 +1123,9 @@ provider traffic goes.
 6. Every provider credential the operator exported
    (`ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS`) is removed from
    the agent's environment and the agent's own credential variables are set
-   to the placeholder. The proxy replaces whatever the agent presents
+   to the placeholder (for a held login they stay unset, because Codex
+   prefers an API key over its `auth.json`). The proxy replaces whatever the
+   agent presents
    ([Credentials-Management.md](Credentials-Management.md) § Remote proxy
    accounts).
 
@@ -1116,13 +1167,16 @@ capture.
 
 **Refused launches.** Remote mode refuses, with a diagnostic and no fallback
 to direct access: `agy` on macOS (its Go frontend ignores `SSL_CERT_FILE` there
-and would need the CA in the login keychain, which a launch never modifies);
+and would need the CA in the login keychain, which a launch never modifies;
+☐ served once installation trusts the CA, RLP-AREQ2);
 the ACP client and the browser-automation agents (no local agent process the
 relay could attribute); devcontainer and VM executors (the guest starts the
-agent outside this device's relay); non-Unix hosts (no credential pipe); a
+agent outside this device's relay; ☐ served by the relay on the host,
+RLP-AREQ5); non-Unix hosts (no credential pipe); a
 session whose repository LLM policy (or persisted allow-lists) restricts
-providers or accounts (the device evaluates the policy against its own
-accounts, so it cannot approve an account of the proxy host); and a launch whose configuration cannot say whether `[llm-proxy]` is set because
+providers or accounts (☐ served with the policy enforced on the proxy host,
+RLP-AREQ6,
+[Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)); and a launch whose configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,
 remote mode is ruled out and the launch proceeds as before.

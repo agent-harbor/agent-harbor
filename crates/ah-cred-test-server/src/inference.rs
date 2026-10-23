@@ -214,7 +214,19 @@ pub(crate) async fn anthropic_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    let reply = reply_for(&state, &headers);
+    let mut reply = reply_for(&state, &headers);
+    // A token issued by the consent page (`crate::consent`) is answered with the
+    // organization of the account it was issued to, as the real API names the
+    // organization of the subscription behind an OAuth token. An explicit
+    // script for the credential wins.
+    if let Some(credential) = presented_credential(&headers) {
+        let explicit = state.with_inference(|i| i.script.by_credential.contains_key(&credential));
+        if !explicit {
+            if let Some((_account, Some(org))) = state.with_consent(|c| c.probe(&credential)) {
+                reply.headers.push(("anthropic-organization-id".to_string(), org));
+            }
+        }
+    }
     let body = if reply.status == 429 {
         serde_json::json!({
             "type": "error",

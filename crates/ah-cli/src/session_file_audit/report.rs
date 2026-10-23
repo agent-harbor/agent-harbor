@@ -44,7 +44,14 @@ pub(crate) struct Counts {
     pub(crate) ahr_count_mismatches: u64,
     pub(crate) unknown_records: u64,
     pub(crate) no_event_records: u64,
+    /// Records the converter deliberately does not convert, each for a
+    /// documented reason (`ignored`). Accounted for, not lost.
+    pub(crate) ignored_records: u64,
     pub(crate) orphan_tool_results: u64,
+    /// Tool results without their call whose source names the record that
+    /// held the call, outside the file (`result-call-outside-file`). Kept
+    /// in the AHR with that provenance; explained, so not orphans.
+    pub(crate) results_with_call_outside_file: u64,
     /// Sessions with any `unknown` or `no-event` record: their AHR does not
     /// account for every native record. An `orphan-tool-result` reaches the
     /// AHR as a result without its call, and is counted apart.
@@ -121,7 +128,9 @@ impl Counts {
         self.converted_records += count(RecordKind::Converted);
         self.unknown_records += count(RecordKind::Unknown);
         self.no_event_records += count(RecordKind::NoEvent);
+        self.ignored_records += count(RecordKind::Ignored);
         self.orphan_tool_results += count(RecordKind::OrphanToolResult);
+        self.results_with_call_outside_file += count(RecordKind::ResultCallOutsideFile);
         if audit
             .record_counts
             .iter()
@@ -163,7 +172,9 @@ impl Counts {
         self.ahr_count_mismatches += other.ahr_count_mismatches;
         self.unknown_records += other.unknown_records;
         self.no_event_records += other.no_event_records;
+        self.ignored_records += other.ignored_records;
         self.orphan_tool_results += other.orphan_tool_results;
+        self.results_with_call_outside_file += other.results_with_call_outside_file;
         self.sessions_with_unaccounted_records += other.sessions_with_unaccounted_records;
         self.events += other.events;
         self.ahr_events += other.ahr_events;
@@ -483,11 +494,16 @@ pub(crate) fn format_report(report: &AuditReport) -> String {
         totals.index_failures
     ));
     out.push_str(&format!(
-        "Records the AHR does not account for: unknown {}, no event {} ({} sessions); orphan tool results, kept without their call: {}\n",
+        "Records the AHR does not account for: unknown {}, no event {} ({} sessions); orphan tool results, kept without their call: {}; tool results whose call is outside their file: {}\n",
         totals.unknown_records,
         totals.no_event_records,
         totals.sessions_with_unaccounted_records,
-        totals.orphan_tool_results
+        totals.orphan_tool_results,
+        totals.results_with_call_outside_file
+    ));
+    out.push_str(&format!(
+        "Records not converted by design (ignored, by reason below): {}\n",
+        totals.ignored_records
     ));
     out.push_str(&format!(
         "Provenance: without cwd {}, without timestamps {}, with git branch {}, with git repository {}, sub-agent transcripts {}\n",
@@ -522,7 +538,9 @@ pub(crate) fn format_report(report: &AuditReport) -> String {
         "ahr-mismatch",
         "unknown",
         "no-event",
+        "ignored",
         "orphan",
+        "call-outside",
     ];
     let rows: Vec<Vec<String>> = report
         .by_agent_version
@@ -545,23 +563,32 @@ pub(crate) fn format_report(report: &AuditReport) -> String {
                 c.ahr_count_mismatches.to_string(),
                 c.unknown_records.to_string(),
                 c.no_event_records.to_string(),
+                c.ignored_records.to_string(),
                 c.orphan_tool_results.to_string(),
+                c.results_with_call_outside_file.to_string(),
             ]
         })
         .collect();
     out.push_str(&table(&header, &rows));
 
-    for (title, failure) in [
-        ("Failure classes", true),
+    let ignored = RecordKind::Ignored.as_str();
+    for (title, failure, by_design) in [
+        ("Failure classes", true, false),
         (
-            "Record classes the AHR does not account for, and orphan tool results (unread: in refused sessions)",
+            "Record classes the AHR does not account for, and tool results kept without their call (unread: in refused sessions)",
             false,
+            false,
+        ),
+        (
+            "Records not converted by design (ignored), by reason",
+            false,
+            true,
         ),
     ] {
         let rows: Vec<Vec<String>> = report
             .classes
             .iter()
-            .filter(|class| class.failure == failure)
+            .filter(|class| class.failure == failure && (class.kind == ignored) == by_design)
             .map(|class| {
                 vec![
                     class.agent.as_str().to_string(),

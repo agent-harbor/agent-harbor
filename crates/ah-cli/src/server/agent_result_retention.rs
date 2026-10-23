@@ -842,6 +842,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: vec!["target/ah-review/report.json".to_string()],
         }
     }

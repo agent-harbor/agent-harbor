@@ -139,6 +139,13 @@ windows-sys = { version = "0.60", features = [
   # call `DefineDosDeviceW` (which, unhooked, would reach the logon-session
   # device map rather than the sandbox's private one).
   "Win32_System_LibraryLoader",
+  # `ah session-file audit`'s worker processes keep Windows Error
+  # Reporting from dumping their memory (the sessions they read) when they
+  # die: `SetErrorMode` and `SetUnhandledExceptionFilter`, whose
+  # `EXCEPTION_POINTERS` argument needs `Win32_System_Kernel`. See
+  # `src/session_file_audit/crash_dumps.rs`.
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
 ] }
 
 # Windows-only test helper used by
@@ -345,12 +352,17 @@ agent-client-protocol = { workspace = true }
 agentharborfs-core = { workspace = true }
 agentharborfs-proto = { workspace = true }
 ah-access-pointd = { workspace = true }
+# Account Limits AL4b: `ah credentials status` names the limit provider an
+# agent implies (`limit_provider_for`), to show a differing one inline. The
+# `credentials_status` tests also seed the daemon database with its types.
+ah-account-limits = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
+ah-authenticator = { workspace = true }
 ah-automation-sessions = { workspace = true }
 ah-bot-manager = { workspace = true }
 ah-browser-detect = { workspace = true }
@@ -623,9 +635,18 @@ which = "6.0"
 x509-parser = "0.16"
 
 [dev-dependencies]
-# Account Limits AL4: `credentials_status` seeds the daemon database with the
-# store's own observation types.
-ah-account-limits = { workspace = true }
+# `e2e_import_resolves_names_emails_and_unlocks_the_keystore_once` encrypts the
+# fixture cookies the way Chromium's `v10` OSCrypt does (AES-128-CBC under a
+# PBKDF2-HMAC-SHA1 Safe Storage key), on every OS.
+aes = "0.8"
+# Account Limits AL10: `account_limits_scheduler_spawn` points the daemon's
+# Anthropic usage collector at the `ah-cred-test-server` fixture through
+# `AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL`, which only a `test-support`
+# build honours.
+ah-account-limits = { workspace = true, features = ["test-support"] }
+# Credential-Automation M17: `credential_enrollment_m17` signs an assertion
+# with the passkey `ah credentials enroll` sealed, for the mock RP to verify.
+ah-authenticator = { workspace = true }
 # `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.
@@ -663,6 +684,7 @@ ah-test-paths = { workspace = true }
 # the whole process tree they start (recorder, launcher, agent, its MCP servers
 # and commands) on success, failure, panic and termination signals.
 ah-test-process-tree = { workspace = true }
+ah-vault-crypto = { workspace = true }
 # M13's acceptance gate: the walk validates its own component list through
 # `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
 # is refused at setup rather than passing and proving nothing.
@@ -674,6 +696,7 @@ assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
+cbc = { version = "0.1", features = ["alloc"] }
 # Inbound Email M3B: `credentials_email_forwarding` reuses ah-rest-server's
 # inbound-email test fixtures (DKIM-signed forwarded mail over the fixture
 # DNS), which sign with cfdkim's signer over an Ed25519 test key.
@@ -704,6 +727,7 @@ jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }
 mailparse = "0.14"
+pbkdf2 = "0.12"
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.
 pem = "3"
@@ -711,6 +735,7 @@ prost = "0.14"
 prost-types = "0.14"
 serde_yaml = "0.9"
 serial_test = "3"
+sha1 = "0.10"
 slog = "2.7"
 spiffe = { version = "0.11", default-features = false, features = [
   "workload-api",

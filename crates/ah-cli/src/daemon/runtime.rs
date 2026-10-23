@@ -161,6 +161,14 @@ pub struct UnifiedServerConfig {
     /// derives it from its session secret, if it has one.
     pub recording_upload_tokens:
         Option<ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
+
+    /// Account limits (AL10): run the refresh scheduler
+    /// (`crate::daemon::account_limits_scheduler`). Set only for a **device
+    /// daemon** (`ah daemon serve`, and the auto-daemonization spawn target
+    /// `ah server start --no-access-point-loop`); `ah server start`, the fleet
+    /// hub and the executor gateway are servers and never run it
+    /// (`specs/Account-Limits-Dashboard.md` § Refresh scheduler).
+    pub account_limits_scheduler: bool,
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
@@ -642,6 +650,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         executor_session_router,
         token_signing_key,
         recording_upload_tokens,
+        account_limits_scheduler,
     } = config;
 
     // Convert to absolute paths so the PID file always records canonical
@@ -2609,6 +2618,20 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     };
 
+    // Account limits (AL10): the opt-in refresh scheduler runs in a device
+    // daemon only, beside the background credential-sync driver, and stops
+    // with it below. It does nothing until
+    // `credentials.account-limits.refresh-enabled` is set, which it re-reads
+    // every tick. `ah server start` leaves `account_limits_scheduler` off.
+    let account_limits_handle = if account_limits_scheduler {
+        crate::daemon::account_limits_scheduler::start(
+            &ah_server::recorder::default_daemon_db_path(),
+        )
+        .await
+    } else {
+        None
+    };
+
     // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
     // step 1: with the REST, control and task-manager listeners bound, run the
     // fleet-reconciliation pass **on a background task**. Two properties are
@@ -2698,6 +2721,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         debug!(
             passes,
             "background credential sync driver stopped on daemon exit"
+        );
+    }
+    if let Some(handle) = account_limits_handle {
+        let ticks = handle.shutdown().await;
+        debug!(
+            ticks,
+            "account limits refresh scheduler stopped on daemon exit"
         );
     }
 
@@ -3222,6 +3252,7 @@ mod tests {
             executor_session_router: None,
             token_signing_key: None,
             recording_upload_tokens: None,
+            account_limits_scheduler: false,
         };
 
         assert_send(run_unified_server(config));

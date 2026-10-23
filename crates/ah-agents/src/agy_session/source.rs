@@ -143,6 +143,19 @@ pub fn conversation_id_from_path(path: &Path) -> Option<String> {
     db.data_root.is_some().then_some(db.id)
 }
 
+/// The data root a conversation's file is in, by the layout alone: `<root>`
+/// of `<root>/brain/<id>/` (the directory, its logs directory or a
+/// transcript in it) or of a trajectory store `<root>/conversations/<id>.db`
+/// (or `.pb`). Purely structural: it never reads the filesystem.
+pub fn data_root_of_conversation_path(path: &Path) -> Option<PathBuf> {
+    if let Some(brain_dir) = brain_dir_of_layout_path(path) {
+        return brain_dir.parent()?.parent().map(Path::to_path_buf);
+    }
+    is_conversation_store_path(path)
+        .then(|| path.parent()?.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 /// The conversation database next to a transcript (or a `brain/<id>/`
 /// directory): `<root>/conversations/<id>.db` for `<root>/brain/<id>/`,
 /// after resolving symlinks, when that file exists.
@@ -236,15 +249,58 @@ pub fn conversation_source_of_store(store: &Path) -> Option<FoundTranscript> {
         .flatten()
 }
 
-/// The transcript in the `brain/<id>/` directory next to a trajectory
-/// store, by the transcript precedence ([`preferred_transcript_in_logs_dir`]),
-/// with symlinks resolved. The store reader fills what the store lost from
-/// it ([`super::overlay`]).
+/// The transcript that fills what a trajectory store lost
+/// ([`super::overlay`]): the best-ranked ([`AgyCopyRank`]) transcript of the
+/// store's conversation in the store's own data root and in every
+/// AntiGravity data root beside it ([`sibling_data_roots`]), with symlinks
+/// resolved. `agy` writes one conversation's copies into more than one root
+/// (the IDE's demo-mode backup, a CLI run under another `--app_data_dir`),
+/// and the transcript of a store need not sit in the store's root, so the
+/// copies are ranked by the rule every other reader of a conversation
+/// applies: `transcript_full.jsonl` before the lossy `transcript.jsonl`,
+/// then a copy outside the demo-mode backup, then the newest.
 pub fn transcript_beside_store(store: &Path) -> Option<PathBuf> {
     let reference = database_reference(&canonical_or_self(store))?;
     let root = reference.data_root?;
-    let logs_dir = logs_dir_of_brain_dir(&root.join("brain").join(&reference.id));
-    preferred_transcript_in_logs_dir(&logs_dir, Path::is_file).map(|path| canonical_or_self(&path))
+    let mut seen = std::collections::HashSet::new();
+    sibling_data_roots(&root)
+        .into_iter()
+        .flat_map(|root| {
+            transcript_paths_in_logs_dir(&logs_dir_of_brain_dir(
+                &root.join("brain").join(&reference.id),
+            ))
+        })
+        .filter(|path| path.is_file())
+        .map(|path| canonical_or_self(&path))
+        // A symlinked brain dir (antigravity-cli -> antigravity) is one copy.
+        .filter(|path| seen.insert(path.clone()))
+        .filter_map(|path| Some((AgyCopyRank::of_path(&path)?, path)))
+        // Stable: on a full tie the store's own root is read.
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, path)| path)
+}
+
+/// `root` and the AntiGravity data roots beside it under the same Gemini
+/// home ([`DEFAULT_DATA_ROOT_NAMES`], then [`BACKUP_DATA_ROOT_NAME`]), when
+/// `root` is itself one of the roots `agy` names `antigravity*`; just
+/// `root` for any other directory (an operator's `--agy-data-dir`), whose
+/// neighbours are not AntiGravity's.
+fn sibling_data_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![root.to_path_buf()];
+    let is_agy_root = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("antigravity"));
+    let Some(gemini_dir) = root.parent().filter(|_| is_agy_root) else {
+        return roots;
+    };
+    for name in DEFAULT_DATA_ROOT_NAMES.into_iter().chain([BACKUP_DATA_ROOT_NAME]) {
+        let sibling = gemini_dir.join(name);
+        if !roots.contains(&sibling) {
+            roots.push(sibling);
+        }
+    }
+    roots
 }
 
 /// Every trajectory store of conversation `id` in `root` that exists:
@@ -278,8 +334,9 @@ fn conversation_stores(root: &Path, id: &str) -> Vec<PathBuf> {
 ///    content of cleared steps. Its reader fills those, and any step the
 ///    store lacks, from the transcript beside it ([`super::overlay`]), so
 ///    choosing the store over a lossy transcript loses nothing.
-/// 3. The lossy `transcript.jsonl`: long fields elided (at about 4 KiB;
-///    newer releases list them in `truncated_fields`, older ones do not).
+/// 3. The lossy `transcript.jsonl`: a field over 4 KiB keeps its first and
+///    last 2 KiB around `\n<truncated N bytes>\n` (newer releases list it
+///    in `truncated_fields`, older ones do not; [`super::overlay::is_cut_text`]).
 /// 4. A store file too short to hold a trajectory
 ///    ([`AgyStoreKind::may_hold_steps`]): read only when nothing else exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -1708,6 +1765,40 @@ mod tests {
         );
     }
 
+    /// The data root of every file of a conversation, by layout alone.
+    #[test]
+    fn data_root_of_conversation_path_reads_the_layout() {
+        let root = Path::new("/g/antigravity-cli");
+        let id = "0b0e2f8e-6666-4666-8666-000000000001";
+        let logs = logs_dir_of_brain_dir(&root.join("brain").join(id));
+        for path in [
+            root.join("brain").join(id),
+            logs.clone(),
+            logs.join(TRANSCRIPT_FULL_FILE_NAME),
+            root.join("conversations").join(format!("{id}.db")),
+            root.join("conversations").join(format!("{id}.pb")),
+        ] {
+            assert_eq!(
+                data_root_of_conversation_path(&path).as_deref(),
+                Some(root),
+                "{}",
+                path.display()
+            );
+        }
+        for path in [
+            root.join(format!("{id}.db")),
+            root.join("conversation_summaries.db"),
+            root.join("history.jsonl"),
+        ] {
+            assert_eq!(
+                data_root_of_conversation_path(&path),
+                None,
+                "{}",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn plain_directory_is_not_a_reference() {
         let (_temp, gemini) = temp_gemini();
@@ -1908,5 +1999,43 @@ mod tests {
         let store = gemini.join("antigravity").join("conversations").join(format!("{id}.db"));
         let found = conversation_source_of_store(&store).expect("the store's transcript");
         assert_eq!(found.transcript, live.join(TRANSCRIPT_FULL_FILE_NAME));
+    }
+
+    /// FSA2m residual (failed before the fix: only the store's own root was
+    /// searched, and a store whose transcript sits in another root was read
+    /// unfilled): the transcript that fills a store is the best-ranked
+    /// ([`AgyCopyRank`]) copy in any AntiGravity root beside the store's,
+    /// the complete transcript before the lossy one and a live root before
+    /// the demo-mode backup; a root outside AntiGravity's names searches
+    /// only itself.
+    #[test]
+    fn the_transcript_beside_a_store_is_found_in_every_root() {
+        let (_temp, gemini) = temp_gemini();
+        let id = uuid::Uuid::new_v4().to_string();
+        let ide = gemini.join("antigravity-ide");
+        let store = write_store_with_steps(&ide, &id);
+        assert_eq!(transcript_beside_store(&store), None);
+
+        let backup = write_conversation(&gemini.join(BACKUP_DATA_ROOT_NAME), &id, false, true);
+        assert_eq!(
+            transcript_beside_store(&store),
+            Some(canonical_or_self(&backup.join(TRANSCRIPT_FILE_NAME)))
+        );
+        let cli = write_conversation(&gemini.join("antigravity-cli"), &id, false, true);
+        assert_eq!(
+            transcript_beside_store(&store),
+            Some(canonical_or_self(&cli.join(TRANSCRIPT_FILE_NAME))),
+            "a live root's copy shadows the backup's"
+        );
+        let full = write_conversation(&gemini.join("antigravity"), &id, true, false);
+        assert_eq!(
+            transcript_beside_store(&store),
+            Some(canonical_or_self(&full.join(TRANSCRIPT_FULL_FILE_NAME))),
+            "the complete transcript comes first"
+        );
+
+        let elsewhere = gemini.join("custom-root");
+        let other_store = write_store_with_steps(&elsewhere, &id);
+        assert_eq!(transcript_beside_store(&other_store), None);
     }
 }

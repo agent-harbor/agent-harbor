@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Held rotating logins on the remote proxy (`specs/Remote-LLM-Proxy.md`
+//! Held rotating logins on the remote proxy (`specs/Remote-LLM-Proxy-Held-Logins.md`
 //! § Planned Changes, "Single-holder ownership of rotating logins",
 //! § Verification items 1-3, and the Q10 refusal that stays for logins this
 //! host does not hold).
@@ -207,6 +207,45 @@ impl Device {
         } else {
             GROK_PATH
         };
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\ncontent-type: application/json\r\nauthorization: Bearer {PLACEHOLDER}\r\nchatgpt-account-id: {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{BODY}",
+            BODY.len()
+        );
+        self.tunnel_request_h1(proxy, ca_pem, host, auth, &request).await
+    }
+
+    /// One `method target` request with `content_type` and `body` to `host`
+    /// (an auth host) through a new HTTP/1.1 tunnel, without any credential
+    /// header.
+    #[allow(clippy::too_many_arguments)]
+    async fn auth_request_h1(
+        &self,
+        proxy: &ProxyProcess,
+        ca_pem: &str,
+        host: &str,
+        auth: &str,
+        method: &str,
+        target: &str,
+        content_type: &str,
+        body: &str,
+    ) -> HttpResponse {
+        let request = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        self.tunnel_request_h1(proxy, ca_pem, host, auth, &request).await
+    }
+
+    /// `request` (a complete HTTP/1.1 request) through a new tunnel to
+    /// `host`; the answer, or the refusal of the `CONNECT`.
+    async fn tunnel_request_h1(
+        &self,
+        proxy: &ProxyProcess,
+        ca_pem: &str,
+        host: &str,
+        auth: &str,
+        request: &str,
+    ) -> HttpResponse {
         let mut tls = listener_tls(proxy.addr(), ca_pem).await.expect("TLS to listener");
         tls.write_all(
             format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nProxy-Authorization: {auth}\r\n\r\n")
@@ -242,10 +281,6 @@ impl Device {
         }
         self.keep(&raw);
         let mut inner = tunnel_tls(tls, ca_pem, host).await.expect("TLS inside the tunnel");
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\ncontent-type: application/json\r\nauthorization: Bearer {PLACEHOLDER}\r\nchatgpt-account-id: {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{BODY}",
-            BODY.len()
-        );
         let response = exchange(&mut inner, request.as_bytes()).await;
         self.keep(response.head.as_bytes());
         self.keep(&response.body);
@@ -1094,4 +1129,587 @@ async fn rotating_logins_not_held_here_are_still_refused() {
             && error_code(&refused) == llm_api_proxy::remote::ROTATING_CREDENTIAL_UNSUPPORTED,
         "a host that is no enrolled vault device holds nothing",
     );
+}
+
+// ---------------------------------------------------------------------------
+// 5. The agent's own refresh never reaches the provider
+// ---------------------------------------------------------------------------
+
+/// The placeholder refresh token a device's agent presents.
+const PLACEHOLDER_REFRESH: &str = "ah-proxy-managed";
+const CODEX_AUTH_HOST: &str = "auth.openai.com";
+const GROK_AUTH_HOST: &str = "auth.x.ai";
+
+/// One request to an auth host on an open HTTP/2 tunnel; status and body.
+async fn auth_request_h2(
+    client: &mut h2::client::SendRequest<bytes::Bytes>,
+    host: &str,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &'static str,
+) -> (u16, String) {
+    let request = http::Request::builder()
+        .method(method)
+        .uri(format!("https://{host}{path}"))
+        .header("content-type", content_type)
+        .body(())
+        .expect("h2 request");
+    let ready = timeout(STEP_TIMEOUT, client.clone().ready())
+        .await
+        .expect("h2 ready timed out")
+        .expect("h2 ready");
+    *client = ready;
+    let (response, mut send) = client.send_request(request, body.is_empty()).expect("send");
+    if !body.is_empty() {
+        send.send_data(bytes::Bytes::from_static(body.as_bytes()), true)
+            .expect("send h2 body");
+    }
+    let response = timeout(STEP_TIMEOUT, response)
+        .await
+        .expect("h2 response timed out")
+        .expect("h2 response");
+    let status = response.status().as_u16();
+    let mut received = response.into_body();
+    let mut text = Vec::new();
+    while let Some(chunk) = timeout(STEP_TIMEOUT, received.data()).await.expect("h2 body timed out")
+    {
+        let chunk = chunk.expect("h2 body chunk");
+        let _ = received.flow_control().release_capacity(chunk.len());
+        text.extend_from_slice(&chunk);
+    }
+    (status, String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Whether `answer` is the proxy's placeholder refresh answer: a placeholder
+/// access token a year from expiry, the placeholder refresh token again, and
+/// no id token.
+fn is_placeholder_answer(answer: &serde_json::Value) -> bool {
+    let access = answer["access_token"].as_str().unwrap_or("");
+    let year_ahead = ah_credentials::held::jwt_exp(access)
+        .is_some_and(|exp| exp > chrono::Utc::now() + chrono::Duration::days(360));
+    answer["refresh_token"] == PLACEHOLDER_REFRESH
+        && answer.get("id_token").is_none()
+        && answer["token_type"] == "Bearer"
+        && ah_credentials::held_placeholder::is_placeholder_token(access)
+        && year_ahead
+}
+
+/// Spec § Verification 5 (proxy side): with the device's placeholder, a
+/// forced `401` makes the agent's recovery send its refresh grant to the
+/// token endpoint host; the proxy answers it (after its own refresh of the
+/// held login), the simulator's token endpoint receives no request carrying
+/// the placeholder, and the retry is served with the refreshed token. A
+/// refresh grant carrying a real refresh token is refused with
+/// `remote_proxy_device_refresh_token_refused` and not forwarded (the
+/// simulator sees no grant and does not revoke the family). Authorization,
+/// device-code and revocation requests get `remote_proxy_auth_host_refused`.
+/// Grok's OpenID discovery is answered so that its token endpoint stays on
+/// the intercepted host. A held login that needs a login answers the
+/// placeholder refresh with its `502` code, never `invalid_grant`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_agent_refresh_is_answered_by_the_proxy_and_never_forwarded() {
+    let mut log = TestLog::new("device_agent_refresh_is_answered_by_the_proxy");
+    let work = tempfile::tempdir().expect("tempdir");
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let setup = held_setup(work.path(), &sim).await;
+    let codex = sim.new_login(Style::Codex);
+    let grok = sim.new_login(Style::Grok);
+    add_login(
+        &setup,
+        ah_credentials::AgentSoftware::Codex,
+        "held-codex",
+        codex.codex_auth_json(),
+        Some(THIS_DEVICE),
+    )
+    .await;
+    add_login(
+        &setup,
+        ah_credentials::AgentSoftware::Grok,
+        "held-grok",
+        grok.grok_auth_json(),
+        Some(THIS_DEVICE),
+    )
+    .await;
+    let proxy = setup.start(&mut log, "auth-hosts").await;
+    let ca_pem = setup.ca_pem();
+    let device = Device::new(VALID_TOKEN);
+
+    // The capture session of a held login describes the placeholder.
+    let opened = device.open_session(&proxy, &ca_pem, "codex", "held-codex").await;
+    let issued: serde_json::Value = serde_json::from_slice(&opened.body).expect("201 JSON");
+    log.line(format!("codex capture session: {issued}"));
+    log.check(
+        issued["placeholder"]
+            == serde_json::json!({
+                "shape": "codex-chatgpt", "plan_type": "plus", "account_id": CHATGPT_ACCOUNT_ID
+            }),
+        "the codex capture session carries the codex-chatgpt placeholder descriptor",
+    );
+    let codex_auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+    let opened = device.open_session(&proxy, &ca_pem, "grok", "held-grok").await;
+    let issued: serde_json::Value = serde_json::from_slice(&opened.body).expect("201 JSON");
+    log.check(
+        issued["placeholder"]
+            == serde_json::json!({
+                "shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": GROK_CLIENT_ID
+            }),
+        "the grok capture session carries the grok-oidc placeholder descriptor",
+    );
+    let grok_auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+    // An API-key account has no placeholder.
+    let opened = device.open_session(&proxy, &ca_pem, "codex", HOST_CODEX_ACCOUNT).await;
+    let issued: serde_json::Value = serde_json::from_slice(&opened.body).expect("201 JSON");
+    log.check(
+        issued.get("placeholder").is_none(),
+        "an API-key account's capture session has no placeholder",
+    );
+    let api_key_auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+
+    // --- Codex: a forced 401, then the agent's own refresh grant (HTTP/2).
+    let mut chatgpt = h2_tunnel(&proxy, &ca_pem, CODEX_HOST, &codex_auth).await;
+    log.check(
+        device.request_h2(&mut chatgpt, CODEX_HOST).await == 200,
+        "the held login is served",
+    );
+    sim.force_401(Style::Codex);
+    log.check(
+        device.request_h2(&mut chatgpt, CODEX_HOST).await == 401,
+        "the forced 401 reaches the agent",
+    );
+    log.check(
+        sim.grants().len() == 1,
+        "the proxy refreshed the held login itself after the 401",
+    );
+    let mut auth_openai = h2_tunnel(&proxy, &ca_pem, CODEX_AUTH_HOST, &codex_auth).await;
+    let (status, body) = auth_request_h2(
+        &mut auth_openai,
+        CODEX_AUTH_HOST,
+        "POST",
+        "/oauth/token",
+        "application/json",
+        r#"{"client_id":"app_EMoamEEZ73f0CkXaXp7hrann","grant_type":"refresh_token","refresh_token":"ah-proxy-managed"}"#,
+    )
+    .await;
+    device.keep(body.as_bytes());
+    let answer: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    log.check(
+        status == 200 && is_placeholder_answer(&answer),
+        format!("the codex placeholder refresh is answered with a placeholder pair ({status})"),
+    );
+    log.check(
+        device.request_h2(&mut chatgpt, CODEX_HOST).await == 200,
+        "the agent's retry is served",
+    );
+    log.check(
+        sim.inferences().last().and_then(|record| record.generation) == Some((2, 2)),
+        "the retry carried the access token of the proxy's refresh",
+    );
+
+    // --- Grok: discovery, then a form-encoded placeholder grant (HTTP/1.1).
+    let discovery = device
+        .auth_request_h1(
+            &proxy,
+            &ca_pem,
+            GROK_AUTH_HOST,
+            &grok_auth,
+            "GET",
+            "/.well-known/openid-configuration",
+            "application/json",
+            "",
+        )
+        .await;
+    let document: serde_json::Value = serde_json::from_slice(&discovery.body).unwrap_or_default();
+    log.line(format!("grok discovery: {} {document}", discovery.status));
+    log.check(
+        discovery.status == 200 && document["token_endpoint"] == "https://auth.x.ai/oauth2/token",
+        "grok's OpenID discovery is answered and its token endpoint stays on auth.x.ai",
+    );
+    let grant = format!(
+        "grant_type=refresh_token&refresh_token={PLACEHOLDER_REFRESH}&client_id={GROK_CLIENT_ID}"
+    );
+    let refreshed = device
+        .auth_request_h1(
+            &proxy,
+            &ca_pem,
+            GROK_AUTH_HOST,
+            &grok_auth,
+            "POST",
+            "/oauth2/token",
+            "application/x-www-form-urlencoded",
+            &grant,
+        )
+        .await;
+    let answer: serde_json::Value = serde_json::from_slice(&refreshed.body).unwrap_or_default();
+    log.check(
+        refreshed.status == 200 && is_placeholder_answer(&answer),
+        format!(
+            "the grok placeholder refresh is answered with a placeholder pair ({})",
+            refreshed.status
+        ),
+    );
+
+    // --- A real refresh token on a device is refused, never forwarded.
+    let grants_before = sim.grants().len();
+    let real = sim.current_refresh(codex.family);
+    let grant = serde_json::json!({
+        "client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": real,
+    })
+    .to_string();
+    let refused = device
+        .auth_request_h1(
+            &proxy,
+            &ca_pem,
+            CODEX_AUTH_HOST,
+            &codex_auth,
+            "POST",
+            "/oauth/token",
+            "application/json",
+            &grant,
+        )
+        .await;
+    log.check(
+        refused.status == 403
+            && error_code(&refused) == "remote_proxy_device_refresh_token_refused",
+        format!(
+            "a real refresh token is refused ({} {})",
+            refused.status,
+            error_code(&refused)
+        ),
+    );
+    let grok_real = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={GROK_CLIENT_ID}",
+        sim.current_refresh(grok.family)
+    );
+    let refused = device
+        .auth_request_h1(
+            &proxy,
+            &ca_pem,
+            GROK_AUTH_HOST,
+            &grok_auth,
+            "POST",
+            "/oauth2/token",
+            "application/x-www-form-urlencoded",
+            &grok_real,
+        )
+        .await;
+    log.check(
+        refused.status == 403
+            && error_code(&refused) == "remote_proxy_device_refresh_token_refused",
+        "a real grok refresh token is refused",
+    );
+    log.check(
+        sim.grants().len() == grants_before
+            && !sim.revoked(codex.family)
+            && !sim.revoked(grok.family),
+        "the refused grants were not forwarded: no grant reached the provider, no family revoked",
+    );
+
+    // --- Logins are never performed through the proxy.
+    for (host, auth, method, target, content_type, body) in [
+        (
+            CODEX_AUTH_HOST,
+            &codex_auth,
+            "GET",
+            "/oauth/authorize?client_id=x&response_type=code",
+            "text/plain",
+            "",
+        ),
+        (
+            CODEX_AUTH_HOST,
+            &codex_auth,
+            "POST",
+            "/oauth/revoke",
+            "application/json",
+            r#"{"token":"x","token_type_hint":"refresh_token"}"#,
+        ),
+        (
+            CODEX_AUTH_HOST,
+            &codex_auth,
+            "POST",
+            "/oauth/token",
+            "application/x-www-form-urlencoded",
+            "grant_type=authorization_code&code=x&redirect_uri=http%3A%2F%2Flocalhost",
+        ),
+        (
+            GROK_AUTH_HOST,
+            &grok_auth,
+            "POST",
+            "/oauth2/device/code",
+            "application/x-www-form-urlencoded",
+            "client_id=x&scope=openid",
+        ),
+        (
+            GROK_AUTH_HOST,
+            &grok_auth,
+            "POST",
+            "/oauth2/revoke",
+            "application/x-www-form-urlencoded",
+            "token=x",
+        ),
+    ] {
+        let response = device
+            .auth_request_h1(
+                &proxy,
+                &ca_pem,
+                host,
+                auth,
+                method,
+                target,
+                content_type,
+                body,
+            )
+            .await;
+        log.check(
+            response.status == 403 && error_code(&response) == "remote_proxy_auth_host_refused",
+            format!(
+                "{method} {host}{target} is refused ({} {})",
+                response.status,
+                error_code(&response)
+            ),
+        );
+    }
+    // A placeholder refresh for an account that is not held: nothing to
+    // refresh.
+    let response = device
+        .auth_request_h1(
+            &proxy,
+            &ca_pem,
+            CODEX_AUTH_HOST,
+            &api_key_auth,
+            "POST",
+            "/oauth/token",
+            "application/json",
+            r#"{"grant_type":"refresh_token","refresh_token":"ah-proxy-managed"}"#,
+        )
+        .await;
+    log.check(
+        response.status == 403 && error_code(&response) == "remote_proxy_auth_host_refused",
+        "a placeholder refresh for an API-key account is refused",
+    );
+    // Without a capture session nothing is answered at all.
+    let (status, _, _) = connect_tunnel(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{CODEX_AUTH_HOST}:443"),
+        Some(&format!("Bearer {VALID_TOKEN}")),
+    )
+    .await;
+    log.check(
+        status == 403,
+        "an auth host needs a capture session like a provider host",
+    );
+
+    // --- A held login that needs a login: its code, never invalid_grant.
+    sim.inject(Style::Codex, Inject::InvalidGrant);
+    sim.force_401(Style::Codex);
+    log.check(
+        device.request_h2(&mut chatgpt, CODEX_HOST).await == 401,
+        "the next forced 401 is passed through",
+    );
+    let (status, body) = auth_request_h2(
+        &mut auth_openai,
+        CODEX_AUTH_HOST,
+        "POST",
+        "/oauth/token",
+        "application/json",
+        r#"{"client_id":"app_EMoamEEZ73f0CkXaXp7hrann","grant_type":"refresh_token","refresh_token":"ah-proxy-managed"}"#,
+    )
+    .await;
+    let code = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default()["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    log.check(
+        status == 502 && code == "remote_proxy_held_credential_needs_login",
+        format!("a held login that needs a login answers 502 needs_login ({status} {code})"),
+    );
+
+    // The provider never saw the placeholder, and nothing reached a device.
+    let grants = sim.grants();
+    log.line(format!(
+        "grants: {:?}",
+        grants.iter().map(|grant| grant.outcome).collect::<Vec<_>>()
+    ));
+    log.check(
+        grants.iter().all(|grant| grant.presented != PLACEHOLDER_REFRESH),
+        "the simulated token endpoints received no grant carrying the placeholder",
+    );
+    log.check(
+        grants.iter().all(|grant| grant.outcome != "reuse"),
+        "no refresh token was reused",
+    );
+    let session_logs = files_text(&setup.state_dir.join("capture-sessions"));
+    log.check(
+        session_logs.contains("\"host\":\"auth.openai.com\"")
+            && session_logs.contains("\"host\":\"auth.x.ai\""),
+        "the auth-host answers are in the capture-session logs",
+    );
+    let output = proxy.output();
+    log.check(
+        output.contains("refused a device's refresh grant carrying a real refresh token"),
+        "the proxy log records the refused device refresh token",
+    );
+    assert_no_issued_token(&mut log, "proxy log", &output, &sim);
+    assert_no_issued_token(&mut log, "capture-session logs", &session_logs, &sim);
+    assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
+}
+
+/// The text of every file under `dir`.
+fn files_text(dir: &Path) -> String {
+    let mut text = String::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                text.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Q26: a CA from before the auth hosts joined the intercepted set
+// ---------------------------------------------------------------------------
+
+/// Write a CA into `state_dir` as a proxy before decision Q26 generated it:
+/// name-constrained to the provider hosts and the public name, without
+/// `auth.openai.com` and `auth.x.ai`.
+fn write_pre_q26_ca(state_dir: &Path) -> String {
+    use llm_api_proxy::remote::ca;
+    let public: ca::PublicName = PUBLIC_NAME.parse().expect("public name");
+    let mut constraints = ca::name_constraints_for(std::slice::from_ref(&public));
+    constraints
+        .permitted_dns
+        .retain(|host| !ah_domain_types::REMOTE_PROXY_AUTH_HOSTS.contains(&host.as_str()));
+    let generated = ca::generate_with_constraints("pre-q26-remote-proxy-ca", &constraints, 3650)
+        .expect("generate CA");
+    let inspected = ca::inspect(&generated.cert_pem).expect("inspect CA");
+    let metadata = llm_api_proxy::remote::CaMetadata {
+        sha256: inspected.sha256.clone(),
+        not_after: inspected.not_after,
+        rotated_at: chrono::Utc::now() - chrono::Duration::days(30),
+        name_constraints: inspected.name_constraints.expect("constraints").constraints,
+    };
+    std::fs::create_dir_all(state_dir).expect("state dir");
+    let key = state_dir.join("ca-key.pem");
+    std::fs::write(&key, &generated.key_pem).expect("key");
+    // Owner-only, as the proxy keeps its CA, where the platform has modes;
+    // a Windows file keeps its directory's ACL.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
+    std::fs::write(state_dir.join("ca.pem"), &generated.cert_pem).expect("cert");
+    std::fs::write(
+        state_dir.join("ca.json"),
+        serde_json::to_vec_pretty(&metadata).expect("metadata"),
+    )
+    .expect("metadata");
+    inspected.sha256
+}
+
+/// Q26: a proxy whose CA predates the auth hosts keeps serving everything
+/// else, refuses a capture session for a held Codex or grok account (and the
+/// auth hosts themselves) with `remote_proxy_ca_rotation_required`, and
+/// serves the held accounts after `serve-remote rotate-ca`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_logins_need_a_ca_that_permits_the_auth_hosts() {
+    let mut log = TestLog::new("held_logins_need_a_ca_that_permits_the_auth_hosts");
+    let work = tempfile::tempdir().expect("tempdir");
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let setup = held_setup(work.path(), &sim).await;
+    for (agent, name, login) in [
+        (
+            ah_credentials::AgentSoftware::Codex,
+            "held-codex",
+            sim.new_login(Style::Codex).codex_auth_json(),
+        ),
+        (
+            ah_credentials::AgentSoftware::Grok,
+            "held-grok",
+            sim.new_login(Style::Grok).grok_auth_json(),
+        ),
+    ] {
+        add_login(&setup, agent, name, login, Some(THIS_DEVICE)).await;
+    }
+    let legacy_sha = write_pre_q26_ca(&setup.state_dir);
+    let proxy = setup.start(&mut log, "pre-q26").await;
+    log.check(
+        proxy.ca_sha256 == legacy_sha,
+        "the proxy starts on the existing CA",
+    );
+    let ca_pem = setup.ca_pem();
+    let device = Device::new(VALID_TOKEN);
+
+    // Everything else is still served.
+    let auth = device.session(&proxy, &ca_pem, "codex", HOST_CODEX_ACCOUNT).await;
+    let (status, _, _) =
+        connect_tunnel(proxy.addr(), &ca_pem, "api.openai.com:443", Some(&auth)).await;
+    log.check(status == 200, "an API-key account is still served");
+
+    // A held account is refused before the agent would start.
+    for (agent, name) in [("codex", "held-codex"), ("grok", "held-grok")] {
+        let response = device.open_session(&proxy, &ca_pem, agent, name).await;
+        log.check(
+            response.status == 502 && error_code(&response) == "remote_proxy_ca_rotation_required",
+            format!(
+                "the {agent} held account is refused ({} {})",
+                response.status,
+                error_code(&response)
+            ),
+        );
+        log.check(
+            response.body_text().contains("rotate-ca"),
+            "the refusal names the fix",
+        );
+    }
+    // The auth hosts themselves are refused with the same code.
+    let (status, head, _) =
+        connect_tunnel(proxy.addr(), &ca_pem, "auth.openai.com:443", Some(&auth)).await;
+    log.check(
+        status == 502,
+        format!("CONNECT to an auth host is refused: {head:?}"),
+    );
+    log.check(
+        proxy.output().contains("remote_proxy_ca_rotation_required"),
+        "the proxy log says why",
+    );
+
+    // After rotate-ca the running proxy reloads and serves the held logins.
+    setup.rotate_ca(&mut log);
+    let ca_pem = setup.ca_pem();
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    let opened = loop {
+        let response = device.open_session(&proxy, &ca_pem, "codex", "held-codex").await;
+        if response.status == 201 || tokio::time::Instant::now() >= deadline {
+            break response;
+        }
+        sleep(Duration::from_millis(200)).await;
+    };
+    log.check(
+        opened.status == 201,
+        format!(
+            "after rotate-ca the held account is served: {}",
+            opened.body_text()
+        ),
+    );
+    let auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+    log.check(
+        device.request_h1(&proxy, &ca_pem, CODEX_HOST, &auth).await.status == 200,
+        "a request with the held login is served after the rotation",
+    );
+    let (status, _, _) =
+        connect_tunnel(proxy.addr(), &ca_pem, "auth.openai.com:443", Some(&auth)).await;
+    log.check(
+        status == 200,
+        "the auth host is intercepted after the rotation",
+    );
+    assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
 }

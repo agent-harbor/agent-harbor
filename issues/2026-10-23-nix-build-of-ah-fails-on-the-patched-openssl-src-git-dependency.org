@@ -1,0 +1,94 @@
+#+TITLE: nix build of ah fails on the patched openssl-src git dependency
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ 50c07e7cd (origin/agents), m4 (macOS arm64), nix build .#ah
+  :area: nix/packages.nix (gitDepHashes), root Cargo.toml [patch.crates-io] openssl-src, Cargo.lock
+  :END:
+
+* Observed
+
+  Since c34e6994c ("fix(deps): patch openssl-src and provision Strawberry
+  Perl for Windows", 2026-10-22), =nix build .#ah --no-link= fails while
+  vendoring the workspace =Cargo.lock=. It fails in three stacked ways:
+
+  1. No hash for the new git source:
+
+     #+begin_example
+     error: No hash was found while vendoring the git dependency openssl-src-300.6.1+3.6.3. You can add
+     a hash through the `outputHashes` argument of `importCargoLock`
+     #+end_example
+
+     c34e6994c added =openssl-src = { git =
+     "https://github.com/agent-harbor/openssl-src-no-apps-windows-patch", rev
+     = "c506342c65ad0c77722627347cf707f7d1f522c8" }= to the root
+     =Cargo.toml=. It added no entry to =gitDepHashes= in =nix/packages.nix=.
+
+  2. With the hash added, the vendoring step's =cargo metadata= fails on the fork:
+
+     #+begin_example
+     openssl-src> error: failed to load manifest for workspace member `.../openssl-src-no-apps-windows-patch-c506342/testcrate`
+       failed to read `.../testcrate/Cargo.toml`: No such file or directory
+     #+end_example
+
+     The fork's =Cargo.toml= still declares =[workspace] members =
+     ['testcrate']=, but the fork at that rev has no =testcrate/= directory.
+     Plain cargo tolerates this for a git dependency, so =cargo build=
+     outside Nix works. importCargoLock does not.
+
+  3. The fork cannot be fetched without credentials. Its repository's
+     visibility is INTERNAL, so the fetch inside Nix fails with =fatal:
+     could not read Username for 'https://github.com'=. Every other git
+     source in =Cargo.lock= is public.
+
+* Expected
+
+  =nix build .#ah= succeeds on the =agents= branch: =flake.nix= exposes
+  =packages.<system>.ah=. Not otherwise specified as a gate on =agents=.
+  Proposed: a change that adds a git source to =Cargo.lock= also adds its
+  hash to =gitDepHashes=, and the source is fetchable by the Nix build.
+
+* Evidence
+
+  - =nix build .#ah --no-link --print-out-paths= at 50c07e7cd on m4
+    produces failure 1 above.
+  - The hash for rev c506342 is
+    =sha256-wXGjt0KWynNoeR+IzfNDTa2R76K07bodDzmfa143Fw4==. It was computed
+    with =nix-prefetch-git --fetch-submodules= on a credentialed local
+    mirror, which matches what nixpkgs fetchgit does for importCargoLock.
+    It was verified because the tree, added to the store, landed at
+    exactly the output path the derivation expects
+    (=/nix/store/qagr1zabd3slr0afvz6gy7r02l611ci9-openssl-src-no-apps-windows-patch-c506342=).
+    With that entry in =gitDepHashes=, the build produces failure 2. That
+    store path is still on m4, which is why m4 gets past failure 3.
+  - No guard catches this. The prek hooks check the lockfile
+    (=cargo-lock-is-locked=, "verify both Cargo lockfiles are refreshed
+    together", "verify Rust gates preserve Cargo.lock"), but none compares
+    =Cargo.lock= git sources with =gitDepHashes=. The CI jobs that build
+    =.#ah= / =.#agent-harbor= (=sc15-e2e-incus.yml=,
+    =cloud-adapter-mocks.yml=) run only for =dev=/=stable=, nightly or on a
+    label, so nothing builds the Nix package on =agents=.
+
+* Suggested direction
+
+  - In the fork, push a commit that removes the =[workspace]= table, or
+    adds =testcrate/=. Bump =rev= in the root =Cargo.toml= and in
+    =Cargo.lock=, and add the hash for the new rev to =gitDepHashes=. The
+    hash above is for c506342 and becomes obsolete with the new rev.
+  - Make the fork fetchable by the Nix build: make it public like the other
+    git sources, or vendor the patch in-tree instead of fetching it from
+    git. Changing the repository's visibility is an operator decision.
+  - Optionally, add a cheap guard: a prek hook or test that every
+    =source = "git+…"= package in =Cargo.lock= has a =gitDepHashes= entry.
+
+* Related
+
+  - c34e6994c, which introduced the patch.
+  - FSA2m's "Open item" in
+    =milestones/2026-10-21-Fleet-Session-Archive.milestones.org= names
+    =nix build .#ah= as the way to ship the audit binary. Until this is
+    fixed, the debug binary from =cargo build -p ah-cli= is copied
+    instead. Its only non-system libraries are the Nix store paths of
+    onnxruntime and libiconv, which must exist on the target host.

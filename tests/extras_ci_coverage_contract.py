@@ -165,24 +165,15 @@ def main(just: str) -> None:
         for failure in ("failure", "cancelled", "skipped")
         for j in range(len(needs))
     ]
-    # `commercial-platform-pg` carries an `if` that keeps it off pushes to
-    # `agents`, so on a push it legitimately reports `skipped` and the
-    # aggregate must accept that -- while a `failure` or `cancelled` stays red
-    # on every event, and on every other event the leg must actually have run.
-    # The aggregate reads `github.event_name` to tell those apart, so simulate
-    # it here rather than requiring the script not to mention it: asserting
-    # the shape of the script is weaker than asserting what it decides.
-    def aggregate_passes(by_need: dict[str, str], event: str) -> bool:
-        if by_need["test"] != "success":
-            return False
-        if by_need["sandbox-isolation"] != "success":
-            return False
-        platform = by_need["commercial-platform-pg"]
-        if event == "push":
-            return platform in ("success", "skipped")
-        return platform == "success"
+    # Every leg must actually have run and passed, on every event ci.yml runs
+    # on (no CI runs on pushes to `agents`; tests/agents_branch_ci_contract.py).
+    # `github.event_name` is still substituted, so an aggregate that starts to
+    # branch on the event is judged on what it decides, not rejected for
+    # mentioning it.
+    def aggregate_passes(by_need: dict[str, str], _event: str) -> bool:
+        return all(value == "success" for value in by_need.values())
 
-    events = ("push", "pull_request")
+    events = ("pull_request", "merge_group", "workflow_dispatch")
     checked = 0
     for event in events:
         for results in outcomes:

@@ -152,6 +152,22 @@ fn presented_cookies(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The invented account whose accepted session cookie the request carries, if
+/// any (the consent page's notion of "signed in").
+pub(crate) fn cookie_account(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let cookies = presented_cookies(headers);
+    state.with_soft_probe(|probe| {
+        probe
+            .acceptance
+            .cookies
+            .iter()
+            .find(|accepted| {
+                cookies.iter().any(|(n, v)| *n == accepted.name && *v == accepted.value)
+            })
+            .map(|accepted| accepted.account.clone())
+    })
+}
+
 /// `POST /api/soft-credentials`.
 pub(crate) async fn set_soft_credentials(
     State(state): State<AppState>,

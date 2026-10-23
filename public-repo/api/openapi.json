@@ -182,6 +182,36 @@
           }
         }
       },
+      "AccountCredentialSummary": {
+        "type": "object",
+        "description": "One account's credentials at a glance (milestone AL4b;\n`specs/Account-Limits-Dashboard.md` § \"Credential summary\"): the coding\nagent's credential, the soft browser session and the hard factors, in the\nterms of `specs/Credential-Automation.md` § \"The Soft and Hard Credential\nModel\". Computed by [`AccountCredentialSummary::of`] from the account's\n[`AccountCredentialFacts`], so the CLI, the WebUI and any REST client name\na credential the same way. Holds kinds, labels, device ids and\ntimestamps only: never a token, cookie or seed.",
+        "required": [
+          "agent_credential",
+          "soft",
+          "hard"
+        ],
+        "properties": {
+          "agent_credential": {
+            "$ref": "#/components/schemas/AgentCredentialSummary",
+            "description": "The credential the coding agent uses."
+          },
+          "hard": {
+            "$ref": "#/components/schemas/HardCredentialSummary",
+            "description": "The hard credentials (second factors) enrolled for the account."
+          },
+          "plan_tier_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `source` of the credential facts that supplied `plan_tier`\n(`credential_metadata`, `legacy_accounts_toml`, a collector's source\nsuch as `provider_api`); `null` when no facts state a plan."
+          },
+          "soft": {
+            "$ref": "#/components/schemas/SoftCredentialSummary",
+            "description": "The soft browser session, if any device holds one."
+          }
+        }
+      },
       "AccountCredentialsUpdated": {
         "type": "object",
         "description": "SSE `credentials_updated`: an account's credential facts changed.",
@@ -200,6 +230,17 @@
           "availability": {
             "$ref": "#/components/schemas/AccountAvailability",
             "description": "The account's availability after the change."
+          },
+          "credential_summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountCredentialSummary",
+                "description": "The account's credential summary after the change (AL4b); omitted by\na server that predates it."
+              }
+            ]
           },
           "credentials": {
             "type": "array",
@@ -438,6 +479,17 @@
               "$ref": "#/components/schemas/AccountLimitCollector"
             },
             "description": "Collector bookkeeping (empty until the refresh scheduler runs)."
+          },
+          "credential_summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountCredentialSummary",
+                "description": "What kind of credential the account holds, soft and hard\n([`AccountCredentialSummary::of`]; milestone AL4b). Optional: a server\nthat predates it omits the field, and a client then reads `credentials`."
+              }
+            ]
           },
           "credentials": {
             "type": "array",
@@ -925,6 +977,33 @@
               "null"
             ],
             "description": "The tier NAME this entry answers to (M19,\n`Task-Orchestration-SDK.md` §\"Requirements, not resources\").\n\nThis is the user's half of the tier indirection: `agents[]` maps tier\nnames to concrete agents and models at TASK CREATION, and a Manager\nafterwards names only the tier. A Manager naming `o3` would be an\nescalation; a Manager naming `heavy` is a judgment about the work,\nresolved against a mapping the user wrote.\n\n`None` means \"this entry answers to no tier by name\". A task where NO\nentry declares a tier resolves every tier to its default agent, so an\nexisting task keeps working unchanged; a task where SOME entry declares\none refuses an unknown tier rather than falling back to the most\ncapable agent, which would be a privilege escalation with a friendly\nname."
+          }
+        }
+      },
+      "AgentCredentialSummary": {
+        "type": "object",
+        "description": "The coding agent's credential, from the newest device's facts.",
+        "properties": {
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device whose facts these are; `null` when there are none."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`api_key`, `setup_token`, `issued_token`, `oauth`, `oauth_reusable`\nor `browser_session`; `null` when the facts state no kind."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The plain name of `kind`: `API key`, `setup token`, `issued token`,\n`OAuth` (both OAuth kinds) or `browser session`."
           }
         }
       },
@@ -7888,6 +7967,29 @@
           }
         }
       },
+      "HardCredentialSummary": {
+        "type": "object",
+        "description": "The hard credentials (second factors) enrolled for the account, on any\ndevice.",
+        "required": [
+          "factor_kinds",
+          "factor_count"
+        ],
+        "properties": {
+          "factor_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The number of distinct factors (by kind and label).",
+            "minimum": 0
+          },
+          "factor_kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The distinct factor kinds, in the order `totp`, `passkey`, `email`,\nthen any other kind alphabetically. An IMAP app password (the email\nlogin channel's fallback) counts as `email`."
+          }
+        }
+      },
       "HostAssignment": {
         "type": "object",
         "description": "Assignment of a specific host to the fleet.\n\nRecords which host was selected, its OS, and why it was chosen.",
@@ -8649,7 +8751,7 @@
       },
       "LlmProxyHeldState": {
         "type": "string",
-        "description": "The refresh state of a held login\n(`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).",
+        "description": "The refresh state of a held login\n(`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins).",
         "enum": [
           "ok",
           "refreshing",
@@ -8827,7 +8929,7 @@
               "string",
               "null"
             ],
-            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
+            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
           },
           "vault_fingerprint": {
             "type": [
@@ -8883,7 +8985,7 @@
               "string",
               "null"
             ],
-            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
+            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
           },
           "vault_fingerprint": {
             "type": [
@@ -17427,6 +17529,34 @@
           "kind": {
             "type": "string",
             "description": "Reference kind. Currently always `snapshot`."
+          }
+        }
+      },
+      "SoftCredentialSummary": {
+        "type": "object",
+        "description": "The soft browser session (cookies) of the account.",
+        "required": [
+          "present"
+        ],
+        "properties": {
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device whose session this is (the newest that holds one)."
+          },
+          "expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The session's earliest relevant cookie expiry (Unix milliseconds);\n`null` when absent or not stated."
+          },
+          "present": {
+            "type": "boolean",
+            "description": "Whether any device holds a browser session for the account."
           }
         }
       },

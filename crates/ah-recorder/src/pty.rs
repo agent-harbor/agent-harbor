@@ -109,6 +109,16 @@ fn ambient_command_trace_env_keys() -> &'static [&'static str] {
     }
 }
 
+/// Variables that hold the credential vault's unlock secret for the daemon that
+/// launches recorded children. A daemon that must open its vault unattended (an
+/// executor opening a credential projection needs `AH_VAULT_PASSPHRASE`) has them
+/// in its environment, and the agent it launches runs model-chosen commands: a
+/// child that inherited the passphrase could unlock the vault on the same host.
+/// They are therefore never inherited, only passed when the caller names them.
+fn ambient_vault_secret_env_keys() -> &'static [&'static str] {
+    &["AH_VAULT_PASSPHRASE", "AH_VAULT_PASSPHRASE_FILE"]
+}
+
 fn should_inherit_ambient_env_var(
     key: &std::ffi::OsStr,
     explicit_env: &[(String, String)],
@@ -117,7 +127,9 @@ fn should_inherit_ambient_env_var(
         return true;
     };
 
-    !ambient_command_trace_env_keys().contains(&key) || has_env_var(explicit_env, key)
+    !(ambient_command_trace_env_keys().contains(&key)
+        || ambient_vault_secret_env_keys().contains(&key))
+        || has_env_var(explicit_env, key)
 }
 
 /// Add safe logging defaults for a recorded child process.
@@ -400,7 +412,7 @@ impl PtyRecorder {
         // Agent Harbor's own tracing controls unless this recording explicitly
         // requested them; otherwise a nested recorder/test harness can inherit
         // an unrelated LD_PRELOAD/DYLD shim and fail before the PTY child starts.
-        for key in ambient_command_trace_env_keys() {
+        for key in ambient_command_trace_env_keys().iter().chain(ambient_vault_secret_env_keys()) {
             if !has_env_var(&env_vars, key) {
                 cmd_builder.env_remove(key);
             }
@@ -1728,6 +1740,12 @@ mod tests {
         let _ = write_test_log("fast-child-output-is-delivered-before-exit", &log);
     }
 
+    /// Hang guard for the process-group fixtures below: how long they wait
+    /// for a shell to report its background child, and for a killed child to
+    /// disappear. Both normally take milliseconds.
+    #[cfg(unix)]
+    const PROCESS_GROUP_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
+
     #[cfg(unix)]
     #[test]
     fn pty_child_killer_terminates_background_process_group_members() {
@@ -1748,19 +1766,23 @@ mod tests {
         )
         .expect("spawn PTY process-group fixture");
         let child_pid = recorder.child_pid().expect("PTY child PID");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !grandchild_pid_file.exists() {
+        // The shell's `>` creates the file before `echo` writes to it, so the
+        // file existing is not the PID being there: wait for the whole line.
+        // (Reading as soon as the file appeared parsed an empty string once.)
+        // The bound is a hang guard, not an expected duration.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
+        let grandchild_pid: i32 = loop {
+            if let Ok(contents) = std::fs::read_to_string(&grandchild_pid_file) {
+                if contents.ends_with('\n') {
+                    break contents.trim().parse().expect("parse PTY background process PID");
+                }
+            }
             assert!(
                 Instant::now() < deadline,
                 "PTY child did not report background process PID"
             );
             thread::sleep(Duration::from_millis(20));
-        }
-        let grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
-            .expect("read PTY background process PID")
-            .trim()
-            .parse()
-            .expect("parse PTY background process PID");
+        };
 
         let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
         let signal_target = crate::validated_pty_signal_target(child_pid)
@@ -1776,7 +1798,9 @@ mod tests {
             .expect("PTY capture thread must not panic")
             .expect("PTY capture must finish after process-group termination");
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Generous: a killed descendant is only gone once the reparenting
+        // `init`/`launchd` reaps it, which a loaded host can delay.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
         let grandchild_exited = loop {
             // SAFETY: signal 0 only probes the dedicated fixture PID.
             let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
@@ -1848,7 +1872,9 @@ mod tests {
         let leader_is_reaped = crate::validated_pty_signal_target(child_pid).is_err();
 
         let kill_result = killer.kill();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Generous: a killed descendant is only gone once the reparenting
+        // `init`/`launchd` reaps it, which a loaded host can delay.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
         let grandchild_exited = loop {
             // SAFETY: signal 0 only probes the dedicated fixture PID.
             let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
@@ -1898,6 +1924,25 @@ mod tests {
             log_path.display(),
             std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or_default()
         );
+    }
+
+    #[test]
+    fn the_vault_unlock_secret_is_never_inherited_but_can_be_passed_explicitly() {
+        for key in ambient_vault_secret_env_keys() {
+            assert!(!should_inherit_ambient_env_var(
+                std::ffi::OsStr::new(key),
+                &[]
+            ));
+            let explicit = vec![((*key).to_string(), "named-by-the-caller".to_string())];
+            assert!(should_inherit_ambient_env_var(
+                std::ffi::OsStr::new(key),
+                &explicit
+            ));
+        }
+        assert!(should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("HOME"),
+            &[]
+        ));
     }
 
     #[test]

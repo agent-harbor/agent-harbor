@@ -35,6 +35,10 @@ mod windows_overlay_cache_open;
 /// branch's merged view (lower entries minus whiteouts plus branch entries).
 mod overlay_rmdir;
 
+/// Making a new name in a lower-only directory through the branch-explicit
+/// entry points copies the directory up, as the plain entry points do.
+mod branch_create_in_lower_dir;
+
 /// What the branch removed stays removed on every route: an open of a
 /// deleted file or removed directory finds nothing, and a create makes a new
 /// object.

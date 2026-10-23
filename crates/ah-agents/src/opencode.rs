@@ -17,9 +17,14 @@
 //!
 //! ## Configuration
 //!
-//! OpenCode follows XDG Base Directory Specification:
+//! OpenCode follows the XDG Base Directory Specification on every platform,
+//! Windows and macOS included (`ah_core::agent_paths` has the source):
 //! - Data: `$XDG_DATA_HOME/opencode/` (defaults to `~/.local/share/opencode/`)
 //! - Config: `$XDG_CONFIG_HOME/opencode/` (defaults to `~/.config/opencode/`)
+//!
+//! Launches into an isolated home set `XDG_DATA_HOME` to `<home>/.local/share`
+//! explicitly, so the home-relative paths below are the ones that OpenCode
+//! uses there whatever the developer's own `XDG_DATA_HOME` is.
 //!
 //! Configuration precedence (later overrides earlier):
 //! 1. Remote well-known configs (lowest priority)
@@ -54,7 +59,7 @@ use tracing::{debug, info};
 pub fn credential_paths() -> Vec<PathBuf> {
     vec![
         // Authentication file containing API keys and OAuth tokens
-        PathBuf::from(".local/share/opencode/auth.json"),
+        ah_core::agent_paths::opencode_data_dir_relative().join("auth.json"),
     ]
 }
 
@@ -136,7 +141,7 @@ pub async fn prepare_session_opencode_home(
     session_home: &Path,
     copy_credentials: bool,
 ) -> AgentResult<()> {
-    let opencode_data_dir = session_home.join(".local/share/opencode");
+    let opencode_data_dir = session_home.join(ah_core::agent_paths::opencode_data_dir_relative());
 
     // Create the data directory if it doesn't exist
     if !opencode_data_dir.exists() {
@@ -413,7 +418,9 @@ export default plugin
     ///
     /// OpenCode stores credentials at `~/.local/share/opencode/auth.json`.
     async fn read_auth_from_home(home_dir: &Path) -> AgentResult<String> {
-        let auth_path = home_dir.join(".local/share/opencode/auth.json");
+        let auth_path = home_dir
+            .join(ah_core::agent_paths::opencode_data_dir_relative())
+            .join("auth.json");
         tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
             AgentError::CredentialCopyFailed(format!(
                 "Failed to read OpenCode auth file {}: {}",
@@ -730,7 +737,16 @@ impl AgentExecutor for OpenCode {
             }
         }
 
-        if !non_interactive {
+        // The TUI's positional project directory. It is left out when the
+        // operator's arguments after `--` already hold a positional, such as a
+        // subcommand (`ah opencode -- run hi`, which the dotfiles `ai --ah-lite`
+        // wrapper passes for a one-shot prompt) or their own project path:
+        // appended after `run hi` it would become part of the message. The
+        // child's working directory and `$PWD` are the working copy either way
+        // (set above), which is where OpenCode starts without one.
+        let passthrough_has_positional =
+            config.passthrough_args.iter().any(|arg| !arg.starts_with('-'));
+        if !non_interactive && !passthrough_has_positional {
             cmd.arg(&config.working_dir);
         }
 
@@ -851,9 +867,10 @@ impl AgentExecutor for OpenCode {
     }
 
     fn state_dir(&self, home: &Path) -> PathBuf {
-        // OpenCode data/state directory follows XDG specification
-        // This is where sessions and auth are stored
-        home.join(".local/share/opencode")
+        // OpenCode's data directory, where sessions and auth are stored. A
+        // launch into `home` pins `XDG_DATA_HOME` to `<home>/.local/share`, so
+        // this is the default, home-relative one (`ah_core::agent_paths`).
+        home.join(ah_core::agent_paths::opencode_data_dir_relative())
     }
 }
 
@@ -966,6 +983,47 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--model", "openai/gpt-4o"]));
         assert!(args.windows(2).any(|w| w == ["--", "write a file"]));
         assert!(!args.contains(&"--prompt".to_string()));
+    }
+
+    /// HL9: an interactive launch whose arguments after `--` are a one-shot
+    /// subcommand (`ah opencode -- run hi`, the dotfiles `ai --ah-lite`
+    /// form) ends with those arguments: the TUI's positional project
+    /// directory is not appended, where it would join the `run` message.
+    /// Without passthrough positionals the TUI still gets it.
+    ///
+    /// Fails with the project directory appended unconditionally.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn one_shot_passthrough_subcommand_ends_the_interactive_argv() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        let interactive = |passthrough: &[&str]| {
+            let mut config = test_config(home.path(), work.path());
+            config.prompt = None;
+            config.interactive = true;
+            config.output_config.non_interactive = false;
+            config.passthrough_args = passthrough.iter().map(|arg| (*arg).to_string()).collect();
+            config
+        };
+
+        let args = command_args(&agent.prepare_launch(interactive(&["run", "hi"])).await.unwrap());
+        assert!(
+            args.ends_with(&["run".to_string(), "hi".to_string()]),
+            "the one-shot arguments end the argv: {args:?}"
+        );
+        let work_dir = work.path().to_string_lossy().into_owned();
+        assert!(!args.contains(&work_dir), "no project directory: {args:?}");
+
+        let args =
+            command_args(&agent.prepare_launch(interactive(&["--print-logs"])).await.unwrap());
+        assert_eq!(
+            args.last(),
+            Some(&work_dir),
+            "the TUI keeps its project directory: {args:?}"
+        );
     }
 
     /// A custom `--llm-api` endpoint serving a bare model name (no `provider/`

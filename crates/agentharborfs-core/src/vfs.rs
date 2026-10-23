@@ -2052,7 +2052,21 @@ impl FsCore {
                 continue;
             }
 
-            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            // The entry's own metadata, as the listing reports it — not a
+            // `symlink_metadata` of its path. Both describe the entry without
+            // following a final link (an `lstat` relative to the directory on
+            // Unix), but on Windows `symlink_metadata` OPENS the object and
+            // closes the handle again, and NTFS brings the directory entry of a
+            // file up to date — its size and allocation size — when a handle on
+            // it closes: listing a directory made every file the session was
+            // still writing list as its open reports, where the host's listing
+            // still reports what its entry last recorded (measured 2026-10-09
+            // on NTFS: a 4-byte file created and still open lists 0 / 0 on the
+            // host, 4 / 8 in the session; `Local-Sandboxing-on-Windows.md`
+            // § 5.8 "File size and times"). It also cost an open per entry.
+            // `DirEntry::metadata` takes it from the find data on Windows:
+            // <https://doc.rust-lang.org/std/fs/struct.DirEntry.html#method.metadata>.
+            let Ok(metadata) = entry.metadata() else {
                 continue;
             };
             let attrs = Self::attributes_from_host_metadata(&metadata);
@@ -8536,7 +8550,8 @@ impl FsCore {
         let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
         let parent_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+        let parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
 
         // Permission check for parent directory w+x access
         self.ensure_parent_dir_allows_creation(pid, parent_id)?;
@@ -10358,6 +10373,7 @@ impl FsCore {
         path: &Path,
         flags: u32,
         attributes: u32,
+        new_file: NewFile,
     ) -> Result<(PathBuf, Option<bool>), FsError> {
         let write = (flags & (platform::O_WRONLY | platform::O_RDWR)) != 0;
         let create = (flags & platform::O_CREAT) != 0;
@@ -10385,6 +10401,10 @@ impl FsCore {
                 return Err(FsError::NotFound);
             }
             ensure_parent(&upper_path)?;
+            if !want_dir && new_file == NewFile::CallersOpen {
+                // The caller's own open makes it (`NewFile`).
+                return Ok((upper_path, Some(true)));
+            }
             let made = if want_dir {
                 std::fs::create_dir(&upper_path)
             } else {
@@ -10459,11 +10479,53 @@ impl FsCore {
         flags: u32,
         attributes: u32,
     ) -> Result<WindowsOpenTarget, FsError> {
+        self.fd_open_windows_resolve_target_for(pid, path, flags, attributes, NewFile::Here)
+    }
+
+    /// [`Self::fd_open_windows_resolve_target_with_attributes`] for a caller
+    /// that opens the target itself and hands that open to the program — the
+    /// daemon: a FILE the open creates is left for that open to make
+    /// ([`WindowsOpenTarget::create_pending`]), so the file is made by the
+    /// handle the program writes through, as on the host.
+    ///
+    /// A file system lays out and lists a file written through the handle
+    /// that created it differently from one created, closed and opened
+    /// again. Measured 2026-10-10 on ReFS (`D:`): 4 bytes written through the
+    /// creating handle report an allocation size of 1024, listed at once;
+    /// through a reopen of a file created and closed, 4, listed 0 until a
+    /// handle on it closes (on NTFS 8, listed 0, either way). The session
+    /// made every new file with an open of its own and closed it, so a file
+    /// a program created reported 4 / 4 on ReFS where the host reports
+    /// 4 / 1024 (`Local-Sandboxing-on-Windows.md` § 5.8 "File size and
+    /// times"; agent-harbor-pm
+    /// `issues/2026-10-10-a-file-the-session-creates-is-made-by-an-open-the-program-does-not-hold.md`).
+    pub fn fd_open_windows_resolve_target_for_open(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+        attributes: u32,
+    ) -> Result<WindowsOpenTarget, FsError> {
+        self.fd_open_windows_resolve_target_for(pid, path, flags, attributes, NewFile::CallersOpen)
+    }
+
+    fn fd_open_windows_resolve_target_for(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+        attributes: u32,
+        new_file: NewFile,
+    ) -> Result<WindowsOpenTarget, FsError> {
         let branch_id = self.branch_for_process(&PID::new(pid));
         let follow_final = (flags & platform::O_NOFOLLOW) == 0;
         let (expanded, hops) = self.expand_branch_links_counted(branch_id, path, follow_final)?;
-        let (backstore_path, created) =
-            self.fd_open_windows_resolve_expanded(pid, &expanded, flags, hops, attributes)?;
+        let (backstore_path, created) = self
+            .fd_open_windows_resolve_expanded(pid, &expanded, flags, hops, attributes, new_file)?;
+        // Only a new FILE is left to the caller; a directory is made here.
+        let create_pending = new_file == NewFile::CallersOpen
+            && created == Some(true)
+            && (flags & platform::O_DIRECTORY) == 0;
         let reparse_tag = if follow_final {
             0
         } else {
@@ -10488,6 +10550,7 @@ impl FsCore {
             reparse_tag,
             file_index,
             created,
+            create_pending,
         })
     }
 
@@ -10528,6 +10591,7 @@ impl FsCore {
         flags: u32,
         links_crossed: u32,
         attributes: u32,
+        new_file: NewFile,
     ) -> Result<(PathBuf, Option<bool>), FsError> {
         // 1. Blacklist enforcement.  Done first so a blacklisted path never
         //    reaches the lower-FS / backstore code at all.
@@ -10561,7 +10625,7 @@ impl FsCore {
         match category {
             PathCategory::Workspace => {}
             PathCategory::OverlayBackedCache => {
-                return self.fd_open_windows_overlay_cache(path, flags, attributes);
+                return self.fd_open_windows_overlay_cache(path, flags, attributes, new_file);
             }
             PathCategory::ReadOnlyPassthrough => {
                 if write {
@@ -10741,6 +10805,7 @@ impl FsCore {
                                     flags,
                                     links_crossed,
                                     attributes,
+                                    new_file,
                                 );
                             }
                             return Err(FsError::NotFound);
@@ -10812,10 +10877,13 @@ impl FsCore {
                         self.register_parent_node(&pid_struct, path, &vfs_path)?;
                         if want_dir {
                             make_dir_all(&upper_path).map_err(FsError::Io)?;
-                        } else {
+                            Self::give_new_object_attributes(&upper_path, attributes, true);
+                        } else if new_file == NewFile::Here {
                             std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                            Self::give_new_object_attributes(&upper_path, attributes, false);
                         }
-                        Self::give_new_object_attributes(&upper_path, attributes, want_dir);
+                        // Otherwise the caller's own open makes the file, with
+                        // the attributes it names (`NewFile::CallersOpen`).
                         let mut new_attrs = synthesize_new_file_attrs();
                         new_attrs.is_dir = want_dir;
                         if want_dir {
@@ -12177,7 +12245,8 @@ impl FsCore {
         let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
         let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+        let parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
 
         // Permission check for parent directory write+execute access
         if self.config.security.enforce_posix_permissions {
@@ -17208,6 +17277,34 @@ impl FsCore {
         }
     }
 
+    /// Resolve `dir`, a directory a branch-explicit call is about to make a
+    /// name in, copying it up first when only the lower layer has it.
+    ///
+    /// The plain entry points copy the parent up before they make anything
+    /// in it ([`Self::ensure_overlay_copy_up`]); the `*_in_branch` ones
+    /// resolved it in the branch's own nodes only, so on an overlay a create,
+    /// `mkdir`, link or rename into a directory the branch had not copied up
+    /// failed `NotFound` (`ENOENT` through a FUSE host's `/branches/<id>/`,
+    /// which every host started without `--config` overlays). The copy-up
+    /// runs only after the branch's own lookup failed, so a directory the
+    /// branch already has costs no second walk.
+    fn resolve_dir_for_new_name_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        dir: &Path,
+        user_opt: Option<User>,
+    ) -> FsResult<NodeId> {
+        match self.resolve_path_impl(branch, dir, user_opt.clone()) {
+            Ok((node_id, _)) => Ok(node_id),
+            Err(FsError::NotFound) => {
+                self.copy_up_lower_object_in_branch(branch, pid, dir)?;
+                self.resolve_path_impl(branch, dir, user_opt).map(|(node_id, _)| node_id)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Bind every handle of `branch` opened on the lower-layer directory at
     /// `path` while the branch had no node for it ([`NodeId`] 0) to
     /// `node_id`, the node the branch now has for it.
@@ -17281,8 +17378,12 @@ impl FsCore {
         let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
         let new_name = new.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (new_parent_id, _) =
-            self.resolve_path_impl(branch, new_parent_path, user_opt.clone())?;
+        let new_parent_id = self.resolve_dir_for_new_name_in_branch(
+            branch,
+            pid,
+            new_parent_path,
+            user_opt.clone(),
+        )?;
 
         // Permission checks
         self.check_dir_permissions(pid, old_parent_id, None)?;
@@ -17411,7 +17512,8 @@ impl FsCore {
         let parent_path = link.parent().ok_or(FsError::InvalidArgument)?;
         let link_name = link.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+        let parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
         self.check_dir_permissions(pid, parent_id, None)?;
 
         let node_id = self.allocate_node_id();
@@ -17798,7 +17900,8 @@ impl FsCore {
         let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
         let new_name = new.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (new_parent_id, _) = self.resolve_path_impl(branch, new_parent_path, user_opt)?;
+        let new_parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, new_parent_path, user_opt)?;
         self.check_dir_permissions(pid, new_parent_id, None)?;
         self.link_child_into_parent(branch, new_parent_id, new_name, old_node_id)?;
         self.increment_link_count(branch, old_node_id);
@@ -18265,6 +18368,18 @@ struct WindowsRenameTarget<'a, F: FnOnce() -> Option<u32>> {
     path: &'a Path,
     node: Option<&'a Node>,
     attributes: F,
+}
+
+/// Who makes the backstore copy of a FILE an interposed open creates
+/// ([`FsCore::fd_open_windows_resolve_target_for_open`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewFile {
+    /// The resolver makes it, with the attributes the open names, before it
+    /// returns.
+    Here,
+    /// The caller's own open of the returned path makes it
+    /// ([`WindowsOpenTarget::create_pending`]).
+    CallersOpen,
 }
 
 #[cfg(test)]

@@ -40,7 +40,7 @@ pub fn object_id(account: &str, agent: &str) -> String {
     sanitize(&raw)
 }
 
-/// Prefix of a **handover object** id (`specs/Remote-LLM-Proxy.md` § How a
+/// Prefix of a **handover object** id (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a
 /// login reaches the proxy host): a rotating login sealed to one device's
 /// key, under its own id so that no other device's push of the account's
 /// object can overwrite it.
@@ -69,6 +69,15 @@ pub fn handover_account_object_id(object_id: &str) -> Option<&str> {
     let rest = object_id.strip_prefix(HANDOVER_PREFIX)?;
     let index = rest.find("_acct_")?;
     Some(&rest[index + 1..])
+}
+
+/// The object id a **projection envelope** is bound to
+/// ([`Vault::seal_projection`](crate::vault::Vault::seal_projection)): the
+/// launch context (a session or launch id, never a secret) made
+/// filesystem-safe. It is the AEAD-bound id of the envelope, not a file name:
+/// projection envelopes are never written to the vault directory.
+pub fn projection_object_id(context: &str) -> String {
+    sanitize(&format!("proj/{context}"))
 }
 
 /// The logical (unsanitized) secret id used for provenance signatures (M7) and

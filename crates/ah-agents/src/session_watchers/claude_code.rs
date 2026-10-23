@@ -53,8 +53,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, ParentChainGate,
-    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
+    ParentChainGate, SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
     SessionWatcherResult, byte_offset_reached_end, reopen_session_file_if_size_changed,
 };
 
@@ -64,13 +64,19 @@ use crate::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
 /// The values of the top-level `type` field that Claude Code writes into a
 /// session transcript, conversational (`user`, `assistant`) or not.
 ///
-/// Only `user` and `assistant` records become conversation events; the rest
+/// `user` and `assistant` records, and the `queued_command` attachment (a
+/// prompt that reached the model while a turn ran), become conversation
+/// events, and a `pr-link` record a metadata-only `SessionHeader`; the rest
 /// carry session metadata (permission mode, cost, the last prompt, file
-/// history, titles, API request digests, PR links, …) and are forwarded as
-/// `Unknown` events. The list is what the import audit
+/// history, titles, API request digests, …) or context injected for the
+/// model, and are forwarded as `Unknown` events
+/// ([`ClaudeCodeSessionWatcher::ignored_reason`] names why each is not
+/// converted). The list is what the import audit
 /// (`specs/Fleet-Session-Archive.md` §6) found in Claude Code 2.1.170–2.1.300
-/// transcripts on the fleet, plus `summary`, which older versions write; see
-/// `docs/research/Claude-Session-File-Format.md`, "Non-message records".
+/// transcripts on the fleet (`agent-setting` and `continued-in` first in
+/// eli-pc's 2.1.280 store, FSA2w), plus `summary`, which older versions
+/// write; see `docs/research/Claude-Session-File-Format.md`, "Non-message
+/// records".
 ///
 /// It lets a one-shot read tell a Claude Code transcript with nothing to
 /// convert from a file that is not a Claude Code transcript at all
@@ -85,16 +91,21 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "summary",
     "attachment",
     "agent-name",
+    "agent-setting",
     "ai-title",
     "api-request",
     "api-request-blob",
     "api-request-shape",
+    "artifact-autoreact-ledger",
+    "artifact-comment-monitor",
     "atis-latch",
     "bridge-session",
+    "continued-in",
     "cost-state",
     "file-history-delta",
     "file-history-snapshot",
     "fork-context-ref",
+    "frame-link",
     "history-suppression",
     "last-prompt",
     "mode",
@@ -107,6 +118,235 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
 /// ([`CLAUDE_RECORD_TYPES`]).
 pub fn is_claude_record_type(record_type: &str) -> bool {
     CLAUDE_RECORD_TYPES.contains(&record_type)
+}
+
+/// The top-level record types the reader knows and deliberately does not
+/// convert, with the reason ([`ClaudeCodeSessionWatcher::ignored_reason`]).
+///
+/// Claude Code 2.1 classifies each type it writes when it loads a
+/// transcript: `user`, `assistant`, `system` and `attachment` are the
+/// transcript, and every type here is session state ("last wins") or a log
+/// kept beside it. None of them has a `parentUuid` place in the thread
+/// Claude Code replays on resume.
+const CLAUDE_IGNORED_RECORD_TYPES: &[(&str, IgnoredRecordReason)] = &[
+    ("summary", IgnoredRecordReason::SessionMetadata),
+    ("ai-title", IgnoredRecordReason::SessionMetadata),
+    ("agent-name", IgnoredRecordReason::SessionMetadata),
+    // The session's agent setting (`agentSetting`), "last wins" state beside
+    // `agent-name` in Claude Code 2.1.280's loader table.
+    ("agent-setting", IgnoredRecordReason::SessionMetadata),
+    ("mode", IgnoredRecordReason::SessionMetadata),
+    ("permission-mode", IgnoredRecordReason::SessionMetadata),
+    ("cost-state", IgnoredRecordReason::SessionMetadata),
+    ("atis-latch", IgnoredRecordReason::SessionMetadata),
+    ("bridge-session", IgnoredRecordReason::SessionMetadata),
+    ("history-suppression", IgnoredRecordReason::SessionMetadata),
+    // `fork-context-ref` names the session a fork came from
+    // (`parentSessionId`), `continued-in` the session this one was continued
+    // in (`continuedInSessionId`; 2.1.280's `/resume` then hides this one).
+    // Both are links between sessions, which the import carries with the
+    // session's parent links (Fleet-Session-Archive FSA3), not conversation.
+    ("fork-context-ref", IgnoredRecordReason::SessionMetadata),
+    ("continued-in", IgnoredRecordReason::SessionMetadata),
+    ("last-prompt", IgnoredRecordReason::SessionMetadata),
+    // The artifact panel's bookkeeping (Claude Code 2.1.220): `frame-link`
+    // links the session to an artifact it made ("accumulate" in the bundle's
+    // table; `artifactCount`, and `frameUrl`, `path`, `title` once the
+    // artifact is published), `artifact-autoreact-ledger` ("last wins") and
+    // `artifact-comment-monitor` ("accumulate") track each artifact's comment
+    // threads. The conversation that made the artifact is the thread's own.
+    ("frame-link", IgnoredRecordReason::SessionMetadata),
+    (
+        "artifact-autoreact-ledger",
+        IgnoredRecordReason::SessionMetadata,
+    ),
+    (
+        "artifact-comment-monitor",
+        IgnoredRecordReason::SessionMetadata,
+    ),
+    ("file-history-snapshot", IgnoredRecordReason::FileHistory),
+    ("file-history-delta", IgnoredRecordReason::FileHistory),
+    ("api-request", IgnoredRecordReason::ApiRequestLog),
+    ("api-request-blob", IgnoredRecordReason::ApiRequestLog),
+    ("api-request-shape", IgnoredRecordReason::ApiRequestLog),
+    ("queue-operation", IgnoredRecordReason::QueueLog),
+];
+
+/// The `system` record subtypes that are status lines of Claude Code's UI.
+const CLAUDE_UI_NOTICE_SUBTYPES: &[&str] = &[
+    "informational",
+    "local_command",
+    "turn_duration",
+    "stop_hook_summary",
+    "api_error",
+    "scheduled_task_fire",
+    "away_summary",
+    "agents_killed",
+    "bridge_status",
+    "compact_boundary",
+    // The warning Claude Code shows when the API refused a response and it
+    // retried on a fallback model (`originalModel`, `fallbackModel`). The
+    // retracted response it names (`retractedMessageUuids`) is still in the
+    // file and converts as written.
+    "model_refusal_fallback",
+    // The same warning when Claude Code did not retry (2.1.263, 2.1.280:
+    // `apiRefusalCategory`, `apiRefusalExplanation`, `originalModel`,
+    // `refusedUserMessageUuid`). Its `content` is a canned line (one text in
+    // all 12 on eli-pc); the refused response is an `assistant` record with
+    // `stop_reason` `refusal` earlier in the file, which converts as written.
+    // The AHR has no notice event to carry it (`SessionEntryType`), so it is
+    // a UI status line like its sibling.
+    "model_refusal_no_fallback",
+];
+
+/// The `attachment` kinds (`attachment.type`) the reader knows and does not
+/// convert. Every one is context Claude Code renders for the model next to
+/// a turn; none is something the user or the model said. `queued_command`
+/// is not here: it is a prompt, and converts.
+const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
+    ("instructions", IgnoredRecordReason::Instructions),
+    ("nested_memory", IgnoredRecordReason::Instructions),
+    ("skill_listing", IgnoredRecordReason::Instructions),
+    ("invoked_skills", IgnoredRecordReason::Instructions),
+    ("dynamic_skill", IgnoredRecordReason::Instructions),
+    ("deferred_tools_delta", IgnoredRecordReason::Instructions),
+    ("deferred_tools_record", IgnoredRecordReason::Instructions),
+    ("mcp_instructions_delta", IgnoredRecordReason::Instructions),
+    ("agent_listing_delta", IgnoredRecordReason::Instructions),
+    ("command_permissions", IgnoredRecordReason::Instructions),
+    ("file", IgnoredRecordReason::InjectedContext),
+    (
+        "compact_file_reference",
+        IgnoredRecordReason::InjectedContext,
+    ),
+    ("edited_text_file", IgnoredRecordReason::InjectedContext),
+    (
+        "hook_additional_context",
+        IgnoredRecordReason::InjectedContext,
+    ),
+    ("hook_system_message", IgnoredRecordReason::InjectedContext),
+    ("hook_success", IgnoredRecordReason::InjectedContext),
+    ("hook_cancelled", IgnoredRecordReason::InjectedContext),
+    (
+        "hook_non_blocking_error",
+        IgnoredRecordReason::InjectedContext,
+    ),
+    ("task_status", IgnoredRecordReason::InjectedContext),
+    ("task_reminder", IgnoredRecordReason::InjectedContext),
+    ("goal_status", IgnoredRecordReason::InjectedContext),
+    (
+        "read_truncation_notice",
+        IgnoredRecordReason::InjectedContext,
+    ),
+    // The plan file Claude Code re-injects after a compaction ("A plan file
+    // exists from plan mode at … Plan contents: …"); the UI shows only "Plan
+    // file referenced". The plan is the input of the session's
+    // `ExitPlanMode` call, which converts: on m4 every one of the nine
+    // references' contents is also in such a call of its transcript.
+    ("plan_file_reference", IgnoredRecordReason::InjectedContext),
+    // The IDE's or language server's diagnostics for the files the turn
+    // touched (`files[].uri`, `files[].diagnostics[]`), rendered for the model
+    // as a meta `<new-diagnostics>` message; the UI shows only a "Found N new
+    // diagnostic issues" line. Written by the IDE, not a turn; the raw line
+    // keeps it.
+    ("diagnostics", IgnoredRecordReason::InjectedContext),
+    ("date", IgnoredRecordReason::RuntimeState),
+    ("date_change", IgnoredRecordReason::RuntimeState),
+    ("environment", IgnoredRecordReason::RuntimeState),
+    ("session_context", IgnoredRecordReason::RuntimeState),
+    ("model", IgnoredRecordReason::RuntimeState),
+    ("auto_mode", IgnoredRecordReason::RuntimeState),
+    ("credential_org", IgnoredRecordReason::RuntimeState),
+    ("remote_session_change", IgnoredRecordReason::RuntimeState),
+    ("silent_turn_reminder", IgnoredRecordReason::RuntimeState),
+    ("total_tokens_reminder", IgnoredRecordReason::RuntimeState),
+    ("thinking_drop", IgnoredRecordReason::RuntimeState),
+    // Like `thinking_drop`: earlier thinking was left out of the context
+    // sent to the model (`scope`, 2.1.263); the thinking records stay.
+    ("thinking_stripped", IgnoredRecordReason::RuntimeState),
+    ("prompt_snapshot", IgnoredRecordReason::RuntimeState),
+    ("batching_reminder_sent", IgnoredRecordReason::RuntimeState),
+    ("ultrathink_effort", IgnoredRecordReason::RuntimeState),
+    // The plan-mode reminders: the session is in plan mode (`reminderType`,
+    // `planFilePath`, `planExists`, `isSubAgent`) or has left it.
+    ("plan_mode", IgnoredRecordReason::RuntimeState),
+    ("plan_mode_exit", IgnoredRecordReason::RuntimeState),
+];
+
+/// What [`ClaudeCodeSessionWatcher::collect_record_uuids`] could not read
+/// a record `uuid` from.
+#[derive(Debug, Default)]
+struct RecordUuidScan {
+    /// Complete lines that are not JSON.
+    unparsed_lines: usize,
+    /// Whether the scan ended inside a line (no newline after the last
+    /// bytes read): a record still being written, or a file written without
+    /// its final newline.
+    trailing_partial_line: bool,
+}
+
+/// An attachment payload's `type`.
+fn attachment_type(attachment: Option<&serde_json::Value>) -> Option<&str> {
+    attachment?.get("type")?.as_str()
+}
+
+/// The prompt of a `queued_command` attachment: input that reached the
+/// model while a turn was running (a prompt the user typed, a background
+/// task's notification, an automatic continuation), which Claude Code
+/// records as an attachment of the running turn rather than as a `user`
+/// record. `prompt` is a string, or content blocks whose text blocks are
+/// joined. `None` for any other attachment, or a prompt without text.
+fn queued_command_prompt(attachment: Option<&serde_json::Value>) -> Option<String> {
+    let attachment = attachment?;
+    if attachment_type(Some(attachment)) != Some("queued_command") {
+        return None;
+    }
+    let text = match attachment.get("prompt")? {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// The `SessionHeader` metadata of a `pr-link` record, or `None` when the
+/// record names no PR URL.
+///
+/// Claude Code writes `pr-link` (`prNumber`, `prUrl`, `prRepository`,
+/// `sessionId`, `timestamp`) from `linkSessionToPR` when it links the session
+/// to a pull request, and rewrites it as the session goes on ("last wins").
+/// It is session metadata, not a turn, and it is often the only place the
+/// transcript names the PR (on nixos-ci-bare-002, 24 of 25 linked PR URLs
+/// occur in no other record of their transcript). It therefore converts to
+/// a `SessionHeader` that carries only metadata: an empty session ID and
+/// cwd, so that it is never taken for the session's identity, and the PR
+/// under the keys [`ah_core::SESSION_INFO_PR_URL`],
+/// [`ah_core::SESSION_INFO_PR_NUMBER`] and
+/// [`ah_core::SESSION_INFO_PR_REPOSITORY`]. The AHR keeps it as a
+/// `SessionInfo` event, so the PR URL reaches the archive and its index
+/// (`specs/Fleet-Session-Archive.md` §4).
+fn pr_link_metadata(record: &serde_json::Value) -> Option<serde_json::Value> {
+    let url = record
+        .get("prUrl")
+        .and_then(serde_json::Value::as_str)
+        .filter(|url| !url.trim().is_empty())?;
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(ah_core::SESSION_INFO_PR_URL.to_string(), url.into());
+    if let Some(number) = record.get("prNumber").filter(|number| !number.is_null()) {
+        metadata.insert(ah_core::SESSION_INFO_PR_NUMBER.to_string(), number.clone());
+    }
+    if let Some(repository) = record.get("prRepository").and_then(serde_json::Value::as_str) {
+        metadata.insert(
+            ah_core::SESSION_INFO_PR_REPOSITORY.to_string(),
+            repository.into(),
+        );
+    }
+    Some(serde_json::Value::Object(metadata))
 }
 
 /// Claude Code session file watcher.
@@ -227,7 +467,7 @@ impl ClaudeCodeSessionWatcher {
             })?;
 
         let mut events = Vec::new();
-        for entry_type in self.convert_entry_types(&entry) {
+        for entry_type in self.convert_entry_types(&entry, json_line) {
             let event_id = format!("claude-{}", Uuid::new_v4());
             let mut event =
                 SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::ClaudeCode);
@@ -268,14 +508,145 @@ impl ClaudeCodeSessionWatcher {
     }
 
     /// Convert a record into the events of its content, in block order.
-    fn convert_entry_types(&self, entry: &ClaudeSessionEntry) -> Vec<SessionEntryType> {
+    ///
+    /// A `pr-link` record becomes a metadata-only `SessionHeader`
+    /// ([`pr_link_metadata`]). Every other record is handed on as one
+    /// `Unknown` event that keeps its raw line (`json_line`): the session
+    /// metadata, logs and injected context that [`Self::ignored_reason`]
+    /// names, and the record types this reader does not know.
+    fn convert_entry_types(
+        &self,
+        entry: &ClaudeSessionEntry,
+        json_line: &str,
+    ) -> Vec<SessionEntryType> {
         match entry.entry_type.as_str() {
             "user" => self.convert_user_entry(entry),
             "assistant" => self.convert_assistant_entry(entry),
+            "pr-link" => {
+                match serde_json::from_str(json_line).ok().as_ref().and_then(pr_link_metadata) {
+                    Some(metadata) => vec![SessionEntryType::SessionHeader {
+                        session_id: String::new(),
+                        cwd: String::new(),
+                        metadata,
+                    }],
+                    None => vec![SessionEntryType::Unknown {
+                        description: "Claude Code pr-link without a PR URL".to_string(),
+                    }],
+                }
+            }
+            "attachment" => match queued_command_prompt(entry.attachment.as_ref()) {
+                Some(content) => vec![SessionEntryType::UserMessage { content }],
+                None => vec![SessionEntryType::Unknown {
+                    description: format!(
+                        "Claude Code attachment: {}",
+                        attachment_type(entry.attachment.as_ref()).unwrap_or("<untyped>")
+                    ),
+                }],
+            },
             _ => vec![SessionEntryType::Unknown {
                 description: format!("Unknown entry type: {}", entry.entry_type),
             }],
         }
+    }
+
+    /// Why this reader deliberately does not convert `record`, one parsed
+    /// transcript line, or `None` when it converts the record or does not
+    /// know its type.
+    ///
+    /// The decisions, and the evidence for each, are in
+    /// `docs/research/Claude-Session-File-Format.md` § "Records not converted
+    /// by design". A record of a type or an attachment kind not listed there
+    /// gets no reason, so that the import audit counts it as `unknown`
+    /// until it is decided. A record the reader converts never gets one.
+    pub fn ignored_reason(record: &serde_json::Value) -> Option<IgnoredRecordReason> {
+        use IgnoredRecordReason as Reason;
+        let record_type = record.get("type").and_then(serde_json::Value::as_str)?;
+        match record_type {
+            "user" => {
+                // Only a message whose blocks are all images (or that has no
+                // block at all) is known to hold no text; any other block
+                // the reader skips may be a new kind of content.
+                let blocks = record.pointer("/message/content")?.as_array()?;
+                blocks
+                    .iter()
+                    .all(|block| {
+                        block.get("type").and_then(serde_json::Value::as_str) == Some("image")
+                    })
+                    .then_some(Reason::EmptyContent)
+            }
+            "attachment" => {
+                let attachment = record.get("attachment");
+                let kind = attachment_type(attachment)?;
+                if kind == "queued_command" {
+                    return queued_command_prompt(attachment)
+                        .is_none()
+                        .then_some(Reason::EmptyContent);
+                }
+                CLAUDE_IGNORED_ATTACHMENTS
+                    .iter()
+                    .find(|(name, _)| *name == kind)
+                    .map(|(_, reason)| *reason)
+            }
+            "system" => {
+                let subtype = record.get("subtype").and_then(serde_json::Value::as_str)?;
+                CLAUDE_UI_NOTICE_SUBTYPES.contains(&subtype).then_some(Reason::UiNotice)
+            }
+            // A PR link converts (`pr_link_metadata`); one without a URL has
+            // nothing to carry and is session metadata like the rest.
+            "pr-link" => pr_link_metadata(record).is_none().then_some(Reason::SessionMetadata),
+            _ => CLAUDE_IGNORED_RECORD_TYPES
+                .iter()
+                .find(|(name, _)| *name == record_type)
+                .map(|(_, reason)| *reason),
+        }
+    }
+
+    /// The `uuid` of the assistant record that held the call a `user`
+    /// record's tool results answer: its `sourceToolAssistantUUID`, which
+    /// Claude Code 2.1.170 and later write on every tool-result record.
+    /// `None` for any other record, or one without it.
+    ///
+    /// A conversion uses it to say where the call of a result it cannot pair
+    /// is (`specs/Native-Session-Migration.md` R2, "Results without their
+    /// call"; `docs/research/Claude-Session-File-Format.md`, "Tool results
+    /// and their calls"): when the named record is not in the file, the call
+    /// is outside it.
+    pub fn call_record_uuid(record: &serde_json::Value) -> Option<&str> {
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("user") {
+            return None;
+        }
+        record
+            .get("sourceToolAssistantUUID")
+            .and_then(serde_json::Value::as_str)
+            .filter(|uuid| !uuid.is_empty())
+    }
+
+    /// Every non-empty record `uuid` of the complete transcript at
+    /// `session_path`, whether or not its record converts to an event.
+    ///
+    /// The set is returned only when it is provably every record's: a read
+    /// error, a line that is not JSON, or a last line without its newline
+    /// (a record that may be a call's, unreadable here) is an error, not a
+    /// partial set, so that a caller never concludes from it that a record
+    /// is absent from the file.
+    pub async fn transcript_record_uuids(session_path: &Path) -> std::io::Result<HashSet<String>> {
+        let mut uuids = HashSet::new();
+        let scan = Self::collect_record_uuids(session_path, None, &mut uuids).await?;
+        if scan.unparsed_lines > 0 || scan.trailing_partial_line {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} line(s) are not JSON{}, so the file's record IDs are not all known",
+                    scan.unparsed_lines,
+                    if scan.trailing_partial_line {
+                        " and the last line has no newline"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        Ok(uuids)
     }
 
     /// The events of a record's content blocks, in block order (FSA2 round
@@ -423,40 +794,51 @@ impl ClaudeCodeSessionWatcher {
     /// a record pass the gate in file order instead of causal order.
     async fn record_uuids(session_path: &Path, end: Option<u64>) -> HashSet<String> {
         let mut uuids = HashSet::new();
-        let Ok(mut file) = File::open(session_path).await else {
-            return uuids;
-        };
+        if let Err(error) = Self::collect_record_uuids(session_path, end, &mut uuids).await {
+            warn!(
+                "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
+                session_path.display(),
+                error
+            );
+        }
+        uuids
+    }
+
+    /// Add to `uuids` every non-empty `uuid` among the complete records of
+    /// `session_path` up to byte `end`, stopping at the first I/O error,
+    /// which it returns (the set then holds what was read before it). Also
+    /// says which lines it could not read a `uuid` from at all.
+    async fn collect_record_uuids(
+        session_path: &Path,
+        end: Option<u64>,
+        uuids: &mut HashSet<String>,
+    ) -> std::io::Result<RecordUuidScan> {
+        let mut scan = RecordUuidScan::default();
+        let mut file = File::open(session_path).await?;
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 64 * 1024];
         let mut remaining = end.unwrap_or(u64::MAX);
         while remaining > 0 {
             let want = buffer.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
-            match file.read(&mut buffer[..want]).await {
-                Ok(0) => break,
-                Ok(read) => {
-                    remaining -= read as u64;
-                    for (_, line) in parser.parse_new_content(&buffer[..read]) {
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                            continue;
-                        };
-                        if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
-                            if !uuid.is_empty() {
-                                uuids.insert(uuid.to_string());
-                            }
-                        }
+            let read = file.read(&mut buffer[..want]).await?;
+            if read == 0 {
+                break;
+            }
+            remaining -= read as u64;
+            for (_, line) in parser.parse_new_content(&buffer[..read]) {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    scan.unparsed_lines += 1;
+                    continue;
+                };
+                if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
+                    if !uuid.is_empty() {
+                        uuids.insert(uuid.to_string());
                     }
-                }
-                Err(error) => {
-                    warn!(
-                        "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
-                        session_path.display(),
-                        error
-                    );
-                    break;
                 }
             }
         }
-        uuids
+        scan.trailing_partial_line = parser.has_partial_line();
+        Ok(scan)
     }
 
     /// Hand a batch of released events to the channel.
@@ -637,7 +1019,9 @@ impl ClaudeCodeSessionWatcher {
                     // descriptor we opened remains at EOF on the old file.
                     // Resynchronize before sleeping so an initial prompt written
                     // by atomic replacement is not lost permanently.
-                    match reopen_session_file_if_size_changed(&session_path, current_offset).await {
+                    match reopen_session_file_if_size_changed(&session_path, &file, current_offset)
+                        .await
+                    {
                         Ok(Some((reopened, resume_offset))) => {
                             file = reopened;
                             offset.store(resume_offset, Ordering::Relaxed);
@@ -1540,6 +1924,286 @@ mod tests {
                 "user:What is 2+2?".to_string(),
                 "assistant:The answer is 4.".to_string()
             ]
+        );
+    }
+
+    // ========================================================================
+    // FSA2 round E (FSA1 class 10): records not converted by design
+    // ========================================================================
+
+    /// A synthetic Claude Code 2.1.300-shaped transcript: a prompt and a
+    /// reply, then one record of every top-level type, `system` subtype and
+    /// `attachment` kind the reader knows and does not convert (and a
+    /// `pr-link` that converts, next to one without a URL), then the
+    /// `queued_command` attachments it converts, a queued command and a user
+    /// record without text, and a last reply; then the records decided after
+    /// that (`model_refusal_fallback` in FSA2 round F, and FSA2w's
+    /// `agent-setting`, `continued-in`, `model_refusal_no_fallback` and
+    /// `thinking_stripped`).
+    const RECORDS_NOT_CONVERTED: &str =
+        include_str!("../../tests/fixtures/claude-code/records-not-converted.jsonl");
+
+    /// The events of every line of `transcript`, with each line's parsed
+    /// record.
+    fn parse_lines(transcript: &str) -> Vec<(serde_json::Value, Vec<SessionFileEvent>)> {
+        let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("records.jsonl"));
+        transcript
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let (events, _, _) = watcher
+                    .parse_record(index as u64, line)
+                    .unwrap_or_else(|error| panic!("line {index} was refused: {error}"));
+                (
+                    serde_json::from_str(line).expect("fixture line is JSON"),
+                    events,
+                )
+            })
+            .collect()
+    }
+
+    /// A `queued_command` attachment is input that reached the model while
+    /// a turn ran: a prompt the user typed, or a background task's
+    /// notification. It converts to a user message, from a string prompt or
+    /// from the text blocks of a block prompt, in thread order; before this
+    /// round it was an `Unknown` event and the prompt was lost.
+    #[test]
+    fn class10_queued_command_attachments_convert_to_user_messages() {
+        let converted: Vec<String> = parse_lines(RECORDS_NOT_CONVERTED)
+            .into_iter()
+            .flat_map(|(_, events)| events)
+            .filter_map(|event| match event.entry_type {
+                SessionEntryType::UserMessage { content } => Some(format!("user:{content}")),
+                SessionEntryType::AgentMessage { content, .. } => {
+                    Some(format!("assistant:{content}"))
+                }
+                SessionEntryType::Unknown { .. } => None,
+                // The PR link (`class10_a_pr_link_converts_to_session_metadata`).
+                SessionEntryType::SessionHeader { .. } => Some("pr-link".to_string()),
+                other => Some(format!("{other:?}")),
+            })
+            .collect();
+        assert_eq!(
+            converted,
+            vec![
+                "user:Summarise the demo project.",
+                "assistant:Reading it now.",
+                "pr-link",
+                "user:Also list its tests.",
+                "user:Background task demo finished.",
+                "assistant:Done.",
+            ]
+        );
+    }
+
+    /// Every record the reader does not convert is handed on as `Unknown`
+    /// events with its raw line, and names the documented reason
+    /// (`docs/research/Claude-Session-File-Format.md`, "Records not
+    /// converted by design"); a record that converts names none. A record
+    /// type, `system` subtype or attachment kind the reader does not know
+    /// names none either, so the audit keeps counting it as `unknown`.
+    #[test]
+    fn class10_every_record_not_converted_names_its_reason() {
+        let mut by_reason: std::collections::BTreeMap<&str, usize> = Default::default();
+        for (record, events) in parse_lines(RECORDS_NOT_CONVERTED) {
+            let reason = ClaudeCodeSessionWatcher::ignored_reason(&record);
+            let converts = events
+                .iter()
+                .any(|event| !matches!(event.entry_type, SessionEntryType::Unknown { .. }));
+            if converts {
+                assert_eq!(reason, None, "a converted record names no reason: {record}");
+                continue;
+            }
+            assert!(
+                events.iter().all(|event| event.raw_json.is_some()),
+                "an ignored record keeps its raw line"
+            );
+            let reason = reason.unwrap_or_else(|| panic!("no reason for {record}"));
+            *by_reason.entry(reason.as_str()).or_default() += 1;
+        }
+        let expected: std::collections::BTreeMap<&str, usize> = [
+            ("api-request-log", 3),
+            ("empty-content", 2),
+            ("file-history", 2),
+            ("injected-context", 12),
+            ("instructions", 10),
+            ("queue-log", 1),
+            // FSA2w added `thinking_stripped` (runtime-state), `agent-setting`
+            // and `continued-in` (session-metadata) and
+            // `model_refusal_no_fallback` (ui-notice).
+            ("runtime-state", 15),
+            ("session-metadata", 14),
+            ("ui-notice", 12),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(by_reason, expected);
+
+        for unknown in [
+            serde_json::json!({"type": "future-record", "sessionId": "s"}),
+            serde_json::json!({"type": "system", "subtype": "future_subtype", "uuid": "u"}),
+            serde_json::json!({"type": "attachment", "attachment": {"type": "future_kind"}}),
+            serde_json::json!({"type": "attachment"}),
+            serde_json::json!({"type": "user", "message": {"role": "user",
+                "content": [{"type": "document", "source": {}}]}}),
+        ] {
+            assert_eq!(
+                ClaudeCodeSessionWatcher::ignored_reason(&unknown),
+                None,
+                "not decided, so unknown: {unknown}"
+            );
+        }
+    }
+
+    /// FSA2 round E review: a `pr-link` record is often the only place a
+    /// transcript names the PR the session is linked to. It converts to a
+    /// `SessionHeader` that carries the PR as metadata, with an empty
+    /// session ID and cwd so it never stands for the session's identity,
+    /// and keeps its raw line; one without a URL stays `Unknown` as session
+    /// metadata. Before the review it was `Unknown`, and the PR URL reached
+    /// neither the AHR nor the index.
+    #[test]
+    fn class10_a_pr_link_converts_to_session_metadata() {
+        let lines = parse_lines(RECORDS_NOT_CONVERTED);
+        let pr_links: Vec<_> =
+            lines.iter().filter(|(record, _)| record["type"] == "pr-link").collect();
+        assert_eq!(pr_links.len(), 2, "the fixture holds two PR links");
+
+        let (record, events) = pr_links[0];
+        assert_eq!(ClaudeCodeSessionWatcher::ignored_reason(record), None);
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0].entry_type {
+            SessionEntryType::SessionHeader {
+                session_id,
+                cwd,
+                metadata,
+            } => {
+                assert!(session_id.is_empty() && cwd.is_empty(), "{events:?}");
+                assert_eq!(
+                    metadata,
+                    &serde_json::json!({
+                        (ah_core::SESSION_INFO_PR_URL): "https://example.invalid/demo/pull/7",
+                        (ah_core::SESSION_INFO_PR_NUMBER): 7,
+                        (ah_core::SESSION_INFO_PR_REPOSITORY): "demo/demo",
+                    })
+                );
+            }
+            other => panic!("expected a SessionHeader, got {other:?}"),
+        }
+        assert!(events[0].raw_json.is_some(), "it keeps its raw line");
+        let observed = events[0].entry_type.to_observed_event_kind().expect("an event");
+        assert_eq!(
+            observed.linked_pull_request_url(),
+            Some("https://example.invalid/demo/pull/7")
+        );
+        assert!(!observed.names_session());
+
+        let (record, events) = pr_links[1];
+        assert!(
+            matches!(
+                events.as_slice(),
+                [event] if matches!(event.entry_type, SessionEntryType::Unknown { .. })
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            ClaudeCodeSessionWatcher::ignored_reason(record),
+            Some(IgnoredRecordReason::SessionMetadata)
+        );
+    }
+
+    // ========================================================================
+    // FSA2m residuals: artifact, plan-mode and diagnostics records
+    // ========================================================================
+
+    /// A synthetic Claude Code 2.1.220/2.1.280-shaped transcript: a prompt,
+    /// the plan-mode reminders around an `ExitPlanMode` call, the plan file
+    /// reference Claude Code re-injects after a compaction, IDE diagnostics,
+    /// the artifact-panel records (`frame-link` with and without a frame URL,
+    /// `artifact-autoreact-ledger`, `artifact-comment-monitor`) and a reply.
+    const ARTIFACT_PLAN_AND_DIAGNOSTICS: &str = include_str!(
+        "../../tests/fixtures/claude-code/fsa2m-artifact-plan-and-diagnostics-records.jsonl"
+    );
+
+    /// The m4 audit of 2026-10-23 counted these records as `unknown` without
+    /// a reason: no list of the reader named them. Each is now decided
+    /// (`docs/research/Claude-Session-File-Format.md`, "Records not
+    /// converted by design"): it is still handed on as one `Unknown` event
+    /// that keeps its raw line, and names its reason. The prompt, the
+    /// `ExitPlanMode` call (which holds the plan) and the reply convert as
+    /// before. Before the fix every one of these records named no reason.
+    #[test]
+    fn fsa2m_artifact_plan_and_diagnostics_records_name_their_reason() {
+        let mut decided: Vec<(String, &str)> = Vec::new();
+        let mut converted = Vec::new();
+        for (record, events) in parse_lines(ARTIFACT_PLAN_AND_DIAGNOSTICS) {
+            let label = match record.pointer("/attachment/type").and_then(|kind| kind.as_str()) {
+                Some(kind) => format!("attachment/{kind}"),
+                None => record["type"].as_str().unwrap_or_default().to_string(),
+            };
+            let unknown_only = !events.is_empty()
+                && events
+                    .iter()
+                    .all(|event| matches!(event.entry_type, SessionEntryType::Unknown { .. }));
+            if !unknown_only {
+                assert_eq!(
+                    ClaudeCodeSessionWatcher::ignored_reason(&record),
+                    None,
+                    "a converted record names no reason: {label}"
+                );
+                converted.push(label);
+                continue;
+            }
+            assert!(
+                events.iter().all(|event| event.raw_json.is_some()),
+                "an ignored record keeps its raw line: {label}"
+            );
+            let reason = ClaudeCodeSessionWatcher::ignored_reason(&record)
+                .map_or("<none>", IgnoredRecordReason::as_str);
+            decided.push((label, reason));
+        }
+        assert_eq!(converted, vec!["user", "assistant", "assistant"]);
+        let decided: Vec<(&str, &str)> =
+            decided.iter().map(|(label, reason)| (label.as_str(), *reason)).collect();
+        assert_eq!(
+            decided,
+            vec![
+                ("attachment/plan_mode", "runtime-state"),
+                ("attachment/plan_mode_exit", "runtime-state"),
+                ("attachment/plan_file_reference", "injected-context"),
+                ("attachment/diagnostics", "injected-context"),
+                ("frame-link", "session-metadata"),
+                ("frame-link", "session-metadata"),
+                ("artifact-autoreact-ledger", "session-metadata"),
+                ("artifact-comment-monitor", "session-metadata"),
+            ]
+        );
+        // A transcript of only these records is a Claude Code transcript
+        // with nothing to convert, not a file of another format.
+        for record_type in [
+            "frame-link",
+            "artifact-autoreact-ledger",
+            "artifact-comment-monitor",
+        ] {
+            assert!(is_claude_record_type(record_type), "{record_type}");
+        }
+        // An attachment kind that appears in a later release is still
+        // handed on with its raw line, and stays undecided (`unknown`).
+        let future = r#"{"type":"attachment","attachment":{"type":"a_later_kind"},"uuid":"u-later","parentUuid":null}"#;
+        let (events, _, _) = ClaudeCodeSessionWatcher::new(PathBuf::from("later.jsonl"))
+            .parse_record(0, future)
+            .expect("a later attachment kind parses");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [event] if matches!(event.entry_type, SessionEntryType::Unknown { .. })
+                    && event.raw_json.as_deref() == Some(future)
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            ClaudeCodeSessionWatcher::ignored_reason(&serde_json::from_str(future).expect("JSON")),
+            None
         );
     }
 }

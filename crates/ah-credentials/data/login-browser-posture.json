@@ -1,0 +1,11 @@
+{
+  "_comment": "Credential-Automation M2: the automation posture of the browser AH drives to a provider's login. Single source of truth for ah_credentials::login_posture , the Rust CdpLoginTransport (cdp_login.rs) and the Playwright cred-harness (support/login-posture.ts).",
+  "chromium_args": [
+    "--disable-blink-features=AutomationControlled",
+    "--no-first-run",
+    "--no-default-browser-check"
+  ],
+  "ignored_default_args": ["--enable-automation"],
+  "forbidden_user_agent_tokens": ["HeadlessChrome", "Electron/"],
+  "proxy_bypass_login_origins": true
+}

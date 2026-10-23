@@ -813,7 +813,13 @@ Examples:
   between them. With the key unset or empty it refuses rather than defaulting to
   an agent, so the choice stays the configuration's. `ah task` reads the same
   key, and differs deliberately: it takes every entry (a fan-out) and falls back
-  to `codex` when there is none.
+  to `codex` when there is none. The TUI Settings dialog writes this array
+  (`[[default-agents]]`). Until FSA2w it wrote a table instead,
+  `[default-agents]` with an `agents = [...]` array, and an empty
+  `[default-agents]` table once the selection was cleared; the loader still
+  reads those two legacy shapes, as that array and as no selection, so files
+  the dialog already wrote keep loading (the dialog replaces the table on its
+  next save). Any other table under `default-agents` is rejected.
 - `experimental-features`: array — experimental features to enable.
 - `tui-font-style`: string — TUI symbol style (values: `"nerdfont"` | `"unicode"` | `"ascii"`). Auto-detected based on terminal capabilities.
 - `tui-font`: string — TUI font name for advanced terminal font customization.
@@ -1479,6 +1485,56 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   configuration by `ah_credentials::routing::{repo_policy_layers_from_resolved,
 routing_layers_from_resolved}`.
 
+### `[credentials.account-limits]` Section
+
+The account limits dashboard's refresh scheduler
+([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § "Refresh
+scheduler"). It runs only in a **device daemon** (a workstation or an executor),
+never in `ah server start`, and it is **off by default**: with
+`refresh-enabled = false` the daemon makes no unattended provider call. The
+passive collectors (limit headers and usage bodies recorded by the LLM API proxy)
+do not depend on it.
+
+```toml
+[credentials.account-limits]
+refresh-enabled = false        # unattended refresh by this device's daemon
+base-interval = "30m"          # the adaptive interval starts here
+min-interval = "2m"            # and is clamped to [min-interval, max-interval]
+max-interval = "4h"
+collectors = ["provider_api", "browser_page"]   # collector classes this device may run
+browser-enabled = false        # the browser collector also needs this
+sync-server = ""               # a [servers.<name>] to sync with (empty = none)
+```
+
+- **Re-read on every tick.** The daemon reads this table at the start of every
+  scheduler tick (every 30 seconds), so
+  `ah config --user credentials.account-limits.refresh-enabled true` takes effect
+  without a restart, and setting it back to `false` stops unattended calls on the
+  next tick.
+- **Aliases.** `credentials.usage-refresh.enabled` is read as
+  `refresh-enabled`, and `credentials.usage-refresh.interval-seconds` as
+  `base-interval`, when the `account-limits` key is absent.
+- **Value forms.** The flags accept `true`/`false` or the strings `"true"`/`"false"`
+  (`ah config <key> <value>` writes strings). The intervals accept the
+  configuration duration syntax (`45s`, `30m`, `2h`, `1d`, or a bare number of
+  seconds) as a string or an integer. An interval shorter than one minute, a
+  malformed interval, or `min-interval` above `max-interval` makes the table
+  invalid: the scheduler logs the key and makes no call that tick.
+- **What the interval is.** For each account: the base interval; at most 10
+  minutes while any window is at least 75 % used, 5 minutes at 90 % or
+  `warning`; at least 2 hours for an account with no session in 24 hours and
+  every window below 50 %; clamped to the bounds; then ±20 % jitter. A window
+  resetting within the interval is collected 30 seconds after its reset.
+  Throttling (`Retry-After`, or 5-minute exponential backoff capped at 6 hours),
+  the per-host cap (one call in flight, at most 6 a minute), the signed-out stop
+  and the 6-hour drift backoff are not configurable.
+- **Manual refresh** (milestone AL11) works with `refresh-enabled = false`; it
+  is still subject to backoff, the signed-out stop and the per-host cap.
+- **Types.** `ah_config_types::account_limits::{AccountLimitsConfig,
+UsageRefreshAliasConfig}` (carried by `credential_storage::CredentialsConfig`),
+  resolved by `AccountLimitsSettings::resolve`; the scheduler reads them through
+  `ah_rest_server::account_limits::settings`.
+
 ### `[starting-point]` Section
 
 Starting-point selection and warm-cache policy
@@ -1707,21 +1763,26 @@ bridge is the process that runs and it has no system-prompt flag of its own.
 ### `[llm-proxy]` Section
 
 The remote LLM API proxy agent launches route through
-([Remote-LLM-Proxy.md § "Client side"](Remote-LLM-Proxy.md#client-side);
+([Remote-LLM-Proxy-Launch.md § "Client side"](Remote-LLM-Proxy-Launch.md#client-side);
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
-| Key                   | Type   | Purpose                                                                                                                                                                                             | Default                        |
-| --------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `llm-proxy.url`       | string | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.      | none (remote mode off)         |
-| `llm-proxy.server`    | string | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands. | the server `ah login` resolves |
-| `llm-proxy.ca-sha256` | string | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                | none                           |
+| Key                          | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
+| ---------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `llm-proxy.url`              | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
+| `llm-proxy.server`           | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
+| `llm-proxy.ca-sha256`        | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
+| `llm-proxy.allow-plain-http` | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
+| `llm-proxy.direct-agents`    | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
+| `llm-proxy.unserved-agents`  | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
 
 ```toml
 [llm-proxy]
 url = "https://proxy.example.com:18443"
 server = "home"
 # ca-sha256 = "…"
+# direct-agents = ["cursor-cli"]
+# unserved-agents = "direct"
 ```
 
 - Remote mode is active when `llm-proxy.url` is set, or when `--llm-api-proxy-url` is given
@@ -1740,8 +1801,38 @@ server = "home"
 - The verified certificate and the device proxy token are cached under
   `$XDG_STATE_HOME/agent-harbor/llm-proxy/` (default `~/.local/state/agent-harbor/llm-proxy/`),
   one owner-only (`0700`) directory per vouching server: `proxy-ca.pem` is fetched again when
-  the report's fingerprint changes, and `device-token.json` (mode `0600`) is issued once and
-  reused until it expires or the proxy refuses it (then exactly one new token is issued).
+  the report's fingerprint changes, and `device-token.json` (mode `0600`) is the device token
+  store: `ah servers proxy register` writes it, and a launch that finds it empty registers the
+  device itself. It is reused until it expires (then renewed); a token the proxy refuses fails
+  the launch and is not replaced until `ah servers proxy register` runs again
+  ([Remote-LLM-Proxy-Trust.md § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication)).
+- `llm-proxy.allow-plain-http` is read by `ah servers proxy register`, `ah servers proxy
+service-token mint` and launches, whether or not remote mode is on; setting only this key
+  does not turn remote mode on.
+- `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
+  (decision Q31,
+  [Remote-LLM-Proxy-Launch.md § Which agents remote mode applies to](Remote-LLM-Proxy-Launch.md#which-agents-remote-mode-applies-to-decision-q31)).
+  Neither turns remote mode on. A direct launch they select is the launch `ah` makes without
+  `llm-proxy.url`: the device's own login and the local capture proxy. Every other refusal
+  (token, CA, reachability, an account the proxy has but cannot present, an `--account` it
+  lacks) still fails the launch. The server has its own key of the same name
+  ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)).
+
+### `[llm-proxy]` Section (server)
+
+The REST server's side of the remote LLM proxy rules ([Remote-LLM-Proxy-Trust.md § Device
+authentication](Remote-LLM-Proxy-Trust.md#device-authentication)). The server reads the section
+from its own TOML file (`ah-rest-server --config`; `TomlLlmProxyConfig`,
+`crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`).
+
+| Key                          | Type    | Purpose                                                                                                                                                                                                          | Default |
+| ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `llm-proxy.allow-plain-http` | boolean | Issue device and service proxy tokens to requests that reached the server over plain HTTP from another host (otherwise `403 llm_proxy_plain_http_refused`). Only for a network that protects the traffic itself. | `false` |
+
+```toml
+[llm-proxy]
+allow-plain-http = true   # the hub is reached over an encrypted overlay only
+```
 
 ### `[experimental]` Section
 
@@ -3148,6 +3239,12 @@ configuration (including provider/profile choices), then this policy. Native
 choices must not be displaced by a policy `--model` argument. The `default`
 sentinel requests that precedence chain. Custom ACP commands whose
 provider is unknown retain their own policy unless an explicit model is supplied.
+A policy model is also withheld when the agent has no credential for the
+provider it names: OpenCode, which serves many providers, gets the policy
+`provider/model` only when that provider has a credential OpenCode reads (its
+own `auth.json`, or the provider's key variable such as `OPENAI_API_KEY` in the
+launch environment). Otherwise OpenCode chooses its own default, since a model
+of a provider it cannot reach fails the launch.
 Proxy model mappings only route: they name the provider for a model pattern and
 no target model, so every request reaches the provider with the model it asked
 for — a family alias (`opus`, `sonnet`), a pinned dated ID
