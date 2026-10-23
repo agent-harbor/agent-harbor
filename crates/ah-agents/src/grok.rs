@@ -541,7 +541,15 @@ impl GrokAgent {
     }
 
     fn apply_automation_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
-        if config.unrestricted || config.output_config.non_interactive || !config.interactive {
+        // The operator's own `--always-approve` after `--` is appended later;
+        // emitting ours as well would repeat the flag
+        // (specs/CLI/direct-launchers.md §"Permission posture").
+        if (config.unrestricted || config.output_config.non_interactive || !config.interactive)
+            && !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::ALWAYS_APPROVE,
+            )
+        {
             cmd.arg("--always-approve");
         }
     }

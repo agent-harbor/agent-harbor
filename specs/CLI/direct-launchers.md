@@ -227,6 +227,35 @@ EXAMPLES
   ah session prompt "$session" "Read the auth crate and summarize it."
 ```
 
+### Permission posture
+
+Agent Harbor launches every local agent CLI with that agent's own permission
+prompts bypassed, with or without its OS sandbox, `--no-sandbox` included
+(owner decision 2026-10-16). Agent Harbor is the policy owner for the process
+tree, and a direct launch exists to run unattended, including
+non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
+
+| Agent         | Bypass argument                              |
+| ------------- | -------------------------------------------- |
+| `ah claude`   | `--dangerously-skip-permissions`             |
+| `ah agy`      | `--dangerously-skip-permissions`             |
+| `ah codex`    | `--dangerously-bypass-approvals-and-sandbox` |
+| `ah grok`     | `--always-approve`                           |
+| `ah amp`      | `--dangerously-allow-all`                    |
+| `ah opencode` | none                                         |
+
+OpenCode gets no bypass argument from Agent Harbor: its default permission
+set already allows its tools, and an operator who wants its `--auto` passes it
+after `--`. Grok also gets `--always-approve` when launched non-interactively
+under a sandbox.
+
+The bypass appears on the agent's argv exactly once. When the arguments after
+`--` already contain the same argument (`--flag` or `--flag=value`, before any
+inner `--`), Agent Harbor omits its own copy and the operator's spelling is the
+one the agent parses, because some agent CLIs reject a repeated flag. A
+wrapper that always adds an agent's bypass argument after `--` therefore needs
+no per-launcher special case.
+
 ### Arguments after `--`
 
 Everything after the first `--` is handed to the agent CLI **verbatim**: each
@@ -258,7 +287,9 @@ and `ah code` follow the same rule.
   of the agent's options take values, so it errs toward finding a model choice,
   which only ever withholds Agent Harbor's.
 - **Permission bypass.** Arguments after `--` do not suppress the permission
-  bypass an unsandboxed launch adds.
+  bypass Agent Harbor adds (§"Permission posture"), but they are never doubled
+  by it: when they already contain the agent's bypass argument, as `--flag` or
+  `--flag=value`, Agent Harbor does not add its own copy.
 - **Refused where there is no agent command line.** With `--acp` (including the
   ACP launch an empty start selects), `--cloud`, or a Direct API base URL, the
   launch has no agent argv to carry them, so it is refused before anything is

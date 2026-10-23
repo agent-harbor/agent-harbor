@@ -3652,6 +3652,10 @@ fn native_model_policy_preserves_configured_provider_and_model() {
     let _opencode_model = EnvVarGuard::remove("OPENCODE_MODEL");
     let _opencode_content = EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT");
     let _opencode_config = EnvVarGuard::remove("OPENCODE_CONFIG");
+    let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+    // OpenCode's policy model needs a credential for its provider (HL8,
+    // `opencode_policy_model_requires_matching_credential`).
+    let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-key-not-a-real-credential");
     let config = AgentLaunchConfig::new(home.path())
         .working_dir(home.path())
         .copy_credentials(false);
@@ -13514,6 +13518,100 @@ async fn passthrough_args_reach_argv_verbatim_and_never_the_environment() {
              argv: {argv:?}",
             case.agent
         );
+    }
+}
+
+/// HL8: each of the six host-home agents' permission-bypass argument, as
+/// specs/CLI/direct-launchers.md §"Permission posture" names it. `None` is
+/// OpenCode, for which Agent Harbor adds none; `--auto` is the operator's own
+/// spelling, which must still arrive exactly once.
+const PERMISSION_POSTURE_CASES: &[(AgentSoftware, &str, Option<&str>, &str)] = &[
+    (
+        AgentSoftware::Claude,
+        "--dangerously-skip-permissions",
+        Some("--dangerously-skip-permissions"),
+        "ANTHROPIC_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Codex,
+        "--dangerously-bypass-approvals-and-sandbox",
+        Some("--dangerously-bypass-approvals-and-sandbox"),
+        "OPENAI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::AntiGravity,
+        "--dangerously-skip-permissions",
+        Some("--dangerously-skip-permissions"),
+        "GEMINI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Grok,
+        "--always-approve",
+        Some("--always-approve"),
+        "XAI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Amp,
+        "--dangerously-allow-all",
+        Some("--dangerously-allow-all"),
+        "AMP_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Opencode,
+        "--auto",
+        None,
+        "OPENAI_API_KEY=test-key-not-a-real-credential",
+    ),
+];
+
+/// How many argv elements before the first bare `--` spell `flag`, as
+/// `--flag` or `--flag=value`. Counted here rather than with
+/// `ah_agents::passthrough_args`, the code under test.
+fn flag_occurrences(argv: &[String], flag: &str) -> usize {
+    let inline = format!("{flag}=");
+    argv.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter(|arg| arg.as_str() == flag || arg.starts_with(&inline))
+        .count()
+}
+
+/// HL8: a direct launch, which always runs without Agent Harbor's own
+/// permission prompts (owner decision 2026-10-16), carries each agent's
+/// permission-bypass argument exactly once: Agent Harbor's copy when the
+/// arguments after `--` omit it, and only the operator's when they already
+/// supply it, as `--flag` or `--flag=value`. OpenCode gets none from Agent
+/// Harbor, and the operator's `--auto` arrives once.
+///
+/// Fails with the de-duplication removed from any adapter (the flag appears
+/// twice for that agent).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn unsandboxed_launch_permission_posture_matches_spec() {
+    for (agent, flag, ah_bypass, fake_credential) in PERMISSION_POSTURE_CASES {
+        let argv = prepared_passthrough_argv(*agent, fake_credential, &[], &["--verbose"]).await;
+        assert_eq!(
+            flag_occurrences(&argv, flag),
+            usize::from(ah_bypass.is_some()),
+            "{agent:?} without the flag after `--`: Agent Harbor's bypass must appear \
+             {} time(s); argv: {argv:?}",
+            usize::from(ah_bypass.is_some()),
+        );
+
+        for operator in [flag.to_string(), format!("{flag}=true")] {
+            let passthrough = [operator.as_str(), "--verbose"];
+            let argv = prepared_passthrough_argv(*agent, fake_credential, &[], &passthrough).await;
+            assert_eq!(
+                flag_occurrences(&argv, flag),
+                1,
+                "{agent:?} with {operator:?} after `--`: the bypass must appear exactly once; \
+                 argv: {argv:?}"
+            );
+            assert!(
+                argv.windows(passthrough.len()).any(|window| window == passthrough),
+                "{agent:?}: the operator's spelling must be the one that reaches the agent; \
+                 argv: {argv:?}"
+            );
+        }
     }
 }
 

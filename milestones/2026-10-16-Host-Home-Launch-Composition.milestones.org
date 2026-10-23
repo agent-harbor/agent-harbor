@@ -937,49 +937,97 @@
 
 ** HL8: Documented permission bypass and native model choices in unsandboxed launches
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL2
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Owner decision (2026-10-16): unsandboxed launches keep forcing each
-      agent's permission bypass (=start.rs:9165-9168=), unchanged.
-      specs/CLI/direct-launchers.md states this explicitly and names each
-      agent's bypass argument: =--dangerously-skip-permissions= (claude, agy),
+    - [X] Owner decision (2026-10-16): unsandboxed launches keep forcing each
+      agent's permission bypass (=config.unrestricted(true)= in
+      =build_agent_config=), unchanged. specs/CLI/direct-launchers.md
+      §"Permission posture" states this and names each agent's bypass
+      argument: =--dangerously-skip-permissions= (claude, agy),
       =--dangerously-bypass-approvals-and-sandbox= (codex),
-      =--always-approve= (grok) and
-      =--dangerously-allow-all= (amp).
-    - [ ] When the arguments after =--= already contain the same bypass flag
-      (as =--flag value= or =--flag=value=), the launcher does not emit it a
-      second time, because some agent CLIs reject a repeated flag.
-    - [ ] The policy model is not injected when it names a provider for which
-      the agent has no credential, as in opencode with no native configuration,
-      or when native configuration or passthrough arguments already choose a
-      model.
+      =--always-approve= (grok) and =--dangerously-allow-all= (amp). OpenCode
+      gets none from Agent Harbor (its default permissions allow its tools);
+      the operator's own =--auto= after =--= reaches it once.
+    - [X] When the arguments after =--= already contain the same bypass flag
+      (as =--flag= or =--flag=value=, before any inner =--=), the launcher does
+      not emit it a second time. Claude and Codex already did this (from
+      =baab9f4090=); agy, grok and amp now do too, through
+      =ah_agents::passthrough_args::contains_option=.
+    - [X] The policy model is not injected when it names a provider for which
+      the agent has no credential: OpenCode with no native configuration gets
+      the policy =provider/model= only when that provider's key variable
+      (models.dev =env=: =OPENAI_API_KEY=, =ANTHROPIC_API_KEY=,
+      =GOOGLE_GENERATIVE_AI_API_KEY= / =GEMINI_API_KEY=, =XAI_API_KEY=,
+      =OPENROUTER_API_KEY=) is set in the launch environment, or its
+      =auth.json= names the provider (unchanged). Native configuration and
+      passthrough arguments already suppressed it (HL2 and earlier); spec'd in
+      specs/Configuration.md §"Quality-first model defaults".
 
 *** Verification
     - test_name: unsandboxed_launch_permission_posture_matches_spec
-      description: For each of the six agents, a `--no-sandbox` launch carries its permission-bypass argument exactly once, both when the passthrough arguments omit it and when they already supply the same flag.
+      description: For each of the six agents, a `--no-sandbox` launch carries its permission-bypass argument exactly once, both when the passthrough arguments omit it and when they already supply the same flag (`--flag` or `--flag=value`). OpenCode carries none from Agent Harbor and the operator's `--auto` exactly once.
       file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
+      status: passing 2026-10-23; fails with agy's de-duplication removed (`--dangerously-skip-permissions` appears twice)
     - test_name: opencode_policy_model_requires_matching_credential
-      description: With no native configuration and no provider credential, the opencode launch carries no `--model`.
+      description: With no native configuration and no provider credential, the opencode launch carries no `--model`; a blank key or another provider's key does not count; the provider's key (in the launch or the inherited environment) admits the policy model, including a deployment override naming another provider.
       file: crates/ah-agents/src/native_model_policy.rs
-      status: pending
+      status: passing 2026-10-23; fails with the unconditional fallback restored (`Some("openai/gpt-6-astra")` with no credential)
 
 *** Implementation Details
     Run: =just test-rust-package-focused ah-cli unsandboxed_launch_permission_posture_matches_spec=
     and =just test-rust-package-focused ah-agents opencode_policy_model_requires_matching_credential=.
 
+    - =crates/ah-agents/src/antigravity.rs=, =grok.rs=, =amp.rs=: the bypass
+      is emitted only when =contains_option= does not find it in
+      =config.passthrough_args= (=DANGEROUSLY_SKIP_PERMISSIONS=,
+      =ALWAYS_APPROVE=, =DANGEROUSLY_ALLOW_ALL=).
+    - =crates/ah-agents/src/native_model_policy.rs=: the final OpenCode
+      fallback is filtered on =opencode_provider_env_keys= of the model's
+      =provider/= prefix. =native_model_policy_preserves_configured_provider_and_model=
+      (ah-cli) now exports a fake =OPENAI_API_KEY= for its "no configuration"
+      case, which is exactly the rule.
+    - Installed opencode 1.19.0 has no bypass flag Agent Harbor could add
+      unconditionally; =opencode run --help= lists =--auto= ("auto-approve
+      permissions that are not explicitly denied").
+    - No new flag, subcommand or environment variable.
+    - Package suites (2026-10-23, =just test-rust-package <crate>= in the dev
+      shell, on 0ab5e16e01 plus HL8): ah-agents 1695/1698, the two known
+      =sandbox_integration= tests and the known live anti-halting
+      =test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick=.
+      ah-cli 4577/4747. Of the 170 failures, 109 are =SIGABRT= stack overflows
+      in tests that parse the whole CLI
+      (issues/2026-10-22-parsing-the-whole-ah-cli-overflows-a-debug-test-threads-2-mib-stack.org), and 51 are
+      in the families HL4 and HL5 classified (SSH remote-agent matrix, live
+      anti-halting, ZFS =branch_exec=, AgentHarborFS interpose, launched
+      sub-session notifications, review detach, single-user executor,
+      milestone lint, VM recipe, session-recording directory, session-new,
+      task-scenario, unsandboxed stop, dirty starting point). The other ten
+      were re-run as one filterset on an unmodified worktree of 0ab5e16e01:
+      eight fail there too (=background_proc_cli=, =branch_view_live_ah_state=,
+      =chat_history_backfill_outcomes_e2e=, =cli_doc_flag_parity= (an
+      undocumented =ah chat-history reattribute=), =complete_rest_m18_cli=,
+      =review_recursive_executable=, =server::session_identity=,
+      =spec::tests::a_stub_review_is_recorded_unreadable_not_clean=).
+      The remaining two (=daemon_reconnect=
+      =events_ahr_contiguous_after_daemon_restart= and =sub_session_reporting=
+      =r6_sandbox_observation_survives_scrub_without_recorder=) passed there
+      and pass on the HL8 tree when run alone: flaky under suite load; neither
+      launches an agent through a changed adapter.
+      Clippy (=-D warnings=, all targets) on ah-agents, ah-cli and
+      ah-command-trace-e2e-tests and rustfmt are clean.
+
 *** Key Source Files
     - crates/ah-cli/src/agent/start.rs - =config.unrestricted(true)=.
     - crates/ah-agents/src/ - Per-agent bypass arguments (claude.rs, codex.rs, antigravity.rs, grok.rs, amp.rs).
     - crates/ah-agents/src/native_model_policy.rs - Policy model fallback.
-    - specs/CLI/direct-launchers.md - Permission posture of direct launchers.
+    - specs/CLI/direct-launchers.md - §"Permission posture".
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - None.
 
 ** HL9: Composition acceptance across the six agents
    :PROPERTIES:
