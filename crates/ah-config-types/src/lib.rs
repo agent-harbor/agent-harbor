@@ -16,6 +16,7 @@ pub mod branch;
 pub mod bundles;
 pub mod command_execution;
 pub mod credential_storage;
+pub mod custom_llm_providers;
 pub mod data_sources;
 pub mod duration;
 pub mod execution_profiles;

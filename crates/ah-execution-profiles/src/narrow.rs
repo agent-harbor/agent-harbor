@@ -80,6 +80,32 @@ fn narrow_grant(
         }
     }
 }
+/// A child grant of a **closed** grant field, where unset grants nothing
+/// (`data-sources`, `specs/Sensitive-Data-Sources.md` § "Session
+/// availability": "An unset grant grants nothing. Sub-sessions narrow from
+/// their parent"). Unlike [`narrow_grant`], a parent without the grant has
+/// nothing to hand down, so any source the child names widens it.
+fn narrow_closed_grant(
+    field: &str,
+    parent: Option<&Vec<String>>,
+    child: Option<&Vec<String>>,
+    out: &mut Vec<FieldDiagnostic>,
+) -> Option<Vec<String>> {
+    match (parent, child) {
+        (None, Some(child)) if !child.is_empty() => {
+            out.push(widens(
+                field,
+                format!(
+                    "the child asks for {} but the parent was granted no {field}",
+                    child.join(", ")
+                ),
+            ));
+            None
+        }
+        (None, _) => None,
+        (parent, child) => narrow_grant(field, parent, child, out),
+    }
+}
 
 fn narrow_tools(
     parent: Option<&ProfileTools>,
@@ -409,6 +435,12 @@ pub fn narrow_child(
             "credential-refs",
             parent.credential_refs.as_ref(),
             child.credential_refs.as_ref(),
+            &mut out,
+        ),
+        data_sources: narrow_closed_grant(
+            "data-sources",
+            parent.data_sources.as_ref(),
+            child.data_sources.as_ref(),
             &mut out,
         ),
         tools: narrow_tools(parent.tools.as_ref(), child.tools.as_ref(), &mut out),

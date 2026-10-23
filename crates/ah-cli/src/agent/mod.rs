@@ -13,6 +13,7 @@ pub mod command;
 pub mod command_dispatch_worker;
 pub mod crash_recovery;
 pub mod credential_selection;
+pub mod data_source_grant;
 pub mod devcontainer_session_launcher;
 pub mod enroll;
 pub mod evidence;

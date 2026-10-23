@@ -662,19 +662,31 @@ fn render_key_explain(
     if let ah_config_types::policy_floor::KeyClass::SecurityCritical(security_key) =
         ah_config_types::policy_floor::classify_key(key)
     {
-        let report = crate::security_floor::evaluate(prov, SessionPolicy::from_env());
-        let rows = crate::security_floor::explain_rows(&report);
-        if let Some(row) = rows.iter().find(|row| row.key == security_key.dotted()) {
-            let _ = writeln!(out, "Security-critical: yes (monotonic policy floor)");
+        // SDS7: a data-source key is templated by its source, so the launch
+        // floor's sweep (one row per literal key) has no row for it. Its
+        // layers are folded by `DataAccessPolicy::from_layers`, which the
+        // daemon and the launcher log the ignored relaxations of.
+        if security_key.dotted().contains('*') {
             let _ = writeln!(
                 out,
-                "  constrained effective value: {}",
-                row.effective
-                    .as_deref()
-                    .unwrap_or("(none — no scope set it, or the launch is refused)")
+                "Security-critical: yes (data-source policy: repository and workspace layers \
+                 may only narrow it)"
             );
-            if let Some(note) = &row.note {
-                let _ = writeln!(out, "  {note}");
+        } else {
+            let report = crate::security_floor::evaluate(prov, SessionPolicy::from_env());
+            let rows = crate::security_floor::explain_rows(&report);
+            if let Some(row) = rows.iter().find(|row| row.key == security_key.dotted()) {
+                let _ = writeln!(out, "Security-critical: yes (monotonic policy floor)");
+                let _ = writeln!(
+                    out,
+                    "  constrained effective value: {}",
+                    row.effective
+                        .as_deref()
+                        .unwrap_or("(none — no scope set it, or the launch is refused)")
+                );
+                if let Some(note) = &row.note {
+                    let _ = writeln!(out, "  {note}");
+                }
             }
         }
     }

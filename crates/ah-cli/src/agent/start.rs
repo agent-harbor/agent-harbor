@@ -3229,6 +3229,28 @@ pub struct AgentStartArgs {
     #[arg(long = "role-without", value_name = "ROLE:EXTRA")]
     pub role_without_extras: Vec<String>,
 
+    /// SDS7: grant this session a sensitive data source (repeatable):
+    /// `llm-chat-history`, `email:<mailbox>`, `directory:<name>`, … A source
+    /// is readable only when the configuration also offers it to agents
+    /// (`[data-sources.<source>] agent-access = "granted"`). A granted
+    /// directory is exposed read-only inside the local sandbox and every
+    /// other configured directory is hidden; it also restricts the session's
+    /// LLM account to those the source allows. Added to the grant the daemon
+    /// passes in `AH_DATA_SOURCE_GRANT`. See
+    /// `specs/Sensitive-Data-Sources.md` § "Directory sources".
+    #[arg(long = "data-source", value_name = "SOURCE")]
+    pub data_sources: Vec<String>,
+
+    /// SDS7: expose a granted directory source read-write (repeatable; the
+    /// source must be `writable = true` and also given to `--data-source`).
+    #[arg(long = "data-source-write", value_name = "SOURCE")]
+    pub data_sources_write: Vec<String>,
+
+    /// SDS7: what the launch's data-source grant makes of the configured
+    /// directory sources, resolved by `run` (not a flag).
+    #[arg(skip)]
+    pub directory_exposure: crate::agent::data_source_grant::DirectoryExposure,
+
     /// The ah-lib loader (set by the CLI dispatcher, not a CLI flag).
     #[arg(skip)]
     pub ah_lib: ah_lib_loader::AhLib,
@@ -3392,6 +3414,10 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     "AH_TASK_MANAGER_SOCKET",
     // Consumed by the re-run they were meant for; never the agent's.
     RERUN_PREPARED_WORKSPACE_ENV,
+    // SDS7: the daemon's data-source grant for this launch, read before the
+    // scrub. A nested launch takes its own grant from the daemon or its own
+    // flags, never the enclosing session's.
+    crate::agent::data_source_grant::DATA_SOURCE_GRANT_ENV,
     ah_agents::launcher_lifecycle::DIE_WITH_LAUNCHER_ENV,
     // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
     // the correct named socket. If leaked to agent children (e.g. `just test-rust`),
@@ -7051,6 +7077,30 @@ impl AgentStartArgs {
             true,
         )?;
 
+        // SDS7: the launch's data-source grant (the daemon's
+        // `AH_DATA_SOURCE_GRANT` and `--data-source`) and what it makes of the
+        // configured directory sources: the ungranted ones are hidden, the
+        // granted ones exposed, and the launch refused where the sandbox
+        // cannot do either (`specs/Sensitive-Data-Sources.md` § "Directory
+        // sources"). Resolved before the environment scrub removes the grant.
+        {
+            use crate::agent::data_source_grant as grant;
+            let granted = grant::launch_grant(
+                &self.data_sources,
+                std::env::var(grant::DATA_SOURCE_GRANT_ENV).ok().as_deref(),
+            )?;
+            self.directory_exposure = grant::directory_exposure(
+                &crate::data_access_cmd::configured_data_access_policy(),
+                &granted,
+                &self.data_sources_write,
+            )?;
+            grant::require_path_hiding_sandbox(
+                &self.directory_exposure,
+                self.sandbox,
+                &self.sandbox_type,
+            )?;
+        }
+
         // RAR4: durable session-to-account affinity. A continuation (a resume
         // after `Session::deliver` or a daemon/host crash, a `switch-os`
         // target) re-binds its persisted account instead of re-running
@@ -7098,6 +7148,25 @@ impl AgentStartArgs {
         };
 
         self.prepare_launch_affinity(&launch_affinity, session_record.as_ref()).await?;
+        // SDS7: a granted directory joins the session's governing set at
+        // launch (nothing observes which of its files the agent reads), so
+        // the account is chosen only among those every granted directory
+        // allows: the persisted policy the account resolution honours carries
+        // the directories' governance.
+        if !self.directory_exposure.governance.is_empty() {
+            let mut persisted = self
+                .launch_affinity
+                .persisted
+                .take()
+                .or_else(|| session_record.as_ref().map(|record| record.account_affinity()))
+                .unwrap_or_default();
+            for governance in &self.directory_exposure.governance {
+                if !persisted.governing_data_sources.contains(governance) {
+                    persisted.governing_data_sources.push(governance.clone());
+                }
+            }
+            self.launch_affinity.persisted = Some(persisted);
+        }
         self.launch_affinity.daemon_database = daemon_db_path.clone();
         // RAR5: the proxy session records runtime account switches and
         // wait-outs on this row.
@@ -7118,7 +7187,17 @@ impl AgentStartArgs {
                     (session_record.as_ref(), remote.selected_account())
                 {
                     if let Err(error) =
-                        launch_affinity.record_remote_launch(record, account, self.agent).await
+                        // SDS7: a refusal by the governing set is enforced below
+                        // (`refuse_account_outside_governance`), which refuses a
+                        // remote launch while a granted directory restricts accounts.
+                        launch_affinity
+                            .record_remote_launch(
+                                record,
+                                account,
+                                self.agent,
+                                &self.directory_exposure.governance,
+                            )
+                            .await
                     {
                         tracing::warn!(
                             session_id = %record.id,
@@ -7130,12 +7209,39 @@ impl AgentStartArgs {
             }
             None => self.resolve_credentials(repo_llm_policy.as_ref()).await?,
         };
+        // SDS7: fail closed when a granted directory's governance does not
+        // admit the launch's LLM account (or the launch runs on ambient
+        // credentials, which cannot be checked against it).
+        crate::agent::session_affinity::refuse_account_outside_governance(
+            &self.directory_exposure.governance,
+            match &resolved_credentials {
+                ResolvedCredentials::Account(account) => Some(account),
+                _ => None,
+            },
+        )?;
         if let (Some(record), ResolvedCredentials::Account(account)) =
             (session_record.as_ref(), &resolved_credentials)
         {
-            if let Err(error) =
-                launch_affinity.record_launch(record, account, repo_llm_policy.as_ref()).await
+            if let Err(error) = launch_affinity
+                .record_launch(
+                    record,
+                    account,
+                    repo_llm_policy.as_ref(),
+                    &self.directory_exposure.governance,
+                )
+                .await
             {
+                // SDS7: a binding the session's governing set refuses is
+                // never run; any other failure to record is degraded
+                // bookkeeping, as before.
+                if error.chain().any(|cause| {
+                    matches!(
+                        cause.downcast_ref::<ah_local_db::Error>(),
+                        Some(ah_local_db::Error::DataSourcePolicy(_))
+                    )
+                }) {
+                    return Err(error.context("refusing to launch"));
+                }
                 tracing::warn!(
                     session_id = %record.id,
                     "Could not record the session's account binding: {error:#}"
@@ -8126,18 +8232,33 @@ impl AgentStartArgs {
                 // In production, this should be empty.
                 let extra_exec_allowlist: Vec<std::path::PathBuf> = Vec::new();
 
+                // SDS7: a directory data source granted read-write is a write
+                // carve-out like `--mount-rw`.
+                let macos_mount_rw: Vec<PathBuf> = self
+                    .mount_rw
+                    .iter()
+                    .chain(self.directory_exposure.read_write.iter())
+                    .cloned()
+                    .collect();
                 let mut launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
                     extras_effective_allow_network,
                     Some(&config.working_dir),
                     None,
-                    &self.mount_rw,
+                    &macos_mount_rw,
                     MmapExecPolicy::Allow,
                     &[],
                     &[],
                     &unix_socket_allow,
                     &extra_exec_allowlist,
                 );
+                // SDS7: every directory data source the session is not granted is
+                // denied like Agent Harbor's own state (Seatbelt denies by rule, so
+                // files created later are covered too).
+                for path in &self.directory_exposure.hidden {
+                    launcher_config =
+                        launcher_config.deny_read(path.to_string_lossy().into_owned());
+                }
 
                 // The agent runs against an AH-managed private HOME
                 // (`config.home_dir`) that lives under AH_HOME, outside the
@@ -8496,6 +8617,9 @@ impl AgentStartArgs {
                     &config.working_dir,
                     workspace_provider.as_ref(),
                 ));
+                // SDS7: a directory data source granted read-write is a writable
+                // area; the read-only ones and the hidden ones are passed below.
+                extended_mount_rw.extend(self.directory_exposure.read_write.iter().cloned());
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
@@ -8506,6 +8630,8 @@ impl AgentStartArgs {
                     &self.overlay,
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
+                    &self.directory_exposure.hidden,
+                    &self.directory_exposure.read_only,
                     delegated_cgroup_root,
                 )?;
 
@@ -9386,6 +9512,15 @@ impl AgentStartArgs {
                 .map(|policy| policy.preferred_accounts.clone())
                 .unwrap_or_default(),
             device_id,
+            // SDS7: a resumed or forked session's governing set travels into
+            // the proxy session; the proxy refreshes it from the row before
+            // every switch decision.
+            governing_data_sources: self
+                .launch_affinity
+                .persisted
+                .as_ref()
+                .map(|affinity| affinity.governing_data_sources.clone())
+                .unwrap_or_default(),
         })
     }
 

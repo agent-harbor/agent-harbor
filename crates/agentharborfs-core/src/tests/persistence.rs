@@ -451,3 +451,126 @@ fn branches_from_current_leave_no_snapshot_behind() {
     assert_eq!(read_file(&core, &pid, "/f"), b"v6");
     assert!(!exists(&core, &pid, "/g"));
 }
+
+/// The blob files a store holds.
+fn blob_names(store: &Path) -> std::collections::BTreeSet<String> {
+    fn walk(dir: &Path, out: &mut std::collections::BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                walk(&e.path(), out);
+            } else {
+                out.insert(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(&store.join("blobs"), &mut out);
+    out
+}
+
+/// Deleting branches and snapshots returns the store to what the remaining
+/// ones need, without a reopen: content only the deleted branch wrote
+/// (including content it replaced or unlinked), content a deleted snapshot
+/// held that every branch built on it had replaced, and nothing that is
+/// still referenced. A reopen finds nothing more to sweep
+/// (`AgentHarborFS-Persistence.md` § Testing, 5).
+#[test]
+fn deleting_branches_and_snapshots_reclaims_their_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let kept;
+    {
+        let core = open(&store);
+        let pid = core.register_process(1000, 1000, 0, 0);
+        write_file(&core, &pid, "/base", &vec![b'b'; 4096]);
+        let snap = core.snapshot_create(None).unwrap();
+        core.commit().unwrap();
+        let before = blob_names(&store);
+
+        // A branch that writes, rewrites, replaces and unlinks content.
+        let scratch = core.branch_create_from_snapshot(snap, None).unwrap();
+        in_branch(&core, &pid, scratch, || {
+            for i in 0..10 {
+                write_file(&core, &pid, &format!("/tmp{i}"), &vec![b't'; 8192]);
+            }
+            for _ in 0..3 {
+                write_file(&core, &pid, "/tmp0", &vec![b'r'; 8192]);
+            }
+            write_file(&core, &pid, "/base", b"replaced in the branch");
+            core.unlink(&pid, "/tmp1".as_ref()).unwrap();
+        });
+        // A branch that only changes metadata: it shares /base's content.
+        let meta_only = core.branch_create_from_snapshot(snap, None).unwrap();
+        in_branch(&core, &pid, meta_only, || {
+            core.set_mode(&pid, "/base".as_ref(), 0o600).unwrap();
+        });
+        core.commit().unwrap();
+        assert!(blob_names(&store).len() >= before.len() + 10);
+
+        let freed = core.branch_delete(scratch, true).unwrap();
+        assert!(freed >= 10 * 8192, "reclaimed only {freed} bytes");
+        core.branch_delete(meta_only, true).unwrap();
+        assert_eq!(
+            blob_names(&store),
+            before,
+            "the branches' content is gone, /base's is not"
+        );
+        assert_eq!(read_file(&core, &pid, "/base"), vec![b'b'; 4096]);
+
+        // A snapshot whose version of /d every branch built on it replaced.
+        write_file(&core, &pid, "/d", b"d1");
+        let s2 = core.snapshot_create(None).unwrap();
+        write_file(&core, &pid, "/d", b"d2");
+        core.commit().unwrap();
+        let with_old = blob_names(&store);
+        core.snapshot_delete(s2).unwrap();
+        core.snapshot_delete(snap).unwrap();
+        kept = blob_names(&store);
+        assert_eq!(kept.len(), 2, "/base and /d: {kept:?}");
+        assert_eq!(with_old.len(), 3);
+        assert_eq!(read_file(&core, &pid, "/d"), b"d2");
+    }
+    let core = open(&store);
+    let pid = core.register_process(1000, 1000, 0, 0);
+    assert_eq!(blob_names(&store), kept, "a reopen found more to sweep");
+    assert_eq!(read_file(&core, &pid, "/base"), vec![b'b'; 4096]);
+    assert_eq!(read_file(&core, &pid, "/d"), b"d2");
+}
+
+/// A store written by the first format (no blob index) is upgraded when it
+/// is opened, and deleting a branch then reclaims its content at once.
+#[test]
+fn a_format_1_store_is_upgraded_and_reclaims() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let branch;
+    {
+        let core = open(&store);
+        let pid = core.register_process(1000, 1000, 0, 0);
+        write_file(&core, &pid, "/kept", b"kept");
+        let snap = core.snapshot_create(None).unwrap();
+        branch = core.branch_create_from_snapshot(snap, None).unwrap();
+        in_branch(&core, &pid, branch, || {
+            for i in 0..5 {
+                write_file(&core, &pid, &format!("/f{i}"), b"branch content");
+            }
+        });
+    }
+    {
+        let db = rusqlite::Connection::open(store.join("meta.sqlite")).unwrap();
+        db.execute_batch(
+            "DROP TABLE blob_refs; DROP TABLE garbage;
+             UPDATE meta SET value = '1' WHERE key = 'format_version';",
+        )
+        .unwrap();
+    }
+    let core = open(&store);
+    let pid = core.register_process(1000, 1000, 0, 0);
+    assert_eq!(blob_names(&store).len(), 6);
+    core.branch_delete(branch, true).unwrap();
+    assert_eq!(blob_names(&store).len(), 1);
+    assert_eq!(read_file(&core, &pid, "/kept"), b"kept");
+}

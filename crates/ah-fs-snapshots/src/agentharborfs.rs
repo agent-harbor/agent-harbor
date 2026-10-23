@@ -358,6 +358,26 @@ fn inspect_exact_persisted_path_bounded(
     })?
 }
 
+/// The roots the interpose shim maps paths with: the workspace, the
+/// directory bound over it (`exec_path`), and, for a store-backed session,
+/// that directory as the branch view the shim opens declined opens and runs
+/// `exec` through (`AgentHarborFS-Persistence.md` § The interpose
+/// transport).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn set_interpose_roots_env(
+    harness: &runtime::AgentHarborFsHarness,
+    workspace_path: &Path,
+    exec_path: &Path,
+) {
+    std::env::set_var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT", workspace_path);
+    std::env::set_var("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", exec_path);
+    if harness.branch_view_root().is_some() {
+        std::env::set_var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW", exec_path);
+    } else {
+        std::env::remove_var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW");
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn interpose_cleanup_token_for_daemon_token(daemon_token: &str) -> String {
     format!("{AGENTHARBORFS_INTERPOSE_CLEANUP_PREFIX}{daemon_token}")
@@ -1453,6 +1473,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                                     match runtime::AgentHarborFsHarness::connect_to_socket(&socket, repo, None) {
                                         Ok(h) => {
                                             h.set_backstore_root_from_bytes(&status.backstore_root);
+                                            h.set_branch_view_root_from_bytes(&status.branch_view_root);
                                             return Some(h);
                                         }
                                         Err(e) => {
@@ -2107,8 +2128,9 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                         // source tree (CoW isolation broken). Falls back to the workspace
                         // path only when the harness can't surface a distinct backstore.
                         // See AgentHarborFS.md §"Interpose Mode Critical Requirements".
-                        let exec_path =
-                            harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
+                        let exec_path = harness
+                            .exec_root_for_branch(&branch.id)
+                            .unwrap_or_else(|| workspace_path.clone());
 
                         let cleanup_token = generate_unique_id();
                         let supervisor_session =
@@ -2135,11 +2157,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                         // workspace preparation does, so a launched branch session is
                         // isolated the same way.
                         harness.set_branch_id_env(&branch.id);
-                        std::env::set_var(
-                            "AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT",
-                            &workspace_path,
-                        );
-                        std::env::set_var("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", &exec_path);
+                        set_interpose_roots_env(&harness, &workspace_path, &exec_path);
 
                         self._state
                             .lock()
@@ -3023,7 +3041,13 @@ impl AgentHarborFsProvider {
         let workspace_path = harness
             .workspace_path()
             .map_err(|e| provider_error("resolve the AgentHarborFS interpose workspace path", e))?;
-        let exec_path = harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
+        // A scratch session's path-mirrored upper is named in the branch's
+        // path policy; a store-backed session's branch view is not a path
+        // its processes name (it is bound over the workspace).
+        let backstore_exec_path = match harness.branch_view_root() {
+            Some(_) => None,
+            None => harness.backstore_root(),
+        };
         let mut client = harness
             .connect()
             .map_err(|e| provider_error("connect to the AgentHarborFS daemon control socket", e))?;
@@ -3043,8 +3067,10 @@ impl AgentHarborFsProvider {
         if !branch_path_policy.workspace_roots.iter().any(|root| root == &workspace_path) {
             branch_path_policy.workspace_roots.push(workspace_path.clone());
         }
-        if !branch_path_policy.workspace_roots.iter().any(|root| root == &exec_path) {
-            branch_path_policy.workspace_roots.push(exec_path.clone());
+        if let Some(exec_path) = &backstore_exec_path {
+            if !branch_path_policy.workspace_roots.iter().any(|root| root == exec_path) {
+                branch_path_policy.workspace_roots.push(exec_path.clone());
+            }
         }
         let branch_path_policy_json =
             Some(serde_json::to_vec(&branch_path_policy).map_err(|e| {
@@ -3080,10 +3106,13 @@ impl AgentHarborFsProvider {
             readonly_exports: Vec::new(),
         };
 
+        let exec_path = harness
+            .exec_root_for_branch(&branch.id)
+            .unwrap_or_else(|| workspace_path.clone());
+
         // Set the branch ID environment variable so interposition binds processes to this branch
         harness.set_branch_id_env(&branch.id);
-        std::env::set_var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT", &workspace_path);
-        std::env::set_var("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", &exec_path);
+        set_interpose_roots_env(&harness, &workspace_path, &exec_path);
 
         self._state
             .lock()
@@ -5600,6 +5629,10 @@ mod runtime {
         /// backstore_root field or when the harness connected to an
         /// existing daemon that didn't surface it.
         backstore_root: Mutex<Option<PathBuf>>,
+        /// The branch view the daemon mounts for a store-backed session
+        /// (`AgentHarborFsInterposeStatusData.branch_view_root`); see
+        /// [`AgentHarborFsHarness::exec_root_for_branch`].
+        branch_view_root: Mutex<Option<PathBuf>>,
     }
 
     impl AgentHarborFsHarnessInner {
@@ -5946,6 +5979,7 @@ mod runtime {
                     *guard = Some(backstore);
                 }
             }
+            harness.set_branch_view_root_from_bytes(&status.branch_view_root);
 
             if let Some(temp_dir) = owned_runtime_dir {
                 if let Ok(mut guard) = harness.inner._temp_dir.lock() {
@@ -6080,6 +6114,7 @@ mod runtime {
                     exe_path: current_exe,
                     _lock: Mutex::new(None),
                     backstore_root: Mutex::new(None),
+                    branch_view_root: Mutex::new(None),
                 }),
             })
         }
@@ -6154,6 +6189,34 @@ mod runtime {
         /// Mode Critical Requirements" for the isolation contract).
         pub fn backstore_root(&self) -> Option<PathBuf> {
             self.inner.backstore_root.lock().ok().and_then(|g| g.clone())
+        }
+
+        /// The directory the sandbox binds over the workspace for `branch`:
+        /// the branch's directory on the daemon's branch view when the
+        /// daemon serves a store (`AgentHarborFS-Persistence.md` § The
+        /// interpose transport, item 2; `Local-Sandboxing-on-Linux.md` § 5.1,
+        /// "the AgentHarborFS branch view"), else the path-mirrored upper of
+        /// a scratch session.
+        pub fn exec_root_for_branch(&self, branch: &str) -> Option<PathBuf> {
+            match self.branch_view_root() {
+                Some(view) => Some(view.join("branches").join(branch)),
+                None => self.backstore_root(),
+            }
+        }
+
+        /// See [`Self::exec_root_for_branch`].
+        pub fn branch_view_root(&self) -> Option<PathBuf> {
+            self.inner.branch_view_root.lock().ok().and_then(|g| g.clone())
+        }
+
+        pub fn set_branch_view_root_from_bytes(&self, raw: &[u8]) {
+            if raw.is_empty() {
+                return;
+            }
+            let view = PathBuf::from(String::from_utf8_lossy(raw).into_owned());
+            if let Ok(mut guard) = self.inner.branch_view_root.lock() {
+                *guard = Some(view);
+            }
         }
 
         pub fn set_backstore_root_from_bytes(&self, raw: &[u8]) {

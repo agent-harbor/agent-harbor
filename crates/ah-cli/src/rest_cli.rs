@@ -298,7 +298,7 @@ impl RestTarget {
         Self::from_client(client)
     }
 
-    fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
+    pub(crate) fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
         let client = RestClient::from_url(base_url, auth)
             .with_context(|| format!("invalid REST base URL: {base_url}"))?;
         Self::from_client(client)

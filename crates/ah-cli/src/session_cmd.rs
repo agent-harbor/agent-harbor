@@ -545,6 +545,20 @@ pub struct SessionAttachArgs {
         conflicts_with = "running"
     )]
     pub title: Option<String>,
+    /// How long the first connection to the server keeps being retried
+    /// while it fails transiently — nothing listening yet, a dropped or
+    /// timed-out connection, a `5xx` from a server that is starting —
+    /// before its error is reported (`30s`, `2m`, `500ms`, or seconds; `0`
+    /// tries once). Default: 30s. A refusal (`401`, `403`, `404`) is
+    /// reported at once.
+    #[arg(
+        long = "connect-timeout",
+        value_name = "DURATION",
+        env = "AH_ATTACH_CONNECT_TIMEOUT",
+        hide_env = true,
+        value_parser = crate::session_attach::parse_connect_timeout
+    )]
+    pub connect_timeout: Option<std::time::Duration>,
     /// The multiplexer to place the attachment in (`tmux`, `zellij`,
     /// `screen`, `wezterm`, `kitty`, …); defaults to `terminal-multiplexer`
     /// in the configuration, then to the multiplexer this command runs in.
@@ -1224,7 +1238,21 @@ pub async fn handle_session_command(
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
         SessionCommands::Join(args) => handle_session_join(config, args).await,
-        SessionCommands::Attach(args) => handle_session_attach(config, args).await,
+        SessionCommands::Attach(args) => {
+            let session_id = args.session_id.clone();
+            let result = handle_session_attach(config, args).await;
+            // An attach placed in a multiplexer pane (`--split`, `--running`)
+            // runs where nobody may read its terminal: a GNU screen window
+            // closes the moment the command exits. Say in the log why it
+            // ended, so a pane that vanished can be explained afterwards.
+            if let Err(error) = &result {
+                tracing::error!(
+                    session_id = session_id.as_deref().unwrap_or("-"),
+                    "ah session attach ended: {error:#}"
+                );
+            }
+            result
+        }
         SessionCommands::Snapshots(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -1826,6 +1854,12 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // terminal WebSocket upgrade.
     let mut via_local_daemon = false;
     let mut fleet_client: Option<ah_rest_client::RestClient> = None;
+    // One budget for the whole first connection — the lookup and the
+    // WebSocket upgrade — so `--connect-timeout` bounds what the user waits.
+    let mut first_connect = crate::session_attach::FirstConnectBackoff::new(
+        args.connect_timeout
+            .unwrap_or(crate::session_attach::DEFAULT_FIRST_CONNECT_DEADLINE),
+    );
     let (server, fleet_has_it) = if local_socket.is_some() {
         (
             server.map(|value| resolve_server_origin(config, &value).unwrap_or(value)),
@@ -1836,7 +1870,9 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             Some(value) => {
                 let target = args.rest.client_for_server(value, config)?;
                 let origin = target.base_url().as_str().trim_end_matches('/').to_string();
-                let has_it = session_exists_in_fleet(&target, &session_id, &origin).await?;
+                let has_it =
+                    session_exists_in_fleet(&target, &session_id, &origin, &mut first_connect)
+                        .await?;
                 fleet_client = Some(target.rest_client().clone());
                 (Some(origin), has_it)
             }
@@ -1885,15 +1921,18 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         }
         AttachRoute::Fleet { session_id, server } => {
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
-            let stream = crate::session_attach::connect(crate::session_attach::AttachRequest {
-                server,
-                session_id,
-                read_only: args.read_only,
-                backlog: args.backlog.clone(),
-                cols,
-                rows,
-                client: fleet_client.clone(),
-            })
+            let stream = crate::session_attach::connect_within(
+                crate::session_attach::AttachRequest {
+                    server,
+                    session_id,
+                    read_only: args.read_only,
+                    backlog: args.backlog.clone(),
+                    cols,
+                    rows,
+                    client: fleet_client.clone(),
+                },
+                &mut first_connect,
+            )
             .await?;
             run_attached_terminal(
                 stream,
@@ -1958,26 +1997,82 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
 /// path rather than fail here — the next step produces a message that names
 /// the real problem.
 ///
+/// A failure that may pass by itself (nothing listening yet, a dropped or
+/// timed-out connection, a `5xx` from a server that is starting) is asked
+/// again, with `backoff`'s capped backoff, until its deadline: under load the
+/// first request routinely misses, and answering "no such session" then made
+/// an attach placed in a pane exit at once. Only once the deadline passes is
+/// the server taken to be unreachable.
+///
 /// A server that refuses the credential is different: it was reached, and
 /// "no such session" would send the user looking for the wrong problem. That
-/// fails here, naming how to authenticate (Self-Hosted-Fleet.md §3.5).
+/// fails here, at once, naming how to authenticate (Self-Hosted-Fleet.md
+/// §3.5). Any other answer (a `404` for an unknown session, …) is final too.
 pub(crate) async fn session_exists_in_fleet(
     target: &crate::rest_cli::RestTarget,
     session_id: &str,
     origin: &str,
+    backoff: &mut crate::session_attach::FirstConnectBackoff,
 ) -> Result<bool> {
     use ah_rest_client::RestClientError;
-    match target.rest_client().get_session(session_id).await {
-        Ok(_) => Ok(true),
-        Err(RestClientError::ServerError { status, .. })
-            if status == reqwest::StatusCode::UNAUTHORIZED =>
-        {
-            bail!("{}", unauthorized_message(origin, target.rest_client()))
+    loop {
+        // Bounded: the REST client has no request timeout of its own, and a
+        // server that accepted the connection but never answers must not
+        // hang the attach. Running out of time counts as transient.
+        let answer = tokio::time::timeout(
+            crate::session_attach::CONNECT_ATTEMPT_TIMEOUT,
+            target.rest_client().get_session(session_id),
+        )
+        .await
+        .unwrap_or(Err(RestClientError::Timeout));
+        match answer {
+            Ok(_) => return Ok(true),
+            Err(RestClientError::ServerError { status, .. })
+                if status == reqwest::StatusCode::UNAUTHORIZED =>
+            {
+                bail!("{}", unauthorized_message(origin, target.rest_client()))
+            }
+            // A renewal that could not produce a credential says why itself (it
+            // names `ah login`).
+            Err(RestClientError::Auth(message)) => bail!("{message}"),
+            Err(err) if rest_error_is_transient(&err) => {
+                tracing::debug!(
+                    origin,
+                    session_id,
+                    error = %err,
+                    "the session lookup failed transiently; retrying"
+                );
+                if !backoff.pause().await {
+                    tracing::warn!(
+                        origin,
+                        session_id,
+                        error = %err,
+                        "the server did not answer the session lookup within {}s",
+                        backoff.budget().as_secs_f32()
+                    );
+                    return Ok(false);
+                }
+            }
+            Err(_) => return Ok(false),
         }
-        // A renewal that could not produce a credential says why itself (it
-        // names `ah login`).
-        Err(RestClientError::Auth(message)) => bail!("{message}"),
-        Err(_) => Ok(false),
+    }
+}
+
+/// Whether a REST failure may pass by itself: the server could not be reached
+/// or did not answer in time, or answered `5xx`. A `4xx` is the server's
+/// answer, and a malformed response will not improve by asking again.
+pub(crate) fn rest_error_is_transient(err: &ah_rest_client::RestClientError) -> bool {
+    use ah_rest_client::RestClientError;
+    match err {
+        RestClientError::Http(err) => {
+            err.is_connect()
+                || err.is_timeout()
+                || err.is_request()
+                || err.status().is_some_and(|status| status.is_server_error())
+        }
+        RestClientError::ServerError { status, .. } => status.is_server_error(),
+        RestClientError::Timeout => true,
+        _ => false,
     }
 }
 

@@ -1833,6 +1833,223 @@ mod tests {
         );
     }
 
+    /// SDS7 (`specs/Sensitive-Data-Sources.md` § "Session availability",
+    /// condition 3): once the session row records a data-source read whose
+    /// source allows only `company-a-primary`, the runtime switcher never
+    /// moves the session to `company-a-backup`, although its repository
+    /// policy permits both and the backup is healthy. The proxy reads the
+    /// governing set from the row before deciding, so a far-off limit parks
+    /// the session on its own account and the backup's token never reaches
+    /// the provider.
+    ///
+    /// The negative control is a second session with the same repository
+    /// policy and the same limit but no data-source read: it switches to the
+    /// backup. The session row itself refuses a switch outside the governing
+    /// set whoever asks (`SessionAccountLedger::record_switch`), which is the
+    /// backstop when a read lands between the proxy's refresh and its switch;
+    /// [`crate::rate_limit_wait::is_data_source_policy_refusal`] tells that
+    /// refusal apart from a write failure.
+    ///
+    /// The reader **parks** on its account (a `ParkDormant` wait-out), which
+    /// only the refresh produces: without it the switcher would pick the
+    /// backup, the row would refuse the switch, and the request would fail
+    /// with no park. A third session whose governing set cannot be read (its
+    /// column does not decode) is not switched either: an unread set cannot
+    /// vouch for the backup, so the request fails closed. Nor is a fourth,
+    /// whose set reads but whose row then rejects the switch's write (a
+    /// SQLite trigger stands in for a failing database): the row never checked
+    /// the backup.
+    ///
+    /// Mock justification: the upstream provider is a loopback server (the
+    /// RAR5 fixture) because a real provider cannot be made to answer 429 on
+    /// demand; the proxy, the session registry and the credential registry
+    /// are the production ones.
+    #[tokio::test]
+    async fn test_a_data_source_read_confines_the_runtime_switcher() {
+        use crate::rate_limit_wait::{
+            SessionAccountLedger, is_data_source_policy_refusal, unix_now_ms,
+        };
+        use ah_domain_types::{AccountLineageReason, DataSourceGovernance, RateLimitWaitMode};
+        use ah_local_db::{SessionEventStore, SessionStore, TenantContext};
+        use ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC as CODEC;
+        use rar5::*;
+
+        const READER: &str = "sds7-reader-session";
+        const CONTROL: &str = "sds7-control-session";
+        const UNREADABLE: &str = "sds7-unreadable-session";
+        const UNWRITABLE: &str = "sds7-unwritable-session";
+        let fixture = Fixture::new().await;
+        let log = &fixture.log;
+        let tenant = TenantContext::default();
+        let store = SessionStore::for_database(&fixture.database, &tenant);
+        let events = SessionEventStore::for_database(&fixture.database, tenant.org_id().as_str());
+        let permitted = || Some(vec![PRIMARY.to_string(), BACKUP.to_string()]);
+        for session in [READER, CONTROL, UNREADABLE, UNWRITABLE] {
+            fixture.create_session(session, &[PRIMARY, BACKUP]).await;
+        }
+        let reader_key = fixture.prepare(READER, permitted(), permitted()).await;
+        let control_key = fixture.prepare(CONTROL, permitted(), permitted()).await;
+        let unreadable_key = fixture.prepare(UNREADABLE, permitted(), permitted()).await;
+        let unwritable_key = fixture.prepare(UNWRITABLE, permitted(), permitted()).await;
+
+        // The daemon records the read under the row lock
+        // (`ah_rest_server::data_access`); the source allows only the primary.
+        let governance = DataSourceGovernance {
+            source: "llm-chat-history".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec![format!("claude:{PRIMARY}")]),
+        };
+        assert!(store.record_data_source_read(READER, &governance).await.unwrap());
+
+        let far_limit = |now_s: u64| {
+            limit_429(&[
+                ("5h", "allowed", now_s + 3600),
+                ("7d", "rejected", now_s + 3 * 86_400),
+            ])
+        };
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let response = fixture.turn(&reader_key).await;
+        log.line(format!("reader: status {}", response.status));
+        assert_ne!(response.status, 200, "{}", log.path);
+        assert_eq!(fixture.upstream.take_seen(), vec![PRIMARY], "{}", log.path);
+        let record = store.get(READER).await.unwrap().unwrap();
+        assert_eq!(
+            record.associated_account.as_deref(),
+            Some(PRIMARY),
+            "{}",
+            log.path
+        );
+        assert_eq!(record.governing_data_sources, vec![governance.clone()]);
+        // It parked: the refresh left the switcher no permitted alternate.
+        assert_eq!(response.status, 429, "{}", log.path);
+        assert_eq!(record.status, "paused", "{}", log.path);
+        let wait = ah_local_db::active_rate_limit_wait(&events, CODEC, READER)
+            .await
+            .unwrap()
+            .expect("the reader parks on its own account");
+        assert_eq!(
+            (wait.account.as_str(), wait.mode),
+            (PRIMARY, RateLimitWaitMode::ParkDormant),
+            "{}",
+            log.path
+        );
+
+        // Negative control: the same limit without a read switches.
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let response = fixture.turn(&control_key).await;
+        log.line(format!("control: status {}", response.status));
+        assert_eq!(response.status, 200, "{}", log.path);
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY, BACKUP],
+            "{}",
+            log.path
+        );
+        assert_eq!(
+            store.get(CONTROL).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(BACKUP)
+        );
+
+        // A governing set that cannot be read: the proxy cannot check the
+        // backup against it, so it does not switch (before SDS7's fail-closed
+        // rule it switched and served the turn from the backup).
+        sqlx::query("UPDATE sessions SET governing_data_sources = ? WHERE id = ?")
+            .bind("not a governing set")
+            .bind(UNREADABLE)
+            .execute(fixture.database.pool())
+            .await
+            .expect("corrupt the column");
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let refused = fixture.try_turn(&unreadable_key).await;
+        log.line(format!("unreadable: {refused:?}"));
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::error::Error::CredentialsExhausted { message, .. })
+                    if message.contains("governing set could not be read")
+            ),
+            "{refused:?} ({})",
+            log.path
+        );
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY],
+            "the backup's token never reaches the provider ({})",
+            log.path
+        );
+        let bound: String =
+            sqlx::query_scalar("SELECT associated_account FROM sessions WHERE id = ?")
+                .bind(UNREADABLE)
+                .fetch_one(fixture.database.pool())
+                .await
+                .expect("the row");
+        assert_eq!(bound, PRIMARY, "{}", log.path);
+
+        // A switch the row cannot record: the set reads, the write fails.
+        sqlx::query(&format!(
+            "CREATE TRIGGER sds7_unwritable BEFORE UPDATE OF associated_account ON sessions \
+             WHEN OLD.id = '{UNWRITABLE}' BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END"
+        ))
+        .execute(fixture.database.pool())
+        .await
+        .expect("install the failing-write trigger");
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let refused = fixture.try_turn(&unwritable_key).await;
+        log.line(format!("unwritable: {refused:?}"));
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::error::Error::CredentialsExhausted { message, .. })
+                    if message.contains("could not be recorded")
+            ),
+            "{refused:?} ({})",
+            log.path
+        );
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY],
+            "the backup's token never reaches the provider ({})",
+            log.path
+        );
+        assert_eq!(
+            store.get(UNWRITABLE).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(PRIMARY),
+            "{}",
+            log.path
+        );
+
+        // The row's own refusal, whoever asks, and how the proxy tells it apart.
+        let ledger = SessionAccountLedger::with_database(
+            fixture.database.clone(),
+            tenant.clone(),
+            READER.into(),
+        );
+        let refused = ledger
+            .record_switch(
+                BACKUP,
+                Some("anthropic"),
+                AccountLineageReason::RateLimit,
+                unix_now_ms(),
+            )
+            .await
+            .expect_err("the governing set refuses the backup");
+        assert!(is_data_source_policy_refusal(&refused), "{refused:#}");
+        let unknown = SessionAccountLedger::with_database(
+            fixture.database.clone(),
+            tenant,
+            "no-such-session".into(),
+        )
+        .record_switch(BACKUP, None, AccountLineageReason::RateLimit, unix_now_ms())
+        .await
+        .expect_err("an unknown session");
+        assert!(!is_data_source_policy_refusal(&unknown), "{unknown:#}");
+        assert_eq!(
+            store.get(READER).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(PRIMARY),
+            "a refused switch changes nothing"
+        );
+    }
+
     /// Fixtures of the RAR5 runtime-switcher test: a real SQLite session
     /// registry, a real credential registry and a loopback upstream.
     mod rar5 {
@@ -2175,6 +2392,7 @@ mod tests {
                             permitted_accounts: binding_permits,
                             preferred_accounts: Vec::new(),
                             device_id: None,
+                            governing_data_sources: Vec::new(),
                         }),
                     )
                     .await
@@ -2184,6 +2402,11 @@ mod tests {
 
             /// One agent turn through the proxy.
             pub async fn turn(&self, api_key: &str) -> ProxyResponse {
+                self.try_turn(api_key).await.unwrap()
+            }
+
+            /// One agent turn through the proxy, for a turn that may fail.
+            pub async fn try_turn(&self, api_key: &str) -> crate::error::Result<ProxyResponse> {
                 self.proxy
                     .proxy_request(ProxyRequest {
                         client_format: ApiFormat::Anthropic,
@@ -2201,7 +2424,6 @@ mod tests {
                         streaming: false,
                     })
                     .await
-                    .unwrap()
             }
 
             /// The alternates the session currently has loaded.

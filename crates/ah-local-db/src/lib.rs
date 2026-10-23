@@ -109,6 +109,12 @@ pub enum Error {
     /// write changed nothing; callers map it to a conflict, not a failure.
     #[error("Conflict: {0}")]
     Conflict(String),
+
+    /// SDS7: the session's data-source governing set refuses the write (a
+    /// data-source read or an account binding outside a source's allowed
+    /// set; `disjoint-data-source-policy`). Nothing was written.
+    #[error("{0}")]
+    DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
 }
 
 impl Error {
@@ -890,6 +896,7 @@ mod integration_tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();
 

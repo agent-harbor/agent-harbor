@@ -784,6 +784,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            governing_data_sources: Vec::new(),
         })
         .await
         .expect("insert hosted session on Postgres");

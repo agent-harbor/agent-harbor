@@ -113,6 +113,16 @@ fn sandbox_command_child() {
             carried_host_paths: Vec::new(),
         }
     });
+    // SDS7: directory data sources, as `ah agent start` passes them
+    // (`ah_cli::agent::data_source_grant::DirectoryExposure`), colon-separated.
+    let paths_of = |key: &str| -> Vec<PathBuf> {
+        std::env::var(key)
+            .ok()
+            .map(|list| list.split(':').filter(|p| !p.is_empty()).map(PathBuf::from).collect())
+            .unwrap_or_default()
+    };
+    let data_source_hidden = paths_of("AH_TEST_DATA_SOURCE_HIDDEN");
+    let data_source_read_only = paths_of("AH_TEST_DATA_SOURCE_READ_ONLY");
     let mut sandbox = create_sandbox(SandboxArgs {
         allow_network: false,
         allow_containers: false,
@@ -127,6 +137,8 @@ fn sandbox_command_child() {
         static_mode: std::env::var("AH_TEST_STATIC").unwrap() == "1",
         blacklist: &[],
         ipc_endpoint_dirs: &[],
+        data_source_hidden: &data_source_hidden,
+        data_source_read_only: &data_source_read_only,
     })
     .unwrap()
     .with_process_config(ProcessConfig {
@@ -1156,4 +1168,97 @@ fn w6h_saved_branch_survives_source_changes() {
 fn daemon_socket() -> String {
     std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
         .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into())
+}
+
+/// SDS7 (`specs/Sensitive-Data-Sources.md` § "Directory sources"): in the
+/// real Linux sandbox, in both postures, a directory data source the session
+/// is not granted is hidden (its file cannot be read or listed), and a
+/// granted one is visible at its own path and read-only, even when it lies
+/// inside the writable workspace. The same run without the exposure is the
+/// negative control: both directories are then readable and the workspace
+/// one writable, so the hiding and the seal are the exposure's doing.
+///
+/// No mock: the fixtures are real directories, the sandbox is
+/// `ah_cli::sandbox::create_sandbox` in user and mount namespaces.
+#[test]
+fn sds7_directory_sources_are_hidden_unless_granted_and_then_read_only() {
+    for static_mode in [false, true] {
+        let fixture =
+            tempfile::Builder::new().prefix("sds7-dir-").tempdir_in(fixture_dir()).unwrap();
+        let (mut log, log_path) = test_log("sds7-directory-sources");
+        let ws = fixture.path().join("ws");
+        init_repository(&ws, &mut log);
+        let finance = fixture.path().join("finance-fixture");
+        fs::create_dir_all(&finance).unwrap();
+        fs::write(finance.join("ledger.txt"), "invented ledger line\n").unwrap();
+        // A granted directory inside the writable workspace.
+        let notes = ws.join("notes-fixture");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("note.txt"), "invented note\n").unwrap();
+        let script = format!(
+            "if cat '{0}/ledger.txt' >/dev/null 2>&1; then echo 'hidden-readable'; else echo 'hidden-unreadable'; fi; \
+             if [ -n \"$(ls -A '{0}' 2>/dev/null)\" ]; then echo 'hidden-listed'; else echo 'hidden-empty'; fi; \
+             if cat '{1}/note.txt' >/dev/null 2>&1; then echo 'granted-readable'; else echo 'granted-unreadable'; fi; \
+             {2}",
+            finance.display(),
+            notes.display(),
+            probe(&notes.join("new-note.txt")),
+        );
+        let static_flag = if static_mode { "1" } else { "0" };
+        let hidden = finance.display().to_string();
+        let read_only = notes.display().to_string();
+        let mut runs = Vec::new();
+        for exposed in [true, false] {
+            let mut env = vec![
+                ("AH_TEST_BINDS", "live:none"),
+                ("AH_TEST_STATIC", static_flag),
+                ("AH_TEST_SCRIPT", script.as_str()),
+            ];
+            if exposed {
+                env.push(("AH_TEST_DATA_SOURCE_HIDDEN", hidden.as_str()));
+                env.push(("AH_TEST_DATA_SOURCE_READ_ONLY", read_only.as_str()));
+            }
+            let output = run_sandboxed(&ws, &env);
+            writeln!(log, "static={static_mode} exposed={exposed}: {output:?}").unwrap();
+            assert!(
+                output.status.success(),
+                "sandbox run: {}",
+                log_path.display()
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            runs.push(child_lines(&stdout).map(str::to_owned).collect::<Vec<_>>());
+        }
+        let written = format!("written {}", notes.join("new-note.txt").display());
+        let sealed = format!("sealed {}", notes.join("new-note.txt").display());
+        let exposed = &runs[0];
+        for expected in [
+            "hidden-unreadable",
+            "hidden-empty",
+            "granted-readable",
+            sealed.as_str(),
+        ] {
+            assert!(
+                exposed.iter().any(|line| line == expected),
+                "static={static_mode}: missing {expected:?} in {exposed:?} ({})",
+                log_path.display()
+            );
+        }
+        let control = &runs[1];
+        for expected in [
+            "hidden-readable",
+            "hidden-listed",
+            "granted-readable",
+            written.as_str(),
+        ] {
+            assert!(
+                control.iter().any(|line| line == expected),
+                "static={static_mode}: the control lacks {expected:?} in {control:?} ({})",
+                log_path.display()
+            );
+        }
+        assert!(
+            finance.join("ledger.txt").exists(),
+            "the host file is untouched"
+        );
+    }
 }

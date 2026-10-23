@@ -255,6 +255,7 @@ mod schema {
         pub workspace_template: Option<String>,
         pub capabilities: Option<Vec<String>>,
         pub credential_refs: Option<Vec<String>>,
+        pub data_sources: Option<Vec<String>>,
         pub tools: Option<ProfileTools>,
         pub network: Option<ProfileNetwork>,
         pub allow_lower_tier_sandbox: Option<bool>,
@@ -504,17 +505,64 @@ mod schema {
         pub bytes_per_hour: Option<ByteCount>,
     }
 
-    /// Minimal data-source access section for schema generation
+    /// Whether a session may be granted a data source
+    /// (mirrors `ah_config_types::data_sources::AgentAccess`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum AgentAccess {
+        Never,
+        Granted,
+    }
+
+    /// Minimal data-source section for schema generation
     /// (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
     #[serde(rename_all = "kebab-case", deny_unknown_fields)]
     pub struct DataSourceAccess {
-        /// `open` (default), `step-up` or `locked`.
+        /// `never` (default) or `granted`: whether a session may be granted the
+        /// source.
+        pub agent_access: Option<AgentAccess>,
+        /// The LLM providers the source's content may reach (`anthropic`,
+        /// `custom:<id>`, …). Absent: unrestricted.
+        pub allowed_providers: Option<Vec<String>>,
+        /// The LLM accounts the source's content may reach (`personal`,
+        /// `claude:personal`, `custom:<id>`). Absent: unrestricted.
+        pub allowed_accounts: Option<Vec<String>>,
+        /// `open` (default), `step-up` or `locked`. Not for directories.
         pub human_access: Option<HumanAccess>,
-        /// Mask secrets in content responses (default `true`).
+        /// Mask secrets in content responses (default `true`). Not for
+        /// directories.
         pub masking: Option<bool>,
-        /// The per-principal read budget.
+        /// The per-principal read budget. Not for directories.
         pub read_budget: Option<ReadBudget>,
+        /// A directory source's path (`~` is the home directory). Directories
+        /// only, and only from the user's own layers.
+        pub path: Option<String>,
+        /// Whether a granted directory may be exposed read-write (default
+        /// `false`). Directories only.
+        pub writable: Option<bool>,
+    }
+
+    /// The protocol a custom LLM provider speaks
+    /// (mirrors `ah_config_types::custom_llm_providers::CustomLlmProviderApi`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum CustomLlmProviderApi {
+        OpenaiCompatible,
+        AnthropicCompatible,
+    }
+
+    /// Minimal custom LLM provider section for schema generation
+    /// (mirrors `ah_config_types::custom_llm_providers::CustomLlmProviderConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct CustomLlmProvider {
+        /// The LLM API's base URL (`http://` or `https://`, no credentials, query
+        /// or fragment).
+        #[schemars(regex(pattern = r"^https?://[^/?#@\s]+(/[^?#\s]*)?$"))]
+        pub base_url: String,
+        /// The protocol it speaks.
+        pub api: CustomLlmProviderApi,
     }
 
     /// Minimal step-up section for schema generation
@@ -593,6 +641,8 @@ mod schema {
         pub history: Option<History>,
         #[serde(rename = "data-sources")]
         pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
+        #[serde(rename = "llm-providers")]
+        pub llm_providers: Option<std::collections::BTreeMap<String, CustomLlmProvider>>,
         #[serde(rename = "step-up")]
         pub step_up: Option<StepUp>,
         #[serde(rename = "llm-proxy")]
