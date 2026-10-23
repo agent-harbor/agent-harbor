@@ -2704,6 +2704,260 @@ fn class10_records_not_converted_by_design_are_ignored_by_reason() {
     );
 }
 
+/// FSA2m residuals of the m4 audit (2026-10-23), as synthetic shapes:
+/// - Claude Code 2.1.198–2.1.280 artifact-panel records (`frame-link`,
+///   `artifact-autoreact-ledger`, `artifact-comment-monitor`) and the
+///   `plan_mode`, `plan_mode_exit`, `plan_file_reference` and `diagnostics`
+///   attachments were `unknown` without a reason;
+/// - a Claude Code sub-agent tool result whose call record (named by
+///   `sourceToolAssistantUUID`) is in no file was an `orphan-tool-result`;
+/// - a Qwen Code 0.10.5 `system/ui_telemetry` record, the session's last,
+///   was `no-event` with `position=after-last-read`.
+///
+/// Each is now accounted for: the records are `ignored` under their reason,
+/// and the result is kept with its call's provenance and counted as
+/// `result-call-outside-file`, apart from the orphans. Nothing of the
+/// content reaches the report.
+#[test]
+fn fsa2m_residual_claude_and_qwen_records_are_accounted_for() {
+    let mut log = FailureLog::new("session_file_audit", "fsa2m_residuals");
+    let mut fixture = Fixture::new();
+    let session = "0b0e2f8e-1111-4111-8111-0000000000f1";
+    let attachment = |uuid: &str, body: Value| {
+        json!({"type": "attachment", "attachment": body, "uuid": uuid, "parentUuid": "c4",
+               "isSidechain": false, "sessionId": session, "version": "2.1.220",
+               "timestamp": "2026-10-01T00:00:05.000Z"})
+        .to_string()
+    };
+    fixture.add_claude(
+        &format!(".claude/projects/-work-proj/{session}.jsonl"),
+        "/work/proj",
+        &[
+            attachment(
+                "p1",
+                json!({"type": "plan_mode", "reminderType": "full", "isSubAgent": false,
+                       "planFilePath": format!("/plans/{SECRET}.md"), "planExists": false}),
+            ),
+            attachment(
+                "p2",
+                json!({"type": "plan_mode_exit", "planFilePath": format!("/plans/{SECRET}.md"),
+                       "planExists": true}),
+            ),
+            attachment(
+                "p3",
+                json!({"type": "plan_file_reference", "planFilePath": format!("/plans/{SECRET}.md"),
+                       "planContent": SECRET}),
+            ),
+            attachment(
+                "p4",
+                json!({"type": "diagnostics", "isNew": true, "files": [{"uri": SECRET,
+                       "diagnostics": [{"message": SECRET, "severity": "Warning", "code": "c",
+                                        "source": "lsp", "range": {}}]}]}),
+            ),
+            json!({"type": "frame-link", "artifactCount": 1, "frameUrl": format!("https://example.invalid/{SECRET}"),
+                   "path": SECRET, "title": SECRET, "sessionId": session,
+                   "timestamp": "2026-10-01T00:00:06.000Z"})
+            .to_string(),
+            json!({"type": "artifact-autoreact-ledger", "v": 1, "accountUuid": SECRET, "artifacts": {},
+                   "sessionId": session})
+            .to_string(),
+            json!({"type": "artifact-comment-monitor", "v": 1, "artifacts": {}, "sessionId": session})
+                .to_string(),
+        ],
+    );
+    let subagent = |uuid: &str, parent: Option<&str>, kind: &str, message: Value, extra: Value| {
+        let mut record = json!({"parentUuid": parent, "isSidechain": true, "agentId": "a1",
+                                "userType": "external", "cwd": "/work/proj", "sessionId": session,
+                                "version": "2.1.220", "type": kind, "message": message, "uuid": uuid,
+                                "timestamp": "2026-10-01T00:00:07.000Z"});
+        if let (Some(record), Some(extra)) = (record.as_object_mut(), extra.as_object()) {
+            record.extend(extra.clone());
+        }
+        record
+    };
+    fixture.write(
+        "claude-code",
+        &format!(".claude/projects/-work-proj/{session}/subagents/agent-a1.jsonl"),
+        &jsonl(&[
+            subagent(
+                "s1",
+                None,
+                "user",
+                json!({"role": "user", "content": format!("check {SECRET}")}),
+                json!({}),
+            ),
+            subagent(
+                "s2",
+                Some("s-retracted"),
+                "user",
+                json!({"role": "user", "content": [{"type": "tool_result",
+                       "tool_use_id": "toolu_retracted", "content": SECRET, "is_error": true}]}),
+                json!({"sourceToolAssistantUUID": "s-retracted", "toolUseResult": SECRET}),
+            ),
+            subagent(
+                "s3",
+                Some("s2"),
+                "assistant",
+                json!({"role": "assistant", "content": [{"type": "text", "text": SECRET}]}),
+                json!({}),
+            ),
+        ]),
+    );
+    let qwen = "0b0e2f8e-4444-4444-8444-0000000000f4";
+    let qwen_record = |uuid: &str, parent: Option<&str>, kind: &str, extra: Value| {
+        let mut record = json!({"uuid": uuid, "parentUuid": parent, "sessionId": qwen,
+                                "timestamp": "2026-10-01T00:00:01Z", "type": kind,
+                                "cwd": "/work/proj", "version": "0.10.5"});
+        if let (Some(record), Some(extra)) = (record.as_object_mut(), extra.as_object()) {
+            record.extend(extra.clone());
+        }
+        record
+    };
+    fixture.write(
+        "qwen",
+        &format!(".qwen/projects/-work-proj/chats/{qwen}.jsonl"),
+        &jsonl(&[
+            qwen_record(
+                "q1",
+                None,
+                "user",
+                json!({"message": {"role": "user", "parts": [{"text": SECRET}]}}),
+            ),
+            qwen_record(
+                "q2",
+                Some("q1"),
+                "system",
+                json!({"subtype": "attribution_snapshot", "systemPayload": {"snapshot": {
+                       "version": 1, "fileStates": {}, "promptCount": 1,
+                       "promptCountAtLastCommit": 0}}}),
+            ),
+            qwen_record(
+                "q3",
+                Some("q2"),
+                "assistant",
+                json!({"message": {"role": "model", "parts": [{"text": SECRET}]}}),
+            ),
+            qwen_record(
+                "q4",
+                Some("q3"),
+                "system",
+                json!({"subtype": "ui_telemetry", "systemPayload": {"uiEvent": {
+                       "event.name": "qwen-code.api_response", "model": "m", "duration_ms": 1,
+                       "input_token_count": 1, "output_token_count": 1, "response_text": SECRET}}}),
+            ),
+        ]),
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(
+        &output,
+        "audit --json of the FSA2m residuals",
+        &fixture.root,
+    );
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let claude = agent_counts(&report, "claude-code");
+    for key in [
+        "unknown_records",
+        "no_event_records",
+        "orphan_tool_results",
+        "sessions_with_unaccounted_records",
+        "ahr_count_mismatches",
+    ] {
+        assert_eq!(claude[key], 0, "claude-code {key}: {report:#}");
+    }
+    assert_eq!(claude["ignored_records"], 7, "{report:#}");
+    assert_eq!(claude["results_with_call_outside_file"], 1, "{report:#}");
+    // The base session's four records, and the sub-agent's prompt and answer.
+    assert_eq!(claude["converted_records"], 6, "{report:#}");
+    let qwen_counts = agent_counts(&report, "qwen");
+    assert_eq!(qwen_counts["no_event_records"], 0, "{report:#}");
+    assert_eq!(qwen_counts["unknown_records"], 0, "{report:#}");
+    assert_eq!(qwen_counts["ignored_records"], 2, "{report:#}");
+    assert_eq!(qwen_counts["converted_records"], 2, "{report:#}");
+    assert_eq!(
+        report["totals"]["results_with_call_outside_file"], 1,
+        "{report:#}"
+    );
+
+    let classes: Vec<(String, String, String)> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .map(|class| {
+            (
+                class["agent"].as_str().unwrap_or_default().to_string(),
+                class["kind"].as_str().unwrap_or_default().to_string(),
+                class["signature"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    let has = |agent: &str, kind: &str, needle: &str| {
+        classes
+            .iter()
+            .any(|(a, k, signature)| a == agent && k == kind && signature.contains(needle))
+    };
+    for (needle, reason) in [
+        ("attachment.type=plan_mode type=attachment", "runtime-state"),
+        (
+            "attachment.type=plan_mode_exit type=attachment",
+            "runtime-state",
+        ),
+        (
+            "attachment.type=plan_file_reference type=attachment",
+            "injected-context",
+        ),
+        (
+            "attachment.type=diagnostics type=attachment",
+            "injected-context",
+        ),
+        ("type=frame-link", "session-metadata"),
+        ("type=artifact-autoreact-ledger", "session-metadata"),
+        ("type=artifact-comment-monitor", "session-metadata"),
+    ] {
+        assert!(
+            has(
+                "claude-code",
+                "ignored",
+                &format!("{needle} reason={reason}")
+            ),
+            "{needle} is ignored as {reason}: {classes:#?}"
+        );
+    }
+    assert!(
+        has(
+            "claude-code",
+            "result-call-outside-file",
+            "type=user parentUuid-chain=broken call=outside-file"
+        ),
+        "{classes:#?}"
+    );
+    assert!(
+        has(
+            "qwen",
+            "ignored",
+            "subtype=ui_telemetry type=system position=after-last-read reason=telemetry"
+        ),
+        "{classes:#?}"
+    );
+    assert!(
+        has(
+            "qwen",
+            "ignored",
+            "subtype=attribution_snapshot type=system reason=file-history"
+        ),
+        "{classes:#?}"
+    );
+
+    let text = fixture.audit_text(&mut log, None);
+    assert_no_content(&text, "audit of the FSA2m residuals", &fixture.root);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("tool results whose call is outside their file: 1"),
+        "the text report counts them apart: {text}"
+    );
+}
+
 /// FSA2m, OpenCode `type=file` (1.0.105, reported `unknown`): a prompt that
 /// mentions a file holds its text part, the `file` part (the attachment) and
 /// the two `synthetic` text parts that carry the file's content. Every part
