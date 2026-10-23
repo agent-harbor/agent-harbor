@@ -124,10 +124,14 @@ _Serves: [RLP-AREQ2](Remote-LLM-Proxy.md#rlp-areq2-on-macos-installing-agent-har
 [RLP-AREQ3](Remote-LLM-Proxy.md#rlp-areq3-no-other-application-can-obtain-a-proxy-ca-private-key),
 [RLP-AREQ4](Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)._
 
-☐ Planned. Today `serve-remote` keeps its CA key in the owner-only file
-`ca-key.pem` of its `--state-dir`, the local proxy writes a per-session CA
-and its key into the launch's output directory, and a macOS launch trusts a
-CA per process only, refusing the agents that ignore that (Q11).
+🚧 In progress: implemented as described below (2026-10-23); the macOS
+tests (a throwaway keychain, never the login keychain) and the installer
+hook have not run on a Mac yet, and the DMG drag-install and Nix paths have
+no installer step (see § Installation hooks). Before this, `serve-remote`
+kept its CA key in the owner-only file `ca-key.pem` of its `--state-dir`,
+the local proxy wrote a per-session CA and its key into the launch's output
+directory, and a macOS launch trusted a CA per process only, refusing the
+agents that ignore that (Q11).
 
 **The CAs.**
 
@@ -227,6 +231,66 @@ It never trusts a CA that lacks the name constraints or whose fingerprint
 differs from the server's report, and it never turns off certificate
 verification.
 
+**Details fixed by the implementation.**
+
+- **Where things are.** The device CA is `ca.pem` and `ca.json` in
+  `$XDG_STATE_HOME/agent-harbor/llm-proxy/device-ca/` (the LLM proxy state
+  directory of [§ Device authentication](#device-authentication)), common
+  name `Agent Harbor Local LLM Proxy CA`, constrained exactly like a remote
+  CA with no public names. The record of the CAs Agent Harbor trusted is
+  `trusted-cas.json` in the same state directory (role, fingerprint,
+  certificate, time; owner-only).
+- **Who may read a key on macOS.** The Keychain item is created with an
+  explicit trusted-application access list (`SecAccessCreate`): the running
+  binary and its sibling (`ah` and `llm-api-proxy`, found next to each other,
+  on `PATH` or through `AH_LLM_API_PROXY_BIN`). The access list is read back
+  for `ah health`; one that lets any application read the key, or that names
+  other binaries (an earlier installation's paths), is a failing check, which
+  the repair fixes by storing the key again (action `restrict-key-access`;
+  macOS may first ask to release the old item).
+- **The local proxy.** `ah` passes `--device-ca-dir` to `raw-tls-mitm-launch`
+  on macOS when the device CA exists. The proxy reads the key with the
+  Keychain's dialogs off (a launch shows no prompt) and signs with the device
+  CA when it loads and permits every routed host; otherwise it warns, names
+  the repair command and uses a per-session CA. On every platform the
+  listener keeps its CA key in memory and writes only `ca.pem` to the
+  launch's output directory.
+- **`serve-remote`.** Always applies the custody above; it has no option
+  to keep the key in a file. The only file fallback is the automatic one of
+  a Linux host without a Secret Service (a warning at every start, reported
+  by `ah health --proxy-state-dir`); macOS never falls back. A rotation with
+  the OS store also removes the replaced CA's `ca-key.pem`, the key of a CA
+  no longer served.
+- **Tests.** A test never touches the login Keychain or the Secret Service
+  of the host it runs on. The custody logic is tested against an in-memory
+  store, the macOS Keychain calls against a throwaway keychain file created
+  for the test, and the trust and repair logic against fakes. A test that
+  runs the `serve-remote` binary sets `AH_TEST_PROXY_CA_KEY_IN_FILE=1`, which
+  keeps the key in `ca-key.pem`; only a debug build reads that variable, so
+  a release build cannot be told to keep a CA key in a file.
+- **Linux builds.** The Secret Service is reached only by a build that links
+  it (`ah`'s `vault-os-keychain` feature, as for the chat-history key); a
+  build without it behaves as a host without a Secret Service.
+- **Launch check.** A remote-mode launch of `agy` on macOS reads the system
+  trust of the verified remote CA (admin, then user trust domain) after the
+  CA is verified and before the agent starts, and fails naming
+  `ah health fix-proxy-trust` unless it is trusted for SSL.
+
+### Installation hooks
+
+"Installing Agent Harbor on macOS" runs, as the installing user,
+`ah health fix-proxy-trust --yes`: every change is explained and made
+without a terminal, administrator rights come from the macOS authorization
+prompt, and the one change `--yes` never makes is deleting a key file (that
+stays the operator's confirmation, RLP-AREQ4). A failure does not fail the
+installation; `ah health` keeps reporting it.
+
+| Installation path                    | Hook                                                                                                                                          |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Homebrew cask (DMG app)              | ✓ `postflight` of `packaging/homebrew/agent-harbor.rb.cask`                                                                                   |
+| Homebrew formula (CLI)               | ⚠ A formula cannot make a privileged change (its `post_install` runs sandboxed), so the formula's `caveats` name `ah health fix-proxy-trust` |
+| DMG drag-install, Nix-built app, Nix | ☐ No installer step exists; until the app's first-launch setup runs the command, `ah health` names it                                         |
+
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
@@ -245,8 +309,9 @@ Resolved open questions of this part. The index of every decision
   be served. A launch still never modifies the trust settings; an agent
   whose CA is not trusted fails with a diagnostic naming
   `ah health fix-proxy-trust`
-  ([§ CA trust and key custody](#-ca-trust-and-key-custody)). ☐ Planned;
-  the Q11 refusal stays until it is implemented.
+  ([§ CA trust and key custody](#-ca-trust-and-key-custody)). 🚧
+  Implemented: the Q11 refusal is lifted, and the launch checks the trust
+  instead (macOS verification pending).
 
 - **CA name constraints after an upgrade.**
 

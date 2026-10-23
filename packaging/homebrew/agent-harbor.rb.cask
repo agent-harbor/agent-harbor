@@ -34,6 +34,17 @@ cask "agent-harbor" do
          target: "ah"
 
   postflight do
+    # RLP-AREQ2/RLP-AREQ3 (specs/Remote-LLM-Proxy-Trust.md § Installation
+    # hooks): as the installing user, create the local LLM proxy's device CA
+    # with its private key in the login Keychain, and trust it (and, on an
+    # enrolled device, the remote proxy's CA) for SSL. Administrator rights come
+    # from the macOS authorization prompt; `--yes` never deletes a key file. A
+    # failure does not fail the installation: `ah health` reports it and names
+    # `ah health fix-proxy-trust`.
+    system_command "#{appdir}/Agent Harbor.app/Contents/Resources/cli/ah-launcher",
+                   args:         ["health", "fix-proxy-trust", "--yes"],
+                   must_succeed: false
+
     ohai "To enable the AgentHarborFS filesystem extension:"
     ohai "  Open System Settings → General → Login Items & Extensions"
     ohai "  Click ⓘ next to \"File System Extensions\" → Enable \"AgentHarborFSKitExtension\""

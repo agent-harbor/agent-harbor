@@ -121,8 +121,11 @@ Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: devcontainer and VM executors
 (☐ to be served by the relay on the host, RLP-AREQ5,
 [§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), the ACP
-client, browser-automation agents and Go-based agents on macOS (Q11; ☐ to be
-served once installation trusts the CA, RLP-AREQ2,
+client and browser-automation agents. A Go-based agent on macOS (agy, Q11 as
+amended by RLP-AREQ2) is launched only when the system trust settings trust
+the verified proxy CA, which installation sets up; otherwise the launch fails
+naming `ah health fix-proxy-trust`, and never changes the trust itself (🚧
+implemented, macOS verification pending,
 [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
 It also refuses a session whose repository LLM policy restricts providers or
 accounts (☐ to be served with the policy enforced on the proxy host,

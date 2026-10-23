@@ -52,7 +52,8 @@
 //!   check, which rules out "refuses everything" and pins the order
 //!   trust class → `--route` → CA generation;
 //! - an **artefact** control (step 4) — a launch that also supplies `--route`
-//!   runs far enough to write exactly one `ca-key.pem`, mode `0600`. Without it
+//!   runs far enough to write exactly one `ca.pem` (and, since RLP-AREQ3, no
+//!   `ca-key.pem`: the CA key stays in the proxy process). Without it
 //!   the zero-entry assertions would be vacuous, because nothing in this file
 //!   would ever have shown the launcher writing to `--out-dir` at all.
 //!
@@ -278,13 +279,13 @@ fn t_a_refused_trust_class_fails_the_launch_before_any_side_effect() {
         .expect("out dir readable")
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n == "ca-key.pem")
+        .filter(|n| n == "ca.pem")
         .collect();
     assert_eq!(
         keys.len(),
         1,
         "a launch that passes the trust-class gate must write exactly one CA \
-         private key, otherwise the zero-artefact assertions above are vacuous; \
+         certificate, otherwise the zero-artefact assertions above are vacuous; \
          found {:?}",
         std::fs::read_dir(dir.path())
             .map(|d| d
@@ -293,20 +294,19 @@ fn t_a_refused_trust_class_fails_the_launch_before_any_side_effect() {
                 .collect::<Vec<_>>())
             .unwrap_or_default()
     );
-    // It is a private key, so its size is non-zero and — on unix — its mode is
-    // owner-only. Both of those are what make leaving one behind on a refused
-    // third-party launch the defect it is.
-    let key = dir.path().join("ca-key.pem");
+    // RLP-AREQ3: the CA private key never reaches a file another process of
+    // the user could read; the listener keeps it in memory.
     assert!(
-        std::fs::metadata(&key).expect("key metadata").len() > 0,
-        "the CA private key must not be empty"
+        std::fs::metadata(dir.path().join("ca.pem"))
+            .expect("certificate metadata")
+            .len()
+            > 0,
+        "the CA certificate must not be empty"
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&key).expect("key metadata").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "the CA private key must be owner-only");
-    }
+    assert!(
+        !dir.path().join("ca-key.pem").exists(),
+        "the launch must not write the CA private key to its output directory"
+    );
 }
 
 // ===========================================================================
@@ -439,7 +439,7 @@ fn t_a_single_uid_launch_is_refused_under_a_third_party_grant() {
         "a non-grant session must not hit the co-location refusal: {stderr2}"
     );
     assert!(
-        dir2.path().join("ca-key.pem").is_file(),
-        "the control must get far enough to write the CA key, or it proves nothing"
+        dir2.path().join("ca.pem").is_file(),
+        "the control must get far enough to write the CA certificate, or it proves nothing"
     );
 }

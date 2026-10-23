@@ -20,8 +20,9 @@
 > incomplete: [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) lists, per agent and launch path, what
 > the proxy serves, and the gaps against the requirement that credential
 > management, account selection and rollover work for every agent `ah`
-> launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). ☐ The
-> requirements RLP-AREQ2 to RLP-AREQ6 of 2026-10-23 are planned. Every
+> launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
+> requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
+> their verification on a Mac; ☐ RLP-AREQ5 and RLP-AREQ6 are planned. Every
 > decision is indexed in [§ Decisions](#decisions).
 
 ## Overview
@@ -89,7 +90,8 @@ on. An agent that is served only through `llm-proxy.direct-agents` or
 
 ### RLP-AREQ2: On macOS, installing Agent Harbor makes the proxy CA trusted
 
-☐ Planned. Design:
+🚧 Implemented; the macOS tests and the installer hook await a run on a Mac,
+and the DMG drag-install and Nix paths have no installer step yet. Design:
 [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody).
 
 On macOS, once Agent Harbor is installed, the agents `ah` launches trust the
@@ -108,7 +110,7 @@ launch never modifies the trust settings.
 
 ### RLP-AREQ3: No other application can obtain a proxy CA private key
 
-☐ Planned. Design:
+🚧 Implemented; the macOS Keychain tests await a run on a Mac. Design:
 [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody).
 
 The private key of every proxy CA Agent Harbor creates (the local proxy's,
@@ -141,7 +143,7 @@ public names.
 
 ### RLP-AREQ4: A privileged repair command, named by `ah health`
 
-☐ Planned. Interface:
+🚧 Implemented; the privileged macOS steps await a run on a Mac. Interface:
 [CLI/repo.md § ah health fix-proxy-trust](CLI/repo.md#ah-health-fix-proxy-trust).
 
 A privileged repair command under `ah health` installs or repairs
@@ -219,7 +221,7 @@ and device-relay interfaces), [Credentials-Management.md § Remote proxy account
   routed provider hosts), and base-URL style for agents configured with a base
   URL (`ANTHROPIC_BASE_URL`). TLS on the listener itself, so device-to-proxy
   traffic is encrypted even on an untrusted network.
-- **CA:** generated on first start, kept on the proxy host (☐ its key in the
+- **CA:** generated on first start, kept on the proxy host (its key in the
   OS secret store, RLP-AREQ3), and rotated on request. The CA is
   **name-constrained** (RFC 5280 §4.2.1.10)
   to the hosts the proxy intercepts (`api.anthropic.com`,
@@ -259,7 +261,7 @@ in the file named.
 | Q8  | The proxy refuses non-provider `CONNECT`; the relay tunnels such targets from the device                                  | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
 | Q9  | The intercepted host set and the CA's name constraints come from one source                                               | [§ The proxy service](#the-proxy-service)                                                        |
 | Q10 | Rotating credentials are refused unless the proxy host holds them                                                         | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
-| Q11 | Go agents on macOS are refused; a launch never modifies the keychain (amended by RLP-AREQ2)                               | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q11 | Go agents on macOS are served once installation trusts the CA; a launch never modifies trust (amended by RLP-AREQ2)       | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
 | Q12 | Remote mode scrubs exported provider credentials; the proxy replaces every account-bound header                           | [Credentials-Management.md](Credentials-Management.md#remote-proxy-accounts)                     |
 | Q13 | Revocation is per device and per token                                                                                    | [Trust § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication)                 |
 | Q14 | A CA rotation takes effect at once; a pin that disagrees with the report fails closed                                     | [Trust § Certificate distribution](Remote-LLM-Proxy-Trust.md#certificate-distribution)           |
@@ -359,3 +361,24 @@ separate network namespaces, decision Q16):
 - agy's Google login is served through the proxy and refreshed there; agy's
   own refresh never reaches Google (Q32,
   [Remote-LLM-Proxy-Google-Logins.md § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
+- CA key custody and trust (RLP-AREQ2-4): a CA state directory with an OS
+  store writes no key file, falls back to `ca-key.pem` only where the store
+  does not exist and the platform allows it, moves a file key into the store
+  and deletes the file only once the store holds the identical key, and a
+  rotation retires the old key everywhere
+  (`crates/llm-api-proxy/src/remote/state.rs`, tests after "Key custody");
+  the device CA keeps its key only in the store and covers the intercepted
+  hosts (`crates/llm-api-proxy/src/device_ca.rs`); a `raw-tls-mitm-launch`
+  writes `ca.pem` and never `ca-key.pem`
+  (`crates/llm-api-proxy/tests/session_trust_launch_gate.rs`). `ah health`
+  reports a missing device CA, an untrusted or mismatched CA, a key in a
+  file, a missing key and a wrong access list, and `fix-proxy-trust`
+  repairs each after confirmation, keeps a file whose deletion was declined,
+  changes nothing in explain mode and never trusts an unconstrained or
+  unverified CA (`crates/ah-cli/src/health/proxy_trust/tests.rs`, fakes on
+  every host); agy on macOS launches only with the CA trusted
+  (`agy_on_macos_requires_the_system_trust_of_the_proxy_ca`). On macOS only,
+  against a throwaway keychain: the access list names exactly the trusted
+  binaries, another binary is refused without a dialog, and a foreign access
+  list is reported (`crates/ah-macos-keychain/src/imp.rs`,
+  `crates/ah-proxy-ca-custody/src/macos.rs`). ☐ Not yet run on a Mac.

@@ -2236,6 +2236,8 @@ editor = "vim"
             starting_points: false,
             fuse_preflight: false,
             caches: false,
+            proxy_state_dir: None,
+            command: None,
         };
 
         let cli = Cli {

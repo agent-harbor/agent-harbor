@@ -968,7 +968,8 @@ DESCRIPTION
 ```text
 ah credentials enroll --request <REQUEST_ID> [--pages <FILE>] [--totp-key-stdin]
                       [--browser <PATH>] [--headless] [--vault-passphrase <P>]
-                      [--server <NAME|URL>] [--slug <SLUG>] [--json]
+                      [--server <NAME|URL>] [--slug <SLUG>]
+                      [--consent-url <URL>] [--probe-url <URL>] [--json]
 
 DESCRIPTION
   Establish the hard credentials a completed Add-account login request asked for
@@ -985,14 +986,23 @@ DESCRIPTION
                  sealed copy. --totp-key-stdin seals a pasted setup key instead (unconfirmed).
   email_channel  Registers the account's login mailbox on --server, as
                  `email-forwarding setup --mode manual` does, and prints the address once.
+  setup_token    (intent `purpose: mint_issued_token`) Runs the CDP consent mint (M20) last, on the
+                 same signed-in profile once the enrollment browser is closed: drives the page at
+                 --consent-url, probes the token at --probe-url, stores it as the shared
+                 LongLivedIssuedToken account `<account>-token` (linked to the profile) and seals it
+                 in the vault. --consent-url (env AH_MINT_CONSENT_URL) is required; no real
+                 provider's page is built in. Prints the organization fingerprint, never the token.
 
   --pages is a JSON page contract with `passkey` {rp_id, origin, url, start?, success,
   failure?, label?, timeout_seconds?} and `totp` {origin, url?, otpauth_uri?, setup_key?,
   code_input, submit, success, failure?, label?, timeout_seconds?} members. --headless is
   accepted only when every page is on a loopback mock. An intent that also asks for a
-  long-lived token mint is refused until M20. The intent is removed only when every
+  long-lived token mint is refused before anything runs without --consent-url. The intent is removed only when every
   requested credential was established; on failure the command exits non-zero and keeps
   the factors still missing for a retry. Never prints a seed, key or code.
+
+  Progress is recorded for the WebUI (`GET /api/v1/login-requests/{id}/enrollment`, factor kinds and
+  states only), so the Credentials page shows each credential become "Set up" as this runs.
 ```
 
 ### ah credentials email-forwarding

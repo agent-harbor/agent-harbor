@@ -750,6 +750,15 @@ The first production integration is in place:
 - `ah claude`, `ah codex`, `ah gemini`, `ah cursor`, `ah opencode`, `ah grok`,
   `ah qwen`, and similar launchers enable monitoring by default and expose
   `--no-monitoring` for the degraded profile.
+- The listener's CA key never leaves the `raw-tls-mitm-launch` process: it
+  writes only `ca.pem` to `--out-dir` for the child's trust environment
+  (RLP-AREQ3). On macOS, `ah` passes `--device-ca-dir` when the local
+  proxy's persistent device CA exists; the listener then signs with it (its
+  key read from the Keychain without a dialog), so agents that verify only
+  against the system trust settings accept it, and falls back to a
+  per-session CA with a warning naming `ah health fix-proxy-trust` when the
+  device CA is unusable or does not permit a routed host
+  ([Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
 - CA injection is agent-specific: Node-oriented clients receive
   `NODE_EXTRA_CA_CERTS`, curl/OpenSSL-oriented clients receive
   `SSL_CERT_FILE`/`CURL_CA_BUNDLE`, and Gemini currently avoids curl/OpenSSL
@@ -842,10 +851,20 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   terminates TLS on a leaf for the `--public-name` values (DNS names or IP
   addresses) before it reads any request, so device-to-proxy traffic and the
   device token are encrypted in transit. It speaks HTTP/1.1.
-- `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`),
-  `ca-key.pem` (`0600`) and `ca.json`
-  (`{sha256, not_after, rotated_at, name_constraints}`). They are generated on
-  the first start and reused afterwards. The CA is name-constrained to the
+- `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`) and
+  `ca.json` (`{sha256, not_after, rotated_at, name_constraints}`). They are
+  generated on the first start and reused afterwards. The CA private key is
+  kept in the OS secret store (RLP-AREQ3,
+  [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)):
+  the login Keychain on macOS, with an access list of `llm-api-proxy` and
+  `ah`; the Secret Service on Linux; under service `agent-harbor.llm-proxy-ca`
+  and the CA fingerprint, and no key file is written. There is no option to
+  choose a key file. A Linux host without a Secret Service falls back to
+  `ca-key.pem` (`0600`) automatically, with a warning at every start, and
+  `ah health --proxy-state-dir` reports it; macOS never falls back. A
+  `ca-key.pem` left by an earlier version
+  keeps working, with a warning naming `ah health fix-proxy-trust`, the only
+  thing that moves it. The CA is name-constrained to the
   intercepted provider hosts plus the public names. A start refuses a state
   directory that is incomplete, that is writable by group or others or owned
   by another user, whose key is a symlink, owned by another user or
@@ -855,7 +874,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   permit every public name.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
-  (`ca.json` last). `rotated_at` strictly increases. A running `serve-remote`
+  (`ca.json` last). With the OS store the new key is stored (and read back)
+  before the certificate is written; afterwards the replaced CA's store item
+  and any `ca-key.pem` are removed. `rotated_at` strictly increases. A running `serve-remote`
   on that directory notices the changed `ca.json` on its next connection, or
   within `--ca-watch-interval` seconds (default 5; 0: connections only),
   re-checks the directory, and serves the new CA from then on.
