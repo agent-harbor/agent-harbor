@@ -933,6 +933,16 @@ impl AccountLimitsScheduler {
         Ok(())
     }
 
+    /// When one of `host`'s calls of this minute frees up, when none is free
+    /// at `now_ms`, without taking one ([`Self::take_host_slot`] takes it).
+    fn host_slot_free_at(&self, host: &str, now_ms: i64) -> Option<i64> {
+        let memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        let calls = memory.host_calls.get(host)?;
+        let mut recent = calls.iter().filter(|at| **at > now_ms - MINUTE_MS);
+        let oldest = recent.next().copied()?;
+        (1 + recent.count() >= HOST_CALLS_PER_MINUTE).then_some(oldest + MINUTE_MS)
+    }
+
     /// Run `collector` for `account` (rule 5 and the host cap first) and
     /// record the result. `manual` (an operator's refresh) skips rule 5: the
     /// operator asked for the provider's own reading, and a manual refresh is
@@ -1265,7 +1275,13 @@ impl AccountLimitsScheduler {
                 Standing::Stopped(outcome) => refusal = RefreshRefusal::Stopped { outcome },
                 Standing::BackingOff(until_ms) => refusal = RefreshRefusal::Backoff { until_ms },
                 Standing::Due | Standing::NotDue | Standing::CannotServe => {
-                    usable.push((collector, state));
+                    // The per-host cap, looked at without taking a slot, so
+                    // that a POST storm is refused with `409 host_cap` before
+                    // anything runs; `run_collector` still takes the slot.
+                    match self.host_slot_free_at(&collector.host(&account.account), now_ms) {
+                        Some(retry_at_ms) => refusal = RefreshRefusal::HostCap { retry_at_ms },
+                        None => usable.push((collector, state)),
+                    }
                 }
             }
         }
@@ -1277,8 +1293,9 @@ impl AccountLimitsScheduler {
 
     /// Decide, without calling anything, whether `account_id` can be
     /// refreshed now: whether or not `refresh-enabled` is on and whatever the
-    /// due time, but not during `backoff_until`, a signed-out stop, or for an
-    /// account no collector supports. `collectors`, when given, restricts the
+    /// due time, but not during `backoff_until`, a signed-out stop, while the
+    /// per-host cap of this minute is spent, or for an account no collector
+    /// supports. `collectors`, when given, restricts the
     /// refresh to those collector ids. The REST handler answers `409` on a
     /// refusal and `202` otherwise, before any provider call.
     pub async fn prepare_refresh(

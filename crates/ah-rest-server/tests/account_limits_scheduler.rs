@@ -1338,3 +1338,222 @@ async fn test_scheduler_keeps_an_inference_credential_on_a_usage_403() {
     );
     provider.abort();
 }
+
+/// The `refresh_finished` event of `refresh_id` for `account_id` on `events`
+/// (bounded wait).
+async fn manual_refresh_finished(
+    events: &mut tokio::sync::broadcast::Receiver<
+        ah_rest_server::account_limits::manual::RefreshEvent,
+    >,
+    refresh_id: &str,
+) -> ah_rest_api_contract::AccountLimitsRefreshFinished {
+    use ah_rest_server::account_limits::manual::RefreshEvent;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await.expect("the refresh event channel") {
+                RefreshEvent::Finished(finished) if finished.refresh_id == refresh_id => {
+                    return finished;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("refresh_finished within 30 s")
+}
+
+/// A looping client cannot hammer the provider through the manual-refresh
+/// POSTs (`ManualRefresh`, which both REST routes drive). With the clock
+/// held still and unattended refresh off, 20 POSTs for one account, each
+/// awaited to its `refresh_finished`, make exactly `HOST_CALLS_PER_MINUTE`
+/// calls; the rest are refused before anything runs with `host_cap` and the
+/// time a slot frees up. The all-accounts route is refused the same way.
+/// Once the provider throttles, every POST during the backoff is refused
+/// `backoff` and calls nothing.
+#[tokio::test]
+async fn test_manual_refresh_post_storm_respects_the_host_cap_and_backoff() {
+    use ah_rest_server::account_limits::manual::{ManualRefresh, RefreshError};
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = Arc::new(harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+
+    let mut accepted = 0;
+    let mut host_capped = 0;
+    for _ in 0..20 {
+        match manual.refresh_account("claude:work-a", Default::default()).await {
+            Ok(started) => {
+                accepted += 1;
+                let finished = manual_refresh_finished(&mut events, &started.refresh_id).await;
+                assert_eq!(finished.outcome, "ok", "{finished:?}");
+            }
+            Err(RefreshError::Refused(refused)) => {
+                host_capped += 1;
+                assert_eq!(refused.reason, "host_cap", "{refused:?}");
+                let until_ms = refused.until_ms.expect("when a slot frees up");
+                assert!(
+                    (NOW..=NOW + MINUTE).contains(&(until_ms - MINUTE)),
+                    "{until_ms}"
+                );
+            }
+            Err(other) => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        collector.calls(),
+        ah_account_limits::schedule::HOST_CALLS_PER_MINUTE,
+        "the per-host cap holds against a POST storm"
+    );
+    assert_eq!(accepted, ah_account_limits::schedule::HOST_CALLS_PER_MINUTE);
+    assert_eq!(
+        host_capped,
+        20 - ah_account_limits::schedule::HOST_CALLS_PER_MINUTE
+    );
+    let all = manual.refresh_all(Default::default()).await.expect("always 202");
+    assert!(all.accounts.is_empty(), "{all:?}");
+    assert_eq!(all.skipped.len(), 1, "{all:?}");
+    assert_eq!(all.skipped[0].reason, "host_cap");
+
+    // A minute later the provider throttles for ten minutes.
+    harness.advance(MINUTE + 1);
+    collector.answer(
+        "claude:work-a",
+        vec![Answer::Error(CollectError::Throttled {
+            retry_after: Some(Duration::from_secs(600)),
+        })],
+    );
+    let started = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("a slot is free again");
+    let finished = manual_refresh_finished(&mut events, &started.refresh_id).await;
+    assert_eq!(finished.outcome, "throttled", "{finished:?}");
+    let calls = collector.calls();
+    for _ in 0..20 {
+        match manual.refresh_account("claude:work-a", Default::default()).await {
+            Err(RefreshError::Refused(refused)) => assert_eq!(refused.reason, "backoff"),
+            other => panic!("refused during the backoff, got {other:?}"),
+        }
+    }
+    assert_eq!(collector.calls(), calls, "no call during the backoff");
+}
+
+/// A collector whose calls wait until the test opens its gate.
+struct GatedCollector {
+    gate: tokio::sync::Semaphore,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl AccountLimitCollector for GatedCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId("fixture.gated")
+    }
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+    fn supports(&self, _account: &AccountRef) -> bool {
+        true
+    }
+    fn host(&self, _account: &AccountRef) -> String {
+        "gated.example.com".to_string()
+    }
+    fn expected_windows(&self, _account: &AccountRef) -> Vec<(WindowKind, String)> {
+        Vec::new()
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _permit = self.gate.acquire().await.expect("the gate");
+        Ok(CollectedLimits {
+            windows: vec![observation(
+                &account.account_id,
+                WindowKind::Rolling5h,
+                20.0,
+                LimitSource::ProviderApi,
+                ctx.now_ms,
+            )],
+            facts: None,
+            retry_after: None,
+        })
+    }
+}
+
+/// POSTs for an account whose refresh is still running, concurrent or
+/// sequential, answer that refresh's id and make no second call; the
+/// all-accounts route lists the account as `in_progress`. Once it finishes,
+/// a new POST starts a new refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_manual_refresh_dedupes_posts_for_a_running_refresh() {
+    use ah_rest_server::account_limits::manual::ManualRefresh;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(GatedCollector {
+        gate: tokio::sync::Semaphore::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let scheduler = Arc::new(harness.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+
+    let (first, second) = tokio::join!(
+        manual.refresh_account("claude:work-a", Default::default()),
+        manual.refresh_account("claude:work-a", Default::default()),
+    );
+    let first = first.expect("accepted");
+    let second = second.expect("accepted");
+    assert_eq!(first.refresh_id, second.refresh_id, "one refresh");
+    eventually("the call to start", || {
+        collector.calls.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let third = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("accepted");
+    assert_eq!(third.refresh_id, first.refresh_id, "still the running one");
+    let all = manual.refresh_all(Default::default()).await.expect("always 202");
+    assert!(all.accounts.is_empty(), "{all:?}");
+    assert_eq!(all.skipped[0].reason, "in_progress", "{all:?}");
+
+    collector.gate.add_permits(1);
+    let finished = manual_refresh_finished(&mut events, &first.refresh_id).await;
+    assert_eq!(finished.outcome, "ok", "{finished:?}");
+    assert_eq!(
+        collector.calls.load(Ordering::SeqCst),
+        1,
+        "one call for three POSTs"
+    );
+
+    collector.gate.add_permits(1);
+    let next = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("accepted");
+    assert_ne!(
+        next.refresh_id, first.refresh_id,
+        "a new refresh once it ended"
+    );
+    manual_refresh_finished(&mut events, &next.refresh_id).await;
+    assert_eq!(collector.calls.load(Ordering::SeqCst), 2);
+}

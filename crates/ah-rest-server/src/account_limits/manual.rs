@@ -154,16 +154,17 @@ impl ManualRefresh {
             .cloned()
     }
 
-    /// Mark `account_id` as refreshed by `refresh_id`; false when another
-    /// refresh already runs for it.
-    fn claim(&self, account_id: &str, refresh_id: &str) -> bool {
+    /// Mark `account_id` as refreshed by `refresh_id`, in one step under the
+    /// lock; when another refresh already runs for it, leave the mark alone
+    /// and return that refresh's id.
+    fn claim(&self, account_id: &str, refresh_id: &str) -> Option<String> {
         let mut in_flight =
             self.inner.in_flight.lock().unwrap_or_else(|poison| poison.into_inner());
-        if in_flight.contains_key(account_id) {
-            return false;
+        if let Some(holder) = in_flight.get(account_id) {
+            return Some(holder.clone());
         }
         in_flight.insert(account_id.to_string(), refresh_id.to_string());
-        true
+        None
     }
 
     /// Clear `account_id`'s in-flight mark if `refresh_id` holds it (a newer
@@ -196,15 +197,14 @@ impl ManualRefresh {
             Err(refusal) => return Err(RefreshError::Refused(refused_body(&refusal))),
         };
         let refresh_id = uuid::Uuid::new_v4().to_string();
-        if !self.claim(account_id, &refresh_id) {
-            // Another POST won the race since the check above.
-            if let Some(refresh_id) = self.running(account_id) {
-                return Ok(AccountLimitsRefreshAccepted {
-                    refresh_id,
-                    accounts: vec![account_id.to_string()],
-                    skipped: Vec::new(),
-                });
-            }
+        if let Some(refresh_id) = self.claim(account_id, &refresh_id) {
+            // Another POST won the race since the check above: answer its
+            // refresh rather than start a second call.
+            return Ok(AccountLimitsRefreshAccepted {
+                refresh_id,
+                accounts: vec![account_id.to_string()],
+                skipped: Vec::new(),
+            });
         }
         self.spawn_run(scheduler, refresh_id.clone(), vec![prepared]);
         Ok(AccountLimitsRefreshAccepted {
@@ -239,7 +239,7 @@ impl ManualRefresh {
                 continue;
             }
             match scheduler.prepare_refresh(&account_id, request.collectors.clone()).await {
-                Ok(prepared) if self.claim(&account_id, &refresh_id) => {
+                Ok(prepared) if self.claim(&account_id, &refresh_id).is_none() => {
                     accounts.push(account_id);
                     prepared_accounts.push(prepared);
                 }
