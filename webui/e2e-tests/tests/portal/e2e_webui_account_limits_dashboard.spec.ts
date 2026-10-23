@@ -5,7 +5,11 @@
 
 /**
  * Account-Limits-Dashboard AL5 — the `/portal/account-limits` page end to end,
- * and AL7 — the Credentials page's limits summary and its link to the card.
+ * AL7 — the Credentials page's limits summary and its link to the card, and
+ * AL11b — the Refresh buttons, over the daemon's real refresh scheduler and
+ * routes, which the seed's `refresh` script installs in the mock with one
+ * scripted collector standing in for the provider's usage API (no test may
+ * call a real provider).
  *
  * The page runs in a real browser against the SSR dev server, whose
  * `/api/v1` proxy forwards to the mock REST server. Nothing on the account
@@ -37,6 +41,7 @@ import { test, expect, type Page } from '@playwright/test';
 import {
   resetAccountLimits,
   seedAccountLimits,
+  SCRIPTED_COLLECTOR_ID,
   signInWebUi,
   type WindowSeed,
 } from '../../test-helpers/account-limits';
@@ -385,5 +390,149 @@ test.describe('Account limits dashboard', () => {
     // Neither page shows a secret-looking value.
     const body = (await page.textContent('body')) ?? '';
     expect(body).not.toMatch(/sk-ant-|Bearer |ah_ui_session/);
+  });
+
+  test('e2e_webui_account_limits_refresh_button_shows_backoff', async ({ page, baseURL }) => {
+    // AL11b. The mock runs the daemon's real refresh scheduler and routes
+    // (`refresh` in the seed); only the provider's usage API is scripted.
+    // work-a reads two windows, work-b's collector is backing off (stored
+    // bookkeeping the real `prepare_refresh` refuses on), and the Codex
+    // account has no stored credential.
+    const backoffUntil = Date.now() + 2 * HOUR;
+    await seedAccountLimits({
+      registry: [
+        { agent: 'claude', name: 'work-a' },
+        { agent: 'claude', name: 'work-b' },
+        { agent: 'codex', name: 'work-a' },
+      ],
+      collectors: [
+        {
+          account_id: 'claude:work-b',
+          collector: SCRIPTED_COLLECTOR_ID,
+          backoff_until_ms: backoffUntil,
+          last_attempt_at_ms: Date.now() - MINUTE,
+          consecutive_failures: 1,
+          last_outcome: 'throttled',
+        },
+      ],
+      refresh: {
+        answers: {
+          'claude:work-a': [
+            {
+              outcome: 'ok',
+              windows: [
+                { window_kind: 'rolling_5h', used_percent: 12, reset_in_seconds: 3 * 3600 },
+                { window_kind: 'weekly', used_percent: 30, reset_in_seconds: 4 * 86_400 },
+              ],
+            },
+          ],
+          'claude:work-b': [
+            {
+              outcome: 'ok',
+              windows: [{ window_kind: 'rolling_5h', used_percent: 1, reset_in_seconds: 3600 }],
+            },
+          ],
+        },
+        // Long enough to see the button busy between the two events.
+        call_delay_ms: 1_500,
+      },
+    });
+    await signInWebUi(page.context(), baseURL!);
+
+    await page.goto('/portal/account-limits');
+    await expect(page.getByTestId('account-limits-live')).toHaveAttribute('data-live', 'live', {
+      timeout: 30_000,
+    });
+    const workA = page.getByTestId('account-limits-card-claude-work-a');
+    await expect(page.getByTestId('account-limits-no-windows-claude-work-a')).toBeVisible();
+    await workA.evaluate(card => {
+      (card as unknown as { __al11bSame: boolean }).__al11bSame = true;
+    });
+
+    // Refresh work-a: the POST carries the WebUI header, the button is busy
+    // while the refresh runs, and refresh_finished brings the outcome while
+    // window_updated fills the meters in place.
+    const button = page.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
+    const status = page.getByTestId('account-limits-refresh-status-claude-work-a');
+    await expect(status).toHaveAttribute('role', 'status');
+    const posted = page.waitForRequest(
+      request =>
+        request.method() === 'POST' &&
+        new URL(request.url()).pathname === '/api/v1/account-limits/claude%3Awork-a/refresh',
+    );
+    await button.click();
+    const request = await posted;
+    expect(request.headers()['x-ah-requested-with']).toBe('webui');
+    expect((await request.response())?.status()).toBe(202);
+    await expect(button).toHaveAttribute('aria-disabled', 'true');
+    await expect(button).toHaveAttribute('aria-busy', 'true');
+    await expect(status).toHaveText('Refreshing…');
+    await expect(status).toHaveText('Refreshed from the provider API (2 windows)', {
+      timeout: 15_000,
+    });
+    await expect(button).not.toHaveAttribute('aria-disabled');
+    await expect(page.getByTestId('limit-window-claude-work-a-rolling_5h--percent')).toHaveText(
+      '12%',
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId('limit-window-claude-work-a-weekly--percent')).toHaveText('30%');
+    await expect(page.getByTestId('account-limits-provenance-claude-work-a')).toContainText(
+      'From provider API',
+    );
+    expect(
+      await workA.evaluate(card => (card as unknown as { __al11bSame?: boolean }).__al11bSame),
+    ).toBe(true);
+
+    // Refresh work-b: the daemon refuses with 409 backoff, and the card says
+    // so with the time it ends (on the browser's clock) and holds the button.
+    const refused = page.waitForResponse(
+      response =>
+        new URL(response.url()).pathname === '/api/v1/account-limits/claude%3Awork-b/refresh',
+    );
+    const workB = page.getByRole('button', { name: 'Refresh limits of work-b (claude)' });
+    await workB.click();
+    const answer = await refused;
+    expect(answer.status()).toBe(409);
+    const body = (await answer.json()) as { reason: string; until_ms: number };
+    expect(body).toEqual({ reason: 'backoff', until_ms: backoffUntil });
+    const clock = await page.evaluate(
+      at =>
+        new Intl.DateTimeFormat(undefined, {
+          hour: '2-digit',
+          minute: '2-digit',
+          hourCycle: 'h23',
+        }).format(at),
+      backoffUntil,
+    );
+    const workBStatus = page.getByTestId('account-limits-refresh-status-claude-work-b');
+    await expect(workBStatus).toHaveText(`Backing off until ${clock}`);
+    await expect(workBStatus).toHaveAttribute('data-tone', 'warning');
+    await expect(workB).toHaveAttribute('aria-disabled', 'true');
+    // Pressing it again sends nothing while the backoff holds.
+    let extraPosts = 0;
+    page.on('request', r => {
+      if (r.method() === 'POST' && r.url().includes('claude%3Awork-b/refresh')) extraPosts += 1;
+    });
+    await workB.click({ force: true });
+
+    // The Codex account has no stored credential: refused, in plain words.
+    await page.getByRole('button', { name: 'Refresh limits of work-a (codex)' }).click();
+    await expect(page.getByTestId('account-limits-refresh-status-codex-work-a')).toHaveText(
+      'No credential is stored for this account',
+    );
+
+    // Refresh all: work-a runs again (its last answer repeats), the two
+    // others are skipped with their reasons.
+    await page.getByTestId('account-limits-refresh-all').click();
+    await expect(page.getByTestId('account-limits-refresh-all-status')).toHaveText(
+      'Refreshed 1 account; 2 accounts not refreshed (each card says why)',
+      { timeout: 15_000 },
+    );
+    await expect(status).toHaveText('Refreshed from the provider API (2 windows)');
+    await expect(workBStatus).toHaveText(`Backing off until ${clock}`);
+    expect(extraPosts).toBe(0);
+
+    const text = (await page.textContent('body')) ?? '';
+    expect(text).not.toMatch(/sk-ant-|Bearer |ah_ui_session|mock-access/);
   });
 });

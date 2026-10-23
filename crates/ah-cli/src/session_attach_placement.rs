@@ -155,6 +155,7 @@ async fn ensure_attachable(
     rest: &RestTargetArgs,
     server: Option<&str>,
     session_id: &str,
+    connect_timeout: std::time::Duration,
 ) -> Result<()> {
     if crate::session_cmd::discover_session_socket(session_id, None).is_ok() {
         return Ok(());
@@ -163,7 +164,8 @@ async fn ensure_attachable(
         Some(server) => {
             let target = rest.client_for_server(server, config)?;
             let origin = target.base_url().as_str().trim_end_matches('/').to_string();
-            if !session_exists_in_fleet(&target, session_id, &origin).await? {
+            let mut backoff = crate::session_attach::FirstConnectBackoff::new(connect_timeout);
+            if !session_exists_in_fleet(&target, session_id, &origin, &mut backoff).await? {
                 bail!("the server at {origin} has no session {session_id}");
             }
         }
@@ -229,7 +231,15 @@ pub async fn attach_placed(
     refuse_credentials_on_the_command_line(args)?;
     let session_id = args.session_id.as_deref().context("--split needs a session id")?;
     let server = attach_server_choice(config, &args.rest);
-    ensure_attachable(config, &args.rest, server.as_deref(), session_id).await?;
+    ensure_attachable(
+        config,
+        &args.rest,
+        server.as_deref(),
+        session_id,
+        args.connect_timeout
+            .unwrap_or(crate::session_attach::DEFAULT_FIRST_CONNECT_DEADLINE),
+    )
+    .await?;
 
     let mux = user_multiplexer(config, args.multiplexer.clone())?;
     let ah = std::env::current_exe().context("resolve this ah binary for the pane")?;

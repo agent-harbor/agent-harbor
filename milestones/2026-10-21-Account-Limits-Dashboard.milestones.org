@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. The PostgreSQL legs passed on 2026-10-21 against a throwaway PostgreSQL started by scripts/with-ephemeral-postgres.sh directly (no snapshot daemon, no run-test-suite.sh): ah-local-db account_limits_store, account_limit_changes (with a new PostgreSQL watcher test) and migration_policy 15 passed, ah-migrate 7 passed, ah-rest-server dependencies 16 passed. The platform lock landed as platform agents 657a62b and the pin here moved to it. Only the just-recipe legs (run-test-suite.sh needs the snapshot daemon) remain for AL1. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. AL4 (read-only ah credentials status: table, --json, --watch, offline fallback) is partially completed: every AL4 test passes under cargo nextest against a daemon the command itself starts; the just-recipe leg waits on the same snapshot daemon. The AL4 review (2026-10-21) fixed the 12-hour GUI token every run left behind (a polling script would have exhausted the daemon's 4096 UI secrets and locked the WebUI and GUI out) with a connection-bound GUI token the daemon revokes when the minting control connection closes, made a credits window print its balance (unit, unlimited) and never a percentage, and made an offline database without the account limits store a clear error. AL5 (the read-only WebUI dashboard, /portal/account-limits, and the Electron token for /api/v1/account-limits) is partially completed: every deliverable is done and every automated verification passes, including the Playwright e2e against the mock server through just webui-test (the mock server gained /__mock__/account-limits seeding through the real store and a WebUI sign-in through the real ui-login exchange); only its NEEDS-LIVE step remains. The AL5 review (2026-10-21) added a real-server test that the /__mock__ account-limits and login-code routes answer 404 outside the mock server, made the page update its cards in place rather than recreating them every second (which closed expanded sections and dropped focus), and made the polling fallback reopen a stream the browser gave up on. AL6 (credential expiry facts from local metadata) is partially completed: ah_credentials::account_limits::facts derives each registry account's facts (soft expiries from the stored credential, never decrypting an encrypted one; factors from the sidecars; plan, signed-in state, last verification and refresh urgency), the daemon's server keeps them current (start, any change under accounts.toml or keys/, every 5 minutes) with the new source credential_metadata (migration 20261021000200, both backends), and credentials_updated reaches the SSE stream; every AL6 test passes under cargo nextest, the PostgreSQL legs through scripts/with-ephemeral-postgres.sh. Only the just-recipe leg waits on the snapshot daemon. AL7 (registry-backed /credentials, limits_summary and the link to the dashboard card) is partially completed: production GET /api/v1/credentials lists the real registry read-only through RegistryCredentialsProvider, each account with the dashboard's limits_summary, and the Credentials page links each account to its card; an account removed from the registry leaves the dashboard (its rows stay in the store). Every AL7 test passes under cargo nextest, vitest and just webui-test; the just-recipe leg waits on the snapshot daemon, and a NEEDS-LIVE step remains. Its review made the reads of /api/v1/credentials SDS5 data endpoints of the account-limits source (the GUI token, the WebUI cookie, a granted session token or a configured API key), so the registry is never served on the unauthenticated tenant-zero path. AL8 (passive recording of the agents' usage-call bodies) is partially completed: ah_account_limits::bodies parses /api/oauth/usage, /backend-api/wham/usage and retrieveUserQuota (AL12 reuses the parsers), the MITM paths record the windows of a matched 2xx usage call with source proxy_body (decoded in memory, never stored), and ah-cred-test-server serves the three usage endpoints; every automated verification passes under cargo nextest. The just-recipe leg waits on the snapshot daemon, and the NEEDS-LIVE step (which also confirms the /api/oauth/usage percentage scale and reports the Gemini bucket period) is the operator's. AL4b (AL4-DISPLAY, the operator's review of real ah credentials status output) is partially completed: the table names the agent credential plainly (setup token · 355d left, OAuth access · 6h left, session · 9d left), adds a SESSION · 2FA badge (browser session, enrolled factors: 9d · TOTP+passkey), stops counting down any expiry more than a year ahead (>1y; an access token that far ahead is "expiry implausible"), drops the PROVIDER column (inline only when it differs from the agent's), hides PLAN while no account has a tier, tells "no data yet" from "no limit source" with a footer, and ah credentials status <account> prints the full breakdown; the optional credential_summary (one shared rule in the contract) reaches --json, REST, SSE and the WebUI card. AL9 (selection, wait-out, session cost and refresh-usage read the store) is partially completed: =LimitSnapshotSource= (store-backed and in-memory) feeds selection (weekly for pressure and the fresh-window bonus, rolling_5h for risk), the M11 planner, the proxy's cached reset fallback (the spent window), session cost, highest-limit and verify --json; refresh-usage and verify write the store, the Claude browser runtime reports one window per meter, and the daemon's import removes each recorded snapshot from accounts.toml. Every automated verification passes under cargo nextest, and a pinned-score test proves the rewritten selection fixtures keep their pre-AL9 scores; the just-recipe legs wait on the snapshot daemon. The AL9 review (2026-10-22) made percent-only windows feed pressure and risk (counts still win, so every pinned score holds), gave the cached reset fallback its own store reader so launches without a device id or a daemon session row keep it, and made the legacy-snapshot removal a locked format-preserving edit of accounts.toml. AL10 (the refresh scheduler and collector framework) is partially completed: =AccountLimitsScheduler= runs in device daemons only (=UnifiedServerConfig::account_limits_scheduler=, off for =ah server start=), opt-in and re-read every tick, with the adaptive jittered interval, Retry-After and backoff, the per-host cap, the signed-out stop and the AL11 manual-refresh entry point; every automated verification passes under cargo nextest, and the two just-recipe legs wait on the snapshot daemon. It brought the first rank-2 collector, anthropic.oauth_usage (see AL10 Status, deviations). AL15 (the observation ingest endpoint and the proxy's buffer sink (b)) was pulled ahead of AL11 for AL2c and is partially completed: POST /api/v1/account-limits/observations:batch (one transaction, ack after commit, idempotent replay, skew per device, the session ledger and the account-limits:write service-token scope) and IngestBufferSink pass every automated verification; an enrolled-device REST credential is refused until AL16 gives one a device identity. AL2c (sandboxed launches record through the ingest endpoint) is partially completed: a sandboxed capture-wrapped launch mints a source-less limit-ingest token over the control socket and hands the wrapper --account-limits-ingest with the listener's URL and the token in its environment, never daemon.sqlite; a real sandboxed ah claude launch writes its proxy_header and /api/oauth/usage rows through the daemon; its NEEDS-LIVE step (macOS, which the open EPERM issue may block) is the operator's. The AL2c/AL15 review (2026-10-23) bound the limit-ingest token to the launch (connection-bound on Linux, 24 h on macOS) and made sink (b) drop a batch the listener refuses for good instead of blocking on it. AL11 and AL12 were split on 2026-10-23 (operator re-prioritization: the operator's own Claude limits first) and their first halves landed as "AL-REFRESH-CLAUDE", both partially completed: AL11 (manual refresh on REST and the CLI: POST /api/v1/account-limits/{account_id}/refresh and /refresh on the daemon's scheduler with refresh_started/refresh_finished events, the refresh-POST cookie rule as Option A behind OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS, ah credentials status --refresh and the refresh-usage alias, refreshAccountLimits in the TypeScript client) and AL12 (the Claude collector's client headers, the fixture's header record and token-endpoint counter, the never-refresh test; a setup token is never sent, because Claude Code never sends one, so setup-token-only Claude accounts get no API reading). Every automated verification passes under cargo nextest and vitest; the just-recipe legs wait on the snapshot daemon, and AL11's NEEDS-LIVE step (ah credentials status --refresh --provider anthropic on the macOS workstation) waits for the later batched re-pin. The AL-REFRESH-CLAUDE review (2026-10-23) stopped a 403 from the usage endpoint from marking a Claude login invalid (and skips logins known to lack user:profile), made manual-refresh POSTs at the per-host cap answer 409 host_cap up front, bounded status --refresh by --timeout-seconds against a daemon that keeps answering 503, and gave the never-refresh test a positive control. AL11b (the WebUI button) and AL12b (ChatGPT/Codex, Gemini and the Gemini endpoint issue) are planned. The follow-ups the operator asked to specify on 2026-10-23 are planned and queued without delaying the first visible limits: AL19 (re-scoped from the passive agent-output collector, now AL19b) reads the agents' own usage screens (Claude Code /usage, Codex /status, Gemini CLI /stats) headless, with no model quota (collection mode forwards only each agent's non-inference allow-list); AL24 adds variant recognition to the browser and body parsers; AL22 (extended to the header parser and the agent screens) is the opt-in breakage telemetry client of specs/Breakage-Ingestion-API.md, whose server and client runtime are another campaign's (BI5, BI5b); AL23 exercises a fallback at a configurable ratio (0 on production devices, 0.2 where device-class is development). Queue: AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23, AL16, AL17, AL18, AL19b, AL20, AL21 (Introduction, Queue order). Open Questions 7-10 in the spec need the operator (the setup-token route, the disagreement class for the Breakage Ingestion API owner, the exercise defaults, the agent-screen default). Next: AL12b or AL11b. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
+  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. The PostgreSQL legs passed on 2026-10-21 against a throwaway PostgreSQL started by scripts/with-ephemeral-postgres.sh directly (no snapshot daemon, no run-test-suite.sh): ah-local-db account_limits_store, account_limit_changes (with a new PostgreSQL watcher test) and migration_policy 15 passed, ah-migrate 7 passed, ah-rest-server dependencies 16 passed. The platform lock landed as platform agents 657a62b and the pin here moved to it. Only the just-recipe legs (run-test-suite.sh needs the snapshot daemon) remain for AL1. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. AL4 (read-only ah credentials status: table, --json, --watch, offline fallback) is partially completed: every AL4 test passes under cargo nextest against a daemon the command itself starts; the just-recipe leg waits on the same snapshot daemon. The AL4 review (2026-10-21) fixed the 12-hour GUI token every run left behind (a polling script would have exhausted the daemon's 4096 UI secrets and locked the WebUI and GUI out) with a connection-bound GUI token the daemon revokes when the minting control connection closes, made a credits window print its balance (unit, unlimited) and never a percentage, and made an offline database without the account limits store a clear error. AL5 (the read-only WebUI dashboard, /portal/account-limits, and the Electron token for /api/v1/account-limits) is partially completed: every deliverable is done and every automated verification passes, including the Playwright e2e against the mock server through just webui-test (the mock server gained /__mock__/account-limits seeding through the real store and a WebUI sign-in through the real ui-login exchange); only its NEEDS-LIVE step remains. The AL5 review (2026-10-21) added a real-server test that the /__mock__ account-limits and login-code routes answer 404 outside the mock server, made the page update its cards in place rather than recreating them every second (which closed expanded sections and dropped focus), and made the polling fallback reopen a stream the browser gave up on. AL6 (credential expiry facts from local metadata) is partially completed: ah_credentials::account_limits::facts derives each registry account's facts (soft expiries from the stored credential, never decrypting an encrypted one; factors from the sidecars; plan, signed-in state, last verification and refresh urgency), the daemon's server keeps them current (start, any change under accounts.toml or keys/, every 5 minutes) with the new source credential_metadata (migration 20261021000200, both backends), and credentials_updated reaches the SSE stream; every AL6 test passes under cargo nextest, the PostgreSQL legs through scripts/with-ephemeral-postgres.sh. Only the just-recipe leg waits on the snapshot daemon. AL7 (registry-backed /credentials, limits_summary and the link to the dashboard card) is partially completed: production GET /api/v1/credentials lists the real registry read-only through RegistryCredentialsProvider, each account with the dashboard's limits_summary, and the Credentials page links each account to its card; an account removed from the registry leaves the dashboard (its rows stay in the store). Every AL7 test passes under cargo nextest, vitest and just webui-test; the just-recipe leg waits on the snapshot daemon, and a NEEDS-LIVE step remains. Its review made the reads of /api/v1/credentials SDS5 data endpoints of the account-limits source (the GUI token, the WebUI cookie, a granted session token or a configured API key), so the registry is never served on the unauthenticated tenant-zero path. AL8 (passive recording of the agents' usage-call bodies) is partially completed: ah_account_limits::bodies parses /api/oauth/usage, /backend-api/wham/usage and retrieveUserQuota (AL12 reuses the parsers), the MITM paths record the windows of a matched 2xx usage call with source proxy_body (decoded in memory, never stored), and ah-cred-test-server serves the three usage endpoints; every automated verification passes under cargo nextest. The just-recipe leg waits on the snapshot daemon, and the NEEDS-LIVE step (which also confirms the /api/oauth/usage percentage scale and reports the Gemini bucket period) is the operator's. AL4b (AL4-DISPLAY, the operator's review of real ah credentials status output) is partially completed: the table names the agent credential plainly (setup token · 355d left, OAuth access · 6h left, session · 9d left), adds a SESSION · 2FA badge (browser session, enrolled factors: 9d · TOTP+passkey), stops counting down any expiry more than a year ahead (>1y; an access token that far ahead is "expiry implausible"), drops the PROVIDER column (inline only when it differs from the agent's), hides PLAN while no account has a tier, tells "no data yet" from "no limit source" with a footer, and ah credentials status <account> prints the full breakdown; the optional credential_summary (one shared rule in the contract) reaches --json, REST, SSE and the WebUI card. AL9 (selection, wait-out, session cost and refresh-usage read the store) is partially completed: =LimitSnapshotSource= (store-backed and in-memory) feeds selection (weekly for pressure and the fresh-window bonus, rolling_5h for risk), the M11 planner, the proxy's cached reset fallback (the spent window), session cost, highest-limit and verify --json; refresh-usage and verify write the store, the Claude browser runtime reports one window per meter, and the daemon's import removes each recorded snapshot from accounts.toml. Every automated verification passes under cargo nextest, and a pinned-score test proves the rewritten selection fixtures keep their pre-AL9 scores; the just-recipe legs wait on the snapshot daemon. The AL9 review (2026-10-22) made percent-only windows feed pressure and risk (counts still win, so every pinned score holds), gave the cached reset fallback its own store reader so launches without a device id or a daemon session row keep it, and made the legacy-snapshot removal a locked format-preserving edit of accounts.toml. AL10 (the refresh scheduler and collector framework) is partially completed: =AccountLimitsScheduler= runs in device daemons only (=UnifiedServerConfig::account_limits_scheduler=, off for =ah server start=), opt-in and re-read every tick, with the adaptive jittered interval, Retry-After and backoff, the per-host cap, the signed-out stop and the AL11 manual-refresh entry point; every automated verification passes under cargo nextest, and the two just-recipe legs wait on the snapshot daemon. It brought the first rank-2 collector, anthropic.oauth_usage (see AL10 Status, deviations). AL15 (the observation ingest endpoint and the proxy's buffer sink (b)) was pulled ahead of AL11 for AL2c and is partially completed: POST /api/v1/account-limits/observations:batch (one transaction, ack after commit, idempotent replay, skew per device, the session ledger and the account-limits:write service-token scope) and IngestBufferSink pass every automated verification; an enrolled-device REST credential is refused until AL16 gives one a device identity. AL2c (sandboxed launches record through the ingest endpoint) is partially completed: a sandboxed capture-wrapped launch mints a source-less limit-ingest token over the control socket and hands the wrapper --account-limits-ingest with the listener's URL and the token in its environment, never daemon.sqlite; a real sandboxed ah claude launch writes its proxy_header and /api/oauth/usage rows through the daemon; its NEEDS-LIVE step (macOS, which the open EPERM issue may block) is the operator's. The AL2c/AL15 review (2026-10-23) bound the limit-ingest token to the launch (connection-bound on Linux, 24 h on macOS) and made sink (b) drop a batch the listener refuses for good instead of blocking on it. AL11 and AL12 were split on 2026-10-23 (operator re-prioritization: the operator's own Claude limits first) and their first halves landed as "AL-REFRESH-CLAUDE", both partially completed: AL11 (manual refresh on REST and the CLI: POST /api/v1/account-limits/{account_id}/refresh and /refresh on the daemon's scheduler with refresh_started/refresh_finished events, the refresh-POST cookie rule as Option A behind OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS, ah credentials status --refresh and the refresh-usage alias, refreshAccountLimits in the TypeScript client) and AL12 (the Claude collector's client headers, the fixture's header record and token-endpoint counter, the never-refresh test; a setup token is never sent, because Claude Code never sends one, so setup-token-only Claude accounts get no API reading). Every automated verification passes under cargo nextest and vitest; the just-recipe legs wait on the snapshot daemon, and AL11's NEEDS-LIVE step (ah credentials status --refresh --provider anthropic on the macOS workstation) waits for the later batched re-pin. The AL-REFRESH-CLAUDE review (2026-10-23) stopped a 403 from the usage endpoint from marking a Claude login invalid (and skips logins known to lack user:profile), made manual-refresh POSTs at the per-host cap answer 409 host_cap up front, bounded status --refresh by --timeout-seconds against a daemon that keeps answering 503, and gave the never-refresh test a positive control. AL11b (the WebUI Refresh button per card and "Refresh all" on /portal/account-limits, with the refresh_finished outcome and the 409 reason and end time in plain words, against a mock server that runs the daemon's real scheduler with a scripted collector) is partially completed: every automated verification passes, including the Playwright e2e through just webui-test; only its NEEDS-LIVE step remains. The AL11b review (2026-10-23) extended the real-server /__mock__ 404 test to a seed carrying a refresh script (the stored credential is untouched and no scheduler is installed), added the Electron test that the GUI token reaches the refresh POSTs, and kept the button enabled until the daemon refuses, with the reason in the spec. AL12b (ChatGPT/Codex, Gemini and the Gemini endpoint issue) is planned. The follow-ups the operator asked to specify on 2026-10-23 are planned and queued without delaying the first visible limits: AL19 (re-scoped from the passive agent-output collector, now AL19b) reads the agents' own usage screens (Claude Code /usage, Codex /status, Gemini CLI /stats) headless, with no model quota (collection mode forwards only each agent's non-inference allow-list); AL24 adds variant recognition to the browser and body parsers; AL22 (extended to the header parser and the agent screens) is the opt-in breakage telemetry client of specs/Breakage-Ingestion-API.md, whose server and client runtime are another campaign's (BI5, BI5b); AL23 exercises a fallback at a configurable ratio (0 on production devices, 0.2 where device-class is development). Queue: AL12b, AL19, AL13, AL14, AL24, AL22, AL23, AL16, AL17, AL18, AL19b, AL20, AL21 (Introduction, Queue order). Open Questions 7-10 in the spec need the operator (the setup-token route, the disagreement class for the Breakage Ingestion API owner, the exercise defaults, the agent-screen default). Next: AL12b. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
   :last_updated: 2026-10-23
   :current_milestone: AL12b
-  :executive_summary: AL1-AL10, AL11 (REST and CLI manual refresh), AL12 (Claude API collector), AL2c and AL15 partially completed: ah credentials status --refresh reads Claude OAuth accounts from the usage API with unattended refresh off; refresh scheduler in device daemons, store, proxy header and usage-body recording, REST/SSE, CLI, WebUI, expiry facts, registry-backed /credentials, selection and wait-out on the store done; just-recipe legs need sudo; live checks pending.
+  :executive_summary: AL1-AL10, AL11 (REST and CLI manual refresh), AL11b (WebUI Refresh button), AL12 (Claude API collector), AL2c and AL15 partially completed: ah credentials status --refresh reads Claude OAuth accounts from the usage API with unattended refresh off; refresh scheduler in device daemons, store, proxy header and usage-body recording, REST/SSE, CLI, WebUI, expiry facts, registry-backed /credentials, selection and wait-out on the store done; just-recipe legs need sudo; live checks pending.
   :END:
 
 * Introduction
@@ -2135,7 +2135,7 @@
 
 ** AL11b: The WebUI Refresh button
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL5 AL11
    :complexity: small
    :END:
@@ -2147,15 +2147,214 @@
     the CLI and REST paths first). =refreshAccountLimits= and the refresh
     events already exist in =js-libs/rest-client= (AL11).
 
+*** Status
+    Partially completed (2026-10-23). Every deliverable is implemented and
+    every automated verification below passes; only the NEEDS-LIVE step
+    waits on the operator (after the later batched re-pin). Nothing here
+    needed the snapshot daemon or PostgreSQL.
+
+    - *View model* (=webui/shared/src/viewmodel/account-limits-vm.ts=,
+      "Manual refresh (AL11b)"): pure reducers over =RefreshStates= (per
+      account: =requesting=, =running=, =finished=, =refused=, =failed=)
+      fed by the page's POST (=refreshRequested=, =refreshAccepted=,
+      =refreshRefused=, =refreshFailed=) and by the stream
+      (=applyRefreshStarted=, =applyRefreshFinished=). The POST and the
+      events race (a fast refresh can finish on the stream before its
+      =202= arrives), so an acceptance never replaces the finished state of
+      the same =refresh_id=. Refreshes another client started (the CLI,
+      another window) are followed the same way. =toRefreshButtonModel=
+      gives the label, accessible name ("Refresh limits of work-a
+      (claude)": two agents' accounts can share a name), disabled/busy and
+      the outcome line in plain words (=refreshPhrase=, after the CLI's
+      =refresh_phrase=: "Refreshed from the provider API (5 windows)",
+      "Backing off until 14:32", "This device made its calls to the
+      provider this minute; try again at 14:33", "The provider asked to
+      wait until 14:32", "No refresh source yet for this account", "No
+      refresh source: a Claude setup token can't read the usage API …",
+      "No refresh source yet: this credential can't read the provider's
+      usage" for an =unsupported= outcome (a usage endpoint's 403,
+      =no_usage_scope=), the =credential_unavailable= details, signed out,
+      invalid, drift, error, =settings_invalid=, =in_progress=, and "Not
+      refreshed (<code>)" for an unknown code). An unknown =detail= is
+      never rendered. =refreshFailureMessage= words a 401, 404, 503 or
+      network failure. =toRefreshAllModel= gives "Refresh all" and its
+      summary line.
+    - *Component and route.* Each card with a limit source has a Refresh
+      button and an outcome line; a "no limit source" card has none. The
+      toolbar has "Refresh all". The route posts through
+      =refreshAccountLimits= (=X-AH-Requested-With: webui=; the browser
+      adds =Sec-Fetch-Site=; the Electron main process attaches its GUI
+      token to =/api/v1/account-limits*= as before, POSTs included) and
+      now applies =refresh_started= / =refresh_finished=, which it used to
+      ignore. Cards keep their in-place update (AL5 review): the button and
+      its line live inside the keyed card and a non-keyed =Show=, so they
+      are the same elements across the one-second rebuilds.
+    - *Design decisions.*
+      1. The button is enabled until the daemon says otherwise. The spec
+         asks for it disabled "during backoff"; the page cannot tell from a
+         collector's bookkeeping which collector a refresh would use, so
+         the =409= is the authority, and after it (or after a =throttled=
+         outcome) the button waits until =until_ms= and then comes back
+         with the stale time dropped. The spec's WebUI section records
+         this ("As built (AL11b)"). Confirmed in review (below).
+      2. =aria-disabled= rather than =disabled=, with the click ignored
+         while it is set: a refresh disables the very button just pressed,
+         and a =disabled= button drops keyboard focus in some browsers.
+         The outcome line is a =role="status"= (polite) live region that
+         is always rendered, and the button's =aria-describedby= points at
+         it; =aria-busy= while it runs.
+      3. A refresh that has not reported back within 120 s
+         (=REFRESH_RESULT_TIMEOUT_MS=, the CLI's default timeout) releases
+         the button with "No result reached this page": the stream can drop
+         (the page then polls) and lose the events.
+      4. "Refresh all" is disabled while its POST is out and while any
+         account's refresh runs; each skipped account's card shows its
+         reason.
+    - *CORS deliverable.* The WebUI calls =/api/v1= relative to its own
+      origin: the daemon serves it same-origin, and the dev server
+      (=webui/app/app.config.ts=) proxies =/api/v1= to the API, so the
+      browser never makes a cross-origin request and no CORS change is
+      needed. The e2e runs through exactly that proxy and the real cookie
+      rule accepts the POST (=202=), which shows =Sec-Fetch-Site:
+      same-origin= and the header survive it.
+    - *Mock server* (=crates/ah-rest-server/src/mock_account_limits.rs=).
+      The existing seed route =POST /__mock__/account-limits= gained a
+      =refresh= object (no new route): per registry account (Claude only),
+      the scripted answers of =ScriptedUsageCollector= (=ok= with windows,
+      =throttled=, =signed_out=, =invalid=, =no_usage_scope=, =drift=,
+      =error=; the last repeats) and a per-call delay (capped at 10 s). It
+      writes an invented credential for each scripted account into the
+      mock's own temporary registry and installs a real
+      =AccountLimitsScheduler= (production =RegistryAccountSource=,
+      default settings with unattended refresh off) into the server's
+      =ManualRefresh=, so the refresh routes, the =202= / =409= decisions
+      (backoff from seeded bookkeeping, host cap, a missing credential)
+      and the events are the daemon's own. The reset (=DELETE=) also
+      uninstalls the scheduler and removes the registry's stored
+      credentials. The seed already accepted collector bookkeeping; the e2e
+      helper now passes it (=collectors=) and =refresh=. The routes stay
+      mounted only with the mock control state, so
+      =e2e_mock_account_limits_routes_are_absent_from_the_real_server=
+      still covers them (re-run, passing).
+    - *Fixed in passing:* the two pre-existing =webui= type-check errors
+      (TS4111, =account-limits-vm.test.ts:1034-1035=, index-signature
+      access) in the file this milestone extends; =yarn type-check= is now
+      clean.
+    - *Not done:* the dashboard does not disable a button from the stored
+      collector backoff before a press (decision 1).
+    - *Review (2026-10-23).*
+      1. Security. The seed route's =refresh= script writes a credential
+         and installs a scheduler, but the real-server 404 test seeded only
+         empty windows. It now seeds a refresh script for an account the
+         real server holds a credential for, and checks after the seed and
+         the reset that the stored credential is unchanged (compared, never
+         printed) and that both refresh routes still answer =503= (no
+         scheduler). Its control half gives the mock a temporary registry,
+         as the =mock_server= binary has, and checks that the same seed
+         stores the scripted credential and the reset removes it. The
+         mock's reset deletes only its own registry's =keys/=, a
+         =tempfile= directory in =mock_server=. The only credential the
+         mock writes is the invented =mock-access-not-a-credential=; the
+         e2e asserts no such text reaches the page.
+      2. Decision 1 kept. The list's =collectors= are collector-state rows
+         only (=handlers/account_limits.rs=), so a collector that never ran
+         is absent, and the list does not say which collectors the settings
+         allow; =refresh_collectors= refuses with =backoff= only when no
+         allowed collector supporting the account is usable, and AL12b and
+         AL13 add a second collector per account. Disabling on a listed
+         backoff would block refreshes another collector serves. The
+         card's collector note already shows a listed backoff and its
+         reason before any press. The spec now gives this reasoning.
+      3. Races checked, no defect: the single-account POST never answers
+         =409 in_progress= (it answers =202= with the running refresh's
+         id, =manual.rs=), so the card follows that refresh; a
+         =refresh_finished= of an unknown id (another client's refresh)
+         shows its outcome; a =202= arriving after a different refresh
+         finished starts the new one; a dropped stream loses events and
+         the 120 s timeout releases the button; "Refresh all" marks
+         skipped =in_progress= accounts running and the rest refused with
+         their reasons. No new timer: the page's existing one-second tick
+         drives the timeout and the =until_ms= release, so nothing leaks on
+         unmount, and results arriving after unmount are dropped
+         (=disposed=).
+      4. Electron. =DATA_ENDPOINT_PATH_PREFIXES= covers
+         =/api/v1/account-limits= for every method, so the refresh POSTs
+         are signed, but no test pinned a POST. Added one; it fails when
+         the prefix is moved to the read-only list.
+      5. Reruns after merging origin/agents 5cb8819148 (platform pin moved
+         to 1b69ced; the platform checkout fast-forwarded to it):
+         =just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts=
+         5 of 5, twice (no =mock-access= or =sk-ant= text in the mock, SSR
+         or admin server logs); webui/app vitest 264 files, 6786 passed;
+         webui/shared vitest 21 files, 153 passed; webui/app =yarn
+         type-check= and eslint on the changed files clean; electron-app
+         unit =daemon-ui-token.test.ts= 9 passed, eslint clean (its
+         =tsc --noEmit= reports only two pre-existing errors in
+         =chat-history-gemini.test.ts=, which this change does not touch);
+         =AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --lib
+         mock_account_limits account_limits data_auth ui_login --test
+         account_limits_api --test data_endpoint_auth= 30 of 30; =cargo
+         clippy -p ah-rest-server --all-targets -- -D warnings= clean; =ah
+         lint= of the milestone and both specs: no errors.
+
 *** Deliverables
-    - [ ] The Refresh button per card and Refresh all, with the backoff reason and the outcome, using =refreshAccountLimits=.
-    - [ ] The daemon's same-origin WebUI needs no CORS change; the dev server's default CORS list (=server.rs=, =http://localhost:3000=) does not allow =X-AH-Requested-With=, so a dev-server setup either proxies the API same-origin or adds the header there.
+    - [x] The Refresh button per card and Refresh all, with the backoff reason and the outcome, using =refreshAccountLimits=.
+    - [x] The daemon's same-origin WebUI needs no CORS change; the dev server's default CORS list (=server.rs=, =http://localhost:3000=) does not allow =X-AH-Requested-With=, so a dev-server setup either proxies the API same-origin or adds the header there. As built: the dev server already proxies =/api/v1= same-origin (=webui/app/app.config.ts=), so no CORS change was made (Status, "CORS deliverable").
 
 *** Verification
     - test_name: e2e_webui_account_limits_refresh_button_shows_backoff
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
-      description: The button sends the refresh, shows the outcome on refresh_finished, and shows the backoff reason on a 409.
-      status: pending
+      description: The button sends the refresh, shows the outcome on refresh_finished, and shows the backoff reason on a 409. As built, against the mock server running the daemon's real scheduler and refresh routes with a scripted collector: work-a's POST carries =X-AH-Requested-With: webui= and answers =202=; the button is =aria-disabled= and =aria-busy= with "Refreshing…" during the scripted 1.5 s call, then "Refreshed from the provider API (2 windows)", and the 5-hour (12 %) and weekly (30 %) meters appear in the same card element, "From provider API". work-b (seeded collector backoff) answers =409 {reason: backoff, until_ms}= and its line reads "Backing off until HH:MM" (the browser's clock) with the button held and a further press sending nothing; the Codex account (no stored credential) reads "No credential is stored for this account"; "Refresh all" reads "Refreshed 1 account; 2 accounts not refreshed (each card says why)". No secret-looking text on the page.
+      status: passing (2026-10-23, ./scripts/nix-env.sh -c 'just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts': 5 of 5, run twice; falsifying mutation: =refreshAccountLimits= sending =X-AH-Requested-With: mutated= turns it red at the header assertion, checked 2026-10-23)
+      allowed_mocks: =ScriptedUsageCollector= replaces the provider usage API (no test calls a real provider); the mock's control routes seed the store and mint the sign-in code (AL5).
+    - test_name: account-limits view model tracks a manual refresh (AL11b)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: Added. Idle button and accessible name; requested → accepted → started → finished; refresh_finished beating the 202 of the same refresh (and a newer refresh replacing it); a refresh another client started; a 409 backoff held until until_ms then released without the stale time; host cap and throttled with times; a backoff without an end not holding; "no refresh source" incl. the setup-token wording and the unsupported outcome; every other code and detail worded (it.each); failed requests by status; the 120 s result timeout; Refresh all accepted/skipped/in_progress; the Refresh all summary; no button on a no-limit-source card; an unknown detail never rendered.
+      status: passing (2026-10-23, yarn vitest run src/viewmodel/__tests__/account-limits-vm.test.ts in webui/app: 63 passed; falsifying mutation: dropping the finished-state guard in =runningUnlessFinished= makes "keeps the outcome when refresh_finished beats the 202" red, checked 2026-10-23)
+    - test_name: AccountLimitsDashboard Refresh buttons (AL11b)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: Added. The button's name, its live outcome line (=role="status"=, =aria-describedby=), none on a no-source card; the same focused element through running, finished and a 409 backoff, =aria-disabled= / =aria-busy=, and no callback while disabled; Refresh all calls back.
+      status: passing (2026-10-23: 7 passed in the file; falsifying mutation: removing the disabled guard in the button's click handler makes it red, checked 2026-10-23)
+    - test_name: the account limits page (refresh tests)
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: Added three. The real route, client, view model and component: the POST path and =X-AH-Requested-With: webui=, the busy button, no second POST while busy, the outcome from =refresh_started= / =refresh_finished=, a 409 backoff with its time; Refresh all with a skipped account; a 503 worded as "refresh runs in the Agent Harbor daemon".
+      status: passing (2026-10-23: 8 passed in the file; falsifying mutation: the route ignoring =refresh_finished= again makes the first refresh test red, checked 2026-10-23)
+    - test_name: the_scripted_collector_answers_in_order_and_repeats_the_last, a_script_names_its_outcomes_and_caps_the_delay
+      file: crates/ah-rest-server/src/mock_account_limits.rs
+      description: Added. The refresh script parses from the helper's JSON; answers come in order, the last repeating; windows are provider-API readings stamped at the call; an unscripted account is unsupported; every outcome tag parses, an unknown one is refused, the delay is capped.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --lib mock_account_limits account_limits data_auth ui_login --test account_limits_api --test data_endpoint_auth inside scripts/nix-env.sh: 30 of 30, including e2e_mock_account_limits_routes_are_absent_from_the_real_server; cargo clippy -p ah-rest-server --all-targets -- -D warnings clean)
+    - test_name: just webui-test-unit
+      description: The WebUI vitest suite.
+      status: passing (2026-10-23: 264 files, 6786 passed; webui/shared vitest: 21 files, 153 passed; webui/app yarn type-check clean, eslint clean on the changed files)
+    - test_name: e2e_mock_account_limits_routes_are_absent_from_the_real_server (AL11b refresh-script leg)
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: Extended in review. The seed now carries a refresh script; on the real server the routes answer 404, the stored credential of claude:work-a is unchanged after the seed and the reset, and both refresh routes still answer 503. The mock-server control stores the scripted credential (refresh_accounts 1) and its reset removes it.
+      status: passing (2026-10-23 review; positive control: mounting the mock account-limits router on every server turns it red, at the 404 assertion that runs first; the new credential and 503 checks guard the side effects should a seed ever be answered)
+    - test_name: daemon-ui-token injects the GUI token into account-limits refresh POSTs
+      file: electron-app/src/main/__tests__/daemon-ui-token.test.ts
+      description: Added in review. Both refresh POSTs from the GUI window carry =AhUiToken= with =X-AH-Requested-With: webui= passed through; from another web contents or none, unsigned.
+      status: passing (2026-10-23 review: node ../node_modules/playwright/cli.js test --project=unit src/main/__tests__/daemon-ui-token.test.ts in electron-app, 9 passed; falsifying mutation: moving =/api/v1/account-limits= to READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES makes it red)
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on the workstation, after the later batched
+    re-pin brings this change to the workstation's =ah= and Electron app,
+    not before):
+
+    1. Run =ah webui --open= and click "Account limits". On a Claude
+       account that holds a =/login= OAuth credential, press Refresh. The
+       button reads "Refreshing…", then the line under it says "Refreshed
+       from the provider API (N windows)" and the 5-hour and weekly meters
+       update in place, "From provider API".
+    2. Press Refresh again right away, then a few more times. Expect
+       either a fresh "Refreshed …", or, once the per-host cap of the minute
+       is spent or the provider throttled, "This device made its calls to
+       the provider this minute; try again at HH:MM" / "Backing off until
+       HH:MM" with the button held until then.
+    3. Press "Refresh all": the summary line counts the accounts refreshed
+       and not refreshed; a setup-token account says "No refresh source: a
+       Claude setup token can't read the usage API …".
+    4. Open Account limits in the Electron app and repeat step 1: it
+       works there too (the GUI token), with no sign-in notice.
 
 *** Modules to Study & Entry Points
     - =js-libs/rest-client/src/client.ts= =refreshAccountLimits=, =subscribeAccountLimits=.
