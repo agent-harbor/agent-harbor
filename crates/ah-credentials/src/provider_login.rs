@@ -62,8 +62,9 @@
 //!
 //! The same adapters run against any [`LoginTransport`]. The hermetic tests use
 //! [`crate::login_driver::HttpLoginTransport`] against the vendor fixtures of
-//! `ah-cred-test-server`; the real-Chromium counterpart is the Playwright
-//! cred-harness. Pointing an adapter at a real vendor is a live step, taken by
+//! `ah-cred-test-server`; the real-Chromium counterparts are
+//! [`crate::cdp_login::CdpLoginTransport`] (run by `ah credentials login`) and the
+//! Playwright cred-harness. Pointing an adapter at a real vendor is a live step, taken by
 //! the operator at their own workstation (see the milestone's NEEDS-LIVE notes).
 
 use std::future::Future;

@@ -9,11 +9,13 @@
 //! the credential it mints. The pipeline is `navigate → login → (challenge hook,
 //! stubbed for M3) → capture`.
 //!
-//! The driver is transport-agnostic so the *same* flow can run under two
+//! The driver is transport-agnostic so the *same* flow can run under these
 //! backends:
 //!
+//! * a real Chromium driven over CDP by [`crate::cdp_login::CdpLoginTransport`]
+//!   (the vendor-facing browser `ah credentials login` starts);
 //! * a real GUI Chromium via the Playwright cred-harness
-//!   (`webui/e2e-tests/cred-harness/`) — the vendor-facing browser; and
+//!   (`webui/e2e-tests/cred-harness/`); and
 //! * an in-process [`HttpLoginTransport`] (reqwest) that performs the exact
 //!   navigate → submit → follow-redirect → scrape a browser performs, used for
 //!   hermetic Rust tests against the M0 mock (`ah-cred-test-server`).
@@ -240,9 +242,9 @@ pub trait LoginTransport {
 /// Clones share the jar, which is how a test stands in for "the same browser
 /// profile" being driven by two actors.
 ///
-/// This is the hermetic Rust-test transport. It is NOT a GUI browser: the
-/// vendor-facing, anti-detection real-Chromium path is exercised through the
-/// Playwright cred-harness.
+/// This is the hermetic Rust-test transport. It is NOT a browser: the
+/// vendor-facing, anti-detection real-Chromium path is
+/// [`crate::cdp_login::CdpLoginTransport`] (and the Playwright cred-harness).
 #[derive(Clone)]
 pub struct HttpLoginTransport {
     client: reqwest::Client,
