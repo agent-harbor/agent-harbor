@@ -720,7 +720,7 @@ async fn e2e_wa1_db_only_source_loads_the_db_workspace_layer() {
         .expect("read the DB workspace keys")
     };
 
-    let key = "extras.wa1-db-only.enabled";
+    let key = "extensions.wa1-db-only.enabled";
     let explain_first = user.ah_ok(&first.root, &["config", key, "--explain"], &mut log);
     let layers_first = user.ah_ok(&first.root, &["config", "--explain"], &mut log);
     let show_first = user.ah_ok(&first.root, &["workspace", "show"], &mut log);
@@ -744,7 +744,7 @@ async fn e2e_wa1_db_only_source_loads_the_db_workspace_layer() {
     );
     assert_eq!(
         field(&explain_first, "Owning fragment"),
-        "extras",
+        "extensions",
         "{explain_first}"
     );
     assert!(
@@ -752,7 +752,7 @@ async fn e2e_wa1_db_only_source_loads_the_db_workspace_layer() {
         "{explain_first}"
     );
     assert!(
-        field(&layers_first, "db-workspace").contains("loaded (extras)"),
+        field(&layers_first, "db-workspace").contains("loaded (extensions)"),
         "{layers_first}"
     );
     assert!(
@@ -761,7 +761,7 @@ async fn e2e_wa1_db_only_source_loads_the_db_workspace_layer() {
     );
     assert!(
         field(&show_first, "DB workspace layer")
-            .contains(&format!("(workspace {uid_first}) loaded (extras)")),
+            .contains(&format!("(workspace {uid_first}) loaded (extensions)")),
         "{show_first}"
     );
     assert!(

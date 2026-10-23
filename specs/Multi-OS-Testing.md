@@ -385,6 +385,13 @@ function establish_paths(fleet):
 
 This algorithm is normative for initial leader↔follower connectivity in fleets and is referenced by Multi‑OS Testing and CLI orchestration.
 
+### Alternative and Complementary Distributed Execution Models
+
+Alongside the simultaneous leader/follower model defined in this specification (where a fixed leader workspace mirrors file changes via Mutagen and fans out commands with `ah agent followers run`), Agent Harbor supports and actively explores two complementary distributed execution models across multi-machine fleets:
+
+1. **Reprobuild Distributed Builds (`reprobuild`)**: Delegating hermetic cross-platform builds, package evaluations, and test actions directly to the Reprobuild distributed build and binary-cache layer across enrolled fleet hosts, avoiding full working-tree synchronization when only deterministic build/test targets need to execute on another OS or architecture.
+2. **Live Session and Leadership Migration Across Machines**: Moving an active session between machines or operating systems rather than maintaining simultaneous mirrored followers — either by handing off the session's authoritative leader execution and content-addressed filesystem snapshot via `ah agent command switch-os` ([Session-Leadership-Migration.md](Session-Leadership-Migration.md)) or by migrating native agent session transcripts and state across executors and agent harnesses via `ah session migrate` ([Native-Session-Migration.md](Native-Session-Migration.md)).
+
 ## Implementation
 
 - [`crates/ah-fleet-orchestrator`](../crates/ah-fleet-orchestrator): Multi-OS fleet leader and follower coordination, state sync, and health monitoring

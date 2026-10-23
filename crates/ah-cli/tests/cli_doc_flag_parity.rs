@@ -109,6 +109,13 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah session cost",
         argv: &["session", "cost"],
     },
+    // Native-Session-Migration M3 (R5). Pinned so the documented migrate
+    // flags (--verify and --rearm-prompt-file included, implemented in M5
+    // and M4) are the ones the binary accepts.
+    DocumentedCommand {
+        heading: "ah session migrate",
+        argv: &["session", "migrate"],
+    },
     DocumentedCommand {
         heading: "ah server autostart / ah server remote-tasks",
         argv: &["server", "autostart"],
@@ -156,6 +163,42 @@ const COMMANDS: &[DocumentedCommand] = &[
     DocumentedCommand {
         heading: "ah agent monitor",
         argv: &["agent", "monitor"],
+    },
+    // Agent Notification Channel M11 phase 3: the commands the
+    // `[AH-ANTI-HALT]` block tells an agent to run when its command has been
+    // taken over. The block prints three of them verbatim, so a flag the
+    // document promises and the binary refuses would send an agent — not a
+    // human who can read `--help` — to a remedy that does not exist.
+    DocumentedCommand {
+        heading: "ah agent list-background",
+        argv: &["agent", "list-background"],
+    },
+    DocumentedCommand {
+        heading: "ah agent pty-snapshot",
+        argv: &["agent", "pty-snapshot"],
+    },
+    DocumentedCommand {
+        heading: "ah agent send-keys",
+        argv: &["agent", "send-keys"],
+    },
+    DocumentedCommand {
+        heading: "ah agent kill",
+        argv: &["agent", "kill"],
+    },
+    // Account Limits AL4 and AL11. Pinned so the documented flags (AL11 adds
+    // `--refresh` and `--timeout-seconds`) are the ones the binary accepts,
+    // and the block's NOT IMPLEMENTED `--history` (AL18) stays refused until
+    // that milestone lands.
+    DocumentedCommand {
+        heading: "ah credentials status",
+        argv: &["credentials", "status"],
+    },
+    // Account Limits AL11: the `status --refresh` alias. Its hidden
+    // `--fixture-json` test hook is not documented (hidden flags are not
+    // part of the reference).
+    DocumentedCommand {
+        heading: "ah credentials refresh-usage",
+        argv: &["credentials", "refresh-usage"],
     },
 ];
 
@@ -458,6 +501,14 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Federated cross-executor session search, specified in
     // specs/CLI/session.md but not implemented.
     "ah session search",
+    // Moving stored conversations to another account email, specified in
+    // specs/CLI/chat-history.md and Chat-History-Sync-State.md §6.5 as
+    // Planned (milestone HBR7, f1df01b517) and not implemented yet.
+    "ah chat-history reattribute",
+    // The privileged proxy-CA repair command, specified in specs/CLI/repo.md
+    // as Planned (RLP-AREQ4 of specs/Remote-LLM-Proxy.md, 6f06c05e32) and
+    // not implemented yet.
+    "ah health fix-proxy-trust",
 ];
 
 /// Every command the CLI specs give a heading to must exist.

@@ -45,6 +45,18 @@
 //! it fetched and marked `\Seen`. Tests read it back with
 //! [`FakeImapState::sessions`] to assert how many logins a client spends per
 //! poll and on which connection it marked each message.
+//!
+//! ## Read-only scoped reads (Credential-Automation M23 part T2C)
+//!
+//! For the opt-in IMAP-read fallback: `EXAMINE <folder>` opens a folder
+//! read-only (STORE is then refused with `NO`), `UID SEARCH` evaluates
+//! `ALL`, `UNSEEN`, `SINCE <d-Mon-yyyy>` and `FROM "<text>"` over the
+//! selected folder (`FROM` is a case-insensitive substring of the `From:`
+//! header, as servers implement it), and `UID FETCH … (UID INTERNALDATE
+//! BODY.PEEK[])` answers with the message's `INTERNALDATE`. Messages can be
+//! injected into another folder with another `INTERNALDATE`
+//! ([`FakeImapState::inject_message_at`]), and every command line is kept,
+//! `LOGIN` arguments removed ([`FakeImapState::commands`]).
 
 #![allow(dead_code)]
 
@@ -62,6 +74,10 @@ struct FakeMessage {
     uid: u32,
     raw: Vec<u8>,
     seen: bool,
+    /// The folder holding it (`INBOX` unless injected elsewhere).
+    folder: String,
+    /// Its `INTERNALDATE` (the injection time unless given).
+    internal_date: chrono::DateTime<chrono::Utc>,
 }
 
 /// What one connection to a [`FakeImapServer`] did, in arrival order.
@@ -75,6 +91,40 @@ pub struct FakeImapSessionLog {
     pub stored_seen: Vec<u32>,
 }
 
+/// One command line a [`FakeImapServer`] received (the IMAP-read fallback's
+/// tests assert from it that only `EXAMINE`, scoped `UID SEARCH` and
+/// `BODY.PEEK[]` fetches of matching UIDs were sent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeImapCommand {
+    /// The connection it came on (index into [`FakeImapState::sessions`]).
+    pub session: usize,
+    /// The line, without CRLF (`LOGIN`'s arguments replaced).
+    pub line: String,
+}
+
+/// The unfolded `From:` header of `raw` (empty when it has none).
+fn from_header(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut value: Option<String> = None;
+    for line in text.split('\n').map(|l| l.trim_end_matches('\r')) {
+        if line.is_empty() {
+            break;
+        }
+        match &mut value {
+            Some(v) if line.starts_with([' ', '\t']) => v.push_str(line),
+            Some(_) => break,
+            None => {
+                if let Some((name, rest)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("from") {
+                        value = Some(rest.to_string());
+                    }
+                }
+            }
+        }
+    }
+    value.unwrap_or_default()
+}
+
 /// Shared state across all connections to a [`FakeImapServer`].
 #[derive(Debug, Default)]
 pub struct FakeImapStateInner {
@@ -82,6 +132,8 @@ pub struct FakeImapStateInner {
     next_uid: u32,
     /// One entry per accepted connection, indexed by connection order.
     sessions: Vec<FakeImapSessionLog>,
+    /// Every command line received, in order (`LOGIN` arguments removed).
+    commands: Vec<FakeImapCommand>,
 }
 
 /// External handle the test uses to inject messages and read inbox
@@ -108,6 +160,7 @@ impl FakeImapState {
                 messages: Vec::new(),
                 next_uid: 1,
                 sessions: Vec::new(),
+                commands: Vec::new(),
             })),
             notify: Arc::new(Notify::new()),
         }
@@ -116,6 +169,18 @@ impl FakeImapState {
     /// Inject an RFC 5322 message.  The next UID SEARCH UNSEEN call
     /// (or the next pending IDLE wake-up) will include this message.
     pub fn inject_message(&self, raw: &[u8]) -> u32 {
+        self.inject_message_at("INBOX", raw, chrono::Utc::now())
+    }
+
+    /// Inject an RFC 5322 message into `folder` with the `INTERNALDATE`
+    /// `internal_date` (the IMAP-read fallback's tests: a spam folder, mail
+    /// older than the search's `SINCE` date).
+    pub fn inject_message_at(
+        &self,
+        folder: &str,
+        raw: &[u8],
+        internal_date: chrono::DateTime<chrono::Utc>,
+    ) -> u32 {
         let mut guard = self.inner.lock().expect("fake imap state mutex");
         let uid = guard.next_uid;
         guard.next_uid += 1;
@@ -123,6 +188,8 @@ impl FakeImapState {
             uid,
             raw: raw.to_vec(),
             seen: false,
+            folder: folder.to_string(),
+            internal_date,
         });
         let exists = guard.messages.len();
         drop(guard);
@@ -175,6 +242,105 @@ impl FakeImapState {
     /// Snapshot of every connection's command log, in connection order.
     pub fn sessions(&self) -> Vec<FakeImapSessionLog> {
         self.inner.lock().expect("fake imap state mutex").sessions.clone()
+    }
+
+    /// Every command line the server received, in arrival order, with the
+    /// connection it came on (`LOGIN`'s arguments are not kept).
+    pub fn commands(&self) -> Vec<FakeImapCommand> {
+        self.inner.lock().expect("fake imap state mutex").commands.clone()
+    }
+
+    /// Whether `uid` is flagged `\Seen`.
+    pub fn is_seen(&self, uid: u32) -> bool {
+        self.inner
+            .lock()
+            .expect("fake imap state mutex")
+            .messages
+            .iter()
+            .any(|m| m.uid == uid && m.seen)
+    }
+
+    fn log_command(&self, session: usize, line: &str) {
+        let command = line.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
+        let line = if command == "LOGIN" || command == "AUTHENTICATE" {
+            let tag = line.split_whitespace().next().unwrap_or("");
+            format!("{tag} {command} <credentials>")
+        } else {
+            line.to_string()
+        };
+        self.inner
+            .lock()
+            .expect("fake imap state mutex")
+            .commands
+            .push(FakeImapCommand { session, line });
+    }
+
+    /// The UIDs in `folder` matching a `SEARCH` key list (`UNSEEN`, `ALL`,
+    /// `SINCE <d-Mon-yyyy>`, `FROM "<text>"`; the keys are ANDed, RFC 9051
+    /// §6.4.4). `FROM` matches the `From:` header as a case-insensitive
+    /// substring, as IMAP servers do. `None` for a key it does not know.
+    fn search(&self, folder: &str, keys: &str) -> Option<Vec<u32>> {
+        let mut since: Option<chrono::NaiveDate> = None;
+        let mut from: Option<String> = None;
+        let mut unseen = false;
+        let mut tokens = keys.trim();
+        while !tokens.is_empty() {
+            let (key, rest) = tokens.split_once(' ').unwrap_or((tokens, ""));
+            match key.to_ascii_uppercase().as_str() {
+                "ALL" => tokens = rest.trim_start(),
+                "UNSEEN" => {
+                    unseen = true;
+                    tokens = rest.trim_start();
+                }
+                "SINCE" => {
+                    let (date, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+                    since = Some(chrono::NaiveDate::parse_from_str(date, "%d-%b-%Y").ok()?);
+                    tokens = rest.trim_start();
+                }
+                "FROM" => {
+                    let rest = rest.strip_prefix('"')?;
+                    let (value, rest) = rest.split_once('"')?;
+                    from = Some(value.to_ascii_lowercase());
+                    tokens = rest.trim_start();
+                }
+                _ => return None,
+            }
+        }
+        let guard = self.inner.lock().expect("fake imap state mutex");
+        Some(
+            guard
+                .messages
+                .iter()
+                .filter(|m| m.folder.eq_ignore_ascii_case(folder))
+                .filter(|m| !unseen || !m.seen)
+                .filter(|m| since.is_none_or(|d| m.internal_date.date_naive() >= d))
+                .filter(|m| {
+                    from.as_ref()
+                        .is_none_or(|f| from_header(&m.raw).to_ascii_lowercase().contains(f))
+                })
+                .map(|m| m.uid)
+                .collect(),
+        )
+    }
+
+    fn message(&self, folder: &str, uid: u32) -> Option<FakeMessage> {
+        self.inner
+            .lock()
+            .expect("fake imap state mutex")
+            .messages
+            .iter()
+            .find(|m| m.uid == uid && m.folder.eq_ignore_ascii_case(folder))
+            .cloned()
+    }
+
+    fn folder_exists(&self, folder: &str) -> usize {
+        self.inner
+            .lock()
+            .expect("fake imap state mutex")
+            .messages
+            .iter()
+            .filter(|m| m.folder.eq_ignore_ascii_case(folder))
+            .count()
     }
 
     /// Register a new connection; returns its index into the session log.
@@ -285,8 +451,10 @@ async fn serve_session(
     let (read_half, mut write_half) = socket.into_split();
     let mut reader = BufReader::new(read_half);
 
-    // Per-session SELECT/INBOX state.
+    // Per-session SELECT/EXAMINE state.
     let mut inbox_selected = false;
+    let mut selected_folder = String::from("INBOX");
+    let mut read_only = false;
     let session_index = state.begin_session();
     // Subscription map (tag -> state) for SELECT response.
     let _ = HashMap::<String, ()>::new();
@@ -312,6 +480,7 @@ async fn serve_session(
         let command_raw = parts.next().unwrap_or("");
         let rest = parts.next().unwrap_or("").to_string();
         let command = command_raw.to_ascii_uppercase();
+        state.log_command(session_index, trimmed);
         if command == "LOGIN" || command == "AUTHENTICATE" {
             state.log_session(session_index, |log| log.logins += 1);
         }
@@ -345,21 +514,35 @@ async fn serve_session(
                 let reply = format!("{tag} OK NOOP completed\r\n");
                 write_half.write_all(reply.as_bytes()).await?;
             }
-            "SELECT" => {
-                // Args: `INBOX`.  Reply with required SELECT untagged
-                // responses + tagged OK.
-                let exists = state.exists_count();
+            "SELECT" | "EXAMINE" => {
+                // Args: the folder (`INBOX`, quoted or not). Reply with the
+                // required untagged responses + tagged OK; `EXAMINE` opens
+                // it read-only (RFC 9051 §6.3.3), so STORE is refused.
+                let folder = strip_quotes(rest.trim()).to_string();
+                let folder = if folder.is_empty() {
+                    "INBOX".to_string()
+                } else {
+                    folder
+                };
+                let exists = if folder.eq_ignore_ascii_case("INBOX") {
+                    state.exists_count()
+                } else {
+                    state.folder_exists(&folder)
+                };
+                read_only = command == "EXAMINE";
+                let mode = if read_only { "READ-ONLY" } else { "READ-WRITE" };
                 let resp = format!(
                     "* {exists} EXISTS\r\n\
                      * 0 RECENT\r\n\
                      * OK [UIDVALIDITY 1] UIDs valid\r\n\
                      * OK [UIDNEXT {}] Predicted next UID\r\n\
                      * FLAGS (\\Seen \\Deleted)\r\n\
-                     {tag} OK [READ-WRITE] SELECT completed\r\n",
+                     {tag} OK [{mode}] {command} completed\r\n",
                     exists + 1
                 );
                 write_half.write_all(resp.as_bytes()).await?;
                 inbox_selected = true;
+                selected_folder = folder;
             }
             "UID" => {
                 // Args are the UID subcommand + args.  Forms we handle:
@@ -373,8 +556,19 @@ async fn serve_session(
                 }
                 let upper = rest.to_ascii_uppercase();
                 if upper.starts_with("SEARCH") {
-                    // `SEARCH UNSEEN`.  Reply with the unseen UID list.
-                    let uids = state.list_unseen();
+                    // `SEARCH UNSEEN` (the poll surface: unseen UIDs of the
+                    // inbox), or a key list (`SINCE … FROM "…"`) over the
+                    // selected folder.
+                    let keys = rest[rest.find(' ').map_or(rest.len(), |i| i + 1)..].trim();
+                    let uids = if keys.eq_ignore_ascii_case("UNSEEN") {
+                        state.list_unseen()
+                    } else if let Some(uids) = state.search(&selected_folder, keys) {
+                        uids
+                    } else {
+                        let reply = format!("{tag} BAD unsupported SEARCH keys\r\n");
+                        write_half.write_all(reply.as_bytes()).await?;
+                        continue;
+                    };
                     let uid_list = uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(" ");
                     let untagged = format!("* SEARCH {uid_list}\r\n");
                     write_half.write_all(untagged.as_bytes()).await?;
@@ -387,8 +581,20 @@ async fn serve_session(
                     let uid_str = args.next().unwrap_or("");
                     let uid: u32 = uid_str.parse().unwrap_or(0);
                     state.log_session(session_index, |log| log.fetched.push(uid));
-                    if let Some(raw) = state.raw_by_uid(uid) {
-                        let header = format!("* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len());
+                    // `BODY[]` does not set `\Seen` here (the poll surface
+                    // marks with STORE); `BODY.PEEK[]` never does.
+                    if let Some(message) = state.message(&selected_folder, uid) {
+                        let raw = message.raw;
+                        let date = if upper.contains("INTERNALDATE") {
+                            format!(
+                                " INTERNALDATE \"{}\"",
+                                message.internal_date.format("%d-%b-%Y %H:%M:%S +0000")
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let header =
+                            format!("* 1 FETCH (UID {uid}{date} BODY[] {{{}}}\r\n", raw.len());
                         write_half.write_all(header.as_bytes()).await?;
                         write_half.write_all(&raw).await?;
                         // Close the FETCH response and emit OK.
@@ -406,6 +612,11 @@ async fn serve_session(
                     let _kw = args.next(); // "STORE"
                     let uid_str = args.next().unwrap_or("");
                     let uid: u32 = uid_str.parse().unwrap_or(0);
+                    if read_only {
+                        let reply = format!("{tag} NO mailbox is read-only (EXAMINE)\r\n");
+                        write_half.write_all(reply.as_bytes()).await?;
+                        continue;
+                    }
                     if upper.contains("\\SEEN") {
                         // Logged before the flag is set, so a test that
                         // waits for the message to turn seen also finds the

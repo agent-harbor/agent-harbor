@@ -200,6 +200,8 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::OpenSessionSocketTunnel(r) => r.request_id,
                 ControlResponse::SendPrompt(r) => r.request_id,
                 ControlResponse::ReconcileFleet(r) => r.request_id,
+                ControlResponse::MintUiCredential(r) => r.request_id,
+                ControlResponse::MintSessionCapability(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -822,5 +824,115 @@ pub async fn reconcile_fleet_on_stream(
             String::from_utf8_lossy(&e.message)
         )),
         other => Err(format!("unexpected reply to ReconcileFleet: {other:?}")),
+    }
+}
+
+/// The limit-ingest capability of a session's capture wrapper (Account
+/// Limits Dashboard AL2c), as [`request_session_capability_on_stream`]
+/// returns it. `Debug` never renders the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionIngestCapability {
+    /// The session capability token (grants no data source). Never logged.
+    pub token: String,
+    /// The daemon's session listener (`http://127.0.0.1:<port>/api/v1`).
+    pub session_url: String,
+}
+
+impl std::fmt::Debug for SessionIngestCapability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionIngestCapability")
+            .field("token", &"<redacted>")
+            .field("session_url", &self.session_url)
+            .finish()
+    }
+}
+
+/// Account Limits Dashboard AL2c: ask a running daemon, on an
+/// already-connected control stream, for the limit-ingest capability of
+/// `session_id`'s capture wrapper, naming the accounts (`<agent>:<name>`)
+/// whose limit observations it may post. The daemon answers only a peer it
+/// attests as unsandboxed; a refusal (or a daemon that predates the request,
+/// which answers it as undecodable) comes back as `Err` with the reason.
+///
+/// With `bind_to_connection` the token lives only while `stream` stays open:
+/// the caller keeps the stream for as long as the wrapper records, and the
+/// daemon revokes the token when it closes. Without it the token expires a
+/// day after minting (for a launcher that `exec`s into its sandbox).
+pub async fn request_session_capability_on_stream(
+    stream: &mut BoxedIpcStream,
+    session_id: &str,
+    limit_accounts: &[String],
+    bind_to_connection: bool,
+) -> std::result::Result<SessionIngestCapability, String> {
+    use ah_core::control_plane_wire::MintSessionCapabilityRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::MintSessionCapability(MintSessionCapabilityRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        limit_accounts: limit_accounts.iter().map(|account| account.as_bytes().to_vec()).collect(),
+        bind_to_connection,
+    });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write MintSessionCapability: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read MintSessionCapability response: {e}"))?;
+    match resp {
+        ControlResponse::MintSessionCapability(r) if r.request_id == request_id => {
+            if !r.ok {
+                return Err(String::from_utf8_lossy(&r.error).into_owned());
+            }
+            let token = String::from_utf8(r.token)
+                .map_err(|_| "the daemon returned a token that is not UTF-8".to_string())?;
+            let session_url = String::from_utf8(r.session_url)
+                .map_err(|_| "the daemon returned a session URL that is not UTF-8".to_string())?;
+            Ok(SessionIngestCapability { token, session_url })
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!(
+            "unexpected reply to MintSessionCapability: {other:?}"
+        )),
+    }
+}
+
+/// SDS5: ask a running daemon for a UI credential on an already-connected
+/// control stream (`ah webui --open`, `--login-url`, `--gui-token`).
+///
+/// `kind` is [`ah_core::control_plane_wire::UI_CREDENTIAL_LOGIN_CODE`] or
+/// [`ah_core::control_plane_wire::UI_CREDENTIAL_GUI_TOKEN`]. The daemon
+/// answers only a peer it attests as unsandboxed (and, on macOS, signed like
+/// itself); a refusal comes back as `Err` with the daemon's reason. The
+/// returned secret must never be logged.
+pub async fn request_ui_credential_on_stream(
+    stream: &mut BoxedIpcStream,
+    kind: u8,
+) -> std::result::Result<String, String> {
+    use ah_core::control_plane_wire::MintUiCredentialRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::MintUiCredential(MintUiCredentialRequest { request_id, kind });
+    req.write_to(stream).await.map_err(|e| format!("write MintUiCredential: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read MintUiCredential response: {e}"))?;
+    match resp {
+        ControlResponse::MintUiCredential(r) if r.request_id == request_id => {
+            if r.ok {
+                String::from_utf8(r.secret)
+                    .map_err(|_| "the daemon returned a credential that is not UTF-8".to_string())
+            } else {
+                Err(String::from_utf8_lossy(&r.error).into_owned())
+            }
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to MintUiCredential: {other:?}")),
     }
 }

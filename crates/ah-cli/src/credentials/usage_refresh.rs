@@ -1,13 +1,26 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Usage-limit refresh plumbing for browser-backed credential telemetry.
+//! Recording browser-page usage readings (`UsageRecord`s) in the account
+//! limits store.
+//!
+//! `ah credentials refresh-usage` is an alias of `ah credentials status
+//! --refresh` (milestone AL11; `specs/Account-Limits-Dashboard.md` § CLI):
+//! its foreground loop and its browser runner are gone, and a refresh is the
+//! daemon's manual refresh. What stays here is the hidden `--fixture-json`
+//! path, which records a fixture's readings exactly as a browser reading is
+//! recorded, so the recording rules stay tested until the browser collector
+//! (milestone AL13) records its own.
+//!
+//! Each reading is recorded in the account limits store of the daemon database
+//! as one observation per window (`source = browser_page`;
+//! `specs/Account-Limits-Dashboard.md` § What happens to the `accounts.toml`
+//! snapshot, "Writers move (AL9)"). `accounts.toml` receives only the plan tier
+//! a reading reports, never usage.
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
 
 use ah_credentials::{
     Account, AccountStatus, AgentSoftware, CredentialsConfig, UsageRecord,
@@ -16,9 +29,6 @@ use ah_credentials::{
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageRefreshReport {
@@ -59,52 +69,77 @@ trait UsageRecordRunner {
 
 struct UsageRefreshRequest {
     account_name: String,
-    service: &'static str,
     browser_profile: String,
 }
 
-pub async fn run_refresh_usage_command(
+/// `ah credentials refresh-usage --fixture-json <path>`: record the fixture's
+/// readings for the registry's accounts (or `account`) as browser readings,
+/// and print the report.
+pub async fn record_fixture_usage(
     config: &CredentialsConfig,
     account: Option<&str>,
-    once: bool,
-    fixture_json: Option<&Path>,
+    fixture_json: &Path,
     json_output: bool,
 ) -> Result<()> {
-    if let Some(path) = fixture_json {
-        let runner = FixtureUsageRunner::from_path(path)?;
-        let report = refresh_usage_once(config, account, &runner).await?;
-        print_refresh_report(&report, json_output)?;
-        return finish_refresh_report(report);
-    }
-
-    if !config.usage_refresh.enabled {
-        bail!("credential usage refresh is disabled; set credentials.usage-refresh.enabled = true");
-    }
-
-    let runner = BrowserUsageRunner;
-    if once {
-        let report = refresh_usage_once(config, account, &runner).await?;
-        print_refresh_report(&report, json_output)?;
-        return finish_refresh_report(report);
-    }
-
-    run_usage_refresh_loop(config, account, &runner, json_output).await
+    let runner = FixtureUsageRunner::from_path(fixture_json)?;
+    let store = UsageStore::for_this_device()?;
+    let report = refresh_usage_once(config, account, &runner, &store).await?;
+    print_refresh_report(&report, json_output)?;
+    finish_refresh_report(report)
 }
 
-async fn run_usage_refresh_loop<R>(
-    config: &CredentialsConfig,
-    account: Option<&str>,
-    runner: &R,
-    json_output: bool,
-) -> Result<()>
-where
-    R: UsageRecordRunner + Sync,
-{
-    let interval = Duration::from_secs(config.usage_refresh.interval_seconds.max(1));
-    loop {
-        let report = refresh_usage_once(config, account, runner).await?;
-        print_refresh_report(&report, json_output)?;
-        tokio::time::sleep(interval).await;
+/// Where usage readings are recorded: the account limits store of the daemon
+/// database, as observations of this device.
+pub(crate) struct UsageStore {
+    database_path: PathBuf,
+    device_id: String,
+}
+
+impl UsageStore {
+    /// The daemon database (`AH_DAEMON_DB_PATH`, or `daemon.sqlite` under
+    /// `AH_HOME` or the platform data directory) and this host's device id.
+    pub(crate) fn for_this_device() -> Result<Self> {
+        Ok(Self {
+            database_path: ah_local_db::Database::default_daemon_path()
+                .context("resolve the daemon database for usage readings")?,
+            device_id: crate::daemon::account_limits_import::daemon_device_id()?,
+        })
+    }
+
+    /// Record `observations` (opening, and migrating, the database once).
+    async fn record(&self, observations: &[ah_account_limits::WindowObservation]) -> Result<()> {
+        if observations.is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = self.database_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("create the daemon database directory {}", parent.display())
+            })?;
+        }
+        let database = ah_local_db::Database::open_sqlite_path(
+            &self.database_path,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .with_context(|| format!("open the daemon database {}", self.database_path.display()))?;
+        let store = ah_local_db::AccountLimitStore::for_database(&database);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut result = Ok(());
+        for observation in observations {
+            if let Err(error) = store
+                .record_observation(ah_local_db::DEFAULT_TENANT_ID, observation, None, now_ms)
+                .await
+            {
+                result = Err(anyhow!(
+                    "record the {} window of {}: {error}",
+                    observation.values.window_kind,
+                    observation.values.account_id
+                ));
+                break;
+            }
+        }
+        database.close().await;
+        result
     }
 }
 
@@ -112,13 +147,15 @@ async fn refresh_usage_once<R>(
     config: &CredentialsConfig,
     account_filter: Option<&str>,
     runner: &R,
+    store: &UsageStore,
 ) -> Result<UsageRefreshReport>
 where
     R: UsageRecordRunner + Sync,
 {
     let mut registry = load_registry(config).await?;
     let mut found_filter = account_filter.is_none();
-    let mut changed = false;
+    let mut tier_changed = false;
+    let mut observations = Vec::new();
     let mut accounts = Vec::new();
 
     for account in &mut registry.accounts {
@@ -159,14 +196,20 @@ where
 
         let request = UsageRefreshRequest {
             account_name: account.name.clone(),
-            service,
             browser_profile,
         };
 
         match runner.collect_usage(&request).await {
             Ok(record) => {
-                account.telemetry.record_usage_observation(&record);
-                changed = true;
+                observations.extend(ah_credentials::account_limits::usage_record_observations(
+                    account,
+                    &record,
+                    &store.device_id,
+                    Some(usage_source_detail(service)),
+                ));
+                let tier = account.telemetry.plan_tier.clone();
+                account.telemetry.record_plan_tier(&record);
+                tier_changed |= account.telemetry.plan_tier != tier;
                 accounts.push(UsageRefreshAccountReport {
                     account: account.name.clone(),
                     agent: account.agent.cli_arg().to_string(),
@@ -198,7 +241,8 @@ where
         );
     }
 
-    if changed {
+    store.record(&observations).await?;
+    if tier_changed {
         save_registry(config, &registry).await?;
     }
 
@@ -249,6 +293,16 @@ fn print_refresh_report(report: &UsageRefreshReport, json_output: bool) -> Resul
     Ok(())
 }
 
+/// The page or endpoint a service's readings come from (`source_detail`: a
+/// path, no query string, no identifier).
+fn usage_source_detail(service: &str) -> &'static str {
+    match service {
+        "claude" => "/settings/usage",
+        "gemini" => "/v1internal:retrieveUserQuota",
+        _ => "browser",
+    }
+}
+
 fn usage_service_for_agent(agent: &AgentSoftware) -> Option<&'static str> {
     match agent {
         AgentSoftware::Claude => Some("claude"),
@@ -264,60 +318,6 @@ fn browser_profile_for_account(account: &Account) -> String {
         .filter(|profile| !profile.trim().is_empty())
         .unwrap_or(&account.name)
         .to_string()
-}
-
-struct BrowserUsageRunner;
-
-#[async_trait]
-impl UsageRecordRunner for BrowserUsageRunner {
-    async fn collect_usage(&self, request: &UsageRefreshRequest) -> Result<UsageRecord> {
-        let executable = std::env::current_exe().context("resolving current ah executable")?;
-        let service = request.service;
-        let mut child = Command::new(executable)
-            .args([
-                "browser",
-                "run-script",
-                "--profile",
-                &request.browser_profile,
-                "--service",
-                service,
-                "--json",
-                "--timeout",
-                "60",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("starting browser usage adapter for {service}"))?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("browser usage adapter stdin unavailable"))?;
-        stdin
-            .write_all(b"return await globalThis.ahBrowserUsage.getUsageInfo();\n")
-            .await?;
-        drop(stdin);
-
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
-            bail!(
-                "browser usage adapter for {service} exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        let envelope: Value = serde_json::from_slice(&output.stdout)
-            .with_context(|| format!("parsing browser usage adapter JSON for {service}"))?;
-        let payload = envelope
-            .pointer("/result/payload")
-            .cloned()
-            .ok_or_else(|| anyhow!("browser usage adapter response missing result.payload"))?;
-        serde_json::from_value(payload)
-            .with_context(|| format!("parsing {service} UsageRecord from browser output"))
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

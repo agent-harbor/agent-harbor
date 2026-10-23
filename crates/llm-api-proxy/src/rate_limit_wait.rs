@@ -190,6 +190,12 @@ pub struct SessionAccountBinding {
     /// it before their launch priority.
     #[serde(default)]
     pub preferred_accounts: Vec<String>,
+    /// This device's id (`ah_device_id`), stamped on the limit observations
+    /// the proxy records from response headers into `database`
+    /// (`specs/Account-Limits-Dashboard.md` § Rank 1). Without it the proxy
+    /// records none.
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 impl SessionAccountBinding {

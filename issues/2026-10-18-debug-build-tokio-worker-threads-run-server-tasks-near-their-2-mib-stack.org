@@ -1,0 +1,96 @@
+#+TITLE: Debug-build tokio worker threads run server tasks within a few hundred KB of their 2 MiB stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-18
+  :observed_in: agent-harbor @ 38079acad (`agents`)
+  :area: `crates/ah-core/src/async_entrypoint.rs`, every `tokio::runtime::Builder::new_multi_thread()` / `#[tokio::main]` that hosts `ah-rest-server` (`crates/ah-cli/src/main.rs`, `crates/ah-rest-server/src/main.rs`, `crates/ah-rest-server/src/bin/mock_server.rs`, `crates/ah-cli/src/service/windows_scm.rs`, `crates/ah-cli/src/private_workload.rs`), multi-thread `#[tokio::test]`s
+  :END:
+
+* Observed
+
+  =2d0402799 fix(rest-server): box server start-up futures so tests fit their stack=
+  fixed four tests that overflowed the 2 MiB stack of their *test thread* in debug
+  builds, and one that overflowed intermittently. It measured, in gdb at the
+  overflow, where the stack goes in an unoptimized build:
+
+  - building the server (=with_state_and_dependency_tasks=, =build_app= and the
+    axum/tower layering under it) takes close to 1 MB;
+  - each caller's poll frame keeps slots for every future it awaits (debug builds
+    do not overlap them), 300-400 KB for a helper awaiting =Server::with_state= and
+    =Server::bind= inline, 450-1100 KB more for a test body awaiting such helpers.
+
+  Stack in use when =build_app= is entered, before -> after that fix:
+
+  #+begin_example
+  WA5 retry                 1.50 -> 0.77 MB
+  chat_matrix_flow_b        1.38 -> 0.47 MB
+  feedback restart test     1.31 -> 0.76 MB
+  #+end_example
+
+  That fix boxed the start-up futures, which moves the problem off the thread that
+  calls =block_on=. It does not touch the *request* side: request handlers and the
+  tasks the server =tokio::spawn=s run on runtime worker threads, and those get
+  tokio's default worker stack of 2 MiB
+  (<https://docs.rs/tokio/latest/tokio/runtime/struct.Builder.html#method.thread_stack_size>).
+  The WA-campaign agent that reported this saw server-side task paths using
+  1.5-2 MiB of worker stack in a debug build, and an overflow when the worker stack
+  was reduced to 1.5 MiB. *That figure is reported, not re-measured here*; the
+  measurements above are the ones the commit records.
+
+  Nothing in the tree sets =thread_stack_size=:
+
+  #+begin_example
+  $ git grep -n 'thread_stack_size' -- 'crates/*.rs' 'tests/*.rs'
+  (no output)
+  #+end_example
+
+  =ah_core::async_entrypoint::run_on_entrypoint_stack= gives the *entrypoint*
+  thread 16 MiB (=ENTRYPOINT_STACK_BYTES=), and =ah= and the mock server use it, but
+  the runtime each of them builds on that thread
+  (=tokio::runtime::Builder::new_multi_thread().enable_all().build()=) keeps 2 MiB
+  workers. =ah-rest-server='s own =main= is a bare =#[tokio::main]=, so it has
+  neither.
+
+* Expected
+
+  Not specified. Proposed: a server task's stack budget is a stated property, as
+  the entrypoint's already is (=async_entrypoint.rs= module docs, "Measurement"),
+  and no task path of a debug build runs within a few hundred KB of its thread's
+  limit. Today the margin is unknown and shrinks silently as the handlers grow,
+  the same way the start-up path crept up to the test thread's limit before
+  =2d0402799=; the failure is =fatal runtime error: stack overflow= with no
+  backtrace, on whichever platform's frame layout crosses first.
+
+* Evidence
+
+  - =git show 2d0402799= (commit message: bisection, gdb measurements, before/after
+    table).
+  - =crates/ah-cli/src/main.rs= =main=: runtime built inside
+    =run_on_entrypoint_stack("ah-main", ...)= without =thread_stack_size=.
+  - =crates/ah-rest-server/src/main.rs= =main=: =#[tokio::main]=.
+  - Several =ah-rest-server= tests already work around the same pressure with
+    64 MiB threads (=chat_matrix_thread_fetch.rs=, =gw_operations.rs=,
+    =gw_script_action_wait.rs=, =hosted_boot_pg.rs=).
+
+* Suggested direction
+
+  Two options, not exclusive:
+
+  1. A shared runtime builder in =ah_core::async_entrypoint= that sets
+     =thread_stack_size= (and is used by every server-hosting binary), sized from a
+     measurement of the deepest request path as =ENTRYPOINT_STACK_BYTES= was. Cost:
+     reserved address space per worker (not committed memory), and a larger stack
+     hides the next increase unless a test pins the margin.
+  2. Measure and box the large handler futures (as =2d0402799= did for start-up),
+     plus a debug-build test that runs representative requests on a runtime whose
+     workers are deliberately *smaller* than the default, so growth fails a test
+     instead of a user's server. Cost: per-path work, and boxing does not move the
+     poll frames themselves.
+
+* Related
+
+  - =2d0402799= closed =issues/2026-10-17-two-wa5-e2e-tests-overflow-the-test-threads-stack.org=.
+  - =crates/ah-core/src/async_entrypoint.rs= (the entrypoint half of the same bug
+    class, with its measurement).

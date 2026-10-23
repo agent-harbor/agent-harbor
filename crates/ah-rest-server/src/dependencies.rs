@@ -83,8 +83,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// request role only reads it and gets nothing on its id sequence.
 /// `login_requests` is never deleted, and its inserts draw from the owned
 /// `login_requests_id_seq`. `fs_snapshots` (the REST timeline's snapshot
-/// metadata) is only read and inserted, and its inserts need only USAGE on
-/// `fs_snapshots_id_seq`. Only the local daemon writes `cloud_image_intents`
+/// metadata and the registry of executor-held snapshots) is read, inserted and
+/// deleted (an executor-held snapshot's entry, once its executor deleted it),
+/// never updated, and its inserts need only USAGE on `fs_snapshots_id_seq`.
+/// Only the local daemon writes `cloud_image_intents`
 /// and `image_gc_reconciliation_runs`; hosted serving only reads them for the
 /// starting-point image-GC status. No hosted path writes `org_executor_policies`, so
 /// the request role only reads it (a tenant request must not lift its own
@@ -98,17 +100,30 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// ([`validate_real_hosted_task_wait_events_posture`]). The execution profile
 /// relations (published revisions, bindings, binding revisions) are immutable
 /// history: SELECT and INSERT only, and their text keys have no sequence; so
-/// are the execution contracts admission persists before dispatch.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 12] = [
+/// are the execution contracts admission persists before dispatch. Binding
+/// budgets are set, topped up and removed by their routes (all four
+/// privileges); conversation dispatches advance through their states and are
+/// never deleted (no DELETE). Neither has a sequence. The login-mailbox owner
+/// rows are set up, rotated, updated with their pending login's profile and
+/// revoked by the `/api/v1/login-mailboxes` routes (all four privileges, no
+/// sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
+    ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
+    ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("events", "SELECT", ""),
     ("execution_contracts", "INSERT,SELECT", ""),
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
-    ("fs_snapshots", "INSERT,SELECT", "USAGE"),
+    ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
+    (
+        "inbound_login_mailbox_owners",
+        "DELETE,INSERT,SELECT,UPDATE",
+        "",
+    ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
@@ -123,11 +138,15 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 12] = [
 /// `crates/ah-migrate/src/lib.rs`): the request role holds no table, column or
 /// sequence privilege, neither worker principal holds any, and maintenance
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
-/// are here too: no hosted subscriber runs yet. The feed log itself has hosted
+/// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
+/// tokens, device revocations and registrations: their routes are mounted on
+/// the open server only (`handlers::llm_proxy`). So are the account limits
+/// dashboard's tables (`20261021000100_account_limits`), which only the local
+/// daemon and the open server use. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 8] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 17] = [
     "agents",
     "runtimes",
     "operations",
@@ -136,6 +155,15 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 8] = [
     "org_cell_route_cache",
     "org_cell_route_history",
     "workspace_feed_checkpoints",
+    "llm_proxy_tokens",
+    "llm_proxy_revoked_devices",
+    "llm_proxy_registrations",
+    "account_limit_windows",
+    "account_limit_observations",
+    "account_credential_facts",
+    "account_limit_collector_state",
+    "account_limit_sync_cursors",
+    "account_limit_sync_devices",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -3650,6 +3678,27 @@ async fn validate_real_hosted_ported_background_worker(
     Ok(())
 }
 
+/// The file a SQLite `database_path` names (`/path/db.sqlite`,
+/// `sqlite:/path/db.sqlite`, `sqlite:///path/db.sqlite?mode=rwc`), or `None`
+/// for an in-memory or PostgreSQL database — nothing another process could
+/// open.
+fn sqlite_database_file(database_path: &str) -> Option<std::path::PathBuf> {
+    let trimmed = database_path.trim();
+    if trimmed.is_empty()
+        || trimmed == ":memory:"
+        || trimmed.starts_with("postgres:")
+        || trimmed.starts_with("postgresql:")
+    {
+        return None;
+    }
+    let path = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
+    let path = path.split('?').next().unwrap_or(path);
+    (!path.is_empty() && path != ":memory:").then(|| std::path::PathBuf::from(path))
+}
+
 fn background_database_path(config: &ServerConfig, real_hosted: bool) -> Result<&str> {
     if real_hosted {
         config.platform.worker_database_url.as_deref().ok_or_else(|| {
@@ -3733,12 +3782,80 @@ async fn build_enrollment_service(
     }
 }
 
+/// How [`DefaultServerDependencies::build`] wires the instance.
+struct BuildOptions {
+    /// Whether the task executor runs. A read-only replay server must not pick
+    /// up queued persisted sessions.
+    start_executor: bool,
+    /// Test-support seam into the executor's launches.
+    #[cfg(feature = "test-support")]
+    launch_probe: Option<Arc<dyn crate::launch_fence::LaunchProbe>>,
+    /// Test-support seam into the session store's inserts.
+    #[cfg(feature = "test-support")]
+    insert_probe: Option<Arc<dyn crate::models::SessionInsertProbe>>,
+}
+
+impl BuildOptions {
+    fn serving() -> Self {
+        Self {
+            start_executor: true,
+            #[cfg(feature = "test-support")]
+            launch_probe: None,
+            #[cfg(feature = "test-support")]
+            insert_probe: None,
+        }
+    }
+
+    fn read_only() -> Self {
+        Self {
+            start_executor: false,
+            ..Self::serving()
+        }
+    }
+}
+
+/// The future of [`DefaultServerDependencies::build`], on the heap.
+///
+/// Awaited unboxed, `build`'s state machine would be embedded in its caller's
+/// future and in its caller's caller's, and in an unoptimized build each of
+/// their poll frames keeps stack slots for it as well. Server start-up is
+/// already deep (see [`crate::server::ServerFuture`]), so every public
+/// constructor returns this boxed future and its callers hold only a pointer.
+type BuildFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<DefaultServerDependencies>> + Send>>;
+
 impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
-    pub fn new(
+    pub fn new(config: ServerConfig) -> BuildFuture {
+        Self::build_boxed(config, BuildOptions::serving())
+    }
+
+    /// [`Self::new`], with a [`crate::launch_fence::LaunchProbe`] installed on
+    /// the task executor (tests that stop or cancel a session at a chosen
+    /// point of its launch only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_with_launch_probe(
         config: ServerConfig,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'static>> {
-        Box::pin(async move { Self::build(config, true).await })
+        probe: Arc<dyn crate::launch_fence::LaunchProbe>,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::serving();
+        options.launch_probe = Some(probe);
+        Self::build_boxed(config, options)
+    }
+
+    /// [`Self::new_read_only`], with a [`crate::models::SessionInsertProbe`]
+    /// installed on the session store (tests of a session insert that fails
+    /// between its row and its commit only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_read_only_with_insert_probe(
+        config: ServerConfig,
+        probe: Arc<dyn crate::models::SessionInsertProbe>,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::read_only();
+        options.insert_probe = Some(probe);
+        Self::build_boxed(config, options)
     }
 
     /// Build dependencies for read-only replay/inspection.
@@ -3746,11 +3863,17 @@ impl DefaultServerDependencies {
     /// This wires the same database and session-store stack as `new()`, but does
     /// not start the task executor. Historical replay servers must not pick up
     /// queued persisted sessions and execute them as fresh work.
-    pub async fn new_read_only(config: ServerConfig) -> Result<Self> {
-        Self::build(config, false).await
+    pub fn new_read_only(config: ServerConfig) -> BuildFuture {
+        Self::build_boxed(config, BuildOptions::read_only())
     }
 
-    async fn build(config: ServerConfig, start_executor: bool) -> Result<Self> {
+    /// [`Self::build`] behind a pointer ([`BuildFuture`]).
+    fn build_boxed(config: ServerConfig, options: BuildOptions) -> BuildFuture {
+        Box::pin(Self::build(config, options))
+    }
+
+    async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
+        let start_executor = options.start_executor;
         // Notification-Routing A.1 wires its own SqlitePool against the
         // same database URL (sqlite only — postgres support lands later).
         // Captured here so we can build the store after the main DB.
@@ -4054,6 +4177,11 @@ impl DefaultServerDependencies {
         let session_store = session_store.with_server_workspace_inspection(
             crate::hosted_placement::local_execution_allowed(&config),
         );
+        #[cfg(feature = "test-support")]
+        let session_store = match options.insert_probe.clone() {
+            Some(probe) => session_store.with_insert_probe(probe),
+            None => session_store,
+        };
         // Agent Notification Channel M7, class 3: a finalized feedback answer
         // or Manager correction becomes a pointer on the recipient's
         // notification queue. The queue lives in the notification store's
@@ -4176,6 +4304,13 @@ impl DefaultServerDependencies {
         } else {
             Arc::clone(&channel_store)
         };
+        // The deployment's SDK signing key when one is configured (a hosted
+        // deployment cannot boot without it), so every replica verifies the
+        // tokens every other replica mints, across restarts too. Created before
+        // the executor, which mints session capability tokens with it (SDS5).
+        let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::for_deployment(
+            config.platform.sdk_token_key.as_ref(),
+        ));
         // One set of side-effect counters for the instance: the request
         // handlers (task creation, subscriptions) and the executor (clones,
         // process starts, credential release) both count into it.
@@ -4196,23 +4331,32 @@ impl DefaultServerDependencies {
                     None,
                 ),
             );
-            let task_executor = Arc::new(
-                build_default_task_executor(
-                    Arc::clone(&background_db),
-                    Arc::clone(&background_session_store),
-                    &config,
-                    background_database_path,
-                    Arc::clone(&branch_maintenance_service),
-                )
-                // Admission reads (the session's contract, and the grants it is
-                // re-authorized against at dispatch) run in the session's org's
-                // signed REQUEST transaction: on a real hosted cell
-                // `background_db` is the worker login, which holds no grant on
-                // `execution_contracts`, `workspaces` or `team_members`.
-                .with_admission_database(Arc::clone(&db))
-                .with_handoff_feedback_relay(feedback_relay)
-                .with_side_effects(Arc::clone(&side_effects)),
-            );
+            let task_executor = build_default_task_executor(
+                Arc::clone(&background_db),
+                Arc::clone(&background_session_store),
+                &config,
+                background_database_path,
+                Arc::clone(&branch_maintenance_service),
+            )
+            // Admission reads (the session's contract, and the grants it is
+            // re-authorized against at dispatch) run in the session's org's
+            // signed REQUEST transaction: on a real hosted cell
+            // `background_db` is the worker login, which holds no grant on
+            // `execution_contracts`, `workspaces` or `team_members`.
+            .with_admission_database(Arc::clone(&db))
+            // SDS5: every locally launched session gets its capability token.
+            .with_session_capabilities(crate::data_auth::SessionCapabilities::new(
+                Arc::clone(&sdk_tokens),
+                config.session_listener_addr,
+            ))
+            .with_handoff_feedback_relay(feedback_relay)
+            .with_side_effects(Arc::clone(&side_effects));
+            #[cfg(feature = "test-support")]
+            let task_executor = match options.launch_probe {
+                Some(probe) => task_executor.with_launch_probe(probe),
+                None => task_executor,
+            };
+            let task_executor = Arc::new(task_executor);
             let executor_abort_handle = task_executor.start();
             let task_controller: Arc<dyn TaskController> = task_executor.clone();
             (Some(task_controller), Some(executor_abort_handle))
@@ -4370,20 +4514,55 @@ impl DefaultServerDependencies {
             crate::grantee_resolver::DefaultGranteeResolver::new(db.clone()),
         );
 
-        // The deployment's SDK signing key when one is configured (a hosted
-        // deployment cannot boot without it), so every replica verifies the
-        // tokens every other replica mints, across restarts too.
-        let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::for_deployment(
-            config.platform.sdk_token_key.as_ref(),
+        let chat_history_keys =
+            crate::state::production_chat_history_keys(config.chat_history_key_storage);
+        // SDS6: data-endpoint reads are budgeted, masked and audited; bursts
+        // and step-up lockouts reach the deployment owner's inbox when the
+        // notification store is wired, the daemon log otherwise.
+        let data_access_alerts: Arc<dyn crate::data_access::DataAccessAlerts> =
+            match (&notification_routes, &notification_resolver) {
+                (Some(store), Some(resolver)) => {
+                    let org_id =
+                        ah_local_db::TenantContext::default().org_id().as_str().to_string();
+                    let router =
+                    ah_notification_routing::BasicNotificationRouter::with_resolver_and_awaiters(
+                        store.clone(),
+                        notification_sinks.clone(),
+                        resolver.clone(),
+                        notification_awaiters.clone(),
+                        org_id.clone(),
+                    );
+                    Arc::new(crate::data_access::NotificationAlerts::new(
+                        Arc::new(router),
+                        org_id,
+                    ))
+                }
+                _ => Arc::new(crate::data_access::LogAlerts),
+            };
+        let step_up_factors = match &config.step_up_factors_path {
+            Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
+            None => crate::data_access::step_up::StepUpFactorStore::in_memory(),
+        };
+        if step_up_factors.is_corrupt() {
+            tracing::error!(
+                "the step-up factor file is unreadable or malformed; step-up by passphrase or \
+                 passkey is unavailable until it is fixed or removed"
+            );
+        }
+        let data_access = Arc::new(crate::data_access::DataAccess::new(
+            config.data_access_policy.clone(),
+            step_up_factors,
+            ah_user_presence::SystemUserPresence::shared(),
+            data_access_alerts,
         ));
+        let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
         let state = AppState {
             db,
             background_db,
             config,
+            chat_history_keys,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
-            credentials: Some(Arc::new(
-                crate::credentials_provider::InMemoryCredentialsProvider::new(),
-            )),
+            credentials,
             session_store: session_store_trait,
             background_session_store: background_session_store_trait,
             agentharborfs_snapshots,
@@ -4415,6 +4594,8 @@ impl DefaultServerDependencies {
             pdf_renderer: None,
             onboarding: None,
             sdk_tokens,
+            ui_auth: Default::default(),
+            data_access,
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,
@@ -4756,7 +4937,8 @@ fn build_default_task_executor(
     .with_operation_execution(
         Arc::new(config.operations.clone()),
         config.operation_execution_lease,
-    );
+    )
+    .with_session_database(sqlite_database_file(background_database_path));
     let executor = match config.execution.max_concurrent_sessions {
         Some(max) => executor.with_max_concurrent_tasks(max),
         None => executor,
@@ -5243,19 +5425,19 @@ async fn backfill_recordings_index_from_events_ahr(
     Ok(backfilled)
 }
 
+/// Test seam: while `<recordings_dir>/.ah-test-backfill-gate` exists the
+/// backfill waits before it scans anything, so a test can hold it for as long
+/// as it needs to observe what construction did without it, whatever the load.
 #[cfg(test)]
 async fn maybe_delay_recordings_index_backfill_for_tests(recordings_dir: &Path) {
-    let delay_path = recordings_dir.join(".ah-test-backfill-delay-ms");
-    let Ok(delay_ms) = std::fs::read_to_string(delay_path) else {
-        return;
-    };
-    let Ok(delay_ms) = delay_ms.trim().parse::<u64>() else {
-        return;
-    };
-    if delay_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    let gate = recordings_dir.join(RECORDINGS_INDEX_BACKFILL_TEST_GATE);
+    while gate.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
+
+#[cfg(test)]
+const RECORDINGS_INDEX_BACKFILL_TEST_GATE: &str = ".ah-test-backfill-gate";
 
 #[cfg(not(test))]
 async fn maybe_delay_recordings_index_backfill_for_tests(_recordings_dir: &Path) {}
@@ -5422,6 +5604,35 @@ mod tests {
         Mutex,
         atomic::{AtomicBool, Ordering},
     };
+
+    /// The executor hands a session's recorder the server's session database
+    /// only when it is a file: a SQLite path in any of its spellings, never an
+    /// in-memory or PostgreSQL database.
+    #[test]
+    fn sqlite_database_file_names_only_a_file() {
+        for (path, file) in [
+            ("/srv/ah/daemon.sqlite", Some("/srv/ah/daemon.sqlite")),
+            (
+                "sqlite:/srv/ah/daemon.sqlite",
+                Some("/srv/ah/daemon.sqlite"),
+            ),
+            (
+                "sqlite:///srv/ah/daemon.sqlite?mode=rwc",
+                Some("/srv/ah/daemon.sqlite"),
+            ),
+            (":memory:", None),
+            ("sqlite::memory:", None),
+            ("postgres://worker@db/ah", None),
+            ("postgresql://worker@db/ah", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                sqlite_database_file(path),
+                file.map(std::path::PathBuf::from),
+                "{path}"
+            );
+        }
+    }
 
     struct TestLog {
         path: PathBuf,
@@ -6099,6 +6310,7 @@ mod tests {
             Extension(tenant.clone()),
             State(state.clone()),
             AxumPath(session_id.to_string()),
+            None,
             recording_append_headers(4),
             recording_frame(4, &running),
         )
@@ -6116,6 +6328,7 @@ mod tests {
             Extension(tenant.clone()),
             State(state.clone()),
             AxumPath(session_id.to_string()),
+            None,
             Json(RecordingFinalizeRequest { final_event_seq: 4 }),
         )
         .await
@@ -6136,6 +6349,7 @@ mod tests {
             Extension(tenant),
             State(state),
             AxumPath(session_id.to_string()),
+            None,
             recording_append_headers(5),
             recording_frame(5, &SessionEvent::status(SessionStatus::Running, 4)),
         )
@@ -6229,10 +6443,13 @@ mod tests {
             serde_json::to_vec(&SessionEvent::status(SessionStatus::Completed, 1))?,
         )))?;
         writer.finalize()?;
-        // Keep the injected backfill delay comfortably above the construction
-        // timeout. This preserves the "does not wait for backfill" signal while
-        // allowing full-workspace SQLite/migration contention during setup.
-        std::fs::write(recordings_dir.join(".ah-test-backfill-delay-ms"), "15000")?;
+        // Hold the backfill until construction has returned. Construction
+        // that waited for it would never return, so the bound below only has
+        // to exceed how long construction takes under a loaded full suite
+        // (migrations of a fresh database) -- not race a fixed backfill delay,
+        // which it lost on a loaded Linux host.
+        let gate = recordings_dir.join(RECORDINGS_INDEX_BACKFILL_TEST_GATE);
+        std::fs::write(&gate, b"")?;
 
         let config = ServerConfig {
             database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
@@ -6241,13 +6458,18 @@ mod tests {
         };
 
         let deps = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(120),
             DefaultServerDependencies::new(config),
         )
         .await
         .expect("production dependency construction must not wait for recordings_index backfill")?;
         let (state, abort_handles) = deps.into_state_with_abort_handles();
         let store = RecordingsIndexStore::new(state.db.pool());
+        assert!(
+            store.get(session_id).await?.is_none_or(|row| row.acknowledged_seq == 0),
+            "construction returned before the held backfill indexed anything"
+        );
+        std::fs::remove_file(&gate)?;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         let row = loop {

@@ -41,8 +41,8 @@ ah-vault-crypto = { workspace = true }
 # here would be reported as a dependency edge that does not exist -- which is
 # how the first draft of this comment reintroduced the false positive the
 # path-based gate was adopted to remove. Both spellings live in the ledger
-# (`platform/specs/Third-Party-Web-Integration.milestones.org`, M24's edge
-# entry), which is prose and not a manifest, so neither gate reads it.
+# (`platform/specs/Third-Party-Web-Integration.part4-M21-M24.milestones.org` §M24 "verifiable-client browser executor",
+# M24's edge entry), which is prose and not a manifest, so neither gate reads it.
 ah-transparency-log = { workspace = true }
 
 # The release entry a log leaf is taken over, and the on-disk pin policy.

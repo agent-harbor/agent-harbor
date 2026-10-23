@@ -5,9 +5,9 @@ use crate::{
     BrowserFamily, BrowserId, BrowserProfileSurvey, BrowserSurvey, BrowserSurveyEntry,
     CookieStoreScheme, DetectError, ImportBlocker, ImportCapability, LinuxKeyringBackend,
 };
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use glob::glob;
 use rookie::config::{Browser as RookieBrowserConfig, get_browser_config};
-use rusqlite::{Connection, OpenFlags};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -505,10 +505,9 @@ fn classify_chromium_store(
     crypt_name: &str,
     keyring_probe: &dyn KeyringProbe,
 ) -> Result<(CookieStoreScheme, ImportCapability), DetectError> {
-    let conn = Connection::open_with_flags(
-        cookie_db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    // A browser's store is a foreign file: open it with the untrusted-database
+    // hardening (see `ah-foreign-sqlite`).
+    let conn = open_foreign_sqlite(cookie_db_path, ForeignOpenOptions::new())?;
     let mut stmt = conn.prepare(
         "SELECT encrypted_value FROM cookies WHERE length(encrypted_value) > 0 LIMIT 32",
     )?;
@@ -805,5 +804,38 @@ fn capitalize(s: &str) -> Cow<'_, str> {
     match chars.next() {
         Some(first) => Cow::Owned(first.to_uppercase().collect::<String>() + chars.as_str()),
         None => Cow::Borrowed(""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SDS2: the classifier opens a browser's store with the untrusted-database
+    /// hardening, so a file that is not a database is refused by `quick_check`
+    /// (an unhardened open would only fail later, in the query, as a plain
+    /// SQLite error).
+    #[test]
+    fn test_classify_refuses_non_database_store_through_hardened_open() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = dir.path().join("Cookies");
+        fs::write(&store, b"invented non-database bytes ".repeat(300)).expect("write");
+
+        let error = classify_chromium_store(
+            BrowserId::Chrome,
+            &store,
+            "chrome",
+            &StaticKeyringProbe::default(),
+        )
+        .expect_err("a non-database store must be refused");
+        assert!(
+            matches!(
+                error,
+                DetectError::ForeignDb(
+                    ah_foreign_sqlite::ForeignSqliteError::IntegrityCheckFailed { .. }
+                )
+            ),
+            "{error}"
+        );
     }
 }

@@ -67,7 +67,7 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  expectedDependencyManifestFingerprint = "b3ee6785953b9f59631e1520daf0c0def375af0fde67332e7c2748de0595a52f";
+  expectedDependencyManifestFingerprint = "384526e0a763e4ed081fc372bcd14ff4f4e1578ede39752c9f076bc3e35e1f9e";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -168,7 +168,7 @@ let
     # Hash of the populated yarn-berry cache for the whole workspace. Recompute
     # (set to lib.fakeHash, build, pin the reported value) whenever yarn.lock or
     # any workspace dependency set changes.
-    outputHash = "sha256-A0nF+mdYAjuXL9+ngIcFhgSQRYxIrs4ooTcPhpiTcCA=";
+    outputHash = "sha256-24plmbNs6+2VI8ZfZsfoD9vQ2XasJh8EKef71kRHheU=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------
@@ -211,4 +211,8 @@ let
 in
 {
   inherit webui-csr-deps webui-csr;
+  # Shared with nix/macos-app.nix, whose Electron main/renderer build runs in
+  # the same yarn workspace offline from the same fixed-output cache. Exporting
+  # them adds no derivation and leaves the two above unchanged.
+  inherit nodejs yarn webuiBuildSrc;
 }

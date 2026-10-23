@@ -1,73 +1,74 @@
-### **Unlocking Developer Productivity: The Agent Harbor Advantage**
+# Agent Harbor — Technical & Executive One-Pager
 
-**For Marketing & Business Development Teams**
+Agent Harbor is an AGPL-licensed **sandboxed execution environment and orchestration layer** for the AI coding and specialist agents teams already use (`Claude Code`, `OpenAI Codex`, `xAI Grok`, `AntiGravity (agy)`, `GitHub Copilot`, `Cursor`, `Amp`, `OpenCode`, `Goose`).
 
-#### **Executive Summary**
-
-agent-harbor is a comprehensive platform engineered to unlock maximum developer productivity through effective and secure AI agent delegation. Our key innovations directly address the limitations of existing tools. We provide **instantaneous, sandboxed workspaces** for local and on-premise agent runners, eliminating slow setup times. We offer a unique **agent time-travel** feature that allows developers to rewind and precisely guide an agent's work, ensuring quality without constant live supervision. Furthermore, we empower agents to validate code across **multiple operating systems in parallel**, a critical capability for professional development. By combining the autonomous, "fire-and-forget" experience of cloud systems with the speed of a local environment, agent-harbor allows developers to truly focus on high-level architecture and innovation.
+It scales from a zero-ceremony local CLI wrapper for a single engineer up to a multi-host, cross-department control plane driving hundreds of concurrent agents across **Development, Marketing, Finance, and Legal**.
 
 ---
 
-#### **The Agent Harbor Difference: Key Benefits**
+## Who It Is For
 
-While cloud-based AI coding assistants offer a glimpse into the future, agent-harbor delivers a practical, powerful, and polished solution for today.
-
-- **Parallel, Autonomous Workstreams:** Launch multiple, fully sandboxed AI agents that can work on different tasks concurrently. Unlike local agents that require developers to approve each command—interrupting their workflow and stealing focus—our sandboxed environment enables true autonomy. Developers can delegate a task and switch their attention to other productive activities, confident that the agent can work safely and without interruption until it delivers a high-quality, test-passing Pull Request.
-- **Multi-OS Validation in Parallel:** Empower agents to run builds and tests across multiple operating systems simultaneously. By leveraging local VMs or distributed build environments connected by the high-speed Mutagen file synchronization tool, an agent can validate its changes on Linux, macOS, and Windows in parallel, ensuring comprehensive test coverage without slowing down the development cycle.
-- **Precision Intervention with Agent Time-Travel:** Go beyond live monitoring. Our unique session recording and branching functionality allows developers to rewind an agent's entire work session, inspect the filesystem at any precise moment, and branch off with new instructions to correct the agent's course.
-- **Instantaneous, Isolated Workspaces:** Leveraging Copy-on-Write (CoW) filesystem snapshots like ZFS and Btrfs, we can create fully isolated, writable snapshots of a project's entire working tree in milliseconds. This means agent start-up is nearly instantaneous, and incremental builds work perfectly, dramatically reducing agent waiting time.
-- **Seamless Environment Replication:** With first-class support for `devcontainers`, Nix, and Spack, we eliminate environment configuration drift. Developers can define their exact development environment once, ensuring local agents, on-premise clusters, and cloud agents all operate with identical tooling, dependencies, and configurations.
-- **Auditable & Collaborative History:** Every task is recorded, creating a fully auditable trail of all work performed. This history can be stored either directly in the project's version control system or within the on-premise company backend, accessible through a dedicated web portal.
+- **Individual Engineers & Terminal Power Users:** Prepend `ah` to any existing agent command (`ah claude`, `ah codex`, `ah agy`) to keep your native TUI, flags, and working directory while gaining OS kernel sandboxing, sub-second Copy-on-Write (CoW) workspaces, anti-halting supervision, and mid-turn time travel — locally, offline, and free.
+- **Engineering Teams:** Let terminal power users stay in `tmux` while the rest of the team assigns work from Slack, GitHub, Linear, or email, answers prioritized blockers in the **Smart Inbox**, pools team subscriptions for automatic quota failover, and runs parallel adversarial multi-vendor code reviews (`ah review`) before human review.
+- **Agentic Organizations & Regulated Enterprises:** Brief persistent **Manager and Executive Agents** with durable memory, scheduled tasks, deny-by-default inbound channel policies, per-department hard spend circuit breakers, wire-level **Outbound Secret Shielding**, and SOC 2 / ISO 27001 / OpenTelemetry audit trails — running either on **TEE hardware-isolated `agent-harbor.com`** or **100% self-hosted inside your perimeter**.
 
 ---
 
-#### **Addressing the Pains of Modern AI-Assisted Development**
+## Why Existing Setups Break at 5+ Agents (and How Agent Harbor Solves Each Bottleneck)
 
-We directly solve the most common frustrations developers and organizations face with existing AI coding platforms.
+Running one interactive agent in an IDE or terminal is already solved by stock tools. The bottlenecks appear when you try to run **5 to 100+ concurrent sessions** across real repositories and multi-day horizons.
 
-##### **Problem 1: The "Setup Tax" and Prohibitively Slow Start-Up Times**
+### 1. Why Agents Stop → Concrete Anti-Halting Engineering
 
-Cloud agents like Codex and Jules are ineffective without a perfectly replicated development environment. Developers must spend significant time writing and debugging complex setup scripts before any meaningful work can start. Worse, these scripts must be executed from scratch for every new task, making agent start-up painfully slow and expensive.
+Left unattended, standard CLI agents stall within minutes on interactive prompts, hung test suites, lint loops, or 5-hour subscription rate limits. Agent Harbor replaces manual babysitting with four concrete systems layers:
 
-**Our Solution: A Spectrum of Instant-On Environments**
-agent-harbor offers a range of start-up options to fit any scenario, all managed through a unified, seamless user experience. We support and augment all existing CLI, GUI and cloud agent environments to ensure a consistent workflow, regardless of the underlying agent runner.
+- **Dynamic & Static Binary Command Interception:** Rewrites CLI invocations in flight to disable pagers (`git`, `less`, `systemctl`), inject non-interactive flags, and prevent REPL or editor traps before they ever block a PTY.
+- **Automated Stack-Trace & Process-Tree Inspection:** Detects deadlocks, hung network waits, and infinite loops in stuck child processes or test suites, captures stack traces and open socket states, and injects root-cause diagnostics directly into the agent's next turn.
+- **Active Proxy Auto-Fixing & Loop Detection:** Intercepts tool calls to correct malformed commands and runs linters/formatters automatically on produced files in flight, sparing LLM turns.
+- **Asynchronous Smart Inbox & Credential Rotation:** Pools multiple accounts and providers (`ah vault`) to fail over transparently when a subscription hits a quota wall, while routing only genuine architectural or policy questions to the human operator's **Smart Inbox** (web, desktop, mobile, Slack, email, or voice).
 
-- **Local & On-Premise:** Launch agents locally or on an on-premise cluster, leveraging a full development environment. With our snapshot technology, a new, fully-provisioned agent workspace can be started in milliseconds.
-- **Third-Party Cloud Environments:** Keep the option to use all existing and future cloud solutions through off-the-shelf setup scripts, prompt engineering and UI automation that ensures the full agent-harbors experience just works.
+### 2. Why Agents Build the Wrong Thing → Spec-Driven Synthesis & Adversarial Multi-Vendor Review
 
-##### **Problem 2: The "Runaway Agent" and Lack of Precise Control**
+Autonomous execution is only as good as the specification driving it and the verification gating it:
 
-AI agents are fast, but they can quickly go down the wrong implementation path or give up on meeting all stated requirements when they face difficulties. Trying to interject and correct them during a live session is often difficult and imprecise, leading to wasted time and suboptimal results.
+- **Direct Bridge to Web-Only Frontier Models (`ah ask`):** Queries authenticated browser sessions and API bridges for **ChatGPT (`Pro` and `Deep Research`)** and **Gemini (`Deep Think` and `Deep Research`)** directly from the CLI (`ah ask --deep-research`, `ah ask --deep-think`).
+- **End-to-End Spec & Campaign Pipeline (`ah research` → `ah spec` → `ah plan` → `ah implement`):** Uses multi-provider deep research to synthesize exhaustive feature maps (`ah research`), refines specifications and milestone plans to convergence with Pro / Deep-Think reasoning (`ah spec`, `ah plan`), and executes multi-milestone campaigns across parallel computers (`ah implement`).
+- **Parallel Cross-Vendor Code Review (`ah review`):** Because CoW snapshots take milliseconds, Agent Harbor fans out parallel adversarial reviews across different model families (e.g., Codex, Claude, and Grok) across 18 specialized review lenses (`Security-Execution-Boundaries`, `Test-Integrity`, `Concurrency`, `Goal-Adherence`) and synthesizes their findings before a human reviews the PR.
 
-**Our Solution: Precise Guidance with Agent Time-Travel**
-Our platform's most powerful feature provides a complete solution.
+### 3. Why `git worktree` and Unsandboxed Local Runs Don't Scale → Sub-Second CoW Snapshots & Custom Cross-OS Sandboxing
 
-- **Session Recording:** Every agent session, including all terminal I/O, is recorded.
-- **Filesystem Snapshots:** At key moments (e.g., before and after a command runs), we take a near-instantaneous, low-overhead snapshot of the entire workspace.
-- **Time-Travel & Branching:** A developer can pause the session playback at any point, explore the exact state of the code from that moment, and if a correction is needed, create a new session branch. This launches a _new_ agent session from that precise point in time with a new, corrective instruction, creating a parallel timeline without disrupting the original. This is the ultimate tool for guiding agents effectively.
+Checking out five `git worktree` copies of a large Rust, C++, or TypeScript monorepo duplicates tens of gigabytes and forces five cold rebuilds — while two agents running `npm test` or `pkill` in parallel collide on ports and processes.
 
-##### **Problem 3: The Local Agent's Dilemma: Security vs. Productivity**
+- **Sub-Second Copy-on-Write Workspaces (`AgentHarborFS`, `ZFS`, `Btrfs`, `APFS`, `ReFS`):** Creates isolated workspaces in milliseconds using native CoW filesystems or **AgentHarborFS** (our cross-platform CoW filesystem built on FUSE, macOS FSKit, and Windows WinFsp). Every parallel branch reuses warm `target/` and `node_modules/` caches without duplicating disk blocks or breaking relative paths.
+- **Linux-Namespace-Like Session Isolation Across Linux, macOS, and Windows:** Built on Linux namespaces + Landlock + seccomp, macOS `AgentHarborFS` overlay + chroot + Seatbelt deny-by-default profiles, and Windows job objects + filesystem virtualization. Ten concurrent agents on the same workstation can bind `localhost:3000` and run integration suites simultaneously without port collisions or cross-session process killing — while still installing packages, running containers, and attaching debuggers inside the boundary.
+- **Wire-Level Outbound Secret Shielding:** Credentials live in the proxy layer or are replaced in flight with synthetic placeholders before outbound HTTPS/TLS requests ever leave the sandbox; the agent process never needs raw production secrets in its context, and LLM providers never receive `.env` keys or tokens.
+- **Published Sandbox Boundary:** We document what the sandbox stops and **what it doesn't stop** (explicitly mounted host paths, allowed egress domains, and authorized external service side channels), with human-readable policy files and a public benchmark repository so every performance and isolation claim is reproducible on your hardware.
 
-Many local AI agents have direct access to a developer's machine. To prevent catastrophic accidents from prompt injection or agent error, they must ask for confirmation before executing commands. This constant supervision shatters developer concentration and negates the primary benefit of delegation—freeing up the developer's time and focus.
+### 4. Why Single-Machine vs. Cloud-Only Is a False Choice → Hybrid Fleet, Time Travel & Live Session Mobility
 
-**Our Solution: Secure Autonomy with Sandboxed Workspaces**
-agent-harbor resolves this dilemma by providing the best of both worlds. We enable the cloud-like autonomous experience, but without the downsides. By creating secure, sandboxed workspaces for every task using filesystem snapshots and container technologies, we isolate the agent from the host system. Within this secure sandbox, the agent can operate autonomously without requiring confirmation for every command. This allows the developer to truly "fire-and-forget," focusing on other critical work until the agent reports back with a completed, high-quality result.
+A single laptop thermal-throttles at 5–10 parallel builds, while cloud-only sandboxes charge a heavy markup and force slow cold-boot setup scripts on every task.
+
+- **Enlist Any Machine in One Command (`ah login`):** Connect workstations, bare-metal build servers, Kubernetes nodes, and cloud VMs (AWS, GCP, Azure, Hetzner, DigitalOcean, OCI) over outbound-only **SPIFFE/SVID mTLS over QUIC** — no inbound firewall ports or VPNs required.
+- **Mid-Turn Time Travel & Cache-Efficient Session Forking:** Rewind any agent's timeline to any tool boundary — restoring both the exact agent conversation state and the CoW disk snapshot — or cheaply fork a running session (reusing its warm prompt cache and disk snapshot) to fix a discovered side bug without derailing the main task.
+- **Single-Command Cross-OS Session Migration (`ah agent command switch-os`):** Start an agent on your laptop or a $0.06/hr Linux runner while it reads code and edits files, then migrate the live session and workspace state to a Windows or macOS M4 executor with one command only when it needs to run OS-specific builds and tests.
+- **Cross-Agent Session Conversion (`ah session migrate`):** Hand off an active or recorded session between Claude Code, Codex, Grok, AntiGravity (`agy`), or OpenCode while preserving conversation history and workspace state whenever a provider rate-limits or goes down.
 
 ---
 
-#### **Deep Dive: Key Features**
+## Enterprise Governance, Security & Commercial Transparency
 
-- **High-Performance Workspaces via Filesystem Snapshots:**
-  The core of our speed and isolation advantage comes from our intelligent use of modern filesystems. The system automatically detects and uses the best available technology:
-  - **Linux:** ZFS and Btrfs for instant, zero-cost snapshots and clones.
-  - **Cross-Platform Fallback:** For other environments (including macOS and Windows), we can fall back to a high-performance, in-memory Copy-on-Write (CoW) filesystem that runs in user space.
+| Capability                                                | How Agent Harbor Implements It                                                                                                                                                                                                                                                                    |
+| :-------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Cryptographic Attribution & `.ahr` Evidence**           | Every command, terminal byte, and LLM request is recorded in the open `.ahr` format and bound to the authorizing SSO human principal and `[org]` role grant.                                                                                                                                      |
+| **Auditor Bundles & OTel / SIEM Streaming**               | Export SOC 2 / ISO 27001 control-mapped evidence packs, configure up to 7-year WORM retention, and stream native **OpenTelemetry (OTel)** and SIEM spans to Langfuse, Datadog, Splunk, or Grafana Tempo.                                                                                          |
+| **Deny-by-Default Inbound Channel Policies**              | Per-source quarantine, sandbox, and credential policies ensure an untrusted Slack message or prompt-injected email cannot trigger an unattended task with production credentials.                                                                                                                 |
+| **Hard Spend Circuit Breakers & Reconstructible Billing** | Declarative per-department and per-campaign caps stop both metered compute and token burn before budget overruns; 30-minute idle auto-stop; every invoice reconstructs line-by-line from a versioned public price book.                                                                           |
+| **TEE Cloud or Full Self-Hosted Exit Hatch**              | `agent-harbor.com` runs inside **Trusted Execution Environments (TEEs)** so customer data and migrated credentials remain inaccessible to our team — and the single-server control plane ships in the open AGPL core so you can export your sessions, memory, and settings and self-host anytime. |
 
-- **Deterministic Development Environments:**
-  By supporting a wide range of deterministic and hermetic build environments (Nix, Spack, devcontainers, Bazel, Buck2, BuildXL and others), we solve the "it works on my machine" problem for AI agents. This ensures that every agent, whether running locally or in a private cloud, has access to fast builds with the exact same dependencies, linters, and testing frameworks used by human developers, leading to higher-quality, more reliable results.
+---
 
-#### **Business & Organizational Impact**
+## Three Ways to Adopt Agent Harbor
 
-- **Amplify Developer Productivity:** Drastically reduce time spent on environment setup and agent supervision. Enable developers to run more AI-driven experiments in parallel, accelerating innovation.
-- **Improve Code Quality and Consistency:** Agents that can run the full suite of project tests and linters in a correct environment produce vastly superior code. The Time-Travel feature allows for meticulous review and course correction, ensuring high standards are met.
-- **Enhance Knowledge Sharing and Onboarding:** The recorded history of tasks and coding sessions creates a valuable and durable knowledge base. New hires and team members can learn by reviewing how specific problems were prompted, approached, and solved by both senior engineers and AI agents.
-- **Develop Actionable KPIs:** The transparent, auditable trace of all agent activity allows organizations to develop meaningful KPIs for AI-assisted development, track productivity gains, and identify best practices to scale across the entire team.
+1. **Change Nothing — Prepend `ah` (`ah claude`, `ah codex`, `ah agy`):** Keep your existing CLI workflow and native TUI; immediately gain local OS sandboxing, anti-halting supervision, and `.ahr` recording.
+2. **Install & Enlist Your Fleet (`ah` / `ah login`):** Connect your laptop, build servers, and cloud VMs into a unified mesh controllable from the Terminal TUI (`ah tui`), Desktop App, WebUI (`agent-harbor.com`), Editor Plugins (CodeTracer, Neovim/Vim, VS Code, Emacs, JetBrains), Mobile PWA, Chat bridges, or Voice (`ah voice`).
+3. **Self-Host inside Your Perimeter (`ah server start`):** Deploy via pre-baked cloud images (AWS AMI, GCP, Azure, Hetzner, DigitalOcean, OCI), Docker Compose, Kubernetes DaemonSets, or NixOS modules — routing all LLM egress through your existing security-approved internal proxy.

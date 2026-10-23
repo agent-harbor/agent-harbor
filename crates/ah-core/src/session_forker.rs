@@ -24,7 +24,7 @@
 //! # Session Paths by Agent Type
 //!
 //! - **Claude Code**: `~/.claude/projects/<encoded-path>/<session-id>.jsonl`
-//! - **Codex**: `~/.codex/sessions/<date>/<session>.rollout.jsonl`
+//! - **Codex**: `~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl`
 //! - **Goose**: `<goose data dir>/sessions/sessions.db` (SQLite; platform-specific,
 //!   see [`crate::agent_paths::goose_sessions_db_path`])
 //! - **OpenCode**: `~/.local/share/opencode/opencode.db` (SQLite)
@@ -41,7 +41,7 @@
 //! let mut forker = SessionForker::new(provider);
 //!
 //! // Register session writers for supported agents
-//! forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+//! forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::for_forks()));
 //!
 //! // Fork a session from a snapshot
 //! let forked = forker.fork_session(
@@ -63,7 +63,7 @@
 //! - Filesystem snapshot traits: `crates/ah-fs-snapshots-traits/src/lib.rs`
 
 use crate::AgentType;
-use crate::observed_events::ObservedEventTimeline;
+use crate::observed_events::{ObservedEventKind, ObservedEventTimeline};
 use crate::session_writer::{AgentSessionWriter, SessionFileContent};
 use ah_credentials::config::{DisjointRepoPolicyError, DisjointRepoPolicyKind};
 use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
@@ -102,6 +102,12 @@ const GROK_SESSIONS_DIR: &str = "sessions";
 const GROK_CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
 
 const GEMINI_DIR: &str = ".gemini";
+
+/// File name of an AntiGravity fork's transcript: the complete transcript
+/// `agy` writes (`transcript_full.jsonl`), because the session writer elides
+/// nothing. Equal to `ah_agents::agy_session::source::TRANSCRIPT_FULL_FILE_NAME`
+/// (asserted by a test in `ah-agents`, which ah-core cannot depend on).
+pub const ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME: &str = "transcript_full.jsonl";
 const GEMINI_PROJECTS_FILE: &str = "projects.json";
 const GEMINI_PROJECT_ROOT_FILE: &str = ".project_root";
 
@@ -109,9 +115,11 @@ const GEMINI_PROJECT_ROOT_FILE: &str = ".project_root";
 ///
 /// Gemini resumes a conversation by ID (`--resume <session-id>`). It resolves
 /// that ID by consulting `$HOME/.gemini/projects.json`, then scanning
-/// `$HOME/.gemini/tmp/<project-slug>/chats/session-*.jsonl`. Forked workspaces
-/// use an isolated HOME, so this helper can claim the basename-derived slug
-/// without interfering with the user's Gemini registry.
+/// `$HOME/.gemini/tmp/<project-slug>/chats/session-*.jsonl`. It registers
+/// `project_path` in `home`'s registry, reusing the project's slug when it is
+/// registered and claiming a free one otherwise, and leaves every other
+/// project's registration alone, so `home` may be a Gemini home in use (the
+/// launcher carries a resumed fork into the agent's own home this way).
 ///
 /// The registry and `.project_root` ownership markers mirror Gemini CLI's
 /// `ProjectRegistry` implementation, and are therefore keyed by
@@ -325,9 +333,11 @@ fn write_json_atomically(path: &Path, value: &serde_json::Value) -> std::io::Res
 /// let config = AgentLaunchConfig {
 ///     agent_type: AgentType::ClaudeCode,
 ///     workspace_path: PathBuf::from("/tmp/forked-workspace"),
-///     session_file_path: Some(PathBuf::from("/tmp/forked-workspace/.claude/projects/forked-session.jsonl")),
+///     session_file_path: Some(PathBuf::from("/tmp/forked-workspace/.claude/projects/-tmp-forked-workspace/0b5c3f2e-6a1d-4c2b-9f8e-3d7a1e5b9c40.jsonl")),
 ///     resume_identifier: None,
 ///     resume_mode: true,
+///     replay_turns: Vec::new(),
+///     pending_turn: Some("Continue from here".to_string()),
 ///     extra_args: vec!["--model".to_string(), "claude-sonnet-4-20250514".to_string()],
 ///     env_vars: Vec::new(),
 /// };
@@ -356,6 +366,27 @@ pub struct AgentLaunchConfig {
     /// When `true`, the agent should be launched with flags to resume from the session file.
     pub resume_mode: bool,
 
+    /// The user turns to replay into the freshly launched agent, in order,
+    /// when its state is restored by prompt replay rather than resume
+    /// ([`RestoreMethod::Replay`]). Empty in resume mode.
+    pub replay_turns: Vec<String>,
+
+    /// The user turn the resumed agent receives as its launch prompt, in
+    /// resume mode: the last of the turns injected at the fork point (the
+    /// earlier ones are in the session file). It is not written to the session
+    /// file, so the agent records it once, when it takes the turn.
+    ///
+    /// A resumed agent does not act on a trailing user turn it finds in its
+    /// session: `codex exec resume <id>`, `claude -p --resume <id>`,
+    /// `gemini --resume <id>` and `opencode run --session <id>` refuse to
+    /// start without a prompt, and the interactive TUIs open the session and
+    /// wait for input. So the turn is delivered as the prompt, which every
+    /// launcher passes after the resume arguments ([`Self::to_cli_args`]
+    /// carries only those). `None` when nothing was injected, and always
+    /// `None` for a replay restore, whose turns are all in
+    /// [`Self::replay_turns`].
+    pub pending_turn: Option<String>,
+
     /// Additional CLI arguments to pass to the agent.
     /// These are appended to the base command line.
     pub extra_args: Vec<String>,
@@ -383,9 +414,55 @@ impl AgentLaunchConfig {
             session_file_path: Some(session_file_path),
             resume_identifier: None,
             resume_mode: true,
+            replay_turns: Vec::new(),
+            pending_turn: None,
             extra_args: Vec::new(),
             env_vars: Vec::new(),
         }
+    }
+
+    /// The launch configuration that resumes a session the forker wrote into
+    /// `workspace_path` (the fork's working directory): resume mode over
+    /// `session_file_path`, resumed by `resume_identifier` where the agent
+    /// resumes by ID.
+    ///
+    /// It names no environment. The agent runs in the home its launcher gives
+    /// it (the AH-managed agent home, or the caller's own with
+    /// `--home-isolation host`), where its configuration and credentials are;
+    /// pointing `HOME`, `CODEX_HOME`, `GROK_HOME` or the like at the workspace
+    /// would cost the agent its authentication. The launcher instead carries
+    /// the seeded session from `session_file_path` into that home before it
+    /// starts the agent (`ah <agent> --resume-session-file`;
+    /// `ah_agents::resumed_session`).
+    ///
+    /// It is a pure function of its inputs, so a caller that recorded them
+    /// (a session branch, whose child is launched later) rebuilds exactly the
+    /// configuration [`SessionForker::fork_session_with_messages`] returned.
+    pub fn for_resumed_fork(
+        agent_type: AgentType,
+        workspace_path: PathBuf,
+        session_file_path: PathBuf,
+        resume_identifier: Option<String>,
+    ) -> Self {
+        let mut config = Self::new_for_fork(agent_type, workspace_path, session_file_path);
+        config.resume_identifier = resume_identifier;
+        config
+    }
+
+    /// The prompt the agent is launched with: the replayed turns for a replay
+    /// restore ([`Self::replay_prompt`]), else the [`Self::pending_turn`] a
+    /// resumed agent takes. `None` (launch without a prompt) when there is
+    /// neither, or the turn is empty.
+    pub fn launch_prompt(&self) -> Option<String> {
+        self.replay_prompt()
+            .or_else(|| self.pending_turn.clone())
+            .filter(|prompt| !prompt.is_empty())
+    }
+
+    /// The prompt that replays [`Self::replay_turns`] into a fresh agent: the
+    /// turns concatenated in order, or `None` when nothing is replayed.
+    pub fn replay_prompt(&self) -> Option<String> {
+        (!self.replay_turns.is_empty()).then(|| self.replay_turns.join("\n\n"))
     }
 
     /// Set the agent-native resume identifier.
@@ -450,16 +527,53 @@ impl AgentLaunchConfig {
                         );
                     }
                     AgentType::Codex => {
-                        args.push("--session".to_string());
-                        args.push(session_path.to_string_lossy().to_string());
+                        // `codex` (interactive and `exec` alike) resumes with
+                        // the `resume [SESSION_ID]` subcommand, where the ID
+                        // is the thread UUID the writer stored in the
+                        // rollout's `session_meta` header and file name; it
+                        // has no `--session` option. The Codex launcher puts
+                        // these arguments after its own options, where
+                        // `codex` parses a subcommand, and the prompt (if
+                        // any) after them, as `resume`'s `[PROMPT]`. Without
+                        // an ID, `--last` resumes the most recent thread in
+                        // the `CODEX_HOME` `codex` runs with; the Codex writer
+                        // always reports the ID, so a fork never relies on it.
+                        args.push("resume".to_string());
+                        match &self.resume_identifier {
+                            Some(id) => args.push(id.clone()),
+                            None => args.push("--last".to_string()),
+                        }
                     }
                     AgentType::Goose => {
-                        args.push("--session".to_string());
-                        args.push(session_path.to_string_lossy().to_string());
-                    }
-                    AgentType::OpenCode | AgentType::AntiGravity => {
+                        // goose (`session` and `run` alike) resumes with
+                        // `-r, --resume`, naming the session by
+                        // `--session-id <id>` (the ID the writer stored in
+                        // `sessions.db`); it has no `--session` option, and
+                        // `--path` would take the ID from the file stem
+                        // (`sessions`). Without an ID it resumes the most
+                        // recent session, which in a fork's store is the only
+                        // one.
                         args.push("--resume".to_string());
-                        args.push(session_path.to_string_lossy().to_string());
+                        if let Some(id) = &self.resume_identifier {
+                            args.push("--session-id".to_string());
+                            args.push(id.clone());
+                        }
+                    }
+                    AgentType::OpenCode => {
+                        // opencode (TUI, `run` and `attach` alike) continues a
+                        // session by ID with `-s, --session <id>`; it has no
+                        // `--resume` and no file-path form. The ID is the one
+                        // the session writer stored in `opencode.db`.
+                        if let Some(id) = &self.resume_identifier {
+                            args.push("--session".to_string());
+                            args.push(id.clone());
+                        }
+                    }
+                    AgentType::AntiGravity => {
+                        // `agy` resumes only by `--conversation=<id>` from its
+                        // `conversations/<id>.db` store, which no fork writes,
+                        // so it is restored by prompt replay
+                        // (`agent_restore_support`) and has no resume spelling.
                     }
                     AgentType::Gemini => {
                         // Gemini discovers `ConversationRecord` JSONL files in
@@ -491,6 +605,16 @@ impl AgentLaunchConfig {
                         // Copilot session reading is supported, but no native
                         // session writer/fork registration exists yet. Do not
                         // invent a file-path resume spelling here.
+                    }
+                    AgentType::Cursor => {
+                        // Cursor sessions are read (`cursor_session`), but
+                        // there is no Cursor session writer to resume from.
+                    }
+                    AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
+                        // IDE chat stores Agent Harbor reads
+                        // (`copilot_chat_session`, the Windsurf Cascade
+                        // trajectories, `zed_session`) but has no writer
+                        // for: there is no CLI to resume them with.
                     }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
@@ -567,6 +691,17 @@ pub struct ForkedSession {
     /// persists it on the child's session row and launches the child on
     /// `associated_account`.
     pub account_affinity: Option<SessionAccountAffinity>,
+
+    /// How the agent's context is restored, from the agent's
+    /// [`agent_restore_support`]. For [`RestoreMethod::Replay`] the session
+    /// file is still written (Agent Harbor's readers find the history there),
+    /// but `launch_config` is not in resume mode and carries the turns to
+    /// replay instead.
+    pub restore_method: RestoreMethod,
+
+    /// The warning a replay fallback raises, for the caller to surface (it is
+    /// also logged). `None` when the agent is resumed.
+    pub restore_warning: Option<String>,
 }
 
 impl ForkedSession {
@@ -856,6 +991,123 @@ pub fn in_place_fork_unsupported_reason(agent: &AgentType) -> Option<&'static st
     }
 }
 
+/// How far an agent's own conversation state can be restored at a
+/// `SessionMoment` (`specs/Agent-Time-Travel.md`, "Restarting the agent from a
+/// SessionMoment", support levels `checkpoint | resume | stateless`).
+///
+/// No agent Agent Harbor integrates exposes first-class checkpoints, so the
+/// catalog ([`agent_restore_support`]) declares only the two levels in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentRestoreSupport {
+    /// The agent resumes a prior session from artifacts the forker writes:
+    /// the fork is launched in resume mode over the trimmed session.
+    Resume,
+    /// The agent cannot be resumed from anything the forker writes. A restore
+    /// launches it fresh and replays the prompt turns instead, with a warning.
+    Stateless {
+        /// Why the agent cannot resume a fork.
+        reason: &'static str,
+    },
+}
+
+/// The per-agent restore catalog: the level at which
+/// [`SessionForker::fork_session_with_messages`] restores `agent`'s state.
+///
+/// A `Resume` agent must have a resume spelling in
+/// [`AgentLaunchConfig::to_cli_args`] that the agent's CLI actually accepts.
+pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
+    match agent {
+        AgentType::ClaudeCode
+        | AgentType::Codex
+        | AgentType::Goose
+        | AgentType::OpenCode
+        | AgentType::Gemini
+        | AgentType::Qwen
+        | AgentType::Grok
+        | AgentType::MockAgent
+        | AgentType::Unknown(_) => AgentRestoreSupport::Resume,
+        // `agy` resumes only by conversation ID (`--conversation=<id>`), from
+        // its SQLite/protobuf `conversations/<id>.db` store. The forker writes
+        // only the `brain/<id>/` transcript, which `agy` keeps as a mirror and
+        // never loads (docs/research/AntiGravity-Session-File-Format.md,
+        // "Forks").
+        AgentType::AntiGravity => AgentRestoreSupport::Stateless {
+            reason: "agy resumes a conversation only from its conversations/<id>.db store, \
+                     which Agent Harbor does not write",
+        },
+        // `copilot` resumes with `--resume[=<id>]`, but Agent Harbor has no
+        // Copilot session writer, so a fork has no session for it to resume.
+        AgentType::Copilot => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Copilot session writer to produce a session for \
+                     copilot --resume",
+        },
+        // `cursor-agent --resume <id>` reads its own `chats/<md5>/<id>/store.db`,
+        // which Agent Harbor reads but does not write.
+        AgentType::Cursor => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Cursor session writer to produce a store for \
+                     cursor-agent --resume",
+        },
+        // VS Code reopens a Copilot Chat session from its own
+        // `chatSessions/<id>.json[l]`, and Windsurf a Cascade from its sealed
+        // `cascade/<id>.pb`; Agent Harbor reads both and writes neither.
+        AgentType::CopilotChat => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no VS Code Copilot Chat session writer; chat sessions \
+                     are reopened in VS Code",
+        },
+        AgentType::Windsurf => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Windsurf Cascade writer; Cascade conversations are \
+                     reopened in Windsurf",
+        },
+        // Zed reopens a thread from its own `threads.db`; Agent Harbor reads
+        // it and writes none.
+        AgentType::Zed => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Zed thread writer; agent threads are reopened in Zed",
+        },
+    }
+}
+
+/// How a restore reconstructed the agent's context: the `method` of the
+/// restore provenance in `specs/Agent-Time-Travel.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreMethod {
+    /// The agent is launched in resume mode over the trimmed session.
+    Resume,
+    /// The agent is launched fresh and the prompt turns are replayed
+    /// (`contextReconstruction: "replay"`), which reconstructs the context
+    /// only approximately.
+    Replay,
+}
+
+impl RestoreMethod {
+    /// The provenance name: `resume` or `replay`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::Replay => "replay",
+        }
+    }
+}
+
+/// The prompt turns a replay restore feeds a fresh agent: the user turns of
+/// events `0..up_to_event_index`, then the queued turns injected at the fork
+/// point, in order.
+pub fn replay_turns(
+    timeline: &ObservedEventTimeline,
+    up_to_event_index: usize,
+    injected_messages: &[String],
+) -> Vec<String> {
+    timeline
+        .events
+        .iter()
+        .take(up_to_event_index)
+        .filter_map(|event| match &event.kind {
+            ObservedEventKind::UserMessage { content } => Some(content.clone()),
+            _ => None,
+        })
+        .chain(injected_messages.iter().cloned())
+        .collect()
+}
+
 /// The result of [`SessionForker::fork_session_in_place`].
 ///
 /// Nothing is restored and no workspace is created, so there is no cleanup
@@ -903,7 +1155,7 @@ pub struct ReconstructedFork {
 /// let mut forker = SessionForker::new(provider);
 ///
 /// // Register writers for each supported agent type
-/// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+/// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::for_forks()));
 ///
 /// // Fork a session
 /// let forked = forker.fork_session(&snapshot, &timeline, 5, "Continue here", AgentType::ClaudeCode).await?;
@@ -967,7 +1219,7 @@ impl SessionForker {
     /// use std::sync::Arc;
     ///
     /// let mut forker = SessionForker::new(provider);
-    /// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+    /// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::for_forks()));
     /// ```
     pub fn register_writer(&mut self, agent_type: AgentType, writer: Arc<dyn AgentSessionWriter>) {
         self.session_writers.insert(agent_type, writer);
@@ -1016,6 +1268,9 @@ impl SessionForker {
     /// 3. Injects the user's continuation message
     /// 4. Writes the session file to the workspace
     /// 5. Prepares the launch configuration
+    /// 6. Checks the agent's [`agent_restore_support`]: an agent that cannot
+    ///    resume the fork is launched fresh, with the prompt turns to replay
+    ///    and a warning ([`ForkedSession::restore_method`])
     ///
     /// # Arguments
     ///
@@ -1070,13 +1325,21 @@ impl SessionForker {
         .await
     }
 
-    /// Fork a session and inject each queued user turn as a distinct native
-    /// session message, preserving durable inbox order.
+    /// Fork a session and deliver each queued user turn as a distinct turn,
+    /// preserving durable inbox order.
     ///
     /// Unlike joining queued inputs into one string, this retains turn
     /// boundaries in every [`AgentSessionWriter`] implementation. An empty
     /// slice performs a history-only continuation without inventing a blank
     /// user turn.
+    ///
+    /// For an agent that is resumed ([`RestoreMethod::Resume`]) every turn but
+    /// the last is injected into the session file, and the last is the
+    /// launch's [`AgentLaunchConfig::pending_turn`], the prompt the resumed
+    /// agent is launched with: a resumed agent never acts on a trailing user
+    /// turn in its session, and a turn both in the file and in the prompt
+    /// would be taken twice. For an agent restored by prompt replay every turn
+    /// is injected (the file is for Agent Harbor's readers) and replayed.
     pub async fn fork_session_with_messages(
         &self,
         snapshot_ref: &SnapshotRef,
@@ -1108,24 +1371,48 @@ impl SessionForker {
             .get(&agent_type)
             .ok_or_else(|| ForkError::UnsupportedAgent(agent_type.clone()))?;
 
-        // 3. Generate session file trimmed to fork point
-        let session_metadata = &event_timeline.session;
+        // 3. Generate session file trimmed to fork point.
+        //
+        // A resumed fork is a new session of the agent, recorded in the
+        // branched workspace (`fork_session_metadata`): the launcher carries
+        // it into the agent's own home, which may be shared with the parent
+        // (the AH-managed agent home, or the caller's), where the parent's ID
+        // names the parent's session.
+        let fork_metadata =
+            fork_session_metadata(&agent_type, &event_timeline.session, &workspace.exec_path);
+        let session_metadata = fork_metadata.as_ref().unwrap_or(&event_timeline.session);
         let mut session_content =
             writer.generate_session_file(event_timeline, up_to_event_index, session_metadata)?;
 
-        // 4. Inject every queued user turn separately and in durable order.
-        for message in injected_messages {
+        // 4. Inject the queued user turns separately and in durable order. A
+        //    resumed agent takes the last one as its launch prompt instead
+        //    (`AgentLaunchConfig::pending_turn`), so it is left out of the file.
+        let restore_support = agent_restore_support(&agent_type);
+        let (file_turns, pending_turn) = match restore_support {
+            AgentRestoreSupport::Resume => match injected_messages.split_last() {
+                Some((last, earlier)) => (earlier, Some(last.clone())),
+                None => (injected_messages, None),
+            },
+            AgentRestoreSupport::Stateless { .. } => (injected_messages, None),
+        };
+        for message in file_turns {
             writer.inject_message(&mut session_content, message)?;
         }
 
         // 5. Write session file to workspace
-        let session_metadata = &event_timeline.session;
         let grok_session_id = (agent_type == AgentType::Grok).then(generate_grok_fork_session_id);
+        // Codex finds the rollout by the thread UUID the writer stored.
+        let fork_session_id = match agent_type {
+            AgentType::Grok => grok_session_id.as_deref(),
+            AgentType::Codex => session_content.native_session_id.as_deref(),
+            AgentType::ClaudeCode | AgentType::Qwen => Some(session_metadata.session_id.as_str()),
+            _ => None,
+        };
         let session_file_path = self.compute_session_path_for_metadata(
             &workspace,
             &agent_type,
             session_metadata,
-            grok_session_id.as_deref(),
+            fork_session_id,
         )?;
 
         // Ensure parent directory exists
@@ -1146,30 +1433,56 @@ impl SessionForker {
             )?;
         }
 
-        let mut launch_config = AgentLaunchConfig::new_for_fork(
+        let resume_identifier = if let Some(fork_session_id) = grok_session_id {
+            Some(fork_session_id)
+        } else if matches!(
+            agent_type,
+            AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen
+        ) {
+            // They resume by the session ID the fork was written under.
+            Some(session_metadata.session_id.clone())
+        } else {
+            // The writer chose the ID the session is stored under (opencode
+            // mints a fresh `ses_…` ID when the recorded one does not fit,
+            // Codex a fresh thread UUID).
+            session_content.native_session_id.clone()
+        };
+        let mut launch_config = AgentLaunchConfig::for_resumed_fork(
             agent_type,
             workspace.exec_path.clone(),
             session_file_path.clone(),
+            resume_identifier,
         );
-        if let Some(fork_session_id) = grok_session_id {
-            let grok_home = grok_home_for_workspace(&workspace);
-            launch_config = launch_config
-                .with_resume_identifier(fork_session_id)
-                .with_env_var("GROK_HOME", grok_home.to_string_lossy().to_string())
-                .with_env_var("HOME", workspace.exec_path.to_string_lossy().to_string())
-                .with_env_var(
-                    "USERPROFILE",
-                    workspace.exec_path.to_string_lossy().to_string(),
-                );
-        } else if launch_config.agent_type == AgentType::Gemini {
-            launch_config = launch_config
-                .with_resume_identifier(session_metadata.session_id.clone())
-                .with_env_var("HOME", workspace.exec_path.to_string_lossy().to_string())
-                .with_env_var(
-                    "USERPROFILE",
-                    workspace.exec_path.to_string_lossy().to_string(),
-                );
+        launch_config.pending_turn = pending_turn;
+        // A fork before the first event with no earlier queued turn leaves a
+        // session with no conversation in it, which the agent cannot resume
+        // (`claude --resume <id>` of an empty transcript exits with "No
+        // conversation found"). There is no history to continue, so the agent
+        // is launched fresh, with the pending turn as its prompt.
+        if restore_support == AgentRestoreSupport::Resume
+            && up_to_event_index == 0
+            && file_turns.is_empty()
+        {
+            launch_config.resume_mode = false;
         }
+
+        // 7. Validate the agent's restore support level and fall back to
+        //    prompt replay, with a warning, when it cannot be resumed.
+        let (restore_method, restore_warning) = match restore_support {
+            AgentRestoreSupport::Resume => (RestoreMethod::Resume, None),
+            AgentRestoreSupport::Stateless { reason } => {
+                let agent = launch_config.agent_type.display_name();
+                let warning = format!(
+                    "{agent} cannot resume a restored session ({reason}); falling back to prompt \
+                     replay, which reconstructs the conversation context only approximately"
+                );
+                tracing::warn!(agent = %agent, "{warning}");
+                launch_config.resume_mode = false;
+                launch_config.replay_turns =
+                    replay_turns(event_timeline, up_to_event_index, injected_messages);
+                (RestoreMethod::Replay, Some(warning))
+            }
+        };
 
         Ok(ForkedSession {
             workspace,
@@ -1178,6 +1491,8 @@ impl SessionForker {
             fork_event_index: up_to_event_index,
             session_content,
             account_affinity: None,
+            restore_method,
+            restore_warning,
         })
     }
 
@@ -1302,7 +1617,7 @@ impl SessionForker {
                 .agent_home
                 .join(".qwen")
                 .join("projects")
-                .join(crate::agent_paths::claude_project_dir_name(
+                .join(crate::agent_paths::qwen_project_dir_name(
                     &target.working_dir,
                 ))
                 .join("chats")
@@ -1406,8 +1721,9 @@ impl SessionForker {
     ///
     /// # Session Path Conventions
     ///
-    /// - **Claude Code**: `.claude/projects/forked-session.jsonl`
-    /// - **Codex**: `.codex/sessions/forked.rollout.jsonl`
+    /// - **Claude Code**: `.claude/projects/<slug of the workspace>/<session-id>.jsonl`
+    /// - **Codex**: `.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread-uuid>.jsonl`
+    ///   (see [`crate::agent_paths::codex_rollout_relative_path`])
     /// - **Goose**: `<goose data dir>/sessions/sessions.db` (SQLite; platform-specific,
     ///   see [`crate::agent_paths::goose_sessions_db_path`])
     /// - **OpenCode**: `.local/share/opencode/opencode.db` (SQLite)
@@ -1437,13 +1753,26 @@ impl SessionForker {
 
         let path = match agent_type {
             AgentType::ClaudeCode => {
-                // Claude Code stores sessions at: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
-                // For forked sessions, we use a dedicated path within the workspace
-                base.join(".claude").join("projects").join("forked-session.jsonl")
+                // Claude Code stores a session at
+                // `~/.claude/projects/<slug of its cwd>/<session-id>.jsonl` and
+                // resumes it by that ID: the workspace-relative spelling of
+                // that layout, for the workspace as cwd. The launcher carries
+                // it into the Claude home the agent runs with.
+                let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
+                let project = dunce::canonicalize(base).unwrap_or_else(|_| base.clone());
+                crate::agent_paths::claude_project_session_path(base, &project, session_id)
             }
             AgentType::Codex => {
-                // Codex uses date-based directories; for forked sessions we use a simple path
-                base.join(".codex").join("sessions").join("forked.rollout.jsonl")
+                // `codex resume <uuid>` finds the thread among the rollouts
+                // under `$CODEX_HOME/sessions` by the UUID in the file name,
+                // which must be the one in the `session_meta` header. The
+                // workspace's `.codex` is the CODEX_HOME layout the launcher
+                // carries the rollout from.
+                let thread_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
+                base.join(".codex").join(crate::agent_paths::codex_rollout_relative_path(
+                    thread_id,
+                    session_metadata.started_at,
+                ))
             }
             AgentType::Goose => {
                 // Current Goose (1.2x+) persists every session into a single
@@ -1454,7 +1783,7 @@ impl SessionForker {
                 // `%APPDATA%\Block\goose\data\sessions` on Windows — and the
                 // filename MUST be exactly `sessions.db` for goose to find it.
                 //
-                // The workspace doubles as the forked agent's HOME, so the shared
+                // The fork is written in the workspace's spelling of a home, so the shared
                 // home-relative derivation in `crate::agent_paths` (which the
                 // launcher, the recorder watch roots and
                 // `ah_agents::goose::GooseSessionWriter::storage_pattern` all use)
@@ -1471,10 +1800,16 @@ impl SessionForker {
                 // first launch). The filename MUST be exactly `opencode.db`.
                 //
                 // Keep in sync with `ah_agents::opencode_session::OpenCodeSessionWriter`:
-                // `file_extension()` == "db" and `storage_pattern()` ==
-                // `~/.local/share/opencode`. See the Goose note above for why these
-                // are mirrored rather than derived from the writer trait.
-                base.join(".local").join("share").join("opencode").join("opencode.db")
+                // `file_extension()` == "db" and `storage_pattern()` == OpenCode's
+                // data dir. The fork is written in the workspace's spelling of a
+                // home, at the home-relative default of `crate::agent_paths`
+                // (OpenCode's data dir when `XDG_DATA_HOME` is unset, on every
+                // platform); the launcher then hands it to `opencode import`
+                // (`ah_agents::resumed_session`), which takes it into the store
+                // of the home the agent runs with. See the Goose note above for
+                // why the stem is mirrored rather than derived from the writer
+                // trait.
+                base.join(crate::agent_paths::opencode_data_dir_relative()).join("opencode.db")
             }
             AgentType::Grok => {
                 let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
@@ -1482,8 +1817,9 @@ impl SessionForker {
             }
             AgentType::Gemini => {
                 // Gemini resolves `--resume <session-id>` through its native
-                // per-project registry. Forked workspaces use `base` as both
-                // HOME and cwd, keeping the registry and session isolated.
+                // per-project registry. The fork is written with `base` as
+                // both home and cwd; the launcher registers it again in the
+                // Gemini home the agent runs with.
                 prepare_gemini_session_path(
                     base,
                     base,
@@ -1518,11 +1854,25 @@ impl SessionForker {
             AgentType::Copilot => {
                 return Err(ForkError::UnsupportedAgent(AgentType::Copilot));
             }
+            AgentType::Cursor => {
+                return Err(ForkError::UnsupportedAgent(AgentType::Cursor));
+            }
+            AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
+                return Err(ForkError::UnsupportedAgent(agent_type.clone()));
+            }
             AgentType::AntiGravity => {
-                // agy resumes by conversation id (`--conversation <ID>`) and
-                // reads the transcript from
-                // brain/<id>/.system_generated/logs/transcript.jsonl, so a fork
-                // must materialize at that exact shape to be resumable.
+                // A fork materializes in agy's transcript layout,
+                // brain/<id>/.system_generated/logs/, so AH readers find it
+                // by conversation id. The writer emits every field in full
+                // (no `truncated_fields`), so the fork is named after the
+                // complete transcript, `transcript_full.jsonl`: naming it after
+                // the lossy `transcript.jsonl` would make every AH reader
+                // report the fork as a lossy fallback and `--require-full`
+                // refuse it. The name does not affect `agy` itself: it resumes
+                // by conversation ID (`--conversation <ID>`) from its
+                // authoritative `conversations/<id>.db` store, and writes both
+                // transcripts only as mirrors (see
+                // docs/research/AntiGravity-Session-File-Format.md, "Forks").
                 let conversation_id =
                     fork_session_id.unwrap_or(session_metadata.session_id.as_str());
                 base.join(".gemini")
@@ -1531,7 +1881,7 @@ impl SessionForker {
                     .join(conversation_id)
                     .join(".system_generated")
                     .join("logs")
-                    .join("transcript.jsonl")
+                    .join(ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME)
             }
             AgentType::MockAgent => {
                 // Mock agent for testing
@@ -1605,6 +1955,49 @@ impl SessionForker {
     }
 }
 
+/// The metadata a resumed fork for `agent_type` is written with, or `None`
+/// to write it with the recorded session's own.
+///
+/// The fork runs in the branched workspace, and its session must record that
+/// directory: an interactive `codex resume` of a thread recorded elsewhere
+/// stops to ask which directory to use, and Claude Code and Qwen Code find a
+/// session under the slug of the directory they run in.
+///
+/// A fork is a new session, so it gets a fresh native ID in the agent's own
+/// format even when the recorded session has one: the launcher carries the
+/// session into the agent's home, which may hold the parent's own session
+/// under the parent's ID (the AH-managed agent home is shared by every
+/// session of the agent; `--home-isolation host` is the caller's own). Grok
+/// mints its ID separately ([`generate_grok_fork_session_id`]), and opencode's
+/// writer mints a `ses_…` ID for a blank one.
+fn fork_session_metadata(
+    agent_type: &AgentType,
+    recorded: &crate::observed_events::SessionMetadata,
+    workspace: &Path,
+) -> Option<crate::observed_events::SessionMetadata> {
+    let session_id = match agent_type {
+        AgentType::Codex => Uuid::now_v7().hyphenated().to_string(),
+        AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen => {
+            Uuid::new_v4().hyphenated().to_string()
+        }
+        AgentType::OpenCode => String::new(),
+        AgentType::Goose => goose_fork_session_id(Utc::now()),
+        _ => return None,
+    };
+    let mut metadata = recorded.clone();
+    metadata.cwd = workspace.to_path_buf();
+    metadata.session_id = session_id;
+    Some(metadata)
+}
+
+/// A fresh goose session ID in goose's `YYYYMMDD_N` form. goose numbers the
+/// sessions of a day from 1, so a random large `N` keeps clear of the IDs it
+/// hands out, and of the parent's.
+fn goose_fork_session_id(now: DateTime<Utc>) -> String {
+    let n = 1_000_000_000 + (Uuid::new_v4().as_u128() % 1_000_000_000) as u64;
+    format!("{}_{n}", now.format("%Y%m%d"))
+}
+
 fn generate_grok_fork_session_id() -> String {
     Uuid::now_v7().to_string()
 }
@@ -1616,29 +2009,10 @@ fn grok_home_for_workspace(workspace: &PreparedWorkspace) -> PathBuf {
 fn grok_session_dir_for_workspace(workspace: &PreparedWorkspace, session_id: &str) -> PathBuf {
     grok_home_for_workspace(workspace)
         .join(GROK_SESSIONS_DIR)
-        .join(url_encode_absolute_path(&workspace.exec_path))
+        .join(crate::agent_paths::grok_project_dir_name(
+            &workspace.exec_path,
+        ))
         .join(session_id)
-}
-
-fn url_encode_absolute_path(path: &std::path::Path) -> String {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
-    };
-
-    absolute
-        .to_string_lossy()
-        .as_bytes()
-        .iter()
-        .map(|byte| match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (*byte as char).to_string()
-            }
-            b'/' => "%2F".to_string(),
-            other => format!("%{other:02X}"),
-        })
-        .collect()
 }
 
 // Implement Debug manually to avoid exposing internal details
@@ -1816,6 +2190,10 @@ mod tests {
         inject_calls: Mutex<Vec<String>>,
         /// Whether to return an error.
         should_error: bool,
+        /// The native session ID the generated content reports, if any.
+        native_session_id: Option<String>,
+        /// The session metadata each generate_session_file call received.
+        generate_metadata: Mutex<Vec<SessionMetadata>>,
     }
 
     impl MockSessionWriter {
@@ -1825,7 +2203,14 @@ mod tests {
                 generate_calls: Mutex::new(Vec::new()),
                 inject_calls: Mutex::new(Vec::new()),
                 should_error: false,
+                native_session_id: None,
+                generate_metadata: Mutex::new(Vec::new()),
             }
+        }
+
+        fn with_native_session_id(mut self, id: &str) -> Self {
+            self.native_session_id = Some(id.to_string());
+            self
         }
 
         #[allow(dead_code)]
@@ -1852,9 +2237,10 @@ mod tests {
             &self,
             _timeline: &ObservedEventTimeline,
             up_to_event_index: usize,
-            _session_metadata: &SessionMetadata,
+            session_metadata: &SessionMetadata,
         ) -> crate::Result<SessionFileContent> {
             self.generate_calls.lock().unwrap().push(up_to_event_index);
+            self.generate_metadata.lock().unwrap().push(session_metadata.clone());
 
             if self.should_error {
                 Err(crate::Error::generic("Mock generate error"))
@@ -1863,10 +2249,14 @@ mod tests {
                     r#"{{"type":"mock","events_included":{}}}"#,
                     up_to_event_index
                 );
-                Ok(SessionFileContent::with_auto_checksum(
+                let content = SessionFileContent::with_auto_checksum(
                     content.into_bytes(),
                     "application/x-jsonlines",
-                ))
+                );
+                Ok(match &self.native_session_id {
+                    Some(id) => content.with_native_session_id(id.clone()),
+                    None => content,
+                })
             }
         }
 
@@ -2236,21 +2626,34 @@ mod tests {
         assert!(result.is_ok());
         let forked = result.unwrap();
 
-        // Verify inject_message was called with the correct message
+        // A resumed agent takes the injected message as its launch prompt, so
+        // it is not also written into the session file.
         let inject_calls = writer.get_inject_calls();
-        assert_eq!(inject_calls.len(), 1, "Should call inject_message once");
-        assert_eq!(inject_calls[0], test_message, "Should inject the message");
-
-        // Verify the message appears in the content
+        assert!(
+            inject_calls.is_empty(),
+            "the pending turn must not be injected into the file: {inject_calls:?}"
+        );
         let content_str = forked.session_content.as_str().expect("Content should be valid UTF-8");
         assert!(
-            content_str.contains(test_message),
-            "Content should contain injected message"
+            !content_str.contains(test_message),
+            "the session file must not carry the pending turn: {content_str}"
+        );
+        assert_eq!(
+            forked.launch_config.pending_turn.as_deref(),
+            Some(test_message)
+        );
+        assert_eq!(
+            forked.launch_config.launch_prompt().as_deref(),
+            Some(test_message)
         );
     }
 
     /// A resumed durable inbox must retain user-turn boundaries; concatenating
     /// two queued turns into one prompt changes the conversation semantics.
+    /// The earlier turns are injected into the session file in order, and the
+    /// last is the prompt the resumed agent is launched with: a resumed agent
+    /// does not act on a trailing user turn in its session, and a turn both in
+    /// the file and in the prompt would be taken twice.
     #[tokio::test]
     async fn queued_resume_messages_are_injected_as_distinct_ordered_turns() {
         let mut log = TestLog::new("queued_resume_messages_are_distinct");
@@ -2268,6 +2671,7 @@ mod tests {
         let queued = vec![
             "first queued turn".to_string(),
             "second queued turn".to_string(),
+            "third queued turn".to_string(),
         ];
 
         let result = forker
@@ -2287,8 +2691,9 @@ mod tests {
 
         let forked = result.expect("ordered multi-turn fork must succeed");
         assert_eq!(
-            inject_calls, queued,
-            "each queued turn must be injected once in order"
+            inject_calls,
+            queued[..2],
+            "each queued turn but the last must be injected once in order"
         );
         let content = forked.session_content.as_str().expect("mock session is UTF-8");
         let first = content.find("first queued turn").expect("first turn in native session");
@@ -2297,6 +2702,40 @@ mod tests {
             first < second,
             "native session must preserve durable queue order"
         );
+        assert!(
+            !content.contains("third queued turn"),
+            "the last queued turn is the launch prompt, not a turn in the file: {content}"
+        );
+        assert!(forked.launch_config.resume_mode);
+        assert_eq!(
+            forked.launch_config.launch_prompt().as_deref(),
+            Some("third queued turn")
+        );
+    }
+
+    /// A history-only continuation (nothing queued) injects nothing and is
+    /// launched without a prompt.
+    #[tokio::test]
+    async fn a_resume_with_nothing_queued_has_no_launch_prompt() {
+        let provider = Arc::new(MockSnapshotProvider::new(create_test_workspace()));
+        let mut forker = SessionForker::new(provider);
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer.clone());
+
+        let forked = forker
+            .fork_session_with_messages(
+                &create_test_snapshot(),
+                &create_test_timeline(),
+                2,
+                &[],
+                AgentType::MockAgent,
+            )
+            .await
+            .expect("history-only fork");
+
+        assert!(writer.get_inject_calls().is_empty());
+        assert_eq!(forked.launch_config.pending_turn, None);
+        assert_eq!(forked.launch_config.launch_prompt(), None);
     }
 
     // ==========================================================================
@@ -2317,19 +2756,49 @@ mod tests {
         let claude_path = forker
             .compute_session_path(&workspace, &AgentType::ClaudeCode)
             .expect("Should compute Claude path");
-        assert!(
-            normalize(&claude_path).contains(".claude/projects/forked-session.jsonl"),
-            "Claude path should be under .claude/projects: {}",
-            claude_path.display()
+        // `claude --resume <id>` finds `projects/<slug of its cwd>/<id>.jsonl`.
+        let project = dunce::canonicalize(&workspace.exec_path)
+            .unwrap_or_else(|_| workspace.exec_path.clone());
+        assert_eq!(
+            claude_path,
+            crate::agent_paths::claude_project_session_path(
+                &workspace.exec_path,
+                &project,
+                "forked"
+            ),
+            "Claude path should be under .claude/projects/<slug>: {}",
+            normalize(&claude_path)
         );
 
-        // Test Codex path
+        // Test Codex path: `codex resume <uuid>` finds the rollout by the
+        // thread ID in its name, in the dated layout under CODEX_HOME.
+        let thread_id = "0199f0a0-1111-7222-8333-444455556666";
+        let started_at = chrono::DateTime::parse_from_rfc3339("2026-10-18T07:05:09Z")
+            .expect("timestamp")
+            .with_timezone(&chrono::Utc);
+        let mut metadata = SessionMetadata::new(thread_id.to_string(), workspace.exec_path.clone());
+        metadata.started_at = started_at;
         let codex_path = forker
-            .compute_session_path(&workspace, &AgentType::Codex)
+            .compute_session_path_for_metadata(&workspace, &AgentType::Codex, &metadata, None)
+            .expect("Should compute Codex path");
+        assert_eq!(
+            codex_path,
+            workspace.exec_path.join(".codex").join(
+                "sessions/2026/10/18/rollout-2026-10-18T07-05-09-0199f0a0-1111-7222-8333-444455556666.jsonl"
+            ),
+        );
+        let minted = "0199f0a0-2222-7222-8333-444455556666";
+        let codex_path = forker
+            .compute_session_path_for_metadata(
+                &workspace,
+                &AgentType::Codex,
+                &metadata,
+                Some(minted),
+            )
             .expect("Should compute Codex path");
         assert!(
-            normalize(&codex_path).contains(".codex/sessions/forked.rollout.jsonl"),
-            "Codex path should be under .codex/sessions: {}",
+            normalize(&codex_path).ends_with(&format!("-{minted}.jsonl")),
+            "the writer's thread ID names the rollout: {}",
             codex_path.display()
         );
 
@@ -2436,7 +2905,7 @@ mod tests {
         let parsed_uuid = Uuid::parse_str(resume_id).expect("resume id is uuid");
         assert_eq!(parsed_uuid.get_version_num(), 7);
 
-        let encoded_cwd = url_encode_absolute_path(&workspace_path);
+        let encoded_cwd = crate::agent_paths::grok_project_dir_name(&workspace_path);
         let expected_session_dir = workspace_path
             .join(GROK_HOME_DIR)
             .join(GROK_SESSIONS_DIR)
@@ -2481,13 +2950,13 @@ mod tests {
             !args.contains(&forked.session_file_path.to_string_lossy().to_string()),
             "Grok launch args must not pass the chat_history path to --resume"
         );
-        let expected_grok_home = workspace_path.join(GROK_HOME_DIR).to_string_lossy().to_string();
+        // The launcher carries the session into the GROK_HOME Grok runs with,
+        // where its credentials are (`ah_agents::resumed_session`); the launch
+        // names no GROK_HOME or HOME of its own.
         assert!(
-            forked
-                .launch_config
-                .env_vars
-                .iter()
-                .any(|(key, value)| { key == "GROK_HOME" && value == &expected_grok_home })
+            forked.launch_config.env_vars.is_empty(),
+            "{:?}",
+            forked.launch_config.env_vars
         );
     }
 
@@ -2717,19 +3186,35 @@ mod tests {
             "the fork must register the workspace under exactly one key"
         );
 
+        // A fork is a new session: it resumes by a fresh ID, never the
+        // recorded one, which in a Gemini home shared with the parent names
+        // the parent's session.
         let resume_pos = args.iter().position(|arg| arg == "--resume").expect("--resume arg");
+        let resume_id = args.get(resume_pos + 1).expect("resume id");
+        assert_ne!(resume_id, "test-session-001");
         assert_eq!(
-            args.get(resume_pos + 1).map(String::as_str),
-            Some("test-session-001")
+            forked.launch_config.resume_identifier.as_deref(),
+            Some(resume_id.as_str())
+        );
+        Uuid::parse_str(resume_id).expect("a UUID session id");
+        assert!(
+            forked
+                .session_file_path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(&resume_id[..8])),
+            "the transcript is named after the fork's ID: {}",
+            forked.session_file_path.display()
         );
         assert!(!args.iter().any(|arg| arg == "--session-file"));
         assert!(!args.iter().any(|arg| arg == "--cwd"));
         assert!(!args.iter().any(|arg| arg.ends_with(".jsonl")));
-        for key in ["HOME", "USERPROFILE"] {
-            assert!(forked.launch_config.env_vars.iter().any(|(name, value)| {
-                name == key && value == workspace_path.to_string_lossy().as_ref()
-            }));
-        }
+        // The launcher carries the session into the Gemini home it runs the
+        // agent with; the launch points no HOME at the workspace.
+        assert!(
+            forked.launch_config.env_vars.is_empty(),
+            "{:?}",
+            forked.launch_config.env_vars
+        );
     }
 
     // ==========================================================================
@@ -3057,32 +3542,356 @@ mod tests {
     /// Test CLI argument generation for different agent types.
     #[test]
     fn test_cli_args_for_different_agents() {
-        // Codex uses --session flag
+        // Codex resumes with the `resume <uuid>` subcommand; it has no
+        // `--session` and is never handed the rollout's path.
         let config = AgentLaunchConfig::new_for_fork(
             AgentType::Codex,
             PathBuf::from("/workspace"),
-            PathBuf::from("/workspace/.codex/session.jsonl"),
+            PathBuf::from(
+                "/workspace/.codex/sessions/2026/10/18/rollout-2026-10-18T07-05-09-0199f0a0-1111-7222-8333-444455556666.jsonl",
+            ),
         );
-        let args = config.to_cli_args();
-        assert!(args.contains(&"--session".to_string()));
+        assert_eq!(
+            config.to_cli_args(),
+            ["resume", "--last", "--cwd", "/workspace"],
+            "without an ID codex resumes the most recent thread"
+        );
+        let args = config
+            .with_resume_identifier("0199f0a0-1111-7222-8333-444455556666")
+            .to_cli_args();
+        assert_eq!(
+            args,
+            [
+                "resume",
+                "0199f0a0-1111-7222-8333-444455556666",
+                "--cwd",
+                "/workspace"
+            ]
+        );
 
-        // Goose uses --session flag
+        // Goose resumes with `--resume --session-id <id>`; it has no
+        // `--session` and is never handed the store's path.
         let config = AgentLaunchConfig::new_for_fork(
             AgentType::Goose,
             PathBuf::from("/workspace"),
-            PathBuf::from("/workspace/.goose/session.jsonl"),
+            PathBuf::from("/workspace/.local/share/goose/sessions/sessions.db"),
         );
-        let args = config.to_cli_args();
-        assert!(args.contains(&"--session".to_string()));
+        assert_eq!(
+            config.to_cli_args(),
+            ["--resume", "--cwd", "/workspace"],
+            "without an ID goose resumes its only session"
+        );
+        let args = config.with_resume_identifier("20260101_1").to_cli_args();
+        assert_eq!(
+            args,
+            [
+                "--resume",
+                "--session-id",
+                "20260101_1",
+                "--cwd",
+                "/workspace"
+            ]
+        );
 
-        // OpenCode uses --resume flag
+        // OpenCode continues a session by ID with `--session <id>`; it has
+        // no `--resume` and no file-path form.
         let config = AgentLaunchConfig::new_for_fork(
             AgentType::OpenCode,
             PathBuf::from("/workspace"),
-            PathBuf::from("/workspace/.opencode/session.json"),
-        );
+            PathBuf::from("/workspace/.local/share/opencode/opencode.db"),
+        )
+        .with_resume_identifier("ses_fork01");
         let args = config.to_cli_args();
-        assert!(args.contains(&"--resume".to_string()));
+        let session_pos = args.iter().position(|arg| arg == "--session").expect("--session");
+        assert_eq!(
+            args.get(session_pos + 1).map(String::as_str),
+            Some("ses_fork01")
+        );
+        assert!(!args.contains(&"--resume".to_string()), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg.ends_with("opencode.db")),
+            "opencode must not be handed the database path: {args:?}"
+        );
+    }
+
+    /// `agy` has no `--resume`: it resumes only by `--conversation=<id>`
+    /// from a `conversations/<id>.db` store no fork writes. Even a launch
+    /// config forced into resume mode must not emit a resume flag for it.
+    #[test]
+    fn antigravity_launch_config_never_emits_a_resume_flag() {
+        let transcript = PathBuf::from(
+            "/workspace/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/\
+             transcript_full.jsonl",
+        );
+        let plain = AgentLaunchConfig::new_for_fork(
+            AgentType::AntiGravity,
+            PathBuf::from("/workspace"),
+            transcript.clone(),
+        );
+        let with_id = plain.clone().with_resume_identifier("conv-1");
+        for config in [plain, with_id] {
+            assert!(config.resume_mode);
+            let args = config.to_cli_args();
+            assert!(
+                !args.iter().any(|arg| arg == "--resume" || arg.starts_with("--conversation")),
+                "AntiGravity launch args must carry no resume flag: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg.ends_with("transcript_full.jsonl")),
+                "AntiGravity launch args must not pass the transcript path: {args:?}"
+            );
+        }
+    }
+
+    /// The restore catalog declares AntiGravity (and Copilot) stateless and
+    /// every agent with a resume spelling resumable.
+    #[test]
+    fn restore_support_catalog_declares_antigravity_stateless() {
+        assert!(matches!(
+            agent_restore_support(&AgentType::AntiGravity),
+            AgentRestoreSupport::Stateless { reason } if reason.contains("conversations/<id>.db")
+        ));
+        assert!(matches!(
+            agent_restore_support(&AgentType::Copilot),
+            AgentRestoreSupport::Stateless { .. }
+        ));
+        for agent in [
+            AgentType::ClaudeCode,
+            AgentType::Codex,
+            AgentType::Goose,
+            AgentType::OpenCode,
+            AgentType::Gemini,
+            AgentType::Qwen,
+            AgentType::Grok,
+            AgentType::MockAgent,
+        ] {
+            assert_eq!(
+                agent_restore_support(&agent),
+                AgentRestoreSupport::Resume,
+                "{agent:?}"
+            );
+        }
+    }
+
+    /// Restoring an AntiGravity session takes the prompt-replay path with a
+    /// warning (Agent-Time-Travel.md, "Restarting the agent from a
+    /// SessionMoment"): the agent is launched fresh, not in resume mode, and
+    /// the user turns up to the fork point plus the queued turns are replayed.
+    #[tokio::test]
+    async fn antigravity_restore_falls_back_to_replay_with_a_warning() {
+        let mut log = TestLog::new("antigravity_restore_falls_back_to_replay_with_a_warning");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace = PreparedWorkspace {
+            exec_path: temp_dir.path().to_path_buf(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token: "agy-fork-cleanup".to_string(),
+        };
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+        forker.register_writer(
+            AgentType::AntiGravity,
+            Arc::new(MockSessionWriter::new(AgentType::AntiGravity)),
+        );
+
+        let mut timeline = create_test_timeline();
+        timeline.events.insert(
+            0,
+            ObservedEvent::new(
+                "user-001".to_string(),
+                ObservedEventKind::UserMessage {
+                    content: "Read main.rs".to_string(),
+                },
+                0,
+            ),
+        );
+        timeline.push_event(ObservedEvent::new(
+            "user-002".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "after the fork point".to_string(),
+            },
+            300,
+        ));
+        let forked = forker
+            .fork_session_with_messages(
+                &create_test_snapshot(),
+                &timeline,
+                4,
+                &["Try another approach".to_string()],
+                AgentType::AntiGravity,
+            )
+            .await
+            .expect("AntiGravity restore");
+        let args = forked.launch_config.to_cli_args();
+        writeln!(
+            log.file,
+            "method={:?} warning={:?} args={args:?} turns={:?}",
+            forked.restore_method, forked.restore_warning, forked.launch_config.replay_turns
+        )
+        .expect("write test log");
+
+        assert_eq!(forked.restore_method, RestoreMethod::Replay);
+        assert_eq!(forked.restore_method.as_str(), "replay");
+        let warning = forked.restore_warning.as_deref().expect("replay fallback warns");
+        assert!(
+            warning.contains("AntiGravity") && warning.contains("falling back to prompt replay"),
+            "{warning}"
+        );
+        assert!(
+            !forked.launch_config.resume_mode,
+            "a replay launch is not in resume mode"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--resume" || arg.starts_with("--conversation")),
+            "{args:?}"
+        );
+        assert_eq!(
+            forked.launch_config.replay_turns,
+            vec![
+                "Read main.rs".to_string(),
+                "Try another approach".to_string()
+            ],
+            "user turns up to the fork point, then the queued turns"
+        );
+        assert_eq!(
+            forked.launch_config.replay_prompt().as_deref(),
+            Some("Read main.rs\n\nTry another approach")
+        );
+        assert_eq!(
+            forked.launch_config.pending_turn, None,
+            "a replay restore replays the injected turn rather than holding it back"
+        );
+        assert_eq!(
+            forked.launch_config.launch_prompt(),
+            forked.launch_config.replay_prompt()
+        );
+        assert!(
+            forked.session_file_path.ends_with(ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME),
+            "the transcript is still written for Agent Harbor's readers"
+        );
+    }
+
+    /// A resumable agent is restored by resume: no warning, no replay turns.
+    /// OpenCode resumes by the ID its writer stored the session under.
+    #[tokio::test]
+    async fn opencode_restore_resumes_by_the_written_session_id() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace = PreparedWorkspace {
+            exec_path: temp_dir.path().to_path_buf(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token: "opencode-fork-cleanup".to_string(),
+        };
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+        forker.register_writer(
+            AgentType::OpenCode,
+            Arc::new(
+                MockSessionWriter::new(AgentType::OpenCode).with_native_session_id("ses_written"),
+            ),
+        );
+        let forked = forker
+            .fork_session(
+                &create_test_snapshot(),
+                &create_test_timeline(),
+                2,
+                "Continue",
+                AgentType::OpenCode,
+            )
+            .await
+            .expect("OpenCode restore");
+
+        assert_eq!(forked.restore_method, RestoreMethod::Resume);
+        assert_eq!(forked.restore_warning, None);
+        assert!(forked.launch_config.resume_mode);
+        assert!(forked.launch_config.replay_turns.is_empty());
+        let args = forked.launch_config.to_cli_args();
+        let session_pos = args.iter().position(|arg| arg == "--session").expect("--session");
+        assert_eq!(
+            args.get(session_pos + 1).map(String::as_str),
+            Some("ses_written")
+        );
+    }
+
+    /// A Codex fork is written where `codex resume <uuid>` finds it: under
+    /// the workspace's `.codex` (named as the fork's CODEX_HOME), in the
+    /// dated `rollout-<timestamp>-<uuid>.jsonl` layout, named after the
+    /// thread ID the writer reports, which the launch resumes. The rollout
+    /// records the fork's own directory and a fresh thread ID.
+    #[tokio::test]
+    async fn codex_restore_resumes_the_written_thread_by_uuid() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace = PreparedWorkspace {
+            exec_path: temp_dir.path().to_path_buf(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token: "codex-fork-cleanup".to_string(),
+        };
+        let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
+        let mut forker = SessionForker::new(provider);
+        let thread_id = "0199f0a0-3333-7222-8333-444455556666";
+        let writer =
+            Arc::new(MockSessionWriter::new(AgentType::Codex).with_native_session_id(thread_id));
+        forker.register_writer(AgentType::Codex, writer.clone());
+        let timeline = create_test_timeline();
+        let forked = forker
+            .fork_session(
+                &create_test_snapshot(),
+                &timeline,
+                2,
+                "Continue",
+                AgentType::Codex,
+            )
+            .await
+            .expect("Codex restore");
+
+        assert_eq!(forked.restore_method, RestoreMethod::Resume);
+        assert_eq!(forked.restore_warning, None);
+        let codex_home = workspace.exec_path.join(".codex");
+        assert_eq!(
+            forked.session_file_path,
+            codex_home.join(crate::agent_paths::codex_rollout_relative_path(
+                thread_id,
+                timeline.session.started_at,
+            ))
+        );
+        assert!(forked.session_file_path.is_file(), "the rollout is written");
+        assert_eq!(
+            forked.launch_config.to_cli_args()[..2],
+            ["resume".to_string(), thread_id.to_string()]
+        );
+        // The launcher carries the rollout into the CODEX_HOME Codex runs with
+        // (`ah_agents::resumed_session`); the launch names none of its own.
+        assert!(
+            forked.launch_config.env_vars.is_empty(),
+            "{:?}",
+            forked.launch_config.env_vars
+        );
+        let recorded = writer.generate_metadata.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].cwd, workspace.exec_path);
+        // A fork is a new thread: never the recorded session's ID, which in
+        // a CODEX_HOME shared with the parent names the parent's rollout.
+        assert_ne!(recorded[0].session_id, timeline.session.session_id);
+        uuid::Uuid::parse_str(&recorded[0].session_id).expect("a fresh thread UUID");
+
+        // Even when the recorded session is itself a Codex thread.
+        let mut codex_timeline = create_test_timeline();
+        codex_timeline.session.session_id = "0199f0a0-4444-7222-8333-444455556666".to_string();
+        forker
+            .fork_session(
+                &create_test_snapshot(),
+                &codex_timeline,
+                2,
+                "Continue",
+                AgentType::Codex,
+            )
+            .await
+            .expect("Codex restore of a Codex thread");
+        let recorded = writer.generate_metadata.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_ne!(recorded[1].session_id, codex_timeline.session.session_id);
+        uuid::Uuid::parse_str(&recorded[1].session_id).expect("a fresh thread UUID");
     }
 
     #[test]
@@ -3292,11 +4101,17 @@ mod account_affinity_tests {
         }
     }
 
-    /// A Claude account with `remaining` of 100 requests left this week.
-    fn claude_account(name: &str, remaining: u64) -> ah_credentials::Account {
-        let mut account =
+    /// A Claude account with `remaining` of 100 requests left this week, its
+    /// usage seeded into `limits` as the weekly and rolling 5-hour windows
+    /// (one merged snapshot fed both before the account limits store, AL9).
+    fn claude_account(
+        name: &str,
+        remaining: u64,
+        limits: &mut ah_credentials::InMemoryLimitSnapshots,
+    ) -> ah_credentials::Account {
+        let account =
             ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
-        account.telemetry.rate_limits = Some(ah_credentials::RateLimitInfo {
+        let reading = ah_credentials::RateLimitInfo {
             requests_used: Some(100 - remaining),
             requests_limit: Some(100),
             requests_remaining: Some(remaining),
@@ -3306,7 +4121,13 @@ mod account_affinity_tests {
             usage_percent: Some(u8::try_from(100 - remaining).unwrap_or(100)),
             available_resets: 0,
             reset_expiries: Vec::new(),
-        });
+        };
+        for kind in [
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::account_limits::WindowKind::Rolling5h,
+        ] {
+            limits.insert(account.agent, name, kind, "", reading.clone());
+        }
         account
     }
 
@@ -3346,14 +4167,16 @@ mod account_affinity_tests {
 
         // Non-vacuity: corp-account-b has far more unused quota, so stateless
         // selection would move the child off the parent's warm cache.
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
         let accounts = [
-            claude_account("corp-account-a", 5),
-            claude_account("corp-account-b", 95),
+            claude_account("corp-account-a", 5, &mut limits),
+            claude_account("corp-account-b", 95, &mut limits),
         ];
         let unconstrained = ah_credentials::select_assignments(
             &ah_credentials::candidates_with_live_counts(
                 &accounts,
                 &ah_credentials::LiveSessionCounts::new(),
+                &limits,
             ),
             1,
             &ah_credentials::PolicyWeights::default(),

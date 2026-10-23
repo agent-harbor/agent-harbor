@@ -7,6 +7,17 @@ use std::path::PathBuf;
 
 #[allow(clippy::print_stdout, clippy::disallowed_methods)]
 fn main() {
+    // Run under a name ending in `showargs` (or `showargs\r`: a link named so, the
+    // interpreter of a `#!/usr/bin/env …showargs` script), print the
+    // argument vector exactly as received and whether the command-trace shim
+    // was handed to this process — what a traced and an untraced run of the
+    // same script are compared by.
+    if let Some(program) = std::env::args_os().next() {
+        if program.to_string_lossy().trim_end_matches('\r').ends_with("showargs") {
+            show_args();
+            return;
+        }
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         let _ = writeln!(io::stderr(), "Usage: {} <command> [args...]", args[0]);
@@ -233,4 +244,20 @@ echo 'another direct subprocess'
 
     println!("Shell and interpreter subprocess test complete");
     log_step("completed shell_and_interpreter");
+}
+
+/// Print `argc`, every argument in brackets, and whether
+/// `DYLD_INSERT_LIBRARIES`/`LD_PRELOAD` reached this process.
+fn show_args() {
+    let args: Vec<String> =
+        std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let traced = ["DYLD_INSERT_LIBRARIES", "LD_PRELOAD"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    let mut line = format!("argc={}", args.len());
+    for arg in &args {
+        line.push_str(&format!(" [{arg}]"));
+    }
+    line.push_str(if traced { " traced=yes" } else { " traced=no" });
+    let _ = writeln!(io::stdout(), "{line}");
 }

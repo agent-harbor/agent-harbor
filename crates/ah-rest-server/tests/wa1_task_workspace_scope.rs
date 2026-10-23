@@ -189,7 +189,7 @@ async fn session_configuration(base_url: &str, session_id: &str) -> SessionConfi
 fn enabled(configuration: &SessionConfiguration, extra: &str) -> Option<bool> {
     configuration
         .document
-        .pointer(&format!("/extras/{extra}/enabled"))
+        .pointer(&format!("/extensions/{extra}/enabled"))
         .and_then(serde_json::Value::as_bool)
 }
 
@@ -292,12 +292,12 @@ async fn test_task_workspace_identity_reaches_session_configuration() {
         "{configuration:?}"
     );
     assert_eq!(
-        configuration.origins.get("extras.wa1-task-a.enabled").map(String::as_str),
+        configuration.origins.get("extensions.wa1-task-a.enabled").map(String::as_str),
         Some("db-workspace")
     );
     assert_eq!(
-        configuration.fragments.get("extras.wa1-task-a.enabled").map(String::as_str),
-        Some("extras")
+        configuration.fragments.get("extensions.wa1-task-a.enabled").map(String::as_str),
+        Some("extensions")
     );
     assert_eq!(
         enabled(&configuration, "wa1-task-b"),

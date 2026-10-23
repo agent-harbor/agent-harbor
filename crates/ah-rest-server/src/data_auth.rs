@@ -1,0 +1,1485 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Daemon authentication for data endpoints (Sensitive Data Sources, SDS5).
+//!
+//! A *data endpoint* serves the content of a sensitive data source: today
+//! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
+//! `session-history` sources, `/api/v1/account-limits/*`, which serves the
+//! `account-limits` source, and the reads (`GET`, `HEAD`) of
+//! `/api/v1/credentials/*`, which serve the same source (the credential
+//! registry's accounts). On a single-user daemon every other REST route
+//! still takes the unauthenticated tenant-zero path when no REST credential is
+//! configured; data endpoints never do (SDS-AREQ5). They accept:
+//!
+//! * a **session capability token** (`Authorization: AhSessionToken …`) that
+//!   lists every source the endpoint serves, for a session that has not ended;
+//! * a **UI credential**: the Electron GUI's token
+//!   (`Authorization: AhUiToken …`) or the WebUI's `ah_ui_session` cookie
+//!   (`GET`/`HEAD` only, plus the account limits refresh `POST`s from the
+//!   WebUI's own page: [`OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`]),
+//!   both minted by [`UiAuth`] over the daemon's control socket, never over
+//!   HTTP;
+//! * a **REST credential** (`ApiKey`, `Bearer`), but only when REST
+//!   authentication is configured, so that the tenant middleware has validated
+//!   it.
+//!
+//! The daemon also serves the application on a second, **token-only** loopback
+//! port, the *session listener* ([`session_listener_gate`]). It is the only
+//! daemon port a sandbox can reach: the main port's other routes are
+//! unauthenticated, so exposing it would expose them all.
+//!
+//! The design and its rationale are in `specs/Sensitive-Data-Sources.md`,
+//! § "Daemon authentication as implemented (SDS5)".
+
+use crate::config::DeploymentMode;
+use crate::error::ServerError;
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
+use crate::state::AppState;
+use ah_local_db::{TeamContext, TenantContext};
+use axum::{
+    extract::{Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use base64::Engine as _;
+use rand::RngCore as _;
+use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The data source of web LLM conversations and `ah ask` consultations.
+pub const LLM_CHAT_HISTORY_SOURCE: &str = "llm-chat-history";
+/// The data source of coding-session transcripts and recordings.
+pub const SESSION_HISTORY_SOURCE: &str = "session-history";
+/// The data source of the account limits dashboard: every account's usage-limit
+/// windows and credential expiry (`specs/Account-Limits-Dashboard.md` § REST
+/// API). Account names, aliases and plan tiers are the operator's private data.
+pub const ACCOUNT_LIMITS_SOURCE: &str = "account-limits";
+
+/// `Authorization` scheme of a session capability token.
+pub const SESSION_TOKEN_SCHEME: &str = "AhSessionToken";
+/// `Authorization` scheme of a Manager SDK token (`crate::sdk_auth`).
+pub const SDK_TOKEN_SCHEME: &str = "AhSdkToken";
+/// `Authorization` scheme of the Electron GUI's token.
+pub const UI_TOKEN_SCHEME: &str = "AhUiToken";
+/// The WebUI's session cookie, set by the one-time login exchange.
+pub const UI_SESSION_COOKIE: &str = "ah_ui_session";
+/// Environment variable carrying a launched session's capability token.
+pub const SESSION_TOKEN_ENV: &str = "AH_SESSION_TOKEN";
+/// Environment variable naming the daemon's session listener (`…/api/v1`).
+pub const SESSION_URL_ENV: &str = "AH_DAEMON_SESSION_URL";
+/// The one-time login exchange (`GET …?code=`), the only UI-auth HTTP route.
+pub const UI_LOGIN_PATH: &str = "/api/v1/auth/ui-login";
+
+/// How long a WebUI login code stays redeemable.
+pub const LOGIN_CODE_TTL: Duration = Duration::from_secs(120);
+/// How long a WebUI session or a GUI token stays valid.
+pub const UI_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Upper bound on outstanding UI secrets, so a misbehaving local client that
+/// keeps minting cannot grow the daemon's memory without bound. A mint beyond
+/// it is refused (`503`), which locks every UI out until secrets expire or are
+/// revoked; short-lived clients therefore use connection-bound GUI tokens,
+/// which the control socket revokes when they disconnect ([`UiAuth::revoke`]).
+pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
+
+const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
+const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
+
+/// The account limits ingest route (`POST`, milestone AL15): devices and
+/// proxies post their limit observations here
+/// (`specs/Account-Limits-Dashboard.md` § REST API).
+pub const OBSERVATIONS_BATCH_PATH: &str = "/api/v1/account-limits/observations:batch";
+
+/// Whether a `method` request to `path` is the account limits ingest. It
+/// lies under the `account-limits` data endpoint, but it writes rather than
+/// reads, and admits its own callers ([`authorize_observations_ingest`]):
+/// a session capability token is checked against the session's ledger, not
+/// against a data-source grant, and a UI credential is refused.
+pub fn is_observations_ingest(method: &Method, path: &str) -> bool {
+    *method == Method::POST && path == OBSERVATIONS_BATCH_PATH
+}
+
+/// How the WebUI's session cookie is treated on the two manual-refresh
+/// `POST`s of the account limits dashboard (milestone AL11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPostCookieRule {
+    /// Option A: accepted only with `Sec-Fetch-Site: same-origin` and
+    /// [`REQUESTED_WITH_HEADER`]` = `[`REQUESTED_WITH_WEBUI`]. The custom
+    /// header forces a CORS preflight, which the daemon grants to no other
+    /// origin, so another site cannot send it with the cookie.
+    SameOriginWithRequestedWith,
+    /// Option C: refused; refresh is offered only to the GUI token and the
+    /// CLI.
+    Refused,
+}
+
+/// `specs/Account-Limits-Dashboard.md` § Open Questions, item 1, "Decision
+/// Needed (SDS owner): the WebUI cookie on the refresh `POST`s". Undecided,
+/// so the spec's proposal, Option A, is implemented behind this constant;
+/// the decision changes this one line (Option B, an action token minted over
+/// an authenticated `GET`, would be new code).
+pub const OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS: RefreshPostCookieRule =
+    RefreshPostCookieRule::SameOriginWithRequestedWith;
+
+/// The header the WebUI sends on a state-changing account limits request.
+pub const REQUESTED_WITH_HEADER: &str = "x-ah-requested-with";
+/// [`REQUESTED_WITH_HEADER`]'s value from the WebUI.
+pub const REQUESTED_WITH_WEBUI: &str = "webui";
+
+/// Whether a `method` request to `path` is one of the account limits manual
+/// refresh `POST`s: `/api/v1/account-limits/refresh` or
+/// `/api/v1/account-limits/{account_id}/refresh`.
+pub fn is_account_limits_refresh(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/account-limits/") else {
+        return false;
+    };
+    rest == "refresh"
+        || rest
+            .strip_suffix("/refresh")
+            .is_some_and(|account| !account.is_empty() && !account.contains('/'))
+}
+
+/// Whether the cookie may authenticate this state-changing `method` request
+/// to `path` (only the refresh `POST`s, and only under
+/// [`OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`]). `Sec-Fetch-Site:
+/// same-origin` is checked by [`ui_cookie_principal`] for every
+/// state-changing cookie request.
+fn cookie_may_change_state(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    is_account_limits_refresh(method, path)
+        && OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS
+            == RefreshPostCookieRule::SameOriginWithRequestedWith
+        && headers
+            .get(REQUESTED_WITH_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == REQUESTED_WITH_WEBUI)
+}
+
+/// Who posted to the ingest route, as [`authorize_observations_ingest`]
+/// admitted it. The handler (`handlers::account_limits`) finishes the
+/// authorization: it checks the session's ledger, authenticates a proxy
+/// service token and its scope, and takes the device from the credential.
+#[derive(Clone, Debug)]
+pub enum IngestCaller {
+    /// A session capability token whose signature, scope and expiry the
+    /// daemon's issuer verified (a proxy's sink (b), milestone AL2c).
+    Session(crate::sdk_auth::SessionCapabilityClaims),
+    /// `Authorization: Bearer ahps_…`: a remote proxy's service token, not
+    /// yet authenticated (the handler looks it up and checks its
+    /// `account-limits:write` scope).
+    ProxyService,
+    /// Another REST credential, which the tenant middleware validates.
+    RestCredential,
+}
+
+/// The data sources a `method` request to a REST path serves, when it is a
+/// data endpoint.
+///
+/// The unified history endpoint serves both history sources, so a session
+/// token must list both until SDS8 splits per-source views
+/// (`specs/Sensitive-Data-Sources.md`). The account limits tree serves the
+/// `account-limits` source (`specs/Account-Limits-Dashboard.md`, AL3).
+///
+/// The credentials tree is a data endpoint for its reads only (`GET`, `HEAD`):
+/// since AL7 they list the daemon's credential registry (account names, kinds,
+/// expiry, factor labels, browser-session origins and each account's
+/// `limits_summary`), the same accounts `/api/v1/account-limits` serves, so they
+/// serve the same `account-limits` source rather than a second source that
+/// would grant the same names. Its other methods are the Credential-Automation
+/// M12 actions, which keep the tenant middleware's owner model (the daemon's
+/// registry-backed provider refuses them all), so they are not data endpoints.
+///
+/// Future source endpoints register here.
+pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'static str]> {
+    /// Trees that are data endpoints for every method.
+    const TREES: [(&str, &[&str]); 2] = [
+        ("/api/v1/chat-history", BOTH_HISTORY_SOURCES),
+        ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
+    ];
+    /// Trees that are data endpoints for `GET` and `HEAD` only.
+    const READ_ONLY_TREES: [(&str, &[&str]); 1] = [("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES)];
+    let under = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    if is_observations_ingest(method, path) {
+        // A data endpoint that requires no read grant: its writes are
+        // authorized per account by `authorize_observations_ingest` and the
+        // handler.
+        return Some(&[]);
+    }
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    TREES
+        .iter()
+        .chain(READ_ONLY_TREES.iter().filter(|_| read))
+        .find_map(|(prefix, sources)| under(prefix).then_some(*sources))
+}
+
+/// The prefix of the routes only a human UI may call (SDS6): step-up and the
+/// data-source audit view. They serve no content, but they raise or reveal
+/// what a principal may read, so a session token or an unauthenticated
+/// caller never reaches them.
+pub const STEP_UP_PATH: &str = "/api/v1/auth/step-up";
+/// The data-source audit view (`ah audit data-sources`, the WebUI).
+pub const DATA_SOURCE_AUDIT_PATH: &str = "/api/v1/audit/data-sources";
+
+/// Whether `path` is a route only a human UI credential may call.
+pub fn is_human_ui_route(path: &str) -> bool {
+    [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH].iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// A UI credential's identity: the SHA-256 digest of its secret, which is the
+/// key [`UiAuth`] already stores it under. It names one GUI token or one WebUI
+/// session, so a step-up grant can be bound to exactly the credential that
+/// earned it. The digest cannot be turned back into the secret.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UiCredentialId([u8; 32]);
+
+impl UiCredentialId {
+    /// From a digest (tests and the credential store).
+    pub fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
+    /// The first 8 bytes in hex: enough to tell credentials apart in an audit
+    /// record or a log line.
+    pub fn short(&self) -> String {
+        hex::encode(&self.0[..8])
+    }
+}
+
+impl std::fmt::Debug for UiCredentialId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UiCredentialId({})", self.short())
+    }
+}
+
+/// Who a data-endpoint request was authenticated as. Inserted into the
+/// request's extensions for the handlers, which charge budgets and write
+/// audit records against it (`crate::data_access`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataPrincipal {
+    /// An agent session holding a capability token.
+    AgentSession {
+        session_id: String,
+        sources: Vec<String>,
+    },
+    /// The user, through the Electron GUI or a signed-in WebUI, holding the
+    /// UI credential `credential`.
+    HumanUi { credential: UiCredentialId },
+    /// A REST client with a credential the tenant middleware validated.
+    RestCredential,
+}
+
+/// Which UI credential a control-socket client asks the daemon for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiCredentialKind {
+    /// A single-use WebUI login code ([`LOGIN_CODE_TTL`]).
+    LoginCode,
+    /// The Electron GUI's bearer token ([`UI_SESSION_TTL`]).
+    GuiToken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretKind {
+    LoginCode,
+    UiSession,
+}
+
+struct Outstanding {
+    kind: SecretKind,
+    expires_at: Instant,
+}
+
+/// The daemon's UI credentials: login codes, WebUI sessions and GUI tokens.
+///
+/// Secrets are 256 random bits, handed out once, and kept only as SHA-256
+/// digests in memory, so nothing on disk or in a heap dump of the map can be
+/// replayed, and a daemon restart signs every UI out. Minting is reachable
+/// only from the control socket (`ah_server::rpc::server`), which first
+/// attests the peer; no HTTP route mints.
+pub struct UiAuth {
+    secrets: Mutex<HashMap<[u8; 32], Outstanding>>,
+}
+
+impl std::fmt::Debug for UiAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let outstanding = self.secrets.lock().map(|map| map.len()).unwrap_or_default();
+        f.debug_struct("UiAuth").field("outstanding", &outstanding).finish()
+    }
+}
+
+impl Default for UiAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiAuth {
+    pub fn new() -> Self {
+        Self {
+            secrets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Mint a credential of `kind`. The returned string is the only copy of
+    /// the secret; callers must never log it.
+    pub fn mint(&self, kind: UiCredentialKind) -> Result<String, ServerError> {
+        let (kind, ttl) = match kind {
+            UiCredentialKind::LoginCode => (SecretKind::LoginCode, LOGIN_CODE_TTL),
+            UiCredentialKind::GuiToken => (SecretKind::UiSession, UI_SESSION_TTL),
+        };
+        self.insert(kind, ttl)
+    }
+
+    /// Redeem a login code: it is consumed whether or not it is still valid,
+    /// and a valid one yields a new WebUI session secret.
+    pub fn exchange_login_code(&self, code: &str) -> Result<Option<String>, ServerError> {
+        let digest = digest(code);
+        let redeemed = {
+            let mut secrets = self.lock()?;
+            let now = Instant::now();
+            purge_expired(&mut secrets, now);
+            match secrets.remove(&digest) {
+                Some(entry) if entry.kind == SecretKind::LoginCode => true,
+                Some(entry) => {
+                    // Not a login code (a session secret presented as a code):
+                    // put it back untouched and refuse.
+                    secrets.insert(digest, entry);
+                    false
+                }
+                None => false,
+            }
+        };
+        if !redeemed {
+            return Ok(None);
+        }
+        self.insert(SecretKind::UiSession, UI_SESSION_TTL).map(Some)
+    }
+
+    /// Forget the secret `id` names (of any kind) at once, so that it
+    /// authenticates nothing more and no longer counts against
+    /// [`MAX_OUTSTANDING_UI_SECRETS`]. Returns how many secrets are still
+    /// outstanding afterwards. Revoking a secret that is unknown or already
+    /// expired changes nothing else.
+    ///
+    /// The control socket calls it for every connection-bound GUI token when
+    /// the connection that minted it closes (`ah credentials status`), so a
+    /// client that runs every few seconds never accumulates live tokens.
+    pub fn revoke(&self, id: &UiSecretId) -> Result<usize, ServerError> {
+        let mut secrets = self.lock()?;
+        secrets.remove(&id.0);
+        purge_expired(&mut secrets, Instant::now());
+        Ok(secrets.len())
+    }
+
+    /// How many unexpired secrets are outstanding.
+    pub fn outstanding(&self) -> Result<usize, ServerError> {
+        let mut secrets = self.lock()?;
+        purge_expired(&mut secrets, Instant::now());
+        Ok(secrets.len())
+    }
+
+    /// Whether `secret` is a live WebUI session or GUI token.
+    pub fn authenticate(&self, secret: &str) -> bool {
+        self.authenticate_credential(secret).is_some()
+    }
+
+    /// The identity of `secret` when it is a live WebUI session or GUI token.
+    pub fn authenticate_credential(&self, secret: &str) -> Option<UiCredentialId> {
+        let mut secrets = self.lock().ok()?;
+        let now = Instant::now();
+        purge_expired(&mut secrets, now);
+        let digest = digest(secret);
+        secrets
+            .get(&digest)
+            .is_some_and(|entry| entry.kind == SecretKind::UiSession)
+            .then_some(UiCredentialId(digest))
+    }
+
+    fn insert(&self, kind: SecretKind, ttl: Duration) -> Result<String, ServerError> {
+        let mut raw = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut raw);
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        let mut secrets = self.lock()?;
+        let now = Instant::now();
+        purge_expired(&mut secrets, now);
+        if secrets.len() >= MAX_OUTSTANDING_UI_SECRETS {
+            return Err(ServerError::ServiceUnavailable(
+                "too many outstanding UI credentials; retry after some expire".to_string(),
+            ));
+        }
+        secrets.insert(
+            digest(&secret),
+            Outstanding {
+                kind,
+                expires_at: now + ttl,
+            },
+        );
+        Ok(secret)
+    }
+
+    fn lock(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<[u8; 32], Outstanding>>, ServerError> {
+        self.secrets
+            .lock()
+            .map_err(|_| ServerError::Internal("the UI credential store is poisoned".to_string()))
+    }
+}
+
+/// Names a UI secret by its SHA-256 digest, so that a holder that must revoke
+/// it later (the control-socket connection that minted a connection-bound
+/// token) keeps nothing that could be replayed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UiSecretId([u8; 32]);
+
+impl UiSecretId {
+    /// The id of `secret`.
+    pub fn of(secret: &str) -> Self {
+        Self(digest(secret))
+    }
+}
+
+impl std::fmt::Debug for UiSecretId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UiSecretId(..)")
+    }
+}
+
+fn purge_expired(secrets: &mut HashMap<[u8; 32], Outstanding>, now: Instant) {
+    secrets.retain(|_, entry| entry.expires_at > now);
+}
+
+fn digest(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+/// The credential a request presents, classified without validating it.
+enum Presented<'a> {
+    SessionToken(&'a str),
+    UiToken(&'a str),
+    SdkToken(&'a str),
+    RestCredential,
+    UnknownScheme,
+    None,
+}
+
+/// Classify the `Authorization` header as `<scheme> <credential>`.
+///
+/// A scheme without a credential (`AhSdkToken` alone) is malformed, not that
+/// scheme: the layers that validate a scheme recognise it only by its
+/// `"<scheme> "` prefix (`crate::sdk_auth::sdk_auth_middleware`, the tenant
+/// middleware), so a bare scheme would reach none of them, and the session
+/// listener's gate must not treat it as a token either.
+fn presented_credential(headers: &HeaderMap) -> Presented<'_> {
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return Presented::None;
+    };
+    let Ok(value) = value.to_str() else {
+        return Presented::UnknownScheme;
+    };
+    let Some((scheme, rest)) = value.split_once(' ') else {
+        return Presented::UnknownScheme;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Presented::UnknownScheme;
+    }
+    match scheme {
+        SESSION_TOKEN_SCHEME => Presented::SessionToken(rest),
+        UI_TOKEN_SCHEME => Presented::UiToken(rest),
+        SDK_TOKEN_SCHEME => Presented::SdkToken(rest),
+        "ApiKey" | "Bearer" => Presented::RestCredential,
+        _ => Presented::UnknownScheme,
+    }
+}
+
+fn ui_session_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers.get_all(header::COOKIE).iter().find_map(|value| {
+        value.to_str().ok()?.split(';').find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == UI_SESSION_COOKIE && !value.is_empty()).then_some(value)
+        })
+    })
+}
+
+/// Whether a cookie-carrying request came from the daemon's own origin.
+///
+/// Browsers do not isolate cookies by port (RFC 6265 § 8.5), and
+/// `SameSite=Strict` treats every port of `127.0.0.1` as the same site, so a
+/// page served by any other loopback listener would send `ah_ui_session` with
+/// its requests to the daemon. Fetch Metadata tells them apart: a browser
+/// marks such a request `Sec-Fetch-Site: same-site` (or `cross-site`), and the
+/// WebUI's own requests `same-origin`; `none` is the user opening a data URL
+/// directly (<https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header>).
+/// A request without the header is not from a browser that implements it,
+/// and is judged by the cookie alone, as `SameSite` already was.
+fn cookie_request_is_same_origin(headers: &HeaderMap) -> bool {
+    const SEC_FETCH_SITE: &str = "sec-fetch-site";
+    match headers.get(SEC_FETCH_SITE) {
+        None => true,
+        Some(value) => matches!(value.to_str(), Ok("same-origin" | "none")),
+    }
+}
+
+/// Validate a session capability token and require that it lists every source
+/// in `required`, for a session that is still live.
+async fn authorize_session_token(
+    state: &AppState,
+    token: &str,
+    required: &[&str],
+) -> Result<DataPrincipal, ServerError> {
+    let claims = state
+        .sdk_tokens
+        .validate_session_capability(token)
+        .map_err(|error| ServerError::DataAuthRequired(error.to_string()))?;
+    let session = state.session_store.get_session(&claims.sid).await.map_err(|error| {
+        ServerError::Internal(format!("look up the token's session: {error:#}"))
+    })?;
+    match session {
+        None => {
+            return Err(ServerError::DataAuthRequired(
+                "the session capability token's session does not exist".to_string(),
+            ));
+        }
+        Some(session) if session.session.status.is_terminal() => {
+            return Err(ServerError::DataAuthRequired(
+                "the session capability token's session has ended".to_string(),
+            ));
+        }
+        Some(_) => {}
+    }
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|source| !claims.sources.iter().any(|granted| granted == source))
+        .collect();
+    if !missing.is_empty() {
+        return Err(ServerError::DataSourceNotGranted(format!(
+            "the session is not granted {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(DataPrincipal::AgentSession {
+        session_id: claims.sid,
+        sources: claims.sources,
+    })
+}
+
+/// Resolve the data principal of a single-user request to a data endpoint.
+///
+/// `Ok(principal, authenticated_here)`: `authenticated_here` is `false` for a
+/// REST credential, which the tenant middleware still has to validate.
+async fn resolve_single_user_data_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    required: &[&str],
+) -> Result<(DataPrincipal, bool), ServerError> {
+    match presented_credential(headers) {
+        Presented::SessionToken(token) => {
+            authorize_session_token(state, token, required).await.map(|p| (p, true))
+        }
+        Presented::UiToken(token) => ui_token_principal(state, token).map(|p| (p, true)),
+        Presented::SdkToken(_) => Err(ServerError::Forbidden(
+            "an SDK token is not a data credential; data endpoints need a session capability \
+             token"
+                .to_string(),
+        )),
+        Presented::RestCredential => {
+            if crate::auth::AuthConfig::from_server_config(&state.config).requires_auth() {
+                Ok((DataPrincipal::RestCredential, false))
+            } else {
+                // Without configured REST authentication the tenant middleware
+                // ignores this header, so it would prove nothing.
+                Err(ServerError::DataAuthRequired(
+                    "this daemon has no REST authentication configured, so an ApiKey or Bearer \
+                     credential cannot be verified; sign in with `ah webui --open`"
+                        .to_string(),
+                ))
+            }
+        }
+        Presented::UnknownScheme => Err(ServerError::DataAuthRequired(
+            "unsupported Authorization scheme for a data endpoint".to_string(),
+        )),
+        Presented::None => match ui_session_cookie(headers) {
+            Some(secret) => {
+                // Data endpoints only read: the cookie works for GET and HEAD,
+                // and for the account limits refresh POSTs under the rule of
+                // the spec's open question 1 (AL11).
+                if !matches!(*method, Method::GET | Method::HEAD)
+                    && !cookie_may_change_state(method, path, headers)
+                {
+                    return Err(ServerError::DataAuthRequired(
+                        if is_account_limits_refresh(method, path) {
+                            "the WebUI session cookie refreshes account limits only from the \
+                             WebUI's own page (Sec-Fetch-Site: same-origin and \
+                             X-AH-Requested-With: webui)"
+                        } else {
+                            "the WebUI session cookie reads data endpoints only with GET"
+                        }
+                        .to_string(),
+                    ));
+                }
+                ui_cookie_principal(state, headers, method, secret).map(|p| (p, true))
+            }
+            None => Err(ServerError::DataAuthRequired(
+                "data endpoints require a session capability token or a signed-in UI; run \
+                 `ah webui --open` to sign in"
+                    .to_string(),
+            )),
+        },
+    }
+}
+
+fn ui_token_principal(state: &AppState, token: &str) -> Result<DataPrincipal, ServerError> {
+    state
+        .ui_auth
+        .authenticate_credential(token)
+        .map(|credential| DataPrincipal::HumanUi { credential })
+        .ok_or_else(|| {
+            ServerError::DataAuthRequired("the UI token is invalid or expired".to_string())
+        })
+}
+
+/// The principal of a request authenticated by the WebUI's cookie.
+///
+/// The cookie is refused on a fetch another site initiated
+/// ([`cookie_request_is_same_origin`]). A request that changes state (a
+/// step-up, enrolling a factor) must in addition *prove* it is the WebUI's own:
+/// `Sec-Fetch-Site: same-origin` is required, not merely tolerated when
+/// absent, so a cross-site form post from a browser without Fetch Metadata
+/// cannot ride the cookie either.
+fn ui_cookie_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    secret: &str,
+) -> Result<DataPrincipal, ServerError> {
+    if !cookie_request_is_same_origin(headers) {
+        return Err(ServerError::DataAuthRequired(
+            "the WebUI session cookie is accepted only on the WebUI's own requests".to_string(),
+        ));
+    }
+    let safe_method = matches!(*method, Method::GET | Method::HEAD);
+    let proven_same_origin = matches!(
+        headers.get("sec-fetch-site").map(|value| value.to_str()),
+        Some(Ok("same-origin"))
+    );
+    if !safe_method && !proven_same_origin {
+        return Err(ServerError::DataAuthRequired(
+            "a WebUI request that changes state must come from the WebUI's own page".to_string(),
+        ));
+    }
+    state
+        .ui_auth
+        .authenticate_credential(secret)
+        .map(|credential| DataPrincipal::HumanUi { credential })
+        .ok_or_else(|| {
+            ServerError::DataAuthRequired(
+                "the WebUI session is invalid or expired; sign in again with `ah webui --open`"
+                    .to_string(),
+            )
+        })
+}
+
+/// Resolve the principal of a request to a human-UI-only route
+/// ([`is_human_ui_route`]): a GUI token, or the WebUI's cookie.
+fn resolve_human_ui_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Result<DataPrincipal, ServerError> {
+    match presented_credential(headers) {
+        Presented::UiToken(token) => ui_token_principal(state, token),
+        Presented::None => match ui_session_cookie(headers) {
+            Some(secret) => ui_cookie_principal(state, headers, method, secret),
+            None => Err(ServerError::DataAuthRequired(
+                "this route requires a signed-in UI; run `ah webui --open` to sign in".to_string(),
+            )),
+        },
+        _ => Err(ServerError::DataAuthRequired(
+            "this route accepts only a signed-in UI (AhUiToken or the WebUI session)".to_string(),
+        )),
+    }
+}
+
+/// Middleware enforcing data-endpoint authentication. It runs before the
+/// tenant middleware: for a principal it authenticates itself it injects the
+/// tenant-zero context (so the tenant middleware's unauthenticated fallback is
+/// never what admits the request), and it refuses a session capability token
+/// on every other route.
+pub async fn data_endpoint_auth_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let Some(required) = data_endpoint_sources(req.method(), &path) else {
+        if matches!(
+            presented_credential(req.headers()),
+            Presented::SessionToken(_)
+        ) {
+            return ServerError::Forbidden(
+                "a session capability token is accepted only on data endpoints".to_string(),
+            )
+            .into_response();
+        }
+        if is_human_ui_route(&path) {
+            return authorize_human_ui_route(&state, req, next, &path).await;
+        }
+        return next.run(req).await;
+    };
+
+    if is_observations_ingest(req.method(), &path)
+        && matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+    {
+        return authorize_observations_ingest(&state, req, next).await;
+    }
+
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        // A multi-tenant deployment has its own authentication, which never
+        // falls back to tenant zero; the local credentials mean nothing there.
+        let local_credential = matches!(
+            presented_credential(req.headers()),
+            Presented::SessionToken(_) | Presented::UiToken(_)
+        );
+        if local_credential {
+            return ServerError::DataAuthRequired(
+                "local daemon credentials are not accepted by a multi-tenant deployment"
+                    .to_string(),
+            )
+            .into_response();
+        }
+        req.extensions_mut().insert(DataPrincipal::RestCredential);
+        return next.run(req).await;
+    }
+
+    if is_observations_ingest(req.method(), &path) {
+        return authorize_observations_ingest(&state, req, next).await;
+    }
+
+    let resolved =
+        resolve_single_user_data_principal(&state, req.headers(), req.method(), &path, required)
+            .await;
+    match resolved {
+        Ok((principal, authenticated_here)) => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "data_endpoint_auth",
+                path = %path,
+                principal = principal_label(&principal),
+                session_id = principal_session(&principal),
+                "authenticated a data-endpoint request"
+            );
+            if authenticated_here {
+                insert_single_user_context(&mut req, &principal);
+            }
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "data_endpoint_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a data-endpoint request"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken, AhUiToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
+/// Admit a request to the account limits ingest route
+/// ([`is_observations_ingest`]; `specs/Account-Limits-Dashboard.md`
+/// § REST API, "Access control"). It accepts:
+///
+/// * on a single-user daemon, a **session capability token** whose
+///   signature, scope and expiry verify. Whether its session may write each
+///   account is the handler's check (the session's ledger, or the token's
+///   `limit_accounts` when the daemon holds no row for the session), so a
+///   token minted for a direct launch's capture wrapper, whose session has
+///   no row, gets this far;
+/// * a **proxy service token** (`Bearer ahps_…`), which the handler
+///   authenticates and whose `account-limits:write` scope it checks;
+/// * another **REST credential**, validated by the tenant middleware, when
+///   REST authentication is configured (or always on a multi-tenant server).
+///
+/// A UI credential (GUI token or WebUI cookie) and an SDK token are refused:
+/// the route is a device's or a proxy's, not a human's read credential.
+async fn authorize_observations_ingest(state: &AppState, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    let bearer_service_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| {
+            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
+        });
+    let admitted: Result<IngestCaller, ServerError> = match presented_credential(req.headers()) {
+        Presented::SessionToken(_) if multi_tenant => Err(ServerError::DataAuthRequired(
+            "local daemon credentials are not accepted by a multi-tenant deployment".to_string(),
+        )),
+        Presented::SessionToken(token) => state
+            .sdk_tokens
+            .validate_session_capability(token)
+            .map(IngestCaller::Session)
+            .map_err(|error| ServerError::DataAuthRequired(error.to_string())),
+        Presented::RestCredential if bearer_service_token => Ok(IngestCaller::ProxyService),
+        Presented::RestCredential => {
+            if multi_tenant
+                || crate::auth::AuthConfig::from_server_config(&state.config).requires_auth()
+            {
+                Ok(IngestCaller::RestCredential)
+            } else {
+                Err(ServerError::DataAuthRequired(
+                    "this daemon has no REST authentication configured, so an ApiKey or Bearer \
+                     credential cannot be verified"
+                        .to_string(),
+                ))
+            }
+        }
+        Presented::UiToken(_) | Presented::SdkToken(_) => Err(ServerError::Forbidden(
+            "the account limits ingest accepts a device's, a proxy's or a session's \
+             credential, not a UI or SDK token"
+                .to_string(),
+        )),
+        Presented::UnknownScheme => Err(ServerError::DataAuthRequired(
+            "unsupported Authorization scheme for the account limits ingest".to_string(),
+        )),
+        Presented::None => Err(if ui_session_cookie(req.headers()).is_some() {
+            ServerError::Forbidden(
+                "the WebUI session cookie cannot post limit observations".to_string(),
+            )
+        } else {
+            ServerError::DataAuthRequired(
+                "the account limits ingest requires a session, proxy or device credential"
+                    .to_string(),
+            )
+        }),
+    };
+    match admitted {
+        Ok(caller) => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "account_limits_ingest_auth",
+                path = %path,
+                caller = match &caller {
+                    IngestCaller::Session(_) => "session",
+                    IngestCaller::ProxyService => "proxy-service",
+                    IngestCaller::RestCredential => "rest-credential",
+                },
+                session_id = match &caller {
+                    IngestCaller::Session(claims) => claims.sid.as_str(),
+                    _ => "",
+                },
+                "admitted an account limits ingest request"
+            );
+            match &caller {
+                // This layer verified the token; the tenant middleware must not
+                // fall back to anything else for it.
+                IngestCaller::Session(claims) => insert_single_user_context(
+                    &mut req,
+                    &DataPrincipal::AgentSession {
+                        session_id: claims.sid.clone(),
+                        sources: claims.sources.clone(),
+                    },
+                ),
+                // The handler authenticates the service token and takes its
+                // organization from it; no user resolver would accept it.
+                IngestCaller::ProxyService => {
+                    req.extensions_mut().insert(TenantContext::default());
+                    req.extensions_mut().insert(TeamContext::new(TenantContext::default(), None));
+                    req.extensions_mut().insert(RequestPrincipal::default());
+                    req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
+                }
+                IngestCaller::RestCredential => {
+                    req.extensions_mut().insert(DataPrincipal::RestCredential);
+                }
+            }
+            req.extensions_mut().insert(caller);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "account_limits_ingest_refused",
+                path = %path,
+                reason = %error,
+                "refused an account limits ingest request"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken, Bearer"),
+                );
+            }
+            response
+        }
+    }
+}
+
+/// Insert the tenant-zero context for a principal this layer authenticated,
+/// so the tenant middleware's unauthenticated fallback is never what admits
+/// the request.
+///
+/// The principal's `user_id` is the cooperative `X-User-Id` attribution, as
+/// the tenant middleware's single-user path carries it: the credentials reads
+/// (Account-Limits-Dashboard AL7) keep the Credential-Automation M12 owner
+/// scoping, which is by that id. It is a hint, never a credential.
+fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
+    let owner = matches!(principal, DataPrincipal::HumanUi { .. });
+    let user_id = crate::middleware::tenant::extract_user_id_header(req.headers());
+    req.extensions_mut().insert(TenantContext::default());
+    req.extensions_mut().insert(TeamContext::new(TenantContext::default(), None));
+    req.extensions_mut().insert(RequestPrincipal::default());
+    req.extensions_mut().insert(AuthenticatedTenantPrincipal {
+        user_id,
+        // The human UI acts as the deployment owner, like every single-user
+        // caller; an agent session gets no org role.
+        role: owner.then(|| "owner".to_string()),
+    });
+}
+
+/// Admit a request to a human-UI-only route ([`is_human_ui_route`]) only with
+/// a UI credential, and hand the handler its [`DataPrincipal`].
+async fn authorize_human_ui_route(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        Err(ServerError::DataAuthRequired(
+            "step-up and the data-source audit exist only on a single-user daemon".to_string(),
+        ))
+    } else {
+        resolve_human_ui_principal(state, req.headers(), req.method())
+    };
+    match resolved {
+        Ok(principal) => {
+            insert_single_user_context(&mut req, &principal);
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "human_ui_route_refused",
+                path = %path,
+                reason = %error,
+                "refused a request to a human-UI-only route"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhUiToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
+fn principal_label(principal: &DataPrincipal) -> &'static str {
+    match principal {
+        DataPrincipal::AgentSession { .. } => "agent-session",
+        DataPrincipal::HumanUi { .. } => "human-ui",
+        DataPrincipal::RestCredential => "rest-credential",
+    }
+}
+
+fn principal_session(principal: &DataPrincipal) -> &str {
+    match principal {
+        DataPrincipal::AgentSession { session_id, .. } => session_id,
+        _ => "",
+    }
+}
+
+/// The outermost layer of the session listener: only a session capability
+/// token (on a data endpoint) or an SDK token gets through. Everything else,
+/// including requests with no credential, a malformed one, a REST credential
+/// or a UI cookie, is refused with `401`.
+///
+/// The gate verifies the token's signature, expiry and scope itself, with the
+/// deployment's issuer, instead of trusting its scheme: what this port admits
+/// must not depend on a later layer recognising the header. The inner layers
+/// then check the rest (the session is live and granted the endpoint's
+/// sources; the SDK route allowlist and task scope).
+pub async fn session_listener_gate(
+    State(issuer): State<std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let refusal = match presented_credential(req.headers()) {
+        Presented::SessionToken(token) => {
+            if data_endpoint_sources(req.method(), req.uri().path()).is_none() {
+                return ServerError::Forbidden(
+                    "a session capability token is accepted only on data endpoints".to_string(),
+                )
+                .into_response();
+            }
+            match issuer.validate_session_capability(token) {
+                Ok(_) => return next.run(req).await,
+                Err(error) => error.to_string(),
+            }
+        }
+        Presented::SdkToken(token) => match issuer.validate(token) {
+            Ok(_) => return next.run(req).await,
+            Err(error) => error.to_string(),
+        },
+        _ => "the daemon's session listener accepts only session capability and SDK tokens"
+            .to_string(),
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "session_listener_refused",
+        path = %req.uri().path(),
+        reason = %refusal,
+        "refused a request on the session listener"
+    );
+    let mut response = ServerError::DataAuthRequired(refusal).into_response();
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("AhSessionToken, AhSdkToken"),
+    );
+    response
+}
+
+/// Query of the one-time login exchange.
+#[derive(Debug, serde::Deserialize)]
+pub struct UiLoginQuery {
+    code: Option<String>,
+}
+
+/// `GET /api/v1/auth/ui-login?code=…`: redeem a login code minted by
+/// `ah webui --open`, set the WebUI session cookie and go to the WebUI.
+pub async fn ui_login(
+    State(state): State<AppState>,
+    Query(query): Query<UiLoginQuery>,
+) -> Response {
+    let code = query.code.unwrap_or_default();
+    let session = if code.is_empty() {
+        Ok(None)
+    } else {
+        state.ui_auth.exchange_login_code(&code)
+    };
+    let mut response = match session {
+        Ok(Some(secret)) => {
+            let cookie = format!(
+                "{UI_SESSION_COOKIE}={secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+                UI_SESSION_TTL.as_secs()
+            );
+            let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
+            match HeaderValue::from_str(&cookie) {
+                Ok(value) => {
+                    response.headers_mut().insert(header::SET_COOKIE, value);
+                }
+                Err(_) => {
+                    return ServerError::Internal(
+                        "the session cookie is not a header value".into(),
+                    )
+                    .into_response();
+                }
+            }
+            tracing::info!(target: "ah_audit", event = "ui_login", "a WebUI signed in");
+            response
+        }
+        Ok(None) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "ui_login_failure",
+                "refused an invalid, expired or reused WebUI login code"
+            );
+            ServerError::DataAuthRequired(
+                "the login link is invalid, expired or already used; run `ah webui --open` again"
+                    .to_string(),
+            )
+            .into_response()
+        }
+        Err(error) => error.into_response(),
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
+/// Mints the session capability environment of a session the executor
+/// launches: [`SESSION_TOKEN_ENV`] and, when the daemon runs a session
+/// listener, [`SESSION_URL_ENV`].
+#[derive(Clone)]
+pub struct SessionCapabilities {
+    issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
+    session_url: Option<String>,
+}
+
+impl std::fmt::Debug for SessionCapabilities {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCapabilities")
+            .field("session_url", &self.session_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionCapabilities {
+    pub fn new(
+        issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
+        session_listener: Option<std::net::SocketAddr>,
+    ) -> Self {
+        Self {
+            issuer,
+            session_url: session_listener.map(|addr| format!("http://{addr}/api/v1")),
+        }
+    }
+
+    /// The environment entries for `session_id`.
+    ///
+    /// The granted sources are empty until SDS7 adds the execution profile's
+    /// `data-sources` grant: an unset grant grants nothing
+    /// (`specs/Sensitive-Data-Sources.md` § "Session availability").
+    pub fn environment(&self, session_id: &str) -> Result<Vec<(String, String)>, ServerError> {
+        let granted: Vec<String> = Vec::new();
+        let mut env = vec![(
+            SESSION_TOKEN_ENV.to_string(),
+            self.issuer.mint_session_capability_token(session_id, &granted)?,
+        )];
+        if let Some(url) = &self.session_url {
+            env.push((SESSION_URL_ENV.to_string(), url.clone()));
+        }
+        Ok(env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_history_tree_is_a_data_endpoint() {
+        for path in [
+            "/api/v1/chat-history",
+            "/api/v1/chat-history/status",
+            "/api/v1/chat-history/sessions",
+            "/api/v1/chat-history/sessions/gemini:a@example.test:1",
+            "/api/v1/chat-history/facets",
+        ] {
+            assert_eq!(
+                data_endpoint_sources(&Method::GET, path),
+                Some(BOTH_HISTORY_SOURCES),
+                "{path}"
+            );
+        }
+        for path in [
+            "/api/v1/chat-historyx",
+            "/api/v1/sessions",
+            "/chat-history/sessions",
+            "/api/v2/chat-history/sessions",
+            "/",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_account_limits_tree_is_a_data_endpoint_of_its_own_source() {
+        for path in [
+            "/api/v1/account-limits",
+            "/api/v1/account-limits/events",
+            "/api/v1/account-limits/claude%3Awork-a",
+        ] {
+            assert_eq!(
+                data_endpoint_sources(&Method::GET, path),
+                Some(ACCOUNT_LIMITS_SOURCES),
+                "{path}"
+            );
+        }
+        assert_eq!(ACCOUNT_LIMITS_SOURCES, [ACCOUNT_LIMITS_SOURCE]);
+        for path in [
+            "/api/v1/account-limitsx",
+            "/api/v1/account-limit",
+            "/account-limits",
+            "/api/v2/account-limits",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+        // Every method: the planned refresh `POST`s are data endpoints too.
+        assert_eq!(
+            data_endpoint_sources(&Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
+            Some(ACCOUNT_LIMITS_SOURCES)
+        );
+    }
+
+    /// Account-Limits-Dashboard AL11: the two refresh `POST`s are data
+    /// endpoints of the `account-limits` source, and the cookie may change
+    /// state only there and only with `X-AH-Requested-With: webui` (Option A
+    /// of the spec's open question 1).
+    #[test]
+    fn only_the_two_refresh_posts_are_account_limits_refreshes() {
+        for path in [
+            "/api/v1/account-limits/refresh",
+            "/api/v1/account-limits/claude%3Awork-a/refresh",
+        ] {
+            assert!(is_account_limits_refresh(&Method::POST, path), "{path}");
+            assert!(!is_account_limits_refresh(&Method::GET, path), "{path}");
+            assert_eq!(
+                data_endpoint_sources(&Method::POST, path),
+                Some(ACCOUNT_LIMITS_SOURCES),
+                "{path} is a data endpoint of the account-limits source"
+            );
+        }
+        for path in [
+            "/api/v1/account-limits",
+            "/api/v1/account-limits/",
+            "/api/v1/account-limits//refresh",
+            "/api/v1/account-limits/a/b/refresh",
+            "/api/v1/account-limits/claude%3Awork-a",
+            "/api/v1/account-limits/claude%3Awork-a/refresh/x",
+            OBSERVATIONS_BATCH_PATH,
+            "/api/v1/credentials/refresh",
+        ] {
+            assert!(!is_account_limits_refresh(&Method::POST, path), "{path}");
+        }
+        let mut headers = HeaderMap::new();
+        assert!(!cookie_may_change_state(
+            &Method::POST,
+            "/api/v1/account-limits/refresh",
+            &headers
+        ));
+        headers.insert(REQUESTED_WITH_HEADER, HeaderValue::from_static("other"));
+        assert!(!cookie_may_change_state(
+            &Method::POST,
+            "/api/v1/account-limits/refresh",
+            &headers
+        ));
+        headers.insert(REQUESTED_WITH_HEADER, HeaderValue::from_static("webui"));
+        assert!(cookie_may_change_state(
+            &Method::POST,
+            "/api/v1/account-limits/refresh",
+            &headers
+        ));
+        assert!(!cookie_may_change_state(
+            &Method::POST,
+            OBSERVATIONS_BATCH_PATH,
+            &headers
+        ));
+    }
+
+    /// Account-Limits-Dashboard AL15: the ingest is a data endpoint that
+    /// requires no read grant (the handler authorizes each account), for
+    /// `POST` on its exact path only; the rest of the tree keeps its source.
+    #[test]
+    fn the_observations_ingest_requires_no_read_grant_and_only_for_its_post() {
+        assert!(is_observations_ingest(
+            &Method::POST,
+            OBSERVATIONS_BATCH_PATH
+        ));
+        assert_eq!(
+            data_endpoint_sources(&Method::POST, OBSERVATIONS_BATCH_PATH),
+            Some(&[][..])
+        );
+        for (method, path) in [
+            (Method::GET, OBSERVATIONS_BATCH_PATH),
+            (Method::POST, "/api/v1/account-limits/observations%3Abatch"),
+            (Method::POST, "/api/v1/account-limits/observations:batch/x"),
+            (Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
+        ] {
+            assert!(!is_observations_ingest(&method, path), "{method} {path}");
+            assert_eq!(
+                data_endpoint_sources(&method, path),
+                Some(ACCOUNT_LIMITS_SOURCES),
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// Account-Limits-Dashboard AL7: the credentials reads serve the registry's
+    /// accounts, so they are data endpoints of the `account-limits` source;
+    /// the M12 actions on the same paths are not.
+    #[test]
+    fn the_credentials_reads_are_data_endpoints_of_the_account_limits_source() {
+        let reads = [
+            "/api/v1/credentials",
+            "/api/v1/credentials/claude%3Awork-a",
+            "/api/v1/credentials/claude%3Awork-a/2fa",
+            "/api/v1/credentials/claude%3Awork-a/browser-session",
+        ];
+        for method in [Method::GET, Method::HEAD] {
+            for path in reads {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(ACCOUNT_LIMITS_SOURCES),
+                    "{method} {path}"
+                );
+            }
+        }
+        for method in [Method::POST, Method::DELETE, Method::PUT, Method::PATCH] {
+            for path in reads.iter().copied().chain([
+                "/api/v1/credentials/claude%3Awork-a/verify",
+                "/api/v1/credentials/claude%3Awork-a/2fa/phone",
+            ]) {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    None,
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/credentialsx",
+            "/api/v1/credential",
+            "/credentials",
+            "/api/v2/credentials",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_login_code_is_single_use_and_is_not_a_session() {
+        let auth = UiAuth::new();
+        let code = auth.mint(UiCredentialKind::LoginCode).expect("mint");
+        assert!(
+            !auth.authenticate(&code),
+            "a login code is not a UI session"
+        );
+        let session = auth.exchange_login_code(&code).expect("exchange").expect("redeemed");
+        assert!(auth.authenticate(&session));
+        assert_ne!(session, code);
+        assert_eq!(
+            auth.exchange_login_code(&code).expect("exchange"),
+            None,
+            "a login code is single use"
+        );
+        assert_eq!(
+            auth.exchange_login_code(&session).expect("exchange"),
+            None,
+            "a session secret is not a login code"
+        );
+        assert!(
+            auth.authenticate(&session),
+            "refusing it as a code keeps the session"
+        );
+    }
+
+    #[test]
+    fn a_gui_token_authenticates_and_an_unknown_secret_does_not() {
+        let auth = UiAuth::new();
+        let token = auth.mint(UiCredentialKind::GuiToken).expect("mint");
+        assert!(auth.authenticate(&token));
+        assert!(!auth.authenticate("not-a-token"));
+        assert!(!auth.authenticate(""));
+        let other = UiAuth::new();
+        assert!(
+            !other.authenticate(&token),
+            "a restarted daemon signs every UI out"
+        );
+    }
+
+    /// A revoked token authenticates nothing, leaves the other secrets alone
+    /// and stops counting against the cap: a client that mints and revokes
+    /// far more than `MAX_OUTSTANDING_UI_SECRETS` times is never refused.
+    #[test]
+    fn a_revoked_token_is_refused_and_frees_its_place_under_the_cap() {
+        let auth = UiAuth::new();
+        let kept = auth.mint(UiCredentialKind::GuiToken).expect("mint");
+        let revoked = auth.mint(UiCredentialKind::GuiToken).expect("mint");
+        assert_eq!(auth.outstanding().expect("count"), 2);
+        assert_eq!(auth.revoke(&UiSecretId::of(&revoked)).expect("revoke"), 1);
+        assert!(!auth.authenticate(&revoked));
+        assert!(auth.authenticate(&kept), "only the named secret is revoked");
+        assert_eq!(
+            auth.revoke(&UiSecretId::of("never-minted")).expect("revoke"),
+            1,
+            "an unknown secret changes nothing"
+        );
+
+        for _ in 0..MAX_OUTSTANDING_UI_SECRETS + 8 {
+            let token = auth.mint(UiCredentialKind::GuiToken).expect("never over the cap");
+            assert_eq!(auth.revoke(&UiSecretId::of(&token)).expect("revoke"), 1);
+        }
+        assert!(auth.authenticate(&kept));
+    }
+
+    #[test]
+    fn expired_secrets_are_refused() {
+        let auth = UiAuth::new();
+        let token = auth.insert(SecretKind::UiSession, Duration::ZERO).expect("insert");
+        assert!(!auth.authenticate(&token));
+        let code = auth.insert(SecretKind::LoginCode, Duration::ZERO).expect("insert");
+        assert_eq!(auth.exchange_login_code(&code).expect("exchange"), None);
+    }
+
+    #[test]
+    fn session_capability_tokens_and_sdk_tokens_are_not_interchangeable() {
+        let issuer = crate::sdk_auth::SdkTokenIssuer::with_secret(b"k".repeat(32));
+        let sources = vec![LLM_CHAT_HISTORY_SOURCE.to_string()];
+        let session = issuer.mint_session_capability_token("ses-1", &sources).expect("mint");
+        let claims = issuer.validate_session_capability(&session).expect("valid");
+        assert_eq!(claims.sid, "ses-1");
+        assert_eq!(claims.sources, sources);
+        assert!(issuer.validate(&session).is_err(), "not an SDK token");
+
+        let sdk = issuer.mint_manager_token("task-1").expect("mint");
+        assert!(
+            issuer.validate_session_capability(&sdk).is_err(),
+            "an SDK token is not a session token"
+        );
+
+        let other = crate::sdk_auth::SdkTokenIssuer::with_secret(b"o".repeat(32));
+        assert!(
+            other.validate_session_capability(&session).is_err(),
+            "another key's token"
+        );
+    }
+
+    #[test]
+    fn the_launch_environment_grants_nothing_until_sds7() {
+        let issuer = std::sync::Arc::new(crate::sdk_auth::SdkTokenIssuer::with_secret(
+            b"k".repeat(32),
+        ));
+        let capabilities =
+            SessionCapabilities::new(issuer.clone(), Some("127.0.0.1:4242".parse().unwrap()));
+        let env = capabilities.environment("ses-7").expect("env");
+        let token = env
+            .iter()
+            .find(|(key, _)| key == SESSION_TOKEN_ENV)
+            .map(|(_, value)| value.clone())
+            .expect("token");
+        let claims = issuer.validate_session_capability(&token).expect("valid");
+        assert_eq!(claims.sid, "ses-7");
+        assert!(claims.sources.is_empty());
+        assert!(env.contains(&(
+            SESSION_URL_ENV.to_string(),
+            "http://127.0.0.1:4242/api/v1".to_string()
+        )));
+        let without_listener = SessionCapabilities::new(issuer, None);
+        let env = without_listener.environment("ses-7").expect("env");
+        assert!(env.iter().all(|(key, _)| key != SESSION_URL_ENV));
+    }
+}

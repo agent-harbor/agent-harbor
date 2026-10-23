@@ -12,10 +12,7 @@ use crate::traits::{
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-#[cfg(not(windows))]
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::AsyncWriteExt as _;
@@ -23,6 +20,14 @@ use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
 const AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
+
+/// The Keychain item the Claude desktop app stores its OAuth login in. It is
+/// matched by service alone, as `security find-generic-password -s` does.
+#[cfg(target_os = "macos")]
+const CLAUDE_KEYCHAIN_ENTRY: crate::os_keyring::KeyringEntry = crate::os_keyring::KeyringEntry {
+    service: "Claude Code-credentials",
+    account: None,
+};
 
 /// Credential paths for Claude Code and claude-code-acp.
 /// These paths are relative to the HOME directory.
@@ -71,6 +76,10 @@ pub fn claude_project_key(repo_dir: &Path) -> String {
 ///
 /// Checks that the JSON contains a `claudeAiOauth.accessToken` string field with
 /// a non-empty value — the minimum signature for a valid OAuth credential file.
+///
+/// Every caller is macOS- or Linux-only; ungated, `-D warnings` failed the
+/// Windows build on it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json_str)
         .ok()
@@ -107,36 +116,13 @@ async fn home_has_native_claude_config(home: &Path) -> bool {
 // (otherwise it is dead code on macOS and `-D warnings` fails the crate).
 #[cfg(all(target_os = "macos", test))]
 async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
-    let mut cmd = Command::new("/usr/bin/security");
-    cmd.args([
-        "find-generic-password",
-        "-s",
-        "Claude Code-credentials",
-        "-w",
-    ]);
-    if let Some(real_home) = ah_core::resolve_real_user_home() {
-        cmd.env("HOME", real_home);
-    }
-    for key in [
-        "DYLD_INSERT_LIBRARIES",
-        "LD_PRELOAD",
-        "AH_CMDTRACE_CONNECT_REDIRECTS",
-        "AH_NODE_CONNECT_REDIRECTS",
-        "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
-        "AH_NODE_CONNECT_REDIRECT_DEBUG",
-        "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
-        "AH_NODE_CONNECT_REDIRECT_LOG",
-    ] {
-        cmd.env_remove(key);
-    }
-
-    let output = cmd.output().await.ok()?;
-
-    if !output.status.success() {
+    use crate::os_keyring::{KeyringLookup, KeyringReader as _, SecurityCli};
+    let KeyringLookup::Found(secret) =
+        SecurityCli::system().read_secret(&CLAUDE_KEYCHAIN_ENTRY).await
+    else {
         return None;
-    }
-
-    let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    };
+    let json_str = secret.expose().trim().to_string();
     is_valid_oauth_credentials_json(&json_str).then_some(json_str)
 }
 
@@ -476,38 +462,11 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
 
     #[cfg(not(windows))]
     {
-        let program = original.as_std().get_program().to_os_string();
-        let args: Vec<OsString> =
-            original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
-        let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
-        let envs: Vec<(OsString, Option<OsString>)> = original
-            .as_std()
-            .get_envs()
-            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
-            .collect();
-
-        let mut wrapped = Command::new("sh");
-        if let Some(current_dir) = current_dir {
-            wrapped.current_dir(current_dir);
-        }
-        for (key, value) in envs {
-            if let Some(value) = value {
-                wrapped.env(key, value);
-            } else {
-                wrapped.env_remove(key);
-            }
-        }
-
-        wrapped
-            .arg("-c")
-            .arg(
-                r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
-            )
-            .arg("ah-claude-stdin-prompt")
-            .arg(prompt_file)
-            .arg(program)
-            .args(args);
-        wrapped
+        crate::prompt_stdin::wrap_command_with_prompt_stdin_shell(
+            original,
+            prompt_file,
+            "ah-claude-stdin-prompt",
+        )
     }
 }
 
@@ -620,37 +579,24 @@ impl ClaudeAgent {
 
             // On macOS, fall back to Keychain for compatibility with the Electron desktop app.
             // The Claude Code CLI uses file-based storage, but the desktop app uses Keychain.
-            // Tests can set AH_DISABLE_KEYCHAIN_FALLBACK=1 to skip this fallback, since the
+            // `SystemKeyring` reads nothing when AH_DISABLE_KEYCHAIN_FALLBACK is set
+            // (`os_keyring::DISABLE_OS_KEYRING_ENV`): tests set it, because the
             // Keychain is system-wide and cannot be isolated with a temp home_dir.
             #[cfg(target_os = "macos")]
             {
-                if std::env::var("AH_DISABLE_KEYCHAIN_FALLBACK").is_ok() {
-                    debug!("Keychain fallback disabled via AH_DISABLE_KEYCHAIN_FALLBACK");
-                } else {
-                    debug!("No file-based credentials found, trying macOS Keychain fallback");
-                    match Command::new("security")
-                        .args([
-                            "find-generic-password",
-                            "-s",
-                            "Claude Code-credentials",
-                            "-w",
-                        ])
-                        .output()
-                        .await
-                    {
-                        Ok(output) => {
-                            if output.status.success() {
-                                let json_str =
-                                    String::from_utf8_lossy(&output.stdout).trim().to_string();
-                                if is_valid_oauth_credentials_json(&json_str) {
-                                    debug!("Retrieved credentials from macOS Keychain");
-                                    return Ok(Some(json_str));
-                                }
-                            }
+                use crate::os_keyring::{KeyringLookup, KeyringReader as _, SystemKeyring};
+                debug!("No file-based credentials found, trying macOS Keychain fallback");
+                match SystemKeyring.read_secret(&CLAUDE_KEYCHAIN_ENTRY).await {
+                    KeyringLookup::Found(secret) => {
+                        let json_str = secret.expose().trim().to_string();
+                        if is_valid_oauth_credentials_json(&json_str) {
+                            debug!("Retrieved credentials from macOS Keychain");
+                            return Ok(Some(json_str));
                         }
-                        Err(e) => {
-                            debug!("Keychain fallback failed: {}", e);
-                        }
+                    }
+                    KeyringLookup::NotFound => {}
+                    KeyringLookup::Unavailable(reason) => {
+                        debug!("Keychain fallback unavailable: {reason}");
                     }
                 }
             }
@@ -666,26 +612,21 @@ impl ClaudeAgent {
         }
     }
 
-    /// Parse version from `claude --version` output
+    /// Parse version from `claude --version` output (the shared parser, so
+    /// launches and session conversion read the same version).
     fn parse_version(output: &str) -> AgentResult<AgentVersion> {
-        // Expected format: "claude version X.Y.Z" or "X.Y.Z"
-        let version_regex = Regex::new(r"(\d+\.\d+\.\d+)").map_err(|e| {
-            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {}", e))
-        })?;
-
-        if let Some(caps) = version_regex.captures(output) {
-            let version = caps[1].to_string();
-            Ok(AgentVersion {
+        crate::claude_code::installed_version::parse_claude_version(output)
+            .map(|version| AgentVersion {
                 version,
                 commit: None,
                 release_date: None,
             })
-        } else {
-            Err(AgentError::VersionDetectionFailed(format!(
-                "Could not parse version from output: {}",
-                output
-            )))
-        }
+            .ok_or_else(|| {
+                AgentError::VersionDetectionFailed(format!(
+                    "Could not parse version from output: {}",
+                    output
+                ))
+            })
     }
 
     /// Set up Claude Code configuration to skip onboarding screens
@@ -961,6 +902,7 @@ impl AgentExecutor for ClaudeAgent {
 
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {
@@ -1126,6 +1068,26 @@ impl AgentExecutor for ClaudeAgent {
             prepare_session_claude_home(&config.home_dir, should_copy_credentials).await?;
         }
 
+        // A resumed launch continues the session its fork seeded: carry it to
+        // where `claude --resume <id>` looks, in the Claude home and working
+        // directory of this launch (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let claude_dir = crate::resumed_session::child_env(&config, "CLAUDE_CONFIG_DIR")
+                .unwrap_or_else(|| {
+                    crate::resumed_session::child_home(&config, using_custom_home).join(".claude")
+                });
+            let carried = crate::resumed_session::carry_claude_session(
+                source,
+                &claude_dir,
+                &config.working_dir,
+            )?;
+            info!(
+                session = %carried.display(),
+                "Carried the resumed Claude Code session into its home"
+            );
+        }
+
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         // Set custom HOME directory only for isolated-home launches. In
@@ -1181,8 +1143,25 @@ impl AgentExecutor for ClaudeAgent {
         // `config.api_key.is_none()`, and its token always comes from the
         // projected OAuth credentials, the helper was never handed an API key at
         // all; it could not have worked for any credential AH projects.
-        if config.api_key.is_none() && !has_auth_env_override {
+        //
+        // A projection named in this launch's own environment is the stored
+        // account `ah agent start` selected, and a selected account outranks a
+        // credential the caller merely has exported
+        // (`specs/Credentials-Management.md` § "Credential Precedence for
+        // Proxied Agent Sessions"): every other spelling is removed so
+        // Claude Code cannot prefer it. One named only in the inherited
+        // process environment keeps the operator-input precedence.
+        let selected_account_projection = config.env_vars.iter().any(|(key, value)| {
+            key == AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV && !value.trim().is_empty()
+        });
+        if config.api_key.is_none() && (selected_account_projection || !has_auth_env_override) {
             if let Some(token) = projected_claude_auth_token(&config).await? {
+                if selected_account_projection {
+                    let role = crate::llm_credentials::CLAUDE_API_KEY_ROLE;
+                    for name in role.vars.iter().chain(role.equivalents) {
+                        cmd.env_remove(name);
+                    }
+                }
                 cmd.env("ANTHROPIC_AUTH_TOKEN", token);
                 has_auth_env_override = true;
             }
@@ -1193,7 +1172,12 @@ impl AgentExecutor for ClaudeAgent {
         // token (never the developer's interactive `~/.claude` login — see
         // `prepare_session_claude_home`). A setup token is long-lived and
         // independent, so the agent cannot rotate the developer out.
-        if config.api_key.is_none() && !has_auth_env_override {
+        //
+        // Only the managed home: a host-home launch runs Claude Code with the
+        // caller's own login, as it would run without Agent Harbor, unless an
+        // account was selected for it (`specs/Credentials-Management.md`
+        // § "Stored accounts with the host HOME").
+        if using_custom_home && config.api_key.is_none() && !has_auth_env_override {
             if let Some(token) = stored_claude_setup_token() {
                 cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
                 has_auth_env_override = true;
@@ -1241,7 +1225,12 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        if config.unrestricted {
+        if config.unrestricted
+            && !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::DANGEROUSLY_SKIP_PERMISSIONS,
+            )
+        {
             // For interactive mode with unrestricted flag, bypass permission prompts.
             //
             // Note: we used to also set `CLAUDE_CODE_BUBBLEWRAP=1` here to opt out
@@ -1321,6 +1310,10 @@ impl AgentExecutor for ClaudeAgent {
             cmd.arg("--settings");
             cmd.arg(settings_json);
         }
+
+        // The operator's arguments after `--`, verbatim. They must precede the
+        // `-- <prompt>` below, past which Claude parses nothing as an option.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         // Interactive Claude accepts an initial prompt as a positional argument.
         // The `--` separator is mandatory for YAML-frontmatter prompts that
@@ -2137,6 +2130,7 @@ mod tests {
 
     /// Verifies None returned when no credentials files exist.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_missing() {
         use crate::test_support::EnvVarGuard;
@@ -2170,6 +2164,7 @@ mod tests {
 
     /// Verifies prepare_launch fails with helpful error when no credentials exist.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_fails_without_credentials() {
         use crate::test_support::EnvVarGuard;
@@ -2224,7 +2219,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         // This should fail because no credentials are available
@@ -2245,6 +2243,7 @@ mod tests {
     /// pass those prompts through stdin, not argv, so local process observers
     /// cannot read the full prompt via `/proc/<pid>/cmdline` or `ps`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_uses_stdin_file_for_print_mode_prompt() {
         use tempfile::TempDir;
@@ -2287,7 +2286,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2415,7 +2417,10 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                turn_hooks: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
+                resumed_session_file: None,
             })
             .await
             .unwrap();
@@ -2549,6 +2554,7 @@ mod tests {
 
     /// Verifies prepare_launch does not inject CLAUDE_CODE_OAUTH_TOKEN from OAuth credentials.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_does_not_inject_oauth_token_env() {
         use crate::test_support::EnvVarGuard;
@@ -2592,7 +2598,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2659,7 +2668,10 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                turn_hooks: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
+                resumed_session_file: None,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2698,6 +2710,7 @@ mod tests {
     /// the hint is no longer needed. This test guards against regressing the
     /// sandbox change by accidentally re-introducing the env var.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_unrestricted_does_not_inject_bubblewrap_env() {
         use crate::test_support::EnvVarGuard;
@@ -2741,7 +2754,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2771,6 +2787,7 @@ mod tests {
     /// Verifies that the bubblewrap hint is NOT injected when `unrestricted=false`,
     /// since the dangerous flag is not being added.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_restricted_does_not_set_bubblewrap_env() {
         use crate::test_support::EnvVarGuard;
@@ -2813,7 +2830,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2835,7 +2855,7 @@ mod tests {
     /// HOME — doing so let an agent's OAuth refresh rotate the developer's
     /// single-use refresh token and log them out. See fix/managed-home-own-setup-token.
     #[tokio::test]
-    #[serial_test::serial(home_env)]
+    #[serial_test::serial(env)]
     async fn prepare_session_home_never_projects_the_developers_credentials() {
         use crate::test_support::EnvVarGuard;
         let real = tempfile::TempDir::new().unwrap();
@@ -2919,7 +2939,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -2962,7 +2985,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 
@@ -3370,6 +3396,7 @@ mod tests {
     }
 
     /// Verifies status reports unavailable when Claude CLI is not found.
+    #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_claude_status_agent_not_found() {
         use crate::test_support::EnvVarGuard;
@@ -3911,6 +3938,7 @@ mod tests {
 
     /// Verifies MCP HTTP server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_http_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -3958,7 +3986,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3987,6 +4018,7 @@ mod tests {
 
     /// Verifies MCP SSE server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_sse_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4034,7 +4066,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4052,6 +4087,7 @@ mod tests {
 
     /// Verifies MCP stdio server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_stdio_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4099,7 +4135,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4118,6 +4157,7 @@ mod tests {
 
     /// Verifies MCP server environment variables included in config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_env_vars() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4173,7 +4213,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4193,6 +4236,7 @@ mod tests {
 
     /// Verifies multiple MCP servers of different types in config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_multiple_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4264,7 +4308,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4286,6 +4333,7 @@ mod tests {
 
     /// Verifies no MCP config file created when no servers configured.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_without_mcp_servers() {
         use tempfile::TempDir;
 
@@ -4319,7 +4367,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4381,8 +4432,9 @@ mod tests {
     // Credential promotion tests (Linux-only — relies on symlink filesystem ops)
     // -------------------------------------------------------------------------
 
-    /// Valid OAuth credentials JSON used across promotion tests.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Valid OAuth credentials JSON for the macOS keychain-projection test, its
+    /// only user.
+    #[cfg(target_os = "macos")]
     const VALID_CREDS: &str = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"sk-ant-ort01-test","expiresAt":9999999999999,"scopes":["user:inference"],"subscriptionType":null}}"#;
 
     /// macOS Claude Code can use native account state from `.claude.json`
@@ -4493,7 +4545,10 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                turn_hooks: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
+                resumed_session_file: None,
             })
             .await
             .expect("prepare_launch");
@@ -4542,6 +4597,7 @@ mod tests {
 
     /// writing through to the real HOME credential file.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(target_os = "macos")]
     async fn test_projected_keychain_credentials_replace_session_symlink_only() {
         use std::os::unix::fs::symlink;

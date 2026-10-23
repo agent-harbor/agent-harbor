@@ -9,9 +9,8 @@ use std::path::Path;
 
 use agent_browser_profiles::{resolve_base_dir, resolve_profile_dir, validate_profile_name};
 use ah_local_db::chat_history::{
-    BackfillSyncPlanner, ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatOriginFilter,
-    ChatRole, ChatSearchQuery, ChatSurface, ChatTurn, DecryptedChatSession,
-    EncryptedChatHistoryStore, ProviderThreadSummary, SessionKindFilter, UpsertChatSessionRequest,
+    BackfillOutcomeRecord, ChatOriginFilter, ChatRole, ChatSearchQuery, ChatTurn,
+    DecryptedChatSession, EncryptedChatHistoryStore, SessionKindFilter, SweepReason,
     format_chat_timestamp, normalize_chat_timestamp, parse_chat_timestamp,
 };
 use anyhow::{Context, Result};
@@ -19,8 +18,8 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 
+use crate::chat_history_staleness::{SessionStaleness, StalenessProbe};
 use crate::cloud_coding::{self, ChatService};
-use crate::display_session::DisplaySession;
 
 /// Top-level `ah chat-history` CLI arguments.
 #[derive(Args, Clone, Debug)]
@@ -42,8 +41,15 @@ use crate::display_session::DisplaySession;
     # Show a specific decrypted conversation transcript
     ah chat-history show gemini:alice@example.com:f081e451e9e11234
 
-    # Inspect database statistics and per-(provider, profile) sync cursors
+    # Whether history is syncing and what needs attention (--details: internals)
     ah chat-history status
+
+    # Seal this device's chat history for another device of the same vault
+    ah chat-history export --to-device workstation --output history.ahh
+
+    # Verify a bundle on the receiving device, then import it
+    ah chat-history import history.ahh --dry-run
+    ah chat-history import history.ahh
 "#
 )]
 pub struct ChatHistoryArgs {
@@ -63,8 +69,17 @@ pub enum ChatHistoryCommands {
     Search(ChatHistorySearchArgs),
     /// Decrypt and display the full transcript of a stored session.
     Show(ChatHistoryShowArgs),
-    /// Show encrypted chat history store statistics and backfill cursor status.
+    /// Whether history is syncing and what needs attention; store internals
+    /// with --details.
     Status(ChatHistoryStatusArgs),
+    /// Write chat sessions to an `AHH1` bundle sealed to this vault's identity
+    /// key, for import on another device of the same vault.
+    Export(crate::chat_history_bundle_cmd::ChatHistoryExportArgs),
+    /// Verify an `AHH1` bundle of this vault and import its sessions.
+    Import(crate::chat_history_bundle_cmd::ChatHistoryImportArgs),
+    /// Set, remove or inspect the history passphrase the daemon accepts as a
+    /// step-up.
+    Passphrase(crate::data_access_cmd::PassphraseArgs),
 }
 
 /// Arguments for `ah chat-history backfill` (and `ah threads backfill`).
@@ -82,9 +97,32 @@ pub struct ChatHistoryBackfillArgs {
     #[arg(long, default_value_t = 200, value_name = "N")]
     pub limit: u64,
 
-    /// Re-extract and overwrite conversations even if already stored in the database.
+    /// Re-read every listed conversation, as if each had changed (a
+    /// page-scraped copy still never replaces a captured one).
     #[arg(long)]
     pub force: bool,
+
+    /// List every account context to the end, without the early stop at the
+    /// watermark (otherwise done every `[ask]
+    /// backfill-full-listing-interval-days`, default 7).
+    #[arg(long)]
+    pub full_listing: bool,
+
+    /// Read again the conversations parked as unreadable after repeated
+    /// failures.
+    #[arg(long)]
+    pub retry_unreadable: bool,
+
+    /// Least time in milliseconds between the starts of two requests to the
+    /// provider (default: `[ask] backfill-request-spacing-ms`, else 2000; `0`
+    /// turns the spacing off).
+    #[arg(long, value_name = "MS")]
+    pub request_spacing_ms: Option<u64>,
+
+    /// Sweep a `(service, profile)` even while its last throttle window
+    /// (`Retry-After`) is still open.
+    #[arg(long)]
+    pub ignore_throttle: bool,
 
     /// Per-(service, profile) browser automation timeout in seconds.
     #[arg(long, default_value_t = 240, value_name = "SECONDS")]
@@ -93,6 +131,12 @@ pub struct ChatHistoryBackfillArgs {
     /// Output structured JSON summary.
     #[arg(long)]
     pub json: bool,
+
+    /// Vault relay (server name or URL) to read a profile's latest pushed copy
+    /// from when checking whether a signed-out session is stale (default: the
+    /// server `ah credentials push` uses).
+    #[arg(long, value_name = "NAME|URL")]
+    pub vault_server: Option<String>,
 }
 
 /// Arguments for `ah chat-history list`.
@@ -170,74 +214,538 @@ pub struct ChatHistoryShowArgs {
 /// Arguments for `ah chat-history status`.
 #[derive(Args, Clone, Debug)]
 pub struct ChatHistoryStatusArgs {
-    /// Output as JSON.
+    /// Also print the store internals (sizes, the search snapshot, sweeps
+    /// with their errors, sync rows, the pre-HBR6 cursors).
+    #[arg(long)]
+    pub details: bool,
+
+    /// Output as JSON (`--details` does not change it).
     #[arg(long)]
     pub json: bool,
 }
 
-/// Conversations requested per `backfillThreads` call; each chunk is stored
-/// before the next is requested.
-const BACKFILL_CHUNK_SIZE: usize = 50;
-
-/// Conversations to request in the next chunk of a sweep capped at `limit`
-/// that has extracted `extracted` so far; `None` once the cap is reached.
-fn next_chunk_size(limit: u64, extracted: usize) -> Option<usize> {
-    let remaining = usize::try_from(limit).unwrap_or(usize::MAX).saturating_sub(extracted);
-    (remaining > 0).then(|| remaining.min(BACKFILL_CHUNK_SIZE))
+/// `[history] key-storage` from the user's configuration
+/// (`specs/Encrypted-Chat-History-Database.md` § "Key storage").
+///
+/// When the configuration cannot be loaded or the value is invalid the default
+/// (`"os-store"`) applies, with a warning: it is the more restrictive choice,
+/// and it never puts a key in a file the user did not ask for.
+pub fn configured_history_key_storage() -> ah_local_db::ChatHistoryKeyStorage {
+    let resolved = match crate::config::load_config(None, None, None) {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "could not load configuration; [history] key-storage defaults to \"os-store\"");
+            return ah_local_db::ChatHistoryKeyStorage::OsStore;
+        }
+    };
+    history_key_storage_from_resolved(&resolved)
 }
 
-/// Running totals of one `(provider, profile)` sweep across its chunks.
-#[derive(Default)]
-struct SweepTotals {
-    discovered: usize,
-    extracted: usize,
-    synced: usize,
-    /// Page-scraped conversations not stored over a source-captured row.
-    kept_captured: usize,
-    account_email: Option<String>,
-    /// `(status, message)` of the failure that ended the sweep, if any.
-    error: Option<(String, String)>,
+/// `[history] key-storage` from a resolved configuration document.
+pub fn history_key_storage_from_resolved(
+    resolved: &serde_json::Value,
+) -> ah_local_db::ChatHistoryKeyStorage {
+    match ah_config_types::history::HistoryConfig::from_resolved(resolved) {
+        Ok(section) => section.key_storage(),
+        Err(err) => {
+            tracing::warn!(error = %err, "[history] key-storage defaults to \"os-store\"");
+            ah_local_db::ChatHistoryKeyStorage::OsStore
+        }
+    }
 }
 
+/// The chat history key source the CLI uses: the production loader for the
+/// configured storage. There is no fallback key.
+///
+/// The OS store may show a dialog (the macOS Keychain asking whether this
+/// build may use the key) only when a person runs the command in a terminal;
+/// otherwise it refuses at once, and either way the wait is bounded
+/// (`specs/Encrypted-Chat-History-Database.md` § "Keystore prompts and
+/// updates").
+pub fn history_key_source() -> std::sync::Arc<dyn ah_local_db::ChatHistoryKeySource> {
+    std::sync::Arc::new(
+        ah_local_db::ChatHistoryMasterKeyLoader::new(configured_history_key_storage())
+            .with_interaction(ah_local_db::KeystoreInteraction::of_command_line_process()),
+    )
+}
+
+/// How one `(provider, profile)` sweep ended
+/// (`specs/Encrypted-Chat-History-Database.md` §6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SweepOutcome {
+    /// Every listed conversation that was not skipped was read; zero is valid
+    /// for a signed-in account with no conversations.
+    Ok,
+    /// The profile is not signed in to the provider.
+    NotAuthenticated,
+    /// Rate limiting refused some reads, or stopped the sweep (§6.6).
+    Throttled,
+    /// Some listed conversations could not be read for another reason, or
+    /// were stored page-scraped (without a source capture).
+    Partial,
+    /// The sweep failed for another reason.
+    Error,
+    /// Not attempted: the profile holds no cookies for the provider.
+    NoCookies,
+}
+
+impl SweepOutcome {
+    /// The outcome as the report spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NotAuthenticated => "not-authenticated",
+            Self::Throttled => "throttled",
+            Self::Partial => "partial",
+            Self::Error => "error",
+            Self::NoCookies => "no-cookies",
+        }
+    }
+
+    /// The outcome a reason implies (`specs/Encrypted-Chat-History-Database.md`
+    /// §6.5 "Reasons"); no reason is `ok`.
+    pub(crate) fn of_reason(reason: Option<SweepReason>) -> Self {
+        match reason {
+            None => Self::Ok,
+            Some(SweepReason::SignedOut) => Self::NotAuthenticated,
+            Some(SweepReason::NoCookies) => Self::NoCookies,
+            Some(SweepReason::Throttled) => Self::Throttled,
+            Some(SweepReason::Incomplete) => Self::Partial,
+            Some(
+                SweepReason::BrowserUnreachable
+                | SweepReason::TimedOut
+                | SweepReason::ListingFailed
+                | SweepReason::AccountUnknown
+                | SweepReason::AccountEmailChanged
+                | SweepReason::StoreError
+                | SweepReason::HostError,
+            ) => Self::Error,
+        }
+    }
+
+    /// The reason of an outcome that no stop explains: `throttled` and
+    /// `partial` have one reason each, `ok` none. An `error` or
+    /// `not-authenticated` outcome always comes with its stop's reason; read
+    /// here it is `host-error` / `signed-out`.
+    fn implied_reason(self) -> Option<SweepReason> {
+        match self {
+            Self::Ok => None,
+            Self::NotAuthenticated => Some(SweepReason::SignedOut),
+            Self::Throttled => Some(SweepReason::Throttled),
+            Self::Partial => Some(SweepReason::Incomplete),
+            Self::Error => Some(SweepReason::HostError),
+            Self::NoCookies => Some(SweepReason::NoCookies),
+        }
+    }
+
+    /// Whether a single-profile, single-provider run exits non-zero with it.
+    fn fails_single_sweep(self) -> bool {
+        match self {
+            Self::NotAuthenticated | Self::Error => true,
+            Self::Ok | Self::Throttled | Self::Partial | Self::NoCookies => false,
+        }
+    }
+}
+
+/// What besides failures decides a sweep's outcome (§6.6).
+#[derive(Debug, Default, Clone, Copy)]
+struct OutcomeSignals {
+    /// The host stopped reading the account as throttled.
+    throttle_stopped: bool,
+    /// Page-scraped conversations stored.
+    scraped: usize,
+    /// The listing came from the page, not the endpoint.
+    page_listing: bool,
+    /// Listed conversations left unread without a throttle stop.
+    deferred: usize,
+}
+
+/// The outcome of a sweep that ended with `failure` (if any) and left
+/// `failures` unread, with the failed and throttled counts. The precedence
+/// is `error` / `not-authenticated` (whichever ended the sweep), then
+/// `throttled`, `partial`, `ok` (§6.6 "Page-scraped fallback is `partial`").
+fn final_sweep_outcome<'a>(
+    failure: Option<SweepOutcome>,
+    failures: impl IntoIterator<Item = &'a cloud_coding::BackfillFailure>,
+    signals: OutcomeSignals,
+) -> (SweepOutcome, usize, usize) {
+    let failures: Vec<&cloud_coding::BackfillFailure> = failures.into_iter().collect();
+    // A throttle stop means rate limiting was in play, so its 403 counts too.
+    let saw_429 = signals.throttle_stopped || failures.iter().any(|f| f.status == 429);
+    let throttled = failures.iter().filter(|f| f.is_throttled(saw_429)).count();
+    let degraded =
+        !failures.is_empty() || signals.scraped > 0 || signals.page_listing || signals.deferred > 0;
+    let outcome = match failure {
+        Some(outcome) => outcome,
+        None if signals.throttle_stopped || throttled > 0 => SweepOutcome::Throttled,
+        None if degraded => SweepOutcome::Partial,
+        None => SweepOutcome::Ok,
+    };
+    (outcome, failures.len(), throttled)
+}
+
+/// The `error` of a sweep that ended `outcome` (with `error`, if it had one)
+/// but whose sweep state the store failed to record, with `cause`. Such a
+/// sweep is reported `error` (§6.6 "A sweep state not recorded fails
+/// closed"), so the reason starts with the outcome it would have had and what
+/// was not recorded. An earlier error follows rather than leads, so the text
+/// report's one-line summary still names the failed write.
+fn unrecorded_state_error(outcome: SweepOutcome, error: Option<&str>, cause: &str) -> String {
+    let lost = match outcome {
+        SweepOutcome::Throttled => "the throttle window could not be recorded",
+        _ => "the backfill sweep state could not be recorded",
+    };
+    let mut reason = format!("{}, but {lost}: {cause}", outcome.as_str());
+    if let Some(error) = error {
+        reason.push_str("; the sweep's own error: ");
+        reason.push_str(error);
+    }
+    reason
+}
+
+/// Throttle window after a stop without `Retry-After` (§6.6 "Pacing").
+const THROTTLE_WINDOW_WITHOUT_RETRY_AFTER_SECS: u64 = 900;
+
+/// The earliest time to sweep the account again after `stop`, received at `at`.
+fn retry_not_before(stop: &cloud_coding::BackfillThrottleStop, at: DateTime<Utc>) -> DateTime<Utc> {
+    // `Retry-After` comes from the provider: an absurd value is clamped to
+    // a window that is still a valid RFC 3339 time, instead of overflowing.
+    let secs = stop
+        .retry_after_secs
+        .unwrap_or(THROTTLE_WINDOW_WITHOUT_RETRY_AFTER_SECS)
+        .min(MAX_THROTTLE_WINDOW_SECS);
+    i64::try_from(secs)
+        .ok()
+        .and_then(chrono::Duration::try_seconds)
+        .and_then(|window| at.checked_add_signed(window))
+        .unwrap_or(at)
+}
+
+/// Longest throttle window recorded (366 days), whatever `Retry-After` says.
+const MAX_THROTTLE_WINDOW_SECS: u64 = 366 * 24 * 60 * 60;
+
+/// RFC 3339 with whole seconds, as the report and the store spell times.
+fn rfc3339_secs(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// A configured number of days as a duration (at most 100 years).
+fn days(value: u64, key: &str) -> Result<chrono::Duration> {
+    i64::try_from(value)
+        .ok()
+        .filter(|d| *d <= 36_500)
+        .and_then(chrono::Duration::try_days)
+        .ok_or_else(|| anyhow::anyhow!("[ask] {key} is {value}; it must be at most 36500 (days)"))
+}
+
+/// Print what the open-time duplicate merge did (spec §6.3 "reported as
+/// counts"), per provider, on stderr. Never prints ids.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn report_open_maintenance(store: &EncryptedChatHistoryStore) {
+    for (provider, counts) in &store.open_report().merged_duplicates {
+        eprintln!(
+            "[chat-history] Merged duplicate sessions: provider={provider} groups={} rows_removed={}",
+            counts.groups_merged, counts.rows_removed
+        );
+    }
+}
+
+/// The throttle window of `state` that is still open at `now`, if any.
+fn open_throttle_window(
+    state: &ah_local_db::chat_history::BackfillSweepState,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let until = state.throttled_until.as_deref()?;
+    let parsed = DateTime::parse_from_rfc3339(until).ok()?.with_timezone(&Utc);
+    (parsed > now).then(|| until.to_string())
+}
+
+/// One `(provider, profile)` sweep in the backfill report.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileSweepReport {
     pub provider: String,
     pub profile_name: String,
     pub account_email: Option<String>,
-    pub status: String,
+    pub outcome: SweepOutcome,
+    /// `outcome` again, for readers of the earlier report.
+    pub status: SweepOutcome,
     pub discovered_count: usize,
     pub synced_count: usize,
     pub skipped_existing_count: usize,
+    /// Listed conversations the sweep could not read.
+    pub failed_count: usize,
+    /// How many of `failed_count` rate limiting refused.
+    pub throttled_count: usize,
+    /// Listed conversations left for the next run (§6.6).
+    pub deferred_count: usize,
+    /// Page-scraped conversations stored (no source capture).
+    pub scraped_count: usize,
+    /// Page-scraped copies not stored over a source-captured row.
+    pub kept_captured_count: usize,
+    /// `api`, or `page` when the conversations were listed from the page.
+    pub listing_source: Option<String>,
+    /// For `throttled`: the earliest time to sweep the account again (RFC 3339).
+    /// Also kept on an `error` whose throttle window could not be recorded.
+    pub retry_not_before: Option<String>,
     pub error: Option<String>,
+    /// The JSON-RPC code of `error`, when the automation host answered with one.
+    pub error_code: Option<i32>,
+    /// For a `not-authenticated` sweep: whether the profile holds a stale copy
+    /// of the session, and how to refresh it. Also kept when such a sweep is
+    /// reported `error` because its state could not be recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staleness: Option<SessionStaleness>,
+    /// Distinct conversations this sweep's listing returned
+    /// (`specs/Chat-History-Sync-State.md` §7).
+    pub listed_count: usize,
+    /// Every account context ended with a complete listing (§5.4).
+    pub listing_complete: bool,
+    /// A listing stopped early at its watermark (§5.2).
+    pub early_stop: bool,
+    /// Conversations listed for the first time.
+    pub new_count: usize,
+    /// Conversations the listing found changed since their body was read.
+    pub stale_count: usize,
+    /// Reads that found a conversation with no turns.
+    pub empty_count: usize,
+    /// Why the outcome is not `ok` (`specs/Encrypted-Chat-History-Database.md`
+    /// §6.5 "Reasons"); `null` for `ok`.
+    pub reason: Option<SweepReason>,
+    /// The limit of a `browser-unreachable` or `timed-out` sweep, when known.
+    pub timeout_secs: Option<u64>,
+    /// The email change this sweep re-keyed
+    /// (`specs/Chat-History-Sync-State.md` §4.1.2), else `null`.
+    pub account_rekeyed: Option<AccountRekeyedReport>,
+}
+
+/// `accountRekeyed` of a sweep entry (`specs/CLI/chat-history.md` § "ah
+/// chat-history backfill"): the old and the new email, lowercased, and what
+/// moved.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRekeyedReport {
+    pub from: String,
+    pub to: String,
+    pub sessions_moved: u64,
+    pub conversations_moved: u64,
+    pub sessions_merged: u64,
+}
+
+impl AccountRekeyedReport {
+    fn of(record: &ah_local_db::chat_history::AccountRekeyRecord) -> Self {
+        Self {
+            from: record.from_email().to_string(),
+            to: record.to_email().to_string(),
+            sessions_moved: record.sessions_moved,
+            conversations_moved: record.conversations_moved,
+            sessions_merged: record.sessions_merged,
+        }
+    }
+
+    /// The text report's line under the sweep's own.
+    fn text_line(&self) -> String {
+        let conversations = if self.conversations_moved == 1 {
+            "1 conversation".to_string()
+        } else {
+            format!("{} conversations", self.conversations_moved)
+        };
+        let merged = if self.sessions_merged == 0 {
+            String::new()
+        } else {
+            format!(
+                " ({} merged with copies already stored under {})",
+                self.sessions_merged, self.to
+            )
+        };
+        format!(
+            "    account email changed: {} -> {}; moved {conversations}{merged}",
+            self.from, self.to
+        )
+    }
+}
+
+impl ProfileSweepReport {
+    /// The report of a sweep that never started: `no-cookies`, or a
+    /// `throttled` sweep whose throttle window is still open.
+    fn not_started(
+        provider: &str,
+        profile_name: &str,
+        account_email: Option<String>,
+        outcome: SweepOutcome,
+    ) -> Self {
+        Self {
+            provider: provider.to_string(),
+            profile_name: profile_name.to_string(),
+            account_email,
+            outcome,
+            status: outcome,
+            discovered_count: 0,
+            synced_count: 0,
+            skipped_existing_count: 0,
+            failed_count: 0,
+            throttled_count: 0,
+            deferred_count: 0,
+            scraped_count: 0,
+            kept_captured_count: 0,
+            listing_source: None,
+            retry_not_before: None,
+            error: None,
+            error_code: None,
+            staleness: None,
+            listed_count: 0,
+            listing_complete: false,
+            early_stop: false,
+            new_count: 0,
+            stale_count: 0,
+            empty_count: 0,
+            reason: outcome.implied_reason(),
+            timeout_secs: None,
+            account_rekeyed: None,
+        }
+    }
+
+    /// One line of the text report.
+    fn text_line(&self) -> String {
+        let mut line = format!(
+            "  {}/{}: {} (discovered={} synced={} failed={} deferred={} scraped={})",
+            self.provider,
+            self.profile_name,
+            self.outcome.as_str(),
+            self.discovered_count,
+            self.synced_count,
+            self.failed_count,
+            self.deferred_count,
+            self.scraped_count
+        );
+        // An `error` line names its reason first: a throttled sweep whose
+        // window could not be recorded keeps its `retryNotBefore`, but the
+        // failed write (`store-error`) is what the line must show. The reason
+        // stands in place of the error's text (§6.5 "Reasons"), which stays in
+        // `error` of the JSON report.
+        if let SweepOutcome::Error = self.outcome {
+            line.push_str(" - ");
+            line.push_str(&self.reason_label());
+        } else if let Some(retry_not_before) = &self.retry_not_before {
+            line.push_str(" - throttled; retry after ");
+            line.push_str(retry_not_before);
+        } else if let Some(staleness) = &self.staleness {
+            line.push_str(" - ");
+            line.push_str(&staleness.summary());
+        } else if self.error.is_some() {
+            line.push_str(" - ");
+            line.push_str(&self.reason_label());
+        }
+        line
+    }
+
+    /// The reason as the text line names it, with its limit when known.
+    fn reason_label(&self) -> String {
+        let reason = self.reason.or_else(|| self.outcome.implied_reason());
+        let mut label = reason.map_or("failed", SweepReason::as_str).to_string();
+        if let Some(secs) = self.timeout_secs {
+            label.push_str(&format!(" ({secs}s limit)"));
+        }
+        label
+    }
+}
+
+/// Record how a sweep that ran ended, for `ah chat-history status`
+/// (`specs/Chat-History-Sync-State.md` §7.1): its reason, limit, the first
+/// line of its error, and the email it resolved under §4.1.1. These columns
+/// report and do not gate, so a failed write is a warning on stderr and the
+/// sweep's outcome stays as it is.
+#[allow(clippy::disallowed_methods)]
+async fn record_sweep_report(
+    store: &EncryptedChatHistoryStore,
+    report: &ProfileSweepReport,
+    resolved_email: Option<&str>,
+) {
+    let record = BackfillOutcomeRecord {
+        outcome_at: Utc::now(),
+        reason: report.reason,
+        timeout_secs: report.timeout_secs,
+        error: report.error.clone(),
+        account_email: resolved_email.map(str::to_string),
+    };
+    if let Err(err) = store
+        .record_backfill_sweep_report(&report.provider, &report.profile_name, &record)
+        .await
+    {
+        eprintln!(
+            "[chat-history] Warning: provider={} profile={}: the sweep's outcome could not be recorded for `ah chat-history status`: {err:#}",
+            report.provider, report.profile_name
+        );
+    }
+}
+
+/// Fail a single-profile, single-provider run whose sweep ended
+/// `not-authenticated` or `error`, after the report has been printed.
+fn ensure_single_sweep_succeeded(reports: &[ProfileSweepReport]) -> Result<()> {
+    let [report] = reports else {
+        return Ok(());
+    };
+    if !report.outcome.fails_single_sweep() {
+        return Ok(());
+    }
+    let mut message = format!(
+        "backfill of {}/{} ended {}",
+        report.provider,
+        report.profile_name,
+        report.outcome.as_str()
+    );
+    if let Some(error) = &report.error {
+        message.push_str(": ");
+        message.push_str(error);
+    }
+    if let Some(staleness) = &report.staleness {
+        message.push('\n');
+        message.push_str(&staleness.summary());
+    }
+    anyhow::bail!(message)
 }
 
 impl ChatHistoryArgs {
-    pub async fn run(self, global_json: bool) -> Result<()> {
+    /// Run the subcommand. `config` is the resolved configuration; the
+    /// backfill's stale-session check reads the vault relay settings from it.
+    pub async fn run(self, global_json: bool, config: &crate::config::ConfigResult) -> Result<()> {
+        // SDS6: these commands read the store directly, outside the daemon's
+        // budgets and audit, so they honour `human-access` by refusing and
+        // `masking` by masking what they print
+        // (`specs/Sensitive-Data-Sources.md` § "as implemented (SDS6)").
+        let policy = crate::data_access_cmd::data_access_policy_from(config);
+        let mask = policy.combined(crate::data_access_cmd::HISTORY_SOURCES).masking;
+        let direct_read = |command: &str| {
+            crate::data_access_cmd::refuse_direct_read_under_step_up(&policy, command)
+        };
         match self.command {
             ChatHistoryCommands::Backfill(mut args) => {
                 if global_json {
                     args.json = true;
                 }
-                execute_backfill(args).await
+                execute_backfill(args, config).await
             }
             ChatHistoryCommands::List(mut args) => {
                 if global_json {
                     args.json = true;
                 }
-                execute_list(args).await
+                direct_read("list")?;
+                execute_list(args, mask).await
             }
             ChatHistoryCommands::Search(mut args) => {
                 if global_json {
                     args.json = true;
                 }
-                execute_search(args).await
+                direct_read("search")?;
+                execute_search(args, mask).await
             }
             ChatHistoryCommands::Show(mut args) => {
                 if global_json {
                     args.json = true;
                 }
-                execute_show(args).await
+                direct_read("show")?;
+                execute_show(args, mask).await
             }
             ChatHistoryCommands::Status(mut args) => {
                 if global_json {
@@ -245,6 +753,20 @@ impl ChatHistoryArgs {
                 }
                 execute_status(args).await
             }
+            ChatHistoryCommands::Export(mut args) => {
+                if global_json {
+                    args.json = true;
+                }
+                direct_read("export")?;
+                crate::chat_history_bundle_cmd::execute_export(args, config).await
+            }
+            ChatHistoryCommands::Import(mut args) => {
+                if global_json {
+                    args.json = true;
+                }
+                crate::chat_history_bundle_cmd::execute_import(args, config).await
+            }
+            ChatHistoryCommands::Passphrase(args) => args.run(global_json).await,
         }
     }
 }
@@ -261,7 +783,7 @@ fn parse_origin_filter(raw: &str) -> Result<ChatOriginFilter> {
     }
 }
 
-fn resolve_services(raw: &str) -> Result<Vec<ChatService>> {
+pub(crate) fn resolve_services(raw: &str) -> Result<Vec<ChatService>> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed == "all" || trimmed == "*" {
         return Ok(vec![
@@ -293,77 +815,137 @@ fn resolve_services(raw: &str) -> Result<Vec<ChatService>> {
     Ok(services)
 }
 
-fn resolve_profiles(raw: &str) -> Result<Vec<(String, std::path::PathBuf)>> {
+/// A directory under the browser profiles base dir that `--browser-profile
+/// all` did not sweep, and why. Reported like the profiles `ah credentials
+/// push` skips, so a sweep never drops a directory without saying so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedProfileDir {
+    /// The directory name as found (lossily decoded when it is not UTF-8).
+    pub profile_name: String,
+    pub reason: String,
+}
+
+/// The profiles a `--browser-profile` selection resolved to.
+#[derive(Debug, Default)]
+struct ResolvedProfiles {
+    /// `(name, directory)` of each profile to sweep, `default` first.
+    profiles: Vec<(String, std::path::PathBuf)>,
+    /// Directories `all` found but cannot sweep. Always empty for an explicit
+    /// list of names, which fails on the first invalid one instead.
+    skipped: Vec<SkippedProfileDir>,
+}
+
+/// List the profile directories under `base_dir` for `--browser-profile all`.
+///
+/// Every subdirectory ends up in exactly one bucket: swept, when its name
+/// passes [`validate_profile_name`] (the grammar profile creation enforces),
+/// or skipped with the reason. A missing `base_dir` means no profiles.
+fn scan_profiles_dir(base_dir: &Path) -> Result<ResolvedProfiles> {
+    let mut resolved = ResolvedProfiles::default();
+    if !base_dir.exists() {
+        return Ok(resolved);
+    }
+    let entries = std::fs::read_dir(base_dir)
+        .with_context(|| format!("read browser profiles dir {}", base_dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("read browser profiles dir {}", base_dir.display()))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            resolved.skipped.push(SkippedProfileDir {
+                profile_name: file_name.to_string_lossy().into_owned(),
+                reason: "the directory name is not valid UTF-8".to_string(),
+            });
+            continue;
+        };
+        match validate_profile_name(name) {
+            Ok(()) => resolved.profiles.push((name.to_string(), path)),
+            Err(e) => resolved.skipped.push(SkippedProfileDir {
+                profile_name: name.to_string(),
+                reason: e.to_string(),
+            }),
+        }
+    }
+    resolved.profiles.sort_by(|a, b| {
+        if a.0 == "default" {
+            std::cmp::Ordering::Less
+        } else if b.0 == "default" {
+            std::cmp::Ordering::Greater
+        } else {
+            a.0.cmp(&b.0)
+        }
+    });
+    resolved.skipped.sort_by(|a, b| a.profile_name.cmp(&b.profile_name));
+    Ok(resolved)
+}
+
+fn resolve_profiles(raw: &str) -> Result<ResolvedProfiles> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
         let base_dir = resolve_base_dir()
             .map_err(|e| anyhow::anyhow!("Failed to resolve browser profiles base dir: {e}"))?;
-        let mut profiles: Vec<(String, std::path::PathBuf)> = Vec::new();
-        if base_dir.exists() {
-            for entry in std::fs::read_dir(&base_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if validate_profile_name(name).is_ok() {
-                    profiles.push((name.to_string(), path));
-                }
-            }
-        }
-        profiles.sort_by(|a, b| {
-            if a.0 == "default" {
-                std::cmp::Ordering::Less
-            } else if b.0 == "default" {
-                std::cmp::Ordering::Greater
-            } else {
-                a.0.cmp(&b.0)
-            }
-        });
-        return Ok(profiles);
+        return scan_profiles_dir(&base_dir);
     }
 
-    let mut out = Vec::new();
+    let mut out = ResolvedProfiles::default();
     for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let dir = resolve_profile_dir(Some(part))
             .map_err(|e| anyhow::anyhow!("Failed to resolve browser profile '{}': {e}", part))?;
-        out.push((part.to_string(), dir));
+        out.profiles.push((part.to_string(), dir));
     }
     Ok(out)
 }
 
-/// Read the configured account email for `(profile_path, provider)` from
-/// `<profile_path>/metadata.json`, if present.
-fn read_profile_metadata_email(profile_path: &Path, provider: &str) -> Option<String> {
+/// Fail a backfill that left profile directories unswept, naming each one and
+/// its reason, as `ah credentials push` does for the profiles it cannot push.
+/// The report has already been printed and every valid profile was swept; the
+/// non-zero exit tells scripts that the history of those directories is not
+/// in the store.
+fn ensure_no_skipped_profile_dirs(skipped: &[SkippedProfileDir]) -> Result<()> {
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> =
+        skipped.iter().map(|s| format!("{}: {}", s.profile_name, s.reason)).collect();
+    anyhow::bail!(
+        "{} browser profile director{} were not backfilled:\n  {}",
+        skipped.len(),
+        if skipped.len() == 1 { "y" } else { "ies" },
+        lines.join("\n  ")
+    )
+}
+
+/// The account email `<profile_path>/metadata.json` records for `provider`
+/// (`providerEmails.<provider>`), if any.
+///
+/// The provider-independent top-level `email` is never read: it is the first
+/// email any provider's sweep resolved for the profile, so reading it would
+/// attribute one provider's account to another
+/// (`specs/Chat-History-Sync-State.md` §4.1.1).
+pub(crate) fn read_profile_metadata_email(profile_path: &Path, provider: &str) -> Option<String> {
     let meta_path = profile_path.join("metadata.json");
     let raw = std::fs::read_to_string(meta_path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if let Some(prov_email) = val
-        .get("providerEmails")
+    val.get("providerEmails")
         .and_then(|m| m.get(provider))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return Some(prov_email.to_string());
-    }
-    if let Some(email) = val
-        .get("email")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(email.to_string());
-    }
-    None
+        .map(str::to_string)
 }
 
-/// Write back a discovered `account_email` for `provider` into `<profile_path>/metadata.json`
-/// so future runs and profile inspections retain the account mapping.
-fn persist_profile_metadata_email(profile_path: &Path, provider: &str, email: &str) {
+/// Record the email `provider` reported for the profile as
+/// `providerEmails.<provider>` in `<profile_path>/metadata.json`.
+///
+/// Only an email the provider reported (the session, or the login label for
+/// Gemini and Grok) is recorded, never one a sweep fell back to, and the
+/// top-level `email` is no longer written (§4.1.1).
+pub(crate) fn persist_profile_metadata_email(profile_path: &Path, provider: &str, email: &str) {
     let email = email.trim();
     if email.is_empty() {
         return;
@@ -375,12 +957,6 @@ fn persist_profile_metadata_email(profile_path: &Path, provider: &str, email: &s
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
 
-    if !obj.contains_key("email") {
-        obj.insert(
-            "email".to_string(),
-            serde_json::Value::String(email.to_string()),
-        );
-    }
     let prov_map = obj
         .entry("providerEmails".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -393,6 +969,137 @@ fn persist_profile_metadata_email(profile_path: &Path, provider: &str, email: &s
     if let Ok(serialized) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
         let _ = std::fs::write(&meta_path, format!("{serialized}\n"));
     }
+}
+
+/// Replace `providerEmails.<provider>` in `<profile_dir>/metadata.json` with
+/// `new` when it records `old` (compared case-insensitively). Every other
+/// field is kept. Returns whether the file was rewritten; a missing or
+/// unparsable file records nothing and is left alone.
+pub(crate) fn replace_recorded_provider_email(
+    profile_dir: &Path,
+    provider: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool> {
+    let meta_path = profile_dir.join("metadata.json");
+    let Some(mut obj) = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return Ok(false);
+    };
+    let Some(entry) = obj
+        .get_mut("providerEmails")
+        .and_then(|m| m.as_object_mut())
+        .and_then(|m| m.get_mut(provider))
+    else {
+        return Ok(false);
+    };
+    if !entry.as_str().is_some_and(|e| e.trim().eq_ignore_ascii_case(old.trim())) {
+        return Ok(false);
+    }
+    *entry = serde_json::Value::String(new.to_string());
+    let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+    std::fs::write(&meta_path, format!("{serialized}\n"))
+        .with_context(|| format!("write {}", meta_path.display()))?;
+    Ok(true)
+}
+
+/// After an automatic re-key of `provider`'s account from `old` to `new`
+/// (`specs/Chat-History-Sync-State.md` §4.1.2 "After the commit"): the
+/// managed profiles on this device that the store tied to the account
+/// (`tied`: they listed the old key, or their last resolved email was `old`)
+/// and that record `old` for the provider now record `new`. The sweeping
+/// profile (`sweeping`) records the reported email itself. A profile that
+/// only names `old` in its metadata is not in `tied` and is left alone. A
+/// file that cannot be written is a warning: the store is already consistent.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn rewrite_rekeyed_profile_emails(
+    tied: &[String],
+    sweeping: &str,
+    provider: &str,
+    old: &str,
+    new: &str,
+) {
+    for name in tied {
+        if name == sweeping || validate_profile_name(name).is_err() {
+            continue;
+        }
+        let Ok(dir) = resolve_profile_dir(Some(name)) else {
+            continue;
+        };
+        if let Err(err) = replace_recorded_provider_email(&dir, provider, old, new) {
+            eprintln!(
+                "[chat-history] Warning: provider={provider} profile={name}: the re-keyed account's new email could not be recorded in its metadata.json: {err:#}"
+            );
+        }
+    }
+}
+
+/// The backfill providers whose sign-in cookies live under `host` (a cookie's
+/// domain, with or without the leading dot), as `profile_has_provider_cookies`
+/// and `ah browser-profiles` scope them.
+pub(crate) fn providers_of_cookie_host(host: &str) -> Vec<&'static str> {
+    let host = host.trim_start_matches('.').to_ascii_lowercase();
+    let under = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    let mut providers = Vec::new();
+    for (provider, domains) in [
+        ("chatgpt", &["chatgpt.com", "openai.com"][..]),
+        ("claude", &["claude.ai"][..]),
+        ("gemini", &["google.com"][..]),
+        ("grok", &["grok.com", "x.com", "twitter.com"][..]),
+    ] {
+        if domains.iter().any(|d| under(d)) {
+            providers.push(provider);
+        }
+    }
+    providers
+}
+
+/// Forget the account emails recorded for `providers` in
+/// `<profile_dir>/metadata.json`, after a command replaced those providers'
+/// session (`ah desktop login-session`, `ah browser-profiles import-cookies`
+/// and `copy-cookies`; `specs/Chat-History-Sync-State.md` §4.1.1 "Replacing a
+/// session clears its email"). Removes `providerEmails.<provider>` for each,
+/// and the top-level `email` too, since an older binary would read it; the
+/// next sweep records what the provider reports. Other fields are kept as
+/// they are.
+///
+/// Returns the providers whose recorded email was removed. A missing or
+/// unparsable `metadata.json` holds no email to clear and is left alone; a
+/// failed write is returned as an error for the caller to warn about.
+pub(crate) fn clear_recorded_provider_emails(
+    profile_dir: &Path,
+    providers: &[&str],
+) -> Result<Vec<String>> {
+    let meta_path = profile_dir.join("metadata.json");
+    let Some(mut obj) = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return Ok(Vec::new());
+    };
+    if providers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cleared = Vec::new();
+    if let Some(map) = obj.get_mut("providerEmails").and_then(|m| m.as_object_mut()) {
+        for provider in providers {
+            if map.remove(*provider).is_some() {
+                cleared.push((*provider).to_string());
+            }
+        }
+    }
+    let removed_top_level = obj.remove("email").is_some();
+    if cleared.is_empty() && !removed_top_level {
+        return Ok(cleared);
+    }
+    let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+    std::fs::write(&meta_path, format!("{serialized}\n"))
+        .with_context(|| format!("write {}", meta_path.display()))?;
+    Ok(cleared)
 }
 
 /// Fast check whether a Chromium/Electron profile directory contains cookies for
@@ -438,7 +1145,7 @@ fn profile_has_provider_cookies(profile_path: &Path, provider: &str) -> bool {
 }
 
 /// Metadata key recording where a backfilled session's timestamps came from.
-const TIMESTAMP_SOURCE_KEY: &str = "timestamp_source";
+pub(crate) const TIMESTAMP_SOURCE_KEY: &str = "timestamp_source";
 
 /// Where a backfilled session's `created_at`/`updated_at` came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,10 +1174,17 @@ impl TimestampSource {
 
 /// Resolved, canonical session times for one backfilled conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SessionTimes {
-    created_at: String,
-    updated_at: String,
+pub(crate) struct SessionTimes {
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
     source: TimestampSource,
+}
+
+impl SessionTimes {
+    /// Where the times came from, as `timestamp_source` records it.
+    pub(crate) fn source_str(&self) -> &'static str {
+        self.source.as_str()
+    }
 }
 
 /// Decide a backfilled conversation's `created_at`/`updated_at`.
@@ -482,7 +1196,7 @@ struct SessionTimes {
 /// may already hold real times from an earlier sync. With no time at all the
 /// stored row's times are kept, and only a brand-new row falls back to the
 /// time of the backfill run.
-fn resolve_session_times(
+pub(crate) fn resolve_session_times(
     extracted: &cloud_coding::BackfillExtractedThread,
     existing: Option<&DecryptedChatSession>,
     backfill_time: DateTime<Utc>,
@@ -534,7 +1248,7 @@ fn resolve_session_times(
 }
 
 /// Convert extracted turns (or fallback Markdown) into [`ChatTurn`] items.
-fn build_chat_turns(
+pub(crate) fn build_chat_turns(
     extracted_turns: &[cloud_coding::BackfillExtractedTurn],
     markdown_fallback: &str,
 ) -> Vec<ChatTurn> {
@@ -637,27 +1351,54 @@ fn build_chat_turns(
 }
 
 /// Execute `ah chat-history backfill` (also invoked by `ah threads backfill`).
+///
+/// Every `(provider, profile)` sweep ends with a [`SweepOutcome`], and the
+/// report is printed before any failure is returned
+/// (`specs/Encrypted-Chat-History-Database.md` §6.5).
 #[allow(clippy::disallowed_methods)]
-pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
+pub async fn execute_backfill(
+    args: ChatHistoryBackfillArgs,
+    config: &crate::config::ConfigResult,
+) -> Result<()> {
     let services = resolve_services(&args.service)?;
-    let profiles = resolve_profiles(&args.browser_profile)?;
+    let ResolvedProfiles {
+        profiles,
+        skipped: skipped_profile_dirs,
+    } = resolve_profiles(&args.browser_profile)?;
+    if !args.json {
+        for skipped in &skipped_profile_dirs {
+            eprintln!(
+                "[chat-history] Skipping browser profile directory '{}': {}",
+                skipped.profile_name, skipped.reason
+            );
+        }
+    }
     let is_multi_sweep = services.len() > 1 || profiles.len() > 1;
+    let ask = config.config.ask().cloned().unwrap_or_default();
+    let request_spacing_ms = ask
+        .backfill_request_spacing_ms_or_default(args.request_spacing_ms)
+        .map_err(anyhow::Error::msg)?;
+    // `[ask] backfill-full-listing-interval-days` and
+    // `[ask] backfill-unversioned-refresh-days` (spec §5.2, §5.6.1).
+    let full_listing_interval = days(
+        ask.backfill_full_listing_interval_days_or_default(),
+        "backfill-full-listing-interval-days",
+    )?;
+    let unversioned_refresh = days(
+        ask.backfill_unversioned_refresh_days_or_default(),
+        "backfill-unversioned-refresh-days",
+    )?;
 
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
-
-    // Preload existing sessions so we can skip already-downloaded conversation
-    // IDs unless `--force` is set, and so a re-sync that learns no provider
-    // time for a conversation keeps the times already stored for it.
-    let existing_sessions = store
-        .list_sessions(SessionKindFilter::Chat, ChatOriginFilter::All, None, 10_000)
-        .await
-        .unwrap_or_default();
+    report_open_maintenance(&store);
 
     let mut reports: Vec<ProfileSweepReport> = Vec::new();
     let mut total_synced = 0usize;
     let mut total_discovered = 0usize;
+    // Opens the vault at most once, and only if a sweep ends signed out.
+    let mut staleness_probe = StalenessProbe::new(config, args.vault_server.clone());
 
     for (profile_name, profile_path) in &profiles {
         for &service in &services {
@@ -667,255 +1408,163 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
             // Fast pre-check when sweeping multiple profiles/services: if the profile
             // directory has no cookies for this provider at all, skip spawning Electron.
             if is_multi_sweep && !profile_has_provider_cookies(profile_path, &provider) {
-                reports.push(ProfileSweepReport {
-                    provider: provider.clone(),
-                    profile_name: profile_name.clone(),
-                    account_email: metadata_email,
-                    status: "no_cookies".to_string(),
-                    discovered_count: 0,
-                    synced_count: 0,
-                    skipped_existing_count: 0,
-                    error: None,
-                });
+                let report = ProfileSweepReport::not_started(
+                    &provider,
+                    profile_name,
+                    metadata_email,
+                    SweepOutcome::NoCookies,
+                );
+                // A `no-cookies` sweep records its outcome too (§7.1).
+                record_sweep_report(&store, &report, None).await;
+                reports.push(report);
                 continue;
             }
 
-            let skip_ids: Vec<String> = if args.force {
-                Vec::new()
-            } else {
-                existing_sessions
-                    .iter()
-                    .filter(|s| s.provider == provider && s.turn_count > 0)
-                    .filter_map(|s| s.provider_conversation_id.clone())
-                    .collect()
+            // A sweep whose last throttle window is still open is not
+            // started: no browser, and the stored state stays as it is
+            // (§6.6 "Throttle window").
+            //
+            // The state is `None` when it could not be read. That never
+            // falls back to "nothing recorded", which would skip an open
+            // window: without `--ignore-throttle` the sweep is `error` and
+            // not started; with it the sweep runs, and the unread state is
+            // never overwritten with a guess (see where it is recorded).
+            let previous_state = match store.get_backfill_sweep_state(&provider, profile_name).await
+            {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    let reason = format!("Failed to read the backfill sweep state: {err:#}");
+                    if !args.ignore_throttle {
+                        let mut report = ProfileSweepReport::not_started(
+                            &provider,
+                            profile_name,
+                            metadata_email,
+                            SweepOutcome::Error,
+                        );
+                        report.error = Some(format!(
+                            "{reason} (its throttle window cannot be checked; --ignore-throttle sweeps anyway)"
+                        ));
+                        report.reason = Some(SweepReason::StoreError);
+                        record_sweep_report(&store, &report, None).await;
+                        reports.push(report);
+                        continue;
+                    }
+                    // Printed in `--json` mode too: stderr is not the report
+                    // channel, and the user must learn the state is unreadable.
+                    eprintln!(
+                        "[chat-history] Warning: provider={provider} profile={profile_name}: {reason}; sweeping anyway (--ignore-throttle)"
+                    );
+                    None
+                }
             };
+            let open_window = match &previous_state {
+                Some(state) if !args.ignore_throttle => open_throttle_window(state, Utc::now()),
+                _ => None,
+            };
+            if let Some(until) = open_window {
+                if !args.json {
+                    eprintln!(
+                        "[chat-history] Not sweeping provider={provider} profile={profile_name}: throttled until {until} (--ignore-throttle sweeps anyway)"
+                    );
+                }
+                let mut report = ProfileSweepReport::not_started(
+                    &provider,
+                    profile_name,
+                    metadata_email,
+                    SweepOutcome::Throttled,
+                );
+                let deferred = previous_state.as_ref().map_or(0, |state| state.deferred_count);
+                report.deferred_count = usize::try_from(deferred).unwrap_or(usize::MAX);
+                report.retry_not_before = Some(until);
+                reports.push(report);
+                continue;
+            }
 
             if !args.json {
                 eprintln!(
-                    "[chat-history] Backfilling provider={} profile={}{} (skip_existing={})...",
+                    "[chat-history] Backfilling provider={} profile={}{}...",
                     provider,
                     profile_name,
                     metadata_email.as_deref().map(|e| format!(" ({e})")).unwrap_or_default(),
-                    skip_ids.len()
                 );
             }
 
-            // Ask for the conversations in chunks, storing each before the
-            // next is requested: a provider that rate-limits (ChatGPT) can
-            // take hours over a large account, and one long RPC would lose
-            // everything to its timeout.
-            let mut skip = skip_ids.clone();
-            let mut sweep = SweepTotals {
-                account_email: metadata_email.clone(),
-                ..SweepTotals::default()
+            // One sweep over the per-conversation sync state: list (one page
+            // per request, each committed), then read what the store queues
+            // (one conversation per request, each committed), all through one
+            // automation host (`specs/Chat-History-Sync-State.md` §5).
+            let settings = crate::chat_history_sync::SweepSettings {
+                provider: &provider,
+                profile_name,
+                profile_path,
+                metadata_email: metadata_email.as_deref(),
+                request_spacing_ms,
+                timeout: std::time::Duration::from_secs(args.timeout),
+                limit: usize::try_from(args.limit).unwrap_or(usize::MAX),
+                force: args.force,
+                retry_unreadable: args.retry_unreadable,
+                full_listing: args.full_listing,
+                ignore_throttle: args.ignore_throttle,
+                full_listing_interval,
+                unversioned_refresh,
+                progress: !args.json,
             };
-            loop {
-                let Some(chunk_limit) = next_chunk_size(args.limit, sweep.extracted) else {
-                    break;
-                };
-                let profile_path_cloned = profile_path.clone();
-                let skip_ids_cloned = skip.clone();
-                let limit = Some(chunk_limit as u64);
-                let timeout = args.timeout;
+            let sweep = crate::chat_history_sync::run_sweep(&store, &settings).await;
 
-                let rpc_outcome = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let display_session = DisplaySession::ensure()?;
-                    cloud_coding::backfill_threads(
-                        service,
-                        &profile_path_cloned,
-                        limit,
-                        &skip_ids_cloned,
-                        timeout,
-                        &display_session,
-                    )
-                })
-                .await
-                .context("backfill_threads blocking task join error")?;
-
-                match rpc_outcome {
-                    Ok(resp) => {
-                        let effective_email = resp
-                            .account_email
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .or_else(|| metadata_email.clone());
-
-                        if let Some(ref email) = effective_email {
-                            persist_profile_metadata_email(profile_path, &provider, email);
-                        }
-
-                        let discovered_count = resp.discovered_threads.len();
-                        sweep.discovered = sweep.discovered.max(discovered_count);
-                        sweep.account_email = effective_email.clone();
-
-                        let mut synced_in_batch = 0usize;
-                        let backfill_time = Utc::now();
-
-                        for extracted in &resp.threads {
-                            let turns = build_chat_turns(&extracted.turns, &extracted.markdown);
-                            if turns.is_empty() {
-                                continue;
-                            }
-                            let title = extracted
-                                .title
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("(untitled)")
-                                .to_string();
-
-                            let existing = existing_sessions.iter().find(|s| {
-                                s.provider == provider
-                                    && s.profile_name == *profile_name
-                                    && s.provider_conversation_id.as_deref()
-                                        == Some(extracted.id.as_str())
-                            });
-                            let times = resolve_session_times(extracted, existing, backfill_time);
-
-                            let mut extra_metadata = BTreeMap::new();
-                            extra_metadata.insert("session_kind".to_string(), "chat".to_string());
-                            extra_metadata.insert("profile_name".to_string(), profile_name.clone());
-                            extra_metadata.insert(
-                                TIMESTAMP_SOURCE_KEY.to_string(),
-                                times.source.as_str().to_string(),
-                            );
-                            if let Some(ref email) = effective_email {
-                                extra_metadata.insert("account_email".to_string(), email.clone());
-                            }
-
-                            let session_id =
-                                format!("{}:{}:{}", provider, profile_name, extracted.id);
-                            // A page-scraped conversation (no source capture:
-                            // its provider endpoint failed, e.g. while
-                            // rate-limited) never replaces one read through the
-                            // endpoint, which carries citations and the raw
-                            // payload.
-                            if extracted.source.is_none()
-                                && store.has_session_source(&session_id).await.unwrap_or(false)
-                            {
-                                sweep.kept_captured += 1;
-                                continue;
-                            }
-                            let req = UpsertChatSessionRequest {
-                                session_id,
-                                provider: provider.clone(),
-                                profile_name: profile_name.clone(),
-                                provider_conversation_id: Some(extracted.id.clone()),
-                                origin: ChatOrigin::Human {
-                                    surface: ChatSurface::Backfill,
-                                },
-                                cipher: ChatAeadCipher::Aes256Gcm,
-                                source: extracted.source.clone(),
-                                created_at: times.created_at,
-                                updated_at: times.updated_at,
-                                payload: ChatConversationPayload {
-                                    title,
-                                    provider_url: extracted.url.clone(),
-                                    model: extracted.model.clone().filter(|m| !m.trim().is_empty()),
-                                    turns,
-                                    extra_metadata,
-                                },
-                            };
-
-                            store.upsert_session(&req).await.with_context(|| {
-                                format!(
-                                    "Failed to upsert session {}:{}:{}",
-                                    provider, profile_name, extracted.id
-                                )
-                            })?;
-                            synced_in_batch += 1;
-                        }
-
-                        // Update durable backfill cursor in `chat_backfill_cursors`.
-                        let provider_summaries: Vec<ProviderThreadSummary> = resp
-                            .discovered_threads
-                            .iter()
-                            .map(|t| ProviderThreadSummary {
-                                id: t.id.clone(),
-                                title: t.title.clone().unwrap_or_default(),
-                                url: t.url.clone().unwrap_or_default(),
-                                updated_at_hint: t.updated_at.clone(),
-                            })
-                            .collect();
-                        let prev_cursor =
-                            store.get_backfill_cursor(&provider, profile_name).await.ok().flatten();
-                        let plan = BackfillSyncPlanner::plan_sweep(
-                            &provider_summaries,
-                            prev_cursor.as_ref(),
-                            args.limit as usize,
-                        );
-                        let _ = store
-                            .record_backfill_sweep_success(
-                                &provider,
-                                profile_name,
-                                &plan,
-                                synced_in_batch as u64,
-                                300,
-                                Utc::now(),
-                            )
-                            .await;
-
-                        sweep.synced += synced_in_batch;
-                        sweep.extracted += resp.threads.len();
-                        // Later chunks skip what this one returned, whether or
-                        // not it yielded turns, so no conversation is read twice.
-                        skip.extend(resp.threads.iter().map(|t| t.id.clone()));
-
-                        if !args.json {
-                            eprintln!(
-                                "[chat-history]   -> chunk ok: discovered={} synced={} (sweep total {})",
-                                discovered_count, synced_in_batch, sweep.synced
-                            );
-                        }
-                        // A chunk that returns nothing new means every remaining
-                        // conversation is stored, skipped or failing to fetch.
-                        if resp.threads.is_empty() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let is_auth = cloud_coding::is_authentication_error(&err);
-                        let status = if is_auth {
-                            "not_authenticated"
-                        } else {
-                            "error"
-                        };
-                        let err_msg = format!("{err:#}");
-                        let _ = store
-                            .record_backfill_failure(&provider, profile_name, &err_msg, Utc::now())
-                            .await;
-
-                        if !args.json {
-                            eprintln!(
-                                "[chat-history]   -> {}: {}",
-                                status,
-                                err.to_string().lines().next().unwrap_or("failed")
-                            );
-                        }
-                        sweep.error = Some((status.to_string(), err_msg));
-                        // Chunks already stored stay stored; a single-sweep run
-                        // still reports a failure that happened before any
-                        // progress as an error.
-                        if !is_multi_sweep && sweep.synced == 0 {
-                            return Err(err);
-                        }
-                        break;
-                    }
+            // The account's throttle window was open (§4.2 "Throttle state"):
+            // every profile of the account waits for it, and the recorded
+            // state stays as it is.
+            if let Some(until) = sweep.account_window.clone() {
+                if !args.json {
+                    eprintln!(
+                        "[chat-history] Not sweeping provider={provider} profile={profile_name}: its account is throttled until {until} (--ignore-throttle sweeps anyway)"
+                    );
                 }
+                let mut report = ProfileSweepReport::not_started(
+                    &provider,
+                    profile_name,
+                    sweep.account_email.clone(),
+                    SweepOutcome::Throttled,
+                );
+                report.deferred_count =
+                    usize::try_from(sweep.recorded_deferred).unwrap_or(usize::MAX);
+                report.retry_not_before = Some(until);
+                report.account_rekeyed =
+                    sweep.account_rekeyed.as_ref().map(AccountRekeyedReport::of);
+                reports.push(report);
+                continue;
             }
 
-            // Update durable backfill cursor accounting and the sweep report.
             total_synced += sweep.synced;
-            total_discovered += sweep.discovered;
-            let skipped_count = sweep.discovered.saturating_sub(sweep.extracted);
-            if !args.json && sweep.error.is_none() {
+            total_discovered += sweep.listed.len();
+            let deferred_count = sweep.deferred_count;
+            let (outcome, failed_count, throttled_count) = final_sweep_outcome(
+                sweep.stop.as_ref().map(|s| s.outcome),
+                sweep.failures.values(),
+                OutcomeSignals {
+                    throttle_stopped: sweep.throttle_stop.is_some(),
+                    scraped: sweep.scraped,
+                    page_listing: sweep.listing_source.as_deref() == Some("page"),
+                    // Reads left by a stop that was not a throttle stop, and
+                    // a listing that broke off (its rest is unlisted).
+                    deferred: sweep.stop_deferred + usize::from(sweep.listing_error.is_some()),
+                },
+            );
+            let retry_not_before =
+                sweep.throttle_stop.as_ref().map(|(stop, at)| retry_not_before(stop, *at));
+            if !args.json && sweep.stop.is_none() {
                 eprintln!(
-                    "[chat-history]   -> ok: discovered={} newly_synced={} skipped_existing={}{}",
-                    sweep.discovered,
+                    "[chat-history]   -> {}: listed={} new={} stale={} newly_synced={} empty={} skipped_existing={} failed={} deferred={} scraped={}{}{}",
+                    outcome.as_str(),
+                    sweep.listed.len(),
+                    sweep.new_count,
+                    sweep.stale_count,
                     sweep.synced,
-                    skipped_count,
+                    sweep.empty_count,
+                    sweep.skipped_existing,
+                    failed_count,
+                    deferred_count,
+                    sweep.scraped,
                     if sweep.kept_captured > 0 {
                         format!(
                             " kept_captured={} (page-scraped copies not stored over API captures)",
@@ -923,23 +1572,133 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
                         )
                     } else {
                         String::new()
-                    }
+                    },
+                    retry_not_before
+                        .map(|at| format!(" (retry after {})", rfc3339_secs(at)))
+                        .unwrap_or_default()
                 );
             }
-            let (status, error) = match sweep.error {
-                Some((status, msg)) => (status, Some(msg)),
-                None => ("ok".to_string(), None),
+            if let (false, Some(stop)) = (args.json, &sweep.stop) {
+                eprintln!(
+                    "[chat-history]   -> {}: {}",
+                    stop.outcome.as_str(),
+                    stop.message.lines().next().unwrap_or("failed")
+                );
+            }
+            // The sweep ran, so its state replaces the previous one: a throttle
+            // stop opens a window, `ok` and `partial` close it, and a sweep that
+            // failed for another reason leaves the window as it was. When the
+            // previous state could not be read (`--ignore-throttle` only),
+            // that window is unknown, so such a sweep records nothing rather
+            // than erase it; the other outcomes do not depend on it. The
+            // window is written for the account (shared by its profiles) and,
+            // for older binaries, for the profile (spec §4.2). A sweep whose
+            // account is unknown or changed records nothing (§4.1).
+            let write_nothing = sweep.stop.as_ref().is_some_and(|s| s.write_nothing);
+            let throttled_until = match outcome {
+                SweepOutcome::Error | SweepOutcome::NotAuthenticated => {
+                    previous_state.as_ref().map(|state| state.throttled_until.clone())
+                }
+                _ => Some(retry_not_before.map(rfc3339_secs)),
             };
-            reports.push(ProfileSweepReport {
+            let mut unrecorded_state: Option<String> = None;
+            if let (false, Some(throttled_until)) = (write_nothing, throttled_until) {
+                let sweep_state = ah_local_db::chat_history::BackfillSweepState {
+                    throttled_until,
+                    last_outcome: Some(outcome.as_str().to_string()),
+                    deferred_count: deferred_count as u64,
+                };
+                // A state the store failed to record fails closed (§6.6 "A
+                // sweep state not recorded fails closed"): a throttle window
+                // that is not stored lets the next run read the account
+                // again at once, so the sweep is reported `error` below.
+                if let Err(err) =
+                    store.record_backfill_sweep_outcome(&provider, profile_name, &sweep_state).await
+                {
+                    unrecorded_state = Some(format!("{err:#}"));
+                }
+                let account_outcome = !matches!(
+                    outcome,
+                    SweepOutcome::Error | SweepOutcome::NotAuthenticated
+                );
+                if let (true, Some(key)) = (account_outcome, &sweep.account_key) {
+                    if let Err(err) = store
+                        .record_account_throttle(&provider, key, &sweep_state, Utc::now())
+                        .await
+                    {
+                        unrecorded_state.get_or_insert(format!("{err:#}"));
+                    }
+                }
+            }
+            let staleness = if outcome == SweepOutcome::NotAuthenticated {
+                let staleness = staleness_probe.assess(profile_name, profile_path, &provider).await;
+                if !args.json {
+                    eprintln!("[chat-history]   -> {}", staleness.summary());
+                }
+                Some(staleness)
+            } else {
+                None
+            };
+            let (mut error, error_code) = match &sweep.stop {
+                Some(stop) => (Some(stop.message.clone()), stop.code),
+                None => (sweep.listing_error.clone(), None),
+            };
+            // The reason: the stop's, else the one the outcome implies
+            // (§6.5 "Reasons").
+            let (mut reason, mut timeout_secs) = match &sweep.stop {
+                Some(stop) => (Some(stop.reason), stop.timeout_secs),
+                None => (outcome.implied_reason(), None),
+            };
+            // The sweep is still reported as it ended (its counts, the
+            // `retryNotBefore` the host gave, a signed-out profile's
+            // staleness); only its outcome becomes `error`, with a reason
+            // that keeps the outcome it would have had visible.
+            let outcome = match unrecorded_state {
+                Some(cause) => {
+                    let message = unrecorded_state_error(outcome, error.as_deref(), &cause);
+                    if !args.json {
+                        eprintln!("[chat-history]   -> error: {message}");
+                    }
+                    error = Some(message);
+                    reason = Some(SweepReason::StoreError);
+                    timeout_secs = None;
+                    SweepOutcome::Error
+                }
+                None => outcome,
+            };
+            let report = ProfileSweepReport {
                 provider,
                 profile_name: profile_name.clone(),
                 account_email: sweep.account_email,
-                status,
-                discovered_count: sweep.discovered,
+                outcome,
+                status: outcome,
+                discovered_count: sweep.listed.len(),
                 synced_count: sweep.synced,
-                skipped_existing_count: skipped_count,
+                skipped_existing_count: sweep.skipped_existing,
+                failed_count,
+                throttled_count,
+                deferred_count,
+                scraped_count: sweep.scraped,
+                kept_captured_count: sweep.kept_captured,
+                listing_source: sweep.listing_source,
+                retry_not_before: retry_not_before.map(rfc3339_secs),
                 error,
-            });
+                error_code,
+                staleness,
+                listed_count: sweep.listed.len(),
+                listing_complete: sweep.listing_complete,
+                early_stop: sweep.early_stop,
+                new_count: sweep.new_count,
+                stale_count: sweep.stale_count,
+                empty_count: sweep.empty_count,
+                reason,
+                timeout_secs,
+                account_rekeyed: sweep.account_rekeyed.as_ref().map(AccountRekeyedReport::of),
+            };
+            // After the window rules above, by its own statement, also for a
+            // sweep whose account is unknown or changed (§7.1).
+            record_sweep_report(&store, &report, sweep.resolved_email.as_deref()).await;
+            reports.push(report);
         }
     }
 
@@ -952,6 +1711,7 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
             "totalSynced": total_synced,
             "ftsSnapshotDocuments": fts_docs,
             "sweeps": reports,
+            "skippedProfiles": skipped_profile_dirs,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -959,9 +1719,20 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
             "Backfill complete: discovered={} newly_synced={} total_indexed_in_fts_snapshot={}",
             total_discovered, total_synced, fts_docs
         );
+        for report in &reports {
+            println!("{}", report.text_line());
+            if let Some(rekeyed) = &report.account_rekeyed {
+                println!("{}", rekeyed.text_line());
+            }
+        }
     }
 
-    Ok(())
+    ensure_no_skipped_profile_dirs(&skipped_profile_dirs)?;
+    if is_multi_sweep {
+        Ok(())
+    } else {
+        ensure_single_sweep_succeeded(&reports)
+    }
 }
 
 #[derive(Serialize)]
@@ -1008,8 +1779,29 @@ impl SessionListItemJson {
     }
 }
 
+/// `text` as the direct-read commands print it: secrets masked when the
+/// history's `masking` is on (SDS6; the daemon masks its responses the same
+/// way).
+fn shown(text: &str, mask: bool) -> std::borrow::Cow<'_, str> {
+    if mask {
+        std::borrow::Cow::Owned(ah_rest_server::data_access::masking::mask_text(text).0)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// `value` as pretty JSON, every string masked when `mask` is set.
+fn masked_json(value: &impl Serialize, mask: bool) -> Result<String> {
+    let mut document = serde_json::to_value(value)?;
+    if mask {
+        let mut masked = 0usize;
+        ah_rest_server::data_access::masking::mask_json_strings(&mut document, &mut masked);
+    }
+    Ok(serde_json::to_string_pretty(&document)?)
+}
+
 #[allow(clippy::disallowed_methods)]
-async fn execute_list(args: ChatHistoryListArgs) -> Result<()> {
+async fn execute_list(args: ChatHistoryListArgs, mask: bool) -> Result<()> {
     let origin_filter = parse_origin_filter(&args.origin)?;
     let kind_filter = SessionKindFilter::parse(&args.kind);
     let provider_filter = args
@@ -1018,7 +1810,7 @@ async fn execute_list(args: ChatHistoryListArgs) -> Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
 
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
 
@@ -1036,7 +1828,7 @@ async fn execute_list(args: ChatHistoryListArgs) -> Result<()> {
     if args.json {
         let items: Vec<SessionListItemJson> =
             sessions.iter().map(SessionListItemJson::from_decrypted).collect();
-        println!("{}", serde_json::to_string_pretty(&items)?);
+        println!("{}", masked_json(&items, mask)?);
         return Ok(());
     }
 
@@ -1055,7 +1847,7 @@ async fn execute_list(args: ChatHistoryListArgs) -> Result<()> {
             email,
             s.turn_count,
             s.updated_at,
-            s.summary.title
+            shown(&s.summary.title, mask)
         );
     }
 
@@ -1079,7 +1871,7 @@ struct SearchHitJson {
 }
 
 #[allow(clippy::disallowed_methods)]
-async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
+async fn execute_search(args: ChatHistorySearchArgs, mask: bool) -> Result<()> {
     let origin_filter = parse_origin_filter(&args.origin)?;
     let kind_filter = SessionKindFilter::parse(&args.kind);
     let provider = args
@@ -1089,7 +1881,7 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         .map(String::from);
 
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
 
@@ -1129,7 +1921,7 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
                 snippet: h.snippet.clone(),
             });
         }
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        println!("{}", masked_json(&out, mask)?);
         return Ok(());
     }
 
@@ -1148,8 +1940,8 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
             h.session_id,
             h.provider,
             h.profile_name,
-            h.title,
-            h.snippet.replace('\n', " ")
+            shown(&h.title, mask),
+            shown(&h.snippet, mask).replace('\n', " ")
         );
     }
 
@@ -1157,8 +1949,8 @@ async fn execute_search(args: ChatHistorySearchArgs) -> Result<()> {
 }
 
 #[allow(clippy::disallowed_methods)]
-async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+async fn execute_show(args: ChatHistoryShowArgs, mask: bool) -> Result<()> {
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
 
@@ -1199,11 +1991,11 @@ async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
             "summary": s.summary,
             "payload": s.payload,
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        println!("{}", masked_json(&out, mask)?);
         return Ok(());
     }
 
-    println!("# {}", s.payload.title);
+    println!("# {}", shown(&s.payload.title, mask));
     println!(
         "Session ID: {} | Provider: {} | Profile: {} | Account: {} | Turns: {} | Size: {}B -> {}B (zstd+AEAD)",
         s.session_id,
@@ -1215,7 +2007,7 @@ async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
         s.compressed_bytes
     );
     if let Some(ref url) = s.payload.provider_url {
-        println!("URL: {url}");
+        println!("URL: {}", shown(url, mask));
     }
     println!();
 
@@ -1226,44 +2018,101 @@ async fn execute_show(args: ChatHistoryShowArgs) -> Result<()> {
             ChatRole::System => "## System",
             ChatRole::Tool => "## Tool",
         };
-        println!("{role_header}\n\n{}\n", turn.content);
+        println!("{role_header}\n\n{}\n", shown(&turn.content, mask));
     }
 
     Ok(())
 }
 
+/// Read each recorded profile's `metadata.json` on this device (read-only,
+/// best effort: a profile whose file is missing or unreadable has no labels).
+fn read_status_metadata(
+    profiles: &[ah_local_db::chat_history::BackfillProfileStatus],
+) -> BTreeMap<String, crate::chat_history_status::ProfileMeta> {
+    let mut out = BTreeMap::new();
+    for name in profiles.iter().map(|p| p.profile_name.as_str()) {
+        if out.contains_key(name) || validate_profile_name(name).is_err() {
+            continue;
+        }
+        let Ok(dir) = resolve_profile_dir(Some(name)) else {
+            continue;
+        };
+        let meta = std::fs::read_to_string(dir.join("metadata.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|value| crate::chat_history_status::ProfileMeta::from_json(&value))
+            .unwrap_or_default();
+        out.insert(name.to_string(), meta);
+    }
+    out
+}
+
+/// Execute `ah chat-history status` (`specs/CLI/chat-history.md` § "ah
+/// chat-history status"): the default view, `--details`, and the JSON, whose
+/// HBR6 fields are computed as before and to which `summary`, `profiles`,
+/// `attention` and `conflictingAccounts` are added.
 #[allow(clippy::disallowed_methods)]
 async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
-    let store = EncryptedChatHistoryStore::open_default_daemon()
+    use crate::chat_history_status as status;
+
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
         .context("Failed to open encrypted chat history store")?;
-
-    let all_sessions = store
-        .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 10_000)
-        .await?;
-    let cursors = store.list_backfill_cursors().await?;
     let fts_snapshot = store.load_fts_snapshot("latest").await.ok().flatten();
     let storage = store.storage_totals().await?;
-
-    let mut total_uncompressed = 0usize;
-    let mut total_compressed = 0usize;
-    let mut by_provider: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_account: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_profile: BTreeMap<String, usize> = BTreeMap::new();
-
-    for s in &all_sessions {
-        total_uncompressed += s.uncompressed_bytes;
-        total_compressed += s.compressed_bytes;
-        *by_provider.entry(s.provider.clone()).or_insert(0) += 1;
-        *by_profile.entry(s.profile_name.clone()).or_insert(0) += 1;
-        let acct_key = s
-            .account_email()
-            .map(String::from)
-            .unwrap_or_else(|| format!("profile:{}", s.profile_name));
-        *by_account.entry(acct_key).or_insert(0) += 1;
+    // Per (provider, account, context): what the store knows of every listed
+    // conversation (`specs/Chat-History-Sync-State.md` §7).
+    let sync_blocks = store.sync_status().await?;
+    let open_report = store.open_report().clone();
+    if !args.json {
+        report_open_maintenance(&store);
     }
 
+    let profiles = store.list_backfill_profile_statuses().await?;
+    let data = status::StatusData {
+        now: Utc::now(),
+        chat_counts: store.chat_session_counts().await?,
+        coding_sessions: store.coding_session_count().await?,
+        metadata: read_status_metadata(&profiles),
+        profiles,
+        account_sync: store.account_sync_summaries().await?,
+        listed_accounts: store
+            .list_sync_account_states()
+            .await?
+            .into_iter()
+            .map(|a| (a.provider, a.account_key))
+            .collect(),
+        throttles: store.list_account_throttles().await?,
+        conflicts: store.conflicting_account_conversations().await?,
+        rekeys: store.list_account_rekeys().await?,
+        this_device: gethostname::gethostname().to_string_lossy().trim().to_string(),
+        login_session_available: cfg!(target_os = "linux"),
+    };
+    let report = status::build_report(&data);
+
     if args.json {
+        // The HBR6 fields, unchanged: computed as before from the decrypted
+        // sessions, so existing readers see the same values.
+        let all_sessions = store
+            .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 10_000)
+            .await?;
+        let cursors = store.list_backfill_cursors().await?;
+        let mut total_uncompressed = 0usize;
+        let mut total_compressed = 0usize;
+        let mut by_provider: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_account: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_profile: BTreeMap<String, usize> = BTreeMap::new();
+        for s in &all_sessions {
+            total_uncompressed += s.uncompressed_bytes;
+            total_compressed += s.compressed_bytes;
+            *by_provider.entry(s.provider.clone()).or_insert(0) += 1;
+            *by_profile.entry(s.profile_name.clone()).or_insert(0) += 1;
+            let acct_key = s
+                .account_email()
+                .map(String::from)
+                .unwrap_or_else(|| format!("profile:{}", s.profile_name));
+            *by_account.entry(acct_key).or_insert(0) += 1;
+        }
         let out = serde_json::json!({
             "totalSessions": all_sessions.len(),
             "totalUncompressedBytes": total_uncompressed,
@@ -1273,67 +2122,245 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
             "byAccount": by_account,
             "ftsSnapshotDocuments": fts_snapshot.as_ref().map(|f| f.documents.len()).unwrap_or(0),
             "ftsSnapshotCoveredUpTo": fts_snapshot.as_ref().map(|f| f.covered_up_to_updated_at.clone()),
+            // Deprecated: the pre-HBR6 columns, kept for existing readers.
             "backfillCursors": cursors,
             "storageByProvider": storage,
+            "syncState": sync_blocks,
+            "mergedDuplicates": open_report.merged_duplicates,
+            "conflictingAccountGroups": open_report.conflicting_account_groups,
+            "summary": report.summary,
+            "profiles": report.profiles,
+            "attention": report.attention,
+            "conflictingAccounts": report.conflicting_accounts,
+            "accountRekeys": report.account_rekeys,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
-    println!("Encrypted Chat History Status");
-    println!("  Total sessions:             {}", all_sessions.len());
-    println!("  Uncompressed payload bytes: {}", total_uncompressed);
-    println!("  Compressed+AEAD bytes:      {}", total_compressed);
-    println!(
-        "  FTS snapshot documents:     {}",
-        fts_snapshot.as_ref().map(|f| f.documents.len()).unwrap_or(0)
-    );
-    println!("\nBy Provider:");
-    for (prov, count) in &by_provider {
-        println!("  {prov:<12} {count}");
-    }
-    println!("\nStorage by provider (bytes, uncompressed / stored):");
-    for t in &storage {
-        println!(
-            "  {:<12} payload {:>12} / {:>11}   raw source ({} of {}) {:>12} / {:>11}",
-            t.provider,
-            t.payload_uncompressed_bytes,
-            t.payload_compressed_bytes,
-            t.sessions_with_source,
-            t.sessions,
-            t.source_uncompressed_bytes,
-            t.source_compressed_bytes,
+    print!("{}", status::render_text(&report, &data));
+    if args.details {
+        println!();
+        print!(
+            "{}",
+            status::render_details(
+                &report,
+                &data,
+                &status::DetailData {
+                    storage: &storage,
+                    fts_documents: fts_snapshot.as_ref().map(|f| f.documents.len()),
+                    fts_covered_up_to: fts_snapshot
+                        .as_ref()
+                        .map(|f| f.covered_up_to_updated_at.as_str()),
+                    sync_blocks: &sync_blocks,
+                    merged_duplicates: &open_report.merged_duplicates,
+                },
+            )
         );
+    } else {
+        println!();
+        println!("Details: ah chat-history status --details");
     }
-    println!("\nBy Account / Profile:");
-    for (acct, count) in &by_account {
-        println!("  {acct:<42} {count}");
-    }
-    if !cursors.is_empty() {
-        println!("\nBackfill Cursors:");
-        for c in &cursors {
-            println!(
-                "  {:<8} {:<38} synced={:<4} complete={:<5} failures={} {}",
-                c.provider,
-                c.profile_name,
-                c.total_synced_conversations,
-                c.backfill_complete,
-                c.consecutive_failures,
-                c.last_error
-                    .as_deref()
-                    .map(|e| format!("err={}", e.lines().next().unwrap_or("")))
-                    .unwrap_or_default()
-            );
-        }
-    }
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloud_coding::{BackfillExtractedThread, BackfillExtractedTurn};
+    use ah_local_db::chat_history::{
+        ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatSurface,
+    };
+    use cloud_coding::{BackfillExtractedThread, BackfillExtractedTurn, BackfillFailure};
+
+    fn failure(id: &str, status: u16) -> BackfillFailure {
+        BackfillFailure {
+            id: id.to_string(),
+            status,
+            error: None,
+            account_context: None,
+        }
+    }
+
+    /// A sweep with nothing left unread is `ok` (also with zero conversations),
+    /// unread conversations make it `partial`, rate-limited ones `throttled`
+    /// (a 403 counts once a 429 was seen), and an ending failure wins.
+    #[test]
+    fn final_sweep_outcome_from_failures() {
+        assert_eq!(
+            final_sweep_outcome(None, &[], OutcomeSignals::default()),
+            (SweepOutcome::Ok, 0, 0)
+        );
+        assert_eq!(
+            final_sweep_outcome(
+                None,
+                &[failure("a", 500), failure("b", 403)],
+                OutcomeSignals::default()
+            ),
+            (SweepOutcome::Partial, 2, 0)
+        );
+        assert_eq!(
+            final_sweep_outcome(
+                None,
+                &[failure("a", 429), failure("b", 403), failure("c", 0)],
+                OutcomeSignals::default()
+            ),
+            (SweepOutcome::Throttled, 3, 2)
+        );
+        assert_eq!(
+            final_sweep_outcome(
+                Some(SweepOutcome::NotAuthenticated),
+                &[],
+                OutcomeSignals {
+                    throttle_stopped: true,
+                    scraped: 1,
+                    ..OutcomeSignals::default()
+                }
+            ),
+            (SweepOutcome::NotAuthenticated, 0, 0)
+        );
+        assert_eq!(
+            serde_json::to_value(SweepOutcome::NotAuthenticated).expect("serialize"),
+            serde_json::json!("not-authenticated")
+        );
+        assert_eq!(SweepOutcome::NotAuthenticated.as_str(), "not-authenticated");
+    }
+
+    /// HBR3 (§6.6): a stored page-scraped conversation, a listing from the
+    /// page, or conversations left unread make a sweep with no failure
+    /// `partial`; a throttle stop makes it `throttled` even with no failure
+    /// (and its 403 counts as throttled), and `throttled` beats `partial`.
+    #[test]
+    fn final_sweep_outcome_reports_degraded_and_stopped_sweeps() {
+        let only = |signals| final_sweep_outcome(None, &[], signals);
+        let scraped = OutcomeSignals {
+            scraped: 2,
+            ..OutcomeSignals::default()
+        };
+        assert_eq!(only(scraped), (SweepOutcome::Partial, 0, 0));
+        let page = OutcomeSignals {
+            page_listing: true,
+            ..OutcomeSignals::default()
+        };
+        assert_eq!(only(page), (SweepOutcome::Partial, 0, 0));
+        let deferred = OutcomeSignals {
+            deferred: 3,
+            ..OutcomeSignals::default()
+        };
+        assert_eq!(only(deferred), (SweepOutcome::Partial, 0, 0));
+        let stopped = OutcomeSignals {
+            throttle_stopped: true,
+            scraped: 1,
+            deferred: 3,
+            ..OutcomeSignals::default()
+        };
+        assert_eq!(only(stopped), (SweepOutcome::Throttled, 0, 0));
+        assert_eq!(
+            final_sweep_outcome(None, &[failure("a", 403)], stopped),
+            (SweepOutcome::Throttled, 1, 1)
+        );
+        assert_eq!(
+            final_sweep_outcome(Some(SweepOutcome::Error), &[failure("a", 429)], stopped),
+            (SweepOutcome::Error, 1, 1)
+        );
+    }
+
+    /// A sweep whose state could not be recorded names the outcome it would
+    /// have had and the failed write first, then any error of its own, and
+    /// its text line shows that reason rather than the throttle window.
+    #[test]
+    fn unrecorded_state_error_keeps_the_original_outcome_visible() {
+        assert_eq!(
+            unrecorded_state_error(SweepOutcome::Throttled, None, "invented cause"),
+            "throttled, but the throttle window could not be recorded: invented cause"
+        );
+        assert_eq!(
+            unrecorded_state_error(SweepOutcome::Partial, None, "invented cause"),
+            "partial, but the backfill sweep state could not be recorded: invented cause"
+        );
+        assert_eq!(
+            unrecorded_state_error(
+                SweepOutcome::NotAuthenticated,
+                Some("invented signed-out page"),
+                "invented cause"
+            ),
+            "not-authenticated, but the backfill sweep state could not be recorded: \
+             invented cause; the sweep's own error: invented signed-out page"
+        );
+
+        let mut report = ProfileSweepReport::not_started(
+            "chatgpt",
+            "invented-profile",
+            None,
+            SweepOutcome::Error,
+        );
+        report.retry_not_before = Some("2026-10-20T08:00:02Z".to_string());
+        report.error = Some(unrecorded_state_error(
+            SweepOutcome::Throttled,
+            None,
+            "invented cause",
+        ));
+        report.reason = Some(SweepReason::StoreError);
+        // The text line names the reason in place of the error's text (§6.5
+        // "Reasons"), which the JSON report keeps in `error`.
+        assert!(
+            report.text_line().ends_with(" - store-error"),
+            "{}",
+            report.text_line()
+        );
+        report.reason = Some(SweepReason::TimedOut);
+        report.timeout_secs = Some(30);
+        assert!(
+            report.text_line().ends_with(" - timed-out (30s limit)"),
+            "{}",
+            report.text_line()
+        );
+    }
+
+    /// A stop's window is its `Retry-After`, or 900 s without one, and only a
+    /// window still in the future keeps a sweep from starting.
+    #[test]
+    fn throttle_windows() {
+        let at = DateTime::parse_from_rfc3339("2026-10-20T08:00:00Z")
+            .expect("valid time")
+            .with_timezone(&Utc);
+        let stop = |retry_after_secs| cloud_coding::BackfillThrottleStop {
+            status: 429,
+            retry_after_secs,
+        };
+        assert_eq!(
+            rfc3339_secs(retry_not_before(&stop(Some(2)), at)),
+            "2026-10-20T08:00:02Z"
+        );
+        assert_eq!(
+            rfc3339_secs(retry_not_before(&stop(None), at)),
+            "2026-10-20T08:15:00Z"
+        );
+        // An absurd `Retry-After` is clamped to 366 days, not overflowed.
+        assert_eq!(
+            rfc3339_secs(retry_not_before(&stop(Some(u64::MAX)), at)),
+            "2027-10-21T08:00:00Z"
+        );
+        let state = |until: &str| ah_local_db::chat_history::BackfillSweepState {
+            throttled_until: Some(until.to_string()),
+            ..ah_local_db::chat_history::BackfillSweepState::default()
+        };
+        assert_eq!(
+            open_throttle_window(&state("2026-10-20T08:00:01Z"), at),
+            Some("2026-10-20T08:00:01Z".to_string())
+        );
+        assert_eq!(
+            open_throttle_window(&state("2026-10-20T08:00:00Z"), at),
+            None
+        );
+        assert_eq!(open_throttle_window(&state("not a time"), at), None);
+        assert_eq!(
+            open_throttle_window(
+                &ah_local_db::chat_history::BackfillSweepState::default(),
+                at
+            ),
+            None
+        );
+    }
 
     fn thread(
         created_at: Option<&str>,
@@ -1569,15 +2596,68 @@ mod tests {
         assert_eq!(turns[1].citations[1].url, None);
     }
 
-    /// Sweeps are requested in chunks of at most `BACKFILL_CHUNK_SIZE`, and
-    /// stop exactly at the `--limit` cap.
+    /// `--browser-profile all` sweeps every valid directory and names every
+    /// other one with its reason; plain files are not profiles at all.
     #[test]
-    fn chunks_respect_the_sweep_limit() {
-        assert_eq!(next_chunk_size(1000, 0), Some(BACKFILL_CHUNK_SIZE));
-        assert_eq!(next_chunk_size(1000, 990), Some(10));
-        assert_eq!(next_chunk_size(1000, 1000), None);
-        assert_eq!(next_chunk_size(1000, 1200), None);
-        assert_eq!(next_chunk_size(7, 0), Some(7));
-        assert_eq!(next_chunk_size(0, 0), None);
+    fn scan_profiles_dir_reports_every_invalid_directory() {
+        let base = tempfile::tempdir().expect("tempdir");
+        for dir in ["work", "default", "alice@example.test", "Bad Name", "-dash"] {
+            std::fs::create_dir(base.path().join(dir)).expect("mkdir");
+        }
+        std::fs::write(base.path().join("notes.txt"), "not a profile").expect("write file");
+        // Linux, not `unix`: APFS and HFS+ refuse a filename that is not
+        // valid UTF-8 and answer EILSEQ ("Illegal byte sequence", errno 92 on
+        // Darwin), so this case cannot be CONSTRUCTED on macOS -- the test
+        // failed in `mkdir`, before reaching anything it is about. ext4 and
+        // the other Linux filesystems take arbitrary bytes in a name.
+        //
+        // What this costs is stated rather than left to be found: the
+        // "not valid UTF-8" arm of `scan_profiles_dir` is therefore unproven
+        // on macOS. It is reachable there -- `read_dir` can still yield a
+        // non-UTF-8 name from a filesystem that permits one, such as a mounted
+        // ext4 image -- but no test here can create one to prove it.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(b"latin1-\xe9");
+            std::fs::create_dir(base.path().join(raw)).expect("mkdir non-utf8");
+        }
+
+        let resolved = scan_profiles_dir(base.path()).expect("scan");
+        let swept: Vec<&str> = resolved.profiles.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(swept, ["default", "alice@example.test", "work"]);
+
+        let mut expected = vec!["-dash", "Bad Name"];
+        if cfg!(target_os = "linux") {
+            expected.push("latin1-\u{fffd}");
+        }
+        let skipped: Vec<&str> = resolved.skipped.iter().map(|s| s.profile_name.as_str()).collect();
+        assert_eq!(skipped, expected);
+        for skipped in &resolved.skipped {
+            if skipped.profile_name.starts_with("latin1-") {
+                assert_eq!(skipped.reason, "the directory name is not valid UTF-8");
+            } else {
+                assert!(
+                    skipped.reason.contains("invalid profile name"),
+                    "{skipped:?}"
+                );
+            }
+        }
+
+        let err = ensure_no_skipped_profile_dirs(&resolved.skipped).expect_err("must fail");
+        let headline = format!(
+            "{} browser profile directories were not backfilled",
+            expected.len()
+        );
+        assert!(err.to_string().contains(&headline), "{err}");
+        assert!(ensure_no_skipped_profile_dirs(&[]).is_ok());
+    }
+
+    /// A missing profiles dir is no profiles, not an error.
+    #[test]
+    fn scan_profiles_dir_without_base_dir_is_empty() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let resolved = scan_profiles_dir(&base.path().join("absent")).expect("scan");
+        assert!(resolved.profiles.is_empty() && resolved.skipped.is_empty());
     }
 }

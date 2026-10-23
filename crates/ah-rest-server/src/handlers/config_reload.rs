@@ -16,8 +16,8 @@
 //! admin-managed offered set and diffs the resulting catalog against the
 //! previous snapshot held in [`crate::state::MarketplaceCatalogState`],
 //! returning `added` / `removed`. Each `removed` entry drives the EX16 removal →
-//! disabled transition: it sets and PINS `extras.<name>.disabled` in the org's
-//! `extras` config fragment (leaving the enabling `extras.<name>.enabled` key
+//! disabled transition: it sets and PINS `extensions.<name>.disabled` in the org's
+//! `extensions` config fragment (leaving the enabling `extensions.<name>.enabled` key
 //! untouched — the pinned disabled marker shadows it as the fail-safe), reported
 //! in the same reload result.
 //!
@@ -338,7 +338,7 @@ async fn reload_marketplace(
 
     // Wire each `added` entry into the EX16 re-add transition: a re-appearing
     // Extra clears any pinned disabled state it previously carried, so the
-    // retained `extras.<name>.enabled` key resumes governing enablement.
+    // retained `extensions.<name>.enabled` key resumes governing enablement.
     for entry in &added {
         transition_added_clears_disabled(&state.db, &org_id, &entry.name).await?;
     }
@@ -354,10 +354,10 @@ async fn reload_marketplace(
     })
 }
 
-/// Read-modify-write the org's `extras` fragment so a REMOVED offered Extra is
-/// transitioned to the pinned disabled state (EX16): set `extras.<name>.disabled
-/// = true` and pin `extras.<name>.disabled` in the fragment's `enforced` array,
-/// leaving the enabling `extras.<name>.enabled` key untouched (the pinned
+/// Read-modify-write the org's `extensions` fragment so a REMOVED offered Extra is
+/// transitioned to the pinned disabled state (EX16): set `extensions.<name>.disabled
+/// = true` and pin `extensions.<name>.disabled` in the fragment's `enforced` array,
+/// leaving the enabling `extensions.<name>.enabled` key untouched (the pinned
 /// disabled marker shadows it — the fail-safe). Returns the reported disabled
 /// entry when a transition was applied (i.e. the Extra had an enablement row
 /// worth disabling), else `None`.
@@ -398,7 +398,7 @@ async fn transition_removed_to_disabled(
     // reason (and never overwrites a reason an admin already set).
     let existing_str = |document: &serde_json::Value, key: &str| -> Option<String> {
         document
-            .get("extras")
+            .get("extensions")
             .and_then(|e| e.get(name))
             .and_then(|entry| entry.get(key))
             .and_then(|v| v.as_str())
@@ -407,7 +407,7 @@ async fn transition_removed_to_disabled(
     let remediation = existing_str(&document, "remediation");
     let remediation_file = existing_str(&document, "remediation-file");
 
-    // Set + pin `extras.<name>.disabled` via the shared EX16 state-machine helper,
+    // Set + pin `extensions.<name>.disabled` via the shared EX16 state-machine helper,
     // leaving the enabling key untouched.
     ah_extras::apply_removed_disabled(
         &mut document,
@@ -443,10 +443,10 @@ async fn transition_removed_to_disabled(
     }))
 }
 
-/// Read-modify-write the org's `extras` fragment so a RE-ADDED offered Extra
+/// Read-modify-write the org's `extensions` fragment so a RE-ADDED offered Extra
 /// clears any pinned disabled state it previously carried (EX16 re-add
-/// transition): remove `extras.<name>.disabled` (and its pin) plus the remediation
-/// keys, so the retained `extras.<name>.enabled` key resumes governing
+/// transition): remove `extensions.<name>.disabled` (and its pin) plus the remediation
+/// keys, so the retained `extensions.<name>.enabled` key resumes governing
 /// enablement. A no-op when the org has no fragment, or the Extra is not currently
 /// disabled there.
 async fn transition_added_clears_disabled(
@@ -471,7 +471,7 @@ async fn transition_added_clears_disabled(
     let (mut document, mut enforced) = (fragment.document, fragment.enforced);
     // Nothing to clear unless the Extra is currently disabled here.
     if document
-        .get("extras")
+        .get("extensions")
         .and_then(|e| e.get(name))
         .and_then(|entry| entry.get("disabled"))
         .is_none()

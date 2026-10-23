@@ -61,6 +61,22 @@ Without a catalog entry, `ah login --server <URL> --api-key-file <PATH>` logs in
 URL and offers to save the server with `ah servers add`. Refreshing a stored OSS
 session uses `POST /api/v1/auth/token` with `grant_type=refresh_token`.
 
+**Using the stored session.** Every REST-backed command addressed with
+`--server <NAME|URL>` (`ah agent start`, the `ah session` commands, `ah session
+attach`, `ah executors mint-token`, `ah servers proxy`) resolves the server exactly as `ah login`
+does and presents the session stored for it, else the catalog entry's API key
+(Self-Hosted-Fleet.md §3.5). The session store records how each session was
+obtained (`kind`: `oss_api_key` or `platform`), and that decides how it is
+renewed: an access token past its expiry is renewed before the command's first
+request, and one the server refuses with `401` is renewed and the request
+retried once — an OSS session through the `refresh_token` grant, a platform
+session through `POST /api/v1/auth/refresh`. The new pair replaces the old one
+atomically, so a session command keeps working past the one-hour access token
+without re-running `ah login`. When the server refuses the refresh (the
+refresh token expired, or its API key was removed or replaced on the server),
+the command fails with a message that says to run
+`ah login --server <NAME|URL>`.
+
 **What logging in gets you:**
 
 - **Automatic Fleet Enrollment:** The per-user server daemon notices the new platform session and enrolls the host as an owner-scoped executor for as long as it runs (see [Executor-Enrollment.md §2.4](../Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)). `ah login` signals the running server daemon so this takes effect immediately, or spawns one if none is running.

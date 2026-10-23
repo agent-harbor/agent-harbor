@@ -48,7 +48,7 @@ fn request(name: N, scope: S, required: bool, reason: &str) -> CapabilityRequest
 /// Reject a part identifier that cannot address a grant unambiguously.
 ///
 /// A part whose identifier is not a portable token could not be keyed in the
-/// `extras` fragment without inventing an escaping scheme, and two different
+/// `extensions` fragment without inventing an escaping scheme, and two different
 /// declarations could then collapse onto one stored grant. Refusing is the
 /// fail-closed choice: silently skipping the part would install capability-
 /// bearing content that no grant gate can ever address.

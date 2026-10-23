@@ -211,6 +211,570 @@ fn get_test_auto_flags(command: &str) -> Vec<&'static str> {
     }
 }
 
+/// An [`EventEmitter`] that keeps everything it was given, for asserting on
+/// what the monitor reported and — just as importantly — what it did not.
+#[derive(Debug, Default, Clone)]
+struct RecordingEmitter(Arc<std::sync::Mutex<Vec<AntiHaltingEvent>>>);
+
+impl RecordingEmitter {
+    fn events(&self) -> Vec<AntiHaltingEvent> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Everything the behavioural classifier makes of what was emitted.
+    fn behaviour(&self) -> Vec<ah_hang_diag::BehaviourEvent> {
+        self.events().iter().filter_map(AntiHaltingEvent::behaviour_event).collect()
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}
+
+impl EventEmitter for RecordingEmitter {
+    fn emit(&self, event: AntiHaltingEvent) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event);
+    }
+
+    fn is_active(&self) -> bool {
+        true
+    }
+}
+
+/// A healthy session publishes **nothing**.
+///
+/// The three shapes the Agent Notification Channel M12 review measured at
+/// the shipped defaults, each of which used to reach the session's queue as
+/// a `trust: substrate` class-1 `loop.detected` — a line M4/M5/M6 inject
+/// into the agent's own context, where a false positive is worse than
+/// silence:
+///
+///  * `edit → cargo build` three times over — the agent changed the code
+///    before every build;
+///  * `cargo build` / `cargo test` alternating twice — what a working
+///    session looks like, and under the spec's "A→B→A→B pattern >2 cycles"
+///    besides;
+///  * `read X → edit X → read X → edit X → read X` — the shape Claude
+///    Code's read-before-edit contract forces on every multi-edit.
+///
+/// Each is run through the real monitor at the real defaults, and each must
+/// conclude nothing at all.
+/// A named way of driving a monitor, for the table-driven tests below.
+type Shape<'a> = (&'a str, &'a dyn Fn(&mut AntiHaltingMonitor));
+
+#[test]
+fn a_healthy_session_is_never_concluded_as_a_loop() {
+    let healthy: [Shape<'_>; 3] = [
+        (
+            "edit then build, three times",
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..3 {
+                    monitor.record_file_write("/work/src/lib.rs");
+                    monitor.record_command_action("cargo build");
+                }
+            },
+        ),
+        (
+            "build and test, two cycles",
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..2 {
+                    monitor.record_command_action("cargo build");
+                    monitor.record_command_action("cargo test");
+                }
+            },
+        ),
+        (
+            "read before every edit",
+            &|monitor: &mut AntiHaltingMonitor| {
+                for index in 0..3 {
+                    monitor.record_file_read("/work/src/lib.rs");
+                    if index < 2 {
+                        monitor.record_file_write("/work/src/lib.rs");
+                    }
+                }
+            },
+        ),
+    ];
+
+    for (what, drive) in healthy {
+        let emitter = RecordingEmitter::default();
+        // The shipped configuration, not a tuned one: these are false
+        // positives at the defaults or they are nothing.
+        let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+        monitor.set_event_emitter(Arc::new(emitter.clone()));
+        drive(&mut monitor);
+        assert!(
+            monitor.check_loop_detection().is_none(),
+            "{what} is not a loop: {:#?}",
+            emitter.events()
+        );
+        assert!(
+            emitter.behaviour().is_empty(),
+            "{what} publishes nothing: {:#?}",
+            emitter.events()
+        );
+    }
+}
+
+/// …and the same shapes **without** the change in between still are loops.
+///
+/// The other half of the rule: the fix is "a change ends the run", not
+/// "report less".
+#[test]
+fn the_same_shapes_without_a_change_are_still_loops() {
+    use ah_hang_diag::{BehaviourEvent, BehaviourPattern};
+
+    /// A [`Shape`] with the pattern it must be concluded as.
+    type LoopingShape<'a> = (
+        &'a str,
+        BehaviourPattern,
+        &'a dyn Fn(&mut AntiHaltingMonitor),
+    );
+
+    let looping: [LoopingShape<'_>; 3] = [
+        (
+            "three builds, nothing changed",
+            BehaviourPattern::CommandLoop,
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..3 {
+                    monitor.record_command_action("cargo build");
+                }
+            },
+        ),
+        (
+            "three build/test cycles, nothing changed",
+            BehaviourPattern::Oscillation,
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..3 {
+                    monitor.record_command_action("cargo build");
+                    monitor.record_command_action("cargo test");
+                }
+            },
+        ),
+        (
+            "three reads, nothing changed",
+            BehaviourPattern::ReadLoop,
+            &|monitor: &mut AntiHaltingMonitor| {
+                for _ in 0..3 {
+                    monitor.record_file_read("/work/src/lib.rs");
+                }
+            },
+        ),
+    ];
+
+    for (what, expected, drive) in looping {
+        let emitter = RecordingEmitter::default();
+        let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+        monitor.set_event_emitter(Arc::new(emitter.clone()));
+        drive(&mut monitor);
+        assert!(
+            monitor.check_loop_detection().is_some(),
+            "{what} is a loop: {:#?}",
+            emitter.events()
+        );
+        assert!(
+            matches!(
+                emitter.behaviour().first(),
+                Some(BehaviourEvent::LoopConcluded(conclusion))
+                    if conclusion.pattern == expected
+            ),
+            "{what} is concluded as {expected:?}: {:#?}",
+            emitter.events()
+        );
+    }
+}
+
+/// A write ends the run even when the agent goes straight back to the same
+/// command: the window is "since the last change", not "the whole history".
+#[test]
+fn a_change_mid_run_resets_the_count_rather_than_only_delaying_it() {
+    let emitter = RecordingEmitter::default();
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+    monitor.set_event_emitter(Arc::new(emitter.clone()));
+
+    // Two builds, an edit, two more builds: four builds in all, and the
+    // most the detector may count is two.
+    monitor.record_command_action("cargo build");
+    monitor.record_command_action("cargo build");
+    assert!(
+        monitor.check_loop_detection().is_none(),
+        "two is under the threshold"
+    );
+    monitor.record_file_write("/work/src/lib.rs");
+    monitor.record_command_action("cargo build");
+    monitor.record_command_action("cargo build");
+    assert!(
+        monitor.check_loop_detection().is_none(),
+        "the edit reset the count: {:#?}",
+        emitter.events()
+    );
+    // One more, still unchanged: now it is three in this window.
+    monitor.record_command_action("cargo build");
+    assert!(
+        monitor.check_loop_detection().is_some(),
+        "three builds since the edit is a loop: {:#?}",
+        emitter.events()
+    );
+}
+
+/// `[anti_halting.loop_detector] oscillation_cycles` is honoured, and its
+/// default is the spec's.
+#[test]
+fn the_oscillation_threshold_is_configurable_and_defaults_to_the_spec() {
+    assert_eq!(
+        AntiHaltingConfig::default().behaviour.oscillation_cycles,
+        3,
+        "the spec's \"A→B→A→B pattern >2 cycles\""
+    );
+    assert_eq!(
+        AntiHaltingConfig::default().to_loop_detector_config().oscillation_cycles,
+        3
+    );
+
+    let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+        "loop_detector": { "oscillation_cycles": 2 },
+    }))
+    .expect("the table parses");
+    let config = settings.to_monitor_config();
+    assert_eq!(config.behaviour.oscillation_cycles, 2);
+    assert_eq!(config.to_loop_detector_config().oscillation_cycles, 2);
+
+    // At two, the two-cycle session the default spares is reported.
+    let mut monitor = AntiHaltingMonitor::new(config);
+    for _ in 0..2 {
+        monitor.record_command_action("cargo build");
+        monitor.record_command_action("cargo test");
+    }
+    assert!(
+        monitor.check_loop_detection().is_some(),
+        "an operator who lowers the threshold gets the lower threshold"
+    );
+}
+
+/// A loop conclusion is reported **once** while it stands, and cleared when
+/// the agent does something else.
+///
+/// The detector answers with the same pattern on every call for as long as
+/// its history holds the repeats; turning that into a notification per
+/// sampling interval is the failure this guards against. The clearing is the
+/// other half: a standing line that is never withdrawn is worse than no line.
+#[test]
+fn a_standing_loop_is_concluded_once_and_cleared_when_the_agent_moves_on() {
+    use ah_hang_diag::{BehaviourEvent, BehaviourPattern};
+
+    let emitter = RecordingEmitter::default();
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default().with_loop_threshold(3));
+    monitor.set_event_emitter(Arc::new(emitter.clone()));
+
+    for _ in 0..3 {
+        monitor.record_command_action("git status");
+    }
+    assert!(monitor.check_loop_detection().is_some());
+    let concluded = emitter.behaviour();
+    assert_eq!(concluded.len(), 1, "{:#?}", emitter.events());
+    match &concluded[0] {
+        BehaviourEvent::LoopConcluded(conclusion) => {
+            assert_eq!(conclusion.pattern, BehaviourPattern::CommandLoop);
+            assert_eq!(conclusion.repetitions, 3);
+            assert_eq!(conclusion.delivery, ah_hang_diag::StallDelivery::Monitor);
+        }
+        other => panic!("a loop conclusion: {other:?}"),
+    }
+
+    // Still standing: nothing more is reported, however often it is checked.
+    emitter.clear();
+    for _ in 0..5 {
+        assert!(monitor.check_loop_detection().is_some());
+    }
+    assert!(
+        emitter.behaviour().is_empty(),
+        "a standing loop is concluded once: {:#?}",
+        emitter.events()
+    );
+
+    // The agent runs something else.
+    monitor.record_command_action("cargo build");
+    assert!(monitor.check_loop_detection().is_none());
+    assert_eq!(
+        emitter.behaviour(),
+        vec![BehaviourEvent::LoopResolved],
+        "{:#?}",
+        emitter.events()
+    );
+}
+
+/// A test command run again **after it passed** is a check, not a loop.
+///
+/// `specs/Agent-Anti-Halting.md` § "Agent Loop Detector" counts "same test
+/// failures"; telling an agent off for re-running a test that works would
+/// punish the one action that proves it made progress.
+#[test]
+fn a_test_command_that_passes_is_not_a_loop() {
+    let emitter = RecordingEmitter::default();
+    let mut monitor = AntiHaltingMonitor::new(
+        // A command threshold high enough that only the test rule can fire.
+        AntiHaltingConfig::default().with_loop_threshold(50),
+    );
+    monitor.set_event_emitter(Arc::new(emitter.clone()));
+
+    for _ in 0..4 {
+        monitor.record_test_run("cargo test -p auth", TestResult::Passed);
+    }
+    assert!(
+        monitor.check_loop_detection().is_none(),
+        "a passing test run again is progress: {:#?}",
+        emitter.events()
+    );
+    assert!(emitter.behaviour().is_empty(), "{:#?}", emitter.events());
+
+    // The same command failing the same way is the loop the spec names.
+    for _ in 0..4 {
+        monitor.record_test_run(
+            "cargo test -p auth",
+            TestResult::Failed {
+                message: "exit code 101".to_string(),
+            },
+        );
+    }
+    let feedback = monitor.check_loop_detection().expect("a repeated failure is a loop");
+    assert_eq!(feedback.kind, FeedbackKind::LoopDetected);
+    assert!(
+        matches!(
+            emitter.behaviour().first(),
+            Some(ah_hang_diag::BehaviourEvent::LoopConcluded(conclusion))
+                if conclusion.pattern == ah_hang_diag::BehaviourPattern::TestLoop
+        ),
+        "{:#?}",
+        emitter.events()
+    );
+}
+
+/// A session with **no recent activity at all** is not a thinking stall, and
+/// a `complete_stall` is detected and never published.
+///
+/// The two rules are the same objection twice. A thinking stall is the agent
+/// still working and getting nowhere; an agent that has gone quiet is either
+/// waiting for its human or finished, and nothing here can tell those apart.
+/// So a conclusion needs activity inside `warning_timeout`, and the
+/// classification for "nothing happened since the baseline" never reaches
+/// the queue even when it does.
+#[test]
+fn a_complete_stall_is_detected_but_never_published() {
+    use ah_hang_diag::BehaviourPattern;
+
+    let emitter = RecordingEmitter::default();
+    let mut monitor = AntiHaltingMonitor::new(
+        AntiHaltingConfig::default().with_stall_timeout(Duration::from_millis(1)),
+    );
+    monitor.set_event_emitter(Arc::new(emitter.clone()));
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Nothing has happened at all: not even detected.
+    assert!(
+        monitor.check_stall_detection().is_none(),
+        "a session nobody is working in is not stalled: {:#?}",
+        emitter.events()
+    );
+    assert!(emitter.events().is_empty(), "{:#?}", emitter.events());
+
+    // Two reads — below the research-loop threshold — is activity without a
+    // classification of its own: `complete_stall`, detected and reported to
+    // the monitor's own observers, carrying no conclusion for the channel.
+    for index in 0..2 {
+        monitor.record_file_read(format!("/work/src/early{index}.rs"));
+    }
+    let feedback = monitor.check_stall_detection().expect("the agent is working and stuck");
+    assert_eq!(feedback.kind, FeedbackKind::ThinkingStall);
+    let reported: Vec<AntiHaltingEvent> = emitter
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, AntiHaltingEvent::StallDetected { .. }))
+        .collect();
+    assert_eq!(reported.len(), 1, "{:#?}", emitter.events());
+    assert!(
+        matches!(
+            &reported[0],
+            AntiHaltingEvent::StallDetected { stall_type, conclusion: None, .. }
+                if stall_type == BehaviourPattern::CompleteStall.code()
+        ),
+        "a complete stall reaches the log and the SSE stream, never the queue: {:#?}",
+        emitter.events()
+    );
+    assert!(
+        emitter.behaviour().is_empty(),
+        "nothing to publish: {:#?}",
+        emitter.events()
+    );
+
+    // Reading five files without writing anything **is** observed activity,
+    // and is published.
+    emitter.clear();
+    for index in 0..5 {
+        monitor.record_file_read(format!("/work/src/file{index}.rs"));
+    }
+    assert!(monitor.check_stall_detection().is_some());
+    // The unpublished `complete_stall` is cleared first — it never became a
+    // line, so the clearing withdraws nothing — and then the research loop
+    // is concluded.
+    assert!(
+        matches!(
+            emitter.behaviour().as_slice(),
+            [
+                ah_hang_diag::BehaviourEvent::StallResolved,
+                ah_hang_diag::BehaviourEvent::StallConcluded(conclusion),
+            ] if conclusion.pattern == BehaviourPattern::ResearchLoop
+        ),
+        "{:#?}",
+        emitter.events()
+    );
+}
+
+/// Meaningful progress — a file written, output produced, a new command —
+/// moves the thinking-stall detector's baseline, and nothing else does.
+///
+/// The clock is the real one, so the margins are what make this a test
+/// rather than a race: `PAST` is the time the test lets go by and `STALL`
+/// the timeout it must have passed, and every "the clock restarted"
+/// assertion is a *generous* bound (`STALL`, not a few milliseconds) on
+/// time elapsed between two adjacent statements, plus the baseline moving
+/// backwards, which no amount of scheduling delay can fake.
+#[test]
+fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
+    /// Longer than any pause this test should see between two statements.
+    const STALL: Duration = Duration::from_millis(300);
+    /// Comfortably past it, so a slow sleep can only overshoot.
+    const PAST: Duration = Duration::from_millis(500);
+
+    let mut monitor =
+        AntiHaltingMonitor::new(AntiHaltingConfig::default().with_stall_timeout(STALL));
+    std::thread::sleep(PAST);
+
+    // Deliberation: model turns and reads change no counter, so the clock
+    // keeps running.
+    for _ in 0..3 {
+        monitor.record_api_call();
+    }
+    monitor.update_workspace_progress(0, 0, None);
+    let deliberating = monitor.time_since_meaningful_change();
+    assert!(
+        deliberating >= STALL,
+        "reading and thinking is not progress: {deliberating:?}"
+    );
+    assert!(monitor.check_stall_detection().is_some());
+
+    // A file written is.
+    monitor.update_workspace_progress(1, 0, None);
+    let after_a_write = monitor.time_since_meaningful_change();
+    assert!(
+        after_a_write < deliberating && after_a_write < STALL,
+        "a file written restarts the clock: {after_a_write:?} after {deliberating:?}"
+    );
+    assert!(monitor.check_stall_detection().is_none());
+
+    // And so is a new command, while running the same one again is not.
+    std::thread::sleep(PAST);
+    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    let after_a_command = monitor.time_since_meaningful_change();
+    assert!(
+        after_a_command < STALL,
+        "a command the agent had not run is progress: {after_a_command:?}"
+    );
+    std::thread::sleep(PAST);
+    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    let after_the_same_command = monitor.time_since_meaningful_change();
+    assert!(
+        after_the_same_command >= STALL,
+        "the same command again is the loop detector's business, not progress: \
+         {after_the_same_command:?}"
+    );
+}
+
+/// `[anti_halting.loop_detector]` and `[anti_halting.thinking_stall]` are
+/// honoured, key by key, and the keys the live monitor observes no signal
+/// for are reported rather than silently accepted.
+#[test]
+fn the_behavioural_tables_are_honoured_and_their_unobserved_keys_reported() {
+    let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+        "loop_detector": {
+            "enabled": true,
+            "window_size": 7,
+            "command_repeat_threshold": 4,
+            "file_read_repeat_threshold": 5,
+            "test_repeat_threshold": 6,
+            "min_diff_percent": 20.0,
+        },
+        "thinking_stall": {
+            "enabled": false,
+            "warning_timeout": "90s",
+            "stall_timeout": "3m",
+            "track_file_edits": false,
+            "track_tool_call_rate": false,
+        },
+    }))
+    .expect("the two tables parse");
+    let config = settings.to_monitor_config();
+    assert!(config.loop_detection);
+    assert_eq!(config.loop_threshold, 4);
+    assert!(!config.stall_detection);
+    assert_eq!(config.stall_timeout, Duration::from_secs(180));
+    assert_eq!(
+        config.behaviour.stall_warning_timeout,
+        Duration::from_secs(90)
+    );
+    assert!(!config.behaviour.track_file_edits);
+    assert!(!config.behaviour.track_tool_call_rate);
+
+    let loops = config.to_loop_detector_config();
+    assert_eq!(loops.history_depth, 7);
+    assert_eq!(loops.command_loop_threshold, 4);
+    assert_eq!(loops.read_loop_threshold, 5);
+    assert_eq!(loops.test_loop_threshold, 6);
+    assert!(
+        (loops.similarity_threshold - 0.8).abs() < 1e-9,
+        "20 % of allowed difference is a similarity floor of 0.8: {}",
+        loops.similarity_threshold
+    );
+
+    // The keys the spec defines that the live monitor observes no signal
+    // for say so, naming why; an unknown key is reported as unknown.
+    let notices = settings_notices(&serde_json::json!({
+        "thinking_stall": {
+            "track_status_updates": true,
+            "track_evidence_accumulation": true,
+            "min_tool_call_rate": 0.5,
+            "monitored_paths": ["src/**"],
+            "excluded_paths": ["target/**"],
+            "stall_timeout": "10m",
+        },
+        "loop_detector": { "min_diff_percent": 500.0, "nonsense": 1 },
+    }));
+    let keyed = |key: &str| {
+        notices
+            .iter()
+            .find(|notice| notice.key == key)
+            .map(|notice| notice.message.clone())
+            .unwrap_or_else(|| panic!("{key} is reported: {notices:#?}"))
+    };
+    assert!(keyed("thinking_stall.track_status_updates").contains("milestone file"));
+    assert!(keyed("thinking_stall.track_evidence_accumulation").contains("hang ladder"));
+    assert!(keyed("thinking_stall.min_tool_call_rate").contains("baseline"));
+    assert!(keyed("thinking_stall.monitored_paths").contains("scan of the workspace"));
+    assert!(keyed("thinking_stall.excluded_paths").contains("monitored_paths"));
+    assert!(keyed("loop_detector.min_diff_percent").contains("clamped"));
+    assert!(keyed("loop_detector.nonsense").contains("not an [anti_halting] key"));
+    assert!(
+        !notices.iter().any(|notice| notice.key == "thinking_stall.stall_timeout"),
+        "an honoured key is not reported: {notices:#?}"
+    );
+    // And neither table is still deferred to a later milestone.
+    for table in ["loop_detector", "thinking_stall"] {
+        assert!(
+            !notices.iter().any(|notice| notice.key == table),
+            "{table} is honoured, not deferred: {notices:#?}"
+        );
+    }
+}
+
 /// Test loop detection integration.
 #[test]
 fn test_loop_detection_integration() {
@@ -686,12 +1250,35 @@ fn test_every_monitor_event_is_classified_for_the_ladder() {
     assert_eq!(concluded.event_type(), "stall_concluded");
     assert_eq!(
         concluded.ladder_event(),
-        Some(LadderEvent::Concluded(conclusion))
+        Some(LadderEvent::Concluded(conclusion.clone()))
     );
     // And the conclusion round-trips through the SSE serialization.
     let json = serde_json::to_string(&concluded).expect("serialize");
     let back: AntiHaltingEvent = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(back.ladder_event(), concluded.ladder_event());
+
+    // A reminder (M11) restates the standing conclusion: its own ladder
+    // outcome, never a second conclusion.
+    let reminder = ah_hang_diag::StallReminder {
+        diagnosis: conclusion,
+        background_managed: false,
+        reminder: 1,
+        next_in: Duration::from_secs(120),
+    };
+    let reminded = AntiHaltingEvent::StallReminded {
+        reminder: reminder.clone(),
+        timestamp_secs: 0,
+    };
+    assert_eq!(reminded.event_type(), "stall_reminded");
+    assert_eq!(reminded.pid(), Some(1));
+    assert_eq!(
+        reminded.ladder_event(),
+        Some(LadderEvent::Reminded(reminder))
+    );
+    assert!(!reminded.ladder_event().is_some_and(|event| event.is_conclusion()));
+    let json = serde_json::to_string(&reminded).expect("serialize");
+    let back: AntiHaltingEvent = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(back.ladder_event(), reminded.ladder_event());
 }
 
 // ---------------------------------------------------------------------------
@@ -708,27 +1295,49 @@ const OUTPUT_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 
 /// The minimum confidence `specs/Agent-Anti-Halting.md` § "macOS: confidence
 /// by level" (and the fixture table for Linux) documents for each fixture's
-/// category.
-const STUCK_FIXTURES: &[(&str, FixtureStdinKind, ah_hang_diag::BlockedCategory, f32)] = &[
+/// category, and whether reaching that category needs the engine's L2
+/// kernel stacks.
+///
+/// The last field matters only on Linux, where `/proc/<pid>/stack` is
+/// readable only with `CAP_SYS_ADMIN`: a blocked fixture is still
+/// classified from `/proc/<pid>/syscall` and `wchan` at L0/L1, but a busy
+/// loop is in no syscall at all and only the stack-plus-CPU verdict names
+/// it, so on a host without that capability its category is `Unknown` and
+/// the bundle says why. See the gate in the test body.
+const STUCK_FIXTURES: &[(
+    &str,
+    FixtureStdinKind,
+    ah_hang_diag::BlockedCategory,
+    f32,
+    bool,
+)] = &[
     (
         "hang_stdin_block",
         FixtureStdinKind::Pty,
         ah_hang_diag::BlockedCategory::Interactive,
         0.9,
+        false,
     ),
     (
         "hang_deadlock",
         FixtureStdinKind::Null,
         ah_hang_diag::BlockedCategory::DeadlockOrContention,
         0.85,
+        false,
     ),
     (
         "hang_busyloop_cpu",
         FixtureStdinKind::Null,
         ah_hang_diag::BlockedCategory::BusyLoop,
         0.9,
+        true,
     ),
 ];
+
+/// The confidence a category carries when the level that would have
+/// confirmed it could not run: L0's own reading, unraised. See the gate in
+/// `test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process`.
+const L0_ONLY_CONFIDENCE: f32 = 0.5;
 
 /// `FixtureStdin` is not `const`-constructible from a table in another
 /// crate's terms; this mirrors it.
@@ -763,7 +1372,7 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
     use ah_hang_diag_fixtures::FixtureCommand;
 
     let mut log = TestLog::new("test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process");
-    for &(name, stdin, category, min_confidence) in STUCK_FIXTURES {
+    for &(name, stdin, category, min_confidence, needs_stacks) in STUCK_FIXTURES {
         log.line(format!("=== {name}"));
         let fixture = FixtureCommand::new(name)
             .arg(format!("--token={ARGV_TOKEN}"))
@@ -808,6 +1417,35 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
             .conclusion
             .clone()
             .unwrap_or_else(|| panic!("{name}: the engine's verdict was concluded: {log}"));
+        // The engine's L2 reads kernel stacks from `/proc/<pid>/task/*/stack`.
+        // The kernel creates those files for every process of this user and
+        // refuses the read without CAP_SYS_ADMIN, so on an ordinary Linux
+        // host `level2` reports itself unavailable and the category has to
+        // come from L0/L1's `/proc/<pid>/syscall` and `wchan` alone. Those
+        // still *name* every fixture's category here — what they cannot do
+        // is raise a busy loop (which is in no syscall at all, so only L0's
+        // CPU reading sees it) to the confidence the stacks would.
+        //
+        // Key the expectation to the SAME predicate the engine keys its
+        // behaviour to, so this asserts something true on a capable host and
+        // on a restricted one alike, without either guessing at the runner's
+        // capability or dropping the assertion — the category is required
+        // either way, and where the capability is missing the bundle must
+        // also *say* L2 was unavailable.
+        #[cfg(target_os = "linux")]
+        let stacks_readable = ah_hang_diag::stack::linux::LinuxStackSampler::with_defaults()
+            .can_sample(std::process::id());
+        #[cfg(not(target_os = "linux"))]
+        let stacks_readable = true;
+        let min_confidence = if stacks_readable || !needs_stacks {
+            min_confidence
+        } else {
+            log.line(format!(
+                "{name}: /proc/<pid>/stack is unreadable here (no CAP_SYS_ADMIN), so L2 is \
+                 degraded and this fixture's category carries only L0's confidence"
+            ));
+            L0_ONLY_CONFIDENCE
+        };
         assert_eq!(conclusion.category, category, "{name}: {log}");
 
         // The engine ran level by level, and only the conclusion is one.
@@ -866,6 +1504,28 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
                 .any(|level| level.level == DiagnosticLevel::L0 && level.outcome == "completed"),
             "{name}: {log}"
         );
+        // Where the host cannot read kernel stacks, the bundle has to say
+        // so: an `Unknown` with no recorded reason is a broken L2, not a
+        // restricted host, and this is what tells the two apart.
+        // Only for a fixture the ladder had to climb to L2 for: the others
+        // stop early at L0/L1 with a confident, correct category, which is
+        // the engine working as designed.
+        if !stacks_readable && needs_stacks {
+            assert!(
+                bundle.levels.iter().any(|level| level.level == DiagnosticLevel::L2),
+                "{name}: L2 is recorded in the bundle: {:?} {log}",
+                bundle.levels
+            );
+            assert!(
+                bundle.degraded
+                    && bundle
+                        .degradation_reasons
+                        .iter()
+                        .any(|note| note.contains("L2 unavailable")),
+                "{name}: the bundle records why L2 could not sample: {:?} {log}",
+                bundle.degradation_reasons
+            );
+        }
         assert!(
             bundle.process_tree.iter().any(|process| process.pid == fixture.pid()),
             "{name}: the process tree was captured: {log}"
@@ -1102,4 +1762,843 @@ fn test_store_artifacts_disabled_concludes_without_a_bundle() {
         .expect("conclude");
     assert!(conclusion.bundle_path.is_none());
     assert!(walk_files(evidence.path()).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// `[anti_halting.process_timeouts]`: the delivery of each conclusion and the
+// exponential-backoff reminders (Agent Notification Channel M11)
+// ---------------------------------------------------------------------------
+
+const PT_ORG: &str = "org-m11";
+const PT_SESSION: &str = "ses_m11";
+
+/// A real, migrated session queue armed the way a process running the monitor
+/// arms it (class 1 only), with the production class-1 consumer publishing
+/// into it.
+struct SessionQueue {
+    queue: ah_notification_routing::AgentEventQueue,
+    channel: ah_notification_routing::AntiHaltingChannel,
+    _store: ah_notification_routing::NotificationStore,
+    _dir: tempfile::TempDir,
+}
+
+async fn session_queue() -> SessionQueue {
+    use ah_notification_routing::{
+        AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+        NotificationStore, register_anti_halting_producer,
+    };
+    let dir = tempfile::tempdir().expect("queue dir");
+    let store = NotificationStore::open_at_url(&format!(
+        "sqlite:{}",
+        dir.path().join("queue.sqlite").display()
+    ))
+    .await
+    .expect("open and migrate the session queue");
+    let mut allowlist = AdmissionAllowlist::new();
+    register_anti_halting_producer(&mut allowlist);
+    let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+    let channel = AntiHaltingChannel::new(
+        AgentSessionProgress::new(queue.clone(), "executor:m11"),
+        PT_ORG,
+        PT_SESSION,
+        PT_SESSION,
+    );
+    SessionQueue {
+        queue,
+        channel,
+        _store: store,
+        _dir: dir,
+    }
+}
+
+/// Hand every ladder event forwarded so far to the production consumer, the
+/// way `AntiHaltingChannel::run` does, and return what it did with each.
+async fn publish_pending(
+    channel: &ah_notification_routing::AntiHaltingChannel,
+    ladder: &mut tokio::sync::mpsc::UnboundedReceiver<ah_hang_diag::LadderEvent>,
+) -> Vec<ah_notification_routing::LadderOutcome> {
+    let mut outcomes = Vec::new();
+    while let Ok(event) = ladder.try_recv() {
+        outcomes.push(channel.observe(&event).await.expect("observe a ladder event"));
+    }
+    outcomes
+}
+
+/// A reader of the session's queue that keeps its position across reads —
+/// what `ah agent monitor` does with `read_from` and its cursor.
+#[derive(Default)]
+struct LiveReader {
+    cursor: ah_notification_routing::EventId,
+}
+
+impl LiveReader {
+    async fn read(
+        &mut self,
+        queue: &ah_notification_routing::AgentEventQueue,
+    ) -> Vec<ah_notification_routing::NotificationEvent> {
+        let events = queue
+            .read_from(PT_ORG, PT_SESSION, self.cursor)
+            .await
+            .expect("read the session's queue");
+        if let Some(last) = events.last() {
+            self.cursor = last.id;
+        }
+        events
+    }
+}
+
+/// A diagnostic engine whose backend scripts `pid` as blocked on `category`
+/// at L1 (confident enough to stop the ladder there), instantly.
+fn scripted_engine(
+    pid: u32,
+    category: ah_hang_diag::BlockedCategory,
+) -> Arc<ah_hang_diag::HangDiagnosticEngine> {
+    use ah_hang_diag::engine::LevelFindings;
+    use ah_hang_diag::{
+        Classification, DiagnosticLevel, EngineConfig, HangDiagnosticEngine, MockBackend,
+    };
+    let backend = MockBackend::new().with_process(pid, 1, "npm").with_level(
+        pid,
+        DiagnosticLevel::L1,
+        LevelFindings::classified(Classification::new(category, 0.95)),
+        Duration::ZERO,
+    );
+    Arc::new(HangDiagnosticEngine::new(
+        Arc::new(backend),
+        EngineConfig::default(),
+    ))
+}
+
+/// A monitor of `pid` on a scripted engine, whose ladder events go through the
+/// production forwarder, concluding at the first check past a 5 ms deadline.
+fn process_timeout_monitor(
+    pid: u32,
+    process_timeouts: ProcessTimeouts,
+    evidence: &std::path::Path,
+) -> (
+    AntiHaltingMonitor,
+    tokio::sync::mpsc::UnboundedReceiver<ah_hang_diag::LadderEvent>,
+) {
+    process_timeout_monitor_with_deadline(pid, process_timeouts, evidence, Duration::from_millis(5))
+}
+
+/// [`process_timeout_monitor`] whose ladder's deadline (`base_timeout`) is
+/// `deadline`.
+fn process_timeout_monitor_with_deadline(
+    pid: u32,
+    process_timeouts: ProcessTimeouts,
+    evidence: &std::path::Path,
+    deadline: Duration,
+) -> (
+    AntiHaltingMonitor,
+    tokio::sync::mpsc::UnboundedReceiver<ah_hang_diag::LadderEvent>,
+) {
+    let (forwarder, ladder) = LadderEventForwarder::channel();
+    let mut monitor = AntiHaltingMonitor::with_engine(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(deadline)
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(evidence)
+            .with_process_timeouts(process_timeouts),
+        scripted_engine(pid, ah_hang_diag::BlockedCategory::Interactive),
+    );
+    monitor.set_event_emitter(Arc::new(forwarder));
+    (monitor, ladder)
+}
+
+/// Check until a check returns a reminder (the first due check starts the
+/// re-diagnosis on the engine's thread; a later one finds it finished).
+fn check_until_reminded(
+    monitor: &mut AntiHaltingMonitor,
+    within: Duration,
+) -> Option<ah_hang_diag::StallReminder> {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if let Some(reminder) = monitor
+            .check_hang_conditions()
+            .expect("check")
+            .and_then(|result| result.reminder)
+        {
+            return Some(reminder);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+/// Phase 1 of `test_process_timeouts_mode_selects_monitor_vs_auto_background`
+/// (M11): the delivery `[anti_halting.process_timeouts]` resolves for each
+/// command, recorded on its conclusion, and the `monitor` path publishing a
+/// class-1 event. The in-band (`auto_background`) takeover itself — synthetic
+/// exit code 130 and `[AH-ANTI-HALT]` in the tool result — needs the M11
+/// phase-2b detachment transport.
+///
+/// The resolution matrix: explicit `monitor` and `auto_background`; `auto`
+/// against the capability record's answer for a **foreground** command —
+/// Claude Code verified (its `Monitor` output waits for a foreground tool
+/// call) → `auto_background`, a record whose agent acts during a foreground
+/// command → `monitor`, an unverified version or an unknown agent →
+/// `auto_background`; and a command launched in the background → `monitor`
+/// whatever the mode, since no tool call waits on it.
+#[tokio::test]
+async fn test_process_timeouts_resolve_the_delivery_and_monitor_publishes() {
+    use ah_hang_diag::{LadderEvent, StallDelivery};
+    use ah_notification_routing::{LadderOutcome, NO_EVENT_SEEN, STALL_CONCLUDED};
+
+    let mut log = TestLog::new("process_timeouts_resolve_the_delivery");
+    let claude_code_verified = ForegroundDeliveryCapability {
+        acts_during_foreground_command: false,
+        basis: "claude_code 2.1.272: its Monitor output waits until a foreground tool call returns"
+            .into(),
+    };
+    let acts_during_foreground = ForegroundDeliveryCapability {
+        acts_during_foreground_command: true,
+        basis: "a verified stream tool whose output reaches the agent during a foreground command"
+            .into(),
+    };
+    let unverified_version = ForegroundDeliveryCapability {
+        acts_during_foreground_command: false,
+        basis: "claude_code reported version 2.1.139, outside its verified 2.1.140..=2.1.300"
+            .into(),
+    };
+    let unknown_agent =
+        ForegroundDeliveryCapability::unknown_agent("the recorded agent is unknown");
+    let foreground = CommandLaunch::Foreground;
+    let background = CommandLaunch::Background {
+        evidence: "the agent reported its output file: /tmp/claude/tasks/b1.output".into(),
+    };
+    let policy = |mode: ProcessTimeoutMode| {
+        ProcessTimeoutSettings {
+            mode,
+            ..ProcessTimeoutSettings::default()
+        }
+        .validated()
+        .0
+    };
+    use ProcessTimeoutMode::{Auto, AutoBackground, Monitor};
+    let in_band = (AutoBackground, StallDelivery::InBand);
+    let on_queue = (Monitor, StallDelivery::Monitor);
+    let cases: [(
+        ProcessTimeoutMode,
+        &CommandLaunch,
+        &ForegroundDeliveryCapability,
+        _,
+    ); 14] = [
+        // Explicit modes.
+        (Monitor, &foreground, &claude_code_verified, on_queue),
+        (Monitor, &background, &claude_code_verified, on_queue),
+        (AutoBackground, &foreground, &claude_code_verified, in_band),
+        (
+            AutoBackground,
+            &foreground,
+            &acts_during_foreground,
+            in_band,
+        ),
+        // `auto` against the capability record, foreground.
+        (Auto, &foreground, &claude_code_verified, in_band),
+        (Auto, &foreground, &acts_during_foreground, on_queue),
+        (Auto, &foreground, &unverified_version, in_band),
+        (Auto, &foreground, &unknown_agent, in_band),
+        // Background-launched: always the queue.
+        (Auto, &background, &claude_code_verified, on_queue),
+        (Auto, &background, &unverified_version, on_queue),
+        (Auto, &background, &unknown_agent, on_queue),
+        (Auto, &background, &acts_during_foreground, on_queue),
+        (AutoBackground, &background, &claude_code_verified, on_queue),
+        (AutoBackground, &background, &unknown_agent, on_queue),
+    ];
+    for (mode, launch, capability, (expected_mode, expected_delivery)) in cases {
+        let resolved = policy(mode).resolve(launch, capability);
+        log.line(format!(
+            "{mode} × {launch:?} × {}: {resolved:?}",
+            capability.basis
+        ));
+        assert_eq!(
+            (resolved.mode, resolved.delivery),
+            (expected_mode, expected_delivery),
+            "mode = {mode}, {launch:?}, {}: {log}",
+            capability.basis
+        );
+        assert!(!resolved.reason.is_empty());
+        if matches!(mode, Auto) && matches!(launch, CommandLaunch::Foreground) {
+            assert!(
+                resolved.reason.contains(&capability.basis),
+                "an `auto` decision names the capability it rests on: {}",
+                resolved.reason
+            );
+        }
+    }
+
+    // The resolved delivery is what the conclusion records, and the `monitor`
+    // path reaches the queue as a class-1 event through the production
+    // consumer while the in-band one adds nothing to it.
+    let queue = session_queue().await;
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    for (pid, capability, expected) in [
+        (4_100_201, &acts_during_foreground, StallDelivery::Monitor),
+        (4_100_202, &claude_code_verified, StallDelivery::InBand),
+    ] {
+        let resolved = policy(Auto).resolve(&foreground, capability);
+        let (mut monitor, mut ladder) = process_timeout_monitor(pid, policy(Auto), evidence.path());
+        monitor.set_stall_delivery(resolved.delivery);
+        monitor.start_command(pid, "npm init").expect("start");
+        std::thread::sleep(Duration::from_millis(20));
+        let conclusion = check_until_decided(&mut monitor, Duration::from_secs(10))
+            .last()
+            .and_then(|result| result.conclusion.clone())
+            .unwrap_or_else(|| panic!("pid {pid} is concluded: {log}"));
+        assert_eq!(
+            conclusion.delivery, expected,
+            "pid {pid}: the conclusion records the delivery resolved for its command: {log}"
+        );
+        let mut forwarded = Vec::new();
+        while let Ok(event) = ladder.try_recv() {
+            forwarded.push(event);
+        }
+        let concluded = forwarded
+            .iter()
+            .find_map(|event| match event {
+                LadderEvent::Concluded(conclusion) => Some(conclusion.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the conclusion is forwarded: {forwarded:?}"));
+        assert_eq!(concluded.delivery, expected, "{log}");
+        let outcome = queue
+            .channel
+            .observe(&LadderEvent::Concluded(concluded))
+            .await
+            .expect("observe");
+        log.line(format!("pid {pid}: {outcome:?}"));
+        match expected {
+            StallDelivery::Monitor => assert!(
+                matches!(&outcome, LadderOutcome::Published(event)
+                    if event.kind.as_str() == STALL_CONCLUDED
+                        && event.summary.contains(&format!("pid {pid}"))),
+                "{outcome:?} {log}"
+            ),
+            StallDelivery::InBand => {
+                assert_eq!(outcome, LadderOutcome::DeliveredInBand, "{log}")
+            }
+        }
+    }
+    let events = queue.queue.read_from(PT_ORG, PT_SESSION, NO_EVENT_SEEN).await.expect("read");
+    log.line(format!("queue: {events:#?}"));
+    assert_eq!(
+        events.len(),
+        1,
+        "only the `monitor` conclusion is on the queue: {log}"
+    );
+    assert!(events[0].summary.contains("pid 4100201"), "{log}");
+    assert_eq!(events[0].trust, ah_notification_routing::Trust::Substrate);
+}
+
+/// `monitor` delivery's exponential backoff, on fake time: while a concluded
+/// command stays alive, reminders follow the conclusion after 60 s, 2 m, 4 m,
+/// 8 m, 16 m and then every 30 m (`min(initial_timeout ×
+/// backoff_multiplier^k, max_notification_interval)`, the spec's defaults) —
+/// none a second early. Each is a fresh re-diagnosis appended as one
+/// `process.timeout` line that **replaces** the standing entry (`supersedes`
+/// the conclusion, then each previous reminder) with the updated elapsed
+/// time. A live reader (`ah agent monitor`'s cursor) gets each reminder once;
+/// a late reader — streaming from the start, or draining as a hook does —
+/// gets only the latest standing entry. When the command is killed, that
+/// entry is retracted.
+#[tokio::test]
+async fn test_process_timeout_monitor_emits_exponential_backoff_notifications() {
+    use ah_hang_diag::StallDelivery;
+    use ah_notification_routing::{
+        LadderOutcome, NO_EVENT_SEEN, PROCESS_TIMEOUT, RETRACTION_SOURCE, ReminderPublished,
+        STALL_CONCLUDED,
+    };
+
+    const PID: u32 = 4_100_111;
+    let mut log = TestLog::new("process_timeout_monitor_backoff");
+    let queue = session_queue().await;
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let clock = ManualClock::new();
+    let (mut monitor, mut ladder) = process_timeout_monitor(
+        PID,
+        ProcessTimeoutSettings {
+            mode: ProcessTimeoutMode::Monitor,
+            ..ProcessTimeoutSettings::default()
+        }
+        .validated()
+        .0,
+        evidence.path(),
+    );
+    monitor.set_clock(Arc::new(clock.clone()));
+    monitor.set_stall_delivery(StallDelivery::Monitor);
+    monitor.start_command(PID, "npm init").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+
+    let conclusion = check_until_decided(&mut monitor, Duration::from_secs(10))
+        .last()
+        .and_then(|result| result.conclusion.clone())
+        .unwrap_or_else(|| panic!("the command is concluded: {log}"));
+    publish_pending(&queue.channel, &mut ladder).await;
+    let mut live = LiveReader::default();
+    let first = live.read(&queue.queue).await;
+    log.line(format!("conclusion line: {first:#?}"));
+    assert_eq!(first.len(), 1, "{log}");
+    assert_eq!(first[0].kind.as_str(), STALL_CONCLUDED, "{log}");
+    let mut standing = first[0].id;
+    let mut previous_bundle = conclusion.bundle_path.clone();
+
+    let minutes = |m: u64| Duration::from_secs(60 * m);
+    let intervals = [
+        minutes(1),
+        minutes(2),
+        minutes(4),
+        minutes(8),
+        minutes(16),
+        minutes(30),
+        minutes(30),
+    ];
+    let mut since_conclusion = Duration::ZERO;
+    for (k, interval) in intervals.iter().enumerate() {
+        let number = u32::try_from(k + 1).expect("small");
+        // A second before it is due: nothing is sent, nothing is started.
+        clock.advance(*interval - Duration::from_secs(1));
+        let early = monitor.check_hang_conditions().expect("check");
+        assert!(
+            early.as_ref().is_some_and(|result| result.reminder.is_none()),
+            "reminder {number} is not sent before it is due: {early:?} {log}"
+        );
+        assert!(!monitor.diagnosis_in_flight(), "{log}");
+        assert!(
+            publish_pending(&queue.channel, &mut ladder).await.is_empty(),
+            "{log}"
+        );
+        assert!(live.read(&queue.queue).await.is_empty(), "{log}");
+
+        // Due: a fresh diagnosis, one reminder.
+        clock.advance(Duration::from_secs(1));
+        since_conclusion += *interval;
+        let reminder = check_until_reminded(&mut monitor, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("reminder {number} is sent when due: {log}"));
+        log.line(format!("reminder {number}: {reminder:#?}"));
+        assert_eq!(reminder.reminder, number, "{log}");
+        assert_eq!(
+            reminder.next_in,
+            intervals.get(k + 1).copied().unwrap_or(minutes(30)),
+            "the next interval: {log}"
+        );
+        assert_eq!(
+            reminder.diagnosis.stalled_for,
+            conclusion.stalled_for + since_conclusion,
+            "the reminder states the updated elapsed time: {log}"
+        );
+        assert_eq!(reminder.diagnosis.subject, conclusion.subject, "{log}");
+        assert_eq!(reminder.diagnosis.delivery, StallDelivery::Monitor);
+        assert!(
+            reminder.diagnosis.bundle_path.is_some()
+                && reminder.diagnosis.bundle_path != previous_bundle
+                && reminder.diagnosis.diagnosis_id != conclusion.diagnosis_id,
+            "each reminder rests on a fresh, persisted diagnosis: {log}"
+        );
+        previous_bundle = reminder.diagnosis.bundle_path.clone();
+
+        // The re-diagnosis's levels are escalation steps (published as
+        // nothing); the reminder is the one outcome that publishes.
+        let outcomes: Vec<LadderOutcome> = publish_pending(&queue.channel, &mut ladder)
+            .await
+            .into_iter()
+            .filter(|outcome| *outcome != LadderOutcome::Escalation)
+            .collect();
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [LadderOutcome::Reminded(ReminderPublished::Replaced(replaced))]
+                    if replaced.replaced.id == standing
+            ),
+            "the reminder replaces the standing entry {standing}: {outcomes:?} {log}"
+        );
+        let lines = live.read(&queue.queue).await;
+        log.line(format!("live reader after reminder {number}: {lines:#?}"));
+        assert_eq!(
+            lines.len(),
+            1,
+            "one line per reminder for a live reader: {log}"
+        );
+        let line = &lines[0];
+        assert_eq!(line.kind.as_str(), PROCESS_TIMEOUT, "{log}");
+        assert_eq!(
+            line.supersedes,
+            Some(standing),
+            "it withdraws the entry it replaces: {log}"
+        );
+        assert!(!line.retracted, "{log}");
+        assert!(
+            line.summary.contains(&format!("reminder {number},"))
+                && line.summary.contains(&format!("pid {PID}")),
+            "{}: {log}",
+            line.summary
+        );
+        let bundle = reminder.diagnosis.bundle_path.as_ref().expect("persisted");
+        assert_eq!(
+            line.follow_up.as_deref(),
+            Some(format!("ah agent evidence show {}", bundle.display()).as_str()),
+            "{log}"
+        );
+        standing = line.id;
+    }
+
+    // A reader attaching now is handed only the latest standing entry — by
+    // `ah agent monitor` from the start, and by a hook's first drain alike.
+    let late = queue.queue.read_from(PT_ORG, PT_SESSION, NO_EVENT_SEEN).await.expect("read");
+    log.line(format!("late reader: {late:#?}"));
+    assert_eq!(
+        late.len(),
+        1,
+        "a late reader sees only the latest entry: {log}"
+    );
+    assert_eq!(late[0].id, standing, "{log}");
+    assert_eq!(late[0].kind.as_str(), PROCESS_TIMEOUT, "{log}");
+    assert!(!late[0].retracted, "{log}");
+    let drained = queue
+        .queue
+        .drain_for_reader(PT_ORG, PT_SESSION, "late-hook", 100)
+        .await
+        .expect("drain");
+    assert_eq!(drained.events, late, "{log}");
+    assert_eq!(drained.remaining, 0, "{log}");
+
+    // The process is killed: its end retracts the standing reminder, and no
+    // reminder follows.
+    monitor.stop_command(None).expect("stop");
+    let outcomes = publish_pending(&queue.channel, &mut ladder).await;
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [LadderOutcome::Retracted(retraction)] if retraction.superseded.id == standing
+        ),
+        "{outcomes:?} {log}"
+    );
+    let lines = live.read(&queue.queue).await;
+    log.line(format!("live reader after the kill: {lines:#?}"));
+    assert_eq!(lines.len(), 1, "{log}");
+    assert_eq!(lines[0].supersedes, Some(standing), "{log}");
+    assert_eq!(lines[0].source, RETRACTION_SOURCE, "{log}");
+    let after = queue.queue.read_from(PT_ORG, PT_SESSION, NO_EVENT_SEEN).await.expect("read");
+    assert_eq!(
+        after.len(),
+        2,
+        "the withdrawn entry and its retraction: {after:#?} {log}"
+    );
+    assert!(after[0].retracted && after[0].id == standing, "{log}");
+    assert_eq!(after[1].supersedes, Some(standing), "{log}");
+    clock.advance(minutes(60));
+    assert!(
+        monitor.check_hang_conditions().is_err(),
+        "nothing is monitored any more"
+    );
+    assert!(
+        publish_pending(&queue.channel, &mut ladder).await.is_empty(),
+        "{log}"
+    );
+}
+
+/// `[anti_halting.process_timeouts] initial_timeout` paces the reminders, never
+/// the conclusion (`specs/Agent-Anti-Halting.md` § "Process Timeout Delivery
+/// and Periodic Backoff"): with a 1 ms `initial_timeout` and the ladder's
+/// deadline (`base_timeout`) ten minutes away, nothing is concluded or
+/// reminded however far the reminder clock moves; with a 5 ms deadline and an
+/// hour's `initial_timeout`, the stall is concluded at the deadline and its
+/// first reminder is due an hour after the conclusion.
+#[test]
+fn test_initial_timeout_paces_reminders_not_the_conclusion() {
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let policy = |initial: &str| {
+        let mut settings = ProcessTimeoutSettings::default();
+        settings.apply_override("initial_timeout", initial).expect("a duration");
+        settings.validated().0
+    };
+
+    // A short reminder interval does not bring the conclusion forward.
+    const EARLY: u32 = 4_100_301;
+    let clock = ManualClock::new();
+    let (mut far, mut ladder) = process_timeout_monitor_with_deadline(
+        EARLY,
+        policy("1ms"),
+        evidence.path(),
+        Duration::from_secs(600),
+    );
+    far.set_clock(Arc::new(clock.clone()));
+    far.start_command(EARLY, "npm init").expect("start");
+    // Real time past the 1 ms interval too: the deadline is the ladder's.
+    std::thread::sleep(Duration::from_millis(20));
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(3600));
+        assert!(
+            far.check_hang_conditions().expect("check").is_none(),
+            "nothing happens before the ladder's deadline"
+        );
+    }
+    assert!(far.concluded().is_none());
+    assert_eq!(far.reminders_sent(), None);
+    assert!(drain_ladder(&mut ladder).is_empty());
+
+    // A long reminder interval does not delay it either.
+    const LATE: u32 = 4_100_302;
+    let clock = ManualClock::new();
+    let (mut monitor, _ladder) = process_timeout_monitor(LATE, policy("1h"), evidence.path());
+    monitor.set_clock(Arc::new(clock.clone()));
+    monitor.start_command(LATE, "npm init").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+    let concluded_at = clock.now();
+    let conclusion = check_until_decided(&mut monitor, Duration::from_secs(10))
+        .last()
+        .and_then(|result| result.conclusion.clone());
+    assert!(
+        conclusion.is_some(),
+        "the stall is concluded at the 5 ms deadline"
+    );
+    assert_eq!(
+        monitor.next_reminder_due(),
+        Some(concluded_at + Duration::from_secs(3600)),
+        "the first reminder is due initial_timeout after the conclusion"
+    );
+}
+
+/// Agent Notification Channel M11 phase 2a — the parts of `auto_background`
+/// that exist before the detachment transport (phase 2b).
+///
+/// Beside phase 1's resolution matrix
+/// ([`test_process_timeouts_resolve_the_delivery_and_monitor_publishes`]): a
+/// command resolved to `monitor` publishes one class-1 `stall.concluded` to the
+/// queue and takes nothing over, while for a command resolved to
+/// `auto_background` the `[AH-ANTI-HALT]` block a transport would return as its
+/// tool output is rendered (synthetic exit code 130, the interaction commands)
+/// and a real process tree handed to the
+/// [`ah_background_proc::BackgroundProcessManager`] is contained and reaped at
+/// session end.
+///
+/// This is **not** the milestone's
+/// `test_process_timeouts_mode_selects_monitor_vs_auto_background`: nothing
+/// here detaches a command from a parent waiting on it, because no transport
+/// can yet (`ah_agents`' `CommandTakeover` seam has no implementation until
+/// phase 2b). That test, which must show a real command's waiting parent
+/// released with exit 130 and the block while the tree keeps running, is
+/// written with the transport.
+///
+/// Unix-only: process-tree containment (and `ah-test-process-tree`) exist only
+/// there.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_auto_background_block_and_containment_without_a_transport() {
+    use ah_background_proc::{AntiHaltBlock, BackgroundProcessManager, SYNTHETIC_EXIT_CODE};
+    use ah_hang_diag::{LadderEvent, StallDelivery};
+    use ah_notification_routing::{LadderOutcome, NO_EVENT_SEEN, STALL_CONCLUDED};
+    use ah_test_process_tree::ProcessTree;
+
+    let mut log = TestLog::new("auto_background_block_and_containment_without_a_transport");
+
+    // --- The selection matrix: monitor vs auto_background. ---
+    let claude_code_verified = ForegroundDeliveryCapability {
+        acts_during_foreground_command: false,
+        basis: "claude_code 2.1.272: its Monitor output waits for a foreground tool call".into(),
+    };
+    let acts_during_foreground = ForegroundDeliveryCapability {
+        acts_during_foreground_command: true,
+        basis: "a verified stream tool that reaches the agent during a foreground command".into(),
+    };
+    let foreground = CommandLaunch::Foreground;
+    let background = CommandLaunch::Background {
+        evidence: "the agent reported it left running".into(),
+    };
+    use ProcessTimeoutMode::{Auto, AutoBackground, Monitor};
+    let policy = |mode: ProcessTimeoutMode| {
+        ProcessTimeoutSettings {
+            mode,
+            ..ProcessTimeoutSettings::default()
+        }
+        .validated()
+        .0
+    };
+    let cases: [(
+        ProcessTimeoutMode,
+        &CommandLaunch,
+        &ForegroundDeliveryCapability,
+        StallDelivery,
+    ); 6] = [
+        (
+            Monitor,
+            &foreground,
+            &claude_code_verified,
+            StallDelivery::Monitor,
+        ),
+        (
+            AutoBackground,
+            &foreground,
+            &claude_code_verified,
+            StallDelivery::InBand,
+        ),
+        (
+            Auto,
+            &foreground,
+            &claude_code_verified,
+            StallDelivery::InBand,
+        ),
+        (
+            Auto,
+            &foreground,
+            &acts_during_foreground,
+            StallDelivery::Monitor,
+        ),
+        (
+            AutoBackground,
+            &background,
+            &claude_code_verified,
+            StallDelivery::Monitor,
+        ),
+        (
+            Auto,
+            &background,
+            &claude_code_verified,
+            StallDelivery::Monitor,
+        ),
+    ];
+    for (mode, launch, capability, expected) in cases {
+        let resolved = policy(mode).resolve(launch, capability);
+        log.line(format!("{mode} × {launch:?}: {resolved:?}"));
+        assert_eq!(
+            resolved.delivery, expected,
+            "mode {mode}, {launch:?}: {log}"
+        );
+    }
+
+    // --- The `monitor` half: one class-1 conclusion on a real queue, no takeover. ---
+    let queue = session_queue().await;
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let monitor_pid = 4_200_001;
+    let (mut monitor, mut ladder) =
+        process_timeout_monitor(monitor_pid, policy(Monitor), evidence.path());
+    monitor.set_stall_delivery(StallDelivery::Monitor);
+    monitor.start_command(monitor_pid, "pytest -x").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+    let monitor_conclusion = check_until_decided(&mut monitor, Duration::from_secs(10))
+        .last()
+        .and_then(|result| result.conclusion.clone())
+        .unwrap_or_else(|| panic!("the monitor command is concluded: {log}"));
+    assert_eq!(monitor_conclusion.delivery, StallDelivery::Monitor, "{log}");
+    let mut forwarded = Vec::new();
+    while let Ok(event) = ladder.try_recv() {
+        forwarded.push(event);
+    }
+    let concluded = forwarded
+        .iter()
+        .find_map(|event| match event {
+            LadderEvent::Concluded(conclusion) => Some(conclusion.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the conclusion is forwarded: {forwarded:?}"));
+    let outcome = queue
+        .channel
+        .observe(&LadderEvent::Concluded(concluded))
+        .await
+        .expect("observe");
+    assert!(
+        matches!(&outcome, LadderOutcome::Published(event)
+            if event.kind.as_str() == STALL_CONCLUDED),
+        "the monitor conclusion publishes to the queue: {outcome:?} {log}"
+    );
+
+    // --- The `auto_background` half: the [AH-ANTI-HALT] block (synthetic ---
+    // exit 130) and a real tree handed to the manager, contained and reaped. ---
+    let auto_resolved = policy(Auto).resolve(&foreground, &claude_code_verified);
+    assert_eq!(auto_resolved.delivery, StallDelivery::InBand, "{log}");
+    assert_eq!(auto_resolved.mode, AutoBackground, "{log}");
+
+    let mut tree = ProcessTree::new("mode_selects_auto_background");
+    let child = tree
+        .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
+        .expect("spawn a real foreground command");
+    let pid = child.id();
+
+    // The tool output a phase-2b transport returns to the agent.
+    let block = AntiHaltBlock {
+        command: "sh -c 'sleep 100000'".to_string(),
+        command_id: format!("cmd-{pid}"),
+        pid,
+        classification: "interactive".to_string(),
+        confidence: Some(0.95),
+        last_output: vec!["(waiting)".to_string()],
+        auto_terminate_in: Duration::from_secs(5 * 60),
+        alternatives: vec!["Run non-interactively: add --yes".to_string()],
+        show_alternatives: true,
+    };
+    let rendered = block.render();
+    log.line(&rendered);
+    assert_eq!(
+        SYNTHETIC_EXIT_CODE, 130,
+        "the synthetic exit code is 130: {log}"
+    );
+    assert!(rendered.starts_with("[AH-ANTI-HALT]"), "{log}");
+    assert!(
+        rendered.contains("Exit code: 130 (synthetic - process backgrounded)"),
+        "{log}"
+    );
+    assert!(rendered.contains(&format!("PID: {pid}")), "{log}");
+    assert!(
+        rendered.contains("CLASSIFICATION: interactive (confidence: 95%)"),
+        "{log}"
+    );
+    assert!(
+        rendered.contains(&format!("ah agent pty-snapshot cmd-{pid}")),
+        "{log}"
+    );
+    assert!(
+        rendered.contains(&format!("ah agent send-keys cmd-{pid}")),
+        "{log}"
+    );
+    assert!(
+        rendered.contains(&format!("ah agent kill cmd-{pid}")),
+        "{log}"
+    );
+
+    // Handed to the manager (as a transport's surviving tree would be), the
+    // real process keeps running, contained by it.
+    let mut manager = BackgroundProcessManager::default();
+    let id = manager
+        .take_over(pid, block.command.clone(), None)
+        .expect("take the hung tree over");
+    assert_eq!(manager.taken_over_count(), 1, "the tree is managed: {log}");
+    assert!(manager.is_taken_over(id), "{log}");
+
+    // Session end terminates the taken-over tree.
+    let survivors = manager.terminate_all();
+    assert!(
+        survivors.is_empty(),
+        "session end terminates it: {survivors:?} {log}"
+    );
+    let gone = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    let s = s.trim();
+                    !(s.is_empty() || s.starts_with('Z'))
+                })
+                .unwrap_or(false);
+            if !alive || Instant::now() >= deadline {
+                break !alive;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    assert!(
+        gone,
+        "the taken-over process must be killed at session end: {log}"
+    );
+
+    // Nothing but the monitor conclusion ever reached the queue.
+    let events = queue.queue.read_from(PT_ORG, PT_SESSION, NO_EVENT_SEEN).await.expect("read");
+    assert_eq!(
+        events.len(),
+        1,
+        "only the monitor conclusion is on the queue: {events:#?} {log}"
+    );
 }

@@ -168,6 +168,29 @@ the resumable campaign state _and_ the honest dashboard `ah spec status` renders
 (the standard milestone index/status table). These signals — not "the reviewer
 had less to say" — define progress.
 
+#### Round artifacts and the decision record
+
+Each review round keeps its own artifacts beside the ledger: the raw reviewer
+answers under `reviews/<bundle>/round-<n>/` and the round's findings document at
+`findings/<bundle>.round-<n>.findings.org`. Nothing a later round writes
+replaces them. The primed evaluator records its verdict (`accept` / `reject` /
+`defer`) and a one-line rationale on every finding of the round, rejected ones
+included, in that document. It is the campaign's decision record: the next
+round's judgment of whether a finding repeats one already rejected, and the
+operator's audit of the campaign, both read it.
+
+A reviewer answer shorter than a review with its mandatory sections can be (400
+characters) is not a verdict. Chat automation has returned exit-0 answers that
+were a citation chip or a single code span; sent on to triage, such an answer
+reads as "nothing to report". The review sub-tool re-asks once, then records the
+reviewer as unreadable: it is omitted from `:reviewers:` and the round can not
+certify anything through it.
+
+A bundle selector that names a bundle while no bundle configuration is visible is
+refused rather than resolved to the whole project directory, and a bundle whose
+`include` or `primer` pattern matches no file is refused rather than packed
+without that document.
+
 #### The round record (normative)
 
 Every round is one `**** Round <n>` entry whose properties are defined below.

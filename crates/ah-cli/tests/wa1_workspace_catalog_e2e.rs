@@ -1595,19 +1595,19 @@ async fn e2e_wa1_db_workspace_scope_reaches_sessions() {
     };
     let explain_a = explain(
         &fixture_a.root,
-        "extras.wa1-probe-a.enabled",
+        "extensions.wa1-probe-a.enabled",
         &user_named,
         &mut log,
     );
     let explain_a_other = explain(
         &fixture_a.root,
-        "extras.wa1-probe-b.enabled",
+        "extensions.wa1-probe-b.enabled",
         &user_named,
         &mut log,
     );
     let explain_b = explain(
         &fixture_b.root,
-        "extras.wa1-probe-b.enabled",
+        "extensions.wa1-probe-b.enabled",
         &user_named,
         &mut log,
     );
@@ -1629,7 +1629,7 @@ async fn e2e_wa1_db_workspace_scope_reaches_sessions() {
     .expect("the checkout names the server");
     let explain_named = explain(
         &named_by_checkout,
-        "extras.wa1-probe-a.enabled",
+        "extensions.wa1-probe-a.enabled",
         &[],
         &mut log,
     );
@@ -1663,11 +1663,11 @@ async fn e2e_wa1_db_workspace_scope_reaches_sessions() {
     let enabled = |configuration: &ah_rest_api_contract::SessionConfiguration, extra: &str| {
         configuration
             .document
-            .pointer(&format!("/extras/{extra}/enabled"))
+            .pointer(&format!("/extensions/{extra}/enabled"))
             .and_then(serde_json::Value::as_bool)
     };
-    let key_a = "extras.wa1-probe-a.enabled";
-    let key_b = "extras.wa1-probe-b.enabled";
+    let key_a = "extensions.wa1-probe-a.enabled";
+    let key_b = "extensions.wa1-probe-b.enabled";
     assert_eq!(
         enabled(&resolved[0], "wa1-probe-a"),
         Some(true),
@@ -1695,12 +1695,12 @@ async fn e2e_wa1_db_workspace_scope_reaches_sessions() {
     // `ah config --explain`.
     assert!(
         explain_a.contains("Winning scope: db-workspace")
-            && explain_a.contains("Owning fragment: extras")
+            && explain_a.contains("Owning fragment: extensions")
             && explain_a.contains(&format!("server {remote}")),
         "the value resolves at the DB workspace scope, from the server:\n{explain_a}"
     );
     assert!(
-        explain_a_other.contains("Configuration key 'extras.wa1-probe-b.enabled' not found"),
+        explain_a_other.contains("Configuration key 'extensions.wa1-probe-b.enabled' not found"),
         "negative control: another workspace's value does not resolve here:\n{explain_a_other}"
     );
     assert!(
@@ -1708,7 +1708,7 @@ async fn e2e_wa1_db_workspace_scope_reaches_sessions() {
         "{explain_b}"
     );
     assert!(
-        explain_named.contains("Configuration key 'extras.wa1-probe-a.enabled' not found"),
+        explain_named.contains("Configuration key 'extensions.wa1-probe-a.enabled' not found"),
         "a server the checkout names is not asked for the layer:\n{explain_named}"
     );
     assert!(
@@ -1945,7 +1945,7 @@ async fn e2e_wa1_unreachable_server_does_not_stall_every_command() {
         })
         .await
         .unwrap_or_else(|error| panic!("set the DB workspace value of {uid}: {error}"));
-    let key = "extras.wa1-probe-stale.enabled";
+    let key = "extensions.wa1-probe-stale.enabled";
 
     // One timed `ah config <key> --explain`: stdout, stderr and how long it took.
     let explain = |machine: &Machine,
@@ -2078,7 +2078,7 @@ async fn e2e_wa1_unreachable_server_does_not_stall_every_command() {
         "the second command still resolves the value from the kept answer:\n{second}"
     );
     assert!(
-        layers.contains("STALE") && layers.contains("loaded from the cache (extras)"),
+        layers.contains("STALE") && layers.contains("loaded from the cache (extensions)"),
         "the layer listing reports the stale layer:\n{layers}"
     );
 

@@ -490,10 +490,16 @@ impl AgentExecutor for AmpAgent {
             shell_cmd.arg("-c");
             // Use env vars and "$@" to safely pass the prompt and preserve any
             // later Amp flags such as --mcp-config or --dangerously-allow-all.
-            shell_cmd.arg("printf '%s\\n' \"$AMP_PROMPT\" | \"$AMP_BINARY\" \"$@\"");
+            // The agent it runs is marked with this shell's pid
+            // (`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`), as the shell
+            // itself is with the launcher's: neither is a command.
+            shell_cmd.arg(
+                "printf '%s\\n' \"$AMP_PROMPT\" | AH_AGENT_LAUNCHED_BY=$$ \"$AMP_BINARY\" \"$@\"",
+            );
             shell_cmd.arg("amp");
             shell_cmd.env("AMP_PROMPT", prompt);
             shell_cmd.env("AMP_BINARY", &self.binary_path);
+            crate::prompt_stdin::mark_agent_launch(shell_cmd.as_std_mut());
             shell_cmd
         } else {
             crate::binary_resolver::agent_command(&self.binary_path)
@@ -607,7 +613,15 @@ impl AgentExecutor for AmpAgent {
             );
         }
 
-        if config.unrestricted {
+        // The operator's own `--dangerously-allow-all` after `--` is appended
+        // later; emitting ours as well would repeat the flag
+        // (specs/CLI/direct-launchers.md §"Permission posture").
+        if config.unrestricted
+            && !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::DANGEROUSLY_ALLOW_ALL,
+            )
+        {
             cmd.arg("--dangerously-allow-all");
         }
 
@@ -646,6 +660,10 @@ impl AgentExecutor for AmpAgent {
             })?;
             info!("Amp: Installed skill '{}' at {:?}", skill.name, skill_path);
         }
+
+        // The operator's arguments after `--`, verbatim. On the interactive
+        // shell-wrapper path they become `"$@"` of the wrapped `amp` call.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let diagnostic_args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
@@ -887,7 +905,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 
@@ -1679,6 +1700,7 @@ mod tests {
 
     /// Verifies prepare_launch sets correct environment variables.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_environment() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1722,6 +1744,7 @@ mod tests {
 
     /// Verifies XDG directories are set correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_xdg_dirs() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1752,6 +1775,7 @@ mod tests {
 
     /// Verifies --execute and --stream-json flags are added for streaming JSON output.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_stream_json() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1777,6 +1801,7 @@ mod tests {
 
     /// Verifies JSON output format also adds --execute and --stream-json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_json_output() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1800,6 +1825,7 @@ mod tests {
 
     /// Verifies non-interactive text launches pass the prompt through --execute.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_non_interactive_text_uses_execute_prompt() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1826,6 +1852,7 @@ mod tests {
     /// The production command must expose EOF, not an unwritten stdin pipe.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_non_interactive_execute_observes_closed_stdin() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1875,24 +1902,29 @@ mod tests {
             "execute-mode Amp must not expose a writable child stdin handle; log={}",
             log.path.display()
         );
-        let status =
-            match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
-                Ok(result) => result.expect("wait for fake Amp stdin probe"),
-                Err(_) => {
-                    log.record("timeout=child-still-waiting-for-stdin");
-                    let kill_result = child.start_kill();
-                    let reap_result =
-                        tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
-                    log.record(format!(
-                        "kill_result={kill_result:?} reap_result={reap_result:?}"
-                    ));
-                    panic!(
-                        "fake Amp remained blocked reading stdin instead of observing EOF; \
+        // A hang guard, not a latency bound: with closed stdin the probe exits
+        // as soon as its shell runs, so only a probe blocked on a held stdin
+        // ever reaches it. Under a loaded test run starting `/bin/sh` alone
+        // can take seconds, so the guard is generous; the passing case never
+        // waits for it.
+        const BLOCKED_ON_STDIN_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+        let status = match tokio::time::timeout(BLOCKED_ON_STDIN_GUARD, child.wait()).await {
+            Ok(result) => result.expect("wait for fake Amp stdin probe"),
+            Err(_) => {
+                log.record("timeout=child-still-waiting-for-stdin");
+                let kill_result = child.start_kill();
+                let reap_result =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
+                log.record(format!(
+                    "kill_result={kill_result:?} reap_result={reap_result:?}"
+                ));
+                panic!(
+                    "fake Amp remained blocked reading stdin instead of observing EOF; \
                          kill_result={kill_result:?}; reap_result={reap_result:?}; log={}",
-                        log.path.display()
-                    );
-                }
-            };
+                    log.path.display()
+                );
+            }
+        };
         let observed = std::fs::read_to_string(&stdin_result).expect("read stdin probe result");
         log.record(format!("status={status} stdin={observed:?}"));
         assert!(
@@ -1910,6 +1942,7 @@ mod tests {
 
     /// Verifies unrestricted launches use Amp's documented permission bypass flag.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_unrestricted_uses_dangerously_allow_all() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1928,6 +1961,7 @@ mod tests {
 
     /// Verifies MCP config passed via --mcp-config flag.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1972,6 +2006,7 @@ mod tests {
 
     /// Verifies interactive mode with prompt uses shell wrapper.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_interactive_with_prompt() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -2017,6 +2052,7 @@ mod tests {
 
     /// Verifies interactive prompt piping still forwards later Amp flags.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_interactive_shell_wrapper_forwards_flags() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();

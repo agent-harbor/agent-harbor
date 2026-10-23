@@ -8,16 +8,16 @@
 //! derived caches. Keys live under the same per-extra object the rest of
 //! [`crate::fragment`] owns, so no bespoke table is introduced:
 //!
-//! - `extras.<name>.grants.<part-type>.<part-id>` — one approval for exactly
+//! - `extensions.<name>.grants.<part-type>.<part-id>` — one approval for exactly
 //!   one `(extra, part_type, part_id, publisher account, publisher key)`
 //!   subject. An owner record names the revision it approves; an administrator
 //!   ceiling may instead name [`ANY_REVISION`], which is how a ceiling is
 //!   expressed so that it does not lapse the moment the Extra is updated. See
 //!   [`GrantRole`] for why the two tiers differ.
-//! - `extras.<name>.update-policy` — the package default policy.
-//! - `extras.<name>.update-policy-overrides.<part-type>.<part-id>` — per-plugin
+//! - `extensions.<name>.update-policy` — the package default policy.
+//! - `extensions.<name>.update-policy-overrides.<part-type>.<part-id>` — per-plugin
 //!   overrides (registered plugin types only).
-//! - `extras.<name>.select-parts` / `extras.<name>.deny-capabilities` — the ONLY
+//! - `extensions.<name>.select-parts` / `extensions.<name>.deny-capabilities` — the ONLY
 //!   two capability keys a repository layer may write. Both can exclusively
 //!   remove.
 //!
@@ -60,19 +60,19 @@ use crate::capability::{
 use crate::fragment::per_extra_entry;
 use crate::update_policy::{ExtraRevision, PartKey, UpdatePolicy};
 
-/// `extras.<name>.grants` — owner/administrator approvals. Owner-only.
+/// `extensions.<name>.grants` — owner/administrator approvals. Owner-only.
 pub const GRANTS_KEY: &str = "grants";
-/// `extras.<name>.update-policy` — the package default policy. Owner-only.
+/// `extensions.<name>.update-policy` — the package default policy. Owner-only.
 pub const UPDATE_POLICY_KEY: &str = "update-policy";
-/// `extras.<name>.update-policy-overrides` — per-plugin policies. Owner-only.
+/// `extensions.<name>.update-policy-overrides` — per-plugin policies. Owner-only.
 pub const UPDATE_POLICY_OVERRIDES_KEY: &str = "update-policy-overrides";
-/// `extras.<name>.installed` — the installed revision record. Owner-only.
+/// `extensions.<name>.installed` — the installed revision record. Owner-only.
 pub const INSTALLED_KEY: &str = "installed";
-/// `extras.<name>.parts` — the resolved per-part install state. Owner-only.
+/// `extensions.<name>.parts` — the resolved per-part install state. Owner-only.
 pub const PARTS_KEY: &str = "parts";
-/// `extras.<name>.select-parts` — repository part selection (narrowing only).
+/// `extensions.<name>.select-parts` — repository part selection (narrowing only).
 pub const SELECT_PARTS_KEY: &str = "select-parts";
-/// `extras.<name>.deny-capabilities` — repository deny list (narrowing only).
+/// `extensions.<name>.deny-capabilities` — repository deny list (narrowing only).
 pub const DENY_CAPABILITIES_KEY: &str = "deny-capabilities";
 
 /// Every key a repository layer must never write.
@@ -198,8 +198,10 @@ impl TrustedScope {
                     key: GRANTS_KEY.to_string(),
                 });
             }
-            // Ambient process inputs are not a durable, auditable approval.
-            Scope::Env | Scope::CliConfig | Scope::Flags => {
+            // Ambient process inputs are not a durable, auditable approval, and
+            // the built-in defaults layer carries only the default enablement
+            // Agent Harbor's own Extensions declare — never anyone's consent.
+            Scope::BuiltIn | Scope::Env | Scope::CliConfig | Scope::Flags => {
                 return Err(GrantError::UntrustedApprovalScope(scope));
             }
         };
@@ -317,7 +319,7 @@ impl TrustedGrants {
         }
     }
 
-    /// Read `extras.<extra>` out of one layer's fragment document.
+    /// Read `extensions.<extra>` out of one layer's fragment document.
     ///
     /// Only this layer's own document may be passed: merging must happen before
     /// the call, because a merged document has lost the scope that decides
@@ -478,7 +480,7 @@ impl TrustedGrants {
             J::Object(overrides),
         );
         for key in [GRANTS_KEY, UPDATE_POLICY_KEY, UPDATE_POLICY_OVERRIDES_KEY] {
-            pin(enforced, &format!("extras.{extra}.{key}"));
+            pin(enforced, &format!("extensions.{extra}.{key}"));
         }
     }
 
@@ -514,7 +516,7 @@ impl RepositoryNarrowing {
         Self::default()
     }
 
-    /// Read `extras.<extra>` out of a repository layer's fragment document.
+    /// Read `extensions.<extra>` out of a repository layer's fragment document.
     ///
     /// Every owner-only key is **rejected**, with the offending key named, so a
     /// repository that tries to approve or widen fails loudly instead of having
@@ -976,7 +978,7 @@ fn revision_id(value: &str) -> Result<String, GrantError> {
 }
 
 fn per_extra<'a>(document: &'a J, extra: &str) -> Option<&'a Map<String, J>> {
-    document.get("extras")?.get(extra)?.as_object()
+    document.get("extensions")?.get(extra)?.as_object()
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: &J, key: &str) -> Result<T, GrantError> {
@@ -1098,7 +1100,7 @@ pub(crate) fn write_part_states(
         typed_part_slot(&mut states, &part.part).insert(part.part.part_id.clone(), record);
     }
     entry.insert(PARTS_KEY.to_string(), J::Object(states));
-    pin(enforced, &format!("extras.{extra}.{PARTS_KEY}"));
+    pin(enforced, &format!("extensions.{extra}.{PARTS_KEY}"));
     Ok(())
 }
 
@@ -1110,5 +1112,5 @@ pub(crate) fn write_installed(
     record: &J,
 ) {
     per_extra_entry(document, extra).insert(INSTALLED_KEY.to_string(), record.clone());
-    pin(enforced, &format!("extras.{extra}.{INSTALLED_KEY}"));
+    pin(enforced, &format!("extensions.{extra}.{INSTALLED_KEY}"));
 }

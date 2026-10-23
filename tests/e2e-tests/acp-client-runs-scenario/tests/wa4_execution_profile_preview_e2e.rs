@@ -359,7 +359,12 @@ async fn scenario(
             cache_dir: materializer_dir.join("cache"),
             state_dir: materializer_dir.join("state"),
         },
-        PreparerOptions::default(),
+        // `resolve` runs confined (WA5): it may read the fixture's local
+        // `file://` remotes, which live in the fixture's directory.
+        PreparerOptions {
+            readable_paths: vec![fixture.base.clone()],
+            ..PreparerOptions::default()
+        },
     );
     let root = dunce::canonicalize(&fixture.root).expect("root");
     let snapshot = preparer

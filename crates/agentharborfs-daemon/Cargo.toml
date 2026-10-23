@@ -26,6 +26,7 @@ libc = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+signal-hook = { workspace = true }
 ssz = { package = "ethereum_ssz", version = "0.8" }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 tempfile = "3.0"
@@ -49,6 +50,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 [dev-dependencies]
 agentharborfs-client = { workspace = true }
 agentharborfs-e2e-tests = { workspace = true }
+ci-skip-tracker = { workspace = true }
+
+# The branch view: a FUSE mount of the daemon's own core.
+[target.'cfg(target_os = "linux")'.dependencies]
+agentharborfs-fuse-host = { workspace = true, features = ["fuse"] }
 
 # macOS-specific dependencies
 [target.'cfg(target_os = "macos")'.dependencies]

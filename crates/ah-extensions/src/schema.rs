@@ -345,8 +345,8 @@ pub struct ProjectMaterializerPart {
 }
 
 /// The declared type of an [`ExtraOption`] — mirrors the
-/// `string | bool | int | enum | secret-ref` set from
-/// `specs/Extras.md` §"Options & Schema-Driven Dialogs".
+/// `string | bool | int | enum | secret-ref | duration` set from
+/// `specs/Extensions.md` §"Options & Schema-Driven Dialogs".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OptionType {
@@ -361,7 +361,34 @@ pub enum OptionType {
     /// A reference to a vault-backed secret (resolved through the vault, never a
     /// plaintext configuration value).
     SecretRef,
+    /// An interval in the configuration duration syntax (`45s`, `30m`, `2h`,
+    /// `1d`; a bare number is seconds — [`ah_config_types::duration`]). Its
+    /// value and `default` are strings, and `${options.<key>}` interpolates the
+    /// string as written; a consumer converts it where it needs a number (a
+    /// schedule's `every`, for example).
+    Duration,
 }
+
+impl OptionType {
+    /// The manifest token for this type (`string`, `bool`, `int`, `enum`,
+    /// `secret-ref`, `duration`), the spelling the schema-driven forms and the
+    /// REST options schema use.
+    pub fn token(self) -> &'static str {
+        match self {
+            OptionType::String => "string",
+            OptionType::Bool => "bool",
+            OptionType::Int => "int",
+            OptionType::Enum => "enum",
+            OptionType::SecretRef => "secret-ref",
+            OptionType::Duration => "duration",
+        }
+    }
+}
+
+/// The registered Extension categories (`specs/Extensions.md` §"Categories").
+/// A category is a presentation label with no authority; the set is curated, so
+/// a manifest naming any other category is rejected.
+pub const REGISTERED_CATEGORIES: &[&str] = &["practice"];
 
 /// A scalar option value (a `default`), kept as a small `Eq`-able enum so the
 /// whole [`ExtraManifest`] stays `Eq` (a bare `toml::Value` is not `Eq`).
@@ -393,13 +420,13 @@ impl OptionValue {
 
 /// An `[[options]]` entry — one field of the Extra's typed, user-settable
 /// options schema. The schema drives the product's first schema-driven form;
-/// the stored VALUES are `extras.<name>.options.<key>` config keys, and they
+/// the stored VALUES are `extensions.<name>.options.<key>` config keys, and they
 /// interpolate into skill and MCP-server fields via `${options.<key>}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtraOption {
     /// The option key (unique within the Extra; the `<key>` in
-    /// `extras.<name>.options.<key>` and `${options.<key>}`).
+    /// `extensions.<name>.options.<key>` and `${options.<key>}`).
     pub key: String,
 
     /// The option's declared type.
@@ -514,6 +541,39 @@ pub struct ExtraManifest {
     /// A free / skills-only Extra omits it (`None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<Pricing>,
+
+    /// `categories` — presentation labels from [`REGISTERED_CATEGORIES`]
+    /// (`practice`), filtered on by `ah extensions list --category`. A category
+    /// grants no authority and changes no resolution rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+
+    /// `provides` — the registered slots this Extension fills
+    /// ([`crate::slots`]), such as `branching-model`. Checked against the slot's
+    /// cardinality and contract by the final enablement-resolution step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provides: Vec<String>,
+
+    /// `depends_on` — other Extensions (by name) that must also be effective
+    /// wherever this one is. Not `requires`, which is the capability-facets
+    /// table above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+
+    /// `conflicts` — other Extensions (by name) that must not be effective
+    /// wherever this one is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+
+    /// `default_enabled` — the default enablement a **built-in** Extension
+    /// (resolved from `ah-lib://extensions/<name>`) contributes as the
+    /// lowest-precedence value of its `extensions.<name>.enabled` key
+    /// (`specs/Extensions.md` §"Built-in Extensions"). Absent means `false`.
+    /// Only a built-in may declare it: an Extension installed into the store is
+    /// enabled by configuration alone, so the store refuses a manifest that
+    /// declares it rather than silently ignoring the declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_enabled: Option<bool>,
 }
 
 impl ExtraManifest {
@@ -693,8 +753,29 @@ impl ExtraManifest {
                     )));
                 }
             }
+            OptionType::Duration => {
+                if let Err(error) = ah_config_types::duration::parse_config_duration(value) {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' is a duration but value '{}' is not one: \
+                         {error}",
+                        self.name, key, value
+                    )));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Whether this manifest declares the `practice` category (or any other
+    /// `category`).
+    pub fn has_category(&self, category: &str) -> bool {
+        self.categories.iter().any(|c| c == category)
+    }
+
+    /// The default enablement this manifest declares: `default_enabled`, or
+    /// `false` when absent. Meaningful only for a built-in Extension.
+    pub fn declared_default_enabled(&self) -> bool {
+        self.default_enabled.unwrap_or(false)
     }
 
     /// Whether the declared option `key` is a [`OptionType::SecretRef`] — the
@@ -728,6 +809,30 @@ impl ExtraManifest {
             crate::payload::validate_registry_component(value)
                 .map_err(|error| ExtraError::Validation(error.to_string()))?;
         }
+        // The `[extensions]` section's own keys share the table the
+        // per-Extension keys live in (`extensions.<name>.enabled`), so an
+        // Extension may not take one of their names (`specs/Extensions.md`
+        // §"Reserved names").
+        // Every Extension is addressed by one configuration key segment
+        // (`extensions.<name>.enabled`), so a `.` would split it into two.
+        if self.name.contains('.') {
+            return Err(ExtraError::Validation(format!(
+                "extension name '{}' contains '.', so `extensions.{}.enabled` would name a \
+                 different key; use letters, digits, '-' or '_'",
+                self.name, self.name
+            )));
+        }
+        if ah_config_types::extensions::is_reserved_extension_name(&self.name) {
+            return Err(ExtraError::Validation(format!(
+                "extension name '{}' is reserved: [extensions] uses `{}` for its own key, so \
+                 `extensions.{}.*` cannot name an Extension's keys (reserved names: {})",
+                self.name,
+                self.name,
+                self.name,
+                ah_config_types::extensions::RESERVED_EXTENSION_NAMES.join(", ")
+            )));
+        }
+        self.validate_practice_fields()?;
         if let Some(readme) = &self.readme {
             validate_relative_payload_path("readme", readme)?;
         }
@@ -932,8 +1037,108 @@ impl ExtraManifest {
                     self.name, option.key
                 )));
             }
+            // A `duration` default is a string in the configuration duration
+            // syntax, so a malformed one fails here, at install-time
+            // validation, rather than at the first interpolation
+            // (`specs/Extensions.md` §"Options & Schema-Driven Dialogs").
+            if option.option_type == OptionType::Duration {
+                match &option.default {
+                    None => {}
+                    Some(OptionValue::Str(raw)) => {
+                        if let Err(error) = ah_config_types::duration::parse_config_duration(raw) {
+                            return Err(ExtraError::Validation(format!(
+                                "extra '{}': option '{}' default '{raw}' is not a duration: \
+                                 {error}",
+                                self.name, option.key
+                            )));
+                        }
+                    }
+                    Some(other) => {
+                        return Err(ExtraError::Validation(format!(
+                            "extra '{}': option '{}' default '{}' is not a duration string \
+                             (write it quoted, e.g. \"30m\")",
+                            self.name,
+                            option.key,
+                            other.as_interpolation_string()
+                        )));
+                    }
+                }
+            }
         }
 
+        Ok(())
+    }
+
+    /// Validate the practice extension-point fields (`categories`, `provides`,
+    /// `depends_on`, `conflicts`): every category is registered, every slot is
+    /// registered, each list names no duplicate, an Extension neither depends
+    /// on nor conflicts with itself, and no name is in both `depends_on` and
+    /// `conflicts`.
+    fn validate_practice_fields(&self) -> Result<(), ExtraError> {
+        let unique = |field: &str, values: &[String]| -> Result<(), ExtraError> {
+            let mut seen = HashSet::new();
+            for value in values {
+                if !seen.insert(value.as_str()) {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': {field} lists '{value}' more than once",
+                        self.name
+                    )));
+                }
+            }
+            Ok(())
+        };
+        unique("categories", &self.categories)?;
+        unique("provides", &self.provides)?;
+        unique("depends_on", &self.depends_on)?;
+        unique("conflicts", &self.conflicts)?;
+
+        for category in &self.categories {
+            if !REGISTERED_CATEGORIES.contains(&category.as_str()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': unknown category '{category}' (registered categories: {})",
+                    self.name,
+                    REGISTERED_CATEGORIES.join(", ")
+                )));
+            }
+        }
+        for slot in &self.provides {
+            if crate::slots::slot(slot).is_none() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': provides unknown slot '{slot}' (registered slots: {})",
+                    self.name,
+                    crate::slots::REGISTERED_SLOTS
+                        .iter()
+                        .map(|s| s.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
+        for (field, names) in [
+            ("depends_on", &self.depends_on),
+            ("conflicts", &self.conflicts),
+        ] {
+            for name in names {
+                crate::payload::validate_registry_component(name).map_err(|error| {
+                    ExtraError::Validation(format!(
+                        "extra '{}': {field} entry '{name}' is not an Extension name: {error}",
+                        self.name
+                    ))
+                })?;
+                if name == &self.name {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': {field} names the Extension itself",
+                        self.name
+                    )));
+                }
+            }
+        }
+        if let Some(both) = self.depends_on.iter().find(|name| self.conflicts.contains(name)) {
+            return Err(ExtraError::Validation(format!(
+                "extra '{}': '{both}' is in both depends_on and conflicts",
+                self.name
+            )));
+        }
         Ok(())
     }
 }
@@ -1092,13 +1297,15 @@ impl Extra {
     }
 }
 
-/// The add-from-file primitive: read an `extra.toml` **plus its payload** from
+/// The add-from-file primitive: read an `extension.toml` (or the legacy
+/// `extra.toml`) **plus its payload** from
 /// a local directory into the typed [`Extra`] model.
 ///
 /// This is the first-class primitive EX5 `--from` and the EX6 Marketplace
 /// download reduce to (fetch to a dir, then add from it). It:
 ///
-/// 1. reads and parses `<dir>/extra.toml` (parse-then-validate);
+/// 1. reads and parses `<dir>/extension.toml`, or `<dir>/extra.toml` when that
+///    is the only manifest, refusing a directory with both (parse-then-validate);
 /// 2. captures declared skills, readme and complete UI trees through bounded,
 ///    no-follow handle-relative reads (never executing a plugin);
 /// 3. folds the captured bytes and portable executable intent into the address.

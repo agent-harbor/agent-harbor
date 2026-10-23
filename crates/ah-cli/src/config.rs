@@ -11,7 +11,7 @@ use ah_config_types::ask::AskConfig;
 use ah_config_types::branch::BranchConfig;
 use ah_config_types::bundles::BundlesConfig;
 use ah_config_types::command_execution::CommandExecutionConfig;
-use ah_config_types::extras::ExtrasConfig;
+use ah_config_types::extensions::ExtensionsConfig;
 use ah_config_types::milestones::MilestonesConfig;
 use ah_config_types::network::NetworkAccessConfig;
 use ah_config_types::rendezvous::RendezvousConfig;
@@ -98,6 +98,16 @@ pub struct Config {
     )]
     pub agent_session_user: Option<String>,
 
+    /// Where `--server <NAME|URL>` is resolved from: the user configuration
+    /// holding the `[servers.<name>]` catalog, and the credentials directory
+    /// holding the session store (Self-Hosted-Fleet.md §3.5). Not a
+    /// configuration key: recorded by the resolution that produced this
+    /// `Config`, so a command that receives only the typed configuration
+    /// resolves servers exactly as `ah login` does. `None` for a `Config`
+    /// built some other way (tests), which falls back to discovery.
+    #[serde(skip)]
+    pub server_access: Option<crate::server_access::ServerAccessContext>,
+
     // Network configuration
     #[serde(flatten)]
     pub network: NetworkConfig,
@@ -155,6 +165,14 @@ pub struct Config {
     /// Rendezvous directory configuration for cross-machine AgentHarborFS imports.
     pub rendezvous: Option<RendezvousConfig>,
 
+    /// The remote LLM proxy agent launches route through (`[llm-proxy]`:
+    /// `url`, `server`, `ca-sha256`). Whether a launch uses it is
+    /// [`ah_config_types::llm_proxy::select_llm_proxy_mode`] (decision Q5 of
+    /// `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`). See
+    /// `specs/Remote-LLM-Proxy-Launch.md` § "Client side".
+    #[serde(default, rename = "llm-proxy", skip_serializing_if = "Option::is_none")]
+    pub llm_proxy: Option<ah_config_types::llm_proxy::LlmProxyConfig>,
+
     /// Starting-point configuration for session workspace persistence.
     ///
     /// Controls how starting points are selected, created, and cached.
@@ -191,19 +209,20 @@ pub struct Config {
     /// `ah bundle --help` for usage details.
     pub bundles: Option<BundlesConfig>,
 
-    /// Default Extra set declarations (`[extras]` section).
+    /// Default Extension set and install-trust declarations (`[extensions]`
+    /// section). The retired `[extras]` spelling is deliberately not an alias.
     ///
-    /// `[extras] default = [...]` lists the default Extras (as `name[@version]`
+    /// `[extensions] default = [...]` lists the default Extras (as `name[@version]`
     /// references) for the scope. Precedence-participating with **no default
     /// here**; the effective set is composed after the layers merge and — because
     /// Extra grants are security-critical — under the monotonic policy floor (a
     /// lower-trust scope may remove/narrow freely but may only add privileged
     /// Extras within the user/org floor). The repo-scope `.agents/config.toml`
     /// default is inherited by every workspace including the repo. See
-    /// `specs/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
+    /// `specs/Extensions.md` §"Layering, Defaults & Per-Task Overrides" and
     /// `specs/Configuration.md` §"Security-critical keys and the monotonic
     /// policy floor", and [`crate::extras_resolve`].
-    pub extras: Option<ExtrasConfig>,
+    pub extensions: Option<ExtensionsConfig>,
 
     /// Branch/workspace lifecycle hooks (`[branch]` section).
     ///
@@ -384,6 +403,52 @@ pub struct ConfigResult {
     /// database, or the server sessions would run on) and what came of reading
     /// it. `None` when the workspace has no enrolled identity.
     pub db_workspace: Option<crate::workspace_db_layer::DbWorkspaceLayer>,
+    /// The built-in Extensions whose declared default enablement this
+    /// resolution merged at [`config_core::Scope::BuiltIn`], as
+    /// `(name, "ah-lib://extensions/<name> (<tier>)")` in name order. Empty
+    /// when no built-in declares a default (or every one is shadowed by an
+    /// installed Extension of its name). Reported by `ah config --explain`.
+    pub builtin_defaults: Vec<(String, String)>,
+}
+
+/// The default-enablement layer of the built-in Extensions for a resolution
+/// already made without it (`specs/Extensions.md` §"Built-in Extensions"):
+/// the built-ins resolve through the ah-lib chain that resolution's trusted
+/// layers select, and an Extension installed in the store under a built-in's
+/// name shadows it.
+fn builtin_defaults_layer(first: &ConfigResult) -> Option<(InjectedLayer, Vec<(String, String)>)> {
+    let ah_lib = crate::extras_resolve::builtin_ah_lib(&first.resolved_json, &first.provenance);
+    let catalog = ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib);
+    for problem in catalog.problems() {
+        tracing::warn!(target: "ah::extensions", "{problem}");
+    }
+    // `extensions_store_roots` needs a configuration directory; without one
+    // nothing is installed, so nothing shadows a built-in.
+    let roots = if ah_core::ah_base_config_dir().is_some() {
+        ah_extensions::store::extensions_store_roots()
+    } else {
+        Vec::new()
+    };
+    let installed = ah_extensions::store::DirExtensionStore::new(roots);
+    let layer = catalog.default_enablement_layer(&installed)?;
+    let contributed = layer
+        .json
+        .get("extensions")
+        .and_then(|e| e.as_object())
+        .map(|names| {
+            names
+                .keys()
+                .filter_map(|name| catalog.get(name))
+                .map(|entry| {
+                    (
+                        entry.name.clone(),
+                        format!("{} ({})", entry.reference(), entry.tier.label()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((layer, contributed))
 }
 
 /// The workspace a configuration resolution ran in, and its selected
@@ -610,21 +675,37 @@ pub fn load_config_in_workspace(
         injected,
         workspace.clone(),
     )?;
-    let Some(selection) = crate::workspace_db_layer::select(&first) else {
-        return Ok(first);
-    };
-    if selection.injected.is_empty() && selection.workspace.is_none() {
+    // The built-in Extensions' default enablement (Enabled-Practices EP1) is a
+    // layer of its own, below every configured scope. Which ah-lib supplies
+    // the built-ins is configuration too, so it is chosen from `first`.
+    let builtin = builtin_defaults_layer(&first);
+    let selection = crate::workspace_db_layer::select(&first);
+    let db_changes = selection
+        .as_ref()
+        .is_some_and(|selection| !selection.injected.is_empty() || selection.workspace.is_some());
+    if builtin.is_none() && !db_changes {
         return Ok(ConfigResult {
-            db_workspace: Some(selection.layer),
+            db_workspace: selection.map(|selection| selection.layer),
             ..first
         });
     }
     let mut layers = injected.to_vec();
-    layers.extend(selection.injected);
-    let workspace = selection.workspace.or(workspace);
+    let mut builtin_defaults = Vec::new();
+    if let Some((layer, contributed)) = builtin {
+        layers.push(layer);
+        builtin_defaults = contributed;
+    }
+    let (db_workspace, workspace) = match selection {
+        Some(selection) => {
+            layers.extend(selection.injected);
+            (Some(selection.layer), selection.workspace.or(workspace))
+        }
+        None => (None, workspace),
+    };
     let second = resolve_layers(repo_path, cli_config, cli_overrides, &layers, workspace)?;
     Ok(ConfigResult {
-        db_workspace: Some(selection.layer),
+        db_workspace,
+        builtin_defaults,
         ..second
     })
 }
@@ -683,6 +764,12 @@ fn resolve_layers(
 
     // Extract typed configuration from the merged JSON
     let mut config: Config = serde_json::from_value(resolved.json.clone())?;
+    // Self-Hosted-Fleet M5: where `--server <NAME|URL>` is resolved from, for
+    // commands that receive only the typed `Config`.
+    config.server_access = Some(crate::server_access::ServerAccessContext::from_resolution(
+        &paths,
+        &resolved.json,
+    ));
 
     // ---- TPWI M19: substitute the floor's CLAMPED values back, ONCE, here ----
     //
@@ -743,6 +830,7 @@ fn resolve_layers(
         sandbox_clamp,
         workspace,
         db_workspace: None,
+        builtin_defaults: Vec::new(),
         effective,
     })
 }
@@ -938,6 +1026,11 @@ impl Config {
         self.rendezvous.as_ref()
     }
 
+    /// The `[llm-proxy]` section, if configured.
+    pub fn llm_proxy(&self) -> Option<&ah_config_types::llm_proxy::LlmProxyConfig> {
+        self.llm_proxy.as_ref()
+    }
+
     /// Get starting-point configuration
     pub fn starting_point(&self) -> Option<&StartingPointConfig> {
         self.starting_point.as_ref()
@@ -948,12 +1041,12 @@ impl Config {
         self.bundles.as_ref()
     }
 
-    /// Get the `[extras]` configuration section, if present.
-    pub fn extras(&self) -> Option<&ExtrasConfig> {
-        self.extras.as_ref()
+    /// Get the `[extensions]` configuration section, if present.
+    pub fn extensions(&self) -> Option<&ExtensionsConfig> {
+        self.extensions.as_ref()
     }
 
-    /// The `[extras] default` set from the merged config, if any layer set it.
+    /// The `[extensions] default` set from the merged config, if any layer set it.
     ///
     /// This is the raw layered value (as `name[@version]` reference strings)
     /// that feeds the monotonic-floor composition and the `--with`/`--without`
@@ -961,8 +1054,8 @@ impl Config {
     /// (needed by the floor, since arrays merge wholesale) use
     /// [`crate::extras_resolve::layered_default_contributions`] on the
     /// provenance instead.
-    pub fn extras_default(&self) -> Option<Vec<String>> {
-        self.extras.as_ref().and_then(|e| e.default.clone())
+    pub fn extensions_default(&self) -> Option<Vec<String>> {
+        self.extensions.as_ref().and_then(|e| e.default.clone())
     }
 
     /// Get branch/workspace lifecycle-hook configuration (`[branch]` section).
@@ -1086,6 +1179,7 @@ mod tests {
             },
             static_syscall_interception_method: None,
             agent_session_user: None,
+            server_access: None,
             network: NetworkConfig {
                 service_base_url: Some("https://service.example.com".to_string()),
             },
@@ -1125,12 +1219,13 @@ mod tests {
             }),
             ask: None,
             rendezvous: None,
+            llm_proxy: None,
             starting_point: None,
             ah_lib_config: None,
             remote: None,
             manager: None,
             bundles: None,
-            extras: None,
+            extensions: None,
             branch: None,
         };
 
@@ -2141,6 +2236,8 @@ editor = "vim"
             starting_points: false,
             fuse_preflight: false,
             caches: false,
+            proxy_state_dir: None,
+            command: None,
         };
 
         let cli = Cli {
@@ -2645,11 +2742,17 @@ editor = "vim"
         let home = dir.path().join("home");
         let xdg = dir.path().join("xdg");
         let resolved = dir.path().join("dotfiles").join("config.toml");
+        // Every variable the per-platform default reads goes into the
+        // temporary directory, `APPDATA` included: on Windows that default is
+        // `%APPDATA%\agent-harbor\config.toml` unless a `$HOME/.config` file
+        // exists, so with `HOME` alone this test wrote the developer's real
+        // file (FSA2w, eli-pc).
         let saved: Vec<_> = [
             "AH_HOME",
             "AH_USER_CONFIG_LOCATION",
             "HOME",
             "XDG_CONFIG_HOME",
+            "APPDATA",
         ]
         .into_iter()
         .map(|key| (key, std::env::var_os(key)))
@@ -2657,9 +2760,16 @@ editor = "vim"
         std::env::remove_var("AH_HOME");
         std::env::set_var("HOME", &home);
         std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::set_var("APPDATA", dir.path().join("appdata"));
         std::env::set_var("AH_USER_CONFIG_LOCATION", &resolved);
 
         let left_behind = config_core::paths::platform_user_config_path();
+        // The guard: the file this test writes must be its own.
+        assert!(
+            left_behind.starts_with(dir.path()),
+            "the per-platform user file {} is outside the test's directory",
+            left_behind.display()
+        );
         std::fs::create_dir_all(left_behind.parent().unwrap()).unwrap();
         std::fs::write(&left_behind, "ui = \"tui\"\n").unwrap();
 

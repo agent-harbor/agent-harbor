@@ -173,6 +173,21 @@ fn remove_scope(path: &Path) {
     fs::remove_dir(path).expect("remove empty test cgroup");
 }
 
+/// The child's stdout lines, with libtest's progress text stripped.
+///
+/// `run_sandboxed` re-invokes this test binary with `--nocapture`, and libtest
+/// prints `test sandbox_command_child ... ` WITHOUT a trailing newline before
+/// the body runs. The test script's FIRST `echo` therefore shares that line,
+/// so a whole-line comparison against it can never match -- which is why every
+/// assertion below that happened to sit first in its script failed while the
+/// same assertion passed for later lines. Removing the one known prefix keeps
+/// those comparisons exact whole-line matches rather than a weaker
+/// `ends_with`, which cannot tell `written /p` from `unwritten /p`.
+fn child_lines(stdout: &str) -> impl Iterator<Item = &str> {
+    const PROGRESS: &str = "test sandbox_command_child ... ";
+    stdout.lines().map(|line| line.strip_prefix(PROGRESS).unwrap_or(line))
+}
+
 /// Run `sandbox_command_child` in `cwd`, in its own child cgroup.
 fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
@@ -364,16 +379,14 @@ fn external_git_directory(gitfile: bool, alternate: bool, static_mode: bool) {
         "sandbox must run Git and commit: {hint}"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.lines().any(|line| line == "sandbox"), "{hint}");
+    assert!(child_lines(&stdout).any(|line| line == "sandbox"), "{hint}");
     assert!(
-        // libtest prints "test sandbox_command_child ... " before the
-        // child's first line, so match the end of a line.
-        stdout.lines().any(|line| line.ends_with(head.as_str())),
+        child_lines(&stdout).any(|line| line == head.as_str()),
         "wrong repository: {hint}"
     );
     // Both postures bind the whole workspace from the snapshot.
     let sibling = "sibling-written";
-    assert!(stdout.lines().any(|line| line == sibling), "{hint}");
+    assert!(child_lines(&stdout).any(|line| line == sibling), "{hint}");
     assert!(
         !root.path().join("sandbox-sibling").exists(),
         "sibling write reached host: {hint}"
@@ -458,7 +471,7 @@ fn an_in_place_linked_worktree_leaves_external_git_metadata_unbound() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "sandbox failed: {hint}");
     assert!(
-        stdout.lines().any(|line| line == "refused"),
+        child_lines(&stdout).any(|line| line == "refused"),
         "Git must not write external metadata: {hint}"
     );
     for path in [
@@ -466,7 +479,7 @@ fn an_in_place_linked_worktree_leaves_external_git_metadata_unbound() {
         repo.join("sandbox-main-worktree"),
     ] {
         assert!(
-            stdout.lines().any(|line| line == format!("sealed {}", path.display())),
+            child_lines(&stdout).any(|line| line == format!("sealed {}", path.display())),
             "{} must not be writable: {hint}",
             path.display()
         );
@@ -564,14 +577,13 @@ fn git_provider_workspace_is_contained(snapshot_mode: bool, cache_known: bool) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "sandbox failed: {hint}");
     assert!(
-        stdout
-            .lines()
+        child_lines(&stdout)
             .any(|line| line == format!("written {}", worktree.join("sandbox-worktree").display())),
         "the worktree must be writable: {hint}"
     );
     for path in &probes {
         assert!(
-            stdout.lines().any(|line| line == format!("sealed {}", path.display())),
+            child_lines(&stdout).any(|line| line == format!("sealed {}", path.display())),
             "{} must not be writable: {hint}",
             path.display()
         );
@@ -615,7 +627,7 @@ fn in_place_static(cwd: &Path, home: &Path, script: &str, log: &mut fs::File) ->
 
 fn assert_probed(stdout: &str, outcome: &str, path: &Path, hint: &Path) {
     assert!(
-        stdout.lines().any(|line| line == format!("{outcome} {}", path.display())),
+        child_lines(stdout).any(|line| line == format!("{outcome} {}", path.display())),
         "{} must be {outcome}: {}",
         path.display(),
         hint.display()
@@ -644,7 +656,7 @@ fn an_in_place_launch_in_a_subdirectory_writes_nested_repositories() {
     );
     let stdout = in_place_static(&notes, &home, &script, &mut log);
     assert!(
-        stdout.lines().any(|line| line == "committed"),
+        child_lines(&stdout).any(|line| line == "committed"),
         "Git must commit in place: {}",
         log_path.display()
     );
@@ -707,7 +719,7 @@ fn an_in_place_repo_tool_member_binds_its_rr_cache() {
     );
     let stdout = in_place_static(&x, &home, &script, &mut log);
     assert!(
-        stdout.lines().any(|line| line == "committed"),
+        child_lines(&stdout).any(|line| line == "committed"),
         "Git must commit in place: {}",
         log_path.display()
     );

@@ -123,6 +123,67 @@ fn build_screen_stuff_shell_command(
     format!("bash -lc '{}'\n", escape_screen_shell_command(&cmd_str))
 }
 
+/// Escape one argument of a `screen -X` command. Screen substitutes `$VAR`
+/// and `${VAR}`, `^X` control characters and backslash escapes in command
+/// arguments (GNU screen manual, "Command Syntax":
+/// <https://www.gnu.org/software/screen/manual/html_node/Command-Syntax.html>),
+/// so each of `\`, `$` and `^` is prefixed with a backslash to reach the
+/// command literally.
+fn escape_screen_command_arg(arg: &str) -> String {
+    let mut escaped = String::with_capacity(arg.len());
+    for c in arg.chars() {
+        if matches!(c, '\\' | '$' | '^') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// POSIX-shell single quoting.
+fn sh_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The `sh -c` script a new window runs: `command` (a full shell command
+/// line, as on every backend), started in `cwd`.
+fn screen_window_script(cwd: Option<&std::path::Path>, command: &str) -> String {
+    match cwd {
+        Some(cwd) => format!(
+            "cd -- {} && {command}",
+            sh_single_quote(&cwd.to_string_lossy())
+        ),
+        None => command.to_string(),
+    }
+}
+
+/// The `screen -Q windows` format this adapter lists windows with: one
+/// `<number>\t<title>` line per window (screen expands `\t`/`\n` itself).
+const SCREEN_WINDOW_LIST_FORMAT: &str = "%n\\t%t\\n";
+
+/// How long [`ScreenMultiplexer::tag_pane`] keeps setting a window's title
+/// until the window listing shows it.
+const SCREEN_TITLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Parse output of `screen -Q windows` with [`SCREEN_WINDOW_LIST_FORMAT`]
+/// into `(number, title)` pairs. Titles may contain spaces.
+fn parse_window_records(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (number, title) = line.split_once('\t')?;
+            (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+                .then(|| (number.to_string(), title.to_string()))
+        })
+        .collect()
+}
+
+/// Whether `pane` is a screen window number (how this adapter reports the
+/// window a split region shows).
+fn is_screen_window_number(pane: &str) -> bool {
+    !pane.is_empty() && pane.chars().all(|c| c.is_ascii_digit())
+}
+
 /// Resolve the directory the test harness wants `screen` to use for its
 /// per-user socket.
 ///
@@ -234,6 +295,43 @@ impl ScreenMultiplexer {
         info!(session_name = %session_name, "Agent-harbor layout initialized successfully");
         Ok(())
     }
+
+    /// The windows of session `$STY` as `(number, title)` pairs, or `None`
+    /// when this screen does not answer the formatted query (not inside a
+    /// session, or a release whose `windows` command takes no format).
+    ///
+    /// The formatted query is used because the plain `screen -Q windows`
+    /// prints nothing for a session without an attached display.
+    fn window_records(&self) -> Result<Option<Vec<(String, String)>>, MuxError> {
+        let session_name = std::env::var("STY").unwrap_or_default();
+        if session_name.is_empty() {
+            return Ok(None);
+        }
+        let mut command = screen_command();
+        command
+            .arg("-S")
+            .arg(&session_name)
+            .arg("-Q")
+            .arg("windows")
+            .arg(SCREEN_WINDOW_LIST_FORMAT);
+        let output = screen_output(command, "query windows (formatted)")?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !stdout.contains('\t') {
+            return Ok(None);
+        }
+        Ok(Some(parse_window_records(&stdout)))
+    }
+
+    /// Window numbers of `$STY` (empty when they cannot be listed).
+    fn window_numbers(&self) -> std::collections::BTreeSet<String> {
+        match self.window_records() {
+            Ok(Some(records)) => records.into_iter().map(|(number, _)| number).collect(),
+            _ => std::collections::BTreeSet::new(),
+        }
+    }
 }
 
 impl Multiplexer for ScreenMultiplexer {
@@ -316,7 +414,12 @@ impl Multiplexer for ScreenMultiplexer {
         }
 
         // Create a new window within this layout with the task name as its title
-        // screen -S <session_name> -X screen -t <task_name>
+        // screen -S <session_name> -X screen -t <task_name> [sh -c <script>]
+        //
+        // With an init command the window runs it (through `sh -c`, as a
+        // full command line), instead of an idle shell; screen closes the
+        // window when it exits. Every argument is escaped for screen's own
+        // `$VAR` / `^X` / backslash substitution.
         let mut new_window_command = screen_command();
         new_window_command
             .arg("-S")
@@ -324,7 +427,12 @@ impl Multiplexer for ScreenMultiplexer {
             .arg("-X")
             .arg("screen")
             .arg("-t")
-            .arg(task_name);
+            .arg(escape_screen_command_arg(task_name));
+        if let Some(init_command) = opts.init_command {
+            new_window_command.arg("sh").arg("-c").arg(escape_screen_command_arg(
+                &screen_window_script(opts.cwd, init_command),
+            ));
+        }
         if let Err(error) = screen_output(new_window_command, "screen -t task") {
             debug!(error = %error, session_name = %session_name, task_name = %task_name, "Screen window creation did not complete");
         }
@@ -400,13 +508,28 @@ impl Multiplexer for ScreenMultiplexer {
         screen_checked_output(focus_command, "focus split region")?;
 
         // screen -S <session_name> -X screen
+        //
+        // The windows listed before and after tell which window the new
+        // region shows: its number is the pane id this returns, so the pane
+        // can be addressed (`-p`), focused and marked later.
+        let windows_before = self.window_numbers();
         let mut new_region_window_command = screen_command();
         new_region_window_command.arg("-S").arg(&session_name).arg("-X").arg("screen");
         screen_checked_output(new_region_window_command, "create split shell")?;
+        let new_windows: Vec<String> =
+            self.window_numbers().difference(&windows_before).cloned().collect();
+        let new_window = match new_windows.as_slice() {
+            [number] => Some(number.clone()),
+            _ => None,
+        };
         // -- Finish split --
 
         let mut stuff_command = screen_command();
-        stuff_command.arg("-S").arg(&session_name).arg("-X").arg("stuff");
+        stuff_command.arg("-S").arg(&session_name);
+        if let Some(number) = new_window.as_deref() {
+            stuff_command.arg("-p").arg(number);
+        }
+        stuff_command.arg("-X").arg("stuff");
 
         if let Some(cwd) = opts.cwd {
             debug!(cwd = %cwd.display(), "Setting working directory for pane");
@@ -416,13 +539,11 @@ impl Multiplexer for ScreenMultiplexer {
         stuff_command.arg(stuff_text);
         screen_checked_output(stuff_command, "stuff split command")?;
 
-        // For screen, we don't have reliable pane IDs like tmux
-        // Screen's window concept is different - it's more like a window manager
-        // We'll return the session name as the "pane ID" since operations need the session
-        // In reality, screen commands operate on the current window or need -p to specify
-        // For now, return an identifier that includes session and window info
-        // The actual window targeting in run_command will use session-level commands
-        let pane_id = format!("{}:screen", session_name);
+        // A screen region shows a window; the new window's number identifies
+        // the "pane". When it could not be told apart (the listing failed, or
+        // another window appeared concurrently), fall back to an identifier
+        // that names the session only.
+        let pane_id = new_window.unwrap_or_else(|| format!("{}:screen", session_name));
 
         info!(pane_id = %pane_id, direction = ?dir, "Pane split successfully");
         Ok(pane_id)
@@ -516,11 +637,14 @@ impl Multiplexer for ScreenMultiplexer {
     }
 
     #[instrument(skip(self), fields(component = "ah-mux", operation = "focus_pane"))]
-    fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-        debug!("Focus pane not available in GNU Screen");
-        // Screen doesn't have direct pane focusing via CLI
-        // Users can navigate regions manually
-        Err(MuxError::NotAvailable("screen"))
+    fn focus_pane(&self, pane: &PaneId) -> Result<(), MuxError> {
+        // A pane this adapter can name is a window number (what `split_pane`
+        // returns); selecting it shows that window. Other ids name no window.
+        if !is_screen_window_number(pane) {
+            debug!("Focus pane not available in GNU Screen for this pane id");
+            return Err(MuxError::NotAvailable("screen"));
+        }
+        self.focus_window(pane)
     }
 
     #[instrument(skip(self), fields(component = "ah-mux", operation = "list_windows", filter = ?title_substr))]
@@ -532,6 +656,18 @@ impl Multiplexer for ScreenMultiplexer {
         }
 
         debug!(session_name = %session_name, filter = ?title_substr, "Listing Screen windows");
+
+        // Preferred: the formatted listing, which also works for a session
+        // without an attached display and keeps titles with spaces whole.
+        if let Some(records) = self.window_records()? {
+            let windows: Vec<WindowId> = records
+                .into_iter()
+                .map(|(_, title)| title)
+                .filter(|title| title_substr.is_none_or(|substr| title.contains(substr)))
+                .collect();
+            info!(count = windows.len(), filter = ?title_substr, "Listed Screen windows");
+            return Ok(windows);
+        }
 
         // screen -S <session_name> -Q windows
         let mut command = screen_command();
@@ -551,6 +687,79 @@ impl Multiplexer for ScreenMultiplexer {
 
         info!(count = windows.len(), filter = ?title_substr, "Listed Screen windows");
         Ok(windows)
+    }
+
+    /// Screen keeps no per-window data but the title, so the marker is the
+    /// window's title ([`pane_marker_name`], `-p <number> -X title`). Only a
+    /// window known by number (a split region's window) is marked: a window
+    /// opened by [`Multiplexer::open_window`] is known by the title it was
+    /// given, which already identifies it and is kept
+    /// ([`Multiplexer::pane_markers_replace_window_titles`]).
+    ///
+    /// The window's program may rename it with the title escape sequence
+    /// (`ESC k <name> ESC \\`), which many shell prompts emit: a split's
+    /// window runs the user's shell, and on a loaded machine that shell
+    /// printed its first prompt only after the marker was set, so the window
+    /// lost the marker and the placement was not found again. Dynamic titles
+    /// are therefore turned off for the marked window first (`dynamictitle
+    /// off`, GNU screen 5.0+; an older screen refuses it and only the
+    /// confirmation below applies), and the title is set again until the
+    /// window listing shows it (bounded by [`SCREEN_TITLE_SETTLE_TIMEOUT`]).
+    fn tag_pane(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
+        let title = pane_marker_name(key, value)?;
+        let session_name = std::env::var("STY").unwrap_or_default();
+        if session_name.is_empty() || !is_screen_window_number(pane) {
+            return Err(MuxError::NotAvailable("screen"));
+        }
+        let window_command = |args: &[&str]| {
+            let mut command = screen_command();
+            command.arg("-S").arg(&session_name).arg("-p").arg(pane).arg("-X").args(args);
+            command
+        };
+        if let Err(error) =
+            screen_checked_output(window_command(&["dynamictitle", "off"]), "dynamictitle off")
+        {
+            debug!(%error, pane, "screen kept dynamic titles on (older than 5.0?)");
+        }
+        let escaped = escape_screen_command_arg(&title);
+        let deadline = std::time::Instant::now() + SCREEN_TITLE_SETTLE_TIMEOUT;
+        loop {
+            screen_checked_output(window_command(&["title", &escaped]), "title window")?;
+            let shown = self.window_records()?.is_some_and(|records| {
+                records.iter().any(|(number, shown)| number == pane && *shown == title)
+            });
+            if shown {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(MuxError::CommandFailed(format!(
+                    "screen window {pane} did not keep the title {title:?} within \
+                     {SCREEN_TITLE_SETTLE_TIMEOUT:?}"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Windows of `$STY` whose title is the marker; each is reported as
+    /// both window and pane (screen's windows are what its regions show).
+    fn find_tagged_panes(&self, key: &str, value: &str) -> Result<Vec<TaggedPane>, MuxError> {
+        let title = pane_marker_name(key, value)?;
+        let Some(records) = self.window_records()? else {
+            return Err(MuxError::NotAvailable("screen"));
+        };
+        Ok(records
+            .into_iter()
+            .filter(|(_, window_title)| *window_title == title)
+            .map(|(number, _)| TaggedPane {
+                window: number.clone(),
+                pane: number,
+            })
+            .collect())
+    }
+
+    fn pane_markers_replace_window_titles(&self) -> bool {
+        true
     }
 
     #[instrument(skip(self), fields(component = "ah-mux", operation = "list_panes"))]
@@ -855,7 +1064,7 @@ impl TestMultiplexer for ScreenMultiplexer {
 mod tests {
     use std::{thread, time::Duration};
 
-    use ci_skip_tracker::skip_in_ci;
+    use ci_skip_tracker::{skip_in_ci, skip_void};
     use serial_test::serial;
 
     use super::*;
@@ -1083,6 +1292,73 @@ mod tests {
         None
     }
 
+    /// Regression (Self-Hosted-Fleet M6): a split's window runs the user's
+    /// shell, whose prompt may rename the window with the title escape
+    /// sequence; on a loaded machine that happened after the marker was set,
+    /// the placement lost its marker and was not found again. A marked window
+    /// keeps the marker whatever its program prints afterwards.
+    #[test]
+    #[serial]
+    fn test_screen_tag_pane_survives_a_title_escape_sequence() {
+        let name = format!("tag-esc-{}", std::process::id());
+        let Some(sty) = start_session(&name) else {
+            skip_void!("GNU screen is not available");
+        };
+        let previous = env::var("STY").ok();
+        env::set_var("STY", &sty);
+        let mux = ScreenMultiplexer;
+        let emitted = std::env::temp_dir().join(format!("ah-screen-title-{}", std::process::id()));
+        let _ = std::fs::remove_file(&emitted);
+        let before = mux.window_numbers();
+        // A window whose program renames it once the marker is (normally)
+        // already set, as a slow shell's first prompt does.
+        let script = format!(
+            "sleep 2; printf '\\033kclobbered\\033\\\\'; touch {}; exec sleep 60",
+            emitted.display()
+        );
+        let mut command = screen_command();
+        command.args(["-S", &sty, "-X", "screen", "sh", "-c", &script]);
+        screen_checked_output(command, "open the test window").expect("open a window");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let window = loop {
+            let new: Vec<String> = mux.window_numbers().difference(&before).cloned().collect();
+            if let [window] = new.as_slice() {
+                break window.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the test window never listed"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let result = mux.tag_pane(&window, "ah_attach_session", "s1");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !emitted.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Give screen the moment it takes to process the escape sequence.
+        std::thread::sleep(Duration::from_millis(500));
+        let tagged = mux.find_tagged_panes("ah_attach_session", "s1");
+        let printed = emitted.exists();
+        let mut kill = screen_command();
+        kill.args(["-S", &sty, "-p", &window, "-X", "kill"]);
+        let _ = screen_output(kill, "kill the test window");
+        stop_session(&sty);
+        let _ = std::fs::remove_file(&emitted);
+        match previous {
+            Some(value) => env::set_var("STY", value),
+            None => env::remove_var("STY"),
+        }
+        result.expect("tag the window");
+        assert!(printed, "the window must have printed its title sequence");
+        let tagged = tagged.expect("list the marked windows");
+        assert_eq!(
+            tagged.iter().map(|pane| pane.pane.as_str()).collect::<Vec<_>>(),
+            vec![window.as_str()],
+            "the window must keep its marker after renaming itself"
+        );
+    }
+
     /// Stop and kill the screen session
     pub(crate) fn stop_session(sty: &str) {
         let mut command = screen_command();
@@ -1151,6 +1427,67 @@ mod tests {
         // Test with None
         let res = ScreenMultiplexer::resolve_current_pane(None).unwrap();
         assert_eq!(res, None);
+    }
+
+    /// Screen substitutes `$VAR`, `^X` and backslash escapes in `-X`
+    /// arguments; each is escaped so a command line reaches the window as
+    /// written. A window's script starts in its cwd, quoted for `sh`.
+    #[test]
+    fn test_screen_command_args_are_escaped_and_scripts_quoted() {
+        assert_eq!(
+            escape_screen_command_arg(r"a\b $HOME ^A plain"),
+            r"a\\b \$HOME \^A plain"
+        );
+        assert_eq!(escape_screen_command_arg("ah-attach-1"), "ah-attach-1");
+        assert_eq!(
+            screen_window_script(Some(std::path::Path::new("/tmp/it's here")), "ah x"),
+            r"cd -- '/tmp/it'\''s here' && ah x"
+        );
+        assert_eq!(screen_window_script(None, "ah x"), "ah x");
+    }
+
+    /// The formatted window listing keeps titles with spaces whole and skips
+    /// anything that is not a `<number>\t<title>` record.
+    #[test]
+    fn test_parse_window_records() {
+        let output = "0\tbash\n1\tah-attach-s1\n2\tah_attach_session=s2\n3\ttitle with spaces\n\
+                      garbage\nx\tnot-a-number\n";
+        assert_eq!(
+            parse_window_records(output),
+            vec![
+                ("0".to_string(), "bash".to_string()),
+                ("1".to_string(), "ah-attach-s1".to_string()),
+                ("2".to_string(), "ah_attach_session=s2".to_string()),
+                ("3".to_string(), "title with spaces".to_string()),
+            ]
+        );
+        assert!(parse_window_records("").is_empty());
+        assert!(is_screen_window_number("12"));
+        assert!(!is_screen_window_number("ah-attach-1"));
+        assert!(!is_screen_window_number(""));
+    }
+
+    /// A window known only by its title (one `open_window` made) is not
+    /// re-titled by a marker; a bad marker value is refused.
+    #[test]
+    #[serial]
+    fn test_screen_tag_pane_keeps_titled_windows() {
+        let previous = env::var("STY").ok();
+        env::set_var("STY", "1.m6-unit");
+        let mux = ScreenMultiplexer;
+        assert!(matches!(
+            mux.tag_pane(&"ah-attach-s1".to_string(), "ah_attach_session", "s1"),
+            Err(MuxError::NotAvailable("screen"))
+        ));
+        assert!(matches!(
+            mux.tag_pane(&"3".to_string(), "ah_attach_session", "a b"),
+            Err(MuxError::ConfigurationError(_))
+        ));
+        assert!(mux.pane_markers_replace_window_titles());
+        match previous {
+            Some(value) => env::set_var("STY", value),
+            None => env::remove_var("STY"),
+        }
     }
 
     /// Verifies methods return NotAvailable error when screen is not running.

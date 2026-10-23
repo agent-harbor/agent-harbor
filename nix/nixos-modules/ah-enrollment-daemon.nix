@@ -47,6 +47,15 @@ let
     in
     if lib.hasPrefix "/var/lib/" path then lib.removePrefix "/var/lib/" path else null;
 
+  # The served workspace directories, as the daemon reads them from
+  # AH_EXECUTOR_WORKSPACE_ROOTS (an OS path list).
+  workspaceRoots = map toString cfg.workspaceRoots;
+  # `ProtectHome = "tmpfs"` hides /home and /root: a served directory there
+  # must be bound into the unit's namespace like /home/agent. The `-` prefix
+  # tolerates a directory that does not exist yet.
+  hiddenByProtectHome =
+    path: lib.hasPrefix "/home/" path || path == "/root" || lib.hasPrefix "/root/" path;
+
   # Self-Hosted-Fleet M3 / §3.2: declarative operator enrollments. Each token
   # file reaches the unit as a systemd credential and is redeemed by the
   # `ah enroll install` run below; `--unless-enrolled` makes every later start
@@ -132,6 +141,29 @@ in
         chmod/chowns this tree at startup to the §2.3.1 layout
         (`0700 ah-enroll:ah-enroll` for subdirs, `0640
         ah-enroll:ah-enroll-admin` for `enrollments.toml`, etc.).
+      '';
+    };
+
+    workspaceRoots = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      example = [ "/srv/ah-workspaces" ];
+      description = ''
+        The directories this executor serves hosted session workspaces
+        from (Executor-Enrollment.md §6.9, "Workspace roots"): a hosted
+        workspace root, and an `ExecuteAgent` cwd, is served only inside
+        one of them, and never when it is, is inside, or contains one of
+        the daemon's own directories.
+
+        Empty (the default) serves only the home of the account agent
+        sessions run as (`/home/agent`) and the daemon's default agent
+        workspace — never all of `/home`, which on a multi-user executor
+        would let one session's operations reach another user's home.
+        When set, it is passed to the daemon as
+        `AH_EXECUTOR_WORKSPACE_ROOTS`, which overrides the
+        `enrollment.workspace-roots` configuration key, and each directory
+        is made writable (and, below `/home` or `/root`, visible) inside
+        the unit.
       '';
     };
 
@@ -253,6 +285,10 @@ in
   config = {
     assertions = [
       {
+        assertion = builtins.all (path: lib.hasPrefix "/" path) workspaceRoots;
+        message = "services.agent-harbor.enrollment-daemon.workspaceRoots must be absolute paths";
+      }
+      {
         assertion = lib.all validEnrollmentName (lib.attrNames cfg.enrollments);
         message = "services.agent-harbor.enrollment-daemon.enrollments: names must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}";
       }
@@ -281,6 +317,23 @@ in
     users.groups.${cfg.user} = { };
     users.groups.${cfg.adminGroup} = { };
     users.groups.${cfg.clientGroup} = { };
+
+    # The account agent sessions run as (Executor-Enrollment.md §2.3.3):
+    # the daemon's own account never is one, and the unit below already
+    # binds and writes `/home/agent` for it. Without it (and without
+    # `agent-session-user`), the daemon falls back on inferring each
+    # workspace's owner and refuses the session when that is itself or
+    # root. `mkDefault` so an image that provisions `agent` with its own
+    # uid, shell and groups (ah-linux-nixos-base.nix) keeps them.
+    users.users.agent = {
+      isSystemUser = lib.mkDefault true;
+      group = lib.mkDefault "agent";
+      home = lib.mkDefault "/home/agent";
+      createHome = lib.mkDefault true;
+      description = lib.mkDefault "Agent Harbor agent session user";
+      extraGroups = [ cfg.clientGroup ];
+    };
+    users.groups.agent = { };
 
     # Make the `ah` binary available system-wide so `ah enroll daemon
     # enable` and the admin/client CLI flows resolve without operators
@@ -402,8 +455,12 @@ in
         ReadWritePaths = [
           cfg.stateDir
           "/home/agent"
-        ];
-        BindPaths = [ "/home/agent" ];
+        ]
+        ++ map (path: "-" + path) workspaceRoots;
+        BindPaths = [
+          "/home/agent"
+        ]
+        ++ map (path: "-" + path) (builtins.filter hiddenByProtectHome workspaceRoots);
 
         RestrictAddressFamilies = [
           "AF_INET"
@@ -456,6 +513,15 @@ in
         # the `ah enroll daemon enable` flow aligned without having to
         # pass an explicit `--control-socket` flag.
         XDG_RUNTIME_DIR = cfg.runtimeDir;
+        # The account this unit runs the daemon as, so the daemon knows it is
+        # the service and never a user's own daemon, which runs agent
+        # sessions as itself, even when `user` is not `ah-enroll`
+        # (Executor-Enrollment.md §2.3.3).
+        AH_ENROLLMENT_SERVICE_USER = cfg.user;
+      }
+      // lib.optionalAttrs (workspaceRoots != [ ]) {
+        # The served workspace directories (`workspaceRoots`).
+        AH_EXECUTOR_WORKSPACE_ROOTS = lib.concatStringsSep ":" workspaceRoots;
       };
     };
   };

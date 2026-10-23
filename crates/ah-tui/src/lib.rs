@@ -18,10 +18,16 @@ pub mod golden;
 pub mod inline_prompt;
 pub mod msg;
 pub mod native_tui_question_pipe;
+pub mod notification_inject;
 pub mod record;
 pub mod recorder_control_link;
 pub mod replay;
 pub mod scheduled_tasks;
+/// The recorded session's safety machinery: its removal policy, its
+/// enforcement self-test, and the gate the question pipe asks before it
+/// answers a destructive-command confirmation.
+/// @spec specs/Agent-Safety-Prompts.md
+pub mod session_safety;
 pub mod session_viewer_deps;
 pub mod settings;
 pub mod shell_completion;
@@ -34,6 +40,13 @@ pub mod tui_config;
 pub mod view;
 pub mod view_model;
 pub mod viewer;
+
+// The unit tests' own `AH_HOME`, as every ah-tui test binary has: the
+// Settings dialog's User scope must never resolve to the real user
+// configuration in a test.
+#[cfg(test)]
+#[path = "../tests/support/user_config_home.rs"]
+mod user_config_home;
 
 // Re-export input types for testing and advanced usage
 pub use view_model::input::{InputResult, InputState};

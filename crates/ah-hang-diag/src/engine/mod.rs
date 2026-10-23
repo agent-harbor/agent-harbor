@@ -219,6 +219,23 @@ impl DiagnosticBackend for UnsupportedBackend {
 /// Agreement keeps the higher confidence and both levels' evidence; a
 /// disagreement is settled by confidence, and the loser's reading is kept in
 /// the evidence rather than silently dropped.
+///
+/// [`BlockedCategory::Unknown`] is the one reading that never wins on
+/// confidence, **in either direction**. "I am certain it is not any of
+/// these" is not an answer, and a level can reach it with a high number
+/// honestly: Linux's L1 aggregates its per-thread readings by how far they
+/// agree, so a single-threaded process in no syscall at all gives `Unknown`
+/// at 100% — which, taken as a verdict, both discards the other level's
+/// real reading and (through [`HangDiagnosticEngine`]'s early stop) ends the
+/// ladder before L2's stacks and L3's sockets ever run.
+///
+/// So an `Unknown` arriving over a named reading is recorded as evidence and
+/// nothing more, and a named reading arriving over an `Unknown` supersedes
+/// it whatever the two confidences are. Guarding only the first direction
+/// would leave the defect in place one step further along: the ladder would
+/// go on climbing (the early stop no longer trips on `Unknown`), L1, L2 and
+/// L3 would each name the category, and the conclusion would still be
+/// `Unknown` with every one of those readings demoted to an evidence line.
 pub fn merge_classifications(
     prior: Classification,
     later: Classification,
@@ -231,6 +248,26 @@ pub fn merge_classifications(
             confidence * 100.0
         )
     };
+    if later.category == BlockedCategory::Unknown && prior.category != BlockedCategory::Unknown {
+        let mut merged = prior;
+        merged.evidence.push(format!(
+            "{} — nothing it could name, so the earlier reading stands",
+            tag(later.category, later.confidence)
+        ));
+        return merged;
+    }
+    if prior.category == BlockedCategory::Unknown && later.category != BlockedCategory::Unknown {
+        let mut merged = later;
+        let mut evidence = prior.evidence;
+        evidence.push(format!(
+            "superseded the earlier reading {} ({:.0}%), which named nothing",
+            prior.category.code(),
+            prior.confidence * 100.0
+        ));
+        evidence.extend(merged.evidence);
+        merged.evidence = evidence;
+        return merged;
+    }
     if later.category == prior.category {
         let mut merged = if later.confidence >= prior.confidence {
             later.clone()
@@ -333,11 +370,17 @@ impl Report {
 impl HangDiagnosticEngine {
     /// An engine over `backend`, with the default runtime probes.
     pub fn new(backend: Arc<dyn DiagnosticBackend>, config: EngineConfig) -> Self {
+        // `[anti_halting] interactive_patterns` add to the built-in prompts.
+        // One that is not a valid regular expression is skipped; the
+        // configuration layer that reads them reports it
+        // (`ah_command_trace_server::anti_halting::AntiHaltingSettings`).
+        let mut prompts = InteractivePatternMatcher::new();
+        prompts.add_patterns(config.interactive_patterns.iter().map(String::as_str));
         Self {
             backend,
             probes: Arc::new(RuntimeProbeRegistry::with_defaults()),
             config,
-            prompts: InteractivePatternMatcher::new(),
+            prompts,
         }
     }
 
@@ -372,12 +415,42 @@ impl HangDiagnosticEngine {
         self.backend.platform()
     }
 
+    /// The backend's process inspector — what a caller monitoring the same
+    /// processes uses to tell whether one is still running (and is still the
+    /// process it was), with the platform support the engine has.
+    pub fn inspector(&self) -> &dyn ah_proc_inspect::ProcessInspector {
+        self.backend.inspector()
+    }
+
     fn should_stop(
         &self,
         report: &Report,
         level: DiagnosticLevel,
         total: &DiagnosticBudget,
         cancel: &AtomicBool,
+    ) -> Option<String> {
+        self.should_stop_on(report, level, total, cancel, true)
+    }
+
+    /// [`Self::should_stop`], with `confident` deciding whether a confident
+    /// classification is by itself a reason to stop.
+    ///
+    /// It is not after L0 of a **progress-aware** diagnosis. Progress is a
+    /// rate, and L0 takes only the first of the two samples it needs, so a
+    /// ladder that ends at L0 has never asked whether the command is
+    /// working — and concludes a command that is, as stalled, on the
+    /// strength of one momentary wait reading. (`sleep 600` on Linux reads
+    /// as a confident `WaitingForEvent` at L0 from its `wchan` alone; so
+    /// does any command between two pieces of work.) The second sample is
+    /// L1's, which is why the engine's own table calls L1 the level "a
+    /// progressing command ends at".
+    fn should_stop_on(
+        &self,
+        report: &Report,
+        level: DiagnosticLevel,
+        total: &DiagnosticBudget,
+        cancel: &AtomicBool,
+        confident: bool,
     ) -> Option<String> {
         if cancel.load(Ordering::Relaxed) {
             return Some("cancelled".to_string());
@@ -388,7 +461,13 @@ impl HangDiagnosticEngine {
                 self.config.max_level
             ));
         }
-        if report.classification.confidence >= self.config.early_stop_confidence {
+        // Confidence stops the ladder only about something it can name: a
+        // confident `Unknown` is the state the next level exists to
+        // resolve, not a reason to skip it.
+        if confident
+            && report.classification.category != BlockedCategory::Unknown
+            && report.classification.confidence >= self.config.early_stop_confidence
+        {
             return Some(format!(
                 "{:.0}% confident at {level}",
                 report.classification.confidence * 100.0
@@ -525,7 +604,17 @@ impl HangDiagnosticEngine {
         notify_done(level, &report.classification);
 
         let mut verdict = Verdict::Stalled;
-        let mut stopped_by: Option<String> = self.should_stop(&report, level, &total, cancel);
+        let mut stopped_by: Option<String> = self.should_stop_on(
+            &report,
+            level,
+            &total,
+            cancel,
+            // See `should_stop_on`: a progress-aware diagnosis has taken
+            // only its first progress sample here, so however sure L0 is of
+            // what the command is waiting in, it cannot yet know whether
+            // the command is waiting at all.
+            !request.progress_aware,
+        );
 
         // ── L1 ────────────────────────────────────────────────────────────
         let level = DiagnosticLevel::L1;
@@ -583,6 +672,7 @@ impl HangDiagnosticEngine {
             let plan = StackPlan {
                 samples: self.config.stack_samples,
                 interval: self.config.stack_sample_interval(),
+                stable_samples: self.config.stable_stack_samples,
             };
             let mut focus_exited = false;
             let active = match session.level2(focus, &plan, &budget, cancel) {
@@ -872,6 +962,62 @@ mod merge_tests {
         );
         assert_eq!(merged.category, BlockedCategory::Network);
         assert!(merged.evidence.iter().any(|line| line.contains("POLL")));
+    }
+
+    /// A later level that names nothing never overrides one that did,
+    /// however sure of its nothing it is.
+    #[test]
+    fn a_confident_unknown_does_not_supersede_a_real_reading() {
+        let merged = merge_classifications(
+            Classification::new(BlockedCategory::BusyLoop, 0.5).with_evidence("L0: 99% CPU"),
+            Classification::new(BlockedCategory::Unknown, 1.0),
+            DiagnosticLevel::L1,
+        );
+        assert_eq!(merged.category, BlockedCategory::BusyLoop);
+        assert!((merged.confidence - 0.5).abs() < f32::EPSILON);
+        assert!(
+            merged.evidence.iter().any(|line| line.contains("the earlier reading stands")),
+            "{:?}",
+            merged.evidence
+        );
+    }
+
+    /// And the other direction: a level that **names** the category wins
+    /// over an earlier `Unknown` however sure that `Unknown` was.
+    ///
+    /// Guarding only the first direction leaves the defect one step
+    /// further along — with the early stop no longer tripping on
+    /// `Unknown`, every later level gets to run, names the category, and
+    /// is demoted to an evidence line under a conclusion that still says
+    /// `Unknown`.
+    #[test]
+    fn a_named_reading_supersedes_an_earlier_unknown_however_confident() {
+        let merged = merge_classifications(
+            Classification::new(BlockedCategory::Unknown, 0.99)
+                .with_evidence("L0: in no syscall at all"),
+            Classification::new(BlockedCategory::Network, 0.6),
+            DiagnosticLevel::L1,
+        );
+        assert_eq!(merged.category, BlockedCategory::Network);
+        assert!((merged.confidence - 0.6).abs() < f32::EPSILON, "{merged:?}");
+        assert!(
+            merged.evidence.iter().any(|line| line.contains("in no syscall at all")),
+            "the superseded reading's evidence is kept: {:?}",
+            merged.evidence
+        );
+    }
+
+    /// But a level that can only say `Unknown` still records its
+    /// confidence when there was nothing to keep.
+    #[test]
+    fn an_unknown_over_an_unknown_is_still_a_merge() {
+        let merged = merge_classifications(
+            Classification::new(BlockedCategory::Unknown, 0.2),
+            Classification::new(BlockedCategory::Unknown, 0.7),
+            DiagnosticLevel::L1,
+        );
+        assert_eq!(merged.category, BlockedCategory::Unknown);
+        assert!((merged.confidence - 0.7).abs() < f32::EPSILON);
     }
 
     #[test]

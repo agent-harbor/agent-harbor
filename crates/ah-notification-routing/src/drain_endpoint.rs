@@ -7,8 +7,10 @@
 //! A reader of a session's queue that runs **inside** the agent's sandbox —
 //! the `native-hook` reader (`ah agent notification-hook`, milestone M4), the
 //! Active Proxy's `proxy-inject` reader when the transparent-capture proxy
-//! runs in the sandbox with the agent (milestone M5), and the session's own
-//! `ah agent monitor`, which records its presence and deliveries — cannot
+//! runs in the sandbox with the agent (milestone M5), TUI injection's `tui-inject`
+//! reader when the recorder that hosts it runs in a sandbox (milestone M6), and
+//! the session's own `ah agent monitor`, which records its presence and
+//! deliveries — cannot
 //! write its rows, because the sandbox denies it the daemon database write.
 //! So the launcher that builds the sandbox binds a Unix socket **outside** it,
 //! scoped to one session and one reader, and the reader asks it for the next
@@ -55,6 +57,20 @@
 //! position from that transaction ([`DrainResponse::MonitorRecorded`]). The
 //! trusted side bounds the position by the session's newest event, so a
 //! holder cannot mark events delivered that do not exist yet.
+//!
+//! ## The monitor's stream
+//!
+//! Every sandbox hides the daemon database from the agent
+//! (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+//! path"), so a session's own monitor inside one cannot read its queue there
+//! either. It reads through the same monitor endpoint: `read` carries the
+//! position `through` it has written out and is answered with the session's
+//! events after it, at most [`MAX_EVENTS_PER_MONITOR_READ`], and whether the
+//! session had ended when the read began ([`DrainResponse::MonitorEvents`]).
+//! The lifecycle is read before the events, as the database route reads it, so
+//! a monitor that sees `ended` with nothing `remaining` has seen every event
+//! appended before the end. A read consumes nothing: the monitor still records
+//! each delivery before it writes it out.
 //! - [`request_drain`] is the bounded client exchange.
 //! - [`notice_of`] is the one projection of a queued event into the
 //!   [`AgentNotice`] every reader renders.
@@ -62,11 +78,25 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ah_domain_types::notification_notice::{AgentNotice, NoticeTrust};
+use ah_domain_types::notification_notice::{AgentNotice, NoticeTrust, SupersessionKind};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_event::NotificationEvent;
 use crate::model::Trust;
+
+/// The session a drain endpoint handed down by an enclosing launcher is
+/// scoped to (`ah sandbox --session-id`). A launch reuses a handed-down
+/// endpoint only for a session of exactly this id; for any other the endpoint
+/// would drain the wrong queue, so it is ignored.
+pub const ENV_NOTIFICATION_DRAIN_SESSION_ID: &str = "AH_NOTIFICATION_DRAIN_SESSION_ID";
+
+/// The socket of a `tui-inject` drain endpoint an enclosing launcher bound
+/// outside the sandbox (milestone M6): a recorder running inside that sandbox,
+/// which types its session's events into its agent, claims them through it
+/// instead of advancing its cursor in a database the sandbox makes read-only.
+/// Scoped by [`ENV_NOTIFICATION_DRAIN_SESSION_ID`]; a recorder uses it only for
+/// exactly its own session.
+pub const ENV_NOTIFICATION_TUI_DRAIN_SOCKET: &str = "AH_NOTIFICATION_TUI_DRAIN_SOCKET";
 
 /// The wire version. A request that does not carry exactly this is refused
 /// rather than interpreted.
@@ -92,6 +122,12 @@ pub const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
 /// monitor asks before it writes, so none may stall on a wedged endpoint; past
 /// this bound the client delivers nothing and the events wait.
 pub const CLIENT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The most events one monitor `read` answers with (module docs, "The
+/// monitor's stream"); the rest are reported as `remaining` and read next.
+/// Keeps an answer well inside [`MAX_RESPONSE_BYTES`] however long the queue
+/// grew while no monitor read it.
+pub const MAX_EVENTS_PER_MONITOR_READ: usize = 256;
 
 /// One request: "the next batch, please". Nothing in it can choose a queue.
 ///
@@ -141,6 +177,10 @@ pub enum DrainOp {
     RecordDelivery,
     /// The session's own monitor exits (`MonitorPresence::withdraw`).
     Withdraw,
+    /// The session's own monitor reads the events after `through`, and
+    /// whether the session has ended (module docs, "The monitor's stream").
+    /// Consumes nothing.
+    Read,
 }
 
 impl DrainRequest {
@@ -170,7 +210,8 @@ impl DrainRequest {
 
     /// A monitor-presence request: [`DrainOp::Heartbeat`] or
     /// [`DrainOp::RecordDelivery`] with the position `through`, or
-    /// [`DrainOp::Withdraw`] with none.
+    /// [`DrainOp::Withdraw`] with none, or a [`DrainOp::Read`] of the events
+    /// after `through`.
     #[must_use]
     pub fn monitor(op: DrainOp, through: Option<u64>) -> Self {
         Self {
@@ -243,6 +284,20 @@ pub enum DrainResponse {
     },
     /// A monitor's heartbeat or withdrawal was recorded.
     Acknowledged,
+    /// A monitor's read: the session's events after the position it asked
+    /// from, oldest first, in the queue's own event shape (the monitor writes
+    /// them out as they are).
+    MonitorEvents {
+        /// The session the endpoint is scoped to.
+        session_id: String,
+        /// Whether the session had ended when the read began, before its
+        /// events were read.
+        ended: bool,
+        /// The events, at most [`MAX_EVENTS_PER_MONITOR_READ`].
+        events: Vec<NotificationEvent>,
+        /// How many further events wait beyond these.
+        remaining: usize,
+    },
     /// The request was not served, and why. Nothing was drained.
     Refused {
         /// The substrate's reason, for the client's log.
@@ -400,5 +455,107 @@ pub fn notice_of(event: &NotificationEvent) -> AgentNotice {
         },
         retracted: event.retracted,
         supersedes: event.supersedes,
+        // Only a replacement says so on this wire. A retraction goes without
+        // `supersession` — the shape it has had since retraction events
+        // existed, which a client reads as a retraction
+        // (`SupersessionKind::of_recorded`) — because `AgentNotice` refuses
+        // unknown keys: an `ah agent notification-hook` that predates the
+        // field would refuse the whole batch, which the hook's single-shot
+        // drain has already marked delivered. A replacement has no older shape
+        // to keep.
+        supersession: event.supersession.filter(|kind| *kind == SupersessionKind::Replacement),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_event::{EventKind, EventSeverity};
+    use crate::agent_event_queue::RETRACTION_SOURCE;
+    use chrono::Utc;
+
+    /// [`AgentNotice`] as a client that predates `supersession` decodes it:
+    /// the same keys without that one, and an unknown key refused.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)] // Only whether it decodes matters.
+    struct PreSupersessionNotice {
+        id: u64,
+        kind: String,
+        severity: String,
+        source: String,
+        summary: String,
+        follow_up: Option<String>,
+        trust: NoticeTrust,
+        retracted: bool,
+        supersedes: Option<u64>,
+    }
+
+    fn event(
+        id: u64,
+        source: &str,
+        supersedes: Option<u64>,
+        supersession: Option<SupersessionKind>,
+    ) -> NotificationEvent {
+        NotificationEvent {
+            id,
+            ts: Utc::now(),
+            kind: EventKind::new("process.timeout").expect("kind"),
+            severity: EventSeverity::Warning,
+            source: source.to_string(),
+            summary: format!("event {id}"),
+            follow_up: None,
+            trust: Trust::Substrate,
+            correlation_id: None,
+            retracted: false,
+            supersedes,
+            supersession,
+        }
+    }
+
+    /// A drain endpoint and the hook that reads it are the same `ah` only
+    /// until the binary is replaced under a running session. An ordinary
+    /// notice and a retraction keep the wire shape a hook that predates
+    /// `supersession` decodes — it refuses unknown keys, and the batch it
+    /// would refuse is already marked delivered — while a newer client still
+    /// reads the retraction as one; a replacement says it is one.
+    #[test]
+    fn test_a_drained_retraction_keeps_the_wire_an_older_hook_reads() {
+        let ordinary = notice_of(&event(1, "executor:builder-02", None, None));
+        let retraction = notice_of(&event(
+            3,
+            RETRACTION_SOURCE,
+            Some(2),
+            Some(SupersessionKind::Retraction),
+        ));
+        let replacement = notice_of(&event(
+            4,
+            "executor:builder-02",
+            Some(1),
+            Some(SupersessionKind::Replacement),
+        ));
+
+        for (what, notice) in [
+            ("an ordinary notice", &ordinary),
+            ("a retraction", &retraction),
+        ] {
+            let json = serde_json::to_value(notice).expect("serialize");
+            assert!(
+                json.get("supersession").is_none(),
+                "{what} keeps the older wire shape: {json}"
+            );
+            if let Err(error) = serde_json::from_value::<PreSupersessionNotice>(json.clone()) {
+                panic!("an older hook decodes {what}: {error}: {json}");
+            }
+        }
+        assert_eq!(
+            retraction.superseded(),
+            Some((2, SupersessionKind::Retraction))
+        );
+
+        let json = serde_json::to_value(&replacement).expect("serialize");
+        assert_eq!(json["supersession"], serde_json::json!("replacement"));
+        let read: AgentNotice = serde_json::from_value(json).expect("a newer client reads it");
+        assert_eq!(read.superseded(), Some((1, SupersessionKind::Replacement)));
     }
 }

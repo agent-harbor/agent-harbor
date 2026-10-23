@@ -1,0 +1,58 @@
+{
+ "label": "P2",
+ "provider": "claude",
+ "mode": "full",
+ "startedAt": "2026-10-22T01:57:59.131Z",
+ "requests": [
+  {
+   "n": 1,
+   "at": "2026-10-22T01:58:07.659Z",
+   "url": "claude.ai/api/organizations",
+   "status": 403,
+   "attempt": 1,
+   "bytes": 0,
+   "headers": {
+    "alt-svc": "",
+    "cache-control": "",
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "date": "",
+    "priority": "",
+    "request-id": "",
+    "server": "",
+    "server-timing": "",
+    "x-robots-tag": "",
+    "x-should-retry": "false"
+   },
+   "errType": "error/permission_error/account_session_invalid",
+   "note": "organizations"
+  }
+ ],
+ "notes": [],
+ "sessionPath": "root",
+ "providerCookieCount": 20,
+ "pageRequestsAtLoad": [
+  {
+   "at": "2026-10-22T01:57:59.639Z",
+   "method": "POST",
+   "url": "claude.ai/cdn-cgi/challenge-platform/h/b/fo/#f84aaf42/#03544c04/#435d7a44",
+   "status": 200,
+   "type": "xhr"
+  }
+ ],
+ "savedAt": "2026-10-22T01:58:07.660Z",
+ "outcome": "STOP-403",
+ "requestCount": 1,
+ "blockedLogoutRequests": [],
+ "pageRequestsTail": [
+  {
+   "at": "2026-10-22T01:58:07.659Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations",
+   "status": 403,
+   "type": "xhr"
+  }
+ ]
+}

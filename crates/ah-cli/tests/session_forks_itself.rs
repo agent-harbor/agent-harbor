@@ -64,7 +64,10 @@
 //! of it exists, and only that invocation writes what the cells assert on.
 //!
 //! The agent is a deterministic shell script behind the production
-//! `AH_CLAUDE_BINARY` override: no real LLM, no credentials, no network.
+//! `AH_CLAUDE_BINARY` override: no real LLM, no real credentials, no network.
+//! `ah claude --non-interactive` refuses to launch without some Claude
+//! credential, so the fixture hands it a fake API key ([`FAKE_ANTHROPIC_API_KEY`])
+//! and removes every ambient one; the script never uses it.
 //!
 //! @tag ah-cli
 //! @tag cli
@@ -110,14 +113,47 @@ const OTHER_SESSION: &str = "ses-not-this-one";
 /// could pass with the delivery dead.
 const ENDPOINT_ROUTE: &str = "via this launch's own session fork endpoint";
 
+/// The Claude credential the launch is given. `ah claude --non-interactive`
+/// refuses a launch with no Claude authentication at all (`ClaudeAgent`'s
+/// preflight); the stand-in agent is a shell script and never sends it
+/// anywhere. Supplied rather than inherited: these cells used to pass only
+/// while the launch projected the developer's own Claude login into the
+/// managed home, and failed everywhere once it stopped (`1dc2eca7f1`).
+const FAKE_ANTHROPIC_API_KEY: &str = "sk-ant-not-a-real-key";
+
+/// The other variables Claude authenticates from. Removed, so whatever the
+/// host exports cannot decide the result.
+const AMBIENT_CLAUDE_CREDENTIALS: [&str; 4] = [
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY_FILE",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "AH_CLAUDE_CREDENTIALS_JSON_FILE",
+];
+
 fn ah_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
 }
 
 /// One launch's worth of scaffolding: a private `AH_HOME`, a working copy, and
 /// the files the agent writes its own observations into.
+///
+/// Two roots. `root` holds what only the launcher uses — `AH_HOME` (with the
+/// managed agent home inside it) and the socket directory — and stays in a
+/// temporary directory, where the socket paths are short.
+/// The agent side holds what the stand-in agent itself runs and writes: the
+/// script, the working copy and every observation file. For a sandboxed launch
+/// it is outside `/tmp` ([`Launch::for_sandbox`]), because the sandbox gives the
+/// agent a private `/tmp`: a script there does not exist for the agent, and an
+/// observation written there vanishes with the sandbox. `AH_HOME` stays under
+/// `/tmp` on purpose, so the sandboxed cell also measures that the launch
+/// carries the managed agent home (and the prompt file in it) across that
+/// private `/tmp`.
+///
+/// Dropping it stops the daemon the launch started, so a failed cell does not
+/// leave `ah daemon serve --daemon-child` running.
 struct Launch {
     root: tempfile::TempDir,
+    _agent_side: tempfile::TempDir,
     ah_home: PathBuf,
     work: PathBuf,
     bin: PathBuf,
@@ -147,12 +183,46 @@ struct Launch {
     log: PathBuf,
 }
 
+impl Drop for Launch {
+    fn drop(&mut self) {
+        stop_daemon(&self.ah_home);
+    }
+}
+
 impl Launch {
+    /// A launch whose agent runs outside any sandbox.
     fn new() -> Self {
-        let root = tempfile::tempdir().expect("tempdir");
+        Self::with_roots(
+            tempfile::tempdir().expect("tempdir"),
+            tempfile::tempdir().expect("agent-side tempdir"),
+        )
+    }
+
+    /// A launch whose agent runs in the Linux local sandbox: the agent side
+    /// lives outside the private `/tmp` the sandbox mounts, as the other
+    /// sandbox suites' fixtures do (`CARGO_TARGET_TMPDIR`), and `root` lives
+    /// directly in `/tmp` rather than in `$TMPDIR`: a `$TMPDIR` below `/tmp`
+    /// (a `nix develop` shell's `/tmp/nix-shell.*`) is carried into the
+    /// sandbox whole, which would make the managed agent home visible whether
+    /// or not the launch carries it.
+    #[cfg(target_os = "linux")]
+    fn for_sandbox() -> Self {
+        Self::with_roots(
+            tempfile::Builder::new()
+                .prefix("ah-sfi-")
+                .tempdir_in("/tmp")
+                .expect("tempdir in /tmp"),
+            tempfile::Builder::new()
+                .prefix("ah-sfi-")
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+                .expect("agent-side tempdir outside /tmp"),
+        )
+    }
+
+    fn with_roots(root: tempfile::TempDir, agent_side: tempfile::TempDir) -> Self {
         let ah_home = root.path().join("ah-home");
-        let work = root.path().join("work");
-        let bin = root.path().join("bin");
+        let work = agent_side.path().join("work");
+        let bin = agent_side.path().join("bin");
         let sockets = root.path().join("s");
         for dir in [&ah_home, &work, &bin, &sockets] {
             std::fs::create_dir_all(dir).expect("create fixture directory");
@@ -174,17 +244,18 @@ impl Launch {
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-qm", "the change under review"]);
         Self {
-            agent_env: root.path().join("agent-environment.txt"),
-            claim: root.path().join("the-launchs-own-agent"),
-            other_agents: root.path().join("later-agents.txt"),
-            wrong_session_stderr: root.path().join("wrong-session.stderr"),
-            wrong_session_status: root.path().join("wrong-session.status"),
-            fork_stdout: root.path().join("fork.stdout"),
-            fork_stderr: root.path().join("fork.stderr"),
-            fork_status: root.path().join("fork.status"),
-            operator_route: root.path().join("operator-route.txt"),
-            log: root.path().join("ah.log"),
+            agent_env: agent_side.path().join("agent-environment.txt"),
+            claim: agent_side.path().join("the-launchs-own-agent"),
+            other_agents: agent_side.path().join("later-agents.txt"),
+            wrong_session_stderr: agent_side.path().join("wrong-session.stderr"),
+            wrong_session_status: agent_side.path().join("wrong-session.status"),
+            fork_stdout: agent_side.path().join("fork.stdout"),
+            fork_stderr: agent_side.path().join("fork.stderr"),
+            fork_status: agent_side.path().join("fork.status"),
+            operator_route: agent_side.path().join("operator-route.txt"),
+            log: agent_side.path().join("ah.log"),
             root,
+            _agent_side: agent_side,
             ah_home,
             work,
             bin,
@@ -300,6 +371,7 @@ impl Launch {
             .env("HOME", self.root.path())
             .env("AH_HOME", &self.ah_home)
             .env("AH_CLAUDE_BINARY", self.bin.join("claude"))
+            .env("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_API_KEY)
             // Pinned so a failure's diagnostics carry the launch's own log:
             // the endpoint's bind and every refusal in this chain are logged
             // and nothing reaches the launcher's stderr, which cost this suite
@@ -343,22 +415,32 @@ impl Launch {
             .env_remove("AH_SESSION_ID")
             .env_remove("AH_DETACH_AGENTS")
             .stdin(Stdio::null());
+        for name in AMBIENT_CLAUDE_CREDENTIALS {
+            command.env_remove(name);
+        }
         command
     }
 
     /// What **the launch's own agent** saw in its own environment — the one
     /// invocation that claimed [`Launch::claim`], so never a child session's.
     fn agent_environment(&self) -> BTreeMap<String, String> {
-        let text = std::fs::read_to_string(&self.agent_env).unwrap_or_else(|error| {
+        self.recorded_agent_environment().unwrap_or_else(|error| {
             panic!(
                 "the fake agent did not record its environment at {}: {error}",
                 self.agent_env.display()
             )
-        });
-        text.lines()
+        })
+    }
+
+    /// [`Self::agent_environment`], or why there is none — the agent never
+    /// ran, typically because the launch failed before it.
+    fn recorded_agent_environment(&self) -> std::io::Result<BTreeMap<String, String>> {
+        let text = std::fs::read_to_string(&self.agent_env)?;
+        Ok(text
+            .lines()
             .filter_map(|line| line.split_once('='))
             .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect()
+            .collect())
     }
 
     /// `(status, stdout, stderr)` of the agent's own `ah agent command fork`.
@@ -403,15 +485,24 @@ impl Launch {
         run_bounded(command, "ah session show")
     }
 
+    /// Everything a failed cell reports beside the launcher's own output.
+    /// Never panics, so the launcher's stderr — which names why a launch
+    /// stopped before its agent ran — is always printed.
     fn diagnostics(&self) -> String {
         let (status, stdout, stderr) = self.fork();
+        let agent_environment = match self.recorded_agent_environment() {
+            Ok(env) => format!("{env:#?}"),
+            Err(error) => format!(
+                "<not recorded at {}: {error}; the agent never ran>",
+                self.agent_env.display()
+            ),
+        };
         format!(
-            "\n--- agent environment ---\n{:#?}\n--- fork status ---\n{status}\n\
+            "\n--- agent environment ---\n{agent_environment}\n--- fork status ---\n{status}\n\
              --- fork stdout ---\n{stdout}\n--- fork stderr ---\n{stderr}\n\
              --- later agents (the forks' own, no endpoint expected) ---\n{}\n\
              --- claiming another session ---\n{:?}\n\
              --- operator route ---\n{}\n--- launch log (session_fork) ---\n{}\n",
-            self.agent_environment(),
             std::fs::read_to_string(&self.other_agents).unwrap_or_default(),
             self.wrong_session_attempt(),
             std::fs::read_to_string(&self.operator_route).unwrap_or_default(),
@@ -682,8 +773,6 @@ async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_thr
     assert!(output.status.success(), "the launch must succeed{launcher}");
 
     assert_the_launch_delivered_a_working_fork_capability(&launch, &launcher);
-
-    stop_daemon(&launch.ah_home);
 }
 
 /// A **sandboxed** launch — the default for `ah claude`, `ah codex` and
@@ -697,7 +786,7 @@ async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_thr
 /// `agent::start`'s arm re-adds it after the allowlist, and **that line was
 /// reached by no cell**: deleting it left `ah-cli` green, which is the same hole
 /// M6's supervisor endpoint had
-/// (`issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`)
+/// (issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`)
 /// and for the same reason — every other cell passed `--no-sandbox`. Deleting
 /// the re-add kills this cell.
 ///
@@ -718,12 +807,16 @@ async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_thr
 /// unshares one, so an agent in this test process's namespace did not go
 /// through it and a green cell would be green about the wrong thing.
 ///
+/// Linux only: the arm it measures, and the PID-namespace witness it reads
+/// from `/proc`, exist only there.
+///
 /// @tag ah-cli
 /// @tag cli
 /// @tag e2e
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary() {
-    let launch = Launch::new();
+    let launch = Launch::for_sandbox();
     launch.write_fake_agent();
     // No `--no-sandbox`. That one absence is what this cell is for.
     let output = run_bounded(launch.command(true), "the direct launcher (sandboxed)");
@@ -761,8 +854,6 @@ async fn test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary(
     );
 
     assert_the_launch_delivered_a_working_fork_capability(&launch, &launcher);
-
-    stop_daemon(&launch.ah_home);
 }
 
 /// A launch with no registered session has no fork capability, and says so
@@ -819,6 +910,4 @@ fn test_a_launch_with_no_registered_session_refuses_to_fork_and_says_why() {
          retry, and that advice is only actionable if the output says which situation this \
          is{launcher}"
     );
-
-    stop_daemon(&launch.ah_home);
 }

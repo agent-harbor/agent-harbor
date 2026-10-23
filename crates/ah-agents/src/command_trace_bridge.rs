@@ -42,9 +42,7 @@
 //!     let (event_tx, mut event_rx) = broadcast::channel(100);
 //!
 //!     // Create and start the bridge
-//!     let config = CommandTraceBridgeConfig {
-//!         socket_path: PathBuf::from("/tmp/trace.sock"),
-//!     };
+//!     let config = CommandTraceBridgeConfig::new(PathBuf::from("/tmp/trace.sock"));
 //!     let bridge = CommandTraceBridge::start(config, event_tx).await?;
 //!
 //!     // The socket path can be passed to commands via environment variables:
@@ -61,15 +59,38 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # Anti-halting
+//!
+//! A bridge started with [`CommandTraceBridgeConfig::anti_halting`] also runs
+//! the Anti-Halting Monitor over the commands it sees
+//! ([`live_anti_halting`]): one monitor per command, conclusions published to
+//! the session's notification queue, and recoveries recorded as
+//! `AntiHaltingResumeConfirmed` session events.
+
+pub mod live_anti_halting;
+/// The production `auto_background` takeover transport (`ah-command-relay`).
+#[cfg(unix)]
+pub mod relay_takeover;
 
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart, FileWrite, Request};
 use ah_command_trace_server::CommandTraceServer;
+use ah_command_trace_server::exec_policy::RemovalPolicy;
 use ah_core::task_manager::SessionEvent;
 use chrono::{DateTime, TimeZone, Utc};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info};
+
+pub use live_anti_halting::{
+    AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
+    CommandTakeover, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
+    ReportedAgent, agent_shim_incompatibility, env_script_launch, recorded_image_blocker,
+    recorded_image_blocker_in,
+};
+#[cfg(unix)]
+pub use relay_takeover::{RelayTakeover, find_relay_binary};
 
 /// Configuration for the command trace bridge.
 #[derive(Debug, Clone)]
@@ -78,6 +99,71 @@ pub struct CommandTraceBridgeConfig {
     /// This path should be passed to commands via the AH_CMDTRACE_SOCKET
     /// environment variable when launching them under the shim.
     pub socket_path: PathBuf,
+    /// Run the Anti-Halting Monitor over the traced commands, for the session
+    /// this describes. `None` traces without monitoring — the bridge of a
+    /// process whose commands another bridge monitors, or a session whose
+    /// configuration disables the monitor.
+    pub anti_halting: Option<LiveAntiHaltingSetup>,
+    /// Another bridge's endpoint every trace notification this bridge receives
+    /// is also relayed to ([`Self::with_upstream`]).
+    pub upstream: Option<PathBuf>,
+    /// The session's removal policy, making this bridge the authority the
+    /// shim asks before it execs a destructive-class command
+    /// ([`Self::with_exec_policy`]). `None` leaves the exec-time veto
+    /// unserved, and an `ExecCheck` that reaches an unserved bridge is
+    /// **denied**, because a shim that asked has such a command in hand.
+    /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+    pub exec_policy: Option<RemovalPolicy>,
+}
+
+impl CommandTraceBridgeConfig {
+    /// A bridge listening at `socket_path`, without a monitor.
+    #[must_use]
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            anti_halting: None,
+            upstream: None,
+            exec_policy: None,
+        }
+    }
+
+    /// Also relay every trace notification (`CommandStart`, `CommandChunk`,
+    /// `CommandEnd`, `FileWrite`) to the bridge listening at `upstream`.
+    ///
+    /// A recorder that injects the shim with its own socket replaces the
+    /// `AH_CMDTRACE_SOCKET` its launcher may have set for the session (the
+    /// REST executor's own bridge, with `enable_command_tracing`); relaying
+    /// keeps that bridge fed instead of shadowing it. The relay never blocks
+    /// the shim: notifications it cannot keep up with are dropped (logged
+    /// once), and an unreachable upstream is retried at the next one.
+    #[must_use]
+    pub fn with_upstream(mut self, upstream: impl Into<PathBuf>) -> Self {
+        self.upstream = Some(upstream.into());
+        self
+    }
+
+    /// Monitor the traced commands per `setup`.
+    #[must_use]
+    pub fn with_anti_halting(mut self, setup: LiveAntiHaltingSetup) -> Self {
+        self.anti_halting = Some(setup);
+        self
+    }
+
+    /// Serve this session's exec-time veto from `policy`.
+    ///
+    /// The bridge already receives every `CommandStart` the shim reports;
+    /// this makes it answer the shim's synchronous `ExecCheck` as well, which
+    /// is the only point at which a destructive command can still be stopped
+    /// with the expanded `argv` in view. The policy belongs to the session,
+    /// so it is the launcher that states it — see
+    /// `ah_command_trace_server::exec_policy::RemovalPolicy::for_session`,
+    /// whose documentation explains why the server cannot derive it.
+    #[must_use]
+    pub fn with_exec_policy(mut self, policy: RemovalPolicy) -> Self {
+        self.exec_policy = Some(policy);
+        self
+    }
 }
 
 /// Handle to a running command trace bridge.
@@ -97,6 +183,9 @@ pub struct CommandTraceBridge {
 
     /// Socket path for reference
     socket_path: PathBuf,
+
+    /// The live Anti-Halting Monitor, when the bridge runs one.
+    anti_halting: Option<LiveAntiHalting>,
 }
 
 impl CommandTraceBridge {
@@ -137,10 +226,25 @@ impl CommandTraceBridge {
         let socket_path = config.socket_path.clone();
         let socket_path_for_task = socket_path.clone();
 
+        let anti_halting = config.anti_halting.and_then(LiveAntiHalting::start);
+        let monitor_input = anti_halting.as_ref().map(LiveAntiHalting::input);
+        let relay = config
+            .upstream
+            .filter(|upstream| *upstream != socket_path)
+            .map(UpstreamRelay::start);
+        let exec_policy = config.exec_policy;
+
         // Spawn the server task
         let task_handle = tokio::spawn(async move {
-            if let Err(e) =
-                Self::run_server(socket_path_for_task.clone(), event_tx, shutdown_rx).await
+            if let Err(e) = Self::run_server(
+                socket_path_for_task.clone(),
+                event_tx,
+                monitor_input,
+                relay,
+                exec_policy,
+                shutdown_rx,
+            )
+            .await
             {
                 error!(
                     socket_path = %socket_path_for_task.display(),
@@ -162,7 +266,16 @@ impl CommandTraceBridge {
             shutdown_tx: Some(shutdown_tx),
             task_handle: Some(task_handle),
             socket_path,
+            anti_halting,
         })
+    }
+
+    /// The live Anti-Halting Monitor this bridge runs, if any — for sources of
+    /// command observations other than the shim
+    /// ([`LiveAntiHalting::record_file_write`]).
+    #[must_use]
+    pub fn anti_halting(&self) -> Option<&LiveAntiHalting> {
+        self.anti_halting.as_ref()
     }
 
     /// Get the socket path for this bridge.
@@ -187,6 +300,12 @@ impl CommandTraceBridge {
             let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), handle).await;
         }
 
+        // Session end for the monitor: every monitored command stops, and
+        // each standing stall notification is retracted before this returns.
+        if let Some(anti_halting) = self.anti_halting.take() {
+            anti_halting.shutdown().await;
+        }
+
         // Clean up socket file (CommandTraceServer also does this in Drop,
         // but we do it explicitly in case the task was aborted)
         #[cfg(unix)]
@@ -202,16 +321,41 @@ impl CommandTraceBridge {
     async fn run_server(
         socket_path: PathBuf,
         event_tx: broadcast::Sender<SessionEvent>,
+        monitor_input: Option<LiveAntiHaltingInput>,
+        relay: Option<UpstreamRelay>,
+        exec_policy: Option<RemovalPolicy>,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
         let mut server = CommandTraceServer::new(&socket_path);
+        // The veto is answered by the server itself, ahead of the handler
+        // below, so a handler that said yes could never win the race for a
+        // destructive command's verdict.
+        if let Some(policy) = exec_policy {
+            server = server.with_exec_policy(policy);
+        }
 
         // Create the event handler that converts protocol requests to SessionEvents
         let event_tx = Arc::new(event_tx);
+        let relay = relay.map(Arc::new);
         let handler = move |request: Request| {
             let event_tx = Arc::clone(&event_tx);
+            let monitor_input = monitor_input.clone();
+            let relay = relay.clone();
             async move {
-                if let Some(session_event) = convert_request_to_session_event(&request) {
+                // The monitor sees the protocol request itself: it needs the
+                // process identity the shim sends as the command id.
+                if let Some(monitor_input) = &monitor_input {
+                    monitor_input.observe(&request);
+                }
+                if let Some(relay) = &relay {
+                    relay.forward(&request);
+                }
+                // Nobody subscribed (a bridge that only feeds the monitor):
+                // skip the conversion and its copies of the output.
+                let session_event = (event_tx.receiver_count() > 0)
+                    .then(|| convert_request_to_session_event(&request))
+                    .flatten();
+                if let Some(session_event) = session_event {
                     // Broadcast the event - ignore errors (no receivers is not fatal)
                     if let Err(e) = event_tx.send(session_event) {
                         debug!(
@@ -235,13 +379,94 @@ impl CommandTraceBridge {
                     | Request::CommandEnd(_)
                     | Request::FileWrite(_)
                     | Request::AllowlistInsert(_)
-                    | Request::AllowlistMatchConsume(_) => None,
+                    | Request::AllowlistMatchConsume(_)
+                    // The exec-time veto is answered by the server ahead of
+                    // this handler, from the session's removal policy.
+                    | Request::ExecCheck(_) => None,
                 }
             }
         };
 
         // Run the server until shutdown
         server.run(handler, shutdown_rx).await.map_err(|e| anyhow::anyhow!("{}", e))
+    }
+}
+
+/// Relays a bridge's trace notifications to another bridge's endpoint, over
+/// one connection, in the command-trace framing (a little-endian `u32`
+/// length and an SSZ-encoded [`Request`], as the shim writes them).
+struct UpstreamRelay {
+    frames: tokio::sync::mpsc::Sender<Vec<u8>>,
+    dropped: std::sync::atomic::AtomicBool,
+}
+
+/// The most notifications queued for the upstream bridge.
+const UPSTREAM_RELAY_QUEUE: usize = 1024;
+
+impl UpstreamRelay {
+    fn start(upstream: PathBuf) -> Self {
+        let (frames, mut queued) = tokio::sync::mpsc::channel::<Vec<u8>>(UPSTREAM_RELAY_QUEUE);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let mut stream: Option<ah_ipc::BoxedIpcStream> = None;
+            let mut unreachable_logged = false;
+            while let Some(frame) = queued.recv().await {
+                if stream.is_none() {
+                    match ah_ipc::connect(&upstream).await {
+                        Ok(connected) => stream = Some(connected),
+                        Err(error) => {
+                            if !unreachable_logged {
+                                unreachable_logged = true;
+                                debug!(
+                                    upstream = %upstream.display(),
+                                    "cannot reach the upstream command-trace bridge; its \
+                                     notifications are dropped until it is: {error}"
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let Some(connection) = stream.as_mut() else {
+                    continue;
+                };
+                let length = u32::try_from(frame.len()).unwrap_or(u32::MAX).to_le_bytes();
+                let written = async {
+                    connection.write_all(&length).await?;
+                    connection.write_all(&frame).await?;
+                    connection.flush().await
+                }
+                .await;
+                if written.is_err() {
+                    stream = None;
+                }
+            }
+        });
+        Self {
+            frames,
+            dropped: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Queue `request` for the upstream bridge, if it is a notification.
+    fn forward(&self, request: &Request) {
+        match request {
+            Request::CommandStart(_)
+            | Request::CommandChunk(_)
+            | Request::CommandEnd(_)
+            | Request::FileWrite(_) => {}
+            Request::Handshake(_)
+            | Request::AllowlistInsert(_)
+            | Request::AllowlistMatchConsume(_)
+            | Request::ExecCheck(_) => return,
+        }
+        if self.frames.try_send(ah_command_trace_proto::encode_ssz(request)).is_err()
+            && !self.dropped.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "the upstream command-trace bridge is behind; dropping notifications for it"
+            );
+        }
     }
 }
 
@@ -284,6 +509,9 @@ pub fn convert_request_to_session_event(request: &Request) -> Option<SessionEven
         // Allowlist ops are server-owned control messages (handled by the
         // CommandTraceServer's allowlist authority), not activity events.
         Request::AllowlistInsert(_) | Request::AllowlistMatchConsume(_) => None,
+        // The exec-time veto is a synchronous control message, not an
+        // activity event. @spec specs/Agent-Safety-Prompts.md
+        Request::ExecCheck(_) => None,
     }
 }
 
@@ -350,20 +578,7 @@ pub fn convert_command_end(end: &CommandEnd) -> SessionEvent {
     // Convert execution ID from command_id
     let execution_id = end.command_id.to_string();
 
-    // Convert exit code (0 is success, other values are failures)
-    // Note: The protocol uses u32, but SessionEvent expects Option<i32>
-    let exit_code = if end.signal == 0 {
-        Some(end.exit_code as i32)
-    } else {
-        None // Terminated by signal
-    };
-
-    // Convert signal (0 means no signal)
-    let signal = if end.signal == 0 {
-        None
-    } else {
-        Some(end.signal as i32)
-    };
+    let (exit_code, signal) = end_status(end);
 
     // Convert timestamp from nanoseconds since Unix epoch
     let ts = convert_ns_to_datetime(end.end_time_ns);
@@ -373,6 +588,17 @@ pub fn convert_command_end(end: &CommandEnd) -> SessionEvent {
         exit_code,
         signal,
         ts,
+    }
+}
+
+/// A `CommandEnd`'s status as `(exit_code, signal)`: the exit code when the
+/// process exited (the protocol's `u32` reinterpreted as the `i32` it was),
+/// the signal when one terminated it (`signal == 0` means none).
+pub(crate) fn end_status(end: &CommandEnd) -> (Option<i32>, Option<i32>) {
+    if end.signal == 0 {
+        (Some(end.exit_code as i32), None)
+    } else {
+        (None, Some(end.signal as i32))
     }
 }
 
@@ -806,6 +1032,809 @@ mod tests {
             assert_eq!(exit_code, Some(0));
         } else {
             panic!("Expected CommandEnd SessionEvent");
+        }
+    }
+
+    /// M10: the live Anti-Halting Monitor behind the bridge, driven through
+    /// the real command-trace protocol (framed SSZ requests on the bridge's
+    /// socket, exactly what the shim writes) about real processes.
+    #[cfg(unix)]
+    mod anti_halting {
+        use super::*;
+        use ah_command_trace_proto::{CommandEnd, CommandStart, command_id_for_pid, encode_ssz};
+        use ah_command_trace_server::anti_halting::AntiHaltingConfig;
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            NO_EVENT_SEEN, NotificationEvent, NotificationStore, STALL_CONCLUDED,
+            register_anti_halting_producer,
+        };
+        use ah_rest_api_contract::SessionEvent as RecordedSessionEvent;
+        use std::io::{BufRead, Write as _};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::sync::mpsc;
+
+        const ORG: &str = "org-live";
+
+        /// Per-test log file, named (with its size) in every assertion
+        /// message.
+        pub(super) struct TestLog {
+            path: PathBuf,
+            file: std::fs::File,
+        }
+
+        impl TestLog {
+            pub(super) fn new(test: &str) -> Self {
+                let dir = std::env::temp_dir().join("ah-agents-test-logs");
+                std::fs::create_dir_all(&dir).expect("create test log dir");
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0);
+                let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
+                let file = std::fs::File::create(&path).expect("create test log");
+                Self { path, file }
+            }
+
+            pub(super) fn line(&mut self, message: impl AsRef<str>) {
+                let _ = writeln!(self.file, "{}", message.as_ref());
+            }
+        }
+
+        impl std::fmt::Display for TestLog {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                write!(f, "log={} ({size} bytes)", self.path.display())
+            }
+        }
+
+        /// A real shell running a command, in its own process group, torn
+        /// down with everything it started when dropped — or when the test
+        /// process is sent a termination signal (a test runner's timeout),
+        /// which no longer reaches a shell outside the test's process group
+        /// (see `ah_test_process_tree`).
+        pub(super) struct ShellCommand {
+            _tree: ah_test_process_tree::ProcessTree,
+            pid: u32,
+            pub(super) script: String,
+        }
+
+        impl ShellCommand {
+            pub(super) fn spawn(script: &str) -> Self {
+                let mut tree = ah_test_process_tree::ProcessTree::new("command_trace_bridge");
+                let pid = tree
+                    .spawn(
+                        std::process::Command::new("/bin/sh")
+                            .args(["-c", script])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null()),
+                    )
+                    .expect("spawn a shell command")
+                    .id();
+                Self {
+                    _tree: tree,
+                    pid,
+                    script: script.to_string(),
+                }
+            }
+
+            pub(super) fn pid(&self) -> u32 {
+                self.pid
+            }
+
+            /// The `CommandStart` the shim reports for this command: the
+            /// shell on its command string, named by its pid.
+            pub(super) fn start(&self) -> Request {
+                Request::CommandStart(CommandStart {
+                    command_id: command_id_for_pid(self.pid()),
+                    pid: self.pid(),
+                    ppid: std::process::id(),
+                    cwd: b"/tmp".to_vec(),
+                    executable: b"/bin/sh".to_vec(),
+                    args: vec![
+                        b"sh".to_vec(),
+                        b"-c".to_vec(),
+                        self.script.clone().into_bytes(),
+                    ],
+                    env: vec![],
+                    start_time_ns: 0,
+                })
+            }
+
+            /// The `CommandEnd` the shim reports for this command.
+            pub(super) fn end(&self, exit_code: u32) -> Request {
+                Request::CommandEnd(CommandEnd {
+                    command_id: command_id_for_pid(self.pid()),
+                    exit_code,
+                    signal: 0,
+                    end_time_ns: 0,
+                })
+            }
+        }
+
+        /// A short socket path (Unix socket paths are bounded) in a fresh
+        /// directory.
+        pub(super) fn socket_dir() -> tempfile::TempDir {
+            tempfile::Builder::new().prefix("ahb").tempdir().expect("socket dir")
+        }
+
+        /// Send `requests`, framed as the shim frames them, over one
+        /// connection to the bridge.
+        pub(super) async fn send(socket: &Path, requests: &[Request]) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match ah_ipc::connect(socket).await {
+                    Ok(stream) => break stream,
+                    Err(error) if Instant::now() < deadline => {
+                        let _ = error;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("connect to the bridge at {}: {error}", socket.display()),
+                }
+            };
+            for request in requests {
+                let body = encode_ssz(request);
+                let len = u32::try_from(body.len()).expect("frame length");
+                stream.write_all(&len.to_le_bytes()).await.expect("write frame length");
+                stream.write_all(&body).await.expect("write frame");
+            }
+            stream.flush().await.expect("flush");
+            // Let the server read everything before the connection closes.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        /// A monitor configuration that concludes a sleeping command fast:
+        /// a 300 ms deadline, no extensions (so the ladder concludes on the
+        /// first diagnosis), a 2 s diagnostic budget, checks every 50 ms.
+        pub(super) fn fast_config(evidence: &Path) -> AntiHaltingConfig {
+            AntiHaltingConfig::default()
+                .with_initial_timeout(Duration::from_millis(300))
+                .with_max_timeout_extensions(0)
+                .with_sampling_interval(Duration::from_millis(50))
+                .with_evidence_dir(evidence)
+                .with_diagnostics(ah_command_trace_server::anti_halting::DiagnosticsConfig {
+                    budget: Duration::from_secs(2),
+                    ..Default::default()
+                })
+        }
+
+        /// The evidence bundles persisted under `dir`.
+        pub(super) fn bundles(dir: &Path) -> Vec<PathBuf> {
+            let mut found = Vec::new();
+            let mut pending = vec![dir.to_path_buf()];
+            while let Some(dir) = pending.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "json") {
+                        found.push(path);
+                    }
+                }
+            }
+            found
+        }
+
+        /// Poll `condition` every 50 ms for up to `within`.
+        pub(super) async fn eventually<T>(
+            within: Duration,
+            mut condition: impl FnMut() -> Option<T>,
+        ) -> Option<T> {
+            let deadline = Instant::now() + within;
+            loop {
+                if let Some(value) = condition() {
+                    return Some(value);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        /// A daemon database with the session `ah agent monitor` reads (its
+        /// `sessions` row) and the notification queue, migrated.
+        pub(super) struct SessionDatabase {
+            pub(super) dir: tempfile::TempDir,
+            pub(super) store: NotificationStore,
+            pub(super) session_id: String,
+        }
+
+        impl SessionDatabase {
+            pub(super) async fn new(session_id: &str) -> Self {
+                let dir = tempfile::tempdir().expect("daemon home");
+                let path = dir.path().join("daemon.sqlite");
+                let url = format!("sqlite:{}", path.display());
+                drop(
+                    ah_local_db::Database::open(&url, &Default::default())
+                        .await
+                        .expect("migrate the daemon database"),
+                );
+                let store = NotificationStore::open_at_url(&url)
+                    .await
+                    .expect("migrate the notification queue");
+                sqlx::query(
+                    "INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, 'running', ?, ?)",
+                )
+                .bind(session_id)
+                .bind("2026-10-17T00:00:00.000Z")
+                .bind(ORG)
+                .execute(store.pool())
+                .await
+                .expect("record the session");
+                Self {
+                    dir,
+                    store,
+                    session_id: session_id.to_string(),
+                }
+            }
+
+            pub(super) fn path(&self) -> PathBuf {
+                self.dir.path().join("daemon.sqlite")
+            }
+
+            /// The queue as a producer that runs the monitor arms it.
+            pub(super) fn queue(&self) -> AgentEventQueue {
+                let mut allowlist = AdmissionAllowlist::new();
+                register_anti_halting_producer(&mut allowlist);
+                AgentEventQueue::new(self.store.pool().clone(), allowlist)
+            }
+
+            /// M7's class-1 producer for the session's own commands.
+            pub(super) fn channel(&self) -> AntiHaltingChannel {
+                AntiHaltingChannel::new(
+                    AgentSessionProgress::new(self.queue(), "executor:test"),
+                    ORG,
+                    &self.session_id,
+                    &self.session_id,
+                )
+            }
+
+            pub(super) async fn events(&self) -> Vec<NotificationEvent> {
+                self.queue()
+                    .read_from(ORG, &self.session_id, NO_EVENT_SEEN)
+                    .await
+                    .expect("read the session's queue")
+            }
+
+            pub(super) async fn complete(&self) {
+                sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ?")
+                    .bind(&self.session_id)
+                    .execute(self.store.pool())
+                    .await
+                    .expect("complete the session");
+            }
+        }
+
+        /// Streaming `CommandStart` → stall intervention → qualifying
+        /// `CommandEnd { exit_code: 0 }` through the bridge opens a
+        /// `StallIncident` at the conclusion and emits
+        /// `SessionEvent::AntiHaltingResumeConfirmed` when the stalled
+        /// command recovers — which the prevented-halts derivation counts as
+        /// one `anti_halting` prevented halt.
+        ///
+        /// The conclusion alone is not a recovery (nothing is emitted while
+        /// the command stays stuck), and a second end of the same command
+        /// (the shim reports it from the exit hook and again from the
+        /// parent's `wait`) does not count twice.
+        ///
+        /// @tag anti-halting
+        /// @tag agent-notification-channel
+        /// @tag integration
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed() {
+            let mut log =
+                TestLog::new("test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed");
+            let evidence = tempfile::tempdir().expect("evidence dir");
+            let sockets = socket_dir();
+            let socket = sockets.path().join("b.sock");
+            let (recorded_tx, mut recorded) = mpsc::unbounded_channel::<RecordedSessionEvent>();
+            let (event_tx, _) = broadcast::channel(256);
+            let setup = LiveAntiHaltingSetup::new(fast_config(evidence.path()), "ses_resume")
+                .with_session_events(recorded_tx);
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_anti_halting(setup),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+            assert!(bridge.anti_halting().is_some(), "{log}");
+
+            let stuck = ShellCommand::spawn("sleep 600; :");
+            send(&socket, &[stuck.start()]).await;
+
+            // The stall intervention: the monitor concludes (and persists
+            // the evidence it concluded on).
+            let concluded =
+                eventually(Duration::from_secs(30), || bundles(evidence.path()).pop()).await;
+            log.line(format!("bundle: {concluded:?}"));
+            assert!(
+                concluded.is_some(),
+                "the stalled command was concluded: {log}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let premature = recorded.try_recv().ok();
+            log.line(format!("before the recovery: {premature:?}"));
+            assert!(
+                premature.is_none(),
+                "a conclusion is not a recovery; nothing is emitted while the command is stuck: \
+                 {log}"
+            );
+
+            // The qualifying recovery: the stalled command exits 0 — twice
+            // reported, as the shim does.
+            send(&socket, &[stuck.end(0), stuck.end(0)]).await;
+            let resumed = tokio::time::timeout(Duration::from_secs(10), recorded.recv())
+                .await
+                .ok()
+                .flatten();
+            log.line(format!("resumed: {resumed:?}"));
+            let Some(resumed) = resumed else {
+                panic!("the recovery emits AntiHaltingResumeConfirmed: {log}");
+            };
+            match &resumed {
+                RecordedSessionEvent::AntiHaltingResumeConfirmed(event) => {
+                    let intervention = String::from_utf8_lossy(&event.intervention_id);
+                    assert!(
+                        intervention.starts_with("intervention-"),
+                        "the incident opened at the conclusion is closed: {log}"
+                    );
+                }
+                other => panic!("expected AntiHaltingResumeConfirmed, got {other:?}: {log}"),
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut events = vec![resumed];
+            while let Ok(extra) = recorded.try_recv() {
+                events.push(extra);
+            }
+            log.line(format!("recorded: {events:?}"));
+            assert_eq!(events.len(), 1, "one incident, one recovery: {log}");
+
+            // The derivation the analytics pipeline runs counts it.
+            let mut processor = ah_analytics::MetricProcessor::empty();
+            processor.register(Box::new(ah_analytics::PreventedHaltsDerivation::new()));
+            let mut store = ah_analytics::AnalyticsStore::new();
+            processor.process(
+                &ah_analytics::SessionContext::new("ses_resume"),
+                &events,
+                &mut store,
+            );
+            let counted = store.counter(
+                &ah_analytics::Scope::Session("ses_resume".to_string()),
+                &ah_analytics::Metric::PreventedHalt,
+                &format!("kind={}", ah_analytics::prevented_halts::kind::ANTI_HALTING),
+            );
+            assert_eq!(counted, 1, "one prevented halt of kind anti_halting: {log}");
+
+            bridge.shutdown().await;
+        }
+
+        /// The read side of a real `ah agent monitor` process: every line it
+        /// prints, as it prints it.
+        struct MonitorReader {
+            child: std::process::Child,
+            lines: std::sync::Arc<Mutex<Vec<String>>>,
+            reader: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl MonitorReader {
+            fn spawn(ah: &Path, database: &SessionDatabase) -> Self {
+                let mut child = std::process::Command::new(ah)
+                    .args([
+                        "agent",
+                        "monitor",
+                        "--session",
+                        &database.session_id,
+                        "--database",
+                    ])
+                    .arg(database.path())
+                    .env("AH_HOME", database.dir.path())
+                    .env("AH_TENANT_ID", ORG)
+                    .env_remove("AH_SESSION_ID")
+                    .env_remove("AH_DAEMON_DB_PATH")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn ah agent monitor");
+                let stdout = child.stdout.take().expect("monitor stdout");
+                let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
+                let sink = std::sync::Arc::clone(&lines);
+                let reader = std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                        sink.lock().unwrap_or_else(|p| p.into_inner()).push(line);
+                    }
+                });
+                Self {
+                    child,
+                    lines,
+                    reader: Some(reader),
+                }
+            }
+
+            fn events(&self) -> Vec<serde_json::Value> {
+                self.lines
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect()
+            }
+
+            /// Wait for the monitor to exit on its own (the session ended).
+            fn finish(mut self, within: Duration) -> Vec<serde_json::Value> {
+                let deadline = Instant::now() + within;
+                while Instant::now() < deadline {
+                    if let Ok(Some(_)) = self.child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
+                }
+                self.events()
+            }
+        }
+
+        impl Drop for MonitorReader {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        /// A command that stalls under the bridge with the monitor live
+        /// publishes **exactly one** `stall.concluded` into the session's
+        /// queue — read back by a real `ah agent monitor` process — whose
+        /// `follow_up` resolves, through the real `ah agent evidence show`,
+        /// to the bundle the monitor persisted. Nothing is published while
+        /// the ladder escalates (the bundle records the levels the ladder
+        /// ran, and the queue holds the conclusion and its retraction and
+        /// nothing else), and the line is retracted when the command ends.
+        ///
+        /// @tag anti-halting
+        /// @tag agent-notification-channel
+        /// @tag integration
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_live_monitor_conclusion_reaches_the_session_queue() {
+            let mut log = TestLog::new("test_live_monitor_conclusion_reaches_the_session_queue");
+            // The workspace `ah` binary (`ah agent monitor`, `ah agent
+            // evidence show`) is located the standard way, and before anything
+            // is started: when it has not been built the test stops here with
+            // the lookup's own instructions rather than part-way through.
+            let ah = ah_test_paths::require_executable("ah");
+            let database = SessionDatabase::new("ses_live_queue").await;
+            let evidence = tempfile::tempdir().expect("evidence dir");
+            let sockets = socket_dir();
+            let socket = sockets.path().join("b.sock");
+            let (event_tx, _) = broadcast::channel(256);
+            let setup = LiveAntiHaltingSetup::new(fast_config(evidence.path()), "ses_live_queue")
+                .with_channel(database.channel());
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_anti_halting(setup),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+            let monitor = MonitorReader::spawn(&ah, &database);
+
+            let stuck = ShellCommand::spawn("sleep 600; :");
+            send(&socket, &[stuck.start()]).await;
+
+            // The monitor's reader prints the conclusion.
+            let first = eventually(Duration::from_secs(40), || {
+                monitor.events().into_iter().next()
+            })
+            .await;
+            log.line(format!("first line: {first:?}"));
+            let Some(first) = first else {
+                panic!("ah agent monitor printed the stall's conclusion: {log}");
+            };
+            assert_eq!(first["kind"], STALL_CONCLUDED, "{log}");
+            assert_eq!(first["retracted"], false, "{log}");
+            let summary = first["summary"].as_str().unwrap_or_default().to_string();
+            assert!(
+                summary.contains(&format!("command pid {}", stuck.pid())),
+                "the line is about the stalled command: {summary} {log}"
+            );
+
+            // The follow_up resolves to the persisted bundle.
+            let follow_up = first["follow_up"].as_str().expect("a follow_up").to_string();
+            let argv = shell_words::split(&follow_up).expect("a runnable follow_up");
+            assert_eq!(&argv[..4], ["ah", "agent", "evidence", "show"], "{log}");
+            let bundle_path = PathBuf::from(&argv[4]);
+            assert!(
+                bundle_path.starts_with(evidence.path()) && bundle_path.is_file(),
+                "the reference is the bundle the monitor persisted: {follow_up} {log}"
+            );
+            let bundle: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&bundle_path).expect("read the bundle"))
+                    .expect("a JSON bundle");
+            let levels = bundle["levels"].as_array().map_or(0, Vec::len);
+            log.line(format!("bundle levels: {}", bundle["levels"]));
+            assert!(
+                levels >= 2,
+                "the ladder escalated through several levels before concluding: {log}"
+            );
+            let shown = std::process::Command::new(&ah)
+                .args(&argv[1..])
+                .env("AH_HOME", database.dir.path())
+                .output()
+                .expect("run ah agent evidence show");
+            let shown_text = String::from_utf8_lossy(&shown.stdout).into_owned();
+            log.line(format!(
+                "evidence show: status={:?}\n{shown_text}\nstderr={}",
+                shown.status,
+                String::from_utf8_lossy(&shown.stderr)
+            ));
+            assert!(shown.status.success(), "{log}");
+            let diagnosis_id = bundle["diagnosis_id"].as_str().expect("diagnosis id");
+            assert!(
+                shown_text.contains(diagnosis_id) && summary.contains(diagnosis_id),
+                "the summary and the shown bundle name the same diagnosis: {log}"
+            );
+
+            // The command ends: the standing line is retracted.
+            send(&socket, &[stuck.end(0)]).await;
+            let retracted = eventually(Duration::from_secs(10), || {
+                monitor.events().into_iter().nth(1)
+            })
+            .await;
+            log.line(format!("second line: {retracted:?}"));
+            let Some(retracted) = retracted else {
+                panic!("ending the command retracts the conclusion: {log}");
+            };
+            assert_eq!(retracted["supersedes"], first["id"], "{log}");
+
+            bridge.shutdown().await;
+            database.complete().await;
+            let lines = monitor.finish(Duration::from_secs(10));
+            log.line(format!("all lines: {lines:#?}"));
+            let queue = database.events().await;
+            log.line(format!("queue: {queue:#?}"));
+            assert_eq!(
+                lines.len(),
+                2,
+                "exactly the conclusion and its retraction reached the reader: {log}"
+            );
+            assert_eq!(
+                queue.len(),
+                2,
+                "nothing but the conclusion and its retraction was ever published: {log}"
+            );
+            assert_eq!(queue[0].kind.as_str(), STALL_CONCLUDED, "{log}");
+            assert!(queue[0].retracted, "{log}");
+            assert_eq!(queue[1].supersedes, Some(queue[0].id), "{log}");
+        }
+
+        /// Two commands run concurrently, each under its own monitor: the
+        /// one that stalls is concluded (one line, for its pid), the one that
+        /// keeps doing file I/O is extended and never concluded, and its
+        /// normal end neither retracts the other's line nor counts as the
+        /// stall recovering (it was already running when the stall was
+        /// concluded). A command the agent starts **after** the conclusion
+        /// that succeeds does confirm the incident.
+        ///
+        /// @tag anti-halting
+        /// @tag integration
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_live_monitor_tracks_concurrent_commands_independently() {
+            let mut log =
+                TestLog::new("test_live_monitor_tracks_concurrent_commands_independently");
+            let database = SessionDatabase::new("ses_concurrent").await;
+            let evidence = tempfile::tempdir().expect("evidence dir");
+            let scratch = tempfile::tempdir().expect("scratch dir");
+            let sockets = socket_dir();
+            let socket = sockets.path().join("b.sock");
+            let (recorded_tx, mut recorded) = mpsc::unbounded_channel::<RecordedSessionEvent>();
+            let (event_tx, _) = broadcast::channel(256);
+            // Progress extends a deadline here (up to 100 times).
+            let config = fast_config(evidence.path())
+                .with_max_timeout_extensions(100)
+                .with_extension_increment(Duration::from_millis(500));
+            let setup = LiveAntiHaltingSetup::new(config, "ses_concurrent")
+                .with_channel(database.channel())
+                .with_session_events(recorded_tx);
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_anti_halting(setup),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+
+            let stuck = ShellCommand::spawn("sleep 600; :");
+            // Rewrites a 64 KiB file over and over from the shell itself (a
+            // builtin, so the writing process is the long-lived command the
+            // engine samples).
+            let busy = ShellCommand::spawn(&format!(
+                "while :; do printf '%065536d' 0 > '{}'; done",
+                scratch.path().join("busy.bin").display()
+            ));
+            send(&socket, &[stuck.start(), busy.start()]).await;
+
+            let concluded = eventually(Duration::from_secs(40), || {
+                let bundles = bundles(evidence.path());
+                (!bundles.is_empty()).then_some(bundles)
+            })
+            .await;
+            log.line(format!("bundles: {concluded:?}"));
+            assert!(
+                concluded.is_some(),
+                "the stalled command was concluded: {log}"
+            );
+            // Several more diagnoses of the busy command happen meanwhile.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            for bundle in bundles(evidence.path()) {
+                log.line(format!(
+                    "{}:\n{}",
+                    bundle.display(),
+                    std::fs::read_to_string(&bundle).unwrap_or_default()
+                ));
+            }
+            let events = database.events().await;
+            log.line(format!("queue after the conclusion: {events:#?}"));
+            assert_eq!(
+                events.len(),
+                1,
+                "one line, for the stalled command only: {log}"
+            );
+            assert!(
+                events[0].summary.contains(&format!("command pid {}", stuck.pid())),
+                "{log}"
+            );
+            assert_eq!(
+                bundles(evidence.path()).len(),
+                1,
+                "the progressing command was never concluded: {log}"
+            );
+
+            // The concurrent command ends normally: nothing retracted, no
+            // recovery.
+            send(&socket, &[busy.end(0)]).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let events = database.events().await;
+            log.line(format!("queue after the busy command ended: {events:#?}"));
+            assert_eq!(events.len(), 1, "{log}");
+            assert!(
+                !events[0].retracted,
+                "another command's end retracts nothing: {log}"
+            );
+            assert!(
+                recorded.try_recv().is_err(),
+                "a command already running at the conclusion is not the recovery: {log}"
+            );
+
+            // A command started after the conclusion succeeds: recovery.
+            let next = ShellCommand::spawn("sleep 600; :");
+            send(&socket, &[next.start()]).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send(&socket, &[next.end(0)]).await;
+            let resumed = tokio::time::timeout(Duration::from_secs(10), recorded.recv())
+                .await
+                .ok()
+                .flatten();
+            log.line(format!("resumed: {resumed:?}"));
+            assert!(
+                matches!(
+                    resumed,
+                    Some(RecordedSessionEvent::AntiHaltingResumeConfirmed(_))
+                ),
+                "work started after the conclusion succeeding is the recovery: {log}"
+            );
+
+            // The stalled command ends: its line is retracted.
+            send(&socket, &[stuck.end(1)]).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let retracted = loop {
+                let found =
+                    database.events().await.into_iter().find(|event| event.supersedes.is_some());
+                if found.is_some() || Instant::now() >= deadline {
+                    break found;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            log.line(format!("retraction: {retracted:?}"));
+            assert!(retracted.is_some(), "{log}");
+            bridge.shutdown().await;
+        }
+
+        /// A bridge whose launcher already set up a command-trace endpoint
+        /// for the session (the REST executor's own bridge) relays every
+        /// trace notification to it: the recorder's socket does not shadow
+        /// the executor's.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_bridge_relays_notifications_to_an_upstream_bridge() {
+            let log = TestLog::new("test_bridge_relays_notifications_to_an_upstream_bridge");
+            let sockets = socket_dir();
+            let upstream_socket = sockets.path().join("u.sock");
+            let upstream = ah_command_trace_server::test_utils::TestServer::new(&upstream_socket);
+            let received = upstream.clone();
+            let upstream_task = tokio::spawn(async move { upstream.run().await });
+            let socket = sockets.path().join("b.sock");
+            let (event_tx, _) = broadcast::channel(16);
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_upstream(&upstream_socket),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+            let command = ShellCommand::spawn("true");
+            send(&socket, &[command.start(), command.end(0)]).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let relayed = loop {
+                let requests = received.get_requests().await;
+                if requests.len() >= 2 || Instant::now() >= deadline {
+                    break requests;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            bridge.shutdown().await;
+            upstream_task.abort();
+            assert!(
+                relayed.iter().any(|request| matches!(request, Request::CommandStart(start) if start.pid == command.pid()))
+                    && relayed.iter().any(|request| matches!(request, Request::CommandEnd(_))),
+                "the upstream bridge receives the start and the end: {relayed:#?} {log}"
+            );
+        }
+
+        /// `[anti_halting] enabled = false` disables the monitor cleanly:
+        /// the bridge still traces (its session events still flow), but runs
+        /// no monitor, so a stalling command is never diagnosed, concluded,
+        /// persisted or published.
+        ///
+        /// @tag anti-halting
+        /// @tag integration
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_live_monitor_disabled_by_configuration() {
+            let mut log = TestLog::new("test_live_monitor_disabled_by_configuration");
+            let database = SessionDatabase::new("ses_disabled").await;
+            let evidence = tempfile::tempdir().expect("evidence dir");
+            let sockets = socket_dir();
+            let socket = sockets.path().join("b.sock");
+            let (event_tx, mut traced) = {
+                let (tx, _) = broadcast::channel(256);
+                let rx = tx.subscribe();
+                (tx, rx)
+            };
+            let setup = LiveAntiHaltingSetup::new(
+                fast_config(evidence.path()).with_enabled(false),
+                "ses_disabled",
+            )
+            .with_channel(database.channel());
+            let bridge = CommandTraceBridge::start(
+                CommandTraceBridgeConfig::new(&socket).with_anti_halting(setup),
+                event_tx,
+            )
+            .await
+            .expect("start the bridge");
+            assert!(bridge.anti_halting().is_none(), "no monitor runs: {log}");
+
+            let stuck = ShellCommand::spawn("sleep 600; :");
+            send(&socket, &[stuck.start()]).await;
+            let traced_start = tokio::time::timeout(Duration::from_secs(5), traced.recv()).await;
+            log.line(format!("traced: {traced_start:?}"));
+            assert!(
+                matches!(traced_start, Ok(Ok(SessionEvent::CommandStart { .. }))),
+                "the bridge still traces: {log}"
+            );
+            // Well past the deadline and a whole diagnosis budget.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let events = database.events().await;
+            log.line(format!("queue: {events:#?}"));
+            assert!(events.is_empty(), "nothing is published: {log}");
+            assert!(
+                bundles(evidence.path()).is_empty(),
+                "nothing is diagnosed: {log}"
+            );
+            bridge.shutdown().await;
         }
     }
 }

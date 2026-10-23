@@ -620,6 +620,10 @@ struct AgentProcessHandle {
     /// protocol pipes.
     #[cfg(unix)]
     process_group_id: Option<libc::pid_t>,
+    /// The group's registration for retirement when this process is told to
+    /// terminate (`crate::agent_process_group`), held as long as the handle.
+    #[cfg(unix)]
+    _process_group: Option<crate::agent_process_group::ProcessGroupRegistration>,
 }
 
 impl AgentProcessHandle {
@@ -627,15 +631,15 @@ impl AgentProcessHandle {
     fn with_dedicated_process_group(
         child: Child,
         stdin_writer: FramedWrite<tokio::process::ChildStdin, LinesCodec>,
+        #[cfg(unix)] process_group: crate::agent_process_group::ProcessGroupRegistration,
     ) -> Self {
-        #[cfg(unix)]
-        let process_group_id = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
-
         Self {
             child,
             stdin_writer,
             #[cfg(unix)]
-            process_group_id,
+            process_group_id: Some(process_group.group_id()),
+            #[cfg(unix)]
+            _process_group: Some(process_group),
         }
     }
 
@@ -650,6 +654,8 @@ impl AgentProcessHandle {
             stdin_writer,
             #[cfg(unix)]
             process_group_id: None,
+            #[cfg(unix)]
+            _process_group: None,
         }
     }
 
@@ -689,6 +695,24 @@ impl AgentProcessHandle {
             })?;
         }
         self.child.wait().await
+    }
+}
+
+/// A handle dropped while its agent still runs (an early return, a dropped
+/// session) takes the agent's whole group with it. `kill_on_drop` reaches
+/// only the direct child, and a wrapper's payload would run on in the group.
+#[cfg(unix)]
+impl Drop for AgentProcessHandle {
+    fn drop(&mut self) {
+        // `Child::id` is known until the leader is reaped, and an unreaped
+        // leader keeps the group's ID from naming any other group. A reaped
+        // leader's group was already cleaned up by whoever reaped it.
+        if let (Some(group), Some(_)) = (self.process_group_id, self.child.id()) {
+            // SAFETY: a signal to the group of this process's unreaped child.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -1594,6 +1618,8 @@ impl AcpAgentSession {
         *self.agent_process.lock().await = Some(AgentProcessHandle::with_dedicated_process_group(
             init_result.child,
             init_result.stdin_writer,
+            #[cfg(unix)]
+            init_result.process_group,
         ));
 
         // Update state to Active
@@ -5110,6 +5136,14 @@ done
     #[cfg(unix)]
     #[test]
     fn claude_remote_bash_hook_rewrites_bash_command_to_passthrough() {
+        // The hook is a Node script run through `#!/usr/bin/env node`, as
+        // Claude Code runs it; the dev shell puts `node` on PATH.
+        which::which("node").unwrap_or_else(|error| {
+            panic!(
+                "this test needs `node` on PATH (the hook runs under `#!/usr/bin/env node`; \
+                 the dev shell provides it): {error}"
+            )
+        });
         let temp = tempfile::TempDir::new().expect("temp dir");
         let hook = write_claude_remote_bash_hook(temp.path(), "session-c").expect("write hook");
         let hook_input = json!({
@@ -5132,6 +5166,7 @@ done
             .env("AH_CMDTRACE_REAL_SHELL", "/bin/sh")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("spawn hook");
         {
@@ -5144,7 +5179,12 @@ done
                 .expect("write hook input");
         }
         let output = child.wait_with_output().expect("hook output");
-        assert!(output.status.success(), "hook should exit successfully");
+        assert!(
+            output.status.success(),
+            "hook should exit successfully ({:?}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         let value: Value = serde_json::from_slice(&output.stdout).expect("hook JSON");
         let updated = value
             .pointer("/hookSpecificOutput/updatedInput/command")
@@ -5290,6 +5330,7 @@ done
     /// self-contained and restores the prior value on exit. The env var name is
     /// specific enough that no other test in this crate touches it concurrently.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn command_redirect_precedence_over_env_fallback() {
         const ENV: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
         let prior = std::env::var_os(ENV);

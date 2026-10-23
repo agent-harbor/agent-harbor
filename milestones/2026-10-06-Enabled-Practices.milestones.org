@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next is EP1 (practice model), which waits on Extensions M2 and Workspace-and-Execution-Profiles WA1; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
-  :last_updated: 2026-10-16
-  :current_milestone: EP1
-  :executive_summary: EP8, EP10, EP14, EP16 and EP17 done: the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches; practice model (EP1) next.
+  :next_steps: EP1, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP2 (prompt assembly) and EP5 (owned schedules), both unblocked by EP1, then EP3, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
+  :last_updated: 2026-10-18
+  :current_milestone: EP2
+  :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches; prompt assembly (EP2) next.
   :END:
 
 * Introduction
@@ -54,15 +54,14 @@
   [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones]].
 
   This campaign consumes milestones of three others, named in
-  =:external_prereqs:=. EP1 needs Extensions M2, because the payload loader reads
-  only =extra.toml= and built-in practices are specified with =extension.toml=
-  manifests. The later Extensions renames (M3-M7) touch EP1's files but block
+  =:external_prereqs:=. EP1 needed Extensions M2, because built-in practices are
+  specified with =extension.toml= manifests and the payload loader read only
+  =extra.toml= before it. The later Extensions renames (M3-M7) touch EP1's files but block
   nothing here. EP1, EP4 and EP5 need Workspace-and-Execution-Profiles WA1,
   which wires the database workspace layer into session configuration
-  resolution and injects database layers on the client. Until then the
-  server's session paths inject only the org layer, the client injects none,
-  and no session sees a team-, workspace- or repository-scope enablement; only
-  the Extensions defaults endpoint selects those layers.
+  resolution and injects database layers on the client. WA1 is delivered, and
+  EP1 adds the repository layer, so a session now sees its team's, workspace's
+  and repository's enablement.
   EP11 needs Agent-Session-Supervision M1 (obligation ledger, claims and launch
   capsule) and M5 (reconciliation and fenced relaunch) for one live session per
   owner key.
@@ -76,7 +75,7 @@
 
 ** EP1: Practice extension points in manifests and enablement
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :prior_milestones: 2026-09-25-Extensions.milestones.org
@@ -84,42 +83,61 @@
    :END:
 
 *** Deliverables
-    - [ ] Add =categories=, =provides=, =depends_on= and =conflicts= to the Extension manifest schema; reject unknown categories. The Extension-name list is =depends_on= because =[requires]= is already the capability-facets table.
-    - [ ] Register slots (=branching-model= exclusive with its option contract, =build-tool= exclusive) in a core slot registry.
-    - [ ] Add the final enablement-resolution step: exclusive-slot, contract, =depends_on= and =conflicts= checks, explained with every involved key's origin.
-    - [ ] Resolve built-in Extensions from =ah-lib://extensions/<name>= through the overlay chain, installed by default, contributing their default enablement as the lowest-precedence value.
-    - [ ] Expose "active provider of slot S" and its options to core code; add =ah extensions list --category=.
-    - [ ] Add the =duration= option type (=OptionType= has =string=, =bool=, =int=, =enum= and =secret-ref= today) with the configuration duration syntax (=45s=, =30m=, =2h=, =1d=; a bare number is seconds): a malformed =default= fails install-time validation, a malformed value is refused when written, and =${options.<key>}= interpolates the string as written (Extensions.md, Options & Schema-Driven Dialogs).
-    - [ ] Rename the =extras= configuration fragment and its =extras.<name>.*= keys to =extensions= (=crates/ah-extensions/src/fragment.rs=), migrating stored fragments. Extensions M2 renames only the file-scope =[extensions]= section; no Extensions milestone renames the fragment.
-    - [ ] Select the database repository layer when resolving a session's configuration, so a repository-scope enablement reaches the session. Today only the Extensions defaults endpoint selects it (=DbLayerSelectors= in =crates/ah-rest-server/src/config.rs=); WA1 wires the workspace layer.
-    - [ ] Add =ah extensions enable|disable <name> [--scope] [--clear]=, which write or clear only =extensions.<name>.enabled= at one scope, refuse pinned keys naming the pinning scope, and refuse writes that fail enablement resolution (today =add= and =remove= edit only the file-scope =[extras] default= list).
+    - [X] Add =categories=, =provides=, =depends_on= and =conflicts= to the Extension manifest schema; reject unknown categories. The Extension-name list is =depends_on= because =[requires]= is already the capability-facets table.
+    - [X] Register slots (=branching-model= exclusive with its option contract, =build-tool= exclusive) in a core slot registry.
+    - [X] Add the final enablement-resolution step: exclusive-slot, contract, =depends_on= and =conflicts= checks, explained with every involved key's origin.
+    - [X] Resolve built-in Extensions from =ah-lib://extensions/<name>= through the overlay chain, installed by default, contributing their default enablement as the lowest-precedence value.
+    - [X] Expose "active provider of slot S" and its options to core code; add =ah extensions list --category=.
+    - [X] Add the =duration= option type (=OptionType= has =string=, =bool=, =int=, =enum= and =secret-ref= today) with the configuration duration syntax (=45s=, =30m=, =2h=, =1d=; a bare number is seconds): a malformed =default= fails install-time validation, a malformed value is refused when written, and =${options.<key>}= interpolates the string as written (Extensions.md, Options & Schema-Driven Dialogs).
+    - [X] Rename the =extras= configuration fragment and its =extras.<name>.*= keys to =extensions= (=crates/ah-extensions/src/fragment.rs=), migrating stored fragments. Extensions M2 renames only the file-scope =[extensions]= section; no Extensions milestone renames the fragment.
+    - [X] Select the database repository layer when resolving a session's configuration, so a repository-scope enablement reaches the session. Today only the Extensions defaults endpoint selects it (=DbLayerSelectors= in =crates/ah-rest-server/src/config.rs=); WA1 wires the workspace layer.
+    - [X] Add =ah extensions enable|disable <name> [--scope] [--clear]=, which write or clear only =extensions.<name>.enabled= at one scope, refuse pinned keys naming the pinning scope, and refuse writes that fail enablement resolution (today =add= and =remove= edit only the file-scope =[extensions] default= list).
 
 *** Verification
     - test_name: e2e_practices_exclusive_slot_conflict_explained
       description: Real scoped TOML files enable two branching-model providers; launch is refused and the error names both keys' origins.
-      status: pending
+      status: passing
     - test_name: e2e_practices_slot_contract_missing_option_rejected
       description: A provider that omits a contract option fails enablement resolution before launch.
-      status: pending
+      status: passing
     - test_name: e2e_practices_builtin_default_enablement_and_pins
       description: A built-in's default enablement is overridden by user and repo scopes and an org pin wins; =--explain= reports each layer.
-      status: pending
+      status: passing
     - test_name: e2e_practices_depends_on_and_conflicts
       description: A missing =depends_on= Extension and a present conflicting Extension are rejected at resolution with origins; a manifest whose =[requires]= facets table sits beside =depends_on= still parses.
-      status: pending
+      status: passing
     - test_name: e2e_practices_duration_option_validated
       description: A fixture manifest declaring a =duration= option with default =30m= installs; one with default =30x= is rejected at install-time validation naming the option; =ah extensions options <name> --set <key>=2h= is written and =--set <key>=soon= is refused, leaving the scope file unchanged.
-      status: pending
+      status: passing
     - test_name: e2e_practices_cli_enable_disable_scopes
       description: The real CLI over scoped config enables and disables a practice per scope, turns off a default-enabled built-in with an explicit =false=, restores inheritance with =--clear=, and refuses a pinned key and a second exclusive-slot provider, naming origins.
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - All six verification entries are real-CLI e2e tests in =crates/ah-cli/tests/enabled_practices_ep1.rs= (with =e2e_practices_reserved_extension_names_refused=); the org-pin leg of =e2e_practices_builtin_default_enablement_and_pins= runs the server's session resolution over SQLite and the ephemeral PostgreSQL. Launch refusals are proven before any side effect: the fixture launch (=ah agent start --agent gemini --non-interactive=) passes the gate only into argument validation's own refusal.
+    - Fragment rename: =FRAGMENT_NAME= is =extensions= and every key =extensions.<name>.*= (CLI, REST, TUI, WebUI/rest-client). Stored fragments migrate through =20261017000200_extensions_fragment= (SQLite + PostgreSQL, with revert; a key that already holds an =extensions= fragment keeps its legacy row, reported on PostgreSQL), and the install-time =FileFragmentStore= and journals respell on read (=fragment::migrate_legacy_document=); =extensions_fragment_migration= covers both engines. Every =[extras]= key in a configuration file is now a retired-key fault naming the =extensions.*= replacement. A DB workspace answer cached before the rename is respelled on read (=LayerCache::kept_answer=).
+    - Reserved names (Extensions M2 review): =default= and =trust= (=ah_config_types::extensions::RESERVED_EXTENSION_NAMES=, guarded against new section fields by a test) and names containing =.= are refused at manifest validation (install, Marketplace, built-in discovery) and by =enable|disable=; a layer writing per-Extension keys under a reserved name does not load. Specified in Extensions.md §"Reserved names".
+    - Slots: =crates/ah-extensions/src/slots.rs= (=branching-model= and =build-tool=, both exclusive; the =branching-model= contract checks key and type, with a core default of =false= for =publish-landing-branch-on-start=). =enablement::check_final_step= is the final step; =describe_enablement_origin= renders each key's origin (layer and file, built-in default, launch override, pin, unset); =enablement::active_provider= is the core API.
+    - The CLI launch runs the final step before any side effect (=AgentStartArgs::enforce_extension_enablement_gate=, after the remote-dispatch branch) and again inside =resolve_launch_enablement=; the server's executor refuses to launch a task session whose set fails it, failing the session with the explained error in its event record (=extras_consume::is_enablement_refusal=; other materialization failures stay best-effort). Test: =ep1_executor_enablement_refusal=.
+    - Built-ins: =crates/ah-extensions/src/builtin.rs= resolves =ah-lib://extensions/<name>= whole from one tier (=AhLib::resolve_dir=/=list_subdirs=), materializes embedded ones into a content-addressed cache, honours the global =--ah-lib=/=--ah-lib-overlay= flags (=extras_resolve::builtin_ah_lib=, test =e2e_practices_builtin_resolves_through_the_ah_lib_overlay_flag=) and =ah-lib.path=/=overlay-path= from trusted layers only, layers them under the installed store (=InstalledWithBuiltins=) and turns =default_enabled= into one layer at the new lowest scope =config_core::Scope::BuiltIn= (merged by the CLI's =load_config= and the server's session consumption). The store refuses a manifest that declares =default_enabled=.
+    - DB repository layer: task creation records the catalog repository (=repos= row by =workspace_path= root, else remote URL) on its sessions; =SessionConfigScope.repo_key= feeds =DbLayerSelectors::for_session=. Tests: =ep1_session_repository_layer= (HTTP over SQLite, and both engines).
+    - =ah extensions enable|disable= (=crates/ah-cli/src/extras/enablement.rs=) write the user, repo or repo-user file through the compare-and-swap writer; pins and the final step are checked on an in-memory post-write resolution, refusing only failures the write introduces. =list --category= reports installed and built-in Extensions with source, slots, enablement and origin.
+    - Monotonic floor over the key model (review): =floor::clamp_untrusted_enablement_keys= refuses a launch whose privileged Extension only an untrusted layer enables through =extensions.<name>.enabled= (as the =[extensions] default= list already was); test =verify_repo_enablement_key_cannot_self_grant_a_privileged_extension=. Specified in Extensions.md §"Capability-bearing parts and grants".
+    - Spec corrections: CLI/extensions.md and Extensions.md said enable/disable refuse a key "pinned at a higher-precedence scope"; pins bind the scopes above the pinning one, so the refusal is for a key pinned by a more foundational scope (Enabled-Practices.md likewise). The CLI scopes are the files =add=/=remove= write (user, repo, repo-user), not the database tiers the WebUI writes. Built-in default enablement is declared by a new manifest field, =default_enabled=, and is a layer of its own (Configuration.md lists it as layer 13).
 
 *** Key Source Files
     - crates/ah-extensions/src/schema.rs - Manifest schema (=ExtraManifest=)
+    - crates/ah-extensions/src/slots.rs - Core slot registry
+    - crates/ah-extensions/src/builtin.rs - Built-in Extensions, their store layer and default-enablement layer
+    - crates/ah-extensions/src/fragment.rs - The =extensions= fragment and the legacy-document migration
+    - crates/ah-config-types/src/duration.rs - The configuration duration syntax
+    - crates/ah-local-db/migrations/20261017000200_extensions_fragment.up.sql - Stored-fragment migration (and its PostgreSQL twin)
+    - crates/ah-cli/src/extras/enablement.rs - =ah extensions enable|disable=
+    - crates/ah-cli/tests/enabled_practices_ep1.rs - EP1 e2e verification
     - crates/ah-extensions/src/enablement.rs - EX12 enablement-resolution pipeline, extended by the final step
     - crates/ah-extensions/src/role.rs - Per-role effective sets (EX14)
     - crates/ah-extensions/src/store.rs - Extension source-directory lookup
-    - crates/ah-extensions/src/payload.rs - Payload capture that reads only =extra.toml=
+    - crates/ah-extensions/src/payload.rs - Payload capture (=extension.toml=, or a legacy =extra.toml=)
     - crates/ah-cli/src/extras_resolve.rs - CLI launch-time enablement resolution
     - crates/ah-rest-server/src/extras_consume.rs - Server task-creation enablement resolution
     - crates/ah-config-types/src/extensions.rs - Extension config section
@@ -238,7 +256,7 @@
     - [ ] Fire owned schedules as the Extension's execution principal =extension:<name>= (Server-Initiated-Workflows.md, Authority): no organization role, launches confined to the owned resource's workspace and repository, acting in the team that owns that workspace, the Extension's effective capability envelope, the default task profile and budget. The dispatcher's host bearer token is not the task's identity; the task records the principal, owner key and enablement origin.
     - [ ] Reconciler as a pure desired-set function plus an applier per part kind, keyed by the full owner key and generic over part kind so EP11 adds the persistent-agent applier without changing it; run on fragment writes and reloads, Extension install/update/removal, server deletion of a workspace (WA1), startup and a periodic sweep. Owned rows whose workspace no longer exists are retired.
     - [ ] Show owned schedules as managed by the practice in WebUI, TUI and =ah scheduled-task list|show=. REST refuses deletion and edits of recurrence, target, concurrency policy, owner and scope of an owned row, naming the Extension and the controlling option; the CLI, WebUI and TUI relay that refusal; pause and resume stay allowed.
-    - [ ] Fix the scheduler defects EP5 builds on, each with the regression test its issue names, and resolve each issue by deleting it in the fixing commit: [[file:../issues/2026-10-11-rest-created-scheduled-tasks-never-fire.org][REST-created tasks never fire]], [[file:../issues/2026-10-11-a-manual-scheduled-task-trigger-is-never-dispatched.org][triggers never dispatched]], [[file:../issues/2026-10-11-a-scheduled-trigger-ignores-its-override-prompt-and-labels.org][trigger overrides ignored]], [[file:../issues/2026-10-11-the-cli-sends-rrule-schedules-under-a-tag-the-server-rejects.org][CLI RRULE tag]], [[file:../issues/2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects.org][ah task --schedule payload]], [[file:../issues/2026-10-11-scheduled-task-jitter-is-never-applied.org][jitter]], [[file:../issues/2026-10-11-cron-and-rrule-schedules-fire-on-different-days-than-specified.org][cron and RRULE evaluation]], [[file:../issues/2026-10-11-scheduled-task-run-history-is-never-reaped.org][history reaper]], [[file:../issues/2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch.org][runs leave in-flight states at dispatch]], [[file:../issues/2026-10-11-a-scheduled-runs-downstream-task-id-is-never-recorded.org][downstream task ID]], [[file:../issues/2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org][downstream cancel]], [[file:../issues/2026-10-11-a-scheduled-runs-started-at-is-never-saved.org][started_at]], [[file:../issues/2026-10-11-scheduled-run-failures-are-neither-classified-nor-notified.org][failure classification and notification]], [[file:../issues/2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until.org][paused_until]]. A promotion schedule needs fires that happen, =Forbid= that holds while a run's task is still running, and cancellation that stops it.
+    - [ ] Fix the scheduler defects EP5 builds on, each with the regression test its issue names, and resolve each issue by deleting it in the fixing commit: [[file:../issues/2026-10-11-rest-created-scheduled-tasks-never-fire.org][REST-created tasks never fire]], [[file:../issues/2026-10-11-a-manual-scheduled-task-trigger-is-never-dispatched.org][triggers never dispatched]], [[file:../issues/2026-10-11-a-scheduled-trigger-ignores-its-override-prompt-and-labels.org][trigger overrides ignored]], [[file:../issues/2026-10-11-the-cli-sends-rrule-schedules-under-a-tag-the-server-rejects.org][CLI RRULE tag]], [[file:../issues/2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects.org][ah task --schedule payload]], [[file:../issues/2026-10-11-scheduled-task-jitter-is-never-applied.org][jitter]], [[file:../issues/2026-10-11-cron-and-rrule-schedules-fire-on-different-days-than-specified.org][cron and RRULE evaluation]], [[file:../issues/2026-10-11-scheduled-task-run-history-is-never-reaped.org][history reaper]], [[file:../issues/2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch.org][runs leave in-flight states at dispatch]], [[file:../issues/2026-10-11-a-scheduled-runs-downstream-task-id-is-never-recorded.org][downstream task ID]], downstream cancel (issue =2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing=, fixed in =5d3f6de9de=, retired; the agent process a cancel left running was issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired too), [[file:../issues/2026-10-11-a-scheduled-runs-started-at-is-never-saved.org][started_at]], [[file:../issues/2026-10-11-scheduled-run-failures-are-neither-classified-nor-notified.org][failure classification and notification]], [[file:../issues/2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until.org][paused_until]]. A promotion schedule needs fires that happen, =Forbid= that holds while a run's task is still running, and cancellation that stops it.
 
 *** Verification
     - test_name: e2e_practices_schedule_retired_on_toggle_off
@@ -574,7 +592,7 @@
 
 *** Deliverables
     - [X] Per agent, select the fork mechanism. As a separate short-lived process: Claude Code =--resume <id> --fork-session=, Codex =codex exec fork --ephemeral <id>=, since from Codex 0.155 only an ephemeral fork keeps the parent's =prompt_cache_key=, and it persists nothing (=codex fork= is the interactive picker). Inside the parent's running agent, keyed by its ID: Codex app-server =thread/fork= with =ephemeral=, whose cache-preserving =experimentalPredictionMode= (0.155+) needs a loaded, persisted parent and no configuration overrides; goose ACP =session/fork=, unstable and unadvertised, so probed. Otherwise =SessionForker= reconstruction. On the pinned Codex 0.154.0 no Codex fork is cache-eligible (Prompt-Caching.md, Measured Fork Matrix).
-    - [X] Read =loadSession= and =sessionCapabilities= from the agent's ACP =initialize= response; the client sends them as its own capabilities today (=issues/2026-10-11-the-acp-client-advertises-agent-capabilities-as-client-capabilities.org=).
+    - [X] Read =loadSession= and =sessionCapabilities= from the agent's ACP =initialize= response; the client sends them as its own capabilities today (issue =2026-10-11-the-acp-client-advertises-agent-capabilities-as-client-capabilities=, fixed in =f2d84984bd=).
     - [X] Add a =SessionForker= mode that writes the session file without restoring a snapshot, so a reconstructed fork runs in the parent's working directory.
     - [X] Fork at the parent's latest completed turn while the parent keeps running; the fork answers, returns its answer, and exits, or for an in-process fork is released.
     - [X] Give each fork its own session, linked to its parent, under its own proxy session; a Codex in-process fork is told apart by its =thread_id=. EP14 attributes captured requests to that session; EP15 rolls them up to the parent and alias.
@@ -633,11 +651,11 @@
     observe overlap. =live_agent_fork_cache_read= exists behind
     =AH_LIVE_AGENT_FORK=1= (ignored by default, as the crate's other live tests)
     and has not been run. The read side of
-    =issues/2026-10-11-the-acp-client-advertises-agent-capabilities-as-client-capabilities.org=
+    issue =2026-10-11-the-acp-client-advertises-agent-capabilities-as-client-capabilities=, fixed in =f2d84984bd=
     is fixed here (=AcpAgentCapabilities=, read by =AcpAgentSession= and the fork
     host; no builder sends agent capabilities any more), so the issue is closed.
     Follow-up (2026-10-12, closing
-    =issues/2026-10-11-a-codex-acp-parent-selects-reconstruction-which-refuses-codex.org=):
+    issue =2026-10-11-a-codex-acp-parent-selects-reconstruction-which-refuses-codex=, fixed in =e03899bbc7=):
     an ACP parent without =session/fork= falls back by agent
     (=fallback_fork_mechanism=). codex-acp's session is a Codex thread, so it is
     forked with =codex exec fork --ephemeral=; only Claude Code, Gemini CLI and

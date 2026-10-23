@@ -65,6 +65,7 @@ use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
 };
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -327,7 +328,7 @@ fn tool_response_block(id: &str, content: &str, is_error: bool) -> serde_json::V
 ///
 /// ```rust
 /// use ah_agents::goose::GooseSessionWriter;
-/// use ah_core::AgentType;
+/// use ah_core::{AgentSessionWriter, AgentType};
 ///
 /// let writer = GooseSessionWriter::new();
 /// assert_eq!(writer.agent_type(), AgentType::Goose);
@@ -590,9 +591,14 @@ impl GooseSessionWriter {
             ah_core::Error::generic(format!("Failed to stage goose db for read: {e}"))
         })?;
 
-        let conn = Connection::open(&db_path).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to open goose sessions.db for read: {e}"))
-        })?;
+        // The bytes are an agent's store (or a copy of one), a foreign file:
+        // open the private staged copy with the untrusted-database hardening.
+        // Only reads follow, so it is opened read-only, and `immutable` because
+        // nothing else writes the staged copy (it has no `-wal` to honour).
+        let conn =
+            open_foreign_sqlite(&db_path, ForeignOpenOptions::new().immutable()).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to open goose sessions.db for read: {e}"))
+            })?;
 
         let (session_id, working_dir): (String, String) = conn
             .query_row(
@@ -655,10 +661,11 @@ impl AgentSessionWriter for GooseSessionWriter {
         let messages = self.events_to_messages(timeline, up_to_event_index, base_ts);
 
         let bytes = Self::build_database(&session_id, &working_dir, &messages)?;
-        Ok(SessionFileContent::with_auto_checksum(
-            bytes,
-            SQLITE_MIME_TYPE,
-        ))
+        // goose resumes by this ID (`--resume --session-id <id>`).
+        Ok(
+            SessionFileContent::with_auto_checksum(bytes, SQLITE_MIME_TYPE)
+                .with_native_session_id(session_id),
+        )
     }
 
     fn trim_session_file(
@@ -693,10 +700,10 @@ impl AgentSessionWriter for GooseSessionWriter {
         }
 
         let bytes = Self::build_database(&session_id, &working_dir, &trimmed)?;
-        Ok(SessionFileContent::with_auto_checksum(
-            bytes,
-            SQLITE_MIME_TYPE,
-        ))
+        Ok(
+            SessionFileContent::with_auto_checksum(bytes, SQLITE_MIME_TYPE)
+                .with_native_session_id(session_id),
+        )
     }
 
     fn inject_message(
@@ -731,6 +738,7 @@ impl AgentSessionWriter for GooseSessionWriter {
         let bytes = Self::build_database(&session_id, &working_dir, &messages)?;
         session_content.bytes = bytes;
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+        session_content.native_session_id = Some(session_id);
         Ok(())
     }
 
@@ -883,13 +891,17 @@ mod tests {
     /// variables name different directories, so the old resolver could return
     /// only the decoy (unix) or the real profile (Windows).
     #[test]
+    #[serial_test::serial(env)]
     fn storage_pattern_follows_the_effective_home() {
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         let decoy = tempfile::TempDir::new().expect("create decoy home");
 
-        std::env::set_var("HOME", decoy.path());
-        std::env::set_var("USERPROFILE", decoy.path());
-        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+        // Restored on drop: a HOME left pointing at a deleted temp directory
+        // would be every later test's HOME in this process.
+        let _home = crate::test_support::EnvVarGuard::set("HOME", decoy.path());
+        let _userprofile = crate::test_support::EnvVarGuard::set("USERPROFILE", decoy.path());
+        let test_home =
+            crate::test_support::EnvVarGuard::set(ah_core::AH_TEST_HOME_ENV, isolated.path());
 
         let unredirected = dirs::home_dir();
         assert_ne!(
@@ -902,7 +914,7 @@ mod tests {
         let writer = GooseSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
 
-        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+        drop(test_home);
 
         assert!(
             pattern.starts_with(isolated.path()),
@@ -1149,6 +1161,85 @@ mod tests {
         let (_, msgs) = read_back(&trimmed.bytes);
         assert_eq!(msgs.len(), 3);
         assert!(trimmed.verify_checksum());
+    }
+
+    /// The forker resumes a goose fork with `--resume --session-id <id>`, so
+    /// the content reports the ID the `sessions` row is stored under —
+    /// derived when the recorded one is blank — through generate, inject and
+    /// trim.
+    #[test]
+    fn test_content_reports_the_stored_session_id() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let mut content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(content.native_session_id.as_deref(), Some("20260101_1"));
+        writer.inject_message(&mut content, "continue").expect("inject");
+        assert_eq!(content.native_session_id.as_deref(), Some("20260101_1"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sessions.db");
+        std::fs::write(&path, &content.bytes).unwrap();
+        let trimmed = writer.trim_session_file(&path, 1, &timeline).expect("trim");
+        assert_eq!(trimmed.native_session_id.as_deref(), Some("20260101_1"));
+
+        let blank = SessionMetadata::new(String::new(), PathBuf::from("/ws"));
+        let derived = writer
+            .generate_session_file(&timeline, timeline.len(), &blank)
+            .expect("generate under a derived ID");
+        let (stored_id, _) = read_back(&derived.bytes);
+        assert_eq!(
+            derived.native_session_id.as_deref(),
+            Some(stored_id.as_str())
+        );
+        assert!(stored_id.ends_with("_1"), "{stored_id}");
+    }
+
+    /// SDS2: trimming and injecting read a stored goose database, a foreign
+    /// file, through the hardened open. A non-database file is refused in
+    /// `quick_check`, where a plain open would fail later with "file is not a
+    /// database". A store left in WAL mode by goose (its header says WAL; no
+    /// `-wal` file travels with the bytes) still trims.
+    #[test]
+    fn test_trim_and_inject_read_the_stored_database_through_hardened_open() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let temp = tempfile::tempdir().unwrap();
+
+        let not_a_database = b"invented non-database bytes ".repeat(300);
+        let path = temp.path().join("not-a-database.db");
+        std::fs::write(&path, &not_a_database).unwrap();
+        let error = writer
+            .trim_session_file(&path, 1, &timeline)
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
+        let mut content = SessionFileContent::with_auto_checksum(not_a_database, SQLITE_MIME_TYPE);
+        let error = writer
+            .inject_message(&mut content, "continue")
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
+
+        let full = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate full");
+        let wal = temp.path().join("wal.db");
+        std::fs::write(&wal, &full.bytes).unwrap();
+        {
+            let conn = Connection::open(&wal).unwrap();
+            let mode: String =
+                conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)).unwrap();
+            assert_eq!(mode, "wal");
+        }
+        // https://www.sqlite.org/fileformat.html#file_format_version_numbers
+        assert_eq!(
+            std::fs::read(&wal).unwrap()[18..20],
+            [2, 2],
+            "the header says WAL mode"
+        );
+        let trimmed = writer.trim_session_file(&wal, 2, &timeline).expect("trim a WAL-mode store");
+        let (_, msgs) = read_back(&trimmed.bytes);
+        assert_eq!(msgs.len(), 2);
     }
 
     #[test]

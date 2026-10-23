@@ -9,10 +9,10 @@
 //! `verify_plugin_enable_disable_persists_to_fragment` drives the REAL handlers
 //! over HTTP against a mock server whose `AppState.db` is registered at startup:
 //!
-//! - `enable` writes `extras.<name>.enabled = true` into the org's `extras`
+//! - `enable` writes `extensions.<name>.enabled = true` into the org's `extras`
 //!   fragment (asserted via `ConfigFragmentsStore`) and projects it into the host
 //!   enablement file;
-//! - `disable` writes `extras.<name>.enabled = false` and reprojects (the plugin
+//! - `disable` writes `extensions.<name>.enabled = false` and reprojects (the plugin
 //!   drops out of the host file);
 //! - after a simulated restart that empties the in-memory registry, a fresh
 //!   `enable` of a DIFFERENT plugin regenerates the host file FROM configuration
@@ -105,7 +105,7 @@ async fn post_for_org(base: &str, action: &str, org: &str, plugin: &str) -> reqw
         .status()
 }
 
-/// Read `extras.<plugin>.enabled` from the org's `extras` fragment.
+/// Read `extensions.<plugin>.enabled` from the org's `extensions` fragment.
 async fn fragment_enabled(state: &AppState, plugin: &str) -> Option<bool> {
     let store = ConfigFragmentsStore::new(state.db.pool());
     let fragment = store
@@ -119,7 +119,7 @@ async fn fragment_enabled(state: &AppState, plugin: &str) -> Option<bool> {
         .expect("read extras fragment")?;
     fragment
         .document
-        .get("extras")
+        .get("extensions")
         .and_then(|e| e.get(plugin))
         .and_then(|p| p.get("enabled"))
         .and_then(|v| v.as_bool())
@@ -143,13 +143,13 @@ async fn verify_plugin_enable_disable_persists_to_fragment() {
         "payload tenant must never override authenticated request org"
     );
 
-    // ENABLE — persists `extras.beacon.enabled = true` into the fragment and
+    // ENABLE — persists `extensions.beacon.enabled = true` into the fragment and
     // projects it into the host file.
     assert_eq!(post_enable(&base, "beacon").await, reqwest::StatusCode::OK);
     assert_eq!(
         fragment_enabled(&state, "beacon").await,
         Some(true),
-        "enable must persist extras.beacon.enabled = true into the org extras fragment"
+        "enable must persist extensions.beacon.enabled = true into the org extras fragment"
     );
     let after_enable = read_host_file(&host_file);
     assert_eq!(
@@ -158,13 +158,13 @@ async fn verify_plugin_enable_disable_persists_to_fragment() {
         "the enabled plugin is projected into the host file"
     );
 
-    // DISABLE — persists `extras.beacon.enabled = false` and reprojects (beacon
+    // DISABLE — persists `extensions.beacon.enabled = false` and reprojects (beacon
     // drops out of the host file).
     assert_eq!(post_disable(&base, "beacon").await, reqwest::StatusCode::OK);
     assert_eq!(
         fragment_enabled(&state, "beacon").await,
         Some(false),
-        "disable must persist extras.beacon.enabled = false into the fragment"
+        "disable must persist extensions.beacon.enabled = false into the fragment"
     );
     let after_disable = read_host_file(&host_file);
     assert!(

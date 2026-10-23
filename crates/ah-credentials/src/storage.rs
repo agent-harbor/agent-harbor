@@ -9,7 +9,10 @@ use crate::{
     error::{Error, Result},
     types::Account,
     types::AccountRegistry,
-    validation::{cleanup_stale_metadata, validate_account_name, validate_agent_type},
+    validation::{
+        cleanup_stale_metadata, validate_account_name, validate_agent_type,
+        validate_vault_object_agent_type,
+    },
 };
 use fs2::FileExt as _;
 use std::fs;
@@ -309,6 +312,52 @@ pub async fn save_registry(config: &CredentialsConfig, registry: &AccountRegistr
     }
 }
 
+/// Edit `accounts.toml` in place: `edit` receives the registry as parsed from
+/// the file and the file's format-preserving document
+/// ([`toml_edit::Document`]), and changes the document. Returns `edit`'s
+/// result, or `None` when there is no registry file.
+///
+/// Unlike [`load_registry`] followed by [`save_registry`], the whole
+/// read-modify-publish window is held under the registry lock, so a writer
+/// that saves while the edit runs is never overwritten by a stale copy: its
+/// save either lands before the edit reads, or waits for the edit to publish.
+/// And unlike a typed save, the file keeps every byte the edit does not
+/// change: comments, layout, and fields this build does not know (written by
+/// a newer Agent Harbor), which a typed round trip would drop. The typed
+/// registry is parsed without [`load_registry`]'s stale-account cleanup, so
+/// `registry.accounts[i]` is the `i`-th `[[accounts]]` entry of the document.
+/// Nothing is written when the document is unchanged.
+pub(crate) async fn edit_registry_document<T>(
+    config: &CredentialsConfig,
+    edit: impl FnOnce(&AccountRegistry, &mut toml_edit::Document) -> T,
+) -> Result<Option<T>> {
+    let accounts_file = config.accounts_file()?;
+    // Held until this function returns, i.e. past the rename.
+    let _lock = lock_credential_file(&accounts_file).await?;
+    let content = match async_fs::read_to_string(&accounts_file).await {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let registry: AccountRegistry = toml::from_str(&content)?;
+    let mut document: toml_edit::Document = content
+        .parse()
+        .map_err(|error| Error::Config(format!("parse {}: {error}", accounts_file.display())))?;
+    let outcome = edit(&registry, &mut document);
+    let edited = document.to_string();
+    if edited != content {
+        let temp_file = credential_temp_file_path(&accounts_file)?;
+        if let Err(error) =
+            stage_and_publish_registry(&temp_file, &accounts_file, edited.as_bytes()).await
+        {
+            // Best-effort cleanup, as in `save_registry`.
+            let _ = async_fs::remove_file(&temp_file).await;
+            return Err(error);
+        }
+    }
+    Ok(Some(outcome))
+}
+
 /// Write `content` to `temp_file` with private permissions and publish it at
 /// `accounts_file` with an atomic rename. Callers must hold the registry lock
 /// and are responsible for removing `temp_file` when this returns an error.
@@ -383,7 +432,7 @@ pub fn scoped_credential_file_path(
     encrypted: bool,
 ) -> Result<std::path::PathBuf> {
     validate_account_name(account_name)?;
-    validate_agent_type(agent)?;
+    validate_vault_object_agent_type(agent)?;
 
     let keys_dir = config.keys_dir()?;
     let extension = if encrypted { "enc" } else { "json" };
@@ -469,7 +518,10 @@ pub async fn write_account_credentials(
     write_account_credentials_while_locked(config, account, data, passphrase, kdf_params).await
 }
 
-pub(crate) async fn write_account_credentials_while_locked(
+/// [`write_account_credentials`] for a caller that already holds the
+/// account's credential-file lock ([`lock_account_credentials`]), for
+/// example to re-read, decide and write in one critical section.
+pub async fn write_account_credentials_while_locked(
     config: &CredentialsConfig,
     account: &Account,
     data: &serde_json::Value,
@@ -489,7 +541,16 @@ pub(crate) async fn write_account_credentials_while_locked(
     }
 }
 
-pub(crate) struct CredentialFileLock(std::fs::File);
+/// An exclusive advisory lock on one credential file (the sibling
+/// `.<file>.lock`), released when dropped. Every process that rewrites the
+/// file takes it, so writers serialize across processes.
+pub struct CredentialFileLock(std::fs::File);
+
+impl std::fmt::Debug for CredentialFileLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialFileLock")
+    }
+}
 
 impl Drop for CredentialFileLock {
     fn drop(&mut self) {
@@ -497,7 +558,18 @@ impl Drop for CredentialFileLock {
     }
 }
 
-pub(crate) async fn lock_account_credentials(
+/// How long [`lock_account_credentials`] waits for another holder before it
+/// fails with [`std::io::ErrorKind::TimedOut`]. Work done under the lock must
+/// stay well below this bound, or waiters time out (the remote LLM proxy
+/// bounds its provider call by it, `specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a
+/// held login).
+pub const CREDENTIAL_LOCK_WAIT: Duration = CREDENTIAL_LOCK_TIMEOUT;
+
+/// Take the cross-process lock on `account`'s credential file, waiting at
+/// most [`CREDENTIAL_LOCK_WAIT`]. Exported for the remote LLM proxy, which
+/// holds it for a whole refresh of a held login so that no other process
+/// refreshes (or rewrites) the same login meanwhile.
+pub async fn lock_account_credentials(
     config: &CredentialsConfig,
     account: &Account,
 ) -> Result<CredentialFileLock> {
@@ -624,7 +696,11 @@ async fn write_credential_file_while_locked(
     Ok(path)
 }
 
-pub(crate) async fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+/// Write `data` to `path` atomically with mode `0600`: a writer-unique
+/// temporary file, `fsync`, rename over `path`, then `fsync` of the directory
+/// (unix), so a crash leaves either the old or the new content, never a torn
+/// file. Refuses to replace a symlink or a non-regular file.
+pub async fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     reject_unsafe_existing_file(path)?;
     let temp_path = credential_temp_file_path(path)?;
     write_private_temp_file(&temp_path, data).await?;

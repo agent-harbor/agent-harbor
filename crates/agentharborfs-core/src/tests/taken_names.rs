@@ -24,8 +24,8 @@
 //! target's entries and could not be removed (`DirectoryNotEmpty`); and a
 //! rename recorded no whiteout at all, so a renamed workspace directory or
 //! file stayed under its old name while its new name held an empty
-//! directory (`issues/2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target.md`,
-//! `issues/2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name.md`).
+//! directory (issue `2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target`, fixed in `4989e26d95`,
+//! issue `2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name`, fixed in `4989e26d95`).
 
 use super::windows_links::Session;
 use super::*;

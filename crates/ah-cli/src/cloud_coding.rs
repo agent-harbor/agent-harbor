@@ -663,6 +663,129 @@ pub(crate) struct JsonRpcErrorObject {
     pub(crate) data: Option<serde_json::Value>,
 }
 
+/// JSON-RPC `AuthenticationFailed`: the automation host found the profile signed
+/// out (`JsonRpcErrorCode.AuthenticationFailed` in
+/// `electron-app/src/main/automation-rpc.ts`).
+pub(crate) const RPC_AUTHENTICATION_FAILED: i32 = -32003;
+
+/// A JSON-RPC error the Electron automation host answered a request with.
+///
+/// Carried as the source of the `anyhow::Error` a call returns, so callers can
+/// branch on [`AutomationRpcError::code`] instead of matching message text
+/// (see [`automation_rpc_error`]). Its `Display` is the message every caller
+/// printed before the type existed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AutomationRpcError {
+    pub(crate) code: i32,
+    pub(crate) message: String,
+    pub(crate) data: Option<serde_json::Value>,
+}
+
+impl std::fmt::Display for AutomationRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC error (code {}): {}", self.code, self.message)?;
+        if let Some(data) = &self.data {
+            write!(f, "\nDetails: {data}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AutomationRpcError {}
+
+impl From<JsonRpcErrorObject> for AutomationRpcError {
+    fn from(error: JsonRpcErrorObject) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+            data: error.data,
+        }
+    }
+}
+
+/// The JSON-RPC error anywhere in `error`'s chain, if the host answered with one.
+pub(crate) fn automation_rpc_error(error: &anyhow::Error) -> Option<&AutomationRpcError> {
+    error.chain().find_map(|cause| cause.downcast_ref::<AutomationRpcError>())
+}
+
+/// JSON-RPC `BrowserUnavailable`: the automation host could not launch the
+/// profile's browser, attach to it, or load the provider's page within its
+/// timeout (`JsonRpcErrorCode.BrowserUnavailable` in
+/// `electron-app/src/main/automation-rpc.ts`;
+/// `specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons").
+pub(crate) const RPC_BROWSER_UNAVAILABLE: i32 = -32006;
+
+/// JSON-RPC `InternalError`, which the host answers a failed listing with.
+pub(crate) const RPC_INTERNAL_ERROR: i32 = -32603;
+
+/// A deadline of the Electron RPC client passed with no answer.
+///
+/// Carried as the source of the `anyhow::Error`, so a caller tells a timeout
+/// from other failures by its type, never by its message
+/// (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons"). Its `Display`
+/// is the message callers printed before the type existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RpcDeadlineElapsed(pub(crate) String);
+
+impl std::fmt::Display for RpcDeadlineElapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RpcDeadlineElapsed {}
+
+/// How a backfill automation host failed outside JSON-RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostFailureKind {
+    /// The host could not be started (no Electron, no display, spawn failed).
+    Start,
+    /// The host did not report ready (in time, or at all before it exited).
+    NotReady,
+    /// The host exited, or its stdio broke, while a request was in flight.
+    Exited,
+    /// A request was not answered within the CLI's `--timeout`.
+    CallTimeout,
+}
+
+/// A backfill host failure the RPC client observed, as the source of the
+/// `anyhow::Error` a [`BackfillHostSession`] call returns. The backfill maps
+/// it to a reason by [`Self::kind`] (`browser-unreachable` or `timed-out`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostTransportError {
+    pub(crate) kind: HostFailureKind,
+    pub(crate) message: String,
+    /// The limit that elapsed, when one did.
+    pub(crate) timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Display for HostTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HostTransportError {}
+
+/// The [`HostTransportError`] anywhere in `error`'s chain, if there is one.
+pub(crate) fn host_transport_error(error: &anyhow::Error) -> Option<&HostTransportError> {
+    error.chain().find_map(|cause| cause.downcast_ref::<HostTransportError>())
+}
+
+/// Whether `error` is an elapsed deadline of the RPC client.
+fn is_deadline_elapsed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<RpcDeadlineElapsed>())
+}
+
+/// How long to wait for the automation host's `ready` notification
+/// (`AH_ELECTRON_READY_TIMEOUT_SECS`, default 120 s).
+fn electron_ready_timeout_secs() -> u64 {
+    std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120)
+}
+
 /// JSON-RPC 2.0 notification (no id field).
 #[derive(Debug, Deserialize)]
 pub(crate) struct JsonRpcNotification {
@@ -1090,6 +1213,16 @@ pub(crate) enum ChatStreamEventJson {
 pub(crate) const ELECTRON_READY_TIMEOUT_MESSAGE: &str =
     "Timeout waiting for Electron RPC server to be ready";
 
+/// The answer to one forwarding-setup call: its result, and the setup
+/// sessions whose window closed while it was in flight.
+#[derive(Debug)]
+pub(crate) struct SetupRpcReply {
+    /// The call's result.
+    pub(crate) result: serde_json::Value,
+    /// Sessions the host reported closed (`setupBrowserClosed`).
+    pub(crate) closed_sessions: Vec<String>,
+}
+
 /// Client for communicating with Electron automation RPC server over stdio.
 pub(crate) struct ElectronRpcClient {
     child: Child,
@@ -1116,17 +1249,18 @@ fn recv_electron_stdout_line(
     deadline: Instant,
     timeout_message: &str,
 ) -> Result<Option<String>> {
+    let elapsed = || anyhow::Error::new(RpcDeadlineElapsed(timeout_message.to_string()));
     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        anyhow::bail!("{timeout_message}");
+        return Err(elapsed());
     };
     if remaining.is_zero() {
-        anyhow::bail!("{timeout_message}");
+        return Err(elapsed());
     }
 
     match rx.recv_timeout(remaining) {
         Ok(Ok(line)) => Ok(Some(line)),
         Ok(Err(err)) => Err(anyhow!(err)),
-        Err(RecvTimeoutError::Timeout) => anyhow::bail!("{timeout_message}"),
+        Err(RecvTimeoutError::Timeout) => Err(elapsed()),
         Err(RecvTimeoutError::Disconnected) => Ok(None),
     }
 }
@@ -1451,18 +1585,158 @@ pub(crate) struct BackfillExtractedThread {
     pub(crate) source: Option<ah_local_db::ChatSourceCapture>,
 }
 
-/// Response from the `backfillThreads` RPC.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A listed conversation a `backfillThreads` call could not read.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BackfillThreadsResponse {
+pub(crate) struct BackfillFailure {
+    pub(crate) id: String,
+    /// HTTP status of the last attempt (0 when the request never completed).
     #[serde(default)]
-    pub(crate) provider: Option<String>,
+    pub(crate) status: u16,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+    /// ChatGPT only: the account context of the last read (an account id, or
+    /// `default`), `specs/Encrypted-Chat-History-Database.md` §6.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account_context: Option<String>,
+}
+
+impl BackfillFailure {
+    /// Whether rate limiting refused this read: HTTP 429, or 403 once the same
+    /// sweep has seen a 429 (`saw_429`), as ChatGPT answers throttled bursts.
+    pub(crate) fn is_throttled(&self, saw_429: bool) -> bool {
+        self.status == 429 || (saw_429 && self.status == 403)
+    }
+}
+
+/// Why a `backfillThreads` call stopped reading the account (§6.6).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillThrottleStop {
+    /// Status of the refused request: 429, or 403 after a 429.
+    pub(crate) status: u16,
+    /// The provider's `Retry-After`, when it sent one.
+    #[serde(default)]
+    pub(crate) retry_after_secs: Option<u64>,
+}
+
+/// How one `backfillThreads` call paces its requests (§6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BackfillPacing {
+    /// Least time between the starts of two requests to the provider.
+    pub(crate) request_spacing_ms: u64,
+    /// An earlier chunk of the same sweep saw an HTTP 429, so a 403 stops
+    /// this one.
+    pub(crate) throttled_earlier: bool,
+}
+
+/// One conversation of a `listConversationEnvelopes` page
+/// (`specs/Chat-History-Sync-State.md` §5.7).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnvelopeItem {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) created_at: Option<String>,
+    #[serde(default)]
+    pub(crate) updated_at: Option<String>,
+    /// It came from the archived listing (ChatGPT).
+    #[serde(default)]
+    pub(crate) archived: bool,
+    /// The account context that listed it (`default` when absent).
+    #[serde(default)]
+    pub(crate) account_context: Option<String>,
+}
+
+/// One listing page (`listConversationEnvelopes` result, spec §5.7).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnvelopePageResponse {
     #[serde(default)]
     pub(crate) account_email: Option<String>,
+    /// ChatGPT `user.id` / Claude `account.uuid`, when the session gives one.
     #[serde(default)]
-    pub(crate) discovered_threads: Vec<ThreadSummary>,
+    pub(crate) provider_user_id: Option<String>,
+    /// The ordered account contexts to list (first call only).
+    #[serde(default)]
+    pub(crate) contexts: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) items: Vec<EnvelopeItem>,
+    /// Opaque: the request for the next page passes it back.
+    #[serde(default)]
+    pub(crate) next_page_cursor: Option<String>,
+    /// The listing reached its end (spec §5.4).
+    #[serde(default)]
+    pub(crate) end: bool,
+    #[serde(default)]
+    pub(crate) total: Option<u64>,
+    /// `api`, or `page` when the conversations were listed from the page.
+    #[serde(default)]
+    pub(crate) listing_source: Option<String>,
+    #[serde(default)]
+    pub(crate) throttle_stop: Option<BackfillThrottleStop>,
+}
+
+/// Which page of which listing to request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EnvelopePageRequest {
+    /// `None` on the first call of a sweep, which also returns the contexts.
+    pub(crate) context: Option<String>,
+    pub(crate) archived: bool,
+    pub(crate) page_cursor: Option<String>,
+}
+
+/// One conversation to read (`fetchConversations` item).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FetchItem {
+    pub(crate) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) account_context: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) other_contexts: Vec<String>,
+}
+
+/// A read that failed, with its kind (spec §4.2 `last_error_kind`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FetchFailure {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) status: u16,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+    #[serde(default)]
+    pub(crate) account_context: Option<String>,
+}
+
+/// A read that succeeded with zero turns.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FetchEmpty {
+    pub(crate) id: String,
+}
+
+/// `fetchConversations` result (spec §5.7).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FetchConversationsResponse {
     #[serde(default)]
     pub(crate) threads: Vec<BackfillExtractedThread>,
+    #[serde(default)]
+    pub(crate) empty: Vec<FetchEmpty>,
+    #[serde(default)]
+    pub(crate) failures: Vec<FetchFailure>,
+    #[serde(default)]
+    pub(crate) deferred: Vec<String>,
+    #[serde(default)]
+    pub(crate) throttle_stop: Option<BackfillThrottleStop>,
 }
 
 fn append_cdp_loopback_flags(cmd: &mut Command) {
@@ -1480,6 +1754,23 @@ impl ElectronRpcClient {
     pub(crate) fn spawn(
         config: &ElectronLaunchConfig,
         profile_path: &std::path::Path,
+        display_session: &crate::display_session::DisplaySession,
+    ) -> Result<Self> {
+        Self::spawn_with_host_args(
+            config,
+            &[format!("--profile-path={}", profile_path.display())],
+            display_session,
+        )
+    }
+
+    /// Spawn Electron in automation mode with `host_args` naming the host's
+    /// own state: `--profile-path=<Agent Browser Profile>` for the
+    /// profile-bound flows ([`Self::spawn`]), or `--user-data-dir=<dir>` for
+    /// a host that drives no profile of its own (the forwarding-setup window,
+    /// whose browser runs in a separate user-data directory).
+    pub(crate) fn spawn_with_host_args(
+        config: &ElectronLaunchConfig,
+        host_args: &[String],
         display_session: &crate::display_session::DisplaySession,
     ) -> Result<Self> {
         let mut cmd = Command::new(&config.binary_path);
@@ -1537,7 +1828,7 @@ impl ElectronRpcClient {
 
         let mut child = cmd
             .arg("--automation-mode")
-            .arg(format!("--profile-path={}", profile_path.display()))
+            .args(host_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1618,6 +1909,102 @@ impl ElectronRpcClient {
         Ok(id)
     }
 
+    /// Send a JSON-RPC request whose parameters are secret, tracing only its
+    /// method and id. The forwarding-setup calls carry the inbound address
+    /// (`fill`, `select`), which [`Self::send_rpc_request`]'s trace of the full
+    /// request would log (`specs/Email-Login-Link-Forwarding.md` § 4, "No
+    /// secrets in logs").
+    fn send_rpc_request_untraced(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = JsonRpcRequest::new(method, params, id);
+        let request_json = serde_json::to_string(&request)?;
+        let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
+        trace!(method, id, "Sending RPC request (parameters withheld)");
+        writeln!(stdin, "{request_json}")?;
+        stdin.flush()?;
+        Ok(id)
+    }
+
+    /// One forwarding-setup call (`setupBrowserOpen`, `setupBrowserAct`,
+    /// `setupBrowserClose`): send it untraced and wait for its response,
+    /// collecting the `setupBrowserClosed` notifications that arrive meanwhile
+    /// (the operator closed the window). Received lines are not traced
+    /// either: a `query` result carries page text.
+    fn call_setup_browser(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<SetupRpcReply> {
+        let id = self.send_rpc_request_untraced(method, params)?;
+        let deadline = Instant::now() + timeout;
+        let mut closed_sessions = Vec::new();
+        loop {
+            let Some(line) = recv_electron_stdout_line(
+                &self.stdout_rx,
+                deadline,
+                "Timeout waiting for the setup window to answer",
+            )?
+            else {
+                anyhow::bail!("the Electron automation host exited");
+            };
+            if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&line) {
+                if notification.method == "setupBrowserClosed" {
+                    if let Some(session) = notification
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("sessionId"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        closed_sessions.push(session.to_string());
+                    }
+                    continue;
+                }
+            }
+            if let Some(result) = Self::match_rpc_response(&line, id)? {
+                return Ok(SetupRpcReply {
+                    result,
+                    closed_sessions,
+                });
+            }
+        }
+    }
+
+    /// `setupBrowserOpen` (see [`Self::call_setup_browser`]).
+    pub(crate) fn call_setup_browser_open(
+        &mut self,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<SetupRpcReply> {
+        self.call_setup_browser("setupBrowserOpen", params, timeout)
+    }
+
+    /// `setupBrowserAct` (see [`Self::call_setup_browser`]).
+    pub(crate) fn call_setup_browser_act(
+        &mut self,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<SetupRpcReply> {
+        self.call_setup_browser("setupBrowserAct", params, timeout)
+    }
+
+    /// `setupBrowserClose` (see [`Self::call_setup_browser`]).
+    pub(crate) fn call_setup_browser_close(
+        &mut self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<SetupRpcReply> {
+        self.call_setup_browser(
+            "setupBrowserClose",
+            serde_json::json!({ "sessionId": session_id }),
+            timeout,
+        )
+    }
+
     /// Interpret one stdout line as the final JSON-RPC response for `id`.
     ///
     /// - `Ok(None)` — the line is not our response (a notification, or a
@@ -1636,12 +2023,7 @@ impl ElectronRpcClient {
             return Ok(None);
         }
         if let Some(error) = response.error {
-            return Err(anyhow!(
-                "RPC error (code {}): {}{}",
-                error.code,
-                error.message,
-                error.data.map(|d| format!("\nDetails: {}", d)).unwrap_or_default()
-            ));
+            return Err(anyhow::Error::new(AutomationRpcError::from(error)));
         }
         let result = response
             .result
@@ -1905,33 +2287,6 @@ impl ElectronRpcClient {
             params,
             timeout,
             "Timed out waiting for getThread response",
-        )
-    }
-
-    /// Discover and extract multiple conversation threads in a single browser
-    /// session (`backfillThreads` RPC).
-    pub(crate) fn call_backfill_threads(
-        &mut self,
-        provider: &str,
-        profile_path: &std::path::Path,
-        limit: Option<u64>,
-        skip_session_ids: &[String],
-        timeout: Duration,
-    ) -> Result<BackfillThreadsResponse> {
-        let mut params = serde_json::json!({
-            "provider": provider,
-            "profilePath": profile_path.to_string_lossy(),
-            "skipSessionIds": skip_session_ids,
-            "timeout": timeout.as_secs(),
-        });
-        if let Some(limit) = limit {
-            params["limit"] = serde_json::json!(limit);
-        }
-        self.call_rpc(
-            "backfillThreads",
-            params,
-            timeout,
-            "Timed out waiting for backfillThreads response",
         )
     }
 
@@ -2437,7 +2792,7 @@ pub(crate) fn query_chat_service(
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
-    let result = query_chat_service_once(
+    let mut result = query_chat_service_once(
         question,
         service,
         profile_path,
@@ -2450,6 +2805,37 @@ pub(crate) fn query_chat_service(
         incognito,
         display_session,
     );
+
+    // A temporary-chat (incognito) page can report the login status as
+    // `unknown` while the very same profile answers in ordinary chat mode: the
+    // provider's temporary-chat UI renders neither a logged-in nor a logged-out
+    // marker for a session that was re-imported from the user's browser. That
+    // is not a lost session, so before treating it as one (and reaching for a
+    // reacquisition that may need a local daemon the caller does not have), ask
+    // once more in ordinary chat mode. The caller asked for isolation from the
+    // chat history; losing it is reported, not hidden.
+    if let Err(error) = &result {
+        if should_retry_without_incognito(incognito, error) {
+            warn!(
+                service = %service,
+                error = %error,
+                "temporary-chat mode reported the session as not authenticated; retrying                  once in ordinary chat mode (chat history is NOT isolated for this answer)"
+            );
+            result = query_chat_service_once(
+                question,
+                service,
+                profile_path,
+                timeout_secs,
+                stream,
+                deep_research,
+                thinking_level,
+                continuation,
+                browser_engine,
+                false,
+                display_session,
+            );
+        }
+    }
 
     match result {
         Ok(response) => Ok(ProviderResult {
@@ -2665,7 +3051,22 @@ fn query_chat_service_once(
     result
 }
 
+/// Whether `error` says the profile is not signed in to the provider.
+///
+/// The JSON-RPC code decides when the host answered with one
+/// ([`RPC_AUTHENTICATION_FAILED`]); the message text is consulted only for
+/// errors that carry no code (older paths that format their own messages).
+/// Whether a failed incognito (temporary-chat) query deserves one more attempt
+/// in ordinary chat mode before its error is treated as a lost session: only an
+/// authentication error, and only when the failed attempt WAS incognito.
+pub(crate) fn should_retry_without_incognito(incognito: bool, error: &anyhow::Error) -> bool {
+    incognito && is_authentication_error(error)
+}
+
 pub(crate) fn is_authentication_error(error: &anyhow::Error) -> bool {
+    if let Some(rpc) = automation_rpc_error(error) {
+        return rpc.code == RPC_AUTHENTICATION_FAILED;
+    }
     let message = error.to_string();
     message.contains("Not authenticated") || message.contains("AuthenticationFailed")
 }
@@ -2741,21 +3142,267 @@ pub(crate) fn get_thread(
     })
 }
 
-/// Discover and extract multiple conversation threads in a single browser
-/// session (`backfillThreads` RPC).
-pub(crate) fn backfill_threads(
-    service: ChatService,
+/// Drive one backfill automation host: start it, wait for `ready`, and answer
+/// `calls` until the channel closes or the host fails outside JSON-RPC.
+///
+/// Every way the host can fail is told apart by where it happened and by the
+/// type of the RPC client's error, never by its message
+/// (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons"): a host that
+/// cannot be started is [`HostFailureKind::Start`], one that does not report
+/// ready [`HostFailureKind::NotReady`] (with the ready limit when it elapsed),
+/// an elapsed call [`HostFailureKind::CallTimeout`] (with the call's
+/// `--timeout`), and any other broken stdio [`HostFailureKind::Exited`]. A
+/// call that fails so is answered with that error and ends the host, since
+/// the client is no longer usable; the returned error is what later calls
+/// report. A JSON-RPC error answer leaves the host running.
+fn run_backfill_host(
     profile_path: &std::path::Path,
-    limit: Option<u64>,
-    skip_session_ids: &[String],
-    timeout_secs: u64,
-    display_session: &crate::display_session::DisplaySession,
-) -> Result<BackfillThreadsResponse> {
-    let provider = service.to_provider_string();
-    let timeout = Duration::from_secs(timeout_secs);
-    with_ready_electron_client(profile_path, display_session, |client| {
-        client.call_backfill_threads(&provider, profile_path, limit, skip_session_ids, timeout)
-    })
+    calls: &std::sync::mpsc::Receiver<HostCall>,
+) -> std::result::Result<(), HostTransportError> {
+    let failure = |kind, err: anyhow::Error, timeout_secs| HostTransportError {
+        kind,
+        message: format!("{err:#}"),
+        timeout_secs,
+    };
+    let display_session = crate::display_session::DisplaySession::ensure()
+        .map_err(|e| failure(HostFailureKind::Start, e, None))?;
+    let electron_config = find_electron_for_automation().map_err(|e| {
+        failure(
+            HostFailureKind::Start,
+            anyhow!(
+                "Could not find Electron: {e}\n\
+                 The command requires the Agent Harbor GUI to be installed,\n\
+                 or to be run from a dev workspace with a built electron-app."
+            ),
+            None,
+        )
+    })?;
+    let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, &display_session)
+        .map_err(|e| failure(HostFailureKind::Start, e, None))?;
+    let ready_secs = electron_ready_timeout_secs();
+    if let Err(err) = client.wait_for_ready(Duration::from_secs(ready_secs)) {
+        let _ = client.shutdown();
+        let limit = is_deadline_elapsed(&err).then_some(ready_secs);
+        return Err(failure(HostFailureKind::NotReady, err, limit));
+    }
+    let mut outcome = Ok(());
+    while let Ok(call) = calls.recv() {
+        let result = client.call_rpc::<serde_json::Value>(
+            call.method,
+            call.params,
+            call.timeout,
+            &format!("Timed out waiting for {} response", call.method),
+        );
+        let (result, ended) = match result {
+            Err(err) if automation_rpc_error(&err).is_none() => {
+                let transport = if is_deadline_elapsed(&err) {
+                    Some(failure(
+                        HostFailureKind::CallTimeout,
+                        err,
+                        Some(call.timeout.as_secs()),
+                    ))
+                } else if err.chain().any(|c| c.is::<serde_json::Error>()) {
+                    // An answer that does not parse is the host's fault, not
+                    // the transport's: reported as it is (`host-error`).
+                    None
+                } else {
+                    Some(failure(HostFailureKind::Exited, err, None))
+                };
+                match transport {
+                    Some(transport) => {
+                        (Err(anyhow::Error::new(transport.clone())), Some(transport))
+                    }
+                    None => (
+                        Err(anyhow!(
+                            "the automation host answered {} unreadably",
+                            call.method
+                        )),
+                        Some(HostTransportError {
+                            kind: HostFailureKind::Exited,
+                            message: "the automation host stopped answering".to_string(),
+                            timeout_secs: None,
+                        }),
+                    ),
+                }
+            }
+            other => (other, None),
+        };
+        let _ = call.reply.send(result);
+        // A transport failure leaves the client unusable: end this host.
+        if let Some(ended) = ended {
+            outcome = Err(ended);
+            break;
+        }
+    }
+    if let Err(e) = client.shutdown() {
+        debug!(error = %e, "Error during Electron shutdown (non-fatal)");
+    }
+    outcome
+}
+
+/// One request to a [`BackfillHostSession`]'s host thread.
+struct HostCall {
+    method: &'static str,
+    params: serde_json::Value,
+    timeout: Duration,
+    reply: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+}
+
+/// One automation host for a whole backfill sweep
+/// (`specs/Chat-History-Sync-State.md` §5 "One host per sweep"): every
+/// listing page and every read of the sweep goes to the same host process,
+/// so its paced queue (spacing, "a 429 was seen") carries across requests.
+///
+/// The host is driven from a dedicated thread (the Electron RPC client is
+/// blocking); each call hands it one request and awaits its answer, so the
+/// CLI commits each result before it sends the next request. The host is
+/// started on the first call. A host that died is reported as an error by
+/// the next call; [`Self::restart`] starts a new one.
+pub(crate) struct BackfillHostSession {
+    profile_path: std::path::PathBuf,
+    calls: Option<std::sync::mpsc::Sender<HostCall>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Why the host thread ended, when it ended on its own.
+    ended: std::sync::Arc<std::sync::Mutex<Option<HostTransportError>>>,
+}
+
+impl BackfillHostSession {
+    pub(crate) fn new(profile_path: &std::path::Path) -> Self {
+        Self {
+            profile_path: profile_path.to_path_buf(),
+            calls: None,
+            thread: None,
+            ended: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn start(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel::<HostCall>();
+        let profile_path = self.profile_path.clone();
+        let ended = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let ended_by_thread = ended.clone();
+        let thread = std::thread::spawn(move || {
+            if let Err(failure) = run_backfill_host(&profile_path, &rx) {
+                if let Ok(mut slot) = ended_by_thread.lock() {
+                    *slot = Some(failure);
+                }
+            }
+        });
+        self.calls = Some(tx);
+        self.thread = Some(thread);
+        self.ended = ended;
+    }
+
+    /// Send `method` with `params` and await its result.
+    pub(crate) async fn call<T: DeserializeOwned>(
+        &mut self,
+        method: &'static str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<T> {
+        if self.calls.is_none() {
+            self.start();
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let sent = self.calls.as_ref().is_some_and(|calls| {
+            calls
+                .send(HostCall {
+                    method,
+                    params,
+                    timeout,
+                    reply,
+                })
+                .is_ok()
+        });
+        // The host thread ended: the error says why, with its kind.
+        let ended = || {
+            anyhow::Error::new(
+                self.ended.lock().ok().and_then(|slot| slot.clone()).unwrap_or_else(|| {
+                    HostTransportError {
+                        kind: HostFailureKind::Exited,
+                        message: "the automation host exited".to_string(),
+                        timeout_secs: None,
+                    }
+                }),
+            )
+        };
+        if !sent {
+            return Err(ended());
+        }
+        let value = match answer.await {
+            Ok(result) => result?,
+            Err(_) => return Err(ended()),
+        };
+        serde_json::from_value(value).with_context(|| format!("Failed to parse {method} response"))
+    }
+
+    /// Stop the current host (if any); the next call starts a new one.
+    pub(crate) async fn restart(&mut self) {
+        self.close_inner().await;
+    }
+
+    /// Shut the host down and wait for it.
+    pub(crate) async fn close(mut self) {
+        self.close_inner().await;
+    }
+
+    async fn close_inner(&mut self) {
+        self.calls = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+    }
+
+    /// One listing page (`listConversationEnvelopes`).
+    pub(crate) async fn list_envelopes(
+        &mut self,
+        provider: &str,
+        page: &EnvelopePageRequest,
+        pacing: BackfillPacing,
+        timeout: Duration,
+    ) -> Result<EnvelopePageResponse> {
+        let mut params = serde_json::json!({
+            "provider": provider,
+            "profilePath": self.profile_path.to_string_lossy(),
+            "requestSpacingMs": pacing.request_spacing_ms,
+            "throttledEarlier": pacing.throttled_earlier,
+            "timeout": timeout.as_secs(),
+        });
+        if let Some(context) = &page.context {
+            params["context"] = serde_json::json!(context);
+            params["archived"] = serde_json::json!(page.archived);
+        }
+        if let Some(cursor) = &page.page_cursor {
+            params["pageCursor"] = serde_json::json!(cursor);
+        }
+        self.call("listConversationEnvelopes", params, timeout).await
+    }
+
+    /// Read conversations (`fetchConversations`); the sweep sends one per call.
+    pub(crate) async fn fetch_conversations(
+        &mut self,
+        provider: &str,
+        items: &[FetchItem],
+        pacing: BackfillPacing,
+        timeout: Duration,
+    ) -> Result<FetchConversationsResponse> {
+        let params = serde_json::json!({
+            "provider": provider,
+            "profilePath": self.profile_path.to_string_lossy(),
+            "items": items,
+            "requestSpacingMs": pacing.request_spacing_ms,
+            "throttledEarlier": pacing.throttled_earlier,
+            "timeout": timeout.as_secs(),
+        });
+        self.call("fetchConversations", params, timeout).await
+    }
+}
+
+impl Drop for BackfillHostSession {
+    fn drop(&mut self) {
+        // Closing the channel ends the host thread, which shuts the host down.
+        self.calls = None;
+    }
 }
 
 #[cfg(test)]
@@ -2778,6 +3425,37 @@ mod authentication_error_tests {
         assert!(!is_authentication_error(&anyhow!(
             "Timed out waiting for provider response"
         )));
+    }
+
+    /// The JSON-RPC code decides, whatever the message says, and survives
+    /// context added on the way up.
+    #[test]
+    fn the_json_rpc_code_decides_over_the_message() {
+        use super::{AutomationRpcError, RPC_AUTHENTICATION_FAILED, automation_rpc_error};
+
+        let signed_out = anyhow::Error::new(AutomationRpcError {
+            code: RPC_AUTHENTICATION_FAILED,
+            message: "Signed out of gemini".to_string(),
+            data: None,
+        })
+        .context("backfillThreads");
+        assert!(is_authentication_error(&signed_out));
+        assert_eq!(
+            automation_rpc_error(&signed_out).map(|e| e.code),
+            Some(RPC_AUTHENTICATION_FAILED)
+        );
+
+        let listing_failed = anyhow::Error::new(AutomationRpcError {
+            code: -32603,
+            message: "Listing gemini conversations failed: Not authenticated? unknown".to_string(),
+            data: Some(serde_json::json!({ "provider": "gemini" })),
+        });
+        assert!(!is_authentication_error(&listing_failed));
+        assert_eq!(
+            listing_failed.to_string(),
+            "RPC error (code -32603): Listing gemini conversations failed: Not authenticated? \
+             unknown\nDetails: {\"provider\":\"gemini\"}"
+        );
     }
 }
 
@@ -3661,9 +4339,11 @@ impl AskExpertArgs {
             ProfileError::InvalidProfileName(name) => {
                 anyhow!(
                     "Invalid browser profile name '{}'. \
-                     Profile names must be lowercase slugs (a-z, 0-9, hyphens, underscores), \
-                     1-63 characters, starting with a letter or digit.",
-                    name
+                     Profile names follow the `ah browser-profiles create` grammar: \
+                     1-63 lowercase characters matching {} without '..' \
+                     (an email address such as alice@example.com is a valid name).",
+                    name,
+                    agent_browser_profiles::PROFILE_NAME_PATTERN
                 )
             }
             ProfileError::InvalidBaseDir(detail) => {
@@ -7837,5 +8517,25 @@ mod performance_tests {
             growing_time.as_secs_f64() < prealloc_time.as_secs_f64() * 5.0,
             "Growing allocation should be within 5x of pre-allocated performance"
         );
+    }
+}
+
+#[cfg(test)]
+mod incognito_fallback_tests {
+    use super::should_retry_without_incognito;
+
+    /// A temporary-chat page that reports the session as not authenticated is
+    /// retried once in ordinary chat mode; any other failure, and any failure of
+    /// an ordinary-mode query, is not.
+    #[test]
+    fn only_an_incognito_authentication_failure_is_retried_in_ordinary_mode() {
+        let auth = anyhow::anyhow!(
+            "RPC error (code -32003): Not authenticated with chatgpt. Please login first. \
+             (url=https://chatgpt.com/?temporary-chat=true, status=unknown)"
+        );
+        let other = anyhow::anyhow!("RPC error (code -32001): Element not found: textarea");
+        assert!(should_retry_without_incognito(true, &auth));
+        assert!(!should_retry_without_incognito(false, &auth));
+        assert!(!should_retry_without_incognito(true, &other));
     }
 }

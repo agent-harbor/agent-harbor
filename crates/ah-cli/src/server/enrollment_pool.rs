@@ -1051,6 +1051,9 @@ async fn run_enrollment_task(
         live,
         agent_results,
     } = channels;
+    // Self-Hosted-Fleet M4: the advertised feature inventory, kept across
+    // this enrollment's reconnects (see [`FeatureAdvertiser`]).
+    let features = Arc::new(FeatureAdvertiser::default());
     // 1-indexed attempt counter that drives the
     // `BackoffPolicy::delay_for_attempt` schedule. The first connect
     // happens immediately (no delay); each failed attempt advances the
@@ -1121,6 +1124,7 @@ async fn run_enrollment_task(
                         activity: &activity,
                         live: &live,
                         agent_results: &agent_results,
+                        features: &features,
                     },
                     config.heartbeat,
                 )
@@ -1519,6 +1523,32 @@ async fn build_executor_epoch_fence()
     }
 }
 
+/// The executor process's hosted-workspace state
+/// ([`crate::server::executor_workspace`]): the workspace roots it serves
+/// ([`crate::server::executor_workspace::production_policy`]); its in-process
+/// snapshots are stored beside the executor's durable database.
+pub(crate) fn executor_workspace_state()
+-> std::sync::Arc<crate::server::executor_workspace::ExecutorWorkspaceState> {
+    static STATE: std::sync::OnceLock<
+        std::sync::Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
+    > = std::sync::OnceLock::new();
+    std::sync::Arc::clone(STATE.get_or_init(|| {
+        let db_path = ah_server::recorder::default_daemon_db_path();
+        let root = db_path
+            .parent()
+            .map(|parent| parent.join("executor-workspace-snapshots"))
+            .unwrap_or_else(crate::server::executor_workspace::default_snapshot_root);
+        let policy = crate::server::executor_workspace::production_policy(
+            pick_in_vm_default_cwd().as_deref(),
+        );
+        crate::server::executor_workspace::warn_unless_git_supports_hardened_inspections();
+        std::sync::Arc::new(
+            crate::server::executor_workspace::ExecutorWorkspaceState::new(policy)
+                .with_snapshot_root(root),
+        )
+    }))
+}
+
 /// Borrowed view of [`TaskChannels`] for the duration of one connection.
 struct DriveHandles<'a> {
     status: &'a Arc<RwLock<EnrollmentRuntimeStatus>>,
@@ -1526,6 +1556,7 @@ struct DriveHandles<'a> {
     activity: &'a Arc<Mutex<EnrollmentActivity>>,
     live: &'a Arc<RwLock<Option<LiveConnection>>>,
     agent_results: &'a Arc<crate::server::agent_result_retention::AgentResultRetention>,
+    features: &'a Arc<FeatureAdvertiser>,
 }
 
 async fn drive_connection(
@@ -1541,6 +1572,7 @@ async fn drive_connection(
         activity,
         live,
         agent_results,
+        features,
     } = handles;
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, org_id, project_id are pinned there by the
@@ -1548,8 +1580,11 @@ async fn drive_connection(
     // enrollment entry's `name` for legacy operator-edited setups
     // that don't have a bootstrap payload on disk.
     let hello_ident = derive_hello_identity(entry).await;
+    // Self-Hosted-Fleet M4: the executor-feature inventory this Hello carries.
+    // Only the first connection waits for the probes; see `FeatureAdvertiser`.
+    let features = features.for_hello(name).await;
 
-    match send_hello_and_await_ack(name, conn, &hello_ident).await {
+    match send_hello_and_await_ack(name, conn, &hello_ident, features).await {
         Ok(HelloOutcome::Accepted) => {}
         // Fleet Connect M3 / §2.4.1: the server did not refuse *this attempt*,
         // it refused the identity. Reconnecting cannot fix that; the caller
@@ -1626,9 +1661,69 @@ async fn drive_connection(
     // mirror at `/var/lib/ah/agent-harbor` when the SC21 image bake
     // hasn't run yet, so existing dev images keep working.
     let default_cwd = pick_in_vm_default_cwd();
+    // This enrollment's identity material is the daemon's own: no hosted
+    // workspace root may reach it.
+    let workspace_state = executor_workspace_state();
+    // The identity directory (certificate and key) as a whole; the bootstrap
+    // handoff and the SPIFFE socket as files, plus the service state directory
+    // when the handoff sits in it (`identity_dir_for_bootstrap_source`).
+    for identity_file in [
+        entry.identity_cert.as_deref(),
+        entry.identity_key.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.protect(identity_file.to_path_buf());
+        if let Some(dir) = identity_file.parent().filter(|dir| dir.parent().is_some()) {
+            workspace_state.protect(dir.to_path_buf());
+        }
+    }
+    for file in [
+        entry.identity_spiffe_socket.as_deref(),
+        entry.bootstrap_source.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.protect(file.to_path_buf());
+    }
+    // No configured session account may be able to read the key or the
+    // bootstrap handoff (`session_identity::refuse_daemon_equivalent_account`).
+    for secret in [
+        entry.identity_key.as_deref(),
+        entry.bootstrap_source.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.register_secret(
+            secret.to_path_buf(),
+            crate::server::session_identity::DaemonSecretAccess::Read,
+        );
+    }
+    if let Some(state_dir) = entry
+        .bootstrap_source
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("enrollment-daemon"))
+    {
+        workspace_state.protect(state_dir.to_path_buf());
+    }
     let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
-        .with_vm_id(hello_ident.executor_id.clone());
+        .with_vm_id(hello_ident.executor_id.clone())
+        // Self-Hosted-Fleet M5: a placed session's recording upload
+        // authenticates with a token the hub issues over this enrollment's
+        // SVID-authenticated connection — the live slot, so a run that
+        // outlives this connection asks over the next one.
+        .with_recording_credentials(
+            crate::server::recording_credentials::FleetRecordingCredentials::new((*live).clone()),
+        )
+        // One hosted-workspace state per executor process, shared by every
+        // connection: its write locks and its snapshot store outlive a
+        // reconnect, and two connections never open the store twice.
+        .with_workspace_state(workspace_state);
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }
@@ -1866,10 +1961,127 @@ enum HelloOutcome {
     IdentityRefused(String),
 }
 
+/// One enrollment's advertised feature inventory, kept across its reconnects.
+///
+/// The probes can take seconds (the network-egress probe alone allows 3 s, a
+/// container probe shells out), and a reconnect after an access-point restart
+/// must not wait for them (§6.7.1 reattach window). So only the FIRST `Hello`
+/// waits for [`advertised_features`]; every later one sends the cached
+/// inventory immediately and starts a background re-probe whose result the
+/// next `Hello` carries. A capability installed, or withdrawn in the manifest,
+/// is therefore advertised from the reconnect after the one that started the
+/// re-probe (or at the next daemon start).
+#[derive(Default)]
+struct FeatureAdvertiser {
+    cached: RwLock<Option<Vec<ah_domain_types::executor_features::FeatureDescriptor>>>,
+    refreshing: std::sync::atomic::AtomicBool,
+}
+
+impl FeatureAdvertiser {
+    /// The inventory to send in this connection's `Hello`.
+    async fn for_hello(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Vec<ah_domain_types::executor_features::FeatureDescriptor> {
+        use std::sync::atomic::Ordering;
+        let cached = self.cached.read().await.clone();
+        let Some(cached) = cached else {
+            let fresh = advertised_features(name).await;
+            *self.cached.write().await = Some(fresh.clone());
+            return fresh;
+        };
+        // At most one background re-probe at a time.
+        if !self.refreshing.swap(true, Ordering::SeqCst) {
+            let this = Arc::clone(self);
+            let name = name.to_string();
+            tokio::spawn(async move {
+                let fresh = advertised_features(&name).await;
+                *this.cached.write().await = Some(fresh);
+                this.refreshing.store(false, Ordering::SeqCst);
+            });
+        }
+        cached
+    }
+}
+
+/// The executor-feature inventory this machine advertises at `Hello`
+/// (Executor-Enrollment.md §6.8, Self-Hosted-Fleet.md §3.4).
+///
+/// Every probe the `ah-executor-features` library ships runs in parallel, each
+/// bounded by its own timeout, so a hung probe delays the `Hello` by at most
+/// that bound and never blocks it. The operator manifest
+/// (`AH_EXECUTOR_FEATURES_MANIFEST`, else the platform default path) is then
+/// merged on top: it can add features no probe detects and patch the health or
+/// attributes of probed ones (e.g. withdraw a capability by marking it
+/// `unavailable`).
+///
+/// Advertisement is best-effort by design: an unreadable or malformed manifest
+/// is logged and the probed set is advertised alone, because refusing to
+/// connect would take the executor out of the fleet over a capability list.
+/// The OS probe always reports on Linux, macOS and Windows, so placement by
+/// `os.*` works even with no manifest at all.
+async fn advertised_features(
+    name: &str,
+) -> Vec<ah_domain_types::executor_features::FeatureDescriptor> {
+    use ah_executor_features::{FeatureManifest, ProbeRunner, merge_with_manifest};
+
+    let mut runner = ProbeRunner::new();
+    runner.register_default_probes();
+    let probed = runner.run_all().await;
+    for (probe, error) in &probed.errored {
+        info!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            probe = %probe,
+            error = %error,
+            "feature probe failed; the feature is not advertised"
+        );
+    }
+    let manifest = match FeatureManifest::load_default().await {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                error = %err,
+                "executor features manifest is unusable; advertising probed features only"
+            );
+            FeatureManifest::default()
+        }
+    };
+    let merged = merge_with_manifest(probed.features, &manifest);
+    if !merged.unmatched_overrides.is_empty() {
+        warn!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            unmatched = ?merged.unmatched_overrides,
+            "executor features manifest overrides name features this host does not advertise"
+        );
+    }
+    info!(
+        component = "ah-enrollment-pool",
+        enrollment = %name,
+        features = ?merged.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        "advertising executor features at Hello"
+    );
+    let mut features = merged.features;
+    // An executor that is a device of the user's vault says which one, so a
+    // launching device can seal a credential for it (Self-Hosted-Fleet M7,
+    // "Launcher projection"). Only the device id is advertised.
+    if let Some(vault_device) =
+        crate::credentials::projection::vault_device_feature(&Default::default())
+    {
+        features.retain(|f| f.name != vault_device.name);
+        features.push(vault_device);
+    }
+    features
+}
+
 async fn send_hello_and_await_ack(
     name: &str,
     conn: &quinn::Connection,
     ident: &HelloIdentity,
+    features: Vec<ah_domain_types::executor_features::FeatureDescriptor>,
 ) -> Result<HelloOutcome> {
     use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
     use anyhow::Context;
@@ -1888,7 +2100,12 @@ async fn send_hello_and_await_ack(
     // enrollment channel's `Hello`"), which is this message.
     let hello = Hello::new(ident.executor_id.clone(), authz)
         .with_label("os", std::env::consts::OS)
-        .with_label("arch", std::env::consts::ARCH);
+        .with_label("arch", std::env::consts::ARCH)
+        // Self-Hosted-Fleet M4: the capabilities placement matches against.
+        // Labels are display-only and not persisted; the feature inventory is
+        // what the access point records (`executor_features`) and what
+        // `--requires` / a task's `requires` are matched with.
+        .with_features(features);
     let bytes = serde_json::to_vec(&ControlMessage::Hello(hello)).context("serialize Hello")?;
 
     let (mut send, mut recv) = conn.open_bi().await.context("open bidi control stream")?;
@@ -3389,18 +3606,65 @@ pub mod production_connector {
         /// — the setting under which a create-loose-then-tighten sequence is
         /// most visibly wrong.
         ///
-        /// `umask` is process-global. `cargo nextest` runs every test in its
-        /// own process, and `#[serial]` keeps the override safe under a
-        /// thread-per-test `cargo test` run too.
+        /// `umask` is process-global, and a plain `cargo test` runs every
+        /// test of the crate in one process (`#[serial]` only orders the
+        /// tests that carry it): an override there would change the modes of
+        /// whatever every other test creates meanwhile. So the override is
+        /// only ever made in a child copy of the test binary that runs the
+        /// one test; see [`UmaskGuard::permissive_in_child`].
         #[cfg(unix)]
-        struct UmaskGuard(libc::mode_t);
+        struct UmaskGuard {
+            previous: libc::mode_t,
+            done_marker: PathBuf,
+        }
+
+        #[cfg(unix)]
+        const PERMISSIVE_UMASK_CHILD_ENV: &str = "AH_CLI_ENROLLMENT_PERMISSIVE_UMASK_TEST";
+        #[cfg(unix)]
+        const PERMISSIVE_UMASK_DONE_ENV: &str = "AH_CLI_ENROLLMENT_PERMISSIVE_UMASK_TEST_DONE";
 
         #[cfg(unix)]
         impl UmaskGuard {
-            fn permissive() -> Self {
-                // SAFETY: `umask` only swaps a per-process value, cannot
-                // fail, and has no memory safety implications.
-                Self(unsafe { libc::umask(0o000) })
+            /// In the child running `test` alone (`test` is its path within
+            /// the crate), set the umask `0o000` and return the guard; the
+            /// test body then runs under it. In the parent, run that child,
+            /// require that the body completed, and return `None`: the
+            /// caller returns at once.
+            fn permissive_in_child(test: &str) -> Option<Self> {
+                let test_path =
+                    format!("server::enrollment_pool::production_connector::tests::{test}");
+                if std::env::var(PERMISSIVE_UMASK_CHILD_ENV).as_deref() == Ok(test_path.as_str()) {
+                    let done_marker = PathBuf::from(
+                        std::env::var_os(PERMISSIVE_UMASK_DONE_ENV)
+                            .expect("the parent names the done marker"),
+                    );
+                    // SAFETY: `umask` only swaps a per-process value, cannot
+                    // fail, and has no memory safety implications. This
+                    // process runs this one test only.
+                    let previous = unsafe { libc::umask(0o000) };
+                    return Some(Self {
+                        previous,
+                        done_marker,
+                    });
+                }
+                let marker_dir = tempfile::tempdir().expect("marker dir");
+                let done = marker_dir.path().join("done");
+                let output =
+                    std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                        .args(["--exact", &test_path, "--nocapture", "--test-threads=1"])
+                        .env(PERMISSIVE_UMASK_CHILD_ENV, &test_path)
+                        .env(PERMISSIVE_UMASK_DONE_ENV, &done)
+                        .output()
+                        .expect("spawn the permissive-umask child");
+                assert!(
+                    output.status.success() && done.exists(),
+                    "the permissive-umask child for {test_path} failed (status {:?}, ran to completion: {}):\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    done.exists(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+                None
             }
         }
 
@@ -3408,7 +3672,10 @@ pub mod production_connector {
         impl Drop for UmaskGuard {
             fn drop(&mut self) {
                 // SAFETY: as above; restores whatever the harness had set.
-                unsafe { libc::umask(self.0) };
+                unsafe { libc::umask(self.previous) };
+                if !std::thread::panicking() {
+                    std::fs::write(&self.done_marker, b"done").expect("write the done marker");
+                }
             }
         }
 
@@ -3540,7 +3807,11 @@ pub mod production_connector {
         #[serial_test::serial]
         async fn interrupted_redemption_never_exposes_the_private_key_to_other_users() {
             let mut log = TestLog::new("interrupted_redemption_never_exposes_the_private_key");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "interrupted_redemption_never_exposes_the_private_key_to_other_users",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3585,7 +3856,11 @@ pub mod production_connector {
         #[serial_test::serial]
         async fn redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path() {
             let mut log = TestLog::new("redemption_refuses_a_pre_planted_symlink");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3649,7 +3924,11 @@ pub mod production_connector {
         #[serial_test::serial]
         async fn redemption_recovers_from_temp_files_left_by_a_crashed_run() {
             let mut log = TestLog::new("redemption_recovers_from_crashed_run_temp_files");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redemption_recovers_from_temp_files_left_by_a_crashed_run",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3704,7 +3983,11 @@ pub mod production_connector {
         #[serial_test::serial]
         async fn redeemed_identity_modes_do_not_depend_on_the_process_umask() {
             let mut log = TestLog::new("redeemed_identity_modes_ignore_umask");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redeemed_identity_modes_do_not_depend_on_the_process_umask",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
 
             fixture.redeem().await.expect("redemption should succeed");

@@ -801,14 +801,14 @@ mod tests {
             workspace_id: "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6".to_string(),
             source: DbLayerSource::Server("http://ah.test".to_string()),
             outcome: DbLayerOutcome::Stale {
-                fragments: vec!["extras".to_string()],
+                fragments: vec!["extensions".to_string()],
                 confirmed_at: "2026-10-12T00:00:00+00:00".to_string(),
                 reason: "no answer within 3 seconds".to_string(),
             },
         };
         assert!(layer.origin().contains("STALE"), "{}", layer.origin());
         assert!(
-            layer.describe().contains("loaded from the cache (extras)")
+            layer.describe().contains("loaded from the cache (extensions)")
                 && layer.describe().contains("no answer within 3 seconds"),
             "{}",
             layer.describe()

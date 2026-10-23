@@ -9,11 +9,13 @@
 //! the credential it mints. The pipeline is `navigate → login → (challenge hook,
 //! stubbed for M3) → capture`.
 //!
-//! The driver is transport-agnostic so the *same* flow can run under two
+//! The driver is transport-agnostic so the *same* flow can run under these
 //! backends:
 //!
+//! * a real Chromium driven over CDP by [`crate::cdp_login::CdpLoginTransport`]
+//!   (the vendor-facing browser `ah credentials login` starts);
 //! * a real GUI Chromium via the Playwright cred-harness
-//!   (`webui/e2e-tests/cred-harness/`) — the vendor-facing browser; and
+//!   (`webui/e2e-tests/cred-harness/`); and
 //! * an in-process [`HttpLoginTransport`] (reqwest) that performs the exact
 //!   navigate → submit → follow-redirect → scrape a browser performs, used for
 //!   hermetic Rust tests against the M0 mock (`ah-cred-test-server`).
@@ -87,6 +89,119 @@ impl PageDocument {
     pub fn has_testid(&self, id: &str) -> bool {
         self.html.contains(&format!("data-testid=\"{id}\""))
     }
+
+    /// The inner text of EVERY element carrying `data-testid="<id>"`, in
+    /// document order (a consent page lists its scopes this way).
+    pub fn testids(&self, id: &str) -> Vec<String> {
+        let needle = format!("data-testid=\"{id}\"");
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(rel) = self.html[from..].find(&needle) {
+            let after_attr = from + rel + needle.len();
+            let Some(gt) = self.html[after_attr..].find('>').map(|i| i + after_attr + 1) else {
+                break;
+            };
+            let Some(close) = self.html[gt..].find('<').map(|i| i + gt) else {
+                break;
+            };
+            found.push(html_unescape(self.html[gt..close].trim()));
+            from = close;
+        }
+        found
+    }
+
+    /// A query parameter of the page's final URL (an OAuth redirect carries its
+    /// `code` and `state` this way).
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        let url = url::Url::parse(&self.final_url).ok()?;
+        url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
+    }
+
+    /// The absolute URL the page's first `<form>` posts to (its `action`,
+    /// resolved against the page URL; the page URL itself when it has none).
+    pub fn form_action(&self) -> Option<String> {
+        let start = self.html.find("<form")?;
+        let end = self.html[start..].find('>')? + start;
+        let base = url::Url::parse(&self.final_url).ok()?;
+        match html_attr(&self.html[start..end], "action") {
+            Some(action) if !action.is_empty() => base.join(&action).ok().map(String::from),
+            _ => Some(base.into()),
+        }
+    }
+
+    /// The `name`/`value` pairs of the page's hidden inputs (flow ids, anti-forgery
+    /// tokens): what a browser submits along with the visible fields.
+    pub fn hidden_fields(&self) -> Vec<(String, String)> {
+        let mut fields = Vec::new();
+        let mut from = 0;
+        while let Some(rel) = self.html[from..].find("<input") {
+            let start = from + rel;
+            let Some(end) = self.html[start..].find('>').map(|i| i + start) else {
+                break;
+            };
+            let tag = &self.html[start..end];
+            if html_attr(tag, "type").as_deref() == Some("hidden") {
+                if let Some(name) = html_attr(tag, "name") {
+                    fields.push((name, html_attr(tag, "value").unwrap_or_default()));
+                }
+            }
+            from = end;
+        }
+        fields
+    }
+}
+
+/// The value of attribute `name` inside one opening tag, entity-decoded.
+fn html_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!(" {name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(html_unescape(&tag[start..end]))
+}
+
+/// Decode the five entities HTML escaping produces.
+fn html_unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&")
+}
+
+/// One cookie held by a [`LoginTransport`]'s browser context.
+///
+/// Cookie values are session credentials: `Debug` redacts the value and nothing
+/// in this crate logs one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionCookie {
+    /// Cookie name.
+    pub name: String,
+    /// Cookie value (a session credential).
+    pub value: String,
+    /// The host the cookie belongs to.
+    pub domain: String,
+    /// The path scope.
+    pub path: String,
+    /// Sent over HTTPS only.
+    pub secure: bool,
+    /// Hidden from page scripts.
+    pub http_only: bool,
+    /// Absolute expiry; `None` for a session cookie.
+    pub expires: Option<DateTime<Utc>>,
+}
+
+impl std::fmt::Debug for SessionCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCookie")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .field("http_only", &self.http_only)
+            .field("expires", &self.expires)
+            .finish()
+    }
 }
 
 /// The abstract browser the login driver runs against.
@@ -106,49 +221,231 @@ pub trait LoginTransport {
         url: &str,
         form: &[(&str, &str)],
     ) -> impl Future<Output = Result<PageDocument>> + Send;
+
+    /// The cookies the browser context currently holds.
+    ///
+    /// Used to capture a signed-in browser session after an operator-driven
+    /// login (M2 Gemini). The default is an empty jar for transports that do
+    /// not expose one.
+    fn session_cookies(&self) -> Vec<SessionCookie> {
+        Vec::new()
+    }
 }
 
 /// A reqwest-backed [`LoginTransport`] that performs the same navigate → submit
 /// → follow-redirect → scrape a browser performs, against a loopback mock.
 ///
-/// This is the hermetic Rust-test transport. It is NOT a GUI browser: the
-/// vendor-facing, anti-detection real-Chromium path is exercised through the
-/// Playwright cred-harness and is deferred hardening in this milestone.
+/// It keeps a cookie jar across requests (a sign-in sets a session cookie the
+/// next navigation presents, as in a browser) and follows redirects itself so
+/// the cookies a redirect sets are kept and a redirect to a registered capture
+/// prefix (see [`HttpLoginTransport::with_redirect_capture`]) can be stopped at.
+/// Clones share the jar, which is how a test stands in for "the same browser
+/// profile" being driven by two actors.
+///
+/// This is the hermetic Rust-test transport. It is NOT a browser: the
+/// vendor-facing, anti-detection real-Chromium path is
+/// [`crate::cdp_login::CdpLoginTransport`] (and the Playwright cred-harness).
+#[derive(Clone)]
 pub struct HttpLoginTransport {
     client: reqwest::Client,
+    jar: std::sync::Arc<std::sync::Mutex<Vec<SessionCookie>>>,
+    capture_prefixes: Vec<String>,
 }
+
+/// How many redirects one navigation may follow before the transport gives up.
+const MAX_REDIRECTS: usize = 10;
 
 impl HttpLoginTransport {
     /// Build a transport that follows redirects like a browser.
     pub fn new() -> Result<Self> {
+        // Redirects are followed by hand (see `fetch`), so reqwest must not.
         let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::LoginFlow(format!("failed to build HTTP login transport: {e}")))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            jar: Default::default(),
+            capture_prefixes: Vec::new(),
+        })
     }
+
+    /// Present `user_agent` on every request, as a browser build would.
+    pub fn with_user_agent(mut self, user_agent: &str) -> Result<Self> {
+        self.client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(user_agent)
+            .build()
+            .map_err(|e| Error::LoginFlow(format!("failed to build HTTP login transport: {e}")))?;
+        Ok(self)
+    }
+
+    /// Stop at a redirect whose target starts with `prefix` instead of
+    /// following it, and report that target as the final URL with an empty body.
+    ///
+    /// An OAuth CLI receives its authorization code on a loopback listener it
+    /// opened itself; there is nothing for a driver to fetch there, only the
+    /// URL the browser was sent to. This models that landing.
+    pub fn with_redirect_capture(mut self, prefix: impl Into<String>) -> Self {
+        self.capture_prefixes.push(prefix.into());
+        self
+    }
+
+    fn cookie_header(&self, url: &url::Url) -> Option<String> {
+        let host = url.host_str()?;
+        let now = Utc::now();
+        let jar = self.jar.lock().expect("cookie jar lock");
+        let pairs: Vec<String> = jar
+            .iter()
+            .filter(|c| c.domain == host && path_matches(url.path(), &c.path))
+            .filter(|c| c.expires.is_none_or(|e| e > now))
+            .filter(|c| !c.secure || url.scheme() == "https")
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        (!pairs.is_empty()).then(|| pairs.join("; "))
+    }
+
+    fn store_cookies(&self, url: &url::Url, response: &reqwest::Response) {
+        let Some(host) = url.host_str() else { return };
+        let mut jar = self.jar.lock().expect("cookie jar lock");
+        for raw in response.headers().get_all(reqwest::header::SET_COOKIE) {
+            let Ok(raw) = raw.to_str() else { continue };
+            if let Some(cookie) = parse_set_cookie(raw, host, url.path()) {
+                jar.retain(|c| {
+                    !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+                });
+                // A cookie already expired on arrival is the server deleting it.
+                if cookie.expires.is_none_or(|e| e > Utc::now()) {
+                    jar.push(cookie);
+                }
+            }
+        }
+    }
+
+    /// Issue one request and follow its redirects, keeping cookies.
+    async fn fetch(&self, url: &str, form: Option<&[(&str, &str)]>) -> Result<PageDocument> {
+        let mut current = url::Url::parse(url)
+            .map_err(|e| Error::LoginFlow(format!("invalid login URL: {e}")))?;
+        let mut form = form;
+        for _ in 0..=MAX_REDIRECTS {
+            let mut request = match form {
+                Some(fields) => self.client.post(current.clone()).form(fields),
+                None => self.client.get(current.clone()),
+            };
+            if let Some(cookies) = self.cookie_header(&current) {
+                request = request.header(reqwest::header::COOKIE, cookies);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| Error::LoginFlow(format!("login request failed: {e}")))?;
+            self.store_cookies(&current, &response);
+
+            if response.status().is_redirection() {
+                let Some(location) =
+                    response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+                else {
+                    return page_from_response(response).await;
+                };
+                let next = current
+                    .join(location)
+                    .map_err(|e| Error::LoginFlow(format!("invalid redirect target: {e}")))?;
+                if self.capture_prefixes.iter().any(|p| next.as_str().starts_with(p)) {
+                    return Ok(PageDocument {
+                        final_url: next.into(),
+                        html: String::new(),
+                    });
+                }
+                // 301/302/303 turn the follow-up into a GET; 307/308 repeat the
+                // method and body (RFC 9110 section 15.4).
+                if matches!(response.status().as_u16(), 307 | 308) {
+                    // A form body carries credentials. Browsers repeat it on
+                    // any origin; this transport does not, so a redirect
+                    // cannot move a password to a host the page never named.
+                    if form.is_some() && next.origin() != current.origin() {
+                        return Err(Error::LoginFlow(
+                            "a form submission was redirected to another origin; \
+                             not repeating it there"
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    form = None;
+                }
+                current = next;
+                continue;
+            }
+            return page_from_response(response).await;
+        }
+        Err(Error::LoginFlow(format!(
+            "login flow redirected more than {MAX_REDIRECTS} times"
+        )))
+    }
+}
+
+/// RFC 6265 section 5.1.4 path-match: `cookie_path` is the request path, or a
+/// prefix of it that ends at a `/` boundary (`/vendor/x` does not cover
+/// `/vendor/xyz`).
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    request_path == cookie_path
+        || (request_path.starts_with(cookie_path)
+            && (cookie_path.ends_with('/') || request_path[cookie_path.len()..].starts_with('/')))
+}
+
+/// Parse one `Set-Cookie` header (RFC 6265 section 5.2) into a cookie for `host`.
+fn parse_set_cookie(raw: &str, host: &str, request_path: &str) -> Option<SessionCookie> {
+    let mut parts = raw.split(';');
+    let (name, value) = parts.next()?.trim().split_once('=')?;
+    if name.is_empty() {
+        return None;
+    }
+    let mut cookie = SessionCookie {
+        name: name.to_string(),
+        value: value.to_string(),
+        domain: host.to_string(),
+        path: request_path
+            .rsplit_once('/')
+            .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+            .unwrap_or("/")
+            .to_string(),
+        secure: false,
+        http_only: false,
+        expires: None,
+    };
+    for attr in parts {
+        let attr = attr.trim();
+        let (key, val) = attr.split_once('=').unwrap_or((attr, ""));
+        match key.to_ascii_lowercase().as_str() {
+            "path" if val.starts_with('/') => cookie.path = val.to_string(),
+            "secure" => cookie.secure = true,
+            "httponly" => cookie.http_only = true,
+            "max-age" => {
+                if let Ok(secs) = val.parse::<i64>() {
+                    cookie.expires = Some(Utc::now() + chrono::Duration::seconds(secs));
+                }
+            }
+            "expires" if cookie.expires.is_none() => {
+                if let Ok(at) = DateTime::parse_from_rfc2822(val) {
+                    cookie.expires = Some(at.with_timezone(&Utc));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(cookie)
 }
 
 impl LoginTransport for HttpLoginTransport {
     async fn navigate(&self, url: &str) -> Result<PageDocument> {
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| Error::LoginFlow(format!("navigate failed: {e}")))?;
-        page_from_response(response).await
+        self.fetch(url, None).await
     }
 
     async fn submit_form(&self, url: &str, form: &[(&str, &str)]) -> Result<PageDocument> {
-        let response = self
-            .client
-            .post(url)
-            .form(form)
-            .send()
-            .await
-            .map_err(|e| Error::LoginFlow(format!("form submit failed: {e}")))?;
-        page_from_response(response).await
+        self.fetch(url, Some(form)).await
+    }
+
+    fn session_cookies(&self) -> Vec<SessionCookie> {
+        self.jar.lock().expect("cookie jar lock").clone()
     }
 }
 
@@ -636,5 +933,244 @@ mod tests {
             ..expired
         };
         assert!(!no_expiry.is_expired(now));
+    }
+
+    #[test]
+    fn set_cookie_parsing_keeps_scope_flags_and_expiry() {
+        let cookie = parse_set_cookie(
+            "sid=abc; Path=/vendor/x; HttpOnly; Secure; Max-Age=60; SameSite=Lax",
+            "127.0.0.1",
+            "/vendor/x/login",
+        )
+        .unwrap();
+        assert_eq!(
+            (cookie.name.as_str(), cookie.value.as_str()),
+            ("sid", "abc")
+        );
+        assert_eq!(cookie.path, "/vendor/x");
+        assert!(cookie.secure && cookie.http_only);
+        assert!(cookie.expires.unwrap() > Utc::now());
+        // No Path attribute: the directory of the request path (RFC 6265 5.1.4).
+        let default = parse_set_cookie("a=b", "h", "/vendor/x/login").unwrap();
+        assert_eq!(default.path, "/vendor/x");
+        // A zero Max-Age is the server deleting the cookie.
+        let gone = parse_set_cookie("sid=; Max-Age=0", "h", "/").unwrap();
+        assert!(gone.expires.unwrap() <= Utc::now());
+        assert!(parse_set_cookie("=novalue", "h", "/").is_none());
+        // The value never reaches Debug output.
+        assert!(!format!("{cookie:?}").contains("abc"));
+    }
+}
+
+/// Transport behaviour that decides where cookies and form bodies may travel.
+///
+/// These tests use a minimal raw HTTP/1.1 server on loopback rather than a mock
+/// of the transport: the properties under test (which cookies a request carries,
+/// whether a redirect is followed, whether a form body is repeated) live in the
+/// bytes on the wire, and `localhost` versus `127.0.0.1` are two distinct hosts
+/// for cookie purposes while reaching the same socket.
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What the raw server saw: `(request line, Cookie header, body)` per request.
+    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    async fn raw_server(
+        respond: impl Fn(&str, u16) -> String + Send + Sync + 'static,
+    ) -> (u16, Seen) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = Default::default();
+        let log = seen.clone();
+        let respond = Arc::new(respond);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (log, respond) = (log.clone(), respond.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let head_end = loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + length {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    let request_line = head.lines().next().unwrap_or_default().to_string();
+                    let cookie = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("cookie: ").or(l.strip_prefix("Cookie: ")))
+                        .unwrap_or_default()
+                        .to_string();
+                    let port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+                    let path = request_line.split(' ').nth(1).unwrap_or("/").to_string();
+                    log.lock().unwrap().push((request_line, cookie, body));
+                    let _ = socket.write_all(respond(&path, port).as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn ok(extra_headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+             connection: close\r\n{extra_headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn redirect(status: u16, location: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn cookies_are_sent_only_to_the_host_that_set_them() {
+        let (port, seen) = raw_server(|path, _| match path {
+            "/set" => ok("set-cookie: sid=abc123; Path=/\r\n", "set"),
+            _ => ok("", "echo"),
+        })
+        .await;
+        let transport = HttpLoginTransport::new().unwrap();
+        transport.navigate(&format!("http://127.0.0.1:{port}/set")).await.unwrap();
+
+        transport.navigate(&format!("http://127.0.0.1:{port}/echo")).await.unwrap();
+        // `localhost` reaches the same socket but is another host: no cookie.
+        transport.navigate(&format!("http://localhost:{port}/echo")).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        let cookie_of = |n: usize| seen[n].1.clone();
+        assert_eq!(
+            cookie_of(1),
+            "sid=abc123",
+            "the setting host gets its cookie"
+        );
+        assert_eq!(
+            cookie_of(2),
+            "",
+            "another host must not get it: {:?}",
+            seen[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cookie_does_not_follow_a_redirect_to_another_host() {
+        let (port, seen) = raw_server(move |path, port| match path {
+            "/set" => ok("set-cookie: sid=abc123; Path=/\r\n", "set"),
+            "/away" => redirect(302, &format!("http://localhost:{port}/echo")),
+            _ => ok("", "echo"),
+        })
+        .await;
+        let transport = HttpLoginTransport::new().unwrap();
+        transport.navigate(&format!("http://127.0.0.1:{port}/set")).await.unwrap();
+        let landed = transport.navigate(&format!("http://127.0.0.1:{port}/away")).await.unwrap();
+        assert!(
+            landed.final_url.starts_with("http://localhost:"),
+            "{}",
+            landed.final_url
+        );
+        let seen = seen.lock().unwrap();
+        let echo = seen.last().unwrap();
+        assert!(echo.0.contains("/echo"));
+        assert_eq!(echo.1, "", "the cookie crossed the redirect: {echo:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cookie_path_covers_only_its_own_subtree() {
+        let (port, seen) = raw_server(|path, _| match path {
+            "/vendor/x/set" => ok("set-cookie: sid=abc123; Path=/vendor/x\r\n", "set"),
+            _ => ok("", "echo"),
+        })
+        .await;
+        let transport = HttpLoginTransport::new().unwrap();
+        transport
+            .navigate(&format!("http://127.0.0.1:{port}/vendor/x/set"))
+            .await
+            .unwrap();
+        for path in ["/vendor/x/page", "/vendor/x", "/vendor/xyz", "/other"] {
+            transport.navigate(&format!("http://127.0.0.1:{port}{path}")).await.unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        let carried: Vec<bool> = seen[1..].iter().map(|r| !r.1.is_empty()).collect();
+        assert_eq!(carried, [true, true, false, false], "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_loop_stops_at_the_bound() {
+        let (port, seen) = raw_server(|_, _| redirect(302, "/again")).await;
+        let transport = HttpLoginTransport::new().unwrap();
+        let error =
+            transport.navigate(&format!("http://127.0.0.1:{port}/again")).await.unwrap_err();
+        assert!(
+            error.to_string().contains("redirected more than"),
+            "{error}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn a_form_body_is_not_repeated_on_another_origin_but_is_on_the_same_one() {
+        let (port, seen) = raw_server(move |path, port| match path {
+            "/cross" => redirect(307, &format!("http://localhost:{port}/sink")),
+            "/same" => redirect(307, "/sink"),
+            "/see-other" => redirect(303, &format!("http://localhost:{port}/sink")),
+            _ => ok("", "sink"),
+        })
+        .await;
+        let transport = HttpLoginTransport::new().unwrap();
+        let form = [("password", "hunter2")];
+        let base = format!("http://127.0.0.1:{port}");
+
+        let error = transport.submit_form(&format!("{base}/cross"), &form).await.unwrap_err();
+        assert!(error.to_string().contains("another origin"), "{error}");
+        assert!(
+            !error.to_string().contains("hunter2"),
+            "the body never reaches an error"
+        );
+        assert!(
+            seen.lock().unwrap().iter().all(|r| !r.0.contains("/sink")),
+            "nothing was sent to the other origin"
+        );
+
+        // Same origin: a 307 repeats method and body, as RFC 9110 15.4.8 says.
+        transport.submit_form(&format!("{base}/same"), &form).await.unwrap();
+        // 303 turns the follow-up into a GET without the body, on any origin.
+        transport.submit_form(&format!("{base}/see-other"), &form).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        let sinks: Vec<_> = seen.iter().filter(|r| r.0.contains("/sink")).collect();
+        assert_eq!(sinks.len(), 2, "{seen:?}");
+        assert!(sinks[0].0.starts_with("POST") && sinks[0].2 == "password=hunter2");
+        assert!(sinks[1].0.starts_with("GET") && sinks[1].2.is_empty());
     }
 }

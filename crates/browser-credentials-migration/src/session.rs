@@ -541,6 +541,43 @@ impl SessionBundle {
         serde_json::json!({ "cookies": cookies, "origins": origins_out })
     }
 
+    /// Render the bundle's cookies as normalized browser-store [`crate::Cookie`]s
+    /// (plaintext values), ready for a [`crate::CookieWriter`] — the shape an
+    /// Agent Browser Profile's Chromium cookie database holds, and so the shape
+    /// `ah credentials push` seals and `pull` materializes on another host.
+    ///
+    /// `now_unix` stamps `created` / `last_accessed`. A Playwright `expires` of
+    /// `-1` (or any non-positive value) is a session cookie. Only cookies are
+    /// carried: a browser profile's cookie store has no place for the bundle's
+    /// localStorage / IndexedDB, so callers that need those must inject the full
+    /// [`Self::to_storage_state`] instead.
+    pub fn to_cookies(&self, now_unix: i64) -> Vec<crate::Cookie> {
+        self.cookies
+            .iter()
+            .map(|c| crate::Cookie {
+                domain: c.domain.clone(),
+                name: c.name.clone(),
+                path: c.path.clone(),
+                value: crate::CookieValue::Plaintext(c.value.clone()),
+                expires: if c.expires > 0.0 {
+                    crate::CookieExpiry::AtUnixSeconds(c.expires as i64)
+                } else {
+                    crate::CookieExpiry::Session
+                },
+                secure: c.secure,
+                http_only: c.http_only,
+                same_site: match c.same_site.to_ascii_lowercase().as_str() {
+                    "strict" => crate::SameSite::Strict,
+                    "none" => crate::SameSite::None,
+                    "lax" => crate::SameSite::Lax,
+                    _ => crate::SameSite::Unspecified,
+                },
+                created: now_unix,
+                last_accessed: now_unix,
+            })
+            .collect()
+    }
+
     /// Seal the bundle as a `browser-session` vault object using the shared
     /// AES-256-GCM envelope. The returned bytes are the only representation that
     /// may be written outside a live browser profile.
@@ -615,6 +652,41 @@ mod tests {
         let back = SessionBundle::unseal(&sealed, "correct horse battery staple").unwrap();
         assert_eq!(back.cookies[0].value, "authenticated-abc");
         assert!(SessionBundle::unseal(&sealed, "wrong passphrase").is_err());
+    }
+
+    #[test]
+    fn bundle_cookies_render_as_browser_store_cookies() {
+        let mut ss = ss_migratable();
+        ss["cookies"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "transient", "value": "t", "domain": "localhost", "path": "/app",
+            "expires": -1.0, "sameSite": "Strict", "secure": true
+        }));
+        let bundle = SessionBundle::from_storage_state(
+            &ss,
+            "executor-a",
+            Fingerprint::default(),
+            &DeviceBoundPolicy::default(),
+        )
+        .unwrap();
+        let cookies = bundle.to_cookies(1_700_000_000);
+        assert_eq!(cookies.len(), 2);
+        let persistent = cookies.iter().find(|c| c.name == "ah_session_tok").unwrap();
+        assert_eq!(
+            persistent.value,
+            crate::CookieValue::Plaintext("authenticated-abc".to_string())
+        );
+        assert_eq!(
+            persistent.expires,
+            crate::CookieExpiry::AtUnixSeconds(9_999_999_999)
+        );
+        assert!(persistent.http_only);
+        assert_eq!(persistent.same_site, crate::SameSite::Lax);
+        assert_eq!(persistent.created, 1_700_000_000);
+        let transient = cookies.iter().find(|c| c.name == "transient").unwrap();
+        assert_eq!(transient.expires, crate::CookieExpiry::Session);
+        assert_eq!(transient.same_site, crate::SameSite::Strict);
+        assert_eq!(transient.path, "/app");
+        assert!(transient.secure);
     }
 
     #[test]

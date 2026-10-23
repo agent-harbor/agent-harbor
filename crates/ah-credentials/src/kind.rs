@@ -11,8 +11,8 @@
 //! | Kind | Examples | Scope |
 //! | ---- | -------- | ----- |
 //! | [`CredentialKind::StaticKey`] | `XAI_API_KEY`, `ANTHROPIC_API_KEY` | **Shared** |
-//! | [`CredentialKind::LongLivedIssuedToken`] | Claude `setup-token`, `CURSOR_API_KEY`, Copilot PAT | **Shared** |
-//! | [`CredentialKind::RotatingToken`] | Codex/ChatGPT OAuth, Claude OAuth, goose OAuth | **Executor-scoped** |
+//! | [`CredentialKind::LongLivedIssuedToken`] | Claude `setup-token`, `CURSOR_API_KEY`, Copilot PAT, Google OAuth logins (agy, Gemini CLI) | **Shared** |
+//! | [`CredentialKind::RotatingToken`] | Codex/ChatGPT OAuth, Claude OAuth, `grok login`, goose OAuth | **Executor-scoped** |
 //! | [`CredentialKind::BrowserSession`] | cookie-based logins | **Executor-scoped** (per-machine) |
 //!
 //! The rule matters because rotating OAuth tokens use refresh-token rotation
@@ -20,6 +20,11 @@
 //! invalidate the whole token family, so the same live rotating token on two
 //! machines is a self-inflicted invalidation. Static keys and long-lived issued
 //! tokens carry no such rotation state and are safe to share.
+//!
+//! A refresh token alone does not make a login rotating: whether it rotates is
+//! a property of the provider, recorded once in [`RefreshTokenSemantics::of`].
+//! Google's OAuth refresh tokens (agy, Gemini CLI) are reused unchanged on
+//! every refresh, so such a login is a shareable long-lived issued token.
 //!
 //! This module encodes the rule as [`CredentialKind::scope`]; the storage/lookup
 //! path in [`crate::storage`] consumes it so an executor can never *name*
@@ -41,7 +46,10 @@ pub enum CredentialKind {
 
     /// A long-lived issued token minted once and reused for months
     /// (Claude `CLAUDE_CODE_OAUTH_TOKEN` setup-token, `CURSOR_API_KEY`,
-    /// Copilot PAT, Codex Business/Enterprise `CODEX_ACCESS_TOKEN`).
+    /// Copilot PAT, Codex Business/Enterprise `CODEX_ACCESS_TOKEN`). An OAuth
+    /// login whose provider reuses the refresh token unchanged
+    /// ([`RefreshTokenSemantics::Reusable`], Google's agy and Gemini CLI
+    /// logins) is one too: the refresh token is the long-lived credential.
     /// Exempt from per-executor lineage and refresh orchestration; shareable
     /// until expiry, then re-minted.
     LongLivedIssuedToken,
@@ -54,6 +62,113 @@ pub enum CredentialKind {
     /// A browser cookie session. Per-machine; migratable only when not
     /// device-bound. Treated as executor-scoped by the storage path.
     BrowserSession,
+}
+
+/// What a provider's OAuth refresh grant does with the refresh token it is
+/// given, which decides whether a login carrying one may be shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshTokenSemantics {
+    /// A refresh may issue a new refresh token and retire the presented one,
+    /// usually with reuse detection (RFC 9700 §4.14.2): presenting a retired
+    /// token can revoke the whole token family. Only one holder may use the
+    /// login.
+    Rotating,
+    /// The refresh token is not replaced by a refresh and stays valid until
+    /// it is revoked or expires on the provider's own schedule, so several
+    /// holders can refresh with the same token.
+    Reusable,
+}
+
+impl RefreshTokenSemantics {
+    /// The refresh-token semantics of `agent`'s own OAuth login.
+    ///
+    /// This is the single provider table that every rotation decision
+    /// consults ([`CredentialKind::classify`], [`CredentialKind::classify_deep`],
+    /// [`CredentialKind::refresh_token_rotates`] and, through it,
+    /// `RegistryVaultPayload::is_rotating`, which gates `ah credentials push`).
+    /// The match is exhaustive on purpose: a new agent must be placed here,
+    /// and an agent whose provider documents no reusable refresh token stays
+    /// [`RefreshTokenSemantics::Rotating`], the conservative choice.
+    ///
+    /// Sources:
+    ///
+    /// - Google (agy/Antigravity, Gemini CLI): refresh tokens do not rotate.
+    ///   They stop working only when revoked, unused for six months, after a
+    ///   password change (Gmail scopes), past the per-client token limit, or
+    ///   for time-limited/testing-mode grants
+    ///   (<https://developers.google.com/identity/protocols/oauth2#expiration>),
+    ///   and the refresh response carries no new `refresh_token`
+    ///   (<https://developers.google.com/identity/protocols/oauth2/web-server#offline>).
+    ///   `specs/Credential-Automation-Discovery.md` D1/D3 records Gemini as
+    ///   non-rotating OAuth.
+    /// - OpenAI (Codex/ChatGPT login): rotating with reuse detection, proven
+    ///   from Codex source (`specs/Credential-Automation-Discovery.md` D1).
+    /// - Anthropic (Claude Code subscription OAuth): rotating. The refresh
+    ///   response carries a new refresh token that Claude Code stores in
+    ///   place of the old one, and a refresh invalidates every other holder
+    ///   of the previous token (`specs/Credentials-Management.md`
+    ///   §"Claude Code: an independent setup token, never the interactive
+    ///   OAuth credential"). The minted `setup-token` has no refresh token and
+    ///   is classified as a long-lived issued token before this table is read.
+    /// - xAI (`grok login`), goose, Cline and every other provider: rotation
+    ///   is documented or not ruled out (`specs/Credential-Automation-Discovery.md`
+    ///   D1), so they stay rotating.
+    pub fn of(agent: &AgentSoftware) -> Self {
+        match agent {
+            // Google OAuth: agy, the Antigravity GUI and the Gemini CLI all
+            // sign in with a Google account.
+            AgentSoftware::AntiGravity | AgentSoftware::Antigravity | AgentSoftware::Gemini => {
+                RefreshTokenSemantics::Reusable
+            }
+            AgentSoftware::Codex
+            | AgentSoftware::Claude
+            | AgentSoftware::Grok
+            | AgentSoftware::Goose
+            | AgentSoftware::Copilot
+            | AgentSoftware::Opencode
+            | AgentSoftware::Qwen
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Cursor
+            | AgentSoftware::Amp
+            | AgentSoftware::Acp
+            | AgentSoftware::CloudCodex
+            | AgentSoftware::CloudCopilot
+            | AgentSoftware::CloudCursor
+            | AgentSoftware::CloudJules => RefreshTokenSemantics::Rotating,
+        }
+    }
+}
+
+/// Keys under which an agent login keeps a refresh token.
+const REFRESH_TOKEN_KEYS: &[&str] = &["refresh_token", "refreshToken"];
+/// Keys under which a stored payload keeps browser session cookies.
+const COOKIE_KEYS: &[&str] = &["cookies", "session_cookies"];
+
+/// Whether `value` holds a present value under any of `keys`, at any depth.
+///
+/// A value is present unless it is `null` or a blank string. Stored payloads
+/// are shallow; past the depth bound the search answers `true`, so a hostile,
+/// deeply nested payload is treated as carrying the key (the conservative
+/// answer for every caller) instead of recursing without limit.
+fn contains_present_key(value: &serde_json::Value, keys: &[&str], depth: usize) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+            let present = match value {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(text) => !text.trim().is_empty(),
+                _ => true,
+            };
+            (present && keys.contains(&key.as_str()))
+                || contains_present_key(value, keys, depth + 1)
+        }),
+        serde_json::Value::Array(items) => {
+            items.iter().any(|item| contains_present_key(item, keys, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a credential is a single fleet-wide object or one object per
@@ -109,12 +224,12 @@ impl CredentialKind {
     ///
     /// This is a heuristic over the stored JSON shape used when a credential has
     /// no explicit [`crate::types::Account::credential_kind`]. It is deliberately
-    /// conservative: an unrecognized OAuth-looking payload is treated as a
-    /// [`CredentialKind::RotatingToken`] (the safest assumption — it forces
-    /// per-executor isolation rather than risking a shared live rotating token).
+    /// conservative: an OAuth payload with a top-level refresh token is a
+    /// [`CredentialKind::RotatingToken`] (it forces per-executor isolation
+    /// rather than risking a shared live rotating token) unless `agent`'s
+    /// provider reuses refresh tokens ([`RefreshTokenSemantics::of`]), in
+    /// which case it is a [`CredentialKind::LongLivedIssuedToken`].
     pub fn classify(agent: &AgentSoftware, data: &serde_json::Value) -> CredentialKind {
-        let _ = agent; // reserved for per-agent refinements (kept for a stable signature)
-
         let obj = match data.as_object() {
             Some(obj) => obj,
             None => return CredentialKind::StaticKey,
@@ -133,15 +248,21 @@ impl CredentialKind {
             || obj
                 .get("token_kind")
                 .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("setup-token"))
+                .map(|s| {
+                    s.eq_ignore_ascii_case("setup-token") || s.eq_ignore_ascii_case("issued-token")
+                })
                 .unwrap_or(false);
         if looks_setup_token {
             return CredentialKind::LongLivedIssuedToken;
         }
 
-        // Rotating OAuth: has a refresh token (and usually an access token).
+        // OAuth with a refresh token (and usually an access token): rotating
+        // unless the provider documents reusable refresh tokens.
         if has_refresh {
-            return CredentialKind::RotatingToken;
+            return match RefreshTokenSemantics::of(agent) {
+                RefreshTokenSemantics::Rotating => CredentialKind::RotatingToken,
+                RefreshTokenSemantics::Reusable => CredentialKind::LongLivedIssuedToken,
+            };
         }
 
         // Bare access/OAuth token with an expiry but no refresh token — a
@@ -172,11 +293,20 @@ impl CredentialKind {
     /// minted setup token (`CLAUDE_CODE_OAUTH_TOKEN`) is a long-lived issued
     /// token and does not rotate.
     ///
-    /// The remote LLM proxy refuses such credentials
-    /// (`specs/Remote-LLM-Proxy.md` § Open Questions, "Subscription
-    /// credentials"): presenting one from a central host as well as from the
-    /// device that refreshes it trips refresh-token reuse detection
-    /// (RFC 9700 §4.14.2) and invalidates the whole token family.
+    /// The remote LLM proxy refuses such credentials unless this host holds
+    /// them (`specs/Remote-LLM-Proxy-Held-Logins.md` § Decisions, "Subscription
+    /// credentials"; held logins: [`crate::held`]): presenting one from a
+    /// central host as well as from the device that refreshes it trips
+    /// refresh-token reuse detection (RFC 9700 §4.14.2) and invalidates the
+    /// whole token family.
+    ///
+    /// This check deliberately does not consult [`RefreshTokenSemantics::of`]:
+    /// single-holder ownership is defined only for Codex ChatGPT and `grok
+    /// login` logins, and the only reusable login the proxy serves is agy's
+    /// Google login, which it recognises before this check
+    /// ([`crate::google_login::GoogleLogin::of`], decision Q32); every other
+    /// login that carries a refresh token stays refused, reusable or not.
+    /// Sync decisions use [`CredentialKind::refresh_token_rotates`] instead.
     pub fn rotates_on_use(declared: Option<CredentialKind>, data: &serde_json::Value) -> bool {
         if matches!(
             declared,
@@ -184,32 +314,56 @@ impl CredentialKind {
         ) {
             return true;
         }
-        fn shows_rotation(value: &serde_json::Value, depth: usize) -> bool {
-            // Stored payloads are shallow; the bound only stops a hostile
-            // payload from recursing without limit.
-            if depth > 8 {
-                return true;
-            }
-            match value {
-                serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
-                    let rotation_key = matches!(
-                        key.as_str(),
-                        "refresh_token" | "refreshToken" | "cookies" | "session_cookies"
-                    );
-                    let present = match value {
-                        serde_json::Value::Null => false,
-                        serde_json::Value::String(text) => !text.trim().is_empty(),
-                        _ => true,
-                    };
-                    (rotation_key && present) || shows_rotation(value, depth + 1)
-                }),
-                serde_json::Value::Array(items) => {
-                    items.iter().any(|item| shows_rotation(item, depth + 1))
-                }
-                _ => false,
-            }
+        contains_present_key(data, REFRESH_TOKEN_KEYS, 0)
+            || contains_present_key(data, COOKIE_KEYS, 0)
+    }
+
+    /// Whether `data`, an `agent` login, carries a refresh token that rotates
+    /// on use: a non-empty refresh token anywhere in the payload (Codex's
+    /// `tokens.refresh_token`, Claude Code's `claudeAiOauth.refreshToken`, …)
+    /// whose provider [`RefreshTokenSemantics::of`] lists as rotating.
+    ///
+    /// `ah credentials push` holds back an account for which this is `true`
+    /// until `--include-rotating` (`specs/Credential-Minting-and-Sync.md`
+    /// §"Sync Policy by Credential Tier"). A Google login (agy, Gemini CLI)
+    /// carries a refresh token that does not rotate, so it is shareable.
+    pub fn refresh_token_rotates(agent: &AgentSoftware, data: &serde_json::Value) -> bool {
+        RefreshTokenSemantics::of(agent) == RefreshTokenSemantics::Rotating
+            && contains_present_key(data, REFRESH_TOKEN_KEYS, 0)
+    }
+
+    /// [`CredentialKind::classify`] that also sees rotation state nested
+    /// inside the payload.
+    ///
+    /// `classify` reads only top-level keys, so it calls an agent login whose
+    /// refresh token sits one level down a static key. Examples are
+    /// AntiGravity's `token.refresh_token`, Grok's
+    /// `<issuer>::<client>.refresh_token` and Codex's `tokens.refresh_token`.
+    /// A payload that `classify` already places in an executor-scoped kind
+    /// keeps that kind. A payload that `classify` would call shared is a
+    /// [`CredentialKind::RotatingToken`] when it carries session cookies or a
+    /// rotating refresh token ([`CredentialKind::refresh_token_rotates`])
+    /// anywhere in it. A static-key-looking payload that carries a refresh
+    /// token of a provider with reusable refresh tokens (agy's
+    /// `token.refresh_token`, Gemini's `oauth_creds.json.refresh_token`) is a
+    /// [`CredentialKind::LongLivedIssuedToken`].
+    ///
+    /// Callers that record a kind for a credential read from an agent's own
+    /// login (for example `ah credentials import`) use this, so a rotating
+    /// login is never treated as a shareable key.
+    pub fn classify_deep(agent: &AgentSoftware, data: &serde_json::Value) -> CredentialKind {
+        let shallow = Self::classify(agent, data);
+        if !shallow.is_shared() {
+            return shallow;
         }
-        shows_rotation(data, 0)
+        if contains_present_key(data, COOKIE_KEYS, 0) || Self::refresh_token_rotates(agent, data) {
+            return CredentialKind::RotatingToken;
+        }
+        if shallow == CredentialKind::StaticKey && contains_present_key(data, REFRESH_TOKEN_KEYS, 0)
+        {
+            return CredentialKind::LongLivedIssuedToken;
+        }
+        shallow
     }
 }
 
@@ -385,6 +539,175 @@ mod tests {
             CredentialKind::classify(&claude, &cookies),
             CredentialKind::BrowserSession
         );
+    }
+
+    /// Agent logins keep their refresh token below the top level, which
+    /// `classify` cannot see. `classify_deep` must call each of them rotating
+    /// unless the provider table says its refresh tokens are reusable, and
+    /// must leave other payloads with the kind `classify` gives.
+    #[test]
+    fn classify_deep_sees_nested_rotating_logins() {
+        use serde_json::json;
+        let log = crate::test_utils::TestLog::new("kind_classify_deep_rotating");
+        let cases = [
+            // Google refresh tokens do not rotate (RefreshTokenSemantics::of).
+            (
+                "agy",
+                AgentSoftware::AntiGravity,
+                json!({"auth_method": "consumer", "token": {"access_token": "fixture-access",
+                       "refresh_token": "fixture-refresh", "expiry": "2099-01-01T00:00:00Z"}}),
+                CredentialKind::LongLivedIssuedToken,
+            ),
+            (
+                "gemini-oauth",
+                AgentSoftware::Gemini,
+                json!({"oauth_creds.json": {"access_token": "fixture-access",
+                       "refresh_token": "fixture-refresh", "expiry_date": 4_070_908_800_000_u64}}),
+                CredentialKind::LongLivedIssuedToken,
+            ),
+            (
+                "gemini-top-level-oauth",
+                AgentSoftware::Gemini,
+                json!({"access_token": "a", "refresh_token": "r"}),
+                CredentialKind::LongLivedIssuedToken,
+            ),
+            // The agy shape under a provider that rotates stays rotating.
+            (
+                "agy-shape-unknown-provider",
+                AgentSoftware::Qwen,
+                json!({"auth_method": "consumer", "token": {"access_token": "a", "refresh_token": "r"}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "agy-cookies",
+                AgentSoftware::AntiGravity,
+                json!({"session": {"cookies": [{"name": "sess", "value": "x"}]}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "grok-login",
+                AgentSoftware::Grok,
+                json!({"https://auth.x.ai::fixture-client": {"key": "fixture-access",
+                       "auth_mode": "oidc", "refresh_token": "fixture-refresh"}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "codex-login",
+                AgentSoftware::Codex,
+                json!({"tokens": {"access_token": "fixture-access", "refresh_token": "fixture-refresh"}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "claude-login",
+                AgentSoftware::Claude,
+                json!({"claudeAiOauth": {"accessToken": "fixture-access",
+                       "refreshToken": "fixture-refresh", "expiresAt": 4_070_908_800_000_u64}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "top-level-rotating",
+                AgentSoftware::Claude,
+                json!({"access_token": "a", "refresh_token": "r"}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "api-key",
+                AgentSoftware::Grok,
+                json!({"api_key": "fixture-key", "credential_source": "XAI_API_KEY"}),
+                CredentialKind::StaticKey,
+            ),
+            (
+                "setup-token",
+                AgentSoftware::Claude,
+                json!({"CLAUDE_CODE_OAUTH_TOKEN": "fixture", "token_kind": "setup-token"}),
+                CredentialKind::LongLivedIssuedToken,
+            ),
+            (
+                "issued-token-marker",
+                AgentSoftware::Copilot,
+                json!({"COPILOT_GITHUB_TOKEN": "fixture", "token_kind": "issued-token"}),
+                CredentialKind::LongLivedIssuedToken,
+            ),
+            // The marker does not turn an unmarked or differently marked payload
+            // into a shared credential.
+            (
+                "serving-marker-is-not-issued",
+                AgentSoftware::Codex,
+                json!({"tokens": {"access_token": "a", "refresh_token": "r"}, "token_kind": "serving"}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "issued-token-prefix-is-not-the-marker",
+                AgentSoftware::Codex,
+                json!({"tokens": {"access_token": "a", "refresh_token": "r"}, "token_kind": "issued-token-x"}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "empty-nested-refresh",
+                AgentSoftware::AntiGravity,
+                json!({"auth_method": "consumer", "token": {"access_token": "a", "refresh_token": ""}}),
+                CredentialKind::StaticKey,
+            ),
+            (
+                "cookies",
+                AgentSoftware::Claude,
+                json!({"cookies": [{"name": "sess", "value": "x"}]}),
+                CredentialKind::BrowserSession,
+            ),
+        ];
+        for (name, agent, payload, expected) in cases {
+            let kind = CredentialKind::classify_deep(&agent, &payload);
+            log.append(format!("case={name} kind={}", kind.as_str()));
+            assert_eq!(kind, expected, "case {name}; log: {}", log.path().display());
+        }
+    }
+
+    /// The provider table: Google logins reuse refresh tokens; Codex, Claude
+    /// and `grok login` rotate; an agent with no documented semantics is
+    /// conservative.
+    #[test]
+    fn refresh_token_semantics_table() {
+        use serde_json::json;
+        let log = crate::test_utils::TestLog::new("kind_refresh_token_semantics");
+        for agent in [
+            AgentSoftware::AntiGravity,
+            AgentSoftware::Antigravity,
+            AgentSoftware::Gemini,
+        ] {
+            log.append(format!("reusable agent={agent:?}"));
+            assert_eq!(
+                RefreshTokenSemantics::of(&agent),
+                RefreshTokenSemantics::Reusable
+            );
+        }
+        for agent in [
+            AgentSoftware::Codex,
+            AgentSoftware::Claude,
+            AgentSoftware::Grok,
+            AgentSoftware::Goose,
+            AgentSoftware::Qwen,
+        ] {
+            log.append(format!("rotating agent={agent:?}"));
+            assert_eq!(
+                RefreshTokenSemantics::of(&agent),
+                RefreshTokenSemantics::Rotating
+            );
+        }
+        let nested = json!({"token": {"access_token": "a", "refresh_token": "r"}});
+        assert!(!CredentialKind::refresh_token_rotates(
+            &AgentSoftware::AntiGravity,
+            &nested
+        ));
+        assert!(CredentialKind::refresh_token_rotates(
+            &AgentSoftware::Codex,
+            &nested
+        ));
+        assert!(!CredentialKind::refresh_token_rotates(
+            &AgentSoftware::Codex,
+            &json!({"token": {"refresh_token": "  "}})
+        ));
+        // The proxy guard stays agent-agnostic: a Google login is refused too.
+        assert!(CredentialKind::rotates_on_use(None, &nested));
     }
 
     #[test]

@@ -25,7 +25,7 @@
 //!     child cannot find the supervisor's ledger either.
 //!
 //! Two independent reasons, either sufficient
-//! (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+//! (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
 //! So **neither cell here sets the recipient**: `AH_SESSION_ID` is exported for
 //! the top-level command only, exactly as a bootstrap does it, and what the
 //! producer resolves is whatever production put in front of it.
@@ -37,6 +37,11 @@
 //! `tests/session_recording_directory_layout.rs` and
 //! `tests/agent-matrix/sandbox-modes` use — because what is under test is the
 //! environment a launch hands its sub-session, not what an LLM does with it.
+//! The script never authenticates anywhere, but `ah claude --non-interactive`
+//! (and every reviewer `ah review` launches) refuses to start without some
+//! Claude credential, so the fixture supplies a fake API key
+//! ([`FAKE_ANTHROPIC_API_KEY`]) and removes every ambient one: whether the
+//! cells pass must not depend on the developer's or the runner's real login.
 //! The launcher, the recorder, the home isolation, the reviewer fan-out, the
 //! session registration, the admission allowlist, the queue and the reader are
 //! all real, in real processes, against a real migrated SQLite database.
@@ -69,7 +74,7 @@
 //! being preferred by `ah agent issue` — and the sandboxed posture is the
 //! **default**, which is how a green suite over three `--no-sandbox` cells
 //! coexisted with a feature that did not work as shipped
-//! (`issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`,
+//! (issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`,
 //! closed by them).
 //!
 //! @tag notifications
@@ -122,6 +127,54 @@ const DEADLINE: Duration = Duration::from_secs(120);
 /// The marker a script writes for a variable it did not have, so "unset" and
 /// "set to the empty string" are different answers in the dump.
 const UNSET: &str = "<unset>";
+
+/// The variables that locate the supervisor's ledger. None of them may reach a
+/// sandboxed agent: with any one of them, a confirmation could travel by
+/// opening that ledger by name, and a sandboxed cell would prove nothing about
+/// the append-only endpoint.
+const LEDGER_COORDINATES: [&str; 3] = [
+    "AH_SUPERVISOR_DAEMON_DB_PATH",
+    "AH_HOME",
+    "AH_DAEMON_DB_PATH",
+];
+
+/// `AH_SUPERVISOR_SESSION_ID` is a routing name, not a ledger coordinate.
+///
+/// Since `9d4925b0e` the sub-session launch exports it through the agent's
+/// command environment on purpose (`sub_session_reporting`), so the blocker
+/// command still knows which parent to name inside the sandbox; the inherited
+/// environment allowlist still drops it, which
+/// `agent::start_tests::the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger`
+/// pins. An id alone opens nothing: the ledger is located only by
+/// [`LEDGER_COORDINATES`], asserted absent beside this. What it must never be
+/// is some other session's id.
+fn assert_supervisor_id_is_only_a_routing_name(
+    environment: &BTreeMap<String, String>,
+    fixture: &Supervised,
+) {
+    let id = environment.get("AH_SUPERVISOR_SESSION_ID").map(String::as_str);
+    assert!(
+        matches!(id, Some(UNSET) | Some(SUPERVISOR)),
+        "AH_SUPERVISOR_SESSION_ID may only name the supervisor, got {id:?}\n{}",
+        fixture.diagnostics()
+    );
+}
+
+/// The Claude credential every launch is given. `ClaudeAgent`'s preflight
+/// refuses a non-interactive launch with no Claude authentication at all, and
+/// the isolated `HOME` holds none; the stand-in agent is a shell script and
+/// never sends it anywhere. Supplied rather than inherited, so the result does
+/// not depend on whether the host happens to export a real credential.
+const FAKE_ANTHROPIC_API_KEY: &str = "sk-ant-not-a-real-key";
+
+/// The other variables Claude authenticates from. Removed, so whatever the
+/// host exports cannot decide the result.
+const AMBIENT_CLAUDE_CREDENTIALS: [&str; 4] = [
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY_FILE",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "AH_CLAUDE_CREDENTIALS_JSON_FILE",
+];
 
 fn ah_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
@@ -308,6 +361,7 @@ exit 0
             .env("AH_TENANT_ID", ORG)
             .env("AH_SESSION_ID", SUPERVISOR)
             .env("AH_CLAUDE_BINARY", self.bin.join("claude"))
+            .env("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_API_KEY)
             .env("PATH", self.path_env())
             // Nothing may arrive pre-answered: the supervisor channel is what
             // production has to construct.
@@ -320,6 +374,9 @@ exit 0
             .stdin(Stdio::null())
             .arg("--config")
             .arg(&self.config);
+        for name in AMBIENT_CLAUDE_CREDENTIALS {
+            command.env_remove(name);
+        }
         command
     }
 
@@ -712,7 +769,7 @@ async fn a_launched_sub_session_reaches_the_supervisor_that_launched_it() {
 ///
 /// The two cells around it pass `--no-sandbox`, and that is why neither saw the
 /// defect
-/// `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`
+/// issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`
 /// recorded. `ah claude`, `ah codex` and `ah review` sandbox by **default**
 /// (`ReviewCommon::no_sandbox` is a plain flag defaulting to `false`), and the
 /// Linux local sandbox builds an untrusted agent's environment from a closed
@@ -728,9 +785,11 @@ async fn a_launched_sub_session_reaches_the_supervisor_that_launched_it() {
 /// confirmation arrived while the agent had no way to reach the supervisor's
 /// ledger by name*, and that is asserted rather than assumed:
 ///
-///   1. `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` are both
-///      **absent** — still dropped by the sandbox allowlist, which the fix
-///      deliberately did not widen;
+///   1. `AH_SUPERVISOR_DAEMON_DB_PATH` is **absent** — still dropped by the
+///      sandbox allowlist, which the fix deliberately did not widen.
+///      `AH_SUPERVISOR_SESSION_ID` may arrive, but only as the routing name
+///      the sub-session launch exports on purpose (`9d4925b0e`); without a
+///      ledger location it opens nothing;
 ///   2. `AH_HOME` and `AH_DAEMON_DB_PATH` are **absent** — scrubbed by
 ///      `agent::start::INTERNAL_ENV_VARS`;
 ///   3. `AH_SUPERVISOR_NOTIFY_SOCKET` **is** set, and names a socket, so the
@@ -787,12 +846,8 @@ async fn a_sandboxed_sub_session_reaches_its_supervisor_through_the_append_only_
 
     // THE PREMISE.
     let environment = fixture.agent_environment();
-    for dropped in [
-        "AH_SUPERVISOR_SESSION_ID",
-        "AH_SUPERVISOR_DAEMON_DB_PATH",
-        "AH_HOME",
-        "AH_DAEMON_DB_PATH",
-    ] {
+    assert_supervisor_id_is_only_a_routing_name(&environment, &fixture);
+    for dropped in LEDGER_COORDINATES {
         assert_eq!(
             environment.get(dropped).map(String::as_str),
             Some(UNSET),
@@ -917,12 +972,8 @@ async fn a_sandboxed_sub_session_retracts_through_the_append_only_endpoint() {
     // THE PREMISE, as in the confirmation cell: no coordinates for the
     // supervisor's ledger, and an endpoint.
     let environment = fixture.agent_environment();
-    for dropped in [
-        "AH_SUPERVISOR_SESSION_ID",
-        "AH_SUPERVISOR_DAEMON_DB_PATH",
-        "AH_HOME",
-        "AH_DAEMON_DB_PATH",
-    ] {
+    assert_supervisor_id_is_only_a_routing_name(&environment, &fixture);
+    for dropped in LEDGER_COORDINATES {
         assert_eq!(
             environment.get(dropped).map(String::as_str),
             Some(UNSET),
@@ -1088,12 +1139,8 @@ async fn a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_end
     // THE PREMISE: a reviewer with a session of its own, no coordinates for the
     // supervisor's ledger, and an endpoint.
     let environment = fixture.agent_environment();
-    for dropped in [
-        "AH_SUPERVISOR_SESSION_ID",
-        "AH_SUPERVISOR_DAEMON_DB_PATH",
-        "AH_HOME",
-        "AH_DAEMON_DB_PATH",
-    ] {
+    assert_supervisor_id_is_only_a_routing_name(&environment, &fixture);
+    for dropped in LEDGER_COORDINATES {
         assert_eq!(
             environment.get(dropped).map(String::as_str),
             Some(UNSET),

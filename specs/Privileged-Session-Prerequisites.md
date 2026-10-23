@@ -1,7 +1,7 @@
 ---
 title: Privileged Session Prerequisites
 status: Draft
-last_updated: 2026-08-25
+last_updated: 2026-10-18
 ---
 
 <!-- cspell:words bootid cgroupfs reapproval reapproved STONITH systemd -->
@@ -289,12 +289,24 @@ duty is replaying approved prerequisite operations. It is not
 limited to filesystem and sandbox duties and MUST NOT expose `RunElevated`,
 `RegisterDecisionToken`, or another generic command-execution request.
 
-For Agent Harbor's filesystem snapshot daemon, the real readiness command is
-`just check-ah-fs-snapshots-daemon` and the bring-up command is
-`just start-ah-fs-snapshots-daemon`. A deployment advertising unattended reboot
-recovery must ensure the latter can complete idempotently through an explicitly
-enrolled non-interactive bootstrap that drops to the filesystem daemon's minimum
-runtime authority.
+For Agent Harbor's own checkouts the filesystem snapshot daemon is a
+**per-worktree** prerequisite, not a per-host one. While developing Agent Harbor,
+every code path is rewired to a local instance of the daemon built from the
+worktree (each worktree has its own socket), and a worktree may carry local
+changes to the daemon code, so one host-wide daemon cannot satisfy all of them.
+The repository therefore declares a `host`-target entry whose readiness command
+is `just check-ah-fs-snapshots-daemon` (which probes that worktree's socket) and
+whose bring-up command is `just clean-restart-ah-fs-snapshots-daemon` (stop,
+recreate the test filesystems, and start the worktree's daemon; the narrower
+`just start-ah-fs-snapshots-daemon` is one of its steps). Each worktree is its
+own approval and readiness subject: the entry resolves to a distinct working
+directory and approval-input digests per checkout, and restoring N Agent Harbor
+sessions after a reboot prepares N daemons. A deployment advertising unattended
+reboot recovery must ensure the bring-up can complete idempotently through an
+explicitly enrolled non-interactive bootstrap that drops to the filesystem
+daemon's minimum runtime authority. See
+[Configuration](Configuration.md#branch-ensure-privileged-session-prerequisites)
+for the entry's fields.
 
 ## 3. Durable state and crash recovery
 

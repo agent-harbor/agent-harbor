@@ -261,6 +261,7 @@ fn ahr_events_to_codex_rollout_lines(
                     cwd: cwd.to_string(),
                     originator: "codex-cli".to_string(),
                     cli_version: "0.1.0".to_string(),
+                    source: Some("cli".to_string()),
                     instructions: None,
                 },
                 git: Some(CodexGitState {
@@ -903,6 +904,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
     for line in &parsed_lines {
         let type_name = match &line.item {
             CodexRolloutItem::SessionMeta { .. } => "session_meta",
+            CodexRolloutItem::ResponseItem { .. } => "response_item",
             CodexRolloutItem::Message { .. } => "message",
             CodexRolloutItem::LocalShellCall { .. } => "local_shell_call",
             CodexRolloutItem::FunctionCall { .. } => "function_call",

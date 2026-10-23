@@ -9,7 +9,7 @@
 //! records the alive host PID and the instance ID so concurrent `new` callers
 //! can report the existing instance deterministically.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,7 +37,10 @@ const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 // spawning the host, allowing it to publish a registration for an exited PID.
 const DEFAULT_BROWSER_REGISTRATION_TIMEOUT_SECS: u64 = 30;
 const BROWSER_REGISTRATION_TIMEOUT_ENV: &str = "AH_BROWSER_REGISTRATION_TIMEOUT_SECS";
-const PROFILE_LOCK_FILE: &str = ".ah-browser.lock";
+use crate::browser_profile_lock::{
+    BrowserProfileLock, PROFILE_LOCK_FILE, ProfileLockError, ReservedProfileLock,
+    remove_lock_if_matches, rewrite_profile_lock, try_acquire_profile_lock,
+};
 const EXIT_UNAVAILABLE: i32 = 69;
 const EXIT_TEMPFAIL: i32 = 75;
 const EXIT_DOCTOR_FAILED: i32 = 2;
@@ -672,14 +675,6 @@ impl DoctorCheck {
 pub struct BrowserDoctorHealth {
     pub profiles: Vec<BrowserDoctorReport>,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BrowserProfileLock {
-    instance_id: String,
-    pid: u32,
-    pid_start_time: u64,
-    profile: String,
 }
 
 impl NewInstanceArgs {
@@ -2765,118 +2760,24 @@ fn alive_for_profile(registry: &Registry, profile: &str) -> Result<Option<Entity
     Ok(registry.list()?.into_iter().find(|entity| entity.profile == profile))
 }
 
-struct ReservedProfileLock {
-    path: PathBuf,
-    instance_id: String,
-}
-
-impl Drop for ReservedProfileLock {
-    fn drop(&mut self) {
-        if let Ok(lock) = read_profile_lock(&self.path) {
-            if lock.instance_id == self.instance_id {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
+/// Take the profile lock for a new `ah browser` instance; a profile another
+/// live instance holds ends the command with `EX_TEMPFAIL`, as before the lock
+/// moved to [`crate::browser_profile_lock`].
 fn acquire_profile_lock(
     lock_path: &Path,
     instance_id: &str,
     profile: &str,
 ) -> Result<ReservedProfileLock> {
-    loop {
-        let self_info = self_process_ref()?;
-        let lock = BrowserProfileLock {
-            instance_id: instance_id.to_string(),
-            pid: self_info.pid,
-            pid_start_time: self_info.start_time,
-            profile: profile.to_string(),
-        };
-        let serialized = serde_json::to_vec_pretty(&lock)?;
-        match OpenOptions::new().write(true).create_new(true).open(lock_path) {
-            Ok(mut file) => {
-                file.write_all(&serialized)
-                    .with_context(|| format!("writing {}", lock_path.display()))?;
-                return Ok(ReservedProfileLock {
-                    path: lock_path.to_path_buf(),
-                    instance_id: instance_id.to_string(),
-                });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                match read_profile_lock(lock_path) {
-                    Ok(existing) => {
-                        if ah_automation_sessions::process_alive(ProcessRef {
-                            pid: existing.pid,
-                            start_time: existing.pid_start_time,
-                        }) {
-                            eprintln!(
-                                "Browser profile '{}' already has an alive instance: {}",
-                                existing.profile, existing.instance_id
-                            );
-                            std::process::exit(EXIT_TEMPFAIL);
-                        }
-                        let _ = fs::remove_file(lock_path);
-                        continue;
-                    }
-                    Err(_) => {
-                        let _ = fs::remove_file(lock_path);
-                        continue;
-                    }
-                }
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("creating {}", lock_path.display()));
-            }
+    match try_acquire_profile_lock(lock_path, instance_id, profile) {
+        Ok(lock) => Ok(lock),
+        Err(ProfileLockError::Held(existing)) => {
+            eprintln!(
+                "Browser profile '{}' already has an alive instance: {}",
+                existing.profile, existing.instance_id
+            );
+            std::process::exit(EXIT_TEMPFAIL);
         }
-    }
-}
-
-fn rewrite_profile_lock(path: &Path, lock: &BrowserProfileLock) -> Result<()> {
-    let tmp_path = profile_lock_tmp_path(path, lock);
-    let body = serde_json::to_vec_pretty(lock)?;
-    let mut file =
-        fs::File::create(&tmp_path).with_context(|| format!("creating {}", tmp_path.display()))?;
-    file.write_all(&body)
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    drop(file);
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("renaming {} to {}", tmp_path.display(), path.display()));
-    }
-    Ok(())
-}
-
-fn profile_lock_tmp_path(path: &Path, lock: &BrowserProfileLock) -> PathBuf {
-    let lock_name = path.file_name().and_then(|name| name.to_str()).unwrap_or(PROFILE_LOCK_FILE);
-    let instance_id = lock
-        .instance_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    path.with_file_name(format!(".{lock_name}.{}.{}.tmp", lock.pid, instance_id))
-}
-
-fn read_profile_lock(path: &Path) -> Result<BrowserProfileLock> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut body = String::new();
-    file.read_to_string(&mut body)
-        .with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&body).with_context(|| format!("parsing {}", path.display()))
-}
-
-fn remove_lock_if_matches(path: &Path, instance_id: &str) {
-    if let Ok(lock) = read_profile_lock(path) {
-        if lock.instance_id == instance_id {
-            let _ = fs::remove_file(path);
-        }
+        Err(ProfileLockError::Io(error)) => Err(error),
     }
 }
 
@@ -3019,15 +2920,6 @@ fn owner_process_ref() -> Result<ProcessRef> {
     Ok(ProcessRef {
         pid: parent_info.pid,
         start_time: parent_info.start_time,
-    })
-}
-
-fn self_process_ref() -> Result<ProcessRef> {
-    let pid = std::process::id();
-    let info = read_process_info(pid)?.ok_or_else(|| anyhow!("current process is not visible"))?;
-    Ok(ProcessRef {
-        pid: info.pid,
-        start_time: info.start_time,
     })
 }
 

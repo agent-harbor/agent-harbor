@@ -1,0 +1,1346 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Launching an agent through the remote LLM proxy
+//! (`specs/Remote-LLM-Proxy-Launch.md` § Client side and § Failure behaviour;
+//! milestone M5 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`,
+//! decisions Q5, Q6, Q11, Q12 and Q15).
+//!
+//! Every piece of the remote-mode launch lives here, so the launchers only
+//! branch into it:
+//!
+//! 1. [`resolve_for_launch`] decides, before the agent is prepared, whether
+//!    this launch is in remote mode ([`select_llm_proxy_mode`], decision Q5)
+//!    and refuses the launches remote mode cannot serve. Remote mode does not
+//!    depend on `--no-monitoring`: monitoring decides what is recorded, the
+//!    proxy decides where the agent's provider traffic goes.
+//! 2. [`launch_config`] gives the agent adapter the placeholder credential
+//!    ([`PROXY_PLACEHOLDER_API_KEY`]), so it neither asks for nor copies a real
+//!    one into the session home.
+//! 3. [`prepare_agent_command`] obtains the verified CA, the device token and
+//!    the capture session ([`RemoteProxyClient`]) **before the agent starts**,
+//!    and wraps the agent in the device relay
+//!    (`llm-api-proxy raw-tls-mitm-launch --remote-proxy`): the agent's
+//!    environment points at the loopback relay and at the verified CA, every
+//!    provider credential the operator exported is removed and replaced by
+//!    the placeholder (Q12), and the device token goes to the relay on a
+//!    named pipe ([`llm_api_proxy::remote::relay::create_credential_fifo`]),
+//!    never in an argument or an environment variable (Q6).
+//! 4. [`prepare_recorded_launch`] runs the same preparation for a recorded
+//!    launch before the recorder starts, so the recording's session metadata
+//!    names the proxy and the capture session (Q15); the inner launch joins
+//!    that capture session ([`RECORD_LLM_PROXY_ENV`]).
+//!
+//! Every failure fails the launch with a diagnostic. There is no fallback to
+//! direct provider access, except the two the configuration asks for
+//! (decision Q31, `specs/Remote-LLM-Proxy-Launch.md` § "Which agents remote mode
+//! applies to"): an agent listed in `llm-proxy.direct-agents` is never routed
+//! ([`resolve_for_launch`]), and with `llm-proxy.unserved-agents = "direct"`
+//! an agent the proxy answers `remote_proxy_no_account` for launches directly
+//! ([`open_capture_session`]). Both announce themselves on stderr.
+
+use std::path::{Path, PathBuf};
+
+use ah_agents::llm_credentials::{
+    AGENT_CREDENTIAL_ENV_VARS, PROXY_PLACEHOLDER_API_KEY, launch_credential_roles,
+};
+use ah_agents::{AgentExecutor, AgentLaunchConfig};
+use ah_config_types::llm_proxy::{
+    LlmProxyMode, RemoteLlmProxy, UnservedAgents, select_llm_proxy_mode,
+};
+use ah_domain_types::AgentSoftware;
+pub use ah_tui::record::{RECORD_LLM_PROXY_ENV, RecordedLlmProxy};
+use anyhow::Context as _;
+
+use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
+use ah_credentials::held_placeholder::PlaceholderDescriptor;
+
+mod held_placeholder;
+
+/// A launch in remote mode: the proxy and its trust anchors, and the layered
+/// configuration they were read from. The configuration is kept because the
+/// launch scrubs `AH_HOME` and the other configuration-locating variables
+/// before the agent command is prepared; the vouching server is resolved
+/// from this snapshot, not from whatever a later load would find.
+#[derive(Clone)]
+pub struct RemoteLlmProxyLaunch {
+    /// The remote proxy (Q5).
+    pub proxy: RemoteLlmProxy,
+    config: std::sync::Arc<crate::config::ConfigResult>,
+    /// `llm-proxy.unserved-agents` (decision Q31).
+    unserved: UnservedAgents,
+    /// The capture session [`open_capture_session`] opened before the agent
+    /// is prepared; the launch joins it rather than opening a second one.
+    opened: Option<RecordedLlmProxy>,
+    /// The session's effective repository LLM policy in portable form, sent
+    /// with the capture-session request (RLP-AREQ6, decision Q35).
+    llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+    /// The session's persisted `associated_account`, sent as the affinity
+    /// hint (decision Q34): a fork's inherited account, a resumed or migrated
+    /// session's.
+    associated_account: Option<String>,
+    /// The account the proxy bound the capture session this launch opened
+    /// to, with why (`selection_reason`).
+    selected: Option<(String, Option<String>)>,
+}
+
+impl RemoteLlmProxyLaunch {
+    /// Attach the session's policy and affinity hint, sent when the capture
+    /// session is opened.
+    pub fn with_session_context(
+        mut self,
+        llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+        associated_account: Option<String>,
+    ) -> Self {
+        self.llm_policy = llm_policy;
+        self.associated_account = associated_account;
+        self
+    }
+
+    /// The account the proxy bound the capture session this launch opened
+    /// to (`None` when it joined a session opened elsewhere).
+    pub fn selected_account(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(account, _)| account.as_str())
+    }
+}
+
+/// The error code of a capture session refused because the proxy host has no
+/// account of the agent and none was named (`llm_api_proxy::remote::injection`,
+/// `InjectionError::NoAccount`). The only refusal that
+/// `llm-proxy.unserved-agents = "direct"` turns into a direct launch
+/// (decision Q31).
+pub const NO_ACCOUNT_CODE: &str = "remote_proxy_no_account";
+
+/// Whether `error`, the answer to a capture-session request made without
+/// `--account`, says that the proxy serves no account of the agent: the one
+/// case `llm-proxy.unserved-agents = "direct"` launches directly (decision
+/// Q31). Every other failure means routing was intended and something is
+/// broken (a token, the CA, reachability, an account the proxy has but
+/// cannot present), so it keeps failing the launch.
+pub fn falls_back_when_unserved(error: &crate::llm_proxy_client::RemoteProxyClientError) -> bool {
+    matches!(
+        error,
+        crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused { code, .. }
+            if code == NO_ACCOUNT_CODE
+    )
+}
+
+/// The stderr line of a launch `llm-proxy.direct-agents` keeps off the proxy.
+fn direct_agent_note(agent: AgentSoftware, proxy: &RemoteLlmProxy) -> String {
+    format!(
+        "ah: llm-proxy: {agent} is listed in llm-proxy.direct-agents; it launches directly with \
+         this device's own login, not through {url}",
+        agent = agent.cli_arg(),
+        url = proxy.url
+    )
+}
+
+/// The stderr line of a launch `llm-proxy.unserved-agents = "direct"` falls
+/// back for.
+fn unserved_agent_note(agent: AgentSoftware, proxy: &RemoteLlmProxy) -> String {
+    format!(
+        "ah: llm-proxy: {url} serves no {agent} account ({NO_ACCOUNT_CODE}); \
+         llm-proxy.unserved-agents = \"direct\", so {agent} launches directly with this \
+         device's own login",
+        agent = agent.cli_arg(),
+        url = proxy.url
+    )
+}
+
+/// Print a Q31 direct-launch line: the user-facing record of a launch the
+/// configuration keeps off the remote proxy (the "CLI user interface output"
+/// of `specs/Logging-Guidelines.md`), and the same line in the log.
+fn announce_direct_launch(note: &str) {
+    tracing::info!(target: "ah::agent::remote_llm_proxy", note, "remote LLM proxy not used");
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!("{note}");
+    }
+}
+
+/// How a remote-mode launch reaches its proxy from inside the Linux
+/// namespace sandbox, where the relay runs with the agent (as the local
+/// capture wrapper does): the sandbox's egress allowlist admits the proxy and
+/// nothing else of the agent's LLM traffic, and a proxy on this host's
+/// loopback is reached the way the sandbox reaches any host-loopback LLM
+/// endpoint, at the slirp gateway for that one port.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxSandboxRoute {
+    /// The hosts (or IP literals) the deny-by-default egress allowlist must
+    /// admit for the agent's LLM traffic: the proxy only.
+    pub egress_hosts: Vec<String>,
+    /// The host-loopback ports the sandbox may reach at
+    /// [`sandbox_core::SLIRP_HOST_ADDR`]: the proxy's, when it listens on
+    /// this host's loopback.
+    pub host_loopback_ports: Vec<u16>,
+    /// Where the relay dials the proxy instead of the URL's `host:port`
+    /// (`--remote-proxy-dial`); the TLS handshake still verifies the URL's
+    /// host.
+    pub dial: Option<std::net::SocketAddr>,
+}
+
+impl RemoteLlmProxyLaunch {
+    /// The route to the proxy from inside the Linux namespace sandbox
+    /// ([`LinuxSandboxRoute`]).
+    #[cfg(target_os = "linux")]
+    pub fn linux_sandbox_route(&self) -> LinuxSandboxRoute {
+        linux_sandbox_route_for(&self.proxy.url)
+    }
+}
+
+/// [`RemoteLlmProxyLaunch::linux_sandbox_route`] for the proxy at `url`.
+///
+/// A URL naming this host's loopback (`localhost` or a loopback address,
+/// which the sandbox's network namespace has its own copy of) is reached at
+/// the slirp gateway for its one port; any other host through the egress
+/// allowlist, by its own name.
+#[cfg(target_os = "linux")]
+fn linux_sandbox_route_for(url: &ah_config_types::llm_proxy::LlmProxyUrl) -> LinuxSandboxRoute {
+    let host = url.bare_host();
+    let on_host_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if on_host_loopback {
+        let gateway = sandbox_core::SLIRP_HOST_ADDR;
+        LinuxSandboxRoute {
+            egress_hosts: vec![gateway.to_string()],
+            host_loopback_ports: vec![url.port()],
+            dial: Some(std::net::SocketAddr::new(gateway.into(), url.port())),
+        }
+    } else {
+        LinuxSandboxRoute {
+            egress_hosts: vec![host.to_string()],
+            host_loopback_ports: Vec::new(),
+            dial: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for RemoteLlmProxyLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteLlmProxyLaunch")
+            .field("proxy", &self.proxy)
+            .field("unserved", &self.unserved)
+            .field(
+                "opened",
+                &self.opened.as_ref().map(|opened| &opened.capture_session_id),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Agents remote mode refuses, and why.
+///
+/// - The ACP client: it bridges to another agent whose own provider and
+///   credential the relay cannot name, and its socket-forwarding launch path
+///   starts the agent outside the relay.
+/// - The browser-automation agents (`cloud-*`): they have no local agent
+///   process whose provider traffic could be routed.
+///
+/// `agy` on macOS is no longer refused here (decision Q11 as amended by
+/// RLP-AREQ2): installation trusts the proxy CA in the system trust
+/// settings, and [`require_system_trust`] checks that trust at launch.
+fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
+    match agent {
+        AgentSoftware::Acp => Some(
+            "the ACP client bridges to another agent whose provider traffic the relay cannot \
+             attribute",
+        ),
+        AgentSoftware::CloudCodex
+        | AgentSoftware::CloudCopilot
+        | AgentSoftware::CloudCursor
+        | AgentSoftware::CloudJules => {
+            Some("a browser-automation agent has no local agent process to route")
+        }
+        _ => None,
+    }
+}
+
+/// Whether `agent` verifies TLS only against the operating system's trust
+/// settings on macOS, so per-process trust (`SSL_CERT_FILE` and the like)
+/// does not reach it: Go agents (`agy`'s frontend), decision Q11 and
+/// `specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md`
+/// § Go.
+pub(crate) const fn verifies_only_against_system_trust(agent: AgentSoftware) -> bool {
+    matches!(agent, AgentSoftware::AntiGravity)
+}
+
+/// RLP-AREQ2 (Q11 as amended): on macOS, launch an agent that verifies only
+/// against the system trust settings only when they trust `ca_pem`, the CA
+/// it will see. A launch never changes the trust settings; when the CA is
+/// not trusted the launch fails with a diagnostic naming the repair command.
+pub(crate) fn require_system_trust(
+    agent: AgentSoftware,
+    macos: bool,
+    ca_pem: &str,
+    trust: Option<&dyn crate::health::proxy_trust::system_trust::SystemTrust>,
+) -> anyhow::Result<()> {
+    use crate::health::proxy_trust::system_trust::TrustState;
+    if !macos || !verifies_only_against_system_trust(agent) {
+        return Ok(());
+    }
+    let inspected = llm_api_proxy::remote::ca::inspect(ca_pem)
+        .context("the verified proxy CA does not parse")?;
+    let sha256 = inspected.sha256;
+    let fix = ah_proxy_ca_custody::FIX_PROXY_TRUST_COMMAND;
+    let state = match trust {
+        Some(trust) => trust.state(&inspected.cert_der),
+        None => Err("this build cannot read the system trust settings".to_string()),
+    };
+    let why = match state {
+        Ok(TrustState::Trusted) => return Ok(()),
+        Ok(TrustState::NotTrusted) => {
+            "is not trusted for SSL in the system trust settings".to_string()
+        }
+        Ok(TrustState::Denied) => {
+            "is explicitly distrusted in the system trust settings".to_string()
+        }
+        Err(error) => format!("could not be checked in the system trust settings ({error})"),
+    };
+    anyhow::bail!(
+        "`{agent}` verifies TLS only against the macOS system trust settings, and the LLM proxy's \
+         CA {sha256} {why}. The launch is refused (a launch never changes the trust settings); run \
+         `{fix}` to trust the proxy's CA, then launch again.",
+        agent = agent.cli_arg()
+    )
+}
+
+/// Decide whether this launch is in remote mode, from the layered
+/// configuration for `cwd` and the `--llm-api-proxy-url` flag (Q5), and
+/// refuse a remote-mode launch remote mode cannot serve.
+///
+/// `Ok(None)` is every non-remote mode (off, or the bare flag's
+/// `/prepare-session`), which the caller handles as before.
+///
+/// Not knowing whether `[llm-proxy]` is set must not silently launch the
+/// agent without it, and must not break the ordinary launches that already
+/// tolerate a configuration problem either. So when the typed resolution
+/// cannot answer (the configuration does not load, or a layer was dropped as
+/// invalid under `FileLayerPolicy::IgnoreInvalid`), the raw text of the
+/// sources is consulted ([`unresolved_llm_proxy_source`]): the launch is
+/// refused only when one of them could configure `[llm-proxy]`, and
+/// otherwise proceeds as it did before remote mode existed.
+///
+/// An agent listed in `llm-proxy.direct-agents` is not in remote mode
+/// (`Ok(None)`); with `announce` the launch prints why on stderr (the
+/// recorded launcher passes `false`, so the launch it records prints the
+/// line once).
+pub fn resolve_for_launch(
+    cwd: Option<&Path>,
+    llm_api_proxy_url: Option<&str>,
+    agent: AgentSoftware,
+    runs_in_guest: bool,
+    announce: bool,
+) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
+    let config = match load_config(cwd) {
+        Ok(config) => config,
+        Err(error) => {
+            if let Some(source) = unresolved_llm_proxy_source(cwd, None) {
+                return Err(error.context(format!(
+                    "the configuration did not load, and {source} may set [llm-proxy]; the launch \
+                     is refused rather than sent to the provider directly. Fix the configuration \
+                     so remote LLM proxy mode can be decided"
+                )));
+            }
+            // Remote mode is ruled out: no source mentions `[llm-proxy]`. The
+            // launch's other configuration readers already tolerate this.
+            tracing::debug!(
+                target: "ah::agent::remote_llm_proxy",
+                error = %error,
+                "configuration did not load; no source mentions [llm-proxy], so remote mode is off"
+            );
+            return Ok(None);
+        }
+    };
+    let section = config.config.llm_proxy();
+    let proxy = match resolve_with(section, llm_api_proxy_url, agent)? {
+        Resolution::Remote(proxy) => Some(proxy),
+        Resolution::Direct(note) => {
+            if announce {
+                announce_direct_launch(&note);
+            }
+            return Ok(None);
+        }
+        Resolution::NotRemote => None,
+    };
+    let Some(proxy) = proxy else {
+        if let Some(source) = unresolved_llm_proxy_source(cwd, Some(&config)) {
+            anyhow::bail!(
+                "{source} could not be loaded and may set [llm-proxy]; the launch is refused \
+                 rather than sent to the provider directly. Fix that file so remote LLM proxy \
+                 mode can be decided"
+            );
+        }
+        return Ok(None);
+    };
+    if runs_in_guest {
+        anyhow::bail!(
+            "remote LLM proxy mode ([llm-proxy] url {}) cannot serve an agent that runs in a \
+             devcontainer or VM guest: the guest starts the agent outside this device's relay. The \
+             launch is refused rather than sent to the provider directly; use the host or the \
+             local sandbox, or remove [llm-proxy] url.",
+            proxy.url
+        );
+    }
+    let unserved = section.map(|section| section.unserved_agents).unwrap_or_default();
+    Ok(Some(RemoteLlmProxyLaunch {
+        proxy,
+        config: std::sync::Arc::new(config),
+        unserved,
+        opened: None,
+        llm_policy: None,
+        associated_account: None,
+        selected: None,
+    }))
+}
+
+/// Open the launch's capture session now, before the agent is prepared, so
+/// the launch knows the account the proxy host bound it to
+/// ([`RemoteLlmProxyLaunch::selected_account`]) and fails before the agent
+/// starts on any refusal. The request carries `account` (`--account`), the
+/// session's policy and its affinity hint
+/// ([`RemoteLlmProxyLaunch::with_session_context`];
+/// `specs/Remote-LLM-Proxy-Account-Selection.md`).
+///
+/// Decision Q31: with `llm-proxy.unserved-agents = "direct"` and no
+/// `--account`, a `remote_proxy_no_account` answer ([`falls_back_when_unserved`])
+/// is `Ok(None)`, a direct launch (announced on stderr when `announce`). A
+/// policy refusal (`disjoint-repository-llm-policy`) never falls back. Any
+/// other failure fails the launch here.
+///
+/// When the recorded launcher already opened the session
+/// ([`RECORD_LLM_PROXY_ENV`]) nothing is asked and the launch is returned
+/// unchanged; it joins that session.
+pub async fn open_capture_session(
+    mut launch: RemoteLlmProxyLaunch,
+    agent: AgentSoftware,
+    session_id: Option<&str>,
+    account: Option<&str>,
+    announce: bool,
+) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
+    let params = capture_params(
+        &launch,
+        agent,
+        &session_id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4())),
+        account,
+    );
+    if launch.opened.is_some()
+        || joined_capture_session().is_some_and(|joined| joined.url == launch.proxy.url.origin())
+    {
+        return Ok(Some(launch));
+    }
+    let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
+        .context("prepare the remote LLM proxy client")?;
+    match client.prepare(&params).await {
+        Ok(prepared) => {
+            let issued = prepared.capture_session;
+            launch.selected =
+                issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
+            launch.opened = Some(RecordedLlmProxy {
+                url: prepared.proxy_url,
+                capture_session_id: issued.capture_session_id,
+                placeholder: issued
+                    .placeholder
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .context("serialise the placeholder descriptor")?,
+            });
+            Ok(Some(launch))
+        }
+        Err(error)
+            if launch.unserved == UnservedAgents::Direct
+                && params.account.is_none()
+                && falls_back_when_unserved(&error) =>
+        {
+            if announce {
+                announce_direct_launch(&unserved_agent_note(agent, &launch.proxy));
+            }
+            Ok(None)
+        }
+        Err(error) => Err(anyhow::anyhow!(
+            "the remote LLM proxy {} cannot be used, so the agent is not started (there is no \
+             fallback to direct provider access for this failure): {error}",
+            launch.proxy.url
+        )),
+    }
+}
+
+/// What [`resolve_with`] decided for one launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Resolution {
+    /// Not remote mode (off, or the bare flag's `/prepare-session`).
+    NotRemote,
+    /// Remote mode is on, but `llm-proxy.direct-agents` lists the agent
+    /// (decision Q31): it launches directly. The line to print.
+    Direct(String),
+    /// Remote mode.
+    Remote(RemoteLlmProxy),
+}
+
+/// [`resolve_for_launch`] over an already-loaded section, for tests.
+fn resolve_with(
+    section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>,
+    llm_api_proxy_url: Option<&str>,
+    agent: AgentSoftware,
+) -> anyhow::Result<Resolution> {
+    let mode = select_llm_proxy_mode(section, llm_api_proxy_url)
+        .context("the [llm-proxy] configuration or --llm-api-proxy-url is invalid")?;
+    let LlmProxyMode::Remote(proxy) = mode else {
+        return Ok(Resolution::NotRemote);
+    };
+    // Decision Q31: a listed agent is not routed, so none of the refusals of
+    // routed launches below applies to it.
+    if section.is_some_and(|section| section.launches_directly(agent)) {
+        return Ok(Resolution::Direct(direct_agent_note(agent, &proxy)));
+    }
+    if let Some(reason) = unsupported_agent_reason(agent) {
+        anyhow::bail!(
+            "remote LLM proxy mode ([llm-proxy] url {}) cannot launch `{}`: {reason}. The launch \
+             is refused rather than sent to the provider directly; remove [llm-proxy] url from \
+             the configuration to run this agent without the proxy.",
+            proxy.url,
+            agent.cli_arg()
+        );
+    }
+    Ok(Resolution::Remote(proxy))
+}
+
+/// The agent adapter's view of a remote-mode launch: the placeholder
+/// credential, so the adapter does not demand a real one, and no credential
+/// copying, so no adapter seeds the session home from the developer's own
+/// agent login (the proxy injects the real credential). Some adapters skip
+/// the copy when an API key is configured and others do not, so the copy is
+/// turned off explicitly. The caller also builds the configuration without
+/// the device's stored-account projection.
+pub fn launch_config(config: AgentLaunchConfig) -> AgentLaunchConfig {
+    config.placeholder_api_key(PROXY_PLACEHOLDER_API_KEY).copy_credentials(false)
+}
+
+/// Whether configuration text could set the `[llm-proxy]` section: a plain
+/// substring test on the key's spellings, deliberately loose (a comment or an
+/// unrelated value that mentions it also counts), because it only decides
+/// whether to refuse a launch whose configuration could not be resolved.
+fn mentions_llm_proxy(text: &str) -> bool {
+    text.contains("llm-proxy") || text.contains("llm_proxy")
+}
+
+/// When the typed configuration cannot say whether `[llm-proxy]` is set,
+/// name a source that could set it, or `None` when every source rules it out.
+///
+/// - `loaded` is `None` when the configuration did not load at all: every
+///   file the resolution reads is consulted (system, user, repository,
+///   repository-user, the workspace file), and any `AH_LLM_PROXY*`
+///   environment variable counts.
+/// - `loaded` is `Some` when it loaded but dropped invalid layers: only those
+///   layers are consulted (every other layer was read and did not set it).
+///
+/// A file that cannot be read at all is treated as not mentioning the
+/// section. The loader already keeps launches working past an unreadable
+/// layer (an administrator's `0600` system file must not deny the CLI to
+/// every user), and refusing here would undo that for every launch.
+fn unresolved_llm_proxy_source(
+    cwd: Option<&Path>,
+    loaded: Option<&crate::config::ConfigResult>,
+) -> Option<String> {
+    let file_mentions =
+        |path: &Path| std::fs::read_to_string(path).is_ok_and(|text| mentions_llm_proxy(&text));
+    match loaded {
+        Some(config) => config.layer_errors.iter().find_map(|error| {
+            if error.kind != config_core::LayerLoadErrorKind::Invalid {
+                return None;
+            }
+            let mentions = if error.scope == config_core::Scope::WorkspaceFile {
+                config
+                    .workspace
+                    .as_ref()
+                    .and_then(|resolution| resolution.source.layer())
+                    .is_some_and(|layer| mentions_llm_proxy(&layer.contents))
+            } else {
+                file_mentions(&error.path)
+            };
+            mentions.then(|| format!("the invalid configuration file {}", error.path.display()))
+        }),
+        None => {
+            if let Some((name, _)) = std::env::vars_os().find(|(name, _)| {
+                name.to_str().is_some_and(|name| name.starts_with("AH_LLM_PROXY"))
+            }) {
+                return Some(format!(
+                    "the environment variable {}",
+                    name.to_string_lossy()
+                ));
+            }
+            let paths = config_core::paths::discover_paths(cwd);
+            let files = [
+                Some(paths.system),
+                Some(paths.user),
+                paths.repo,
+                paths.repo_user,
+            ];
+            if let Some(path) = files.into_iter().flatten().find(|path| file_mentions(path)) {
+                return Some(format!("the configuration file {}", path.display()));
+            }
+            let start = cwd.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+            let workspace = start.as_deref().and_then(crate::config::WorkspaceResolution::detect);
+            workspace.and_then(|resolution| {
+                let layer = resolution.source.layer()?;
+                mentions_llm_proxy(&layer.contents)
+                    .then(|| format!("the workspace configuration file {}", layer.origin))
+            })
+        }
+    }
+}
+
+fn load_config(cwd: Option<&Path>) -> anyhow::Result<crate::config::ConfigResult> {
+    let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
+    crate::config::load_config(cwd.as_deref(), None, None)
+        .context("load the configuration to decide whether the remote LLM proxy is in use")
+}
+
+/// Everything the relay needs, obtained before the agent starts.
+struct PreparedRelay {
+    url: String,
+    ca_path: PathBuf,
+    ca_sha256: String,
+    token: crate::llm_proxy_client::DeviceProxyToken,
+    capture_session_id: String,
+    /// For an account whose login the proxy holds, the shape of the
+    /// placeholder login the agent runs with (`held_placeholder`).
+    placeholder: Option<PlaceholderDescriptor>,
+}
+
+/// Obtain the verified CA, the device token and a capture session for
+/// `launch` — or join `joined`, a capture session the recorded launcher
+/// opened for the same proxy.
+async fn prepare_relay(
+    launch: &RemoteLlmProxyLaunch,
+    params: &CaptureSessionParams,
+    joined: Option<RecordedLlmProxy>,
+) -> anyhow::Result<PreparedRelay> {
+    let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
+        .context("prepare the remote LLM proxy client")?;
+    let url = launch.proxy.url.origin().to_string();
+    let failed = |error: crate::llm_proxy_client::RemoteProxyClientError| {
+        anyhow::anyhow!(
+            "the remote LLM proxy {url} cannot be used, so the agent is not started (there is no \
+             fallback to direct provider access): {error}"
+        )
+    };
+    match joined.filter(|joined| joined.url == url) {
+        Some(joined) => {
+            let (ca, token) = client.verified_ca_and_token().await.map_err(failed)?;
+            // The recorded launcher received the session's placeholder
+            // descriptor and handed it on; a malformed one fails the launch
+            // rather than starting the agent without its login.
+            let placeholder = joined
+                .placeholder
+                .map(serde_json::from_value::<PlaceholderDescriptor>)
+                .transpose()
+                .context("the recorded launch handed on an unreadable placeholder descriptor")?;
+            Ok(PreparedRelay {
+                url,
+                ca_path: ca.path,
+                ca_sha256: ca.sha256,
+                token,
+                capture_session_id: joined.capture_session_id,
+                placeholder,
+            })
+        }
+        None => {
+            let prepared = client.prepare(params).await.map_err(failed)?;
+            Ok(PreparedRelay {
+                url,
+                ca_path: prepared.ca.path,
+                ca_sha256: prepared.ca.sha256,
+                token: prepared.token,
+                capture_session_id: prepared.capture_session.capture_session_id,
+                placeholder: prepared.capture_session.placeholder,
+            })
+        }
+    }
+}
+
+/// The capture-session request for this launch.
+fn capture_params(
+    launch: &RemoteLlmProxyLaunch,
+    agent: AgentSoftware,
+    session_id: &str,
+    account: Option<&str>,
+) -> CaptureSessionParams {
+    session_params(
+        agent,
+        session_id,
+        account,
+        launch.associated_account.as_deref(),
+        launch.llm_policy.as_ref(),
+    )
+}
+
+/// [`capture_params`] from its parts: blank names are dropped, and a policy
+/// that restricts nothing is not sent.
+fn session_params(
+    agent: AgentSoftware,
+    session_id: &str,
+    account: Option<&str>,
+    associated_account: Option<&str>,
+    llm_policy: Option<&ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+) -> CaptureSessionParams {
+    let trimmed = |value: Option<&str>| {
+        value.map(str::trim).filter(|value| !value.is_empty()).map(str::to_string)
+    };
+    CaptureSessionParams {
+        ah_session_id: session_id.to_string(),
+        agent: agent.cli_arg().to_string(),
+        account: trimmed(account),
+        associated_account: trimmed(associated_account),
+        llm_policy: llm_policy.filter(|policy| policy.restricts()).cloned(),
+    }
+}
+
+/// The capture session a recorded launcher opened for this launch, if the
+/// recorder environment names one ([`RECORD_LLM_PROXY_ENV`]).
+fn joined_capture_session() -> Option<RecordedLlmProxy> {
+    std::env::var(RECORD_LLM_PROXY_ENV)
+        .ok()
+        .as_deref()
+        .and_then(RecordedLlmProxy::parse)
+}
+
+/// For a recorded launch: when remote mode applies, open the capture session
+/// now, before the recorder starts, and return the [`RECORD_LLM_PROXY_ENV`]
+/// value for the recorder (its session metadata) and for the inner launch
+/// (which joins the session). `Ok(None)` when remote mode does not apply.
+///
+/// Any failure fails the launch here, before anything is recorded or started.
+pub async fn prepare_recorded_launch(
+    cwd: Option<&Path>,
+    llm_api_proxy_url: Option<&str>,
+    agent: AgentSoftware,
+    runs_in_guest: bool,
+    session_id: &str,
+    account: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    // The launch the recorder runs makes the same decisions and prints the
+    // Q31 lines, so they are not printed here.
+    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, runs_in_guest, false)?
+    else {
+        return Ok(None);
+    };
+    // The session's repository LLM policy goes with the capture session the
+    // inner launch joins (RLP-AREQ6); a disjoint policy fails here.
+    let start = match cwd {
+        Some(cwd) => cwd.to_path_buf(),
+        None => std::env::current_dir().context("reading the working directory")?,
+    };
+    let llm_policy = crate::agent::repo_llm_policy::resolve_launch_remote_policy(
+        &start,
+        &crate::agent::repo_llm_policy::process_credentials_config()?,
+    )
+    .await?;
+    let launch = launch.with_session_context(llm_policy, None);
+    let Some(launch) =
+        open_capture_session(launch, agent, Some(session_id), account, false).await?
+    else {
+        return Ok(None);
+    };
+    let prepared = prepare_relay(
+        &launch,
+        &capture_params(&launch, agent, session_id, account),
+        launch.opened.clone(),
+    )
+    .await?;
+    Ok(Some(
+        RecordedLlmProxy {
+            url: prepared.url,
+            capture_session_id: prepared.capture_session_id,
+            placeholder: prepared
+                .placeholder
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .context("serialise the placeholder descriptor")?,
+        }
+        .to_env_value(),
+    ))
+}
+
+/// Prepare the agent and wrap it in the device relay
+/// (`llm-api-proxy raw-tls-mitm-launch --remote-proxy`).
+///
+/// Returns the relay command, ready to run in place of the agent. Its
+/// `--out-dir` is the launch's artifact directory, which the sandbox
+/// launchers make visible to the relay; the credential FIFO lives there until
+/// the relay drains and unlinks it.
+///
+/// `in_linux_namespace_sandbox` says the relay will run inside the Linux
+/// namespace sandbox with the agent; a proxy on this host's loopback is then
+/// dialled at the sandbox's gateway ([`LinuxSandboxRoute::dial`]).
+pub async fn prepare_agent_command(
+    launch: &RemoteLlmProxyLaunch,
+    agent: &dyn AgentExecutor,
+    agent_software: AgentSoftware,
+    config: AgentLaunchConfig,
+    session_id: Option<&str>,
+    account: Option<&str>,
+    in_linux_namespace_sandbox: bool,
+) -> anyhow::Result<tokio::process::Command> {
+    let session_id = session_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
+    // The proxy is prepared first: a refused token, a fingerprint mismatch or
+    // an unreachable proxy fails the launch before the agent is even built.
+    let relay = prepare_relay(
+        launch,
+        &capture_params(launch, agent_software, &session_id, account),
+        launch.opened.clone().or_else(joined_capture_session),
+    )
+    .await?;
+    // RLP-AREQ2 / Q11: an agent that verifies only against the system trust
+    // settings is launched only when they trust the CA it will see.
+    let ca_pem = std::fs::read_to_string(&relay.ca_path)
+        .with_context(|| format!("read the verified proxy CA {}", relay.ca_path.display()))?;
+    let system_trust = crate::health::proxy_trust::system_trust::production();
+    require_system_trust(
+        agent_software,
+        cfg!(target_os = "macos"),
+        &ca_pem,
+        system_trust.as_deref(),
+    )?;
+    let proxy_bin = crate::agent_launchers::find_llm_api_proxy_bin().context(
+        "the remote LLM proxy needs the llm-api-proxy helper (next to ah, on PATH, or \
+         AH_LLM_API_PROXY_BIN), and it was not found",
+    )?;
+    // A login the proxy holds: the agent runs with a placeholder login of its
+    // own format and no API key (`held_placeholder`). The descriptor is
+    // checked before the agent is prepared.
+    if let Some(descriptor) = &relay.placeholder {
+        descriptor.validate_for(agent_software).context(
+            "the remote LLM proxy described a held login this agent cannot use; the launch is \
+             refused",
+        )?;
+    }
+    let config = match &relay.placeholder {
+        Some(_) => held_placeholder::held_login_config(config),
+        None => config,
+    };
+    let mut prepared = agent.prepare_launch(config).await?;
+    ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
+    let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
+    let placeholder_home = match &relay.placeholder {
+        Some(descriptor) => Some(held_placeholder::write_placeholder_home(
+            prepared.as_std(),
+            agent_software,
+            descriptor,
+            &out_dir,
+            chrono::Utc::now(),
+        )?),
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
+    let dial = in_linux_namespace_sandbox.then(|| launch.linux_sandbox_route().dial).flatten();
+    #[cfg(not(target_os = "linux"))]
+    let dial = {
+        let _ = in_linux_namespace_sandbox;
+        None
+    };
+    wrap_in_relay(
+        &prepared,
+        agent_software,
+        &relay,
+        &proxy_bin,
+        &out_dir,
+        dial,
+        placeholder_home.as_ref(),
+    )
+}
+
+/// The session-scoped hosts ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`])
+/// the relay must forward to the proxy for a session with `placeholder`: the
+/// ones the placeholder login needs, none without one.
+fn session_scoped_hosts(placeholder: Option<&PlaceholderDescriptor>) -> Vec<&'static str> {
+    placeholder
+        .map(|placeholder| placeholder.proxy_hosts())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|host| ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(host))
+        .collect()
+}
+
+/// Build the relay command around the prepared agent command.
+// Off Unix the credential hand-off refuses the launch before the relay is
+// built, so everything after it is unreachable there.
+#[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
+fn wrap_in_relay(
+    prepared: &tokio::process::Command,
+    agent: AgentSoftware,
+    relay: &PreparedRelay,
+    proxy_bin: &str,
+    out_dir: &Path,
+    dial: Option<std::net::SocketAddr>,
+    placeholder_home: Option<&held_placeholder::PlaceholderHome>,
+) -> anyhow::Result<tokio::process::Command> {
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
+    // The relay and the agent read the CA from the launch's directory, which
+    // every substrate makes visible; the relay re-checks its fingerprint.
+    let ca_copy = out_dir.join("verified-proxy-ca.pem");
+    std::fs::copy(&relay.ca_path, &ca_copy)
+        .with_context(|| format!("copy the verified proxy CA to {}", ca_copy.display()))?;
+    #[cfg(unix)]
+    let fifo = llm_api_proxy::remote::relay::create_credential_fifo(
+        out_dir,
+        &relay.capture_session_id,
+        relay.token.expose(),
+    )
+    .context("hand the device token to the relay")?;
+    #[cfg(not(unix))]
+    let fifo: PathBuf = {
+        let _ = (&relay.token, &relay.capture_session_id);
+        anyhow::bail!(
+            "remote LLM proxy mode hands the device token to its relay on a named pipe, which \
+             this build supports on Unix only; the launch is refused rather than sent to the \
+             provider directly"
+        );
+    };
+
+    let std_prepared = prepared.as_std();
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "raw-tls-mitm-launch".into(),
+        "--out-dir".into(),
+        out_dir.into(),
+        "--inherit-child-stdio".into(),
+        "--remote-proxy".into(),
+        relay.url.clone().into(),
+        "--remote-proxy-ca".into(),
+        ca_copy.into(),
+        "--remote-proxy-ca-sha256".into(),
+        relay.ca_sha256.clone().into(),
+        "--remote-proxy-credential-fifo".into(),
+        fifo.into(),
+    ];
+    if let Some(dial) = dial {
+        args.push("--remote-proxy-dial".into());
+        args.push(dial.to_string().into());
+    }
+    // Google's OAuth and API hosts reach the proxy only for a session whose
+    // placeholder needs them (agy's Google login, decision Q32); every other
+    // session's processes keep reaching them directly.
+    for host in session_scoped_hosts(relay.placeholder.as_ref()) {
+        args.push("--remote-proxy-session-host".into());
+        args.push(host.into());
+    }
+    // The same per-agent trust variables as the local launch.
+    let trust = llm_api_proxy::trust_env::TrustEnvFlags::for_agent(agent);
+    for (enabled, flag) in [
+        (trust.node_extra_ca, "--inject-node-extra-ca"),
+        (trust.curl_ca, "--inject-curl-ca"),
+        (trust.codex_ca, "--inject-codex-ca"),
+    ] {
+        if enabled {
+            args.push(flag.into());
+        }
+    }
+    // As the local launch does for a native agent: the relay starts the
+    // agent itself, so the command-trace skip guard is stripped from it.
+    args.push("--strip-cmdtrace-skip-guard".into());
+    args.push("--".into());
+    args.push(std_prepared.get_program().to_os_string());
+    args.extend(std_prepared.get_args().map(std::ffi::OsStr::to_os_string));
+
+    let mut relay_command = tokio::process::Command::new(proxy_bin);
+    relay_command.args(args);
+    if let Some(cwd) = std_prepared.get_current_dir() {
+        relay_command.current_dir(cwd);
+    }
+    for (key, value) in std_prepared.get_envs() {
+        match value {
+            Some(value) => relay_command.env(key, value),
+            None => relay_command.env_remove(key),
+        };
+    }
+    for (key, value) in agent_environment_overrides(agent) {
+        match value {
+            Some(value) => relay_command.env(key, value),
+            None => relay_command.env_remove(key),
+        };
+    }
+    // A held login: no credential variable at all (Codex would prefer an
+    // API key over the placeholder login), and the agent reads its
+    // configuration from the session-scoped directory holding it.
+    if let Some(home) = placeholder_home {
+        for key in held_placeholder::held_login_environment_removals() {
+            relay_command.env_remove(key);
+        }
+        for (var, value) in &home.vars {
+            relay_command.env(var, value);
+        }
+    }
+    Ok(relay_command)
+}
+
+/// The environment changes a remote-mode launch makes on top of the agent
+/// adapter's (Q12), in order: every provider credential the operator
+/// exported is removed (whatever agent it belongs to), the agent's own
+/// credential variables are set to the placeholder, the recorder hand-off
+/// variable is dropped, and the launch is marked as already wrapped so a
+/// nested launch does not wrap it again.
+fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Option<&'static str>)> {
+    let mut overrides: Vec<(&'static str, Option<&'static str>)> =
+        AGENT_CREDENTIAL_ENV_VARS.iter().map(|name| (*name, None)).collect();
+    for role in launch_credential_roles(agent.cli_arg()) {
+        for var in role.vars {
+            overrides.push((var, Some(PROXY_PLACEHOLDER_API_KEY)));
+        }
+    }
+    overrides.push((RECORD_LLM_PROXY_ENV, None));
+    overrides.push(("AH_REQUEST_CAPTURE_ACTIVE", Some("1")));
+    overrides
+}
+
+#[cfg(test)]
+mod tests {
+    //! No mocks: pure decisions over real configuration types. The launch end
+    //! to end is `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`.
+
+    use super::*;
+    use ah_config_types::llm_proxy::LlmProxyConfig;
+
+    fn section(url: &str) -> LlmProxyConfig {
+        LlmProxyConfig {
+            url: Some(url.to_string()),
+            server: Some("home".to_string()),
+            ca_sha256: None,
+            allow_plain_http: false,
+            direct_agents: Vec::new(),
+            unserved_agents: Default::default(),
+        }
+    }
+
+    #[test]
+    fn remote_mode_follows_q5_and_refuses_unsupported_agents() {
+        let config = section("https://proxy.example.com:18443");
+        let Resolution::Remote(launch) =
+            resolve_with(Some(&config), None, AgentSoftware::Claude).expect("resolves")
+        else {
+            panic!("remote mode");
+        };
+        assert_eq!(launch.url.origin(), "https://proxy.example.com:18443");
+        assert_eq!(launch.server.as_deref(), Some("home"));
+
+        // No section: off; a bare flag: /prepare-session, both handled by the caller.
+        assert_eq!(
+            resolve_with(None, None, AgentSoftware::Claude).expect("off"),
+            Resolution::NotRemote
+        );
+        assert_eq!(
+            resolve_with(None, Some("http://127.0.0.1:1"), AgentSoftware::Claude)
+                .expect("prepare-session"),
+            Resolution::NotRemote
+        );
+        // A non-https flag under a configured section is refused (no fallback).
+        assert!(
+            resolve_with(
+                Some(&config),
+                Some("http://127.0.0.1:1"),
+                AgentSoftware::Claude
+            )
+            .is_err()
+        );
+
+        // Q11 as amended by RLP-AREQ2: agy resolves to remote mode on every
+        // platform; on macOS the launch then requires the proxy CA's system
+        // trust (`require_system_trust`).
+        assert!(matches!(
+            resolve_with(Some(&config), None, AgentSoftware::AntiGravity).expect("agy"),
+            Resolution::Remote(_)
+        ));
+        for agent in [AgentSoftware::Acp, AgentSoftware::CloudCodex] {
+            assert!(resolve_with(Some(&config), None, agent).is_err());
+        }
+    }
+
+    /// Decision Q31: a listed agent is not routed, so even the agents remote
+    /// mode refuses (the ACP client) launch directly, with the line naming
+    /// the agent, the key and the proxy.
+    #[test]
+    fn direct_agents_launch_directly_before_any_remote_refusal() {
+        let mut config = section("https://proxy.example.com:18443");
+        config.direct_agents = vec!["agy".into(), "acp".into()];
+        for agent in [AgentSoftware::AntiGravity, AgentSoftware::Acp] {
+            let Resolution::Direct(note) =
+                resolve_with(Some(&config), None, agent).expect("not refused")
+            else {
+                panic!("{agent:?} launches directly");
+            };
+            assert!(note.contains(agent.cli_arg()), "{note}");
+            assert!(note.contains("llm-proxy.direct-agents"), "{note}");
+            assert!(note.contains("https://proxy.example.com:18443"), "{note}");
+        }
+        assert!(matches!(
+            resolve_with(Some(&config), None, AgentSoftware::Claude).expect("claude"),
+            Resolution::Remote(_)
+        ));
+    }
+
+    /// RLP-AREQ2 (Q11 as amended): on macOS, agy is launched only when the
+    /// system trust settings trust the proxy's CA; otherwise the refusal
+    /// names the repair command. Other agents and other platforms are not
+    /// checked, and the check never changes the trust.
+    #[test]
+    fn agy_on_macos_requires_the_system_trust_of_the_proxy_ca() {
+        use crate::health::proxy_trust::system_trust::{SystemTrust, TrustState};
+
+        struct Fixed(Result<TrustState, String>, std::sync::Mutex<usize>);
+        impl SystemTrust for Fixed {
+            fn state(&self, _der: &[u8]) -> Result<TrustState, String> {
+                self.0.clone()
+            }
+            fn trust(&self, _pem: &str, _sha: &str) -> Result<(), String> {
+                *self.1.lock().expect("lock") += 1;
+                Ok(())
+            }
+            fn untrust(&self, _pem: &str, _sha: &str) -> Result<(), String> {
+                *self.1.lock().expect("lock") += 1;
+                Ok(())
+            }
+        }
+        let names: Vec<llm_api_proxy::remote::ca::PublicName> =
+            vec!["proxy.example.com".parse().expect("name")];
+        let pem = llm_api_proxy::remote::ca::generate("test", &names).expect("CA").cert_pem;
+        let agy = AgentSoftware::AntiGravity;
+
+        let trusted = Fixed(Ok(TrustState::Trusted), Default::default());
+        require_system_trust(agy, true, &pem, Some(&trusted)).expect("trusted CA launches");
+
+        for state in [
+            Ok(TrustState::NotTrusted),
+            Ok(TrustState::Denied),
+            Err("broken".into()),
+        ] {
+            let trust = Fixed(state, Default::default());
+            let error = require_system_trust(agy, true, &pem, Some(&trust)).expect_err("refused");
+            assert!(
+                error.to_string().contains("ah health fix-proxy-trust"),
+                "{error}"
+            );
+            assert_eq!(
+                *trust.1.lock().expect("lock"),
+                0,
+                "a launch never changes trust"
+            );
+        }
+        let error = require_system_trust(agy, true, &pem, None).expect_err("no trust probe");
+        assert!(
+            error.to_string().contains("ah health fix-proxy-trust"),
+            "{error}"
+        );
+
+        let untrusted = Fixed(Ok(TrustState::NotTrusted), Default::default());
+        require_system_trust(agy, false, &pem, Some(&untrusted)).expect("not checked on Linux");
+        require_system_trust(AgentSoftware::Claude, true, &pem, Some(&untrusted))
+            .expect("per-process trust serves Claude");
+    }
+
+    /// Decision Q31: of every refusal a capture-session request can meet,
+    /// only `remote_proxy_no_account` falls back to a direct launch.
+    #[test]
+    fn only_an_unserved_agent_falls_back() {
+        use crate::llm_proxy_client::{RemoteProxyClientError, TokenRefusal};
+        let refused = |code: &str| RemoteProxyClientError::ProxyRefused {
+            status: 502,
+            code: code.to_string(),
+        };
+        assert!(falls_back_when_unserved(&refused(NO_ACCOUNT_CODE)));
+        for code in [
+            "remote_proxy_account_not_found",
+            "remote_proxy_account_inactive",
+            "remote_proxy_account_locked",
+            "remote_proxy_unsupported_credential",
+            "remote_proxy_provider_not_routed",
+            "remote_proxy_rotating_credential_unsupported",
+            "remote_proxy_credential_store_unavailable",
+            "remote_proxy_ca_rotation_required",
+            "remote_proxy_held_credential_needs_login",
+            "remote_proxy_held_credential_reuse_detected",
+            "remote_proxy_held_credential_refresh_unavailable",
+            "remote_proxy_google_login_needs_login",
+            "remote_proxy_google_login_refresh_unavailable",
+            "remote_proxy_invalid_capture_session_request",
+            // RLP-AREQ6: a policy that admits no proxy account never
+            // becomes a direct launch.
+            "disjoint-repository-llm-policy",
+            "Bad Gateway",
+        ] {
+            assert!(!falls_back_when_unserved(&refused(code)), "{code}");
+        }
+        for error in [
+            RemoteProxyClientError::TokenRefused(TokenRefusal::StoredTokenRefused {
+                token_id: "tok-1".into(),
+            }),
+            RemoteProxyClientError::ProxyUnreachable {
+                proxy: "https://proxy.example.com".into(),
+                detail: "connection refused".into(),
+            },
+            RemoteProxyClientError::FingerprintMismatch {
+                proxy: "https://proxy.example.com".into(),
+                served: "a".into(),
+                reported: "b".into(),
+            },
+            RemoteProxyClientError::PlainHttpRefused {
+                server: "http://hub.example.com".into(),
+            },
+            RemoteProxyClientError::NotRegistered {
+                server: "https://hub.example.com".into(),
+            },
+        ] {
+            assert!(!falls_back_when_unserved(&error), "{error}");
+        }
+    }
+
+    /// Decision Q32: only an agy Google placeholder makes the relay forward
+    /// Google's token endpoint and identity host; every other session
+    /// tunnels them from the device.
+    #[test]
+    fn only_a_google_placeholder_routes_the_google_hosts() {
+        assert!(session_scoped_hosts(None).is_empty());
+        let codex = PlaceholderDescriptor::CodexChatgpt {
+            account_id: None,
+            plan_type: None,
+        };
+        assert!(session_scoped_hosts(Some(&codex)).is_empty());
+        let mut agy = session_scoped_hosts(Some(&PlaceholderDescriptor::agy_google()));
+        agy.sort_unstable();
+        assert_eq!(agy, vec!["oauth2.googleapis.com", "www.googleapis.com"]);
+    }
+
+    #[test]
+    fn launch_config_sets_the_placeholder_and_copies_no_device_credential() {
+        let base = AgentLaunchConfig::new(std::env::temp_dir())
+            .api_key("sk-ant-api03-fake-device-key")
+            .copy_credentials(true);
+        let config = launch_config(base);
+        assert_eq!(config.api_key.as_deref(), Some(PROXY_PLACEHOLDER_API_KEY));
+        assert!(config.api_key_is_placeholder);
+        assert!(
+            !config.copy_credentials,
+            "no adapter may copy the developer's login"
+        );
+    }
+
+    #[test]
+    fn llm_proxy_mentions_are_detected_in_every_spelling() {
+        assert!(mentions_llm_proxy(
+            "[llm-proxy]\nurl = \"https://proxy.example.com\"\n"
+        ));
+        assert!(mentions_llm_proxy(
+            "llm-proxy.url = \"https://proxy.example.com\"\n"
+        ));
+        assert!(mentions_llm_proxy("[\"llm_proxy\"]\n"));
+        assert!(!mentions_llm_proxy("[sandbox]\nmode = \"auto\"\n[broken\n"));
+    }
+
+    #[test]
+    fn environment_overrides_scrub_every_credential_and_set_the_placeholder() {
+        let overrides = agent_environment_overrides(AgentSoftware::Claude);
+        for name in AGENT_CREDENTIAL_ENV_VARS {
+            assert!(
+                overrides.contains(&(*name, None)),
+                "{name} is removed from the agent environment"
+            );
+        }
+        // The last word on ANTHROPIC_API_KEY is the placeholder.
+        let last = overrides
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == "ANTHROPIC_API_KEY")
+            .expect("ANTHROPIC_API_KEY");
+        assert_eq!(last.1, Some(PROXY_PLACEHOLDER_API_KEY));
+        // Claude's other credential forms stay removed.
+        for name in ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            let last = overrides.iter().rev().find(|(n, _)| *n == name).expect(name);
+            assert_eq!(last.1, None, "{name} stays removed");
+        }
+        assert!(overrides.contains(&(RECORD_LLM_PROXY_ENV, None)));
+        let codex = agent_environment_overrides(AgentSoftware::Codex);
+        for name in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+            let last = codex.iter().rev().find(|(n, _)| *n == name).expect(name);
+            assert_eq!(last.1, Some(PROXY_PLACEHOLDER_API_KEY));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_route_admits_only_the_proxy() {
+        use ah_config_types::llm_proxy::LlmProxyUrl;
+        let remote = LlmProxyUrl::parse("https://proxy.example.com:18443").expect("url");
+        assert_eq!(
+            linux_sandbox_route_for(&remote),
+            LinuxSandboxRoute {
+                egress_hosts: vec!["proxy.example.com".to_string()],
+                host_loopback_ports: Vec::new(),
+                dial: None,
+            }
+        );
+        for local in [
+            "https://localhost:18443",
+            "https://127.0.0.1:18443",
+            "https://[::1]:18443",
+        ] {
+            let url = LlmProxyUrl::parse(local).expect("url");
+            assert_eq!(
+                linux_sandbox_route_for(&url),
+                LinuxSandboxRoute {
+                    egress_hosts: vec!["10.0.2.2".to_string()],
+                    host_loopback_ports: vec![18443],
+                    dial: Some("10.0.2.2:18443".parse().expect("addr")),
+                },
+                "{local}"
+            );
+        }
+    }
+
+    /// RLP-AREQ6 and decision Q34: the capture-session request carries the
+    /// session's restricting policy and its affinity hint (a session under a
+    /// policy is no longer refused); blank names and a policy that restricts
+    /// nothing are not sent, and none of it is an account the device holds.
+    #[test]
+    fn capture_session_requests_carry_the_policy_and_the_affinity_hint() {
+        use ah_credentials::remote_policy::{PortableRepoConstraint, PortableRepoLlmPolicy};
+        let governed = PortableRepoLlmPolicy {
+            repositories: vec![PortableRepoConstraint {
+                id: "company-repo".into(),
+                allowed_providers: Some(vec!["anthropic".into()]),
+                account_sets: vec![vec!["work".into()]],
+            }],
+            preferred_accounts: vec!["work".into()],
+        };
+        let params = session_params(
+            AgentSoftware::Claude,
+            "01J-session",
+            None,
+            Some("work"),
+            Some(&governed),
+        );
+        let json = serde_json::to_value(&params).expect("json");
+        assert_eq!(json["associated_account"], "work");
+        assert_eq!(json["llm_policy"]["repositories"][0]["id"], "company-repo");
+        assert!(json.get("account").is_none(), "{json}");
+
+        let open = PortableRepoLlmPolicy {
+            repositories: vec![PortableRepoConstraint {
+                id: "oss".into(),
+                ..PortableRepoConstraint::default()
+            }],
+            preferred_accounts: Vec::new(),
+        };
+        let params = session_params(AgentSoftware::Claude, "s", Some(" "), Some(""), Some(&open));
+        let json = serde_json::to_value(&params).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
+            "nothing restricting or named is sent"
+        );
+    }
+}

@@ -215,9 +215,8 @@ fn rmdir_in_branch_counts_the_lower_entries_of_a_branch_directory() {
     let p = Path::new;
 
     // A branch directory node over the lower `mixed` with no children of its
-    // own, while `low.txt` is in the branch's view. (The branch-explicit
-    // calls do not reach into a lower-only directory — `create_in_branch`
-    // under `mixed` is `NotFound` — so the node is made directly.)
+    // own, while `low.txt` is in the branch's view, made directly by a
+    // `mkdir_in_branch` over the lower name.
     o.core.mkdir_in_branch(branch, &o.pid, p("/mixed"), 0o755).expect("mkdir");
     assert!(o.core.getattr_in_branch(branch, &o.pid, p("/mixed/low.txt")).is_ok());
 
@@ -353,7 +352,7 @@ fn interpose_a_directory_with_only_a_branch_entry_left_is_not_removed() {
 // (`SetDelete`) ask these at the set call. Until 2026-10-06 nothing asked: the
 // disposition of a non-empty workspace directory succeeded and the close then
 // kept the directory
-// (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`).
+// (issue `2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted`, fixed in `63da55ebab`).
 // The check must answer exactly as the removal would, and change nothing.
 
 /// `Ok` or the error's variant, comparable across a check and a removal.

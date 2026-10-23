@@ -53,6 +53,7 @@ import {
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
 import { routeWindowOpensToBrowser } from './external-links';
+import { installDaemonAuthorization, obtainGuiCredential } from './daemon-ui-token';
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
 (globalThis as any).automationShell = automationShell;
@@ -341,6 +342,42 @@ function restoreWindowState(): WindowState | null {
   return store.get('windowState') as WindowState | null;
 }
 
+/** The in-flight GUI-token request, shared by concurrent callers. */
+let daemonAuthorizationInFlight: Promise<void> | null = null;
+
+/**
+ * SDS5: obtain the GUI's daemon credential over IPC (`ah webui --gui-token`)
+ * and attach it to the main window's requests to the daemon's data endpoints
+ * (see `daemon-ui-token.ts`). Concurrent callers share one request. A failure
+ * leaves history unavailable in the window and is reported without the token.
+ */
+function authorizeMainWindowForDaemon(): Promise<void> {
+  if (daemonAuthorizationInFlight) {
+    return daemonAuthorizationInFlight;
+  }
+  daemonAuthorizationInFlight = (async () => {
+    try {
+      const credential = await obtainGuiCredential(getAhBinaryPath());
+      const window = mainWindow;
+      if (window && !window.isDestroyed()) {
+        installDaemonAuthorization(
+          window.webContents.session.webRequest,
+          credential,
+          window.webContents.id,
+        );
+      }
+    } catch (error) {
+      console.warn(
+        '[main] Could not obtain the daemon GUI token; history stays unavailable:',
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      daemonAuthorizationInFlight = null;
+    }
+  })();
+  return daemonAuthorizationInFlight;
+}
+
 function createMainWindow(): void {
   // Restore previous window state
   const windowState = restoreWindowState();
@@ -410,6 +447,9 @@ function createMainWindow(): void {
         console.log('[main] Starting ah webui subprocess...');
         webuiUrl = await startAhWebui();
         console.log(`[main] WebUI ready at: ${webuiUrl}`);
+        // SDS5: the window gets its daemon credential before the first
+        // page load, so the history sidebar is signed in from the start.
+        await authorizeMainWindowForDaemon();
       } catch (error) {
         console.error('[main] Failed to start ah webui:', error);
         // Show error page
@@ -870,6 +910,11 @@ if (!isAutomationMode) {
 
     if (update.status === 'ready') {
       const webuiUrl = process.env.WEBUI_URL ?? getWebuiUrl();
+      if (!process.env.WEBUI_URL) {
+        // SDS5: a (re)started daemon knows none of the tokens it issued
+        // before, so the window asks for a new one.
+        void authorizeMainWindowForDaemon();
+      }
       if (webuiUrl) {
         launcherFeedbackFeed?.start(webuiUrl);
       }

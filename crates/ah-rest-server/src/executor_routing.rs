@@ -477,7 +477,9 @@ impl ExecutorPullClient for DurableExecutorPullClient {
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        let idempotent = !execute_agent;
+        // A workspace write, snapshot or fork is not idempotent either, and
+        // the executor runs it behind its command journal.
+        let idempotent = request.is_idempotent();
         let verb = request.method_name().to_string();
         // The command never carries a credential value: an `ExecuteAgent`'s
         // credentials are sealed into a grant bound to this command and its
@@ -1533,6 +1535,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let first_client = client.clone();

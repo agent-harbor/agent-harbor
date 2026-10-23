@@ -1,0 +1,51 @@
+#+TITLE: The session logs route answers executor_unreachable for a hosted session whose executor is connected
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 54e529cda (origin/agents), measured on the Batch E2 tree (the route is unchanged by E2)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (get_session_logs, try_dispatch_session_logs); executor_routing (current_presence, ensure_executor_available)
+  :severity: medium (a hosted session's log is unreadable over REST)
+  :END:
+
+* Observed
+
+  In a served real-hosted deployment with the executor gateway as its own
+  pool (=crates/ah-cli/tests/hosted_executor_workspace.rs=, the E2 harness),
+  =GET /api/v1/sessions/{id}/logs= for a session placed on a connected
+  executor answers:
+
+  #+begin_example
+  GET /api/v1/sessions/96856e06-.../logs -> 503 Service Unavailable
+  {"code":"executor_unreachable","executor":"e1-a2-executor-...","presence":"unknown"}
+  #+end_example
+
+  =get_session_logs= routes an executor-placed session to its executor and
+  first asks the server's in-process presence registry
+  (=state.executor_presence=) whether the executor is available. In a hosted
+  deployment executors connect to the gateway, not to the HTTP replica, so the
+  registry never knows them ("unknown") and the route refuses, while the
+  server's own record of the session's log (what =hosted_placement= appends)
+  is never shown. The session's event stream
+  (=GET /api/v1/sessions/{id}/events=) does replay those log events.
+
+* Expected
+
+  Not specified for hosted sessions. Proposed: a hosted route judges an
+  executor's availability by its gateway lease, as the hosted workspace verb
+  does (=hosted_workspace::require_live_executor=), and answers the server's
+  own log entries when the executor holds none or is unavailable, rather than
+  a 503 for every hosted session.
+
+* Evidence
+
+  The E2 test helper first read the sync's log lines through =/logs= and got
+  the 503 above for every session; it reads the event stream instead.
+  Inferred from the code that the in-process registry is the cause.
+
+* Related
+
+  =specs/Durable-Execution-State-and-HA.md= §4 (gateways as a separate pool);
+  =specs/Hosted-Tenant-Isolation.md= §"Task state on more than one executor"
+  (conflicts are logged on the session).

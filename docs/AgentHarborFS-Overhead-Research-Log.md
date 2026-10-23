@@ -4702,7 +4702,7 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   WinFsp ties name parsing to that bit. The adapter reports file index 0 for
   every object, which is why open by file ID cannot work; that is a separate
   gap, filed as
-  `issues/2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object.md`.
+  issue `2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object`, fixed in `9f1dbaff95`.
 
 ### 2026-10-05 — Every object a redirected drive serves has its own file identity
 
@@ -4789,8 +4789,8 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   workspace `0x80`), so a workspace hidden file is replaced where the host
   refuses; and a workspace replacement reports `GetLastError() = 0` instead
   of `ERROR_ALREADY_EXISTS` and `FILE_OPENED` instead of `FILE_SUPERSEDED`
-  (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`,
-  `issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).
+  (issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`,
+  issue `2026-10-05-replacing-a-workspace-file-reports-a-new-file`, fixed in `ec3e088bb3`).
 
 ### 2026-10-05 — A workspace object reports the overlay's identity, in a listing and on a handle
 
@@ -4804,7 +4804,7 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   the copy's ReFS identifier, a file created in the branch a backstore index
   indistinguishable from a host object's. 128 violations of the extended
   `e2e_windows_sandbox_file_identity_is_the_objects`, all in the workspace
-  (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`).
+  (issue `2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry`, fixed in `aab70be626`).
 - **The rule.** The shim's listings and handles follow the rule the adapter
   follows (§ 5.8 "File identity", `FsCore::object_identity_in_branch`). The
   daemon returns the object's index with an open
@@ -4928,7 +4928,7 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   query reads. A read-only carve-out file was deleted on the host by a
   delete-on-close; a read-only workspace file opened for writing and was
   deleted; a hidden workspace file was replaced by an open that did not name
-  it hidden (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+  it hidden (issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`).
 - **Where the branch keeps them.** On the workspace object's copy in the
   backstore, with its data and times — not in the `FsCore` node. The
   forwarded handle is on the copy, so a handle query, `FILE_BASIC_INFO` and

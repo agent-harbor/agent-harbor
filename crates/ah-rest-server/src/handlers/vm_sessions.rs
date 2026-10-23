@@ -3128,6 +3128,7 @@ fn execute_agent_request_for_launch(
         // executor, never a durable command: nothing stores its request, so
         // its scoped credentials ride the TLS stream itself.
         credential_reference: None,
+        credential_projection: None,
         output_files: req.output_files.clone(),
     }
 }

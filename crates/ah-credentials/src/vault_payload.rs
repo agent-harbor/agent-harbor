@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::kind::CredentialKind;
-use crate::types::{Account, AccountStatus, AgentSoftware, HealthTelemetry};
+use crate::types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, HolderRecord};
 
 /// The `format` tag every registry-credential envelope carries. A sealed object
 /// whose plaintext lacks this exact tag is a legacy raw payload (or a different
@@ -108,6 +108,31 @@ pub struct RegistryVaultPayload {
     /// Freshness mirror: the credential's expiry, when it carries one.
     #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// A **holder tombstone** (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
+    /// logins): the account is held by one device alone, and this object
+    /// carries no credential (`credential` is `null`). It always wins a sync
+    /// conflict (`ah_vault_sync_client::conflict::resolve`), and `pull`
+    /// retires local copies of the account when it sees one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tombstone: bool,
+    /// The holder record of a tombstone: which device holds the login, and
+    /// the SHA-256 of the refresh token handed over, which finds the copies
+    /// to retire (inside the vault encryption, never in a server field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HolderRecord>,
+    /// A **deletion tombstone** (Self-Hosted-Fleet G9c,
+    /// `specs/Credential-Minting-and-Sync.md` § Deleting an account across
+    /// devices): when the account was removed by the operator. Set together with
+    /// `tombstone` (`credential` is `null`, no holder). It wins a sync conflict
+    /// against a copy of the account created before this moment, so a removed
+    /// account is not brought back by a device that has not seen the removal; an
+    /// account created after it (the operator re-added the name) wins instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<DateTime<Utc>>,
+    /// The vault device a handover object is addressed to (§ How a login
+    /// reaches the proxy host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_to: Option<String>,
 }
 
 impl RegistryVaultPayload {
@@ -143,7 +168,46 @@ impl RegistryVaultPayload {
             credential,
             last_refresh,
             expires_at,
+            tombstone: false,
+            holder: None,
+            handover_to: None,
+            deleted_at: None,
         }
+    }
+
+    /// The holder tombstone of `account`, held by `holder.device`: the
+    /// account metadata and the holder record, no credential. Its
+    /// `last_refresh` is when custody started, so of two tombstones the newer
+    /// custody wins a conflict.
+    pub fn tombstone(account: &Account, holder: HolderRecord) -> Self {
+        let mut payload = Self::from_account(account, Value::Null, None);
+        payload.account.status = AccountStatus::Active;
+        payload.last_refresh =
+            Some(holder.since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        payload.expires_at = None;
+        payload.tombstone = true;
+        payload.holder = Some(holder);
+        payload
+    }
+
+    /// The deletion tombstone of `account`, removed by the operator at
+    /// `deleted_at`: the account metadata, no credential, no holder. Its
+    /// `last_refresh` is the removal time, so of two tombstones the later
+    /// removal wins a conflict.
+    pub fn deletion_tombstone(account: &Account, deleted_at: DateTime<Utc>) -> Self {
+        let mut payload = Self::from_account(account, Value::Null, None);
+        payload.account.status = AccountStatus::Active;
+        payload.last_refresh = Some(deleted_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        payload.expires_at = None;
+        payload.tombstone = true;
+        payload.deleted_at = Some(deleted_at);
+        payload
+    }
+
+    /// Whether this envelope is a deletion tombstone (as opposed to a holder
+    /// tombstone or a live credential).
+    pub fn is_deletion(&self) -> bool {
+        self.tombstone && self.deleted_at.is_some()
     }
 
     /// Parse sealed plaintext as an envelope. Returns `None` for anything that is
@@ -167,6 +231,13 @@ impl RegistryVaultPayload {
     /// `created`/`status` are excluded for the same reason — they are not the
     /// credential.
     pub fn same_content(&self, other: &Self) -> bool {
+        if self.tombstone || other.tombstone {
+            return self.tombstone == other.tombstone
+                && self.account.name == other.account.name
+                && self.account.agent == other.account.agent
+                && self.holder.as_ref().map(|h| (&h.device, h.since))
+                    == other.holder.as_ref().map(|h| (&h.device, h.since));
+        }
         self.account.name == other.account.name
             && self.account.agent == other.account.agent
             && self.account.aliases == other.account.aliases
@@ -174,22 +245,25 @@ impl RegistryVaultPayload {
             && self.credential == other.credential
     }
 
-    /// Whether the sealed credential is a **rotating** OAuth credential — it
-    /// carries a refresh token somewhere in its (possibly nested) shape: Claude
-    /// `claudeAiOauth.refreshToken`, Codex `tokens.refresh_token`, Gemini
-    /// `oauth_creds.json.refresh_token`.
+    /// Whether the sealed credential is a **rotating** OAuth credential: its
+    /// declared kind is executor-scoped, or it carries a refresh token
+    /// somewhere in its (possibly nested) shape (Claude
+    /// `claudeAiOauth.refreshToken`, Codex `tokens.refresh_token`) whose
+    /// provider rotates refresh tokens
+    /// ([`CredentialKind::refresh_token_rotates`]).
     ///
-    /// [`CredentialKind::classify`] only inspects top-level keys, so it reports
-    /// these nested shapes as static keys; this deeper check exists because
-    /// syncing a rotating credential to a second machine is hazardous: when one
-    /// copy refreshes, providers that enforce refresh-token reuse detection
-    /// invalidate the other. Callers use it to warn, and to keep the automatic
-    /// push reconcile from fanning such a credential out without an opt-in.
+    /// Syncing a rotating credential to a second machine is hazardous: when
+    /// one copy refreshes, providers that enforce refresh-token reuse
+    /// detection invalidate the other. Callers use this to warn, and to keep
+    /// the automatic push reconcile from fanning such a credential out
+    /// without an opt-in. A Google login (agy, Gemini CLI) keeps one refresh
+    /// token valid across refreshes, so it is not rotating here unless its
+    /// account was recorded with an executor-scoped kind.
     pub fn is_rotating(&self) -> bool {
         matches!(
             self.account.credential_kind,
             Some(CredentialKind::RotatingToken | CredentialKind::BrowserSession)
-        ) || has_refresh_token(&self.credential, 3)
+        ) || CredentialKind::refresh_token_rotates(&self.account.agent, &self.credential)
     }
 
     /// The registry [`Account`] a receiving device creates for this envelope.
@@ -210,20 +284,14 @@ impl RegistryVaultPayload {
             status: self.account.status.clone(),
             telemetry: HealthTelemetry::default(),
             credential_kind: self.account.credential_kind,
+            // Which server holds a login mailbox is this device's record of
+            // its own setup, not part of the synced credential.
+            login_mailbox_server: None,
+            // Custody is the receiving device's own state and is never synced
+            // (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
+            holder: None,
         }
     }
-}
-
-/// Whether `value` holds a non-empty `refresh_token`/`refreshToken` within
-/// `depth` levels of object nesting.
-fn has_refresh_token(value: &Value, depth: usize) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    let direct = ["refresh_token", "refreshToken"]
-        .iter()
-        .any(|key| obj.get(*key).and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false));
-    direct || (depth > 0 && obj.values().any(|child| has_refresh_token(child, depth - 1)))
 }
 
 /// The credential's own "last refreshed" moment, if it records one (Codex
@@ -259,7 +327,7 @@ fn intrinsic_expiry(credential: &Value) -> Option<DateTime<Utc>> {
 /// Parse an RFC 3339 string or an epoch number (seconds or milliseconds —
 /// anything above 10^12 is taken as milliseconds, which covers every date past
 /// 2001 in millis and every plausible date in seconds).
-fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
     match value {
         Value::String(s) => DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.with_timezone(&Utc)),
         Value::Number(n) => {
@@ -389,24 +457,68 @@ mod tests {
     #[test]
     fn rotating_detection_sees_nested_refresh_tokens() {
         let _log = TestLog::new("vault_payload_rotating");
-        let mut plain = account(AgentSoftware::Claude);
-        plain.credential_kind = None;
-        let rotating = |credential: Value| {
+        let rotating = |agent: AgentSoftware, credential: Value| {
+            let mut plain = account(agent);
+            plain.credential_kind = None;
             RegistryVaultPayload::from_account(&plain, credential, None).is_rotating()
         };
         assert!(rotating(
+            AgentSoftware::Claude,
             json!({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}})
         ));
         assert!(rotating(
+            AgentSoftware::Codex,
             json!({"tokens": {"access_token": "a", "refresh_token": "r"}})
         ));
+        // `grok login` keys its `auth.json` by `<issuer>::<client id>`, with
+        // the refresh token one level down.
         assert!(rotating(
-            json!({"oauth_creds.json": {"refresh_token": "r"}})
+            AgentSoftware::Grok,
+            json!({
+                "https://auth.x.ai::fixture-client": {
+                    "key": "a", "auth_mode": "oidc", "refresh_token": "r"
+                }
+            })
         ));
         assert!(!rotating(
+            AgentSoftware::Claude,
             json!({"CLAUDE_CODE_OAUTH_TOKEN": "t", "token_kind": "setup-token"})
         ));
-        assert!(!rotating(json!({"api_key": "k", "refresh_token": ""})));
+        assert!(!rotating(
+            AgentSoftware::Codex,
+            json!({"api_key": "k", "refresh_token": ""})
+        ));
+    }
+
+    /// Google refresh tokens do not rotate, so a Google login carrying one is
+    /// not rotating unless its account recorded an executor-scoped kind. The
+    /// same shape under a rotating provider is rotating.
+    #[test]
+    fn google_logins_are_not_rotating_unless_declared() {
+        let _log = TestLog::new("vault_payload_google_not_rotating");
+        let agy = json!({
+            "auth_method": "consumer",
+            "token": {"access_token": "a", "refresh_token": "r"}
+        });
+        let gemini = json!({"oauth_creds.json": {"access_token": "a", "refresh_token": "r"}});
+        let envelope = |agent: AgentSoftware, kind: Option<CredentialKind>, credential: &Value| {
+            let mut origin = account(agent);
+            origin.credential_kind = kind;
+            RegistryVaultPayload::from_account(&origin, credential.clone(), None)
+        };
+        assert!(!envelope(AgentSoftware::AntiGravity, None, &agy).is_rotating());
+        assert!(!envelope(AgentSoftware::Gemini, None, &gemini).is_rotating());
+        // An account imported before the provider table, recorded rotating.
+        assert!(
+            envelope(
+                AgentSoftware::AntiGravity,
+                Some(CredentialKind::RotatingToken),
+                &agy
+            )
+            .is_rotating()
+        );
+        // The same nested shape from a provider that rotates refresh tokens.
+        assert!(envelope(AgentSoftware::Codex, None, &gemini).is_rotating());
     }
 
     #[test]

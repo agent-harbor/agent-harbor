@@ -32,15 +32,13 @@ name: Durable-HA CI (OSS)
 
 on:
   workflow_dispatch:
-  # `agents` is where work lands before its periodic promotion PR to `dev`, so
-  # a pull request into it runs this workflow like one into `dev`. Not on
-  # pushes to `agents`: the `kvm` job below is not part of the always-on set
-  # ci.yml keeps on push (see its `push` trigger). Pinned by
+  # Not on `agents`, by push or by pull request: no CI runs there
+  # (metacraft-dev-guidelines policies/branching-policy.md, "`agents` Has No
+  # CI: Local Gates Only"). The promotion PR into `dev` runs it. Pinned by
   # tests/agents_branch_ci_contract.py.
   pull_request:
     branches:
       - dev
-      - agents
   merge_group:
 
 concurrency:
@@ -79,10 +77,13 @@ jobs:
       #
       # A bare checkout appeared to work only because these runners are
       # self-hosted and keep their work directory between jobs, so `platform/`
-      # was often left behind by an earlier job that did fetch it. That makes
-      # the failure depend on which runner picks the job up, which is why this
-      # gate has been intermittently red rather than reliably red. Same token
-      # app and scopes as ci.yml.
+      # was often left behind by an earlier job that did fetch it. That is why
+      # this gate has been intermittently red rather than reliably red. Note it
+      # is not *which* runner picks the job up: gpu-server-001-agent-harbor-001
+      # both passed this job (on agents-to-dev-2026-10-14) and failed it (on
+      # docs/zfs-namespace-delegation-research), so the variable is residue in
+      # the reused work directory, not the host. Same token app and scopes as
+      # ci.yml.
       - name: Generate token for internal submodules
         id: submodule-token
         uses: actions/create-github-app-token@v3

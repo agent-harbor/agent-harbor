@@ -27,13 +27,13 @@
 //! Unlike the sudo knob, `network.allow-dynamic-domains` is **security-critical
 //! and participates in the monotonic policy floor**
 //! (`specs/Configuration.md` §"Security-critical keys and the monotonic
-//! policy floor"), exactly like `extras.default`'s egress-carrying Extras
+//! policy floor"), exactly like `extensions.default`'s egress-carrying Extras
 //! (`crates/ah-config-types/src/extras.rs`). Granting a domain **widens egress**,
 //! so a lower-trust scope (repo/workspace) may *narrow* the permission (turn it
 //! off) but must **not** self-grant a broader dynamic-domain capability than the
 //! user/org floor allows. This crate only carries the raw declaration; the
 //! privilege classification and floor clamp run at resolution time in `ah-cli`
-//! (mirroring how `extras.default` is clamped there), because `ah-config-types`
+//! (mirroring how `extensions.default` is clamped there), because `ah-config-types`
 //! deliberately stays free of the resolution-time policy machinery.
 //!
 //! # Precedence

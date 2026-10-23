@@ -32,6 +32,7 @@
 //!    health-probe back-off". Each adapter that lands strengthens the
 //!    policy for its agent without touching the framework.
 
+use crate::account_limits::{AccountLimits, LimitSnapshotSource};
 use crate::rotation::RotationState;
 use crate::two_factor::{AutonomyLevel, AutonomyPolicy};
 use crate::types::{
@@ -40,12 +41,20 @@ use crate::types::{
 use chrono::{DateTime, Duration, Utc};
 
 /// Per-account runtime input to the policy. Pairs registry state with
-/// live daemon load. Telemetry already lives on [`Account`] (via
-/// `account.telemetry`); this struct exists to bundle the daemon-side
-/// data the registry doesn't track.
+/// live daemon load and the account's usage windows. Health telemetry
+/// (back-off, expiry, failures) lives on [`Account`] (via
+/// `account.telemetry`); this struct bundles what the registry doesn't
+/// track.
 #[derive(Debug, Clone)]
 pub struct AccountCandidate {
     pub account: Account,
+    /// The account's usage windows, from a [`LimitSnapshotSource`] (the
+    /// account limits store in production; `specs/Account-Limits-Dashboard.md`,
+    /// milestone AL9). `weekly` feeds `weekly_pressure`, `new_window_bonus`
+    /// and the M11 planner; `rolling_5h` feeds `five_hour_risk`. Empty when
+    /// nothing observed the account, which every component reads as "no
+    /// telemetry".
+    pub limits: AccountLimits,
     /// Number of AH-managed sessions currently using this account.
     /// Should be sourced from the daemon's live session registry; pass
     /// `0` when no daemon is reachable (a single launcher knows its own
@@ -60,19 +69,22 @@ pub struct AccountCandidate {
 /// absent from the map has no live session.
 pub type LiveSessionCounts = std::collections::HashMap<String, u32>;
 
-/// Pair each account with its live session count from `live`, producing the
-/// [`AccountCandidate`]s the policy scores. This is the one place launch-time
-/// selection turns registry accounts into candidates, so the rolling-cap risk
-/// term and the per-account concurrency cap see the real load instead of a
-/// hard-coded zero.
+/// Pair each account with its live session count from `live` and its usage
+/// windows from `limits`, producing the [`AccountCandidate`]s the policy
+/// scores. This is the one place launch-time selection turns registry
+/// accounts into candidates, so the rolling-cap risk term and the per-account
+/// concurrency cap see the real load instead of a hard-coded zero, and the
+/// window terms see the account limits store.
 pub fn candidates_with_live_counts(
     accounts: &[Account],
     live: &LiveSessionCounts,
+    limits: &dyn LimitSnapshotSource,
 ) -> Vec<AccountCandidate> {
     accounts
         .iter()
         .map(|account| AccountCandidate {
             account: account.clone(),
+            limits: limits.account_limits(account),
             concurrent_sessions: live.get(&account.name).copied().unwrap_or(0),
         })
         .collect()
@@ -86,12 +98,13 @@ pub fn candidates_with_live_counts(
 ///
 /// Only `permitted` account names are considered (the caller has already
 /// applied the session's persisted repository LLM policy); among them the
-/// scored policy decides with the live per-account load. Returns `None` when
-/// no permitted account is eligible.
+/// scored policy decides with the live per-account load and the usage windows
+/// of `limits`. Returns `None` when no permitted account is eligible.
 pub fn select_permitted_fallback(
     accounts: &[Account],
     permitted: &[String],
     live: &LiveSessionCounts,
+    limits: &dyn LimitSnapshotSource,
     rotation: &RotationState,
     agent: &AgentSoftware,
     now: DateTime<Utc>,
@@ -101,7 +114,7 @@ pub fn select_permitted_fallback(
         .filter(|account| permitted.iter().any(|name| name == &account.name))
         .cloned()
         .collect();
-    let candidates = candidates_with_live_counts(&eligible, live);
+    let candidates = candidates_with_live_counts(&eligible, live, limits);
     select_assignments(
         &candidates,
         1,
@@ -208,17 +221,18 @@ pub fn score_account(
 
     // -------- weekly_pressure --------
     // "How urgent is it to use this account before its window resets?"
-    // Requires both a known cap and a known reset time. Until a provider
-    // adapter populates these, the pressure term is silently 0 — which
-    // is the right neutral default for "we don't know".
-    score += weekly_pressure_score(&candidate.account.telemetry, weights, now);
+    // Requires the window's unused share (from counts, else its usage
+    // percentage; [`remaining_fraction`]) and a known reset time. Until a
+    // provider adapter populates these, the pressure term is silently 0 —
+    // which is the right neutral default for "we don't know".
+    score += weekly_pressure_score(candidate.limits.weekly.as_ref(), weights, now);
 
     // -------- new_window_bonus --------
     // "Was this account's window reset recently? Burning a fresh window
     // early is the highest-EV thing we can do for weekly depletion."
     // Approximated from `reset_at - <typical window length>` once an
     // adapter records the window length; today only zero-contribution.
-    score += new_window_bonus_score(&candidate.account.telemetry, weights, now);
+    score += new_window_bonus_score(candidate.limits.weekly.as_ref(), weights, now);
 
     // -------- five_hour_risk (rolling-cap risk) --------
     // Penalises low headroom × current concurrent load. Quadratic in
@@ -239,21 +253,20 @@ pub fn score_account(
     Some(score)
 }
 
+/// `weekly_pressure` of the account-wide weekly window `weekly`.
 fn weekly_pressure_score(
-    telemetry: &HealthTelemetry,
+    weekly: Option<&RateLimitInfo>,
     weights: &PolicyWeights,
     now: DateTime<Utc>,
 ) -> f64 {
-    let Some(rl) = telemetry.rate_limits.as_ref() else {
+    let Some(rl) = weekly else {
         return 0.0;
     };
-    // Need cap, remaining, and reset_at to compute pressure.
-    let (limit, remaining, reset_at) = match (rl.requests_limit, rl.requests_remaining, rl.reset_at)
-    {
-        (Some(l), Some(r), Some(reset)) if l > 0 => (l as f64, r as f64, reset),
-        _ => return 0.0,
+    // Need the unused share and reset_at to compute pressure.
+    let (Some(remaining_quota_fraction), Some(reset_at)) = (remaining_fraction(rl), rl.reset_at)
+    else {
+        return 0.0;
     };
-    let remaining_quota_fraction = (remaining / limit).clamp(0.0, 1.0);
     let total_window_secs = window_total_seconds(rl, reset_at).unwrap_or(0.0);
     if total_window_secs <= 0.0 {
         return 0.0;
@@ -268,12 +281,13 @@ fn weekly_pressure_score(
     log_pressure * weights.w_pressure
 }
 
+/// `new_window_bonus` of the account-wide weekly window `weekly`.
 fn new_window_bonus_score(
-    telemetry: &HealthTelemetry,
+    weekly: Option<&RateLimitInfo>,
     weights: &PolicyWeights,
     now: DateTime<Utc>,
 ) -> f64 {
-    let Some(rl) = telemetry.rate_limits.as_ref() else {
+    let Some(rl) = weekly else {
         return 0.0;
     };
     let Some(reset_at) = rl.reset_at else {
@@ -295,8 +309,9 @@ fn new_window_bonus_score(
     freshness * weights.w_fresh
 }
 
+/// `five_hour_risk` of the account-wide rolling 5-hour window.
 fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -> f64 {
-    let rl = match candidate.account.telemetry.rate_limits.as_ref() {
+    let rl = match candidate.limits.rolling_5h.as_ref() {
         Some(rl) => rl,
         None => {
             // No telemetry → the only risk signal we have is concurrent
@@ -305,16 +320,32 @@ fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -
             return (candidate.concurrent_sessions as f64) * weights.w_risk * 0.1;
         }
     };
-    let headroom_fraction = match (rl.requests_limit, rl.requests_remaining) {
-        (Some(limit), Some(remaining)) if limit > 0 => {
-            (remaining as f64 / limit as f64).clamp(0.0, 1.0)
-        }
-        _ => {
-            return (candidate.concurrent_sessions as f64) * weights.w_risk * 0.1;
-        }
+    let Some(headroom_fraction) = remaining_fraction(rl) else {
+        return (candidate.concurrent_sessions as f64) * weights.w_risk * 0.1;
     };
     let inv_headroom = 1.0 / headroom_fraction.max(EPS);
     inv_headroom * inv_headroom * (candidate.concurrent_sessions as f64 + 1.0) * weights.w_risk
+}
+
+/// The unused share of one window, in `[0, 1]`: the `remaining_quota_fraction`
+/// of `weekly_pressure` and the headroom of `five_hour_risk`
+/// (`specs/Credentials-Management.md` § Scored selection, "Window inputs").
+///
+/// A window that reports counts gives `remaining / limit`. A window that
+/// reports only a usage percentage (the Claude unified and Codex limit
+/// headers, the Claude usage page) gives `1 - usage_percent / 100`. Counts win
+/// when both are present, so a reading that carries counts scores exactly as
+/// it did before percentages were read. `None` when the window reports
+/// neither, which every component reads as "no telemetry".
+fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
+    match (rl.requests_limit, rl.requests_remaining) {
+        (Some(limit), Some(remaining)) if limit > 0 => {
+            Some((remaining as f64 / limit as f64).clamp(0.0, 1.0))
+        }
+        _ => rl
+            .usage_percent
+            .map(|percent| (1.0 - f64::from(percent) / 100.0).clamp(0.0, 1.0)),
+    }
 }
 
 fn failure_backoff_score(telemetry: &HealthTelemetry, weights: &PolicyWeights) -> f64 {
@@ -635,6 +666,39 @@ pub fn select_assignments_with_repo_policy(
     ))
 }
 
+/// [`select_assignments`] with caller-given preference tiers, index-aligned
+/// with `candidates` (lower is preferred): within the round-robin spread a
+/// lower tier beats any score, exactly as `preferred-accounts` tiers do in
+/// [`select_assignments_with_repo_policy`]. A missing entry is tier 0.
+///
+/// The remote LLM proxy host ranks a session's policy-preferred accounts
+/// first and its own configured default account next
+/// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Which account a session
+/// gets, step 4); the caller has already filtered the candidates by the
+/// session's policy.
+pub fn select_assignments_with_tiers(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    tiers: &[usize],
+) -> Vec<AccountAssignment> {
+    select_assignments_biased(
+        candidates,
+        slots_needed,
+        weights,
+        rotation,
+        agent,
+        now,
+        SelectionBias {
+            concentrate_target: None,
+            preference_tiers: Some(tiers),
+        },
+    )
+}
+
 // ============================================================================
 // M11 — Horizon-aware capacity planning (usage-limit resets)
 // ============================================================================
@@ -718,7 +782,9 @@ pub fn plan_reset_spend(
             if !supports_usage_reset(&candidate.account.agent) {
                 return None;
             }
-            let rl = candidate.account.telemetry.rate_limits.as_ref()?;
+            // A banked reset resets the weekly window, so that is the window
+            // that must be at its limit and whose natural reset is bought out.
+            let rl = candidate.limits.weekly.as_ref()?;
             if rl.available_resets == 0 {
                 return None;
             }
@@ -826,11 +892,12 @@ pub fn plan_concentrate_to_unlock(
     now: DateTime<Utc>,
 ) -> ConcentrateDecision {
     let name = input.target.account.name.clone();
+    // The weekly window is the one a banked reset resets (see
+    // [`plan_reset_spend`]).
     let remaining = input
         .target
-        .account
-        .telemetry
-        .rate_limits
+        .limits
+        .weekly
         .as_ref()
         .and_then(|rl| rl.requests_remaining)
         .unwrap_or(0) as f64;
@@ -873,7 +940,9 @@ pub fn plan_concentrate_to_unlock(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account_limits::InMemoryLimitSnapshots;
     use crate::types::{RateLimitInfo, VerifyResult};
+    use ah_account_limits::WindowKind;
 
     fn active_account(name: &str) -> Account {
         Account::new(name.to_string(), AgentSoftware::Claude)
@@ -882,8 +951,23 @@ mod tests {
     fn cand(name: &str, concurrent: u32) -> AccountCandidate {
         AccountCandidate {
             account: active_account(name),
+            limits: AccountLimits::default(),
             concurrent_sessions: concurrent,
         }
+    }
+
+    /// Seed `reading` as both the account-wide weekly and rolling 5-hour
+    /// window of `candidate`, through the in-memory [`LimitSnapshotSource`].
+    /// Before AL9 one merged `telemetry.rate_limits` snapshot fed every
+    /// window term, so seeding both windows with it keeps every pre-AL9
+    /// score exactly (`test_al9_rewritten_fixtures_keep_their_scores` pins
+    /// them).
+    fn seed_both_windows(candidate: &mut AccountCandidate, reading: RateLimitInfo) {
+        let (agent, name) = (candidate.account.agent, candidate.account.name.clone());
+        let source = InMemoryLimitSnapshots::new()
+            .with_window(agent, &name, WindowKind::Weekly, reading.clone())
+            .with_window(agent, &name, WindowKind::Rolling5h, reading);
+        candidate.limits = source.account_limits(&candidate.account);
     }
 
     fn now() -> DateTime<Utc> {
@@ -1128,27 +1212,33 @@ mod tests {
     fn rate_limit_remaining_drives_risk_term_when_available() {
         let weights = PolicyWeights::default();
         let mut a = cand("a", 1);
-        a.account.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_used: Some(10),
-            requests_limit: Some(100),
-            requests_remaining: Some(90),
-            reset_at: Some(now() + chrono::Duration::hours(5)),
-            window_seconds: None,
-            observed_at: now(),
-            usage_percent: Some(10),
-            ..Default::default()
-        });
+        seed_both_windows(
+            &mut a,
+            RateLimitInfo {
+                requests_used: Some(10),
+                requests_limit: Some(100),
+                requests_remaining: Some(90),
+                reset_at: Some(now() + chrono::Duration::hours(5)),
+                window_seconds: None,
+                observed_at: now(),
+                usage_percent: Some(10),
+                ..Default::default()
+            },
+        );
         let mut b = cand("b", 1);
-        b.account.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_used: Some(90),
-            requests_limit: Some(100),
-            requests_remaining: Some(10),
-            reset_at: Some(now() + chrono::Duration::hours(5)),
-            window_seconds: None,
-            observed_at: now(),
-            usage_percent: Some(90),
-            ..Default::default()
-        });
+        seed_both_windows(
+            &mut b,
+            RateLimitInfo {
+                requests_used: Some(90),
+                requests_limit: Some(100),
+                requests_remaining: Some(10),
+                reset_at: Some(now() + chrono::Duration::hours(5)),
+                window_seconds: None,
+                observed_at: now(),
+                usage_percent: Some(90),
+                ..Default::default()
+            },
+        );
         let sa = score_account(&a, &weights, now(), None, 0).unwrap();
         let sb = score_account(&b, &weights, now(), None, 1).unwrap();
         // b has 10% headroom, a has 90% → b's risk penalty must be much
@@ -1163,27 +1253,33 @@ mod tests {
     fn test_select_via_policy_consumes_window_pressure() {
         let weights = PolicyWeights::default();
         let mut urgent = cand("urgent-window", 0);
-        urgent.account.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_used: Some(10),
-            requests_limit: Some(100),
-            requests_remaining: Some(90),
-            reset_at: Some(now() + chrono::Duration::hours(6)),
-            window_seconds: Some(7 * 24 * 60 * 60),
-            observed_at: now(),
-            usage_percent: Some(10),
-            ..Default::default()
-        });
+        seed_both_windows(
+            &mut urgent,
+            RateLimitInfo {
+                requests_used: Some(10),
+                requests_limit: Some(100),
+                requests_remaining: Some(90),
+                reset_at: Some(now() + chrono::Duration::hours(6)),
+                window_seconds: Some(7 * 24 * 60 * 60),
+                observed_at: now(),
+                usage_percent: Some(10),
+                ..Default::default()
+            },
+        );
         let mut relaxed = cand("relaxed-window", 0);
-        relaxed.account.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_used: Some(10),
-            requests_limit: Some(100),
-            requests_remaining: Some(90),
-            reset_at: Some(now() + chrono::Duration::days(6)),
-            window_seconds: Some(7 * 24 * 60 * 60),
-            observed_at: now(),
-            usage_percent: Some(10),
-            ..Default::default()
-        });
+        seed_both_windows(
+            &mut relaxed,
+            RateLimitInfo {
+                requests_used: Some(10),
+                requests_limit: Some(100),
+                requests_remaining: Some(90),
+                reset_at: Some(now() + chrono::Duration::days(6)),
+                window_seconds: Some(7 * 24 * 60 * 60),
+                observed_at: now(),
+                usage_percent: Some(10),
+                ..Default::default()
+            },
+        );
 
         let urgent_score = score_account(&urgent, &weights, now(), None, 0).unwrap();
         let relaxed_score = score_account(&relaxed, &weights, now(), None, 1).unwrap();
@@ -1239,22 +1335,26 @@ mod tests {
         token_expiry: DateTime<Utc>,
         remaining: u64,
     ) -> AccountCandidate {
-        let mut account = Account::new(name.to_string(), AgentSoftware::Codex);
-        account.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_used: Some(100 - remaining),
-            requests_limit: Some(100),
-            requests_remaining: Some(remaining),
-            reset_at: Some(natural_reset),
-            window_seconds: Some(7 * 24 * 60 * 60),
-            observed_at: now(),
-            usage_percent: Some((100 - remaining) as u8),
-            available_resets: 1,
-            reset_expiries: vec![token_expiry],
-        });
-        AccountCandidate {
-            account,
+        let mut candidate = AccountCandidate {
+            account: Account::new(name.to_string(), AgentSoftware::Codex),
+            limits: AccountLimits::default(),
             concurrent_sessions: 0,
-        }
+        };
+        seed_both_windows(
+            &mut candidate,
+            RateLimitInfo {
+                requests_used: Some(100 - remaining),
+                requests_limit: Some(100),
+                requests_remaining: Some(remaining),
+                reset_at: Some(natural_reset),
+                window_seconds: Some(7 * 24 * 60 * 60),
+                observed_at: now(),
+                usage_percent: Some((100 - remaining) as u8),
+                available_resets: 1,
+                reset_expiries: vec![token_expiry],
+            },
+        );
+        candidate
     }
 
     #[test]
@@ -1534,5 +1634,363 @@ mod tests {
         assert!(error.to_string().starts_with("disjoint-repository-llm-policy"));
         // No candidates at all is not a refusal: there is nothing to refuse.
         assert_eq!(pick(&[], 1, &policy).expect("empty"), Vec::<String>::new());
+    }
+
+    // ----- AL9: per-window inputs from the account limits store -----
+
+    /// A reading of `remaining` out of 100, `window_seconds` long, resetting at
+    /// `reset_at`.
+    fn window_reading(
+        remaining: u64,
+        window_seconds: u32,
+        reset_at: DateTime<Utc>,
+    ) -> RateLimitInfo {
+        RateLimitInfo {
+            requests_used: Some(100 - remaining),
+            requests_limit: Some(100),
+            requests_remaining: Some(remaining),
+            reset_at: Some(reset_at),
+            window_seconds: Some(window_seconds),
+            observed_at: now(),
+            usage_percent: Some((100 - remaining) as u8),
+            ..Default::default()
+        }
+    }
+
+    /// `(five_hour_risk, weekly_pressure)` of `candidate`.
+    fn window_components(candidate: &AccountCandidate, weights: &PolicyWeights) -> (f64, f64) {
+        (
+            five_hour_risk_score(candidate, weights),
+            weekly_pressure_score(candidate.limits.weekly.as_ref(), weights, now()),
+        )
+    }
+
+    /// `weekly_pressure` reads only the weekly window and `five_hour_risk`
+    /// only the rolling 5-hour window, each seeded through the
+    /// [`LimitSnapshotSource`] the store backs in production. Falsified by
+    /// feeding both components the same window.
+    #[test]
+    fn test_score_account_reads_weekly_and_five_hour_windows_separately() {
+        let weights = PolicyWeights::default();
+        let account = active_account("work-a");
+        // 95 % of the 5-hour window used, resetting in 2 hours; 10 % of the
+        // weekly window used, resetting in 3 days.
+        let five_hour_95 = window_reading(5, 18_000, now() + Duration::hours(2));
+        let weekly_10 = window_reading(90, 604_800, now() + Duration::days(3));
+
+        let candidate_for = |source: &InMemoryLimitSnapshots| AccountCandidate {
+            account: account.clone(),
+            limits: source.account_limits(&account),
+            concurrent_sessions: 0,
+        };
+        let seeded = candidate_for(
+            &InMemoryLimitSnapshots::new()
+                .with_window(
+                    account.agent,
+                    "work-a",
+                    WindowKind::Rolling5h,
+                    five_hour_95.clone(),
+                )
+                .with_window(
+                    account.agent,
+                    "work-a",
+                    WindowKind::Weekly,
+                    weekly_10.clone(),
+                ),
+        );
+        assert_eq!(seeded.limits.rolling_5h.as_ref(), Some(&five_hour_95));
+        assert_eq!(seeded.limits.weekly.as_ref(), Some(&weekly_10));
+
+        let (risk, pressure) = window_components(&seeded, &weights);
+        // risk = (1 / 0.05)^2 * (0 + 1) * w_risk: the 5-hour headroom.
+        assert!((risk - 400.0 * weights.w_risk).abs() < 1e-6, "risk={risk}");
+        // pressure = log2(0.9 / (3 / 7)) * w_pressure: the weekly window.
+        let expected_pressure = (0.9_f64 / (3.0 / 7.0)).log2() * weights.w_pressure;
+        assert!(
+            (pressure - expected_pressure).abs() < 1e-6,
+            "pressure={pressure} expected={expected_pressure}"
+        );
+        assert!(risk > 100.0, "a nearly spent 5-hour window is a high risk");
+        assert!(
+            pressure > 0.0,
+            "a barely used weekly window is a mild positive pressure"
+        );
+
+        // Swap the two windows: the components swap with them.
+        let swapped = candidate_for(
+            &InMemoryLimitSnapshots::new()
+                .with_window(
+                    account.agent,
+                    "work-a",
+                    WindowKind::Rolling5h,
+                    weekly_10.clone(),
+                )
+                .with_window(
+                    account.agent,
+                    "work-a",
+                    WindowKind::Weekly,
+                    five_hour_95.clone(),
+                ),
+        );
+        let (swapped_risk, swapped_pressure) = window_components(&swapped, &weights);
+        // risk = (1 / 0.9)^2 * w_risk: now the 90 % headroom.
+        assert!(
+            (swapped_risk - weights.w_risk / 0.81).abs() < 1e-6,
+            "risk={swapped_risk}"
+        );
+        // pressure = clamp(log2(0.05 / 0.4), -2, 5) * w_pressure = -2 * w_pressure.
+        assert!(
+            (swapped_pressure + 2.0 * weights.w_pressure).abs() < 1e-6,
+            "pressure={swapped_pressure}"
+        );
+        assert!(swapped_risk < risk && swapped_pressure < pressure);
+
+        // A window of another kind or scope feeds neither component.
+        let elsewhere = candidate_for(
+            &InMemoryLimitSnapshots::new()
+                .with_window(
+                    account.agent,
+                    "work-a",
+                    WindowKind::Other,
+                    five_hour_95.clone(),
+                )
+                .with_window(account.agent, "other", WindowKind::Weekly, weekly_10),
+        );
+        assert_eq!(elsewhere.limits, AccountLimits::default());
+        assert_eq!(
+            score_account(&elsewhere, &weights, now(), None, 0),
+            score_account(&cand("work-a", 0), &weights, now(), None, 0)
+        );
+    }
+
+    /// The fixtures AL9 rewrote (from `telemetry.rate_limits` to per-window
+    /// values seeded through the in-memory [`LimitSnapshotSource`]) keep
+    /// every score and plan they had: the values below were computed by the
+    /// pre-AL9 code (`agents` @ `f8a120333a`) on the original fixtures.
+    #[test]
+    fn test_al9_rewritten_fixtures_keep_their_scores() {
+        let weights = PolicyWeights::default();
+        let score = |candidate: &AccountCandidate, index| {
+            score_account(candidate, &weights, now(), None, index).expect("eligible")
+        };
+
+        // rate_limit_remaining_drives_risk_term_when_available
+        let mut a = cand("a", 1);
+        seed_both_windows(
+            &mut a,
+            window_like(10, None, now() + chrono::Duration::hours(5)),
+        );
+        let mut b = cand("b", 1);
+        seed_both_windows(
+            &mut b,
+            window_like(90, None, now() + chrono::Duration::hours(5)),
+        );
+        assert_eq!(score(&a, 0), -7.407407407407408);
+        assert_eq!(score(&b, 1), -600.0);
+
+        // test_select_via_policy_consumes_window_pressure
+        let week = Some(7 * 24 * 60 * 60);
+        let mut urgent = cand("urgent-window", 0);
+        seed_both_windows(
+            &mut urgent,
+            window_like(10, week, now() + chrono::Duration::hours(6)),
+        );
+        let mut relaxed = cand("relaxed-window", 0);
+        seed_both_windows(
+            &mut relaxed,
+            window_like(10, week, now() + chrono::Duration::days(6)),
+        );
+        assert_eq!(score(&urgent, 0), 19.573055439359067);
+        assert_eq!(score(&relaxed, 1), -3.3517570642467143);
+
+        // test_concentrate_to_unlock_respects_guardrails
+        let token_expiry = now() + Duration::days(2);
+        let target = reset_candidate("target", now() + Duration::days(6), token_expiry, 5);
+        let healthy = reset_candidate("healthy", now() + Duration::days(6), token_expiry, 90);
+        assert_eq!(score(&target, 0), -1210.0);
+        assert_eq!(score(&healthy, 1), -3.3517570642467143);
+
+        // test_reset_spend_selects_furthest_from_natural_reset
+        let later = now() + Duration::days(10);
+        let plan = plan_reset_spend(
+            &[
+                reset_candidate("resets-tomorrow", now() + Duration::days(1), later, 0),
+                reset_candidate("resets-in-3d", now() + Duration::days(3), later, 0),
+                reset_candidate("resets-in-6d", now() + Duration::days(6), later, 0),
+            ],
+            now(),
+        )
+        .expect("plan");
+        assert_eq!(plan.account_name, "resets-in-6d");
+        assert_eq!(plan.natural_reset_at, now() + Duration::days(6));
+        assert_eq!(plan.token_expires_at, later);
+        assert_eq!(plan.priority, 0.09999999000000101);
+        let soon = plan_reset_spend(
+            &[reset_candidate(
+                "far-natural-soon-token",
+                now() + Duration::days(6),
+                now() + Duration::days(2),
+                0,
+            )],
+            now(),
+        )
+        .expect("plan");
+        assert_eq!(soon.priority, 0.499999750000125);
+    }
+
+    /// A window that reports only its usage percentage, as the Claude unified
+    /// and Codex limit headers do: no counts.
+    fn percent_only(
+        used_percent: u8,
+        window_seconds: u32,
+        reset_at: DateTime<Utc>,
+    ) -> RateLimitInfo {
+        RateLimitInfo {
+            reset_at: Some(reset_at),
+            window_seconds: Some(window_seconds),
+            observed_at: now(),
+            usage_percent: Some(used_percent),
+            ..Default::default()
+        }
+    }
+
+    /// A candidate of `name` whose only usage window is `reading`, of `kind`.
+    fn candidate_with_window(
+        name: &str,
+        kind: WindowKind,
+        reading: RateLimitInfo,
+    ) -> AccountCandidate {
+        let account = active_account(name);
+        let source = InMemoryLimitSnapshots::new().with_window(account.agent, name, kind, reading);
+        AccountCandidate {
+            limits: source.account_limits(&account),
+            account,
+            concurrent_sessions: 0,
+        }
+    }
+
+    /// A window that reports only a usage percentage feeds `five_hour_risk`
+    /// and `weekly_pressure` with `1 - usage_percent / 100` as its unused
+    /// share, so the percentage telemetry most providers send ranks accounts.
+    /// Falsified by reading only counts (both accounts would then score the
+    /// same and the input order would win).
+    #[test]
+    fn test_percent_only_windows_rank_accounts() {
+        let weights = PolicyWeights::default();
+        let rotation = RotationState::new();
+        let pick = |candidates: &[AccountCandidate]| {
+            select_assignments(
+                candidates,
+                1,
+                &weights,
+                &rotation,
+                &AgentSoftware::Claude,
+                now(),
+            )
+            .into_iter()
+            .map(|assignment| assignment.account_name)
+            .collect::<Vec<_>>()
+        };
+
+        // 5-hour window: 95 % used ranks below 10 % used, whatever the order.
+        let five_hour_reset = now() + Duration::hours(2);
+        let spent = candidate_with_window(
+            "spent-5h",
+            WindowKind::Rolling5h,
+            percent_only(95, 18_000, five_hour_reset),
+        );
+        let roomy = candidate_with_window(
+            "roomy-5h",
+            WindowKind::Rolling5h,
+            percent_only(10, 18_000, five_hour_reset),
+        );
+        // risk = (1 / headroom)^2 * (0 + 1) * w_risk.
+        assert!(
+            (five_hour_risk_score(&spent, &weights) - weights.w_risk / (0.05 * 0.05)).abs() < 1e-6
+        );
+        assert!(
+            (five_hour_risk_score(&roomy, &weights) - weights.w_risk / (0.9 * 0.9)).abs() < 1e-6
+        );
+        assert_eq!(pick(&[spent.clone(), roomy.clone()]), vec!["roomy-5h"]);
+        assert_eq!(pick(&[roomy, spent]), vec!["roomy-5h"]);
+
+        // Weekly window, same reset: the account with more of its week left
+        // unused carries more pressure to be used before the reset.
+        let weekly_reset = now() + Duration::days(3);
+        let unused = candidate_with_window(
+            "unused-week",
+            WindowKind::Weekly,
+            percent_only(20, 604_800, weekly_reset),
+        );
+        let used = candidate_with_window(
+            "used-week",
+            WindowKind::Weekly,
+            percent_only(90, 604_800, weekly_reset),
+        );
+        // pressure = clamp(log2(unused share / (3 / 7)), -2, 5) * w_pressure.
+        let pressure =
+            |share: f64| (share / (3.0 / 7.0)).log2().clamp(-2.0, 5.0) * weights.w_pressure;
+        let weekly = |candidate: &AccountCandidate| {
+            weekly_pressure_score(candidate.limits.weekly.as_ref(), &weights, now())
+        };
+        assert!(
+            (weekly(&unused) - pressure(0.8)).abs() < 1e-6,
+            "{}",
+            weekly(&unused)
+        );
+        assert!(
+            (weekly(&used) - pressure(0.1)).abs() < 1e-6,
+            "{}",
+            weekly(&used)
+        );
+        assert_eq!(pick(&[used.clone(), unused.clone()]), vec!["unused-week"]);
+        assert_eq!(pick(&[unused, used]), vec!["unused-week"]);
+
+        // Counts win over a percentage that disagrees with them, so a reading
+        // carrying counts scores as it did before percentages were read.
+        let counted = candidate_with_window(
+            "counted",
+            WindowKind::Rolling5h,
+            RateLimitInfo {
+                requests_limit: Some(100),
+                requests_remaining: Some(50),
+                ..percent_only(95, 18_000, five_hour_reset)
+            },
+        );
+        assert!((five_hour_risk_score(&counted, &weights) - weights.w_risk * 4.0).abs() < 1e-6);
+
+        // A window with neither counts nor a percentage stays neutral: only
+        // the light concurrency penalty of "no telemetry".
+        let blind = candidate_with_window(
+            "blind",
+            WindowKind::Rolling5h,
+            RateLimitInfo {
+                usage_percent: None,
+                ..percent_only(0, 18_000, five_hour_reset)
+            },
+        );
+        assert_eq!(five_hour_risk_score(&blind, &weights), 0.0);
+        assert_eq!(
+            score_account(&blind, &weights, now(), None, 0),
+            score_account(&cand("blind", 0), &weights, now(), None, 0)
+        );
+    }
+
+    /// The reading of the pre-AL9 fixtures: `used` of 100 used.
+    fn window_like(
+        used: u64,
+        window_seconds: Option<u32>,
+        reset_at: DateTime<Utc>,
+    ) -> RateLimitInfo {
+        RateLimitInfo {
+            requests_used: Some(used),
+            requests_limit: Some(100),
+            requests_remaining: Some(100 - used),
+            reset_at: Some(reset_at),
+            window_seconds,
+            observed_at: now(),
+            usage_percent: Some(used as u8),
+            ..Default::default()
+        }
     }
 }

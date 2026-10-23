@@ -1,0 +1,468 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The terminal of a taken-over background process: a live screen buffer
+//! (readable, for `pty-snapshot`) and the process's input (for `send-keys`).
+//!
+//! When the Anti-Halting Monitor takes a hung foreground command over
+//! (`auto_background`), the command keeps running on the I/O its relay's
+//! keeper gave it instead of the agent's (`specs/Agent-Anti-Halting.md` §
+//! "Interactive Process Background Management"; `ah-command-relay`), handed
+//! to the recorder:
+//!
+//! * a **pseudo-terminal** — the agent ran the command on a terminal: the
+//!   session owns its master ([`TerminalSession::new`]); what the process
+//!   writes drives a `vt100` emulator, and [`TerminalSession::send_keys`]
+//!   writes keystrokes to the master, whose line discipline turns Ctrl-C into
+//!   `SIGINT` and Enter's carriage return into a newline as a terminal does;
+//! * **pipes** (or socket pairs) — the agent gave pipes or a file: the session
+//!   owns the write end of the process's standard input and the read ends of
+//!   its outputs ([`TerminalSession::from_pipes`]). The outputs drive the
+//!   same emulator (each newline read as a terminal's output processing
+//!   would write it, so the screen shows lines, not a staircase), and since
+//!   no line discipline sits between a pipe and the process,
+//!   [`TerminalSession::send_keys`] does what a terminal's would: Enter writes
+//!   a newline, Ctrl-C and Ctrl-Z send `SIGINT` and `SIGTSTP` to the process's
+//!   group, Ctrl-D closes its input.
+//!
+//! This module is Unix-only: the descriptors are Unix file descriptors, and
+//! the `vt100` screen they drive has no Windows ConPTY equivalent here yet.
+
+#![cfg(unix)]
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use tracing::{debug, warn};
+
+use crate::keys::{KeySegment, KeySequence, SpecialKey};
+use crate::snapshot::PtySnapshot;
+
+/// Default emulated terminal size when the caller does not know the real one.
+pub const DEFAULT_COLS: u16 = 80;
+/// Default emulated terminal rows.
+pub const DEFAULT_ROWS: u16 = 24;
+
+/// The emulated screen state behind a [`TerminalSession`], driven by the
+/// process's output.
+struct ScreenState {
+    parser: vt100::Parser,
+}
+
+/// Where a [`TerminalSession`]'s input goes.
+enum Input {
+    /// A pseudo-terminal master.
+    Terminal(OwnedFd),
+    /// The write end of the process's standard input (`None` once closed, or
+    /// when the process's input was not relayed), and its process group.
+    Pipes {
+        stdin: Mutex<Option<OwnedFd>>,
+        process_group: libc::pid_t,
+    },
+}
+
+/// A live view of a taken-over process's terminal (or outputs), plus the write
+/// side for injecting input.
+///
+/// Cloning is not provided: the session owns the descriptors and the reader
+/// threads, all torn down on [`Drop`].
+pub struct TerminalSession {
+    /// The process's input.
+    input: Input,
+    /// The emulated screen, updated by the reader threads.
+    screen: Arc<Mutex<ScreenState>>,
+    /// Total bytes the process has written since takeover.
+    total_bytes: Arc<AtomicU64>,
+    /// Set on drop so the reader threads stop.
+    stop: Arc<AtomicBool>,
+    /// The reader thread handles, joined on drop.
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for TerminalSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("TerminalSession");
+        match &self.input {
+            Input::Terminal(master) => debug.field("master_fd", &master.as_raw_fd()),
+            Input::Pipes { process_group, .. } => debug.field("process_group", process_group),
+        };
+        debug.finish_non_exhaustive()
+    }
+}
+
+impl TerminalSession {
+    /// Take ownership of a PTY `master` and start emulating a `cols`×`rows`
+    /// screen from the bytes the process writes to it.
+    ///
+    /// `prior_output` is what the process printed **before** the session took
+    /// its terminal over (the bytes its relay already passed to the agent):
+    /// the screen starts where the agent's view of it ended, so a snapshot
+    /// shows the prompt the process is waiting at rather than a blank screen.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error if the master cannot be duplicated for the reader.
+    pub fn new(master: OwnedFd, cols: u16, rows: u16, prior_output: &[u8]) -> io::Result<Self> {
+        // The reader reads from its own duplicate of the master so that
+        // dropping the session (which closes `master`) never races a read in
+        // progress on the same descriptor.
+        let reader_fd = master.try_clone()?;
+        Self::start(
+            Input::Terminal(master),
+            vec![(reader_fd, false)],
+            cols,
+            rows,
+            prior_output,
+            false,
+        )
+    }
+
+    /// Take ownership of a pipe-backed process's I/O: `stdin`, the write end
+    /// of its standard input (when it has one the session can write), and
+    /// `outputs`, the read ends of its standard output and error; Ctrl-C and
+    /// the other signal keys go to `process_group`. The outputs drive a
+    /// `cols`×`rows` screen, which starts with `prior_output` (what the
+    /// process printed before the takeover) on it, as [`Self::new`] describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error if a reader thread cannot be started.
+    pub fn from_pipes(
+        stdin: Option<OwnedFd>,
+        outputs: Vec<OwnedFd>,
+        process_group: u32,
+        cols: u16,
+        rows: u16,
+        prior_output: &[u8],
+    ) -> io::Result<Self> {
+        Self::start(
+            Input::Pipes {
+                stdin: Mutex::new(stdin),
+                process_group: process_group as libc::pid_t,
+            },
+            outputs.into_iter().map(|output| (output, true)).collect(),
+            cols,
+            rows,
+            prior_output,
+            true,
+        )
+    }
+
+    /// Start a reader per `(descriptor, translate_newlines)`, with
+    /// `prior_output` already on the screen (fed before any reader runs, so
+    /// nothing the process writes can arrive ahead of it).
+    fn start(
+        input: Input,
+        sources: Vec<(OwnedFd, bool)>,
+        cols: u16,
+        rows: u16,
+        prior_output: &[u8],
+        translate_prior: bool,
+    ) -> io::Result<Self> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        let mut previous = 0u8;
+        feed(&mut parser, prior_output, translate_prior, &mut previous);
+        let screen = Arc::new(Mutex::new(ScreenState { parser }));
+        let total_bytes = Arc::new(AtomicU64::new(prior_output.len() as u64));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut session = Self {
+            input,
+            screen,
+            total_bytes,
+            stop,
+            readers: Vec::new(),
+        };
+        for (fd, translate) in sources {
+            let screen = Arc::clone(&session.screen);
+            let total_bytes = Arc::clone(&session.total_bytes);
+            let stop = Arc::clone(&session.stop);
+            let reader = std::thread::Builder::new()
+                .name("ah-bg-pty-reader".to_string())
+                .spawn(move || read_into_screen(fd, translate, &screen, &total_bytes, &stop))
+                .map_err(io::Error::other)?;
+            session.readers.push(reader);
+        }
+        Ok(session)
+    }
+
+    /// The raw PTY master fd, for the low-level [`crate::keys`] helpers;
+    /// `None` for a pipe-backed process.
+    #[must_use]
+    pub fn master_fd(&self) -> Option<RawFd> {
+        match &self.input {
+            Input::Terminal(master) => Some(master.as_raw_fd()),
+            Input::Pipes { .. } => None,
+        }
+    }
+
+    /// Whether the process runs on a pseudo-terminal (rather than pipes).
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.input, Input::Terminal(_))
+    }
+
+    /// Write `bytes` to the process's input: its terminal's master, or its
+    /// standard input.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error if the write fails (for example, the process has
+    /// exited and the slave side is gone), or `BrokenPipe` when a pipe-backed
+    /// process's input is closed.
+    pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        match &self.input {
+            Input::Terminal(master) => write_all(master.as_raw_fd(), bytes),
+            Input::Pipes { stdin, .. } => {
+                let stdin = stdin.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match stdin.as_ref() {
+                    Some(fd) => write_all(fd.as_raw_fd(), bytes),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "the process's standard input is closed",
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Type `keys`: on a terminal, their bytes (its line discipline does the
+    /// rest); on pipes, what a terminal would have done with them (see the
+    /// module documentation).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`], or the error of signalling the process group.
+    pub fn send_keys(&self, keys: &KeySequence) -> io::Result<()> {
+        let Input::Pipes {
+            stdin,
+            process_group,
+        } = &self.input
+        else {
+            return self.send(&keys.to_bytes());
+        };
+        for segment in keys.segments() {
+            match segment {
+                KeySegment::Text(text) => self.send(text.as_bytes())?,
+                KeySegment::Special(SpecialKey::Enter) => self.send(b"\n")?,
+                KeySegment::Special(SpecialKey::Tab) => self.send(b"\t")?,
+                KeySegment::Special(SpecialKey::Escape) => self.send(b"\x1b")?,
+                KeySegment::Special(SpecialKey::CtrlC) => {
+                    signal_group(*process_group, libc::SIGINT)?
+                }
+                KeySegment::Special(SpecialKey::CtrlZ) => {
+                    signal_group(*process_group, libc::SIGTSTP)?;
+                }
+                KeySegment::Special(SpecialKey::CtrlD) => {
+                    // End of input: the process reads end-of-file.
+                    stdin.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A snapshot of the current terminal screen, at most `max_lines` trailing
+    /// non-empty lines.
+    #[must_use]
+    pub fn snapshot(&self, max_lines: usize) -> PtySnapshot {
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        let state = match self.screen.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        PtySnapshot::new(screen_lines(&state.parser, max_lines), total)
+    }
+}
+
+/// The last at most `max_lines` non-empty lines of `bytes` as a `cols`-wide
+/// terminal would show them (`translate_newlines`: the bytes are a pipe's,
+/// whose newlines a terminal's output processing would have written as
+/// carriage return + newline). What the `[AH-ANTI-HALT]` block quotes as the
+/// command's last output.
+#[must_use]
+pub fn rendered_lines(
+    bytes: &[u8],
+    translate_newlines: bool,
+    cols: u16,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut parser = vt100::Parser::new(DEFAULT_ROWS.max(max_lines as u16), cols.max(1), 0);
+    let mut previous = 0u8;
+    feed(&mut parser, bytes, translate_newlines, &mut previous);
+    screen_lines(&parser, max_lines)
+}
+
+/// The screen's trailing non-empty lines, at most `max_lines`.
+fn screen_lines(parser: &vt100::Parser, max_lines: usize) -> Vec<String> {
+    let contents = parser.screen().contents();
+    let mut lines: Vec<String> = contents.lines().map(str::to_string).collect();
+    // Trim trailing blank lines so a snapshot of a mostly-empty screen is
+    // the content, not a wall of padding.
+    while lines.last().is_some_and(|line| line.trim_end().is_empty()) {
+        lines.pop();
+    }
+    if lines.len() > max_lines {
+        lines.drain(0..lines.len() - max_lines);
+    }
+    lines
+}
+
+/// Feed `data` to `parser`, writing each bare newline as carriage return +
+/// newline when `translate_newlines` (`previous`: the last byte fed, so a
+/// `\r\n` split across reads is not doubled).
+fn feed(parser: &mut vt100::Parser, data: &[u8], translate_newlines: bool, previous: &mut u8) {
+    if !translate_newlines {
+        parser.process(data);
+        return;
+    }
+    let mut translated = Vec::with_capacity(data.len() + data.len() / 16);
+    for &byte in data {
+        if byte == b'\n' && *previous != b'\r' {
+            translated.push(b'\r');
+        }
+        translated.push(byte);
+        *previous = byte;
+    }
+    parser.process(&translated);
+}
+
+/// Write all of `bytes` to `fd`.
+fn write_all(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        // SAFETY: `fd` is a live descriptor owned by the caller for the
+        // duration of the borrow; write(2) with a valid buffer and length.
+        let n = unsafe {
+            libc::write(
+                fd,
+                bytes[written..].as_ptr().cast::<libc::c_void>(),
+                bytes.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "the process's input accepted no bytes",
+            ));
+        }
+        written += n as usize;
+    }
+    Ok(())
+}
+
+/// Send `signal` to the process group `group` (what a terminal's line
+/// discipline does for its signal keys).
+fn signal_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: kill(2) on a process group.
+    if unsafe { libc::kill(-group, signal) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for reader in self.readers.drain(..) {
+            // The readers poll with a short timeout and check `stop`, so this
+            // joins within one poll interval.
+            if reader.join().is_err() {
+                warn!(
+                    component = "ah-background-proc",
+                    operation = "terminal_session_drop",
+                    "a terminal reader thread panicked"
+                );
+            }
+        }
+    }
+}
+
+/// Reader-thread body: poll a terminal master or an output pipe and feed
+/// readable bytes into the screen emulator until the process closes it or the
+/// session is dropped.
+fn read_into_screen(
+    fd: OwnedFd,
+    translate_newlines: bool,
+    screen: &Arc<Mutex<ScreenState>>,
+    total_bytes: &Arc<AtomicU64>,
+    stop: &Arc<AtomicBool>,
+) {
+    let raw = fd.as_raw_fd();
+    let mut buf = [0u8; 8192];
+    let mut previous = 0u8;
+    while !stop.load(Ordering::Relaxed) {
+        let mut pollfd = libc::pollfd {
+            fd: raw,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: a single valid pollfd with a 100 ms timeout.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 100) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            debug!(
+                component = "ah-background-proc",
+                operation = "pty_reader",
+                "poll on the PTY master failed: {err}"
+            );
+            return;
+        }
+        if ready == 0 {
+            continue; // timeout: re-check the stop flag
+        }
+        if pollfd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+            // POLLERR / POLLNVAL without readable data: the master is unusable
+            // and poll(2) would keep returning at once, so stop instead of
+            // spinning until the session is dropped.
+            if pollfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                debug!(
+                    component = "ah-background-proc",
+                    operation = "pty_reader",
+                    revents = pollfd.revents,
+                    "the PTY master reported an error; stopping the reader"
+                );
+                return;
+            }
+            continue;
+        }
+        // SAFETY: `raw` is a live fd for the lifetime of `fd`; read into a
+        // stack buffer of known length.
+        let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            // A descriptor handed over in non-blocking mode (the relay's
+            // keeper made its ends non-blocking) may report readiness it no
+            // longer has.
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            // EIO is the normal "slave side closed" result on a PTY master.
+            return;
+        }
+        if n == 0 {
+            return; // EOF: the process closed its end
+        }
+        let data = &buf[..n as usize];
+        total_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        let mut state = screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        feed(&mut state.parser, data, translate_newlines, &mut previous);
+    }
+}

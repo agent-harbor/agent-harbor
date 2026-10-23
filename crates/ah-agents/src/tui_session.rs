@@ -23,7 +23,9 @@
 //!
 //! # async fn example() -> anyhow::Result<()> {
 //! let config = TuiSessionConfig::builder()
-//!     .agent_command(AcpLaunchCommand::from_command_string("opencode")?)
+//!     .agent_command(
+//!         AcpLaunchCommand::from_command_string("opencode").map_err(anyhow::Error::msg)?,
+//!     )
 //!     .workspace_dir(PathBuf::from("/tmp/workspace"))
 //!     .initial_prompt("Fix the bug in main.rs")
 //!     .build();

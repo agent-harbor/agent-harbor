@@ -15,7 +15,7 @@
 //! (`Local-Sandboxing-on-Windows.md` § 1.2). Until 2026-10-06 they did not,
 //! and every workspace name below a missing directory was reported as a
 //! missing name
-//! (`issues/2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found.md`).
+//! (issue `2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found`, fixed in `9d939c3f7f`).
 //!
 //! The rule is judged in the session's own view: a directory the session
 //! removed is missing even though the host still has it, one it made is

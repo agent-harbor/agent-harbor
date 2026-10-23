@@ -54,7 +54,7 @@ impl PartKey {
 /// # Why the requests are held as a digest
 ///
 /// This type is what an *installed* Extra is reconstructed from, and the
-/// installed record lives in the machine owner's own `extras` fragment. Copying
+/// installed record lives in the machine owner's own `extensions` fragment. Copying
 /// the publisher's full request envelope there would write the publisher's
 /// **optional** requests — including ones the owner deliberately withheld — into
 /// the owner's approval document, where a later reader could mistake a request

@@ -165,14 +165,31 @@ def main(just: str) -> None:
         for failure in ("failure", "cancelled", "skipped")
         for j in range(len(needs))
     ]
-    for results in outcomes:
-        script = aggregate_step["run"]
-        for need, value in zip(needs, results):
-            script = script.replace(f"${{{{ needs.{need}.result }}}}", value)
-        require("${{" not in script, "aggregate reads a dependency this contract does not simulate")
-        result = run_shell(script)
-        require((result.returncode == 0) == all(v == "success" for v in results), f"aggregate masked {'/'.join(results)}")
-    print(f"parsed workflow and Just coverage checks passed; real Unix matrix and {len(outcomes)} aggregate outcomes verified")
+    # Every leg must actually have run and passed, on every event ci.yml runs
+    # on (no CI runs on pushes to `agents`; tests/agents_branch_ci_contract.py).
+    # `github.event_name` is still substituted, so an aggregate that starts to
+    # branch on the event is judged on what it decides, not rejected for
+    # mentioning it.
+    def aggregate_passes(by_need: dict[str, str], _event: str) -> bool:
+        return all(value == "success" for value in by_need.values())
+
+    events = ("pull_request", "merge_group", "workflow_dispatch")
+    checked = 0
+    for event in events:
+        for results in outcomes:
+            script = aggregate_step["run"]
+            for need, value in zip(needs, results):
+                script = script.replace(f"${{{{ needs.{need}.result }}}}", value)
+            script = script.replace("${{ github.event_name }}", event)
+            require("${{" not in script, "aggregate reads a dependency this contract does not simulate")
+            result = run_shell(script)
+            expected = aggregate_passes(dict(zip(needs, results)), event)
+            require(
+                (result.returncode == 0) == expected,
+                f"aggregate on {event} got {'/'.join(results)} wrong",
+            )
+            checked += 1
+    print(f"parsed workflow and Just coverage checks passed; real Unix matrix and {checked} aggregate outcomes verified")
 
 
 if __name__ == "__main__":

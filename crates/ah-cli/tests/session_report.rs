@@ -873,7 +873,7 @@ async fn session_row(store: &NotificationStore, session_id: &str) -> Option<(Str
 /// A detached three-reviewer run passed its one-hour soft threshold and
 /// published no `session.slow` at all, while its own session row existed and
 /// read `running` the whole time
-/// (`issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`).
+/// (issue `2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself`, fixed in `d5bb1517ba`).
 /// `ProgressChannel::attach` resolved its recipient from `AH_SESSION_ID` and
 /// nothing else, the launching shell had exported none, and the producer
 /// therefore never attached — silently, in exactly the case the channel exists

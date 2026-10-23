@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! EX16 verification: the removal → disabled state machine, expressed ENTIRELY as
-//! `extras` fragment keys (no side table).
+//! `extensions` fragment keys (no side table).
 //!
 //! Drives the shared read-modify-write helpers
 //! (`ah_extensions::apply_removed_disabled` / `clear_disabled` / `clear_all`) the REST
@@ -23,7 +23,7 @@ use config_core::{Scope, load_all_with_injected};
 use serde_json::Value as J;
 use tempfile::TempDir;
 
-/// The org's `extras` fragment as an org/team enabled it (the enablement row the
+/// The org's `extensions` fragment as an org/team enabled it (the enablement row the
 /// removal fail-safe protects).
 fn enabled_org_fragment(name: &str) -> (J, Vec<String>) {
     let mut frag = ExtrasFragment::new();
@@ -32,7 +32,7 @@ fn enabled_org_fragment(name: &str) -> (J, Vec<String>) {
 }
 
 /// A [`Paths`] pointing only at non-existent files, so the merge draws from the
-/// injected database `extras` fragment layers alone.
+/// injected database `extensions` fragment layers alone.
 fn empty_paths(dir: &TempDir) -> Paths {
     Paths {
         system: dir.path().join("system.toml"),
@@ -66,14 +66,14 @@ fn verify_removal_pins_disabled_key_with_remediation() {
     );
 
     // The enabling key is RETAINED (the pinned disabled marker shadows it).
-    assert_eq!(document["extras"][NAME]["enabled"], J::Bool(true));
-    assert_eq!(document["extras"][NAME]["disabled"], J::Bool(true));
+    assert_eq!(document["extensions"][NAME]["enabled"], J::Bool(true));
+    assert_eq!(document["extensions"][NAME]["disabled"], J::Bool(true));
     assert_eq!(
-        document["extras"][NAME]["disabled-reason"],
+        document["extensions"][NAME]["disabled-reason"],
         "removed from the offered catalog"
     );
     assert_eq!(
-        document["extras"][NAME]["remediation-file"],
+        document["extensions"][NAME]["remediation-file"],
         format!("ah-db://acme|team-a/{NAME}")
     );
     // `disabled` is pinned; the enabling key is NOT pinned.
@@ -121,21 +121,21 @@ fn verify_removal_pins_disabled_key_with_remediation() {
 
     let resolved = load_all_with_injected(&paths, None, &[org_layer, repo_layer]).unwrap();
     // The org pin held during the merge: `disabled` stays `true`.
-    assert_eq!(resolved.json["extras"][NAME]["disabled"], J::Bool(true));
+    assert_eq!(resolved.json["extensions"][NAME]["disabled"], J::Bool(true));
     // And the Extra is therefore absent from the effective enabled set.
     assert!(!effective_enabled_set(&resolved.json).contains(NAME));
 
     // ── Re-add clears the disabled keys (enabling key resumes governing) ────
     let (mut document, mut enforced) = (document, enforced);
     clear_disabled(&mut document, &mut enforced, NAME);
-    assert!(document["extras"][NAME].get("disabled").is_none());
-    assert!(document["extras"][NAME].get("disabled-reason").is_none());
-    assert!(document["extras"][NAME].get("remediation").is_none());
-    assert!(document["extras"][NAME].get("remediation-file").is_none());
-    assert!(document["extras"][NAME].get("disabled-md").is_none());
+    assert!(document["extensions"][NAME].get("disabled").is_none());
+    assert!(document["extensions"][NAME].get("disabled-reason").is_none());
+    assert!(document["extensions"][NAME].get("remediation").is_none());
+    assert!(document["extensions"][NAME].get("remediation-file").is_none());
+    assert!(document["extensions"][NAME].get("disabled-md").is_none());
     assert!(!enforced.contains(&disabled_key(NAME)));
     // The enabling key is retained → the Extra is enabled again.
-    assert_eq!(document["extras"][NAME]["enabled"], J::Bool(true));
+    assert_eq!(document["extensions"][NAME]["enabled"], J::Bool(true));
     assert!(effective_enabled_set(&document).contains(NAME));
 
     // ── Explicit removal clears BOTH the disabled keys and the enabling key ──
@@ -150,8 +150,8 @@ fn verify_removal_pins_disabled_key_with_remediation() {
         },
     );
     clear_all(&mut document, &mut enforced, NAME);
-    assert!(document["extras"][NAME].get("disabled").is_none());
-    assert!(document["extras"][NAME].get("enabled").is_none());
+    assert!(document["extensions"][NAME].get("disabled").is_none());
+    assert!(document["extensions"][NAME].get("enabled").is_none());
     assert!(!has_enabled_key(&document, NAME));
     assert!(!enforced.contains(&disabled_key(NAME)));
     assert!(!enforced.contains(&enabled_key(NAME)));

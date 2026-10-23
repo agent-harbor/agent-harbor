@@ -13,6 +13,23 @@
 //!
 //! Each test writes its stdout to a unique log file per AGENTS testing guidelines.
 //! On success: minimal output. On failure: path and size of the relevant log.
+//!
+//! The AntiGravity (`agy`) import tests pin the binary's home lookups to a
+//! temp directory (`HOME` and `_AH_TEST_HOME`, the existing test override of
+//! the real-home resolver). Every one of them except the keyring test also
+//! sets `AH_DISABLE_KEYCHAIN_FALLBACK` and clears `DBUS_SESSION_BUS_ADDRESS`,
+//! so no test reads the host's keyring. The keyring test points
+//! `DBUS_SESSION_BUS_ADDRESS` at a private bus that hosts a fake Secret Service
+//! (`common/fake_secret_service.rs`, which explains why that fake is needed).
+//!
+//! The `add` tests on a vault-enrolled device create a real vault and run the
+//! real `ah` binary. The `grok login` one replaces only the agent's login with
+//! a fake `grok` script (`common/fake_grok_login.rs`, selected with
+//! `AH_GROK_BINARY`): the real login is an interactive browser OAuth flow
+//! against xAI that a test cannot complete. Classification, the registry, the
+//! seal and the warning are the real code.
+//!
+//! Every token in these tests is an obviously fake fixture string.
 
 use ah_credentials::{
     config::CredentialsConfig,
@@ -222,6 +239,392 @@ fn test_credentials_add_grok_imports_auth_json() -> Result<(), Box<dyn std::erro
     })?;
 
     Ok(())
+}
+
+// =============================================================================
+// `add` on a vault-enrolled device: rotating logins are recorded and warned
+// =============================================================================
+
+#[cfg(unix)]
+#[path = "common/fake_grok_login.rs"]
+mod fake_grok_login;
+
+/// The fixture vault passphrase for the `add` tests.
+const ADD_VAULT_PASSPHRASE: &str = "add-test-vault-passphrase";
+
+/// The phrase `rotating_credential_warning` always contains.
+const ROTATING_WARNING: &str = "is a rotating OAuth credential";
+
+/// `ah` isolated in `home`: the registry and vault under it, the OS keyring
+/// disabled, no inherited xAI key, and the vault unlocked by passphrase.
+fn add_cmd(home: &std::path::Path) -> Command {
+    let mut cmd = ah_bin();
+    cmd.env("AH_HOME", home)
+        .env("HOME", home)
+        .env("_AH_TEST_HOME", home)
+        .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
+        .env("AH_VAULT_PASSPHRASE", ADD_VAULT_PASSPHRASE)
+        .env("AGENT_BROWSER_PROFILES_DIR", home.join("browser-profiles"))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GROK_CODE_XAI_API_KEY")
+        .env_remove("AH_GROK_BINARY")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL");
+    cmd
+}
+
+/// Create the vault in `home`, so `add` seals what it stores.
+fn init_vault(home: &std::path::Path) {
+    let (output, log) = run_logged(
+        "credentials_add_init_vault",
+        add_cmd(home).args(["credentials", "init", "--device-name", "add-test-device"]),
+    );
+    let _failure_log = FailureLog(log);
+    assert!(output.status.success(), "credentials init must succeed");
+}
+
+/// Run `ah credentials --json add grok <name>` and return the parsed report,
+/// its stderr and the stored account.
+fn add_grok(
+    home: &TempDir,
+    test: &str,
+    name: &str,
+    cmd: &mut Command,
+) -> (serde_json::Value, String, Account, PathBuf) {
+    let (output, log) = run_logged(
+        test,
+        cmd.args(["credentials", "--json", "add", "grok", name]),
+    );
+    let failure_log = FailureLog(log.clone());
+    assert!(output.status.success(), "add must succeed");
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("add --json output is one JSON document");
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let cfg = config_for(home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let account = rt.block_on(async {
+        load_registry(&cfg)
+            .await
+            .expect("load registry")
+            .find_account_by_name_and_agent(name, &AgentSoftware::Grok)
+            .cloned()
+            .expect("added Grok account should be registered")
+    });
+    drop(failure_log);
+    (report, stderr, account, log)
+}
+
+/// `ah credentials add grok` runs `grok login` and stores its OAuth login,
+/// which carries a refresh token. On a vault-enrolled device `add` seals it,
+/// which is the specified opt-in into sync, so it must record the account as
+/// `rotating-token` and print the concurrent-use warning
+/// (`specs/Credential-Minting-and-Sync.md` §"Sync Policy by Credential Tier").
+#[cfg(unix)]
+#[test]
+fn test_credentials_add_grok_login_records_rotating_kind_and_warns() {
+    let home = TempDir::new().expect("tempdir");
+    init_vault(home.path());
+    let fake_grok = fake_grok_login::write_fake_grok_login(&home.path().join("fake-bin"));
+
+    let mut cmd = add_cmd(home.path());
+    cmd.env(fake_grok_login::GROK_BINARY_ENV, &fake_grok);
+    let (report, stderr, account, log) = add_grok(
+        &home,
+        "credentials_add_grok_login_rotating",
+        "grok-login",
+        &mut cmd,
+    );
+    let _failure_log = FailureLog(log);
+
+    assert_eq!(report["action"], "added");
+    assert_eq!(report["credential_kind"], "rotating-token");
+    assert_eq!(
+        report["vault_object"],
+        ah_vault::object_id("grok-login", "grok").as_str(),
+        "add seals the login on a vault-enrolled device"
+    );
+    assert!(
+        stderr.contains(&format!("grok-login/grok {ROTATING_WARNING}")),
+        "a sealed rotating add must print rotating_credential_warning"
+    );
+    assert_eq!(
+        account.credential_kind,
+        Some(ah_credentials::CredentialKind::RotatingToken)
+    );
+
+    let cfg = config_for(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let stored = rt
+        .block_on(read_account_credentials(&cfg, &account, None))
+        .expect("read stored");
+    assert_eq!(
+        stored["https://auth.x.ai::fixture-client"]["refresh_token"],
+        "fixture-grok-refresh"
+    );
+}
+
+/// An xAI API key added with `ah credentials add grok` is not rotating: it is
+/// sealed as before, keeps an unrecorded `credential_kind` (as `import` leaves
+/// it), and prints no rotating warning.
+#[test]
+fn test_credentials_add_grok_api_key_keeps_kind_unset_and_does_not_warn() {
+    let home = TempDir::new().expect("tempdir");
+    init_vault(home.path());
+
+    let mut cmd = add_cmd(home.path());
+    cmd.env("XAI_API_KEY", "xai-fixture-not-a-real-key");
+    let (report, stderr, account, log) = add_grok(
+        &home,
+        "credentials_add_grok_api_key",
+        "metered-xai",
+        &mut cmd,
+    );
+    let _failure_log = FailureLog(log);
+
+    assert_eq!(report["action"], "added");
+    assert!(
+        report["credential_kind"].is_null(),
+        "an API key keeps an unrecorded kind"
+    );
+    assert_eq!(
+        report["vault_object"],
+        ah_vault::object_id("metered-xai", "grok").as_str(),
+        "a non-rotating add is sealed as before"
+    );
+    assert!(
+        !stderr.contains(ROTATING_WARNING),
+        "a non-rotating add must not print the rotating warning"
+    );
+    assert_eq!(account.credential_kind, None);
+}
+
+// =============================================================================
+// AntiGravity (agy) import: keyring -> CLI token file -> login-stack token file
+// =============================================================================
+
+#[cfg(target_os = "linux")]
+#[path = "common/fake_secret_service.rs"]
+mod fake_secret_service;
+
+/// A fixture agy `StoredToken` (the go-keyring / token-file shape).
+fn agy_stored_token(access: &str) -> String {
+    serde_json::json!({
+        "token": {
+            "access_token": access,
+            "token_type": "Bearer",
+            "refresh_token": "fixture-agy-refresh-token",
+            "expiry": "2099-01-01T00:00:00Z"
+        },
+        "auth_method": "consumer",
+        "id_token": "fixture-agy-id-token"
+    })
+    .to_string()
+}
+
+/// `ah` with every agy lookup pinned to `user_home`, the registry at
+/// `ah_home`, and the OS keyring disabled.
+fn agy_import_cmd(ah_home: &std::path::Path, user_home: &std::path::Path) -> Command {
+    let mut cmd = ah_bin();
+    cmd.env("AH_HOME", ah_home)
+        .env("HOME", user_home)
+        .env("_AH_TEST_HOME", user_home)
+        .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("GEMINI_DIR");
+    cmd
+}
+
+/// Run `cmd`, log stdout and stderr to one file, and return the output and
+/// the log path.
+fn run_logged(test: &str, cmd: &mut Command) -> (std::process::Output, PathBuf) {
+    let output = cmd.output().expect("spawn ah");
+    let mut log = Vec::new();
+    log.extend_from_slice(format!("status={}\n--- stdout\n", output.status).as_bytes());
+    log.extend_from_slice(&output.stdout);
+    log.extend_from_slice(b"\n--- stderr\n");
+    log.extend_from_slice(&output.stderr);
+    let path = write_test_log(test, &log);
+    (output, path)
+}
+
+/// The imported agy account and its stored credential.
+fn imported_agy_account(home: &TempDir, name: &str) -> (Account, serde_json::Value) {
+    let cfg = config_for(home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let registry = load_registry(&cfg).await.expect("load registry");
+        let account = registry
+            .find_account_by_name_and_agent(name, &AgentSoftware::AntiGravity)
+            .cloned()
+            .expect("imported agy account should be registered");
+        let stored = read_account_credentials(&cfg, &account, None).await.expect("read stored");
+        (account, stored)
+    })
+}
+
+/// Assert the import succeeded and stored the token with `access`. agy signs
+/// in with a Google account, whose refresh tokens do not rotate
+/// (<https://developers.google.com/identity/protocols/oauth2#expiration>), so
+/// the account keeps an unrecorded (shareable) kind and gets none of the
+/// rotating-login notices. These devices have no vault, so nothing is sealed.
+fn assert_agy_imported(
+    home: &TempDir,
+    output: &std::process::Output,
+    log: &std::path::Path,
+    access: &str,
+) {
+    let _failure_log = FailureLog(log.to_path_buf());
+    assert!(output.status.success(), "import must succeed");
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("import --json output");
+    assert!(
+        report["credential_kind"].is_null(),
+        "a Google login is not recorded as rotating"
+    );
+    assert!(
+        report["vault_object"].is_null(),
+        "nothing is sealed on a device without a vault"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("--include-rotating") && !stderr.contains("rotating OAuth credential"),
+        "a Google login must not get the rotating notices"
+    );
+
+    let (account, stored) = imported_agy_account(home, "agy-work");
+    assert_eq!(account.status, AccountStatus::Active);
+    assert_eq!(account.credential_kind, None);
+    assert_eq!(stored["token"]["access_token"], access);
+    assert_eq!(
+        stored["token"]["refresh_token"],
+        "fixture-agy-refresh-token"
+    );
+    assert_eq!(stored["auth_method"], "consumer");
+}
+
+/// Older agy releases (and current ones when the keyring fails) write
+/// `<GEMINI_DIR>/antigravity-cli/antigravity-oauth-token`.
+#[test]
+fn test_credentials_import_agy_reads_legacy_cli_token_file() {
+    let ah_home = TempDir::new().expect("ah home");
+    let user_home = TempDir::new().expect("user home");
+    let gemini_dir = TempDir::new().expect("gemini dir");
+    let token = gemini_dir.path().join("antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(token.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&token, agy_stored_token("fixture-agy-cli-access")).expect("write token");
+
+    let mut cmd = agy_import_cmd(ah_home.path(), user_home.path());
+    cmd.env("GEMINI_DIR", gemini_dir.path()).args([
+        "credentials",
+        "--json",
+        "import",
+        "agy",
+        "agy-work",
+    ]);
+    let (output, log) = run_logged("credentials_import_agy_cli_file", &mut cmd);
+    assert_agy_imported(&ah_home, &output, &log, "fixture-agy-cli-access");
+}
+
+/// The login / language-server stack writes `~/.gemini/jetski-standalone-oauth-token`
+/// (ignoring `GEMINI_DIR`) when the keyring is unavailable.
+#[test]
+fn test_credentials_import_agy_reads_jetski_token_file() {
+    let ah_home = TempDir::new().expect("ah home");
+    let user_home = TempDir::new().expect("user home");
+    let gemini_dir = TempDir::new().expect("empty GEMINI_DIR");
+    let token = user_home.path().join(".gemini/jetski-standalone-oauth-token");
+    std::fs::create_dir_all(token.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&token, agy_stored_token("fixture-agy-jetski-access")).expect("write token");
+
+    let mut cmd = agy_import_cmd(ah_home.path(), user_home.path());
+    cmd.env("GEMINI_DIR", gemini_dir.path()).args([
+        "credentials",
+        "--json",
+        "import",
+        "agy",
+        "agy-work",
+    ]);
+    let (output, log) = run_logged("credentials_import_agy_jetski_file", &mut cmd);
+    assert_agy_imported(&ah_home, &output, &log, "fixture-agy-jetski-access");
+}
+
+/// With no usable login, the error names every location checked, in order,
+/// with its reason, and never echoes token content.
+#[test]
+fn test_credentials_import_agy_without_login_names_every_location() {
+    let ah_home = TempDir::new().expect("ah home");
+    let user_home = TempDir::new().expect("user home");
+    let cli_token = user_home.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(cli_token.parent().expect("parent")).expect("mkdir");
+    // Present but unusable (no access token). The canary must not leak.
+    std::fs::write(
+        &cli_token,
+        r#"{"auth_method":"consumer","token":{"refresh_token":"fixture-leak-canary"}}"#,
+    )
+    .expect("write token");
+
+    let mut cmd = agy_import_cmd(ah_home.path(), user_home.path());
+    cmd.args(["credentials", "import", "agy", "agy-work"]);
+    let (output, log) = run_logged("credentials_import_agy_nothing", &mut cmd);
+    let _failure_log = FailureLog(log.clone());
+    assert!(!output.status.success(), "import without a login must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let jetski = user_home.path().join(".gemini/jetski-standalone-oauth-token");
+    for expected in [
+        "OS keyring (service \"gemini\", account \"antigravity\"): keyring unavailable: \
+         keyring access is disabled by AH_DISABLE_KEYCHAIN_FALLBACK"
+            .to_string(),
+        format!(
+            "{}: invalid: it must use auth_method `consumer` or `gcp`",
+            cli_token.display()
+        ),
+        format!("{}: not found", jetski.display()),
+    ] {
+        assert!(
+            stderr.contains(&expected),
+            "stderr must contain {expected:?}"
+        );
+    }
+    assert!(
+        !stderr.contains("fixture-leak-canary"),
+        "token content leaked"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("fixture-leak-canary"),
+        "token content leaked"
+    );
+}
+
+/// agy keeps its login in the keyring (go-keyring service `gemini`, user
+/// `antigravity`). With no token file at all, `ah` must read it through the
+/// Secret Service and ask for exactly those attributes.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_credentials_import_agy_reads_keyring_only_login() {
+    let ah_home = TempDir::new().expect("ah home");
+    let user_home = TempDir::new().expect("user home");
+    let service = fake_secret_service::FakeSecretService::start(
+        &[("service", "gemini"), ("username", "antigravity")],
+        &agy_stored_token("fixture-agy-keyring-access"),
+    );
+
+    let mut cmd = agy_import_cmd(ah_home.path(), user_home.path());
+    cmd.env_remove("AH_DISABLE_KEYCHAIN_FALLBACK")
+        .env("DBUS_SESSION_BUS_ADDRESS", &service.address)
+        .args(["credentials", "--json", "import", "agy", "agy-work"]);
+    let (output, log) = run_logged("credentials_import_agy_keyring", &mut cmd);
+    let searches = service.searches();
+    let _failure_log = FailureLog(log.clone());
+    assert_eq!(
+        searches,
+        vec![std::collections::HashMap::from([
+            ("service".to_string(), "gemini".to_string()),
+            ("username".to_string(), "antigravity".to_string()),
+        ])],
+        "ah must look the entry up by go-keyring's attributes, once"
+    );
+    assert_agy_imported(&ah_home, &output, &log, "fixture-agy-keyring-access");
 }
 
 /// Tests help output for credentials remove subcommand.
@@ -1531,8 +1934,11 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
         }))?,
     )?;
 
+    // The daemon database the readings are recorded in (AL9), named
+    // explicitly so an inherited `AH_DAEMON_DB_PATH` cannot redirect it.
+    let daemon_db = home.path().join("daemon.sqlite");
     let mut refresh = ah_bin();
-    refresh.env("AH_HOME", home.path()).args([
+    refresh.env("AH_HOME", home.path()).env("AH_DAEMON_DB_PATH", &daemon_db).args([
         "credentials",
         "refresh-usage",
         "claude-main",
@@ -1572,12 +1978,39 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
             Some("claude-work-profile"),
             "usage refresh should not discard the profile binding"
         );
+        assert_eq!(
+            refreshed.telemetry.rate_limits, None,
+            "usage readings go to the account limits store, not accounts.toml"
+        );
+        assert_eq!(refreshed.telemetry.plan_tier.as_deref(), Some("pro"));
+
+        // One observation of the reading's one 5-hour window, from the page.
+        let database = ah_local_db::Database::open_sqlite_path(
+            &daemon_db,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("daemon database");
+        let rows = ah_local_db::AccountLimitStore::new(database.pool())
+            .latest_windows(ah_local_db::DEFAULT_TENANT_ID, Some("claude:claude-main"))
+            .await
+            .expect("windows");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let window = &rows[0].values;
+        assert_eq!(window.window_kind, ah_account_limits::WindowKind::Rolling5h);
+        assert_eq!(window.source, ah_account_limits::LimitSource::BrowserPage);
+        assert_eq!(window.used, Some(12.0));
+        assert_eq!(window.limit_value, Some(45.0));
+        database.close().await;
     });
 
     let mut verify = ah_bin();
-    verify
-        .env("AH_HOME", home.path())
-        .args(["credentials", "verify", "claude-main", "--json"]);
+    verify.env("AH_HOME", home.path()).env("AH_DAEMON_DB_PATH", &daemon_db).args([
+        "credentials",
+        "verify",
+        "claude-main",
+        "--json",
+    ]);
     let verify_output = verify.output()?;
     let mut verify_log = Vec::new();
     verify_log.extend_from_slice(&verify_output.stdout);

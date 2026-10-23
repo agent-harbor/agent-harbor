@@ -20,6 +20,9 @@
 //! - **ProcessTerminated**: A monitored process was terminated
 //! - **LoopDetected**: A command loop pattern was detected
 //! - **StallDetected**: An agent stall pattern was detected
+//! - **StallConcluded**: The monitor concluded a command is stalled
+//! - **StallReminded**: A concluded command is still running and its periodic
+//!   reminder (`[anti_halting.process_timeouts]`) was due
 //!
 //! # Usage
 //!
@@ -39,7 +42,10 @@
 //! // while let Some(event) = rx.recv().await { ... }
 //! ```
 
-use ah_hang_diag::{DiagnosticLevel, EscalationStep, LadderEvent, StallConclusion, StallSubject};
+use ah_hang_diag::{
+    BehaviourConclusion, BehaviourEvent, BlockedCategory, DiagnosticLevel, EscalationStep,
+    LadderEvent, StallConclusion, StallReminder, StallSubject,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -160,8 +166,30 @@ pub enum AntiHaltingEvent {
         pattern_type: String,
         /// Number of repetitions detected.
         repetition_count: usize,
-        /// The repeated command or pattern.
+        /// The repeated command or pattern. **Text the agent assembled** —
+        /// it is in the event for the monitor's log and the in-band
+        /// feedback, and the notification channel deliberately never quotes
+        /// it (see [`BehaviourConclusion`]).
         pattern: String,
+        /// The substrate-only conclusion the notification channel publishes,
+        /// present when the monitor reached this as a **conclusion**: the
+        /// pattern became standing. `None` on an event constructed by
+        /// [`Self::loop_detected`] (the monitor's log and SSE stream), which
+        /// publishes nothing.
+        #[serde(default)]
+        conclusion: Option<BehaviourConclusion>,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// A standing loop pattern stopped: the agent did something else.
+    ///
+    /// The retraction half of [`Self::LoopDetected`]: a consumer that
+    /// published the conclusion withdraws it.
+    LoopCleared {
+        /// The pattern that no longer holds.
+        pattern_type: String,
         /// Unix timestamp of the event.
         #[serde(default = "current_timestamp")]
         timestamp_secs: u64,
@@ -176,6 +204,20 @@ pub enum AntiHaltingEvent {
         stall_type: String,
         /// Duration of the stall in seconds.
         duration_secs: u64,
+        /// The substrate-only conclusion the notification channel publishes;
+        /// `None` on an event constructed by [`Self::stall_detected`], which
+        /// publishes nothing. See [`Self::LoopDetected`].
+        #[serde(default)]
+        conclusion: Option<BehaviourConclusion>,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// A standing thinking stall stopped: the agent made meaningful progress.
+    StallCleared {
+        /// The stall type that no longer holds.
+        stall_type: String,
         /// Unix timestamp of the event.
         #[serde(default = "current_timestamp")]
         timestamp_secs: u64,
@@ -233,6 +275,24 @@ pub enum AntiHaltingEvent {
         timestamp_secs: u64,
     },
 
+    /// A **concluded** command is still running, and the next reminder of the
+    /// `[anti_halting.process_timeouts]` backoff schedule was due: the monitor
+    /// re-diagnosed it and persisted a fresh bundle
+    /// (`specs/Agent-Anti-Halting.md` § "Process Timeout Delivery and Periodic
+    /// Backoff").
+    ///
+    /// Not a second conclusion: it restates the standing one with the updated
+    /// elapsed time and diagnostics, so a stream reader whose cursor moved past
+    /// the conclusion is not left silent while the command stays stuck.
+    StallReminded {
+        /// The reminder, the fresh diagnosis it rests on and the reference to
+        /// its bundle.
+        reminder: StallReminder,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
     /// An anti-halting intervention **resumed forward progress** after a
     /// detected stall — a recovery, not a detection.
     ///
@@ -274,6 +334,58 @@ pub struct StallIncident {
     pub stall_type: String,
 }
 
+/// Something the session did after a stall was concluded, offered to
+/// [`StallIncident::try_confirm`] as evidence that forward progress resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction<'a> {
+    /// A command ended, with its exit code (`None` when it was killed by a
+    /// signal or its status is unknown) and signal.
+    CommandEnded {
+        /// The exit code, when the command exited.
+        exit_code: Option<i32>,
+        /// The terminating signal, when a signal ended it.
+        signal: Option<i32>,
+    },
+    /// A file was written.
+    FileWritten {
+        /// The file.
+        path: &'a str,
+        /// How many bytes were written (0 when the source does not say).
+        bytes_written: u64,
+    },
+}
+
+impl RecoveryAction<'_> {
+    /// Whether this action shows forward progress: a command that **exited
+    /// successfully** (exit code 0, no signal), or a file written. A command
+    /// that failed or was killed — the usual end of a stalled command an
+    /// agent gave up on — resumes nothing.
+    #[must_use]
+    pub fn shows_progress(&self) -> bool {
+        match self {
+            Self::CommandEnded { exit_code, signal } => *exit_code == Some(0) && signal.is_none(),
+            Self::FileWritten { .. } => true,
+        }
+    }
+}
+
+/// The `stall_type` an incident records for a concluded stall's category —
+/// the per-category label the prevented-halts metric's breakdown uses
+/// (`specs/Prevented-Halts-Metric.md`).
+#[must_use]
+pub fn stall_type_for(category: BlockedCategory) -> &'static str {
+    match category {
+        BlockedCategory::Interactive => "interactive",
+        BlockedCategory::DeadlockOrContention => "deadlock",
+        BlockedCategory::Network => "network",
+        BlockedCategory::WaitingForEvent => "waiting_for_event",
+        BlockedCategory::FileIO => "file_io",
+        BlockedCategory::ResourceWait => "resource_wait",
+        BlockedCategory::BusyLoop => "busy_loop",
+        BlockedCategory::Unknown => "unknown",
+    }
+}
+
 impl StallIncident {
     /// Open a new incident with a freshly-minted `intervention_id`.
     #[must_use]
@@ -283,6 +395,27 @@ impl StallIncident {
             intervention_id: format!("intervention-{}", uuid_v4_like()),
             stall_type: stall_type.into(),
         }
+    }
+
+    /// Open the incident a concluded stall starts: the conclusion **is** the
+    /// intervention (the agent is told, with the evidence), so its incident
+    /// is opened when it is concluded, typed by what the command was found
+    /// blocked on.
+    #[must_use]
+    pub fn open_for(session_id: impl Into<String>, conclusion: &StallConclusion) -> Self {
+        Self::open(session_id, stall_type_for(conclusion.category))
+    }
+
+    /// Close the incident if `action` shows forward progress resumed,
+    /// returning the [`AntiHaltingEvent::ResumeConfirmed`] the prevented-halts
+    /// metric counts; `None` (and the incident stays open) otherwise.
+    ///
+    /// Which actions are attributable to the incident at all — the stalled
+    /// command itself, or work the session started after the conclusion — is
+    /// the caller's to decide; this decides whether the action is progress.
+    #[must_use]
+    pub fn try_confirm(&self, action: &RecoveryAction<'_>) -> Option<AntiHaltingEvent> {
+        action.shows_progress().then(|| self.resume_confirmed())
     }
 
     /// Close the incident with a resume-confirmed event: the intervention
@@ -327,10 +460,13 @@ impl AntiHaltingEvent {
             Self::FeedbackGenerated { .. } => "feedback_generated",
             Self::ProcessTerminated { .. } => "process_terminated",
             Self::LoopDetected { .. } => "loop_detected",
+            Self::LoopCleared { .. } => "loop_cleared",
             Self::StallDetected { .. } => "stall_detected",
+            Self::StallCleared { .. } => "stall_cleared",
             Self::ProgressMonitoringStarted { .. } => "progress_monitoring_started",
             Self::ProgressMonitoringStopped { .. } => "progress_monitoring_stopped",
             Self::StallConcluded { .. } => "stall_concluded",
+            Self::StallReminded { .. } => "stall_reminded",
             Self::ResumeConfirmed { .. } => "resume_confirmed",
         }
     }
@@ -347,9 +483,12 @@ impl AntiHaltingEvent {
             | Self::ProgressMonitoringStarted { pid, .. }
             | Self::ProgressMonitoringStopped { pid, .. } => Some(*pid),
             Self::StallConcluded { conclusion, .. } => Some(conclusion.subject.pid),
+            Self::StallReminded { reminder, .. } => Some(reminder.subject().pid),
             Self::FeedbackGenerated { .. }
             | Self::LoopDetected { .. }
+            | Self::LoopCleared { .. }
             | Self::StallDetected { .. }
+            | Self::StallCleared { .. }
             | Self::ResumeConfirmed { .. } => None,
         }
     }
@@ -365,10 +504,13 @@ impl AntiHaltingEvent {
             | Self::FeedbackGenerated { timestamp_secs, .. }
             | Self::ProcessTerminated { timestamp_secs, .. }
             | Self::LoopDetected { timestamp_secs, .. }
+            | Self::LoopCleared { timestamp_secs, .. }
             | Self::StallDetected { timestamp_secs, .. }
+            | Self::StallCleared { timestamp_secs, .. }
             | Self::ProgressMonitoringStarted { timestamp_secs, .. }
             | Self::ProgressMonitoringStopped { timestamp_secs, .. }
             | Self::StallConcluded { timestamp_secs, .. }
+            | Self::StallReminded { timestamp_secs, .. }
             | Self::ResumeConfirmed { timestamp_secs, .. } => *timestamp_secs,
         }
     }
@@ -380,18 +522,19 @@ impl AntiHaltingEvent {
     /// an agent as a class-1 notification, and it is an **exhaustive** match on
     /// purpose: a new variant does not compile until somebody decides whether
     /// it is an escalation step (published as nothing), a conclusion (the only
-    /// thing published), a resolution (retracts a standing conclusion), or not
-    /// a ladder event. Defaulting the new variant into any of those silently is
+    /// new condition published), a reminder (restates a standing conclusion), a
+    /// resolution (retracts a standing conclusion), or not a ladder event. Defaulting the new variant into any of those silently is
     /// how a default-deny channel would start leaking diagnostic detail.
     ///
     /// Not ladder events, deliberately:
     ///
     /// * `OutputTruncated` and `FeedbackGenerated` are reported in the
     ///   command's own output, not on the channel.
-    /// * `LoopDetected` and `StallDetected` come from the loop and thinking-stall
-    ///   detectors, not the hang ladder. Publishing their concluded
-    ///   interventions is the detector-wiring milestone's decision, and until
-    ///   it registers a kind for them they reach no agent.
+    /// * `LoopDetected`, `LoopCleared`, `StallDetected` and `StallCleared`
+    ///   come from the loop and thinking-stall detectors, not the hang
+    ///   ladder: [`Self::behaviour_event`] is their classifier, and
+    ///   [`BehaviourEventForwarder`] the emitter that carries them to the
+    ///   channel's `loop.detected` / `thinking.stall` producer.
     /// * `ProcessTerminated` carries no command identity; the monitor's own
     ///   `ProgressMonitoringStopped` for the same command is what resolves it.
     /// * `ResumeConfirmed` is a session-level recovery counted by the
@@ -422,6 +565,7 @@ impl AntiHaltingEvent {
             Self::StallConcluded { conclusion, .. } => {
                 Some(LadderEvent::Concluded(conclusion.clone()))
             }
+            Self::StallReminded { reminder, .. } => Some(LadderEvent::Reminded(reminder.clone())),
             // A stop without a command identity (an event serialized before
             // the field existed) cannot name the conclusion it would resolve,
             // so it resolves nothing rather than a guessed one.
@@ -436,7 +580,49 @@ impl AntiHaltingEvent {
             | Self::FeedbackGenerated { .. }
             | Self::ProcessTerminated { .. }
             | Self::LoopDetected { .. }
+            | Self::LoopCleared { .. }
             | Self::StallDetected { .. }
+            | Self::StallCleared { .. }
+            | Self::ResumeConfirmed { .. } => None,
+        }
+    }
+
+    /// What this event means for the **behavioural** detectors — the agent
+    /// loop detector and the thinking-stall detector — or `None` when it is
+    /// not one of their events.
+    ///
+    /// The second half of the decision [`Self::ladder_event`] makes for the
+    /// hang ladder, and exhaustive for the same reason: a new variant does
+    /// not compile until somebody decides whether it is a behavioural
+    /// conclusion (published as one class-1 line), a clearing (which
+    /// retracts the standing one), or neither.
+    ///
+    /// Only an event the monitor reached as a **conclusion** carries one
+    /// (`conclusion: Some`). An event built by [`Self::loop_detected`] /
+    /// [`Self::stall_detected`] — the SSE stream's and the log's shape —
+    /// publishes nothing, so a caller that merely wants to report a
+    /// detection cannot accidentally notify an agent.
+    #[must_use]
+    pub fn behaviour_event(&self) -> Option<BehaviourEvent> {
+        match self {
+            Self::LoopDetected { conclusion, .. } => {
+                conclusion.clone().map(BehaviourEvent::LoopConcluded)
+            }
+            Self::LoopCleared { .. } => Some(BehaviourEvent::LoopResolved),
+            Self::StallDetected { conclusion, .. } => {
+                conclusion.clone().map(BehaviourEvent::StallConcluded)
+            }
+            Self::StallCleared { .. } => Some(BehaviourEvent::StallResolved),
+            Self::DiagnosticStarted { .. }
+            | Self::DiagnosticComplete { .. }
+            | Self::TimeoutExtended { .. }
+            | Self::OutputTruncated { .. }
+            | Self::FeedbackGenerated { .. }
+            | Self::ProcessTerminated { .. }
+            | Self::ProgressMonitoringStarted { .. }
+            | Self::ProgressMonitoringStopped { .. }
+            | Self::StallConcluded { .. }
+            | Self::StallReminded { .. }
             | Self::ResumeConfirmed { .. } => None,
         }
     }
@@ -579,6 +765,60 @@ impl LadderEventForwarder {
     pub fn channel() -> (Self, mpsc::UnboundedReceiver<LadderEvent>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         (Self::new(sender), receiver)
+    }
+}
+
+/// An event emitter that forwards the **behavioural** detectors' conclusions
+/// to the agent notification channel.
+///
+/// [`LadderEventForwarder`]'s counterpart for the loop detector and the
+/// thinking-stall detector: every event is passed through
+/// [`AntiHaltingEvent::behaviour_event`] and only a conclusion or its
+/// clearing is forwarded, so the receiving side never sees the monitor's
+/// other traffic. The receiver is the class-1 consumer in
+/// `ah-notification-routing` (`AntiHaltingChannel::run_behaviour`), which
+/// publishes `loop.detected` / `thinking.stall` and retracts them.
+///
+/// Unbounded for the same reason as the ladder's: a handful of events per
+/// session, and dropping one would drop a conclusion or — worse — a
+/// retraction, leaving a line standing about a loop that has stopped.
+#[derive(Debug, Clone)]
+pub struct BehaviourEventForwarder {
+    sender: mpsc::UnboundedSender<BehaviourEvent>,
+}
+
+impl BehaviourEventForwarder {
+    /// Forward into `sender`.
+    #[must_use]
+    pub fn new(sender: mpsc::UnboundedSender<BehaviourEvent>) -> Self {
+        Self { sender }
+    }
+
+    /// A forwarder and the receiver its behavioural events arrive on.
+    #[must_use]
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<BehaviourEvent>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self::new(sender), receiver)
+    }
+}
+
+impl EventEmitter for BehaviourEventForwarder {
+    fn emit(&self, event: AntiHaltingEvent) {
+        if let Some(behaviour) = event.behaviour_event() {
+            if self.sender.send(behaviour).is_err() {
+                tracing::warn!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_behaviour",
+                    event_type = event.event_type(),
+                    "the notification channel's behavioural receiver is gone; this detector \
+                     conclusion reaches no agent"
+                );
+            }
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.sender.is_closed()
     }
 }
 
@@ -771,6 +1011,7 @@ impl AntiHaltingEvent {
             pattern_type: pattern_type.into(),
             repetition_count,
             pattern: pattern.into(),
+            conclusion: None,
             timestamp_secs: current_timestamp(),
         }
     }
@@ -781,6 +1022,7 @@ impl AntiHaltingEvent {
         Self::StallDetected {
             stall_type: stall_type.into(),
             duration_secs,
+            conclusion: None,
             timestamp_secs: current_timestamp(),
         }
     }
@@ -945,6 +1187,61 @@ mod tests {
                 .to_session_event()
                 .is_none()
         );
+    }
+
+    /// `try_confirm` closes an incident only on an action that shows
+    /// progress: a successful exit or a file write — not a failed or killed
+    /// command, which is how an abandoned stall usually ends.
+    #[test]
+    fn try_confirm_requires_forward_progress() {
+        let incident = StallIncident::open("sess-y", stall_type_for(BlockedCategory::Interactive));
+        assert_eq!(incident.stall_type, "interactive");
+        for (action, progress) in [
+            (
+                RecoveryAction::CommandEnded {
+                    exit_code: Some(0),
+                    signal: None,
+                },
+                true,
+            ),
+            (
+                RecoveryAction::CommandEnded {
+                    exit_code: Some(1),
+                    signal: None,
+                },
+                false,
+            ),
+            (
+                RecoveryAction::CommandEnded {
+                    exit_code: None,
+                    signal: Some(9),
+                },
+                false,
+            ),
+            (
+                RecoveryAction::CommandEnded {
+                    exit_code: None,
+                    signal: None,
+                },
+                false,
+            ),
+            (
+                RecoveryAction::FileWritten {
+                    path: "/repo/src/lib.rs",
+                    bytes_written: 12,
+                },
+                true,
+            ),
+        ] {
+            let confirmed = incident.try_confirm(&action);
+            assert_eq!(confirmed.is_some(), progress, "{action:?}");
+            if let Some(AntiHaltingEvent::ResumeConfirmed {
+                intervention_id, ..
+            }) = confirmed
+            {
+                assert_eq!(intervention_id, incident.intervention_id);
+            }
+        }
     }
 
     #[test]

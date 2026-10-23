@@ -199,9 +199,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
               </span>
             </Show>
             <Show when={accountBadges().switchedFrom}>
-              <span class="text-muted text-xs">
-                {' '}(from {accountBadges().switchedFrom})
-              </span>
+              <span class="text-muted text-xs"> (from {accountBadges().switchedFrom})</span>
             </Show>
             <Show when={accountBadges().waiting}>
               <span class="text-muted mx-1">·</span>

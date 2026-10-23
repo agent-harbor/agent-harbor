@@ -36,8 +36,16 @@ OPTIONS
   --scope <SCOPE>              Filter by scope (tenant, team, workspace, repo)
   --installed                  Show only locally cached/installed Extensions
   --active                     Show Extensions enabled for the current workspace
+  --category <CATEGORY>        Show only Extensions whose manifest declares the category
   --json                       Output the list in structured JSON format
 ```
+
+Each listed Extension — installed, or built in and installed by default — shows
+where it comes from (`installed`, or `built-in ah-lib://extensions/<name>
+(<tier>)`), the slots it provides, whether the configuration enables it, and the
+origin of its `extensions.<name>.enabled` key. `--json` carries the same rows
+under `extensions` beside the `default`, `installed` and `builtins` name lists.
+A built-in that cannot be read is reported on standard error, not listed.
 
 ### ah extensions info
 
@@ -126,9 +134,9 @@ DESCRIPTION
 
 ### Planned Changes: Enabled Practices
 
-☐ **Per-scope enable and disable.** Two subcommands write only an Extension's
-enablement key. They are the CLI form of the per-scope toggles in the
-[Practices view](../Enabled-Practices.md#the-practices-view):
+✓ **Per-scope enable and disable** (Enabled-Practices EP1). Two subcommands
+write only an Extension's enablement key. They are the CLI form of the per-scope
+toggles in the [Practices view](../Enabled-Practices.md#the-practices-view):
 
 ```text
 ah extensions enable <NAME> [OPTIONS]
@@ -141,7 +149,7 @@ DESCRIPTION
   effective value is inherited from lower-precedence scopes or the built-in default.
 
 OPTIONS
-  --scope <SCOPE>              Scope to update (tenant, team, workspace, repo; default: tenant)
+  --scope <SCOPE>              Configuration file to update (user, repo, repo-user; default: user)
   --clear                      Remove the key at the scope instead of writing it
 
 EXAMPLES
@@ -157,18 +165,32 @@ state. A built-in Extension that is enabled by default can be turned off only by
 explicit `false`, because its default is the lowest-precedence value of the key.
 `disable` writes that `false`; clearing a key cannot write it.
 
-`enable` refuses an Extension that is not installed. Either command refuses to write
-a key that a higher-precedence scope pins, and names the pinning scope as
-`ah config --explain` reports it. Either command also refuses a write that would make
-enablement resolution fail for that scope. The refusal reports the exclusive-slot,
-contract, `depends_on` or `conflicts` failure with the origins of the keys involved
-([Extensions → Slots](../Extensions.md#slots)). To switch the provider of an
-exclusive slot, `disable` the current provider at the scope, then `enable` the
-new one.
+The scopes are the configuration files `add` and `remove` write: the user file,
+the repository's `.agents/config.toml` (`repo`) and `.agents/config.user.toml`
+(`repo-user`), the latter two found from `--repo`. They are written through the
+compare-and-swap configuration writer, which keeps a dotfiles-managed symlink;
+`--clear` also drops an `[extensions.<NAME>]` table it leaves empty. The
+database scopes are written by the WebUI and the REST defaults endpoint
+([Enabled Practices → Where the WebUI writes](../Enabled-Practices.md#where-the-webui-writes)).
 
-☐ **Category filter.** `ah extensions list --category <CATEGORY>` lists only the
-Extensions whose manifest declares that category. The registered category is
-`practice` ([Extensions → Categories](../Extensions.md#categories)).
+`enable` refuses an Extension that is neither installed nor built in, and either
+command refuses a name the `[extensions]` section reserves
+([Extensions → Reserved names](../Extensions.md#reserved-names)). Either command
+refuses to write a key that a more foundational scope pins — the pin masks the key
+out of every scope above it, so the written value could never take effect — and
+names the pinning scope as `ah config --explain` reports it. Either command also
+refuses a write that would make enablement resolution fail for that scope. The
+refusal reports the exclusive-slot, contract, `depends_on` or `conflicts` failure
+with the origins of the keys involved
+([Extensions → Slots](../Extensions.md#slots)); a failure the configuration
+already had before the write does not refuse it. Every refusal leaves the file
+unchanged. To switch the provider of an exclusive slot, `disable` the current
+provider at the scope, then `enable` the new one.
+
+✓ **Category filter.** `ah extensions list --category <CATEGORY>` lists only the
+Extensions whose manifest declares that category; an unregistered category is
+refused. The registered category is `practice`
+([Extensions → Categories](../Extensions.md#categories)).
 
 ### Operational Notes
 

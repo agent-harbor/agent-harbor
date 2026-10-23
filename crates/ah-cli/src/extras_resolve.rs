@@ -4,16 +4,16 @@
 //! Effective-Extra-set resolution for the CLI launch seam.
 //!
 //! The LIVE launch resolution is the **EX12 enablement resolver**
-//! ([`resolve_enablement`]): over the merged `extras` fragment (EX11 key model
-//! `extras.<name>.enabled`), it produces the effective set = union base +
+//! ([`resolve_enablement`]): over the merged `extensions` fragment (EX11 key model
+//! `extensions.<name>.enabled`), it produces the effective set = union base +
 //! `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
 //! routing. The `ah` CLI local launch path
 //! ([`crate::agent::extras_launch::resolve_launch_enablement`]) uses it directly,
-//! off the EX3 `[extras] default` array model.
+//! off the EX3 `[extensions] default` array model.
 //!
 //! The EX3 monotonic policy **floor** ([`compose_layered_default_with_floor`])
 //! is NOT retired: because configuration arrays merge wholesale, the floor is
-//! still the live self-grant protection for the file-based `[extras] default`
+//! still the live self-grant protection for the file-based `[extensions] default`
 //! array, which the launch path bridges into the `enabled` key model under the
 //! floor before running the resolver. Its `resolve_extras` union/override helper
 //! is reused by both the EX12 [`resolve_enablement`] and the EX14 per-role
@@ -29,7 +29,126 @@ pub use ah_extras::enablement::{
     DisabledExclusion, EntitlementRefusal, ExtraFacts, ResolvedEnablement, resolve_enablement,
 };
 pub use ah_extras::floor::{
-    EXTRAS_DEFAULT_KEY, ExtraClampDiagnostic, LayeredDefault, compose_layered_default_with_floor,
-    compose_layered_default_with_floor_in, layered_default_contributions, ref_identity,
-    resolve_extras,
+    EXTENSIONS_DEFAULT_KEY, ExtraClampDiagnostic, LayeredDefault,
+    compose_layered_default_with_floor, compose_layered_default_with_floor_in,
+    layered_default_contributions, ref_identity, resolve_extras,
 };
+
+/// Name a configuration layer of `config` for an enablement diagnostic: its
+/// scope tag, plus where it came from when it has a location (a file path, the
+/// workspace file's source, the DB workspace layer's database or server, the
+/// built-in Extensions' references) — the same location `ah config --explain`
+/// prints.
+pub fn scope_describer(
+    config: &crate::config::ConfigResult,
+) -> impl Fn(config_core::Scope) -> String + '_ {
+    move |scope| match crate::config_commands::layer_origin(config, scope) {
+        Some(origin) => format!("{} scope ({origin})", scope.policy_tag()),
+        None => format!("{} scope", scope.policy_tag()),
+    }
+}
+
+/// The `--ah-lib` / `--ah-lib-overlay` global flags of this invocation, as the
+/// `ah` binary parsed them (`(base, overlay)`). Set once by `main`; unset in
+/// every library use, which then resolves built-ins from configuration alone.
+///
+/// A process-wide value because the configuration resolutions that need it
+/// (every [`crate::config::load_config`], including the ones a launch makes
+/// long after argument parsing) do not receive the parsed `Cli`, and the
+/// flags are the invoking user's own input for the whole process.
+static COMMAND_LINE_AH_LIB: std::sync::OnceLock<(
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+)> = std::sync::OnceLock::new();
+
+/// Record this invocation's `--ah-lib` / `--ah-lib-overlay` flags for
+/// built-in Extension resolution ([`builtin_ah_lib`]). The first call wins;
+/// `main` makes it once, right after parsing.
+pub fn set_command_line_ah_lib(
+    base: Option<std::path::PathBuf>,
+    overlay: Option<std::path::PathBuf>,
+) {
+    let _ = COMMAND_LINE_AH_LIB.set((base, overlay));
+}
+
+/// The ah-lib chain built-in Extensions resolve through
+/// (`specs/Extensions.md` §"Built-in Extensions"): each of the base and the
+/// overlay is the command line's flag when given — the invoking user's own
+/// input, as the `ah-lib` assets everywhere else rank it
+/// (`Cli::ah_lib_with_config`) — else the value a **trusted** configuration
+/// layer sets ([`ah_extras::builtin::trusted_ah_lib`]); an untrusted layer's
+/// value is never used.
+pub fn builtin_ah_lib(
+    resolved: &serde_json::Value,
+    provenance: &config_core::provenance::Provenance,
+) -> ah_lib_loader::AhLib {
+    let configured = ah_extras::builtin::trusted_ah_lib(resolved, provenance);
+    let Some((base, overlay)) = COMMAND_LINE_AH_LIB.get() else {
+        return configured;
+    };
+    if base.is_none() && overlay.is_none() {
+        return configured;
+    }
+    // `trusted_ah_lib` fills an unconfigured base from packaged discovery,
+    // which `new_quiet` repeats for a `None` base here.
+    let configured_base = configured.base_path().map(std::path::Path::to_path_buf);
+    let configured_overlay = configured.overlay_path().map(std::path::Path::to_path_buf);
+    ah_lib_loader::AhLib::new_quiet(
+        base.clone().or(configured_base),
+        overlay.clone().or(configured_overlay),
+    )
+}
+
+/// The Extension store a command resolves names in: the installed store with
+/// the built-in Extensions of the ah-lib chain [`builtin_ah_lib`] selects
+/// beneath it ("installed by default"; `specs/Extensions.md` §"Built-in
+/// Extensions").
+///
+/// `installed_roots` are searched highest priority first.
+pub fn resolution_store_over(
+    config: &crate::config::ConfigResult,
+    installed_roots: Vec<std::path::PathBuf>,
+) -> ah_extras::builtin::InstalledWithBuiltins {
+    let ah_lib = builtin_ah_lib(&config.resolved_json, &config.provenance);
+    ah_extras::builtin::InstalledWithBuiltins::new(installed_roots, &ah_lib)
+}
+
+/// [`resolution_store_over`] the default installed roots
+/// (`$AH_HOME/extensions`, and the legacy `extras/`).
+pub fn resolution_store(
+    config: &crate::config::ConfigResult,
+) -> ah_extras::builtin::InstalledWithBuiltins {
+    resolution_store_over(config, ah_extras::store::extensions_store_roots())
+}
+
+/// The Extensions a configuration makes effective before any per-task
+/// override or entitlement check: the merged `extensions.<name>.enabled = true`
+/// keys (the built-in defaults among them) together with the `[extensions]
+/// default` lists, the latter composed under the monotonic policy floor exactly
+/// as a launch composes them, minus every admin-disabled Extension. Name-sorted.
+///
+/// This is the set `ah extensions enable|disable` checks the final
+/// enablement-resolution step against, and the one `ah extensions list`
+/// reports as enabled.
+pub fn configured_effective_names(
+    merged: &serde_json::Value,
+    provenance: &config_core::provenance::Provenance,
+    store: &dyn ah_extras::store::ExtensionStore,
+) -> Vec<String> {
+    let per_scope = layered_default_contributions(provenance);
+    let composed = compose_layered_default_with_floor_in(&per_scope, provenance, |reference| {
+        store
+            .extension_dir(&ah_extras::store::ref_name(reference))
+            .and_then(|dir| ah_extras::load_extra(&dir).ok())
+            .map(|extra| extra.is_privileged())
+    });
+    let mut names = ah_extras::fragment::effective_enabled_set(merged);
+    let disabled = ah_extras::fragment::disabled_extras(merged);
+    for reference in &composed.effective {
+        let name = ref_identity(reference);
+        if !disabled.contains_key(&name) {
+            names.insert(name);
+        }
+    }
+    names.into_iter().collect()
+}

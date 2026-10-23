@@ -61,7 +61,8 @@ Verified against `agents` @ `2a4b8d9a1` (2026-10-13):
    which cannot show or drive a full-screen agent TUI.)
 7. **Credentials do not reach a second device.** Enrolling a device into an
    existing vault, daemon-side materialization of pulled objects, launching
-   encrypted-at-rest accounts and deletion tombstones are missing.
+   encrypted-at-rest accounts and deletion tombstones are missing (specified in
+   §3.6, delivered by milestone M7).
 8. **macOS ignores a `~/.config` user configuration** until the
    `user-config-location` switch ([Configuration.md](Configuration.md)) is
    implemented; configuration writes can lose concurrent edits until the
@@ -160,11 +161,124 @@ Daemon-enrolled executors advertise the executor-feature catalog
 `--requires <feature>` on any executor advertising the feature; an
 unsatisfiable request fails listing the connected executors.
 
+The daemon probes before its first Hello and re-probes in the background after
+each later one, merging the operator manifest
+(`AH_EXECUTOR_FEATURES_MANIFEST`, Executor-Enrollment.md §6.8), which can add
+features and mark probed ones `unavailable`. The hub records the inventory per
+executor; `ah executor list` projects the OS and architecture from the `os.*`
+feature. Placement applies when the hub has BYO executors enabled and the task
+is native (`ah agent start --api-base-url …`) and names an executor or declares
+`requires`; it reuses the hosted placement path (choice among connected,
+owner-admitted executors, durable assignment, dispatch through the command
+queue). Other tasks still run on the hub, and an orchestrated task that names
+an executor is refused. `--requires <feature>[@<semver-req>]` is repeatable; a
+launch without a server refuses it. The refusal is a `409` problem document
+whose `errors` list `connectedExecutors` (each with its advertised features)
+and `unmet`.
+
 ### 3.5 Session commands, attach, and multiplexer placement
 
 Every session command (`agent start`, `session list|view|attach|logs|watch|prompt|stop`)
 accepts `--server <NAME|URL>`, resolves catalog entries and authenticates with
 the entry's session or API key, including the attach WebSocket.
+
+- **One resolver.** `--server` (and `--remote-server`, which now also accepts a
+  catalog name) is resolved by the function `ah login --server` uses: a
+  `[servers.<name>]` name, or a URL, which is matched against the catalog by
+  URL. An unknown name fails with the `ah servers add` line that registers it.
+  `--server` wins over `--remote-server`; `--api-base-url` / `AH_API_BASE_URL`
+  still wins over both (Remote-Mode.md §4).
+- **Which credential.** In order: an explicit credential on the command line
+  or in its environment (`--api-key`, `--bearer-token`, `AH_API_KEY`, …), the
+  session `ah login` stored for the server's URL, the catalog entry's API key
+  (`Authorization: ApiKey`), none. It is presented on every request of the
+  command, including the `Authorization` header of the attach WebSocket
+  upgrade. A `401` names how to authenticate (`ah login --server …`, or an
+  `api_key_file` in the catalog entry) instead of reporting "no such session".
+- **Session renewal.** A stored session whose access token is past its expiry
+  (the recorded expiry, else the token's own `exp` claim) is renewed before the
+  first request; one the server refuses with `401` is renewed and the request
+  retried once. The endpoint follows how the session was obtained, which the
+  session store records (`kind`): an OSS API-key session uses the
+  `refresh_token` grant at `POST /api/v1/auth/token` (§3.1), a hosted platform
+  session `POST /api/v1/auth/refresh`; a session stored before `kind` existed
+  is an OSS session when its refresh token carries `token_use = oss_refresh`
+  (an OSS server answers the hosted endpoint with `401`, so the response alone
+  cannot tell), and otherwise tries the platform endpoint and falls back to the
+  grant when the server does not serve it. The new pair replaces the old one in one atomic write, under
+  the session store's lock and after re-reading the store, so concurrent
+  commands neither lose each other's sessions nor spend one refresh token
+  twice. A refused refresh fails the command with
+  "… could not be renewed (…); run `ah login --server <NAME|URL>` to sign in
+  again", and the stored session is left as it was.
+  Every request of the command renews this way, not only its JSON calls: the
+  session event stream (`session view`, `attach`, `logs --follow`), whose
+  `401` on connecting, or on a caller's reconnect, renews once and connects
+  again from the same cursor; the file, blob, export and download endpoints;
+  and the attach WebSocket upgrade. The renewal names the credential the
+  refused request actually presented, so concurrent requests renew once.
+- **`ah exec` and its workflow scripts.** A workflow script is handed
+  `AH_SDK_TOKEN`, the task-scoped credential its SDK calls need, and
+  `AH_REST_BASE_URL`. A REST credential is handed down only when the user gave
+  `ah exec` one explicitly (`--api-key`, `--bearer-token` or one of their
+  environment variables), in the variable of its scheme: an API key as
+  `AH_API_KEY`, a bearer token as `AH_BEARER`, with the other credential
+  variables cleared so the script's `ah` presents exactly that one. The
+  session `ah login` stored and the catalog entry's API key are not handed
+  down (Credential-Threat-Model.md T4b-4): an `ah` sub-tool the script runs
+  resolves them itself for `AH_REST_BASE_URL`, with renewal, while a copy in
+  the environment would be readable by every process of the run (including
+  programs an agent authored) and could not be renewed. To hand a script a
+  credential anyway, give it explicitly.
+
+**The executor's recording credential.** A session placed on an enrolled
+executor (§3.4) records there and uploads its recording to the hub
+(`POST /api/v1/sessions/{id}/recording/append` and `/finalize`). The executor
+holds no REST credential of the user's and must not: what it holds is its
+enrollment, the SVID its fleet connection to the hub is authenticated with
+(Executor-Enrollment.md §2). The upload's credential is derived from that:
+
+1. When the run starts, the executor asks the gateway, on a fresh stream of its
+   SVID-authenticated QUIC connection, for a token for that one session
+   (`IssueRecordingUploadToken { sessionId }`). The gateway takes the executor
+   id and organization from the connection's verified certificate, never from
+   the message, and issues a token only when the hub's durable placement row
+   (`hosted_executor_assignments`) places that session on that executor;
+   every refusal is answered identically and audited on the hub.
+2. The token is an HS256 JWT (`scope = recording_upload`, the session id, the
+   executor id, the organization, a one-hour expiry), signed with a key
+   derived (HMAC-SHA256, domain-separated) from the hub's session signing
+   secret — `AH_JWT_SECRET`, or the secret derived from `--server-token-key`
+   (§3.3). It never validates as a user's access or refresh token.
+   **A hub without a session secret** (no `AH_JWT_SECRET`, no
+   `--server-token-key`) signs with a random key that lives only as long as
+   the `ah server start` process, shared by its fleet gateway and its REST
+   stack, and logs that it does so at startup. Recordings still reach the
+   hub; tokens issued before a restart are refused after it and the executor
+   asks for new ones (step 4). A dedicated gateway process with no in-process
+   REST stack and no session secret issues none, because no REST replica
+   could verify a key of its own; it warns at startup, and each refusal is
+   audited.
+3. The executor presents it as `Authorization: AhRecordingToken <token>`, a
+   scheme of its own. A single-user hub accepts the scheme on exactly the two
+   recording routes of the session the token names, and the handlers re-check
+   at use time that the session is still placed on the executor the token was
+   issued to. Any other route, any other session, or a session placed
+   elsewhere since, is refused. The hosted platform does not accept the
+   scheme.
+4. When the hub refuses an expired token (or after a hub restart), the
+   uploader asks for a new one over the enrollment's connection that is live
+   then, and retries once. A refused request is terminal for that session's
+   upload, so a hub that cannot issue tokens costs one round trip, not the
+   shutdown flush's deadline.
+
+So the credential can append to and finalize the recordings of sessions
+placed on that executor and nothing else, it lives at most an hour, and no
+long-lived secret is copied to the executor. mTLS with the SVID on the REST
+upload itself was not chosen: the hub's REST listener does not verify client
+certificates (it may serve plain HTTP, or sit behind a reverse proxy that
+terminates TLS), so the SVID would not reach the code that authorizes the
+upload, while the fleet connection already verifies it end to end.
 
 **Attach is the primary way to observe and drive a session.** Agent Harbor
 runs the third-party agent under a PTY it controls, so `ah session attach`
@@ -198,10 +312,23 @@ ah agent start … --attach [--split <MODE>]
   (`--multiplexer`, else `terminal-multiplexer`, else the multiplexer the
   command runs in): `none` opens it in a new full window named after the
   session (`--title` overrides), the natural choice for full-screen agent
-  TUIs; `horizontal`/`vertical`/`auto` split the current window. If a window or
-  pane already attaches to that session (found through the AH adapter's title
-  hints and the low-level `list_windows`/`list_panes`), it is focused instead
-  of duplicated.
+  TUIs; `horizontal`/`vertical`/`auto` split the current window (a split that
+  cannot be made falls back to a window, as in the dashboard). If a window or
+  pane already attaches to that session, it is focused instead of duplicated:
+  the placement marks its pane through the multiplexer layer's pane markers
+  (`Multiplexer::tag_pane` / `find_tagged_panes`; tmux keeps them as the pane
+  option `@ah_attach_session`, zellij as the pane's name, GNU screen as a
+  split window's title), and on a backend without markers a `none`
+  placement is found again by its window title (`list_windows`), while a
+  split there is placed with a warning that it will not be found again (the
+  per-backend rules are in [CLI → session](CLI/session.md#ah-session-attach)). The placed
+  pane runs the plain `ah session attach [--server <NAME|URL>] <ID>` with the
+  server the user named, never a credential on its command line or in its
+  environment, so an explicit `--api-key`/`--bearer-token`/`--token` is
+  refused with `--split`. Inside tmux the placement goes to the server and
+  session the command runs in. One library function
+  (`ah_tui_multiplexer::AwMultiplexer::place_task_layout`) holds the placement
+  for both the dashboard's launcher and `ah session attach`.
 - **`--running`** opens a placement for every running session of the user
   (optionally on one executor) that has none yet — idempotent, so it restores
   "one window per running session" after a reboot. `--split` defaults to
@@ -228,6 +355,143 @@ A session placed on executor X needs the account's credential on X:
   unlock); the daemon's background sync materializes pulled accounts; deleted
   accounts propagate as tombstones; encrypted-at-rest accounts launch through
   the unlocked vault.
+
+Each of these is specified below. The credential-level rules (what syncs, the
+object formats) are in [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md);
+the commands are in [CLI/credentials.md](CLI/credentials.md).
+
+#### 3.6.1 Enrolling a device into an existing vault (G2)
+
+`ah credentials device enroll [--server <NAME|URL>] [--device-name <NAME>]
+[--passphrase <P>] [--wait <SECONDS>] [--vault-fingerprint <FP>] [--no-pull]`
+enrolls the host it runs on as a device of the vault the user's other machines
+already share. It needs a session for the server (`ah login`) or a catalog
+entry, and no vault on the host. It:
+
+1. generates this host's device keypair and posts an enrollment request (public
+   keys, name, fingerprint, self-signature: no secret) to the server's **blind
+   enrollment relay**;
+2. prints the request's **fingerprint** (`XXXX:XXXX:XXXX:XXXX` and a word
+   phrase) and waits, up to `--wait` (default 900 s), for an approval;
+3. receives the **grant**, verifies it, joins the vault, protects it with a
+   passphrase of **this device's own** (`--passphrase`, `AH_VAULT_PASSPHRASE`
+   or a prompt), leaves it unlocked, and pulls (`--no-pull` skips the pull).
+
+The approval is the operator's act on a device that already holds the vault:
+`ah credentials device pending` lists the waiting requests with their
+fingerprints, and `ah credentials device approve <FINGERPRINT>` wraps the vault
+key to the one whose fingerprint the operator typed (at least the first 16 hex
+digits; it must match exactly one request, and a fingerprint that matches none
+approves nothing). The fingerprint is read off the joining machine's screen and
+typed on the trusted one; there is no `--yes`, no auto-approval, and no way for
+the server to approve. `device list` shows the **vault fingerprint** so that a
+joining device can pin it with `--vault-fingerprint`: a grant from a different
+vault (a relay answering with a vault of its own) is then refused before
+anything is written. Without the pin the joiner cannot tell which vault answered:
+it prints the vault fingerprint it joined, to be compared with `device list` on a
+trusted device, and the server's relay is trusted to that extent.
+
+The relay (`/api/v1/vault/enrollments`, open server only) stores two opaque
+JSON documents per request and never holds the User Master Key:
+
+- the **request** (`EnrollmentRequest`): device id, name, X25519 and Ed25519
+  public keys, fingerprint, Ed25519 self-signature;
+- the **grant** (`ah-vault-enrollment-grant/v1`): the UMK wrapped to the joiner's
+  X25519 key, the inviter's Ed25519 signature over the joiner's keys, the vault
+  identity public keys, the identity private keys wrapped under the UMK, and the
+  device roster. Ciphertext and public keys only.
+
+Entries expire after one hour, at most 32 are held per owner, and a document is
+bounded to 256 KiB. The approver re-verifies the request's self-signature and
+recomputes its fingerprint from the carried keys; the joiner verifies the
+inviter signature, that the grant names its own device, and that the identity
+keys open under the UMK. A request that fails any check is skipped or refused,
+and the joiner writes nothing.
+
+#### 3.6.2 Background sync materializes pulled accounts (G9a)
+
+The daemon's background sync pass (`AH_VAULT_SYNC_INTERVAL_SECS`, default 300 s)
+does what `ah credentials pull` does after its transfer: it opens the pulled
+objects with the unlocked vault and writes the accounts into the credential
+registry, so a pulled account launches with `ah agent start --account` with no
+`pull`. The pass unlocks the vault without a prompt (`AH_VAULT_PASSPHRASE`, the
+passphrase file, or the OS keystore); a locked vault only pulls (installing the opaque
+ciphertext; a push that meets a conflict has to open the local object), and
+materialization waits for a pass that can open it. Every pass
+re-applies every registry envelope the vault holds, not only the objects it
+pulled, so an object whose materialization failed once is retried by the next
+pass instead of staying synced-but-absent. The registry
+→ vault reconcile of a `push` is **not** part of the background pass: sealing is
+the operator's act (`push`, or the seal `mint`/`add`/`import` perform), and the
+daemon never starts fanning out a login that the sync policy or a proxy's
+custody keeps local.
+
+#### 3.6.3 Deleting an account across devices (G9c)
+
+`ah credentials remove` of an account that this vault has sealed also seals a
+**deletion tombstone** under the account's object id (format and rules in
+[Credential-Minting-and-Sync.md § Deleting an account across
+devices](Credential-Minting-and-Sync.md#deleting-an-account-across-devices)).
+The next push uploads it; a pull (or background pass) on another device removes
+that device's copy. An account the sync policy never sealed (a rotating login
+not opted in, a refused device-bound session) has no object and gets no
+tombstone: a skipped or refused credential is never turned into a deletion.
+
+#### 3.6.4 Encrypted-at-rest accounts launch through the vault (G9b)
+
+An account the registry records as encrypted at rest cannot be read at launch
+without its passphrase. `ah agent start --account` therefore reads such an
+account from the vault object that holds the same credential, when the vault can
+be unlocked without a prompt; with the vault locked it fails naming the remedy
+(`ah credentials unlock`, or `AH_VAULT_PASSPHRASE`) instead of the bare
+"passphrase required". A pulled encrypted-origin account is materialized only
+when the pass has the vault passphrase in hand (the `.enc` file is written
+under it); a keystore-only unlock reports it `skipped` with that reason.
+
+#### 3.6.5 Launcher projection to a remote executor
+
+`ah agent start --server <S> --executor <ID> --account <A>` places the session
+on executor `<ID>` and delivers `<A>`'s credential to it **sealed**, so the
+server never holds it:
+
+- The executor host must be a device of the user's vault (§ 3.6.1). Its daemon
+  advertises the **`vault.device`** feature (attribute `deviceId`) at Hello; the
+  launching client reads it from `GET /api/v1/executors/{id}/features`. An
+  executor that does not advertise it fails the launch before any task exists.
+- The client reads the account from its registry (through the vault for an
+  encrypted entry) and builds the `ah-credential-projection/v1` payload. Only a
+  **Claude setup-token** account is projected: it is self-contained, a rotating
+  login would be fought over by two machines, and it is delivered as
+  environment, never as a file. Any other account is refused with the reason.
+  A launch with `--account` and no `--executor` is refused too: a credential
+  cannot be sealed for a machine the server has not yet chosen.
+- The client seals the payload for the executor's device
+  (`Vault::seal_projection`: under the UMK, then under a fresh key wrapped only to
+  the executor's X25519 key, bound to a per-launch context). The sealed envelope
+  (`device_id`, `context`, hex `envelope`) travels as the
+  `agentHarbor.credentialProjection` label of `POST /api/v1/tasks`. The server
+  removes the label from the stored labels (it is never echoed), validates its
+  shape only, and carries it as the `credential_projection` field of the placed
+  `ExecuteAgent` through its durable command queue. It can neither open nor forge
+  it.
+- The executor opens it before the agent runs, with its own device key (the
+  daemon's environment must supply `AH_VAULT_PASSPHRASE`: the device key is sealed
+  under the passphrase-derived key, which an OS-keystore unlock does not open),
+  checks the payload's ten-minute lifetime and that it is for the agent being
+  started, and applies the launch-projection rule: `CLAUDE_CODE_OAUTH_TOKEN` is the
+  token and `ANTHROPIC_API_KEY` is blanked, so an API key in the executor's
+  environment cannot shadow the subscription token. The run never starts without
+  the credential it carries; an executor that cannot open it refuses the run
+  with `credentials_refused` and a message naming the remedy.
+- The passphrase stays with the daemon: the recorder that starts the agent never
+  passes `AH_VAULT_PASSPHRASE` or `AH_VAULT_PASSPHRASE_FILE` on to it (a caller may
+  still name them explicitly), so a model-run command on the executor cannot unlock
+  the vault with the daemon's own secret.
+
+What this does not protect against: a hub that is also malicious can place its
+own session with a copied envelope within the ten minutes and make the agent
+print its environment. The hub is the user's own server (§ 1); the guarantee is
+that no storage, log or relay on the way holds the credential in the clear.
 
 ### 3.7 Configuration on every OS
 
@@ -309,3 +573,18 @@ after this campaign:
 - **Hard credentials** ([Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md)):
   2FA factors as vault objects, a `2fa code` command, real-origin soft-passkey
   registration, provider acceptance probes, unattended re-login adapters.
+- **Alternative and complementary distributed execution models**: alongside
+  leader/follower multi-OS orchestration ([Multi-OS-Testing.md](Multi-OS-Testing.md),
+  where a leader workspace syncs its tree via Mutagen and fans out commands with
+  `ah agent followers run`), two additional multi-machine execution models are
+  under active exploration across a fleet:
+  1. **Reprobuild distributed builds** — delegating cross-platform compilation,
+     testing, and hermetic environment materialization directly to the
+     deterministic Reprobuild build/provisioning engine across enrolled fleet
+     hosts and shared binary caches without mirroring full working trees.
+  2. **Live session and leadership migration across machines** — moving an
+     active coding session itself between executors or operating systems via
+     authoritative leader handoff (`ah agent command switch-os` in
+     [Session-Leadership-Migration.md](Session-Leadership-Migration.md)) or
+     cross-machine / cross-harness transcript and state migration
+     (`ah session migrate` in [Native-Session-Migration.md](Native-Session-Migration.md)).

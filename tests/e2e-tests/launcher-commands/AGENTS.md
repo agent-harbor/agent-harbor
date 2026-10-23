@@ -28,7 +28,8 @@ tests/e2e-tests/launcher-commands/
     ├── launcher_sandbox.rs            # CLI: sandbox and MCP flags in --help
     ├── launcher_recording.rs          # CLI: recording interface flags, all launchers exist
     ├── launcher_desktop_browser.rs    # CLI: --desktop, --browser, --web in --help
-    └── launcher_acp.rs               # CLI: --acp flag in all launchers
+    ├── launcher_acp.rs               # CLI: --acp flag in all launchers
+    └── launcher_resume_carry.rs      # E2E: resumed launch carries the seeded session (real agents)
 ```
 
 Unit tests for flag wiring live in `crates/ah-cli/src/common_agent_flags.rs` (30 tests).

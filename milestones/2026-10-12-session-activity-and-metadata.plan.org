@@ -555,7 +555,7 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     ah-cli direct_session_activity suite this fix makes pass.
 
     Open: issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org;
-    issues/2026-10-12-task-launch-records-store-the-requested-repo-url-with-credentials.org
+    issue =2026-10-12-task-launch-records-store-the-requested-repo-url-with-credentials=, fixed in =2a8e75e4fe=
     (closed by the re-review follow-up below). The skill edit landed in
     bec8ff585, in the split agentic-development pages. Shared code touched:
     AhrWriter::flush_block (every AHR writer), SessionStore::update (every
@@ -613,7 +613,7 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     crates/ah-rest-server/tests/complete_rest_m10_session_branching.rs
     task_launch_stores_no_repository_credentials.
 
-    Closed: issues/2026-10-12-task-launch-records-store-the-requested-repo-url-with-credentials.org.
+    Closed: issue =2026-10-12-task-launch-records-store-the-requested-repo-url-with-credentials=, fixed in =2a8e75e4fe=.
     Filed: issues/2026-10-13-agent-start-rs-exceeds-the-large-file-hook-so-every-edit-skips-it.org
     (start.rs was already over 1 MiB on agents; the start.rs commit skipped
     only that hook). Still open:

@@ -58,8 +58,10 @@ use ah_domain_types::agent_version::{check_version_in_range, parse_agent_version
 use ah_domain_types::monitor_bootstrap::{
     DeferredToolAnnouncement, HarnessConversation, StreamWatchToolContract,
 };
+use ah_domain_types::tui_inject::InjectionBoundary;
 
 use super::hook::HookFormat;
+use super::tui::TurnHookFormat;
 
 /// The key Cline is recorded under. Cline has no [`AgentType`] variant (Agent
 /// Harbor does not launch it); a caller names it as
@@ -358,6 +360,264 @@ pub const UNQUALIFIED_STREAM_WATCH_TOOLS: &[(&str, &str)] = &[
     ),
 ];
 
+/// One agent's TUI-injection contract (milestone M6) and the version range it
+/// was verified against: where in the agent's work text typed into its input
+/// lands, and that the recorder can tell that moment apart.
+///
+/// The recorder types the session's events as a bracketed paste followed by
+/// the submit key (`ah_domain_types::tui_inject`). A row claims, for its whole
+/// range, three things: the agent enables bracketed-paste mode (so a
+/// multi-line notice is one paste, not a sequence of submits); a carriage
+/// return after the paste submits it; and the boundary is observable — for
+/// [`InjectionBoundary::NextTurn`] the recorder receives the agent's turn end
+/// and turn start (Claude Code's `Stop` / `UserPromptSubmit` hooks, which
+/// Agent Harbor's launcher installs as `ah agent fs snapshot --activity`), for
+/// [`InjectionBoundary::MidTurnSteer`] the agent submits text entered during
+/// a running turn into that turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedTuiInjection {
+    /// The agent key ([`AgentType`]'s snake-case name).
+    pub agent: &'static str,
+    /// Where an injection lands.
+    pub boundary: InjectionBoundary,
+    /// The lowest verified version, inclusive.
+    pub first: &'static str,
+    /// The highest verified version, inclusive.
+    pub last: &'static str,
+    /// How the recorder learns the agent's turn boundaries.
+    pub hooks: TuiTurnSignal,
+    /// What the claim was checked against.
+    pub evidence: &'static str,
+}
+
+/// How the recorder learns a next-turn agent's turn boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiTurnSignal {
+    /// Claude Code's `Stop` / `UserPromptSubmit` hooks, which its launcher
+    /// installs with the snapshot hooks (`ah agent fs snapshot --activity`).
+    ClaudeSnapshotHooks,
+    /// Hooks the launcher installs in the agent's own format
+    /// ([`super::tui::install_turn_hooks`], `ah agent turn-boundary`).
+    Install(TurnHookFormat),
+    /// None needed: a steering agent is typed into whenever its composer is
+    /// free.
+    NotNeeded,
+}
+
+/// The agents whose input Agent Harbor's recorder may type a session's events
+/// into (the `inject-next-turn` and `inject-mid-turn` tiers), each with the
+/// versions it was verified against.
+///
+/// An agent absent from this table is never typed into: without an observable
+/// boundary, text typed at an unknown moment can land inside the operator's
+/// composition, or answer a prompt the agent is showing.
+pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
+    VerifiedTuiInjection {
+        agent: "claude_code",
+        boundary: InjectionBoundary::NextTurn,
+        first: "2.1.140",
+        last: "2.1.300",
+        evidence: "the real claude-code 2.1.140, 2.1.200, 2.1.272 and 2.1.300 binaries enable \
+                   bracketed-paste mode (ESC [ ? 2004 h) as soon as their TUI starts, observed \
+                   under a PTY; the `Stop` and `UserPromptSubmit` hook events Agent Harbor's \
+                   launcher installs (crates/ah-agents/src/claude.rs snapshot_hook_settings, \
+                   `ah agent fs snapshot --activity awaiting-input|resumed`, which reach the \
+                   recorder's IPC socket as `Activity`) are named in every claude-code build \
+                   2.1.140..=2.1.300 in the Nix store (124 builds scanned); Claude Code holds \
+                   text typed during a turn until that turn's tool batch returns, so the turn \
+                   end the `Stop` hook reports is the boundary",
+        hooks: TuiTurnSignal::ClaudeSnapshotHooks,
+    },
+    VerifiedTuiInjection {
+        agent: "codex",
+        boundary: InjectionBoundary::MidTurnSteer,
+        first: "0.154.0",
+        last: "0.162.1",
+        evidence: "codex-rs/tui read at every release tag rust-v0.154.0..=rust-v0.162.1: the \
+                   composer's submit key returns InputResult::Submitted while a task runs \
+                   (bottom_pane/chat_composer.rs `handle_submission(self.queue_submissions)`), \
+                   chatwidget/input_flow.rs submits it at once (`submit_user_message`), and \
+                   app/thread_routing.rs sends AppCommand::UserTurn for a thread with an \
+                   active turn as `turn/steer` into that turn; tui.rs enables bracketed paste \
+                   (EnableBracketedPaste), observed as ESC [ ? 2004 h from the real 0.154.0 and \
+                   0.162.1 binaries under a PTY; the `turn/steer` method is in every codex \
+                   build 0.137.0..=0.162.1 in the Nix store",
+        hooks: TuiTurnSignal::NotNeeded,
+    },
+    VerifiedTuiInjection {
+        agent: "gemini",
+        boundary: InjectionBoundary::NextTurn,
+        first: "0.40.1",
+        last: "0.66.0-nightly.20261013.g204db94ae",
+        evidence: "packages/core/src/core/client.ts: `BeforeAgent` fires once per user prompt \
+                   (`hasFiredBeforeAgent`), `AfterAgent` once at the end of the turn — only on \
+                   the outermost call with no pending tool calls — and the TUI returns to idle \
+                   only after it (`fireAfterAgentHookSafe`); identical at tags v0.35.0, v0.54.0, \
+                   v0.59.0, v0.62.0, v0.64.0 and HEAD 21976e977 (v0.19–v0.23 fired AfterAgent \
+                   per tool round, so they are excluded), present in the installed 0.40.1, \
+                   0.43.0, 0.47.0 and 0.64.0 bundles; hooks are on by default \
+                   (`hooksConfig.enabled`, v0.28.0+), load only in a trusted folder, and their \
+                   environment keeps `GEMINI_CLI_` names; terminalCapabilityManager.ts always \
+                   enables bracketed paste (ESC [ ? 2004 h, observed from the real 0.64.0 under \
+                   a PTY); a CR within 40 ms of a paste becomes a newline (InputPrompt.tsx), so \
+                   the recorder's 500 ms submit gap is required; Enter during a turn queues the \
+                   text for the next turn (useMessageQueue.ts). The verified hook (0.64.0+) \
+                   outranks this row",
+        hooks: TuiTurnSignal::Install(TurnHookFormat::Gemini),
+    },
+    VerifiedTuiInjection {
+        agent: "qwen",
+        boundary: InjectionBoundary::NextTurn,
+        first: "0.14.5",
+        last: "0.23.4",
+        evidence: "the installed qwen-code 0.14.5 and 0.23.4 bundles: Claude-style hooks \
+                   (`UserPromptSubmit`, `Stop`, `StopFailure`) read from settings.json, on \
+                   unless `disableAllHooks`; `Stop` fires when the model asked for no more \
+                   tools and the turn was not aborted, `StopFailure` on an API error or loop \
+                   (chunk-DCRVSIK6.js); the hook environment is the process environment minus \
+                   Qwen's own daemon secrets (sanitizeChildEnv); `useBracketedPaste` enables \
+                   bracketed paste (ESC [ ? 2004 h, observed from the real 0.23.4 under a \
+                   PTY); 0.4.0 has no hooks",
+        hooks: TuiTurnSignal::Install(TurnHookFormat::Qwen),
+    },
+    VerifiedTuiInjection {
+        agent: "goose",
+        boundary: InjectionBoundary::NextTurn,
+        first: "1.50.1",
+        last: "1.50.1",
+        evidence: "goose crates/goose/src/hooks/mod.rs and agent.rs at tag v1.50.1 (hooks \
+                   arrived in v1.34.0, commit 40d4b118b): `UserPromptSubmit` fires in `reply()` \
+                   for every agent-visible user message and `Stop` when the reply stream \
+                   finishes, before the CLI prompt returns; hooks load from \
+                   `$HOME/.agents/plugins/<name>/hooks/hooks.json` with no manifest; the \
+                   installed 1.50.1 binary carries `UserPromptSubmit` and `hooks.json`; the \
+                   CLI does not read input during a turn, and rustyline enables bracketed paste \
+                   at each prompt (ESC [ ? 2004 h observed from the real 1.50.1 under a PTY)",
+        hooks: TuiTurnSignal::Install(TurnHookFormat::Goose),
+    },
+    VerifiedTuiInjection {
+        agent: "grok",
+        boundary: InjectionBoundary::NextTurn,
+        first: "1.0.40",
+        last: "1.0.52",
+        evidence: "the hook documentation embedded in the installed grok 1.0.40, 1.0.41 and \
+                   1.0.52 binaries: Claude-compatible hooks in `~/.grok/hooks/*.json`, global \
+                   hooks always trusted, and the documented busy/idle recipe — \
+                   `UserPromptSubmit` busy, `Stop` / `StopFailure` / `StopCancelled` idle; \
+                   bracketed paste observed (ESC [ ? 2004 h) from the real 1.0.41 and 1.0.52 \
+                   under a PTY; Enter during a turn queues the text by default \
+                   (`follow_up_behavior = \"queue\"`)",
+        hooks: TuiTurnSignal::Install(TurnHookFormat::Grok),
+    },
+    VerifiedTuiInjection {
+        agent: "copilot",
+        boundary: InjectionBoundary::NextTurn,
+        first: "1.0.40",
+        last: "1.0.40",
+        evidence: "the app.js the installed github-copilot-cli 1.0.40 (the dev shell's \
+                   `copilot`) unpacks: hooks from `$COPILOT_HOME/hooks/**/*.json` run as \
+                   `bash --norc --noprofile -c`; `userPromptSubmitted` fires at the start of \
+                   `runAgenticLoop`, `agentStop` at its end after every tool call (skipped on \
+                   abort, rejection or error, which leaves the session without a boundary \
+                   until its next turn end); the input hook writes ESC [ ? 2004 h on mount \
+                   (observed under a PTY); no other build was inspected",
+        hooks: TuiTurnSignal::Install(TurnHookFormat::Copilot),
+    },
+    VerifiedTuiInjection {
+        agent: "cursor-cli",
+        boundary: InjectionBoundary::NextTurn,
+        first: "2026.01.17",
+        last: "2026.10.14",
+        evidence: "the cursor-agent bundles of every installed build 2026-01-17..=2026.10.14 \
+                   (190.index.js, 7000.index.js, 9494.index.js): `beforeSubmitPrompt` and \
+                   `stop` hooks from `~/.cursor/hooks.json`, run in the interactive TUI, `stop` \
+                   after the turn's stream with status completed / aborted / error; the prompt \
+                   input writes ESC [ ? 2004 h on mount; Enter while busy queues a follow-up \
+                   for after `stop` (the 2026-01-02 build has no `stop` hook)",
+        hooks: TuiTurnSignal::Install(TurnHookFormat::Cursor),
+    },
+    VerifiedTuiInjection {
+        agent: "anti_gravity",
+        boundary: InjectionBoundary::NextTurn,
+        first: "1.1.26",
+        last: "1.3.5",
+        evidence: "the \"Lifecycle Hooks (hooks.json)\" document embedded in the installed agy \
+                   1.1.26, 1.2.2, 1.2.3 and 1.3.5 binaries: hook sets in \
+                   `~/.gemini/config/hooks.json`, `Stop` when the execution loop terminates \
+                   (reachable from 1.1.10 per the changelog), `PreInvocation` before every \
+                   model call (it has no prompt event), handlers answering JSON on stdout; \
+                   bracketed paste observed (ESC [ ? 2004 h) from the real 1.2.3 under a PTY; \
+                   follow-up messages queue until the turn ends",
+        hooks: TuiTurnSignal::Install(TurnHookFormat::AntiGravity),
+    },
+    VerifiedTuiInjection {
+        agent: "open_code",
+        boundary: InjectionBoundary::NextTurn,
+        first: "1.1.30",
+        last: "1.19.0",
+        evidence: "the installed opencode 1.1.30, 1.14.31, 1.16.2, 1.17.9 and 1.19.0 binaries: \
+                   `SessionStatus.set` publishes `session.status` busy / retry / idle on the \
+                   plugin bus (idle when the runner finishes, also on error), plugins load \
+                   from `{plugin,plugins}/*.{ts,js}` in every config directory including \
+                   `$XDG_CONFIG_HOME/opencode`, and a child session has a `parentID`; the TUI \
+                   emits ESC [ ? 2004 h (observed from the real 1.19.0 under a PTY); Enter \
+                   while busy queues the message (\" QUEUED \"). `experimental.hook` \
+                   `session_completed` is schema-only and gone from 1.14.31",
+        hooks: TuiTurnSignal::Install(TurnHookFormat::OpenCode),
+    },
+];
+
+/// Surveyed agents Agent Harbor launches whose input is **not** typed into,
+/// with why — the reason a degraded session logs.
+pub const UNQUALIFIED_TUI_INJECTION: &[(&str, &str)] = &[(
+    "amp",
+    "Amp (0.0.1782851652, 0.0.1792022479) has no shell hooks; its TypeScript plugin API has \
+     `agent.start` / `agent.end`, but they could not be shown to fire in the interactive TUI \
+     (`amp plugins exec … agent.end` did not call the handler, and lifecycle hooks may be \
+     skipped while plugins load), and Enter during a turn steers it rather than waiting, so no \
+     boundary is verified",
+)];
+
+/// The TUI-injection row of `agent`, if it has one.
+pub fn tui_injection_row(agent: &str) -> Option<&'static VerifiedTuiInjection> {
+    VERIFIED_TUI_INJECTION.iter().find(|row| row.agent == agent)
+}
+
+/// Whether, and how, TUI injection applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TuiTier {
+    /// The agent's reported version is inside the verified range: the
+    /// recorder may type events at `boundary`.
+    Verified {
+        /// Where an injection lands.
+        boundary: InjectionBoundary,
+        /// The verified range, inclusive.
+        verified_first: String,
+        /// The verified range, inclusive.
+        verified_last: String,
+    },
+    /// The agent has a verified contract, but the reported version is not
+    /// one it was verified for. Nothing is typed.
+    Unverified {
+        /// The boundary verified for other versions.
+        boundary: InjectionBoundary,
+        /// What the agent reported, verbatim.
+        reported_version: Option<String>,
+        /// The verified range, inclusive.
+        verified_first: String,
+        /// The verified range, inclusive.
+        verified_last: String,
+        /// Why the reported version does not qualify.
+        reason: String,
+    },
+    /// No contract is known for this agent.
+    Absent {
+        /// Why.
+        reason: String,
+    },
+}
+
 /// The delivery tiers of `specs/Agent-Notification-Channel.md` § "Tiers", in
 /// the order the spec lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -493,6 +753,8 @@ pub struct NotificationCapability {
     pub hook: HookTier,
     /// The `native-stream` tier.
     pub stream: StreamTier,
+    /// The TUI-injection tiers (`inject-next-turn`, `inject-mid-turn`).
+    pub tui: TuiTier,
 }
 
 impl NotificationCapability {
@@ -552,6 +814,40 @@ impl NotificationCapability {
         )
     }
 
+    /// What `[anti_halting.process_timeouts] mode = "auto"` resolves a
+    /// foreground command's stall against
+    /// (`ah_command_trace_server::anti_halting::ProcessTimeouts::resolve`):
+    /// [`Self::acts_during_foreground_command`], and — for the log — the row
+    /// and version it rests on, or why there is none.
+    pub fn foreground_delivery(
+        &self,
+    ) -> ah_command_trace_server::anti_halting::ForegroundDeliveryCapability {
+        let version = self.reported_version.as_deref().unwrap_or("(no version reported)");
+        let basis = match &self.stream {
+            StreamTier::Verified {
+                tool,
+                acts_during_foreground_command: true,
+                ..
+            } => format!(
+                "{} {version}: its verified `{}` stream tool delivers output while a foreground \
+                 command runs",
+                self.agent, tool.name
+            ),
+            StreamTier::Verified { tool, .. } => format!(
+                "{} {version}: output of its `{}` stream tool waits until a foreground tool call \
+                 returns",
+                self.agent, tool.name
+            ),
+            StreamTier::Unverified { reason, .. } | StreamTier::Absent { reason } => {
+                format!("{reason}, so it is treated as blocked by a foreground command")
+            }
+        };
+        ah_command_trace_server::anti_halting::ForegroundDeliveryCapability {
+            acts_during_foreground_command: self.acts_during_foreground_command(),
+            basis,
+        }
+    }
+
     /// The tier a session of this agent is delivered through.
     ///
     /// A verified background stream-watching tool is `native-stream` when the
@@ -571,8 +867,21 @@ impl NotificationCapability {
     ///
     /// A verified hook is `native-hook`. Otherwise the spec's fallback
     /// applies (§ "Survey results"): `proxy-inject` when the agent's traffic
-    /// passes the Active Proxy, and `none` — human sinks only — when it does
-    /// not.
+    /// passes the Active Proxy. A session whose traffic passes no proxy is
+    /// served by TUI injection when the agent's TUI contract is verified for
+    /// this version — `inject-mid-turn` where the agent submits text typed
+    /// during a running turn into it (Codex's `turn/steer`), `inject-next-turn`
+    /// where it is held to the next prompt boundary — and `none`, human sinks
+    /// only, otherwise.
+    ///
+    /// TUI injection types into the operator's own input surface, so it is
+    /// chosen only where nothing else reaches the agent: a proxied session
+    /// keeps the note, which occupies no input, and a verified hook keeps
+    /// delivering at the next tool call. Each session therefore has exactly
+    /// one tier that drains its queue into the agent; the shared reader
+    /// positions (`ah_domain_types::tui_inject::AGENT_INJECTING_READERS`) keep
+    /// a tier change between two launches of one session from repeating an
+    /// event.
     pub fn delivery_tier(&self, proxied: bool) -> NotificationTier {
         if proxied && self.verified_stream_tool().is_some() {
             NotificationTier::NativeStream
@@ -581,7 +890,28 @@ impl NotificationCapability {
         } else if proxied {
             NotificationTier::ProxyInject
         } else {
-            NotificationTier::None
+            match self.verified_tui() {
+                Some(InjectionBoundary::MidTurnSteer) => NotificationTier::InjectMidTurn,
+                Some(InjectionBoundary::NextTurn) => NotificationTier::InjectNextTurn,
+                None => NotificationTier::None,
+            }
+        }
+    }
+
+    /// Where the recorder may type events into this agent, only when the
+    /// agent's TUI contract was verified for this version.
+    pub fn verified_tui(&self) -> Option<InjectionBoundary> {
+        match &self.tui {
+            TuiTier::Verified { boundary, .. } => Some(*boundary),
+            _ => None,
+        }
+    }
+
+    /// Why TUI injection is not used, for a log line; `None` when it is.
+    pub fn tui_degradation(&self) -> Option<String> {
+        match &self.tui {
+            TuiTier::Verified { .. } => None,
+            TuiTier::Unverified { reason, .. } | TuiTier::Absent { reason } => Some(reason.clone()),
         }
     }
 }
@@ -625,6 +955,45 @@ pub fn notification_capability_for_key(
         reported_version: reported_version.map(str::to_string),
         hook,
         stream: stream_tier(agent, reported_version),
+        tui: tui_tier(agent, reported_version),
+    }
+}
+
+/// The TUI-injection tier of `agent` at `reported_version`.
+fn tui_tier(agent: &str, reported_version: Option<&str>) -> TuiTier {
+    let Some(row) = tui_injection_row(agent) else {
+        let reason = UNQUALIFIED_TUI_INJECTION
+            .iter()
+            .find(|(unqualified, _)| *unqualified == agent)
+            .map(|(_, reason)| (*reason).to_string())
+            .unwrap_or_else(|| {
+                format!(
+                    "no TUI-injection contract is verified for {agent}: Agent Harbor cannot \
+                     tell when text typed into its input would land at a prompt boundary \
+                     rather than inside the operator's composition or a prompt the agent shows"
+                )
+            });
+        return TuiTier::Absent { reason };
+    };
+    match qualifies_range(
+        row.agent,
+        &format!("{} TUI-injection contract", row.boundary.tier_name()),
+        row.first,
+        row.last,
+        reported_version,
+    ) {
+        Ok(()) => TuiTier::Verified {
+            boundary: row.boundary,
+            verified_first: row.first.to_string(),
+            verified_last: row.last.to_string(),
+        },
+        Err(reason) => TuiTier::Unverified {
+            boundary: row.boundary,
+            reported_version: reported_version.map(str::to_string),
+            verified_first: row.first.to_string(),
+            verified_last: row.last.to_string(),
+            reason,
+        },
     }
 }
 
@@ -748,8 +1117,12 @@ mod tests {
         let claude = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
         assert_eq!(claude.hook, HookTier::Absent);
         // Claude Code has no hook contract, but its Monitor tool is the
-        // `native-stream` tier once the proxy can bootstrap it (M9).
-        assert_eq!(claude.delivery_tier(false), NotificationTier::None);
+        // `native-stream` tier once the proxy can bootstrap it (M9), and
+        // unproxied its recorder types events at its next prompt (M6).
+        assert_eq!(
+            claude.delivery_tier(false),
+            NotificationTier::InjectNextTurn
+        );
         assert_eq!(claude.delivery_tier(true), NotificationTier::NativeStream);
         let goose = notification_capability(&AgentType::Goose, Some("1.46.0"));
         assert_eq!(goose.hook, HookTier::Absent);
@@ -823,6 +1196,76 @@ mod tests {
         }
     }
 
+    /// The record's answer for `[anti_halting.process_timeouts] mode = "auto"`
+    /// (Agent Notification Channel M11): Claude Code at a verified version
+    /// cannot act on `ah agent monitor` output during a foreground command, so
+    /// its foreground stalls resolve to `auto_background`; neither can an
+    /// unverified version or an agent with no verified stream tool; a verified
+    /// row that can resolves to `monitor`. Pins the record → resolution path
+    /// end to end, through the production `ProcessTimeouts::resolve`.
+    #[test]
+    fn test_the_capability_record_selects_the_process_timeout_delivery() {
+        use ah_command_trace_server::anti_halting::{
+            CommandLaunch, ProcessTimeoutMode, ProcessTimeouts,
+        };
+        use ah_hang_diag::StallDelivery;
+
+        let auto = ProcessTimeouts::default();
+        assert_eq!(auto.mode, ProcessTimeoutMode::Auto);
+        let resolve = |capability: &NotificationCapability, launch: &CommandLaunch| {
+            auto.resolve(launch, &capability.foreground_delivery())
+        };
+        let foreground = CommandLaunch::Foreground;
+        let background = CommandLaunch::Background {
+            evidence: "left running".into(),
+        };
+
+        let claude = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
+        let resolved = resolve(&claude, &foreground);
+        assert_eq!(resolved.delivery, StallDelivery::InBand, "{resolved:?}");
+        assert_eq!(resolved.mode, ProcessTimeoutMode::AutoBackground);
+        assert!(
+            resolved.reason.contains("claude_code 2.1.272") && resolved.reason.contains("Monitor"),
+            "{}",
+            resolved.reason
+        );
+        assert_eq!(
+            resolve(&claude, &background).delivery,
+            StallDelivery::Monitor,
+            "a background command never blocks the agent"
+        );
+
+        for (agent, version) in [
+            (AgentType::ClaudeCode, Some("2.1.139")),
+            (AgentType::ClaudeCode, None),
+            (AgentType::Codex, Some("0.162.1")),
+            (AgentType::Unknown("frobnicator".into()), None),
+        ] {
+            let capability = notification_capability(&agent, version);
+            let resolved = resolve(&capability, &foreground);
+            assert_eq!(
+                resolved.delivery,
+                StallDelivery::InBand,
+                "{agent:?} {version:?}: no verified stream tool — treated like Claude Code: {}",
+                resolved.reason
+            );
+        }
+
+        // A verified row that acts during a foreground command (none is
+        // recorded yet) is delivered on the queue.
+        let mut acting = claude.clone();
+        if let StreamTier::Verified {
+            acts_during_foreground_command,
+            ..
+        } = &mut acting.stream
+        {
+            *acts_during_foreground_command = true;
+        }
+        let resolved = resolve(&acting, &foreground);
+        assert_eq!(resolved.delivery, StallDelivery::Monitor, "{resolved:?}");
+        assert!(resolved.reason.contains("delivers output while a foreground command runs"));
+    }
+
     #[test]
     fn surveyed_facilities_that_do_not_qualify_say_why() {
         let codex = notification_capability(&AgentType::Codex, Some("0.162.1"));
@@ -838,5 +1281,113 @@ mod tests {
             unknown.stream_degradation().as_deref(),
             Some("no background stream-watching tool is known for frobnicator")
         );
+    }
+}
+
+#[cfg(test)]
+mod tui_tests {
+    use super::*;
+
+    #[test]
+    fn every_verified_tui_range_parses_and_is_ordered() {
+        for row in VERIFIED_TUI_INJECTION {
+            let first = parse_agent_version(row.first).expect("first parses");
+            let last = parse_agent_version(row.last).expect("last parses");
+            assert!(first <= last, "{}: {} > {}", row.agent, row.first, row.last);
+            assert!(
+                !row.evidence.is_empty(),
+                "{}: a row cites its evidence",
+                row.agent
+            );
+        }
+    }
+
+    /// TUI injection serves only a session whose traffic passes no proxy and
+    /// that no native tier reaches, and only at a verified version.
+    #[test]
+    fn tui_injection_is_the_tier_only_where_nothing_else_reaches_the_agent() {
+        let claude = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
+        assert_eq!(
+            claude.delivery_tier(false),
+            NotificationTier::InjectNextTurn
+        );
+        assert_eq!(claude.delivery_tier(true), NotificationTier::NativeStream);
+
+        // Codex inside its steer range but outside its hook range steers;
+        // at a version whose hook is verified, the hook keeps the session.
+        let codex = notification_capability(&AgentType::Codex, Some("0.154.0"));
+        assert_eq!(codex.delivery_tier(false), NotificationTier::InjectMidTurn);
+        assert_eq!(codex.delivery_tier(true), NotificationTier::ProxyInject);
+        let hooked = notification_capability(&AgentType::Codex, Some("0.162.1"));
+        assert_eq!(hooked.delivery_tier(false), NotificationTier::NativeHook);
+
+        // Outside the verified range, or with no version, nothing is typed.
+        for version in [Some("2.1.139"), Some("2.1.301"), None, Some("garbage")] {
+            let capability = notification_capability(&AgentType::ClaudeCode, version);
+            assert_eq!(
+                capability.delivery_tier(false),
+                NotificationTier::None,
+                "{version:?}: {:?}",
+                capability.tui
+            );
+            assert!(capability.tui_degradation().is_some());
+        }
+        let goose = notification_capability(&AgentType::Goose, Some("1.0.0"));
+        assert_eq!(goose.delivery_tier(false), NotificationTier::None);
+        assert!(goose.tui_degradation().is_some_and(|reason| reason.contains("outside")));
+        let amp = notification_capability_for_key("amp", Some("0.0.1792022479"));
+        assert_eq!(amp.delivery_tier(false), NotificationTier::None);
+        assert!(
+            amp.tui_degradation().is_some_and(|reason| reason.contains("agent.end")),
+            "an unqualified agent says why: {amp:?}"
+        );
+        let unknown = notification_capability_for_key("frobnicator", None);
+        assert!(
+            unknown
+                .tui_degradation()
+                .is_some_and(|reason| reason.contains("prompt boundary")),
+            "{unknown:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tui_coverage_tests {
+    use super::*;
+
+    /// Every agent Agent Harbor launches interactively is either typed into at
+    /// a verified boundary or recorded with the reason it is not, so no agent
+    /// is left out of the TUI-injection record silently.
+    #[test]
+    fn every_interactive_agent_has_a_tui_injection_answer() {
+        let interactive = [
+            "claude_code",
+            "codex",
+            "gemini",
+            "qwen",
+            "open_code",
+            "copilot",
+            "cursor-cli",
+            "goose",
+            "grok",
+            "amp",
+            "anti_gravity",
+        ];
+        for agent in interactive {
+            let verified = tui_injection_row(agent).is_some();
+            let unqualified = UNQUALIFIED_TUI_INJECTION.iter().any(|(name, _)| *name == agent);
+            assert!(
+                verified ^ unqualified,
+                "{agent}: needs exactly one of a verified row and an unqualified reason"
+            );
+        }
+        for row in VERIFIED_TUI_INJECTION {
+            assert_eq!(
+                matches!(row.hooks, TuiTurnSignal::NotNeeded),
+                row.boundary == InjectionBoundary::MidTurnSteer,
+                "{}: a next-turn row needs a turn signal",
+                row.agent
+            );
+        }
     }
 }

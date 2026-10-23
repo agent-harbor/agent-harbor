@@ -7,20 +7,20 @@
 //! This is the server side of the WebUI per-scope defaults editors + the launch
 //! dialog's offered-extras fetch. Both read/write the **EX11 `extras` named
 //! config fragment** (CFG3 `config_fragments`, per `(org_id, scope, scope_key,
-//! "extras")`) — the SAME subtree the resolver reads and the same write seam the
+//! "extensions")`) — the SAME subtree the resolver reads and the same write seam the
 //! per-tenant plugin enablement control plane
 //! ([`crate::plugin_tenancy::set_plugin_enabled_in_config`]) and the EX16 config
 //! reload ([`crate::handlers::config_reload`]) use. No bespoke extras store is
 //! invented here.
 //!
-//! - **GET** reads the enabled set AT the requested scope (`extras.<name>.enabled
-//!   = true`, each entry carrying its `extras.<name>.options.<key>` overrides and
-//!   the EX16 `extras.<name>.disabled` fail-safe state) from the single scope
+//! - **GET** reads the enabled set AT the requested scope (`extensions.<name>.enabled
+//!   = true`, each entry carrying its `extensions.<name>.options.<key>` overrides and
+//!   the EX16 `extensions.<name>.disabled` fail-safe state) from the single scope
 //!   fragment, plus the computed effective UNION resolved across the scopes via
 //!   [`crate::config::resolve_session_config`].
 //! - **PUT** read-modify-writes the scope fragment: `add` sets
-//!   `extras.<name>.enabled = true` (+ any option overrides), `remove` sets
-//!   `extras.<name>.enabled = false` (removals win), preserving every unrelated
+//!   `extensions.<name>.enabled = true` (+ any option overrides), `remove` sets
+//!   `extensions.<name>.enabled = false` (removals win), preserving every unrelated
 //!   key and the fragment's `enforced` pins — so a pinned-disabled Extra (EX16)
 //!   is never resurrected by a higher-scope enable. It then re-reads and returns
 //!   the updated view.
@@ -122,7 +122,7 @@ fn str_field(entry: &Value, key: &str) -> Option<String> {
     entry.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
-/// Extract the `extras.<name>.options.<key>` overrides as a `key → stringified
+/// Extract the `extensions.<name>.options.<key>` overrides as a `key → stringified
 /// value` map, or `None` when the Extra carries no options.
 fn options_map(entry: &Value) -> Option<BTreeMap<String, String>> {
     let opts = entry.get("options")?.as_object()?;
@@ -170,7 +170,7 @@ fn entry_from_value(name: &str, entry: &Value) -> ExtraEnablementEntry {
 /// at-scope set) and on the merged document (the effective UNION) alike.
 fn document_entries(document: &Value) -> Vec<ExtraEnablementEntry> {
     let mut out = Vec::new();
-    if let Some(obj) = document.get("extras").and_then(|e| e.as_object()) {
+    if let Some(obj) = document.get("extensions").and_then(|e| e.as_object()) {
         for (name, entry) in obj {
             let enabled = entry.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false);
             let disabled = entry.get("disabled").and_then(|d| d.as_bool()).unwrap_or(false);
@@ -183,7 +183,7 @@ fn document_entries(document: &Value) -> Vec<ExtraEnablementEntry> {
 }
 
 /// Point the file/env/CLI config layers at non-existent paths so the effective
-/// UNION reflects ONLY the database `extras` fragments (the editable per-scope
+/// UNION reflects ONLY the database `extensions` fragments (the editable per-scope
 /// defaults) — the same DB-only projection the plugin-enablement rehydration
 /// uses.
 fn db_only_paths() -> config_core::paths::Paths {
@@ -218,7 +218,7 @@ async fn build_defaults_response(
         .await
         .map_err(|err| ServerError::Internal(format!("failed to read extras fragment: {err}")))?
         .map(|f| f.document)
-        .unwrap_or_else(|| json!({ "extras": {} }));
+        .unwrap_or_else(|| json!({ "extensions": {} }));
     let enabled = document_entries(&at_scope_doc);
 
     // The effective UNION across org/team/workspace/repo: merge the database
@@ -253,7 +253,7 @@ async fn build_defaults_response(
 ///
 /// Read a scope's enabled Extra set (each entry carrying its per-scope option
 /// overrides + EX16 disabled state) plus the computed effective UNION across
-/// scopes. Backed by the EX11 `extras` config fragment.
+/// scopes. Backed by the EX11 `extensions` config fragment.
 #[utoipa::path(
     get,
     path = "/api/v1/extras/defaults",
@@ -288,8 +288,8 @@ pub async fn get_extra_defaults(
 /// `PUT /api/v1/extras/defaults`
 ///
 /// Add/remove Extras from a scope's enabled set (removals win) — writing the
-/// `extras.<name>.enabled` (+ `extras.<name>.options.<key>`) keys of the EX11
-/// `extras` config fragment at the chosen scope (read-modify-write, preserving
+/// `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>`) keys of the EX11
+/// `extensions` config fragment at the chosen scope (read-modify-write, preserving
 /// unrelated keys + pins), then re-read and return the updated view.
 ///
 /// Admin-gated (consistent with the EX15 config reload): a non-admin (or
@@ -351,7 +351,7 @@ pub async fn set_extra_defaults(
         .map_err(|err| ServerError::Internal(format!("failed to read extras fragment: {err}")))?;
     let (mut document, enforced) = existing
         .map(|f| (f.document, f.enforced))
-        .unwrap_or_else(|| (json!({ "extras": {} }), Vec::new()));
+        .unwrap_or_else(|| (json!({ "extensions": {} }), Vec::new()));
 
     // Apply adds first, then removes — so a name that is both added and removed is
     // left disabled (removals win).

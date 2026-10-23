@@ -421,3 +421,211 @@ async fn a_claim_loses_to_a_monitor_that_delivered_part_of_the_batch_after_the_p
         .expect("record delivery");
     assert_eq!(note_position, 4);
 }
+
+/// M6: the readers that write into one agent on the substrate's behalf — the
+/// Active Proxy note and TUI injection — never deliver one event twice
+/// between them or with the session's own monitor. TUI injection's batch
+/// skips what the note delivered, and its claim loses once the note has moved
+/// past the batch's start since the peek (and the note's the same against TUI
+/// injection); the monitor's delivery record answers with the furthest of the
+/// two, read in its write transaction, as does `furthest_position`.
+///
+/// Fails if the claim ignores its competing readers (the TUI claim of events
+/// 3–4 succeeds although the note delivered 3 since the peek), or if the
+/// monitor reads only the note's position (it would stream event 5, which TUI
+/// injection already typed).
+#[tokio::test]
+async fn injecting_readers_skip_and_refuse_each_others_deliveries() {
+    use ah_domain_types::notification_readers::{PROXY_INJECT_FLOORS, TUI_INJECT_FLOORS};
+    use ah_domain_types::tui_inject::{AGENT_INJECTING_READERS, TUI_INJECT_READER};
+    use ah_notification_routing::{BatchClaim, ClaimOutcome, MonitorPresence};
+    const PROXY: &str = "proxy-inject";
+    let mut log = TestLog::new("reader-cursor-injecting-readers");
+    let harness = QueueHarness::with_allowlist(allowlist()).await;
+    for summary in ["one", "two", "three", "four", "five", "six"] {
+        append(&harness.queue, ORG, summary).await;
+    }
+    // An earlier, proxied launch's note delivered events 1–2.
+    assert!(
+        harness
+            .queue
+            .advance_reader_cursor(ORG, SESSION, PROXY, 0, 2)
+            .await
+            .expect("note")
+    );
+    let peek = harness
+        .queue
+        .peek_for_reader_above(ORG, SESSION, TUI_INJECT_READER, &TUI_INJECT_FLOORS, 2)
+        .await
+        .expect("peek");
+    log.record(format!("tui peek: {peek:?}"));
+    assert_eq!((peek.cursor, peek.start), (0, 2));
+    assert_eq!(
+        peek.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![3, 4],
+        "what the note delivered is skipped"
+    );
+    // The note takes event 3 meanwhile.
+    assert!(
+        harness
+            .queue
+            .advance_reader_cursor(ORG, SESSION, PROXY, 2, 3)
+            .await
+            .expect("note")
+    );
+    let competing = [PROXY, ah_domain_types::notification_readers::HOOK_READER];
+    let lost = harness
+        .queue
+        .claim_unless_delivered_elsewhere(
+            ORG,
+            SESSION,
+            TUI_INJECT_READER,
+            BatchClaim::of(&peek, 4),
+            &competing,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("claim");
+    assert_eq!(
+        lost,
+        ClaimOutcome::Lost,
+        "the note delivered part of the batch since the peek"
+    );
+    assert_eq!(
+        harness
+            .queue
+            .reader_position(ORG, SESSION, TUI_INJECT_READER)
+            .await
+            .expect("position"),
+        0
+    );
+    let fresh = harness
+        .queue
+        .peek_for_reader_above(ORG, SESSION, TUI_INJECT_READER, &TUI_INJECT_FLOORS, 2)
+        .await
+        .expect("peek");
+    assert_eq!(
+        fresh.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+    assert_eq!(
+        harness
+            .queue
+            .claim_unless_delivered_elsewhere(
+                ORG,
+                SESSION,
+                TUI_INJECT_READER,
+                BatchClaim::of(&fresh, 5),
+                &competing,
+                chrono::Utc::now(),
+            )
+            .await
+            .expect("claim"),
+        ClaimOutcome::Claimed
+    );
+
+    // The note's own batch now skips what TUI injection typed.
+    let note = harness
+        .queue
+        .peek_for_reader_above(ORG, SESSION, PROXY, &PROXY_INJECT_FLOORS, 8)
+        .await
+        .expect("peek");
+    assert_eq!(
+        note.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![6]
+    );
+
+    // The monitor learns the furthest of the two, in its write transaction.
+    let presence = MonitorPresence::new(harness.store.pool().clone());
+    let injected = presence
+        .record_delivery_above(
+            ORG,
+            SESSION,
+            &AGENT_INJECTING_READERS,
+            6,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("record delivery");
+    assert_eq!(injected, 5, "TUI injection typed through event 5");
+    assert_eq!(
+        harness
+            .queue
+            .furthest_position(ORG, SESSION, &AGENT_INJECTING_READERS)
+            .await
+            .expect("furthest"),
+        5
+    );
+    assert_eq!(
+        harness
+            .queue
+            .furthest_position(ORG, "ses_other", &AGENT_INJECTING_READERS)
+            .await
+            .expect("none"),
+        0,
+        "a session no reader delivered to stands at the beginning"
+    );
+}
+
+/// M6: a resumed session whose tier moved from TUI injection (or the Active
+/// Proxy note) to the hook — a Codex that gained its verified hook — is not
+/// handed again what the earlier tier delivered: the hook's drain starts after
+/// those readers' positions, read in its write transaction. It still keeps its
+/// own position beside the session's own monitor's, as before.
+///
+/// Fails if the hook drains from its own position only (`drain_for_reader`
+/// without `HOOK_FLOORS`): it would hand the agent events 1–3 again.
+#[tokio::test]
+async fn the_hook_skips_what_an_earlier_tier_typed_or_noted() {
+    use ah_domain_types::notification_readers::{HOOK_FLOORS, HOOK_READER};
+    use ah_domain_types::tui_inject::TUI_INJECT_READER;
+    use ah_notification_routing::MonitorPresence;
+    let mut log = TestLog::new("reader-cursor-hook-floors");
+    let harness = QueueHarness::with_allowlist(allowlist()).await;
+    for summary in ["one", "two", "three", "four", "five", "six"] {
+        append(&harness.queue, ORG, summary).await;
+    }
+    // The earlier launch's TUI injection typed events 1–3; its note, 1–2.
+    assert!(
+        harness
+            .queue
+            .advance_reader_cursor(ORG, SESSION, TUI_INJECT_READER, 0, 3)
+            .await
+            .expect("tui")
+    );
+    assert!(
+        harness
+            .queue
+            .advance_reader_cursor(ORG, SESSION, "proxy-inject", 0, 2)
+            .await
+            .expect("note")
+    );
+    // The session's own monitor streamed through event 5; the hook keeps its
+    // own position beside it (M4).
+    MonitorPresence::new(harness.store.pool().clone())
+        .heartbeat(ORG, SESSION, 5, chrono::Utc::now())
+        .await
+        .expect("heartbeat");
+    let drained = harness
+        .queue
+        .drain_for_reader_above(ORG, SESSION, HOOK_READER, &HOOK_FLOORS, 2)
+        .await
+        .expect("drain");
+    log.record(format!("hook drained: {drained:?}"));
+    assert_eq!(
+        drained.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![4, 5],
+        "what TUI injection typed is not handed over again"
+    );
+    assert_eq!(drained.remaining, 1);
+    let rest = harness
+        .queue
+        .drain_for_reader_above(ORG, SESSION, HOOK_READER, &HOOK_FLOORS, 8)
+        .await
+        .expect("drain");
+    assert_eq!(
+        rest.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![6]
+    );
+    assert_eq!(rest.remaining, 0);
+}

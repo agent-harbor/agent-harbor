@@ -1,0 +1,41 @@
+#+TITLE: =e2e_gw_script_action_and_wait_recovery= fails on macOS: the script sees =__CF_USER_TEXT_ENCODING=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-18
+  :observed_in: agent-harbor @ 92b2a6e1c5 (agents), macOS aarch64, `just test-rust-package-focused ah-rest-server --test gw_script_action_wait`
+  :area: crates/ah-rest-server/tests/gw_script_action_wait.rs (the script-environment allowlist assertion)
+  :END:
+
+* Observed
+
+  #+begin_example
+  FAIL ah-rest-server::gw_script_action_wait e2e_gw_script_action_and_wait_recovery
+  panicked at crates/ah-rest-server/tests/gw_script_action_wait.rs:1551:5:
+  the script saw variables it was never given: ["__CF_USER_TEXT_ENCODING"]
+  #+end_example
+
+  The test runs a script operation and asserts that the script's environment holds only the
+  variables the operation runner gives it, plus =LC_CTYPE=, which the Python interpreter sets
+  itself. On macOS the process also has =__CF_USER_TEXT_ENCODING=. CoreFoundation sets it in a
+  process that does not have it, so it is most likely added in the child after the runner's
+  scrub rather than leaked from the server's environment; that is not yet confirmed. The other
+  four tests of the binary pass.
+
+* Expected
+
+  The allowlist accepts the variables the platform itself adds to a fresh process
+  (=__CF_USER_TEXT_ENCODING= on macOS, as =LC_CTYPE= is accepted for Python), so the test
+  still catches a variable the runner forgot to scrub without failing on every Mac.
+
+* Evidence
+
+  - The run above, on a tree whose only local changes were unrelated to the workflow runner.
+  - The allowlist at =gw_script_action_wait.rs= (around line 1534) lists =PATH=, =HOME=,
+    =TMPDIR=, =LANG=, the =AH_OPERATION_*= variables, =AH_TASK_ID= and =LC_CTYPE=.
+
+* Related
+
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+    mentions this test file for its 64 MiB threads, an unrelated concern.

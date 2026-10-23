@@ -406,7 +406,7 @@ fn eg3_network_isolated_launch_allows_only_its_llm_endpoint() {
 }
 
 /// The measured case from
-/// `issues/2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md`:
+/// issue `2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress`, closed in `2ef5b1a7f4`:
 /// a default launch (no `--allow-network`) whose agent's LLM endpoint is
 /// known. The planner gives that sandbox a restricted uplink, so a failure
 /// in it — the one measured was a missing `slirp4netns` — must not be
@@ -1810,14 +1810,28 @@ fn test_parse_bool() {
 
 #[test]
 fn monitoring_capabilities_json_documents_enabled_and_disabled_modes() {
-    let enabled: serde_json::Value = serde_json::from_str(&monitoring_capabilities_json(true))
-        .expect("enabled capabilities JSON");
-    assert_eq!(enabled["enabled"], true);
-    assert_eq!(enabled["llm_request_capture"], true);
-    assert_eq!(enabled["event_fusion"], "full");
+    let captured: serde_json::Value =
+        serde_json::from_str(&monitoring_capabilities_json(MonitoringProfile::Captured))
+            .expect("captured capabilities JSON");
+    assert_eq!(captured["enabled"], true);
+    assert_eq!(captured["llm_request_capture"], true);
+    assert_eq!(captured["event_fusion"], "full");
 
-    let disabled: serde_json::Value = serde_json::from_str(&monitoring_capabilities_json(false))
-        .expect("disabled capabilities JSON");
+    // HL3: monitoring without a capture wrapper claims no request capture.
+    let uncaptured: serde_json::Value =
+        serde_json::from_str(&monitoring_capabilities_json(MonitoringProfile::Uncaptured))
+            .expect("uncaptured capabilities JSON");
+    assert_eq!(uncaptured["enabled"], true);
+    assert_eq!(uncaptured["llm_request_capture"], false);
+    assert_eq!(
+        uncaptured["token_usage_source"],
+        "session-file-if-available"
+    );
+    assert_eq!(uncaptured["event_fusion"], "degraded");
+
+    let disabled: serde_json::Value =
+        serde_json::from_str(&monitoring_capabilities_json(MonitoringProfile::Disabled))
+            .expect("disabled capabilities JSON");
     assert_eq!(disabled["enabled"], false);
     assert_eq!(disabled["llm_request_capture"], false);
     assert_eq!(disabled["snapshot_indicators"], false);
@@ -2299,59 +2313,163 @@ fn proxy_alternate_compatibility_preserves_subscription_billing_mode() {
     ));
 }
 
-#[test]
-#[serial_test::serial(env)]
-fn agent_start_request_capture_wraps_only_when_explicitly_requested() {
-    let _log = create_test_log("agent-start-explicit-request-capture");
+/// `AgentStartArgs` as `ah agent start --agent <agent> ... [extra]` parses it.
+fn capture_test_args(agent: &str, extra: &[&str]) -> AgentStartArgs {
     #[derive(Parser)]
     struct Wrapper {
         #[command(flatten)]
         args: AgentStartArgs,
     }
+    let mut argv = vec![
+        "cmd",
+        "--agent",
+        agent,
+        "--prompt",
+        "say hi",
+        "--non-interactive",
+    ];
+    argv.extend_from_slice(extra);
+    Wrapper::parse_from(argv).args
+}
 
+/// The `--agent` spelling of `agent`.
+fn agent_cli_name(agent: AgentSoftware) -> String {
+    clap::ValueEnum::to_possible_value(&agent)
+        .unwrap_or_else(|| panic!("{agent:?} has no --agent spelling"))
+        .get_name()
+        .to_string()
+}
+
+/// Clear every variable the capture decision reads, so the launch sees the
+/// default: no `AH_REQUEST_CAPTURE`, no nesting marker, and no agent's
+/// base-URL variable.
+fn clear_request_capture_env() -> Vec<EnvVarGuard> {
+    let mut guards = vec![
+        EnvVarGuard::remove("AH_REQUEST_CAPTURE"),
+        EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE"),
+    ];
+    let mut base_url_vars: Vec<&'static str> = AgentSoftware::all()
+        .iter()
+        .flat_map(|agent| ah_agents::request_capture::provider_endpoint_env_vars(*agent))
+        .copied()
+        .collect();
+    base_url_vars.sort_unstable();
+    base_url_vars.dedup();
+    guards.extend(base_url_vars.into_iter().map(EnvVarGuard::remove));
+    guards
+}
+
+/// HL4 (G1): with `AH_REQUEST_CAPTURE` unset and monitoring on, every agent
+/// is wrapped with transparent request capture. Before HL4 the gate wrapped
+/// only when the variable was set to an enabling value.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_enabled_by_default_without_env() {
+    let _log = create_test_log("request-capture-enabled-by-default");
+    let _env = clear_request_capture_env();
+    // A notification socket is what a recorded launch has; it does not
+    // change the decision either way.
     let _socket = EnvVarGuard::set("AH_NOTIFICATION_SOCKET", "/tmp/ah-monitoring.sock");
-    let _capture = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
-    let wrapper = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-    ]);
 
+    for agent in AgentSoftware::all() {
+        let args = capture_test_args(&agent_cli_name(*agent), &[]);
+        assert!(
+            args.request_capture_should_wrap_agent(*agent),
+            "{agent:?}: request capture must be on by default for a monitored launch"
+        );
+    }
+
+    // `required` keeps wrapping, as before HL4.
+    let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
     assert!(
-        wrapper.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "ah agent start should enable transparent request capture when the recorder explicitly requests it"
+        capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
+    );
+}
+
+/// HL4 (G1): the two existing opt-outs each turn the default off:
+/// `AH_REQUEST_CAPTURE` set to 0/false/off (or no, in any case) and
+/// `--no-monitoring`. Neither is overridden by the other switches, and a
+/// launch inside a captured session is never wrapped again.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_env_zero_disables_default_capture() {
+    let _log = create_test_log("request-capture-env-zero-disables-default");
+    let _env = clear_request_capture_env();
+
+    // Control: the same launch is wrapped while nothing opts out.
+    assert!(
+        capture_test_args("claude", &[]).request_capture_should_wrap_agent(AgentSoftware::Claude)
     );
 
-    let disabled = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-        "--no-monitoring",
-    ]);
+    for value in ["0", "false", "off", "no", " OFF ", "False"] {
+        let _off = EnvVarGuard::set("AH_REQUEST_CAPTURE", value);
+        for agent in AgentSoftware::all() {
+            assert!(
+                !capture_test_args(&agent_cli_name(*agent), &[])
+                    .request_capture_should_wrap_agent(*agent),
+                "{agent:?}: AH_REQUEST_CAPTURE={value:?} must disable the default"
+            );
+        }
+    }
+
+    // `--no-monitoring` with the variable unset, and even with capture
+    // required, or with AntiGravity's capture-routed `--llm-api` backend.
+    for agent in AgentSoftware::all() {
+        assert!(
+            !capture_test_args(&agent_cli_name(*agent), &["--no-monitoring"])
+                .request_capture_should_wrap_agent(*agent),
+            "{agent:?}: --no-monitoring must disable the default"
+        );
+    }
+    {
+        let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "required");
+        assert!(
+            !capture_test_args("claude", &["--no-monitoring"])
+                .request_capture_should_wrap_agent(AgentSoftware::Claude)
+        );
+    }
     assert!(
-        !disabled.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "--no-monitoring should disable transparent request capture"
+        !capture_test_args(
+            "anti-gravity",
+            &["--no-monitoring", "--llm-api", "http://127.0.0.1:18081/v1"]
+        )
+        .request_capture_should_wrap_agent(AgentSoftware::AntiGravity)
     );
 
-    let _capture = EnvVarGuard::remove("AH_REQUEST_CAPTURE");
-    let socket_only = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--prompt",
-        "say hi",
-        "--non-interactive",
-    ]);
+    // Inside a captured session (the wrapper's marker), nothing nests.
+    let _nested = EnvVarGuard::set("AH_REQUEST_CAPTURE_ACTIVE", "1");
     assert!(
-        !socket_only.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "a notification socket alone is also used by config-override monitoring and must not imply transparent request capture"
+        !capture_test_args("claude", &[]).request_capture_should_wrap_agent(AgentSoftware::Claude)
     );
+}
+
+/// A launch that points the agent at an endpoint of its own keeps it: the
+/// default does not wrap it, because capture routes only production hosts
+/// and Claude's wrapper would replace `ANTHROPIC_BASE_URL`. Requiring
+/// capture still wraps it, which hermetic tests rely on.
+#[test]
+#[serial_test::serial(env)]
+fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
+    let _log = create_test_log("request-capture-default-own-endpoint");
+    let _env = clear_request_capture_env();
+
+    let llm_api = capture_test_args("claude", &["--llm-api", "http://127.0.0.1:18081"]);
+    let proxy_url = capture_test_args("claude", &["--llm-api-proxy-url", "http://127.0.0.1:18082"]);
+    let plain = capture_test_args("claude", &[]);
+    assert!(!llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    {
+        let _base = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18083");
+        assert!(!plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
+        // Another agent's base-URL variable is not this agent's endpoint.
+        assert!(
+            capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
+        );
+    }
+
+    let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
+    assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
 }
 
 #[test]
@@ -2910,6 +3028,401 @@ async fn home_isolation_host_uses_real_home_without_copying_credentials() {
     );
 }
 
+/// A fake ChatGPT-login `auth.json` (no real token anywhere in it).
+#[cfg(unix)]
+const FAKE_CODEX_CHATGPT_AUTH: &str = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"fake-access-token-for-tests","id_token":"fake-id-token-for-tests","refresh_token":"fake-refresh-token-for-tests","account_id":"fake-account-for-tests"}}"#;
+/// A fake API-key `auth.json`.
+#[cfg(unix)]
+const FAKE_CODEX_API_KEY_AUTH: &str =
+    r#"{"auth_mode":"apikey","OPENAI_API_KEY":"fake-openai-key-for-tests"}"#;
+/// An `auth.json` holding only a known placeholder, which is no credential.
+#[cfg(unix)]
+const PLACEHOLDER_ONLY_CODEX_AUTH: &str = r#"{"OPENAI_API_KEY":"ah-mock-api-key"}"#;
+
+/// How a captured Codex launch must authenticate in one
+/// `codex_capture_preserves_native_auth_and_codex_home` case.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedCodexCaptureAuth {
+    /// The caller's credential and Codex home are kept.
+    Native,
+    /// The hermetic placeholder route (fresh home, non-secret key).
+    Placeholder,
+}
+
+/// One case of `codex_capture_preserves_native_auth_and_codex_home`.
+#[cfg(unix)]
+struct CodexCaptureCase {
+    name: &'static str,
+    home_isolation: &'static str,
+    /// `auth.json` written to `$HOME/.codex`.
+    home_auth: Option<&'static str>,
+    /// `auth.json` written to a directory exported as `CODEX_HOME`.
+    explicit_codex_home_auth: Option<&'static str>,
+    exported_api_key: Option<&'static str>,
+    scenario_api_key: Option<&'static str>,
+    expected: ExpectedCodexCaptureAuth,
+}
+
+/// HL3 (G3): transparent request capture keeps Codex's own authentication.
+///
+/// Each case runs the real `build_agent_config` and the real
+/// `prepare_agent_command_with_optional_request_capture` with the real Codex
+/// adapter, and inspects the capture wrapper command they build. Stand-ins:
+/// the Codex binary is a shell script that only answers `--version` (the
+/// command is built, never run, so no real Codex is needed), and the proxy
+/// and redirect shim are existing placeholder files, because the wrapper
+/// command only names them. Homes are temporary directories and every
+/// credential is fake.
+///
+/// With a native credential (a ChatGPT login or a key in `auth.json`, in
+/// `$HOME/.codex` or an exported `CODEX_HOME`, or an exported key), the agent's
+/// effective `CODEX_HOME` and key are the caller's, the wrapper routes Codex
+/// only through `HTTPS_PROXY`, and `auth.json` is untouched. Before the fix
+/// every case got a fresh, empty `CODEX_HOME` and the `ah-mock-api-key`
+/// placeholder, which is what made a real captured Codex run fail with
+/// `401 Unauthorized`. The negative controls keep the placeholder route when
+/// there is nothing to keep, or when a test chose a scenario key.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn codex_capture_preserves_native_auth_and_codex_home() {
+    use ExpectedCodexCaptureAuth::{Native, Placeholder};
+
+    let log_path = create_test_log("codex-capture-preserves-native-auth");
+    let _failure_log = FailureLog(log_path.clone());
+    let cases = [
+        CodexCaptureCase {
+            name: "host-home ChatGPT login",
+            home_isolation: "host",
+            home_auth: Some(FAKE_CODEX_CHATGPT_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "host-home API key in auth.json",
+            home_isolation: "host",
+            home_auth: Some(FAKE_CODEX_API_KEY_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "explicit CODEX_HOME with a ChatGPT login",
+            home_isolation: "host",
+            home_auth: None,
+            explicit_codex_home_auth: Some(FAKE_CODEX_CHATGPT_AUTH),
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "exported API key, no auth.json",
+            home_isolation: "host",
+            home_auth: None,
+            explicit_codex_home_auth: None,
+            exported_api_key: Some("fake-exported-openai-key-for-tests"),
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "isolated home seeded from the host login",
+            home_isolation: "isolated",
+            home_auth: Some(FAKE_CODEX_CHATGPT_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "negative control: no credential at all",
+            home_isolation: "host",
+            home_auth: None,
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Placeholder,
+        },
+        CodexCaptureCase {
+            name: "negative control: placeholder-only auth.json",
+            home_isolation: "host",
+            home_auth: Some(PLACEHOLDER_ONLY_CODEX_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: Some("ah-mock-api-key"),
+            scenario_api_key: None,
+            expected: Placeholder,
+        },
+        CodexCaptureCase {
+            name: "negative control: a test chose a scenario key",
+            home_isolation: "host",
+            home_auth: Some(FAKE_CODEX_CHATGPT_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: Some("test-key-main_agent"),
+            expected: Placeholder,
+        },
+    ];
+    for case in &cases {
+        run_codex_capture_case(case, &log_path).await;
+    }
+}
+
+#[cfg(unix)]
+async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
+    use super::super::account_resolution::ResolvedCredentials;
+    use crate::agent_launchers::request_capture_codex_api_key;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let name = case.name;
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    let ah_home = root.path().join("ah-home");
+    let workspace = root.path().join("workspace");
+    let explicit_codex_home = root.path().join("explicit-codex-home");
+    let bin = root.path().join("bin");
+    for dir in [&home, &ah_home, &workspace, &bin] {
+        std::fs::create_dir_all(dir).expect("create case directory");
+    }
+    let codex = bin.join("codex");
+    std::fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.0.0'\n").expect("write codex stand-in");
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
+        .expect("make codex stand-in executable");
+    let placeholder_file = bin.join("named-only");
+    std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
+
+    let auth_files: Vec<PathBuf> = [
+        (case.home_auth, home.join(".codex")),
+        (case.explicit_codex_home_auth, explicit_codex_home.clone()),
+    ]
+    .into_iter()
+    .filter_map(|(contents, dir)| {
+        let contents = contents?;
+        std::fs::create_dir_all(&dir).expect("create Codex home");
+        let path = dir.join("auth.json");
+        std::fs::write(&path, contents).expect("write fake auth.json");
+        Some(path)
+    })
+    .collect();
+
+    let _home = EnvVarGuard::set_path("HOME", &home);
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", &home);
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", &ah_home);
+    let _codex_bin = EnvVarGuard::set_path("AH_CODEX_BINARY", &codex);
+    let _proxy = EnvVarGuard::set_path("AH_LLM_API_PROXY_BIN", &placeholder_file);
+    let _legacy_proxy = EnvVarGuard::remove("LLM_API_PROXY");
+    let _shim = EnvVarGuard::set_path("AH_CMDTRACE_SHIM_PATH", &placeholder_file);
+    let _capture = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
+    let _active = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE");
+    let _origins = EnvVarGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9");
+    let _routes = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ROUTES");
+    let _route = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ROUTE");
+    let _backend = EnvVarGuard::remove("AH_REQUEST_CAPTURE_BACKEND");
+    let _out_dir = EnvVarGuard::set_path("AH_REQUEST_CAPTURE_OUT_DIR", &root.path().join("out"));
+    let _socket = EnvVarGuard::set_path("AH_NOTIFICATION_SOCKET", &root.path().join("n.sock"));
+    let _session = EnvVarGuard::remove("AH_SESSION_ID");
+    let _scenario = match case.scenario_api_key {
+        Some(key) => EnvVarGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", key),
+        None => EnvVarGuard::remove("AH_REQUEST_CAPTURE_CODEX_API_KEY"),
+    };
+    let _explicit_codex_home = match case.explicit_codex_home_auth {
+        Some(_) => EnvVarGuard::set_path("CODEX_HOME", &explicit_codex_home),
+        None => EnvVarGuard::remove("CODEX_HOME"),
+    };
+    let _openai_key = match case.exported_api_key {
+        Some(key) => EnvVarGuard::set("OPENAI_API_KEY", key),
+        None => EnvVarGuard::remove("OPENAI_API_KEY"),
+    };
+    // Restored after the case: the placeholder route still exports these into
+    // this process, which must not leak into the next case.
+    let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+    let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+    let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+    let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+
+    let auth_before: Vec<Vec<u8>> = auth_files
+        .iter()
+        .map(|path| std::fs::read(path).expect("read auth.json"))
+        .collect();
+    let session_id = format!("hl3-codex-capture-{}", uuid::Uuid::new_v4());
+    let wrapper = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "codex",
+        "--home-isolation",
+        case.home_isolation,
+        "--working-copy",
+        "in-place",
+        "--cwd",
+        workspace.to_str().expect("utf-8 workspace"),
+        "--session-id",
+        &session_id,
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ]);
+    let config = wrapper
+        .args
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: config builds: {error:#}"));
+    let agent = ah_agents::codex();
+    let (cmd, wrapped) = wrapper
+        .args
+        .prepare_agent_command_with_optional_request_capture(&agent, AgentSoftware::Codex, config)
+        .await
+        .unwrap_or_else(|error| panic!("{name}: captured launch prepares: {error:#}"));
+
+    let args: Vec<String> =
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let templates: Vec<&str> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--child-env-template")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    // The agent's environment: the wrapper's own setting, else this process's.
+    let effective = |key: &str| -> Option<String> {
+        match cmd.as_std().get_envs().find(|(env_key, _)| *env_key == key) {
+            Some((_, value)) => value.map(|value| value.to_string_lossy().into_owned()),
+            None => std::env::var(key).ok(),
+        }
+    };
+    let effective_codex_home = effective("CODEX_HOME").map(PathBuf::from);
+    let effective_key = effective("OPENAI_API_KEY");
+    let capabilities: serde_json::Value = serde_json::from_str(
+        &effective("AH_MONITORING_CAPABILITIES").expect("monitoring capabilities exported"),
+    )
+    .expect("monitoring capabilities JSON");
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(log_path).expect("open test log"),
+        "case={name}\nwrapped={wrapped}\nprogram={:?}\ntemplates={templates:?}\n\
+         CODEX_HOME={effective_codex_home:?}\ncapabilities={capabilities}\n",
+        cmd.as_std().get_program(),
+    )
+    .expect("append test log");
+
+    assert!(wrapped, "{name}: the capture wrapper is built");
+    assert_eq!(cmd.as_std().get_program(), placeholder_file.as_os_str());
+    assert_eq!(
+        capabilities["llm_request_capture"], true,
+        "{name}: a wrapped agent is told that its requests are captured"
+    );
+    assert!(
+        templates.contains(&"HTTPS_PROXY=http://{mitm_addr}"),
+        "{name}: Codex always reaches its provider through the MITM proxy interface"
+    );
+    let capture_home_marker = std::path::Component::Normal("request-capture-codex-homes".as_ref());
+    let in_capture_home = effective_codex_home
+        .as_deref()
+        .is_some_and(|path| path.components().any(|part| part == capture_home_marker));
+    let overriding_templates: Vec<&str> = templates
+        .iter()
+        .copied()
+        .filter(|template| {
+            [
+                "OPENAI_API_KEY=",
+                "CODEX_API_KEY=",
+                "OPENAI_BASE_URL=",
+                "OPENAI_API_BASE=",
+                "CODEX_API_BASE=",
+            ]
+            .iter()
+            .any(|prefix| template.starts_with(prefix))
+        })
+        .collect();
+
+    match case.expected {
+        ExpectedCodexCaptureAuth::Native => {
+            assert!(
+                overriding_templates.is_empty(),
+                "{name}: the wrapper must not replace Codex's key or provider origin: \
+                 {overriding_templates:?}"
+            );
+            assert!(
+                !in_capture_home,
+                "{name}: capture must not move Codex to an empty CODEX_HOME: \
+                 {effective_codex_home:?}"
+            );
+            assert_eq!(
+                effective_key.as_deref(),
+                case.exported_api_key,
+                "{name}: the agent's key is exactly the caller's (none, or the exported one)"
+            );
+            assert_eq!(
+                std::env::var("OPENAI_BASE_URL").ok(),
+                None,
+                "{name}: capture must not export a provider origin into this process"
+            );
+            match (case.home_isolation, case.explicit_codex_home_auth) {
+                ("isolated", _) => {
+                    let session_codex_home =
+                        effective_codex_home.as_ref().expect("isolated launch sets CODEX_HOME");
+                    assert!(
+                        session_codex_home.starts_with(&ah_home),
+                        "{name}: an isolated launch reads its AH-owned home: \
+                         {session_codex_home:?}"
+                    );
+                    assert_eq!(
+                        std::fs::read(session_codex_home.join("auth.json"))
+                            .expect("session auth.json"),
+                        auth_before[0],
+                        "{name}: the AH-owned home holds the caller's own login"
+                    );
+                }
+                (_, Some(_)) => assert_eq!(
+                    effective_codex_home.as_deref(),
+                    Some(explicit_codex_home.as_path()),
+                    "{name}: the caller's CODEX_HOME is kept"
+                ),
+                // Unset: Codex reads `$HOME/.codex`, the caller's home.
+                (_, None) => assert_eq!(
+                    effective_codex_home, None,
+                    "{name}: Codex keeps reading the caller's $HOME/.codex"
+                ),
+            }
+        }
+        ExpectedCodexCaptureAuth::Placeholder => {
+            let key = request_capture_codex_api_key();
+            assert!(
+                overriding_templates.contains(&format!("OPENAI_API_KEY={key}").as_str()),
+                "{name}: the placeholder route pins the scenario/placeholder key: \
+                 {overriding_templates:?}"
+            );
+            assert!(
+                in_capture_home,
+                "{name}: the placeholder route reads a fresh AH-owned Codex home: \
+                 {effective_codex_home:?}"
+            );
+        }
+    }
+    for (path, before) in auth_files.iter().zip(&auth_before) {
+        assert_eq!(
+            &std::fs::read(path).expect("re-read auth.json"),
+            before,
+            "{name}: {} must be left byte-identical",
+            path.display()
+        );
+    }
+    if in_capture_home {
+        if let Some(path) = effective_codex_home {
+            // The fresh home may fall back to this crate's `target/`.
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 /// An agent launched into its AH-managed home gets the launcher's cache
 /// locations (`specs/Credentials-Management.md` § "Developer Caches In An
 /// AH-Managed Home"): the launcher exports them into its own environment,
@@ -3139,6 +3652,10 @@ fn native_model_policy_preserves_configured_provider_and_model() {
     let _opencode_model = EnvVarGuard::remove("OPENCODE_MODEL");
     let _opencode_content = EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT");
     let _opencode_config = EnvVarGuard::remove("OPENCODE_CONFIG");
+    let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+    // OpenCode's policy model needs a credential for its provider (HL8,
+    // `opencode_policy_model_requires_matching_credential`).
+    let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-key-not-a-real-credential");
     let config = AgentLaunchConfig::new(home.path())
         .working_dir(home.path())
         .copy_credentials(false);
@@ -5837,6 +6354,383 @@ async fn stored_account_preserves_refreshed_agent_home_credentials() {
     assert_eq!(registry_credentials, refreshed_credentials);
 }
 
+/// A fixture agy `StoredToken`. Every value is an obviously fake fixture
+/// string; `expiry` orders refreshes the way agy's Go `oauth2.Token` does.
+fn agy_fixture_token(access: &str, expiry: &str) -> serde_json::Value {
+    serde_json::json!({
+        "auth_method": "consumer",
+        "token": {
+            "access_token": access,
+            "token_type": "Bearer",
+            "refresh_token": format!("{access}-refresh"),
+            "expiry": expiry
+        }
+    })
+}
+
+fn read_json_fixture(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).expect("credential file should exist"))
+        .expect("credential file should hold JSON")
+}
+
+/// An agy account launch in a fresh AH-managed HOME, with an empty host home
+/// so neither the real `~/.gemini` nor the host keyring is involved.
+struct AgyAccountLaunchFixture {
+    _ah_home: tempfile::TempDir,
+    host_home: tempfile::TempDir,
+    _guards: Vec<EnvVarGuard>,
+    account: ah_credentials::Account,
+    args: AgentStartArgs,
+}
+
+impl AgyAccountLaunchFixture {
+    async fn new(stored: &serde_json::Value) -> Self {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let host_home = tempfile::TempDir::new().expect("temp host HOME should be created");
+        let guards = vec![
+            EnvVarGuard::set_path("AH_HOME", ah_home.path()),
+            EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path()),
+            EnvVarGuard::remove("GEMINI_DIR"),
+        ];
+        let account = ah_credentials::Account::new(
+            "work".to_string(),
+            ah_credentials::AgentSoftware::AntiGravity,
+        );
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            stored,
+            None,
+            None,
+        )
+        .await
+        .expect("stored agy account should be written");
+        let args = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "agy",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ])
+        .args;
+        Self {
+            _ah_home: ah_home,
+            host_home,
+            _guards: guards,
+            account,
+            args,
+        }
+    }
+
+    async fn launch(&self) -> AgentLaunchConfig {
+        use super::super::account_resolution::ResolvedCredentials;
+        self.args
+            .build_agent_config(
+                AgentSoftware::AntiGravity,
+                &ResolvedCredentials::Account(Box::new(self.account.clone())),
+            )
+            .await
+            .expect("agy account launch config should build")
+    }
+
+    async fn registry(&self) -> serde_json::Value {
+        ah_credentials::storage::read_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &self.account,
+            None,
+        )
+        .await
+        .expect("registry credentials should be readable")
+    }
+}
+
+/// `ah agy --account` projects the stored login into BOTH files agy reads
+/// (the CLI stack's file under `GEMINI_DIR` and the login stack's jetski
+/// file under `HOME`), owner-only, and marks the OS keyring unavailable in
+/// the managed home so agy cannot read or overwrite the host login.
+#[tokio::test]
+#[serial_test::serial(custom_llm_api_env)]
+async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
+    let log = create_test_log("agy-account-projection");
+    let _failure_log = FailureLog(log.clone());
+    let stored = agy_fixture_token("fixture-agy-access", "2098-01-01T00:00:00Z");
+    let fx = AgyAccountLaunchFixture::new(&stored).await;
+    // An unrelated host login with a later expiry: agy tokens carry no account
+    // identity, so it must never be imported into the selected account.
+    let host_cli_file = fx.host_home.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(host_cli_file.parent().unwrap()).expect("mkdir host");
+    std::fs::write(
+        &host_cli_file,
+        agy_fixture_token("fixture-agy-host", "2099-01-01T00:00:00Z").to_string(),
+    )
+    .expect("write host agy file");
+    let config = fx.launch().await;
+    assert_eq!(
+        fx.registry().await,
+        stored,
+        "the host agy login must not be imported"
+    );
+    let home = config.home_dir.clone();
+    append_test_log(&log, &format!("managed home: {}", home.display()));
+
+    let cli_file = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let jetski_file = home.join(".gemini/jetski-standalone-oauth-token");
+    assert_eq!(read_json_fixture(&cli_file), stored);
+    assert_eq!(read_json_fixture(&jetski_file), stored);
+    assert!(
+        !home.join(".credentials/agy.json").exists(),
+        "the generic fallback path is never read by agy and must not be written"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode(&cli_file), 0o600);
+        assert_eq!(mode(&jetski_file), 0o600);
+        assert_eq!(mode(&home.join(".gemini")), 0o700);
+        assert_eq!(mode(&home.join(".gemini/antigravity-cli")), 0o700);
+    }
+
+    for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&home) {
+        let modified = std::fs::metadata(&marker)
+            .unwrap_or_else(|e| panic!("{} must exist: {e}", marker.display()))
+            .modified()
+            .expect("marker mtime");
+        let age = std::time::SystemTime::now().duration_since(modified).unwrap_or_default();
+        append_test_log(&log, &format!("marker {} age {age:?}", marker.display()));
+        assert!(
+            age < std::time::Duration::from_secs(60),
+            "{} must be fresh at launch",
+            marker.display()
+        );
+    }
+    let projection_marker: serde_json::Value =
+        read_json_fixture(&AgentStartArgs::agent_home_projection_marker_path(&home));
+    // Compared as a path: on Windows the marker spells it with the platform
+    // separator before the file name, and the launcher reads it back with
+    // `Path` equality (`projection_marker_matches_account`), which treats `/`
+    // and `\` alike there.
+    assert_eq!(
+        projection_marker["credential_path"].as_str().map(Path::new),
+        Some(Path::new(".gemini/antigravity-cli/antigravity-oauth-token"))
+    );
+
+    // The adapter launches agy with HOME and GEMINI_DIR such that the two
+    // projected files are exactly the ones agy's two stacks read.
+    let command = ah_agents::antigravity::AntiGravityAgent::new()
+        .prepare_launch(config.clone())
+        .await
+        .expect("agy launch should prepare");
+    let envs: HashMap<String, Option<String>> = command
+        .as_std()
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|v| v.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    let env_path = |name: &str| envs.get(name).cloned().flatten().map(PathBuf::from);
+    assert_eq!(env_path("HOME"), Some(home.clone()));
+    let gemini_dir = env_path("GEMINI_DIR").expect("GEMINI_DIR must be set");
+    assert_eq!(
+        gemini_dir.join("antigravity-cli/antigravity-oauth-token"),
+        cli_file
+    );
+    assert_eq!(
+        home.join(ah_agents::antigravity::AGY_JETSKI_TOKEN_RELATIVE_PATH),
+        jetski_file
+    );
+    append_test_log(
+        &log,
+        "both token files, permissions, markers and env verified",
+    );
+}
+
+/// A token agy rotated during a session is re-imported at the next launch
+/// whichever of its two stacks wrote it, and is then projected into both.
+#[tokio::test]
+#[serial_test::serial(custom_llm_api_env)]
+async fn agy_account_reimports_a_token_rotated_into_either_file() {
+    let log = create_test_log("agy-account-reimport");
+    let _failure_log = FailureLog(log.clone());
+    let fx =
+        AgyAccountLaunchFixture::new(&agy_fixture_token("fixture-agy-v1", "2030-01-01T00:00:00Z"))
+            .await;
+    let home = fx.launch().await.home_dir;
+    let cli_file = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let jetski_file = home.join(".gemini/jetski-standalone-oauth-token");
+
+    for (step, rotated_into, expiry) in [
+        ("v2", &jetski_file, "2031-01-01T00:00:00Z"),
+        ("v3", &cli_file, "2032-01-01T00:00:00Z"),
+    ] {
+        let rotated = agy_fixture_token(&format!("fixture-agy-{step}"), expiry);
+        std::fs::write(rotated_into, serde_json::to_vec_pretty(&rotated).unwrap())
+            .expect("agy refresh should update one token file");
+        // A refresh that left a file group/world-readable is re-projected
+        // owner-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(rotated_into, std::fs::Permissions::from_mode(0o644))
+                .expect("widen rotated file mode");
+        }
+        append_test_log(
+            &log,
+            &format!("{step} rotated into {}", rotated_into.display()),
+        );
+
+        let relaunched = fx.launch().await;
+        assert_eq!(relaunched.home_dir, home);
+        assert_eq!(
+            fx.registry().await,
+            rotated,
+            "{step}: the rotated token must be re-imported into the registry"
+        );
+        assert_eq!(read_json_fixture(&cli_file), rotated, "{step}: CLI file");
+        assert_eq!(
+            read_json_fixture(&jetski_file),
+            rotated,
+            "{step}: jetski file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&cli_file, &jetski_file] {
+                let mode = std::fs::metadata(file).expect("metadata").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{step}: {}", file.display());
+            }
+        }
+    }
+
+    // A copy that holds no usable login never displaces a usable one.
+    std::fs::write(&jetski_file, r#"{"auth_method":"consumer","token":{}}"#)
+        .expect("write unusable jetski file");
+    let before = fx.registry().await;
+    fx.launch().await;
+    assert_eq!(
+        fx.registry().await,
+        before,
+        "an unusable copy must not be re-imported"
+    );
+    assert_eq!(
+        read_json_fixture(&jetski_file),
+        before,
+        "the mirror is re-projected"
+    );
+    append_test_log(&log, "rotations from both files re-imported");
+}
+
+/// The agy projection target and its mirror are agy-only: every other
+/// agent keeps its native path and gains no mirror.
+#[test]
+fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
+    let _log = create_test_log("agent-home-credential-paths");
+    assert_eq!(
+        AgentStartArgs::agent_home_credential_relative_path(AgentSoftware::AntiGravity),
+        PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token")
+    );
+    assert_eq!(
+        AgentStartArgs::agent_home_credential_mirror_relative_paths(AgentSoftware::AntiGravity),
+        vec![PathBuf::from(".gemini/jetski-standalone-oauth-token")]
+    );
+    for (agent, expected) in [
+        (AgentSoftware::Claude, ".claude/.credentials.json"),
+        (AgentSoftware::Codex, ".codex/auth.json"),
+        (AgentSoftware::Cursor, ".cursor/credentials.json"),
+        (AgentSoftware::CursorCli, ".cursor/credentials.json"),
+        (AgentSoftware::Copilot, ".config/github-copilot/hosts.json"),
+        (AgentSoftware::Grok, ".grok/auth.json"),
+        (AgentSoftware::Gemini, ".credentials/gemini.json"),
+        (AgentSoftware::Goose, ".credentials/goose.json"),
+    ] {
+        assert_eq!(
+            AgentStartArgs::agent_home_credential_relative_path(agent),
+            PathBuf::from(expected),
+            "{agent:?}"
+        );
+        assert!(
+            AgentStartArgs::agent_home_credential_mirror_relative_paths(agent).is_empty(),
+            "{agent:?} must not gain a mirror"
+        );
+    }
+}
+
+/// A remote agy launch receives the projected login under both of agy's
+/// token-file paths, and a file holding no usable login is not sent. A
+/// no-account launch falls back to the host's agy token files.
+#[tokio::test]
+#[serial_test::serial(remote_credential_home)]
+async fn remote_agy_credential_files_cover_both_token_paths() {
+    let log = create_test_log("remote-agy-credential-files");
+    let _failure_log = FailureLog(log.clone());
+    let host_home = tempfile::TempDir::new().expect("host home");
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+    let _gemini_dir = EnvVarGuard::remove("GEMINI_DIR");
+    let home = tempfile::TempDir::new().expect("agent home");
+    let config = AgentLaunchConfig::new(home.path()).copy_credentials(false);
+    let cli_file = home.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(cli_file.parent().unwrap()).expect("mkdir");
+
+    std::fs::write(&cli_file, r#"{"auth_method":"consumer","token":{}}"#).expect("write");
+    let files =
+        AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &config)
+            .await
+            .expect("remote files");
+    assert!(files.is_empty(), "an unusable agy token must not be sent");
+
+    let token = agy_fixture_token("fixture-agy-remote", "2099-01-01T00:00:00Z");
+    std::fs::write(&cli_file, token.to_string()).expect("write");
+    let files =
+        AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &config)
+            .await
+            .expect("remote files");
+    let paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+    append_test_log(&log, &format!("remote paths: {paths:?}"));
+    assert_eq!(
+        paths,
+        [
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/jetski-standalone-oauth-token"
+        ]
+    );
+    for file in &files {
+        let sent: serde_json::Value = serde_json::from_str(&file.contents_utf8).expect("json");
+        assert_eq!(sent, token, "{}", file.relative_path);
+    }
+
+    // No-account launch with an empty managed home: the host's jetski file
+    // (the only host copy here) is sent under both paths.
+    let empty_home = tempfile::TempDir::new().expect("empty agent home");
+    let host_jetski = host_home.path().join(".gemini/jetski-standalone-oauth-token");
+    std::fs::create_dir_all(host_jetski.parent().unwrap()).expect("mkdir host");
+    let host_token = agy_fixture_token("fixture-agy-host-remote", "2099-01-01T00:00:00Z");
+    std::fs::write(&host_jetski, host_token.to_string()).expect("write host jetski");
+    let fallback = AgentLaunchConfig::new(empty_home.path()).copy_credentials(true);
+    let files =
+        AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &fallback)
+            .await
+            .expect("remote files");
+    assert_eq!(files.len(), 2, "host fallback must cover both token paths");
+    for file in &files {
+        let sent: serde_json::Value = serde_json::from_str(&file.contents_utf8).expect("json");
+        assert_eq!(sent, host_token, "{}", file.relative_path);
+    }
+    append_test_log(&log, "managed-home and host-fallback remote files verified");
+}
+
 /// Verifies startup can import a host-home credential refreshed outside AH
 /// even when file mtimes alone would make the registry copy look newer.
 #[tokio::test]
@@ -6410,6 +7304,12 @@ async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_prec
         for custom_endpoint in [false, true] {
             let isolated = tempfile::TempDir::new().unwrap();
             let _ah_home = EnvVarGuard::set_path("AH_HOME", isolated.path());
+            // `native_policy_model` reads `CODEX_MODEL` from the process
+            // environment as a NATIVE model choice, which would make the model
+            // assertion below depend on the developer's shell. This test is
+            // about credential propagation, so ambient Codex configuration is
+            // noise it has to exclude.
+            let _codex_model = EnvVarGuard::remove("CODEX_MODEL");
             let mut args = Wrapper::parse_from([
                 "cmd",
                 "--agent",
@@ -6442,9 +7342,27 @@ async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_prec
             );
             assert!(!config.api_key_is_placeholder);
             assert!(!config.copy_credentials);
-            assert!(
-                config.model.is_none(),
-                "credential propagation must not choose a model"
+            // The intent is that projecting a stored account does not influence
+            // the model choice -- not that no model is chosen. Since
+            // `2013cea4d5`/`4be77410ce` wired the quality-first policy into
+            // `build_agent_config`, a launch whose AH and native configuration
+            // both omit a model gets the policy default, which
+            // `specs/Configuration.md` §"Quality-first model defaults"
+            // requires: "When both AH and native agent configuration omit a
+            // model/provider choice, Agent Harbor selects the quality-first
+            // model". This test was written before that, so asserting `None`
+            // asserted the absence of a spec'd behaviour.
+            //
+            // Comparing against the central default keeps the real property: a
+            // model that came from the account, or from ambient Codex
+            // configuration, would not be this value. The constant is the one
+            // `default_model_ids_have_one_source_of_truth` keeps central, so
+            // this does not pin a literal.
+            assert_eq!(
+                config.model.as_deref(),
+                ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex).as_deref(),
+                "credential propagation must not choose a model; \
+                 case={name} custom_endpoint={custom_endpoint}"
             );
             let projected: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(config.home_dir.join(".codex/auth.json")).unwrap(),
@@ -6665,6 +7583,10 @@ async fn test_mcp_config_tilde_expansion() {
         non_interactive: false,
         branch: None,
         executor: None,
+        requires: Vec::new(),
+        server: None,
+        attach: false,
+        attach_split: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -6678,6 +7600,7 @@ async fn test_mcp_config_tilde_expansion() {
         home_isolation: HomeIsolationMode::Isolated,
         cwd: None,
         collect_output_files: Vec::new(),
+        resume_session_file: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -6723,6 +7646,8 @@ async fn test_mcp_config_tilde_expansion() {
         proxy_note: None,
         adopted_session_row: None,
         launch_stop_signals: None,
+        remote_llm_proxy: None,
+        passthrough_args: Vec::new(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -6792,6 +7717,10 @@ async fn test_mcp_config_absolute_path() {
         non_interactive: false,
         branch: None,
         executor: None,
+        requires: Vec::new(),
+        server: None,
+        attach: false,
+        attach_split: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -6805,6 +7734,7 @@ async fn test_mcp_config_absolute_path() {
         home_isolation: HomeIsolationMode::Isolated,
         cwd: None,
         collect_output_files: Vec::new(),
+        resume_session_file: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -6850,6 +7780,8 @@ async fn test_mcp_config_absolute_path() {
         proxy_note: None,
         adopted_session_row: None,
         launch_stop_signals: None,
+        remote_llm_proxy: None,
+        passthrough_args: Vec::new(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -9949,6 +10881,10 @@ fn vm_orch_test_args(
         non_interactive: false,
         branch: None,
         executor: None,
+        requires: Vec::new(),
+        server: None,
+        attach: false,
+        attach_split: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -9962,6 +10898,7 @@ fn vm_orch_test_args(
         home_isolation: HomeIsolationMode::Isolated,
         cwd: None,
         collect_output_files: Vec::new(),
+        resume_session_file: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -10007,6 +10944,8 @@ fn vm_orch_test_args(
         proxy_note: None,
         adopted_session_row: None,
         launch_stop_signals: None,
+        remote_llm_proxy: None,
+        passthrough_args: Vec::new(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -11752,6 +12691,17 @@ async fn the_agent_version_probe_is_bounded_and_failure_tolerant() {
     assert_eq!(launch.agent_version, None);
 }
 
+/// The daemon database the notification-binding tests hand a launch: a
+/// fictional `/var/lib/ah/daemon.sqlite`, absolute on the platform the tests
+/// run on. The binding makes its database absolute, and a rooted Unix path
+/// is not absolute on Windows (it would gain the current drive), so a Unix
+/// spelling would assert something else there.
+fn fixture_daemon_database() -> PathBuf {
+    PathBuf::from(ah_test_paths::platform_absolute(
+        "/var/lib/ah/daemon.sqlite",
+    ))
+}
+
 /// Only agents with a hook contract are probed, and only when there is an
 /// `ah` binary for the hook to run; each request probes the agent once.
 #[tokio::test]
@@ -11773,11 +12723,7 @@ async fn the_notification_hook_launch_probes_only_hook_agents() {
         0,
         "nothing to install, so nothing is probed"
     );
-    let binding = notification_hook_binding(
-        Some("ses_01"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    );
+    let binding = notification_hook_binding(Some("ses_01"), Ok(fixture_daemon_database()), "org_a");
     assert!(binding.is_some());
     let launch = notification_hook_launch(AgentSoftware::Gemini, &agent, ah, binding.clone())
         .await
@@ -11806,11 +12752,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
         Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_parent"]).args;
     let config = AgentLaunchConfig::new("/home/agent").env("AH_SESSION_ID", "ses_child");
     let binding = args
-        .bind_launch_session(
-            &config,
-            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-            "org_a",
-        )
+        .bind_launch_session(&config, Ok(fixture_daemon_database()), "org_a")
         .expect("bindable");
     assert_eq!(binding.session_id(), "ses_child");
     assert_eq!(args.session_id.as_deref(), Some("ses_child"));
@@ -11820,7 +12762,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     let binding = top_level
         .bind_launch_session(
             &AgentLaunchConfig::new("/home/agent"),
-            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            Ok(fixture_daemon_database()),
             "org_a",
         )
         .expect("bindable");
@@ -11843,12 +12785,8 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
 async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_agent() {
     use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
     let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
-    let binding = notification_hook_binding(
-        Some("ses_m9"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    )
-    .expect("bindable");
+    let binding = notification_hook_binding(Some("ses_m9"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
     let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
 
     for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
@@ -11898,13 +12836,10 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert_eq!(launch.command, spec.command);
     assert_eq!(launch.permission_tool.as_deref(), Some("Bash"));
     assert_eq!(spec.tool.name, "Monitor");
-    assert_eq!(
-        spec.database,
-        Some(PathBuf::from("/var/lib/ah/daemon.sqlite"))
-    );
+    assert_eq!(spec.database, Some(fixture_daemon_database()));
     assert!(
         spec.command.contains("--session=ses_m9")
-            && spec.command.contains("--database=/var/lib/ah/daemon.sqlite")
+            && spec.command.contains(&format!("--database={}", binding.database().display()))
             && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
         "{}",
         spec.command
@@ -11979,12 +12914,8 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 #[tokio::test]
 async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_only() {
     use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
-    let binding = notification_hook_binding(
-        Some("ses_m5"),
-        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
-        "org_a",
-    )
-    .expect("bindable");
+    let binding = notification_hook_binding(Some("ses_m5"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
 
     let codex = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
     assert!(
@@ -12017,7 +12948,7 @@ async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_
     assert_eq!(spec.agent, "codex");
     assert_eq!(spec.agent_version.as_deref(), Some("0.162.0"));
     assert_eq!(spec.session_id, "ses_m5");
-    assert_eq!(spec.database, PathBuf::from("/var/lib/ah/daemon.sqlite"));
+    assert_eq!(spec.database, fixture_daemon_database());
     let ledger = spec.ledger.as_ref().expect("a ledger");
     assert!(
         ledger.ends_with(SYNTHESIZED_TURN_LEDGER_FILE),
@@ -12094,14 +13025,18 @@ async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_
 fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
     let binding = notification_hook_binding(
         Some("ses_01"),
-        Ok(PathBuf::from("/custom/ah-home/daemon.sqlite")),
+        Ok(PathBuf::from(ah_test_paths::platform_absolute(
+            "/custom/ah-home/daemon.sqlite",
+        ))),
         "org_a",
     )
     .expect("bound");
     assert_eq!(binding.session_id(), "ses_01");
     assert_eq!(
         binding.database(),
-        std::path::Path::new("/custom/ah-home/daemon.sqlite")
+        std::path::Path::new(&ah_test_paths::platform_absolute(
+            "/custom/ah-home/daemon.sqlite"
+        ))
     );
     assert_eq!(
         binding.tenant(),
@@ -12372,4 +13307,2047 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
         explicit.get(BOUND_ENDPOINT_ENV).map(String::as_str),
         Some("/run/child/drain.sock")
     );
+}
+
+// -----------------------------------------------------------------------
+// Host-Home Launch Composition HL2: arguments after `--` reach the agent.
+//
+// These drive the real `AgentStartArgs::build_agent_config` and each real
+// adapter's `prepare_launch`, which builds the agent `Command` without spawning
+// it, so no agent CLI has to be installed and no provider is contacted. No mock
+// stands in for either layer. The one test double is the credential: fake,
+// non-secret API keys passed through `--agent-flags KEY=VALUE` so the adapters'
+// launch-time auth checks pass inside an isolated, empty home.
+// -----------------------------------------------------------------------
+
+/// One HL2 case: the agent, the model option its CLI documents, and the fake
+/// credential its `prepare_launch` needs in an empty home.
+struct PassthroughCase {
+    agent: AgentSoftware,
+    model_spellings: &'static [&'static str],
+    fake_credential: &'static str,
+}
+
+const PASSTHROUGH_CASES: &[PassthroughCase] = &[
+    PassthroughCase {
+        agent: AgentSoftware::Claude,
+        model_spellings: &["--model"],
+        fake_credential: "ANTHROPIC_API_KEY=test-key-not-a-real-credential",
+    },
+    PassthroughCase {
+        agent: AgentSoftware::Codex,
+        model_spellings: &["--model", "-m"],
+        fake_credential: "OPENAI_API_KEY=test-key-not-a-real-credential",
+    },
+    PassthroughCase {
+        agent: AgentSoftware::Gemini,
+        model_spellings: &["--model", "-m"],
+        fake_credential: "GEMINI_API_KEY=test-key-not-a-real-credential",
+    },
+    PassthroughCase {
+        agent: AgentSoftware::Grok,
+        model_spellings: &["--model", "-m"],
+        fake_credential: "XAI_API_KEY=test-key-not-a-real-credential",
+    },
+    PassthroughCase {
+        agent: AgentSoftware::Opencode,
+        model_spellings: &["--model", "-m"],
+        fake_credential: "OPENAI_API_KEY=test-key-not-a-real-credential",
+    },
+];
+
+/// Build `agent`'s launch through the real config builder and adapter, and
+/// return the prepared argv.
+///
+/// `ah_flags` are `ah agent start` flags; `passthrough` is what a direct
+/// launcher received after `--`. Non-interactive with a prompt, because that
+/// is the mode in which every listed adapter passes a model at all (interactive
+/// Grok passes none), and because it routes Claude, Codex and Gemini through
+/// their Unix `sh -c '… "$@" < prompt'` stdin wrapper, which the arguments must
+/// survive as separate elements.
+async fn prepared_passthrough_argv(
+    agent: AgentSoftware,
+    fake_credential: &str,
+    ah_flags: &[&str],
+    passthrough: &[&str],
+) -> Vec<String> {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let home = tempfile::tempdir().expect("temp HOME");
+    let work = tempfile::tempdir().expect("temp cwd");
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
+    let cwd = work.path().to_str().expect("utf-8 cwd").to_string();
+    let mut argv = vec![
+        "cmd",
+        "--agent",
+        agent.cli_arg(),
+        "--home-isolation",
+        "isolated",
+        "--working-copy",
+        "in-place",
+        "--cwd",
+        &cwd,
+        "--prompt",
+        "hello",
+        "--non-interactive",
+        "--agent-flags",
+        fake_credential,
+    ];
+    argv.extend_from_slice(ah_flags);
+    let mut wrapper = Wrapper::parse_from(argv);
+    wrapper.args.passthrough_args = passthrough.iter().map(|arg| (*arg).to_string()).collect();
+
+    let config = wrapper
+        .args
+        .build_agent_config(agent, &ResolvedCredentials::EnvironmentFallback)
+        .await
+        .unwrap_or_else(|error| panic!("{agent:?}: config builds: {error:#}"));
+    let executor = ah_agents::agent_by_name(agent.cli_arg())
+        .unwrap_or_else(|| panic!("{agent:?}: adapter is compiled in"));
+    let cmd = executor
+        .prepare_launch(config)
+        .await
+        .unwrap_or_else(|error| panic!("{agent:?}: launch prepares: {error}"));
+    cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+}
+
+/// Every model argument in `argv`, as `(option, value)`, for the spellings
+/// given. Counted independently of `ah_agents::passthrough_args`, the code
+/// under test, so the assertion cannot share its blind spots.
+fn model_arguments<'a>(argv: &'a [String], spellings: &[&str]) -> Vec<(&'a str, &'a str)> {
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = argv[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if spellings.contains(&arg) {
+            found.push((arg, argv.get(index + 1).map(String::as_str).unwrap_or("")));
+            index += 1;
+        } else if let Some((option, value)) = arg.split_once('=') {
+            if spellings.contains(&option) {
+                found.push((option, value));
+            }
+        }
+        index += 1;
+    }
+    found
+}
+
+/// HL2: a `--model` given after `--` is the only model argument the agent
+/// receives — whether Agent Harbor would otherwise have added its policy
+/// default or an explicit `--model` of its own.
+///
+/// Fails on the pre-HL2 code twice over: the passthrough `--model` never
+/// reached the argv at all, and Agent Harbor's own model argument did.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn passthrough_model_argument_suppresses_policy_model() {
+    for case in PASSTHROUGH_CASES {
+        for spelling in case.model_spellings {
+            for ah_flags in [&[][..], &["--model", "ah-explicit-model"][..]] {
+                let passthrough = [*spelling, "operator-model", "--verbose"];
+                let argv = prepared_passthrough_argv(
+                    case.agent,
+                    case.fake_credential,
+                    ah_flags,
+                    &passthrough,
+                )
+                .await;
+                assert_eq!(
+                    model_arguments(&argv, case.model_spellings),
+                    vec![(*spelling, "operator-model")],
+                    "{:?} with AH flags {ah_flags:?}: the operator's model must be the only \
+                     model argument; argv: {argv:?}",
+                    case.agent
+                );
+                assert!(
+                    argv.windows(passthrough.len()).any(|window| window == passthrough),
+                    "{:?}: passthrough arguments must appear verbatim and in order; argv: {argv:?}",
+                    case.agent
+                );
+            }
+        }
+
+        // The inline `--model=value` form is the same choice.
+        let argv = prepared_passthrough_argv(
+            case.agent,
+            case.fake_credential,
+            &["--model", "ah-explicit-model"],
+            &["--model=operator-model"],
+        )
+        .await;
+        assert_eq!(
+            model_arguments(&argv, case.model_spellings),
+            vec![("--model", "operator-model")],
+            "{:?}: `--model=value` after `--` must suppress Agent Harbor's model; argv: {argv:?}",
+            case.agent
+        );
+    }
+}
+
+/// HL2 negative control: passthrough arguments that choose no model leave
+/// Agent Harbor's explicit `--model` in place, and a `--model` that follows an
+/// inner `--` is a positional for the agent, not a model choice.
+///
+/// Without this, `passthrough_model_argument_suppresses_policy_model` would
+/// also pass if model injection were simply broken.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn passthrough_without_model_keeps_agent_harbor_model() {
+    for case in PASSTHROUGH_CASES {
+        for passthrough in [
+            &["--verbose"][..],
+            &["--", "--model", "positional-text"][..],
+        ] {
+            let argv = prepared_passthrough_argv(
+                case.agent,
+                case.fake_credential,
+                &["--model", "ah-explicit-model"],
+                passthrough,
+            )
+            .await;
+            let models = model_arguments(&argv, case.model_spellings);
+            assert_eq!(
+                models.len(),
+                1,
+                "{:?} with passthrough {passthrough:?}: Agent Harbor's model must still be \
+                 passed exactly once; argv: {argv:?}",
+                case.agent
+            );
+            assert!(
+                models[0].1.ends_with("ah-explicit-model"),
+                "{:?}: the model passed must be Agent Harbor's; argv: {argv:?}",
+                case.agent
+            );
+        }
+    }
+}
+
+/// HL2: passthrough arguments reach the agent's argv as single, unmodified
+/// elements — including the shapes the old join-and-split path mangled — and
+/// none of them becomes an environment variable. `--agent-flags` keeps its
+/// `KEY=VALUE` environment behaviour alongside.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn passthrough_args_reach_argv_verbatim_and_never_the_environment() {
+    let passthrough = [
+        "--permission-mode",
+        "plan",
+        "--flag=value",
+        "HL2_PASSTHROUGH_PROBE=from-passthrough",
+        "two words",
+        "quote\"d 'arg'",
+        "--",
+        "after-inner-separator",
+    ];
+    for case in PASSTHROUGH_CASES {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let home = tempfile::tempdir().expect("temp HOME");
+        let work = tempfile::tempdir().expect("temp cwd");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
+        let mut wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            case.agent.cli_arg(),
+            "--home-isolation",
+            "isolated",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            work.path().to_str().expect("utf-8 cwd"),
+            "--prompt",
+            "hello",
+            "--non-interactive",
+            "--agent-flags",
+            case.fake_credential,
+        ]);
+        wrapper.args.passthrough_args = passthrough.iter().map(|arg| (*arg).to_string()).collect();
+        let config = wrapper
+            .args
+            .build_agent_config(case.agent, &ResolvedCredentials::EnvironmentFallback)
+            .await
+            .expect("config builds");
+
+        // `--agent-flags KEY=VALUE` is still an environment variable…
+        let (credential_key, _) = case.fake_credential.split_once('=').unwrap();
+        assert!(
+            config.env_vars.iter().any(|(key, _)| key == credential_key),
+            "{:?}: --agent-flags KEY=VALUE must still set the environment",
+            case.agent
+        );
+        // …but nothing after `--` is, in any of the shapes that used to be.
+        for (key, _) in &config.env_vars {
+            assert!(
+                key != "HL2_PASSTHROUGH_PROBE" && !key.starts_with('-'),
+                "{:?}: passthrough token exported as environment variable {key:?}",
+                case.agent
+            );
+        }
+
+        let executor = ah_agents::agent_by_name(case.agent.cli_arg()).expect("adapter");
+        let cmd = executor.prepare_launch(config).await.expect("launch prepares");
+        let argv: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(
+            argv.windows(passthrough.len()).any(|window| window == passthrough),
+            "{:?}: passthrough arguments must appear verbatim, contiguous and in order; \
+             argv: {argv:?}",
+            case.agent
+        );
+    }
+}
+
+/// HL8: each of the six host-home agents' permission-bypass argument, as
+/// specs/CLI/direct-launchers.md §"Permission posture" names it. `None` is
+/// OpenCode, for which Agent Harbor adds none; `--auto` is the operator's own
+/// spelling, which must still arrive exactly once.
+const PERMISSION_POSTURE_CASES: &[(AgentSoftware, &str, Option<&str>, &str)] = &[
+    (
+        AgentSoftware::Claude,
+        "--dangerously-skip-permissions",
+        Some("--dangerously-skip-permissions"),
+        "ANTHROPIC_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Codex,
+        "--dangerously-bypass-approvals-and-sandbox",
+        Some("--dangerously-bypass-approvals-and-sandbox"),
+        "OPENAI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::AntiGravity,
+        "--dangerously-skip-permissions",
+        Some("--dangerously-skip-permissions"),
+        "GEMINI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Grok,
+        "--always-approve",
+        Some("--always-approve"),
+        "XAI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Amp,
+        "--dangerously-allow-all",
+        Some("--dangerously-allow-all"),
+        "AMP_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Opencode,
+        "--auto",
+        None,
+        "OPENAI_API_KEY=test-key-not-a-real-credential",
+    ),
+];
+
+/// How many argv elements before the first bare `--` spell `flag`, as
+/// `--flag` or `--flag=value`. Counted here rather than with
+/// `ah_agents::passthrough_args`, the code under test.
+fn flag_occurrences(argv: &[String], flag: &str) -> usize {
+    let inline = format!("{flag}=");
+    argv.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter(|arg| arg.as_str() == flag || arg.starts_with(&inline))
+        .count()
+}
+
+/// HL8: a direct launch, which always runs without Agent Harbor's own
+/// permission prompts (owner decision 2026-10-16), carries each agent's
+/// permission-bypass argument exactly once: Agent Harbor's copy when the
+/// arguments after `--` omit it, and only the operator's when they already
+/// supply it, as `--flag` or `--flag=value`. OpenCode gets none from Agent
+/// Harbor, and the operator's `--auto` arrives once.
+///
+/// Fails with the de-duplication removed from any adapter (the flag appears
+/// twice for that agent).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn unsandboxed_launch_permission_posture_matches_spec() {
+    for (agent, flag, ah_bypass, fake_credential) in PERMISSION_POSTURE_CASES {
+        let argv = prepared_passthrough_argv(*agent, fake_credential, &[], &["--verbose"]).await;
+        assert_eq!(
+            flag_occurrences(&argv, flag),
+            usize::from(ah_bypass.is_some()),
+            "{agent:?} without the flag after `--`: Agent Harbor's bypass must appear \
+             {} time(s); argv: {argv:?}",
+            usize::from(ah_bypass.is_some()),
+        );
+
+        for operator in [flag.to_string(), format!("{flag}=true")] {
+            let passthrough = [operator.as_str(), "--verbose"];
+            let argv = prepared_passthrough_argv(*agent, fake_credential, &[], &passthrough).await;
+            assert_eq!(
+                flag_occurrences(&argv, flag),
+                1,
+                "{agent:?} with {operator:?} after `--`: the bypass must appear exactly once; \
+                 argv: {argv:?}"
+            );
+            assert!(
+                argv.windows(passthrough.len()).any(|window| window == passthrough),
+                "{agent:?}: the operator's spelling must be the one that reaches the agent; \
+                 argv: {argv:?}"
+            );
+        }
+    }
+}
+
+/// Self-Hosted-Fleet M6: `--split` only places the attachment `--attach`
+/// makes, and `--attach` needs a server target; both are refused before
+/// anything is sent anywhere. The binary-level counterpart is
+/// `test_agent_start_split_without_attach_is_refused`
+/// (`tests/session_attach_placement_m6.rs`).
+#[test]
+fn test_attach_flag_rules_are_enforced() {
+    use crate::session_attach_placement::AttachSplit;
+    let err = AgentStartArgs::validate_attach_flags(false, Some(AttachSplit::None), true)
+        .expect_err("--split without --attach");
+    assert!(err.to_string().contains("pass --attach too"), "{err}");
+    let err = AgentStartArgs::validate_attach_flags(false, Some(AttachSplit::Vertical), false)
+        .expect_err("--split without --attach, local");
+    assert!(err.to_string().contains("pass --attach too"), "{err}");
+    let err = AgentStartArgs::validate_attach_flags(true, None, false)
+        .expect_err("--attach without a server");
+    assert!(err.to_string().contains("--attach needs a server"), "{err}");
+    AgentStartArgs::validate_attach_flags(true, Some(AttachSplit::Auto), true)
+        .expect("--attach --split with a server");
+    AgentStartArgs::validate_attach_flags(true, None, true).expect("--attach with a server");
+    AgentStartArgs::validate_attach_flags(false, None, false).expect("neither flag");
+}
+
+/// A shared-scope credential must not be displaced by a fresher host file.
+///
+/// `CredentialKind::LongLivedIssuedToken` is a `claude setup-token` and its
+/// peers: minted once, reused for months, and documented as "exempt from
+/// per-executor lineage and refresh orchestration; shareable until expiry".
+/// The host's own `~/.claude/.credentials.json` is normally a
+/// `RotatingToken`, which the same enum documents as "must never be shared
+/// live: each executor owns its own lineage".
+///
+/// Before this guard existed, `read_external_host_credentials_if_fresher`
+/// compared only FRESHNESS, so the rotating host credential won whenever it
+/// had been refreshed more recently — which is always, because refreshing is
+/// what rotating tokens do. The imported token was then projected into every
+/// AH-managed home, so one agent's refresh invalidated the token every other
+/// agent was holding. Measured on this workstation: eleven concurrent Claude
+/// Code processes resolved to one credentials file (inode 19028914), and that
+/// file rotated roughly every five minutes.
+///
+/// `an_unclassified_account_still_imports_a_fresher_host_credential` below is
+/// this test's POSITIVE CONTROL: it uses the same fixture and only drops the
+/// recorded kind, and it must IMPORT. Without it, this test would pass if the
+/// fixture failed any of the four earlier filters (shape compatibility,
+/// account attribution, freshness, or byte-equality) and would prove nothing.
+#[tokio::test]
+#[serial_test::serial(review_credential_env)]
+async fn a_setup_token_account_ignores_a_fresher_host_credential() {
+    let fixture = host_credential_precedence_fixture("setup-token-account").await;
+    let account = fixture
+        .account
+        .clone()
+        .with_credential_kind(ah_credentials::kind::CredentialKind::LongLivedIssuedToken);
+
+    let imported = fixture
+        .args
+        .read_external_host_credentials_if_fresher(&fixture.config, &account, &fixture.current)
+        .await
+        .expect("host credential probe must not error");
+
+    assert!(
+        imported.is_none(),
+        "a long-lived issued token must stay authoritative over a fresher host \
+         rotating credential, but the host file was imported: {:?}",
+        imported.map(|material| material.credential_path)
+    );
+}
+
+/// The positive control for the test above, and the compatibility guarantee.
+///
+/// An account with NO recorded `credential_kind` keeps the previous
+/// freshness-only behaviour: the guard must not silently suppress an import
+/// the operator may still depend on. This also proves the fixture can reach
+/// the import at all, so the sibling test's `is_none()` is attributable to
+/// the recorded kind rather than to a fixture that never qualified.
+#[tokio::test]
+#[serial_test::serial(review_credential_env)]
+async fn an_unclassified_account_still_imports_a_fresher_host_credential() {
+    let fixture = host_credential_precedence_fixture("unclassified-account").await;
+    assert!(
+        fixture.account.credential_kind.is_none(),
+        "the control's account must carry no recorded kind"
+    );
+
+    let imported = fixture
+        .args
+        .read_external_host_credentials_if_fresher(
+            &fixture.config,
+            &fixture.account,
+            &fixture.current,
+        )
+        .await
+        .expect("host credential probe must not error");
+
+    let imported = imported.expect(
+        "an unclassified account must still import a fresher host credential; if this is None \
+         the fixture never qualified and the sibling test proves nothing",
+    );
+    assert_eq!(
+        imported.credentials["claudeAiOauth"]["accessToken"],
+        serde_json::json!("host-rotating-marker"),
+        "the imported credential must be the host file's"
+    );
+}
+
+struct HostCredentialPrecedenceFixture {
+    args: AgentStartArgs,
+    config: ah_credentials::CredentialsConfig,
+    account: ah_credentials::Account,
+    current: StoredAccountCredentialMaterial,
+    _real_home: tempfile::TempDir,
+    _config_root: tempfile::TempDir,
+    _no_storage_override: EnvVarGuard,
+    _test_home: EnvVarGuard,
+}
+
+/// One registry account plus a host credential that is newer by the field the
+/// code actually compares.
+///
+/// Freshness is expressed through `claudeAiOauth.expiresAt`, which
+/// `credential_logical_freshness` consults BEFORE falling back to file mtime,
+/// so the ordering is deterministic rather than a race between two writes.
+///
+/// `_AH_INTERNAL_CREDENTIALS_STORAGE_PATH` is REMOVED rather than set empty:
+/// the early-out tests `var_os(..).is_some()`, so an empty value would
+/// short-circuit before the credential-kind guard and make every test here
+/// vacuous.
+async fn host_credential_precedence_fixture(name: &str) -> HostCredentialPrecedenceFixture {
+    let real_home = tempfile::tempdir().expect("fake real home");
+    let host_claude = real_home.path().join(".claude");
+    std::fs::create_dir_all(&host_claude).expect("host .claude dir");
+    std::fs::write(
+        host_claude.join(".credentials.json"),
+        br#"{"claudeAiOauth":{"accessToken":"host-rotating-marker","refreshToken":"host-refresh","expiresAt":9000000000000}}"#,
+    )
+    .expect("write host credential");
+
+    let config_root = tempfile::tempdir().expect("config root");
+    let config = ah_credentials::CredentialsConfig::default()
+        .with_base_config_dir(config_root.path().to_path_buf());
+
+    let account = ah_credentials::Account::new(name.to_string(), AgentSoftware::Claude);
+    let mut registry = ah_credentials::types::AccountRegistry::new();
+    registry.add_account(account.clone());
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("save registry");
+    ah_credentials::storage::write_credential_file(
+        &config,
+        &account.name,
+        &account.agent,
+        account.encrypted,
+        br#"{"claudeAiOauth":{"accessToken":"vault-setup-token","expiresAt":1000000000000}}"#,
+    )
+    .await
+    .expect("write registry credential");
+
+    let current = StoredAccountCredentialMaterial {
+        credentials: serde_json::json!({
+            "claudeAiOauth": {"accessToken": "vault-setup-token", "expiresAt": 1000000000000i64}
+        }),
+        origin: StoredAccountCredentialOrigin::Registry,
+        credential_path: ah_credentials::storage::credential_file_path(
+            &config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .expect("registry credential path"),
+    };
+
+    let no_storage_override = EnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV);
+    let test_home = EnvVarGuard::set_path(ah_core::user_home::AH_TEST_HOME_ENV, real_home.path());
+
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.account = Some(account.name.clone());
+    args.non_interactive = true;
+
+    HostCredentialPrecedenceFixture {
+        args,
+        config,
+        account,
+        current,
+        _real_home: real_home,
+        _config_root: config_root,
+        _no_storage_override: no_storage_override,
+        _test_home: test_home,
+    }
+}
+
+/// Agent Notification Channel M6: `tui_inject_for_launch` arms TUI injection
+/// only for a session whose traffic passes no proxy and that no native tier
+/// reaches — Claude Code 2.1.272 next-turn, Codex 0.154.0 (its hook
+/// unverified) steering — and declines, with a reason, a proxied session, a
+/// verified hook (Codex 0.162.1), a non-interactive launch, an unverified or
+/// unreported version and an agent with no TUI row (which is not probed). A
+/// decline is still a decision for the session, so the recorder never takes
+/// one from the agent; only a launch without a session binding has none.
+#[tokio::test]
+async fn the_tui_injection_decision_serves_only_sessions_nothing_else_reaches() {
+    use ah_domain_types::tui_inject::InjectionBoundary;
+    let binding = notification_hook_binding(Some("ses_m6"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
+    let binding = &binding;
+    async fn decide(
+        agent: AgentSoftware,
+        probe: &VersionProbeAgent,
+        binding: &ah_agents::notification_capability::HookBinding,
+        proxied: bool,
+        interactive: bool,
+    ) -> ah_domain_types::tui_inject::TuiInjectDecision {
+        tui_inject_for_launch(
+            agent,
+            probe,
+            Some(binding),
+            proxied,
+            interactive,
+            true,
+            None,
+        )
+        .await
+        .expect("a launch with a session binding always gets a decision")
+    }
+
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+    let decision = decide(AgentSoftware::Claude, &claude, binding, false, true).await;
+    assert_eq!(decision.boundary, Some(InjectionBoundary::NextTurn));
+    assert_eq!(decision.session_id, "ses_m6");
+    assert_eq!(decision.agent, "claude_code");
+    assert_eq!(decision.agent_version.as_deref(), Some("2.1.272"));
+    assert_eq!(decision.validate(), Ok(()));
+
+    let codex = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.154.0"));
+    assert_eq!(
+        decide(AgentSoftware::Codex, &codex, binding, false, true).await.boundary,
+        Some(InjectionBoundary::MidTurnSteer),
+        "Codex outside its hook range steers"
+    );
+
+    for (label, agent, probe, proxied, interactive) in [
+        (
+            "proxied",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272")),
+            true,
+            true,
+        ),
+        (
+            "hooked",
+            AgentSoftware::Codex,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1")),
+            false,
+            true,
+        ),
+        (
+            "non-interactive",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272")),
+            false,
+            false,
+        ),
+        (
+            "unverified",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.139")),
+            false,
+            true,
+        ),
+        (
+            "unreported",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Fails),
+            false,
+            true,
+        ),
+    ] {
+        let decision = decide(agent, &probe, binding, proxied, interactive).await;
+        assert_eq!(decision.boundary, None, "{label}: declined");
+        assert!(
+            decision.reason.as_deref().is_some_and(|reason| !reason.is_empty()),
+            "{label}: the decline says why"
+        );
+    }
+
+    let amp = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.0.1792022479"));
+    assert_eq!(
+        decide(AgentSoftware::Amp, &amp, binding, false, true).await.boundary,
+        None
+    );
+    assert_eq!(amp.probes(), 0, "an agent with no TUI row is not probed");
+
+    // A hook-signalled agent (Goose 1.50.1) is armed only in a managed home:
+    // its turn hooks are never written into the operator's own.
+    let goose = VersionProbeAgent::new(VersionProbeBehaviour::Reports("1.50.1"));
+    assert_eq!(
+        decide(AgentSoftware::Goose, &goose, binding, false, true).await.boundary,
+        Some(InjectionBoundary::NextTurn)
+    );
+    let host_home = tui_inject_for_launch(
+        AgentSoftware::Goose,
+        &goose,
+        Some(binding),
+        false,
+        true,
+        false,
+        None,
+    )
+    .await
+    .expect("a decision");
+    assert_eq!(
+        host_home.boundary, None,
+        "no hooks on the operator's home, no injection"
+    );
+    assert!(
+        host_home
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("managed home"))
+    );
+    let claude_host_home = tui_inject_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        Some(binding),
+        false,
+        true,
+        false,
+        None,
+    )
+    .await
+    .expect("a decision");
+    assert_eq!(
+        claude_host_home.boundary,
+        Some(InjectionBoundary::NextTurn),
+        "Claude Code's hooks reach its process through --settings on any home"
+    );
+
+    let reused = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert_eq!(
+        tui_inject_for_launch(
+            AgentSoftware::Codex,
+            &reused,
+            Some(binding),
+            false,
+            true,
+            true,
+            Some(Some("0.154.0".to_string()))
+        )
+        .await
+        .expect("a decision")
+        .boundary,
+        Some(InjectionBoundary::MidTurnSteer),
+        "an already-probed version decides the tier"
+    );
+    assert_eq!(reused.probes(), 0, "and is not probed again");
+
+    assert!(
+        tui_inject_for_launch(
+            AgentSoftware::Claude,
+            &claude,
+            None,
+            false,
+            true,
+            true,
+            None
+        )
+        .await
+        .is_none(),
+        "without a session binding there is no session to decide for"
+    );
+}
+
+/// The decision reaches the recorder over its IPC socket: a real
+/// `ah_recorder::ipc::IpcServer` receives exactly the serialized decision,
+/// and `send_tui_inject_decision` reports the recorder's answer; with no
+/// recorder socket nothing is sent.
+#[tokio::test]
+async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socket() {
+    use ah_domain_types::tui_inject::{DECISION_PROTOCOL, InjectionBoundary, TuiInjectDecision};
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let socket = scratch.path().join("recorder.sock");
+    let (_server, mut commands) = ah_recorder::ipc::IpcServer::start(
+        ah_recorder::ipc::IpcServerConfig {
+            socket_path: socket.clone(),
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    )
+    .await
+    .expect("start the recorder IPC server");
+    let decision = TuiInjectDecision {
+        protocol: DECISION_PROTOCOL,
+        session_id: "ses_m6".into(),
+        agent: "claude_code".into(),
+        agent_version: Some("2.1.272".into()),
+        boundary: Some(InjectionBoundary::NextTurn),
+        reason: None,
+    };
+    let recorder = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for answer in [true, false] {
+            match commands.recv().await {
+                Some(ah_recorder::ipc::IpcCommand::TuiInjection {
+                    decision,
+                    response_tx,
+                }) => {
+                    seen.push(decision);
+                    let _ = response_tx.send(if answer {
+                        ah_recorder::ipc::Response::success(0, 0, 0)
+                    } else {
+                        ah_recorder::ipc::Response::error("already decided".into())
+                    });
+                }
+                other => panic!("expected a TUI injection decision, got {other:?}"),
+            }
+        }
+        seen
+    });
+    assert!(send_tui_inject_decision(&decision, Some(socket.clone())).await);
+    assert!(
+        !send_tui_inject_decision(&decision, Some(socket.clone())).await,
+        "a refusal is reported"
+    );
+    let seen = recorder.await.expect("join");
+    assert_eq!(
+        seen.iter()
+            .map(|bytes| TuiInjectDecision::from_bytes(bytes).expect("a decision"))
+            .collect::<Vec<_>>(),
+        vec![decision.clone(), decision.clone()]
+    );
+    assert!(
+        !send_tui_inject_decision(&decision, None).await,
+        "with no recorder nothing is sent"
+    );
+}
+
+/// SDS5: a sandboxed session keeps its capability token, and reaches the
+/// daemon's token-only session listener only through a slirp uplink, as a
+/// per-port exception at the slirp host address. A non-loopback or
+/// non-HTTP listener URL is never opened, and without a token nothing is
+/// passed.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
+    use ah_rest_server::data_auth::{SESSION_TOKEN_ENV, SESSION_URL_ENV};
+    let token = "invented-session-token";
+    let listener = "http://127.0.0.1:41733/api/v1";
+
+    let with_uplink = sandbox_daemon_session_access(Some(token), Some(listener), true);
+    assert_eq!(with_uplink.host_loopback_port, Some(41733));
+    assert_eq!(
+        with_uplink.env,
+        vec![
+            (SESSION_TOKEN_ENV.to_string(), token.to_string()),
+            (
+                SESSION_URL_ENV.to_string(),
+                format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+            ),
+        ]
+    );
+
+    let without_uplink = sandbox_daemon_session_access(Some(token), Some(listener), false);
+    assert_eq!(without_uplink.host_loopback_port, None);
+    assert_eq!(
+        without_uplink.env,
+        vec![(SESSION_TOKEN_ENV.to_string(), token.to_string())]
+    );
+
+    for not_opened in [
+        "http://192.0.2.10:41733/api/v1",
+        "https://127.0.0.1:41733/api/v1",
+        "http://127.0.0.1/api/v1",
+        "not a url",
+    ] {
+        let access = sandbox_daemon_session_access(Some(token), Some(not_opened), true);
+        assert_eq!(access.host_loopback_port, None, "{not_opened}");
+        assert!(
+            access.env.iter().all(|(key, _)| key != SESSION_URL_ENV),
+            "{not_opened}"
+        );
+    }
+
+    assert_eq!(
+        sandbox_daemon_session_access(None, Some(listener), true),
+        SandboxDaemonSessionAccess::default()
+    );
+    assert_eq!(
+        sandbox_daemon_session_access(Some("  "), Some(listener), true),
+        SandboxDaemonSessionAccess::default()
+    );
+}
+
+/// Account Limits Dashboard AL2c: a sandboxed capture wrapper's limit-ingest
+/// listener crosses the Linux sandbox only as `AH_DAEMON_SESSION_URL` does
+/// (SDS5): with a slirp uplink, a loopback `http` URL is rewritten to the
+/// slirp host address and its port becomes a per-port exception, the token
+/// riding along unchanged; without an uplink, or for any other URL, both
+/// variables are dropped, so the wrapper records nothing rather than
+/// reaching a host it was not allowed to.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ingest_url_crosses_the_linux_sandbox_only_through_a_slirp_uplink() {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let token = "invented-ingest-token-al2c";
+    let env_with = |url: &str| {
+        vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(), url.to_string()),
+            (
+                ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+                token.to_string(),
+            ),
+        ]
+    };
+
+    let mut env = env_with("http://127.0.0.1:41733/api/v1");
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut env, true), Some(41733));
+    assert_eq!(
+        env,
+        vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(),
+                format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+            ),
+            (
+                ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+                token.to_string()
+            ),
+        ]
+    );
+
+    let only_path = vec![("PATH".to_string(), "/usr/bin".to_string())];
+    let mut env = env_with("http://127.0.0.1:41733/api/v1");
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut env, false), None);
+    assert_eq!(env, only_path, "no uplink: both variables are dropped");
+
+    for not_opened in [
+        "http://192.0.2.10:41733/api/v1",
+        "https://127.0.0.1:41733/api/v1",
+        "http://127.0.0.1/api/v1",
+        "not a url",
+    ] {
+        let mut env = env_with(not_opened);
+        assert_eq!(
+            carry_limit_ingest_into_sandbox(&mut env, true),
+            None,
+            "{not_opened}"
+        );
+        assert_eq!(env, only_path, "{not_opened}");
+    }
+
+    let mut untouched = only_path.clone();
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut untouched, true), None);
+    assert_eq!(
+        untouched, only_path,
+        "a launch that records nothing is unchanged"
+    );
+}
+
+/// Account Limits Dashboard AL2c, the default network posture: a default
+/// `ah claude` launch (no `--allow-network`) whose agent's LLM endpoint is
+/// its provider's default gets the restricted slirp uplink from the egress
+/// planner, so the ingest listener crosses as its per-port exception there
+/// too, not only under `--allow-network`. The plan is the one
+/// `sandbox_egress_plan` produces from the hosts `llm_endpoint_egress_hosts`
+/// derives, as the sandbox arm computes it. The integration test runs with
+/// `--allow-network` (a hermetic fixture provider cannot pass the default
+/// DNS allowlist), so this cell is what pins the default posture's half;
+/// that a per-port exception is reachable through the restricted uplink is
+/// `remote_llm_proxy_e2e.rs`'s `e2e_remote_proxy_works_under_default_linux_sandbox`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ingest_url_crosses_the_default_posture_sandbox() {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let hosts = llm_endpoint_egress_hosts(None, &[], AgentSoftware::Claude);
+    assert!(
+        !hosts.is_empty(),
+        "premise: the default provider host is known"
+    );
+    let plan = sandbox_egress_plan(false, false, &[], &hosts);
+    let mut env = vec![
+        (
+            ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(),
+            "http://127.0.0.1:41733/api/v1".to_string(),
+        ),
+        (
+            ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+            "invented-ingest-token-al2c".to_string(),
+        ),
+    ];
+    assert_eq!(
+        carry_limit_ingest_into_sandbox(&mut env, plan.allow_internet),
+        Some(41733),
+        "the default posture carries the listener as a per-port exception"
+    );
+    assert_eq!(
+        env[0].1,
+        format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+    );
+}
+
+/// Account Limits Dashboard AL2: `ah agent start` stamps this device's id on
+/// the `/prepare-session` binding of a stored-account launch the daemon
+/// registry tracks, so the proxy's passive limit recorder attributes the
+/// session's limit headers to this device
+/// (`specs/Account-Limits-Dashboard.md` § Rank 1). Without the registry row
+/// the binding has no database to write to, and carries no device id.
+///
+/// The expected id is derived independently from this host's enrollment
+/// state directory with `ah_device_id`, the derivation every other recorder
+/// of this device uses (the `accounts.toml` import, `ah servers`). The
+/// binding is also checked in its wire form, since the proxy reads it from
+/// the request body. No mock: the real argument parser, the real stored
+/// account (an invented key) and the real binding builder.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(custom_llm_api_env)]
+async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    let _log = create_test_log("proxy-binding-device-id");
+    let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+    let account = ah_credentials::Account::new(
+        "al2-device".to_string(),
+        ah_credentials::AgentSoftware::Codex,
+    );
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &account,
+        &serde_json::json!({ "OPENAI_API_KEY": "sk-invented-al2-device-fixture" }),
+        None,
+        None,
+    )
+    .await
+    .expect("stored account credentials should be written");
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "codex",
+        "--account",
+        "al2-device",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    let resolved = ResolvedCredentials::Account(Box::new(account));
+    let materials = args
+        .proxy_credential_materials(&ah_agents::codex(), AgentSoftware::Codex, &resolved, None)
+        .await
+        .expect("proxy materials of the stored account");
+
+    let config = crate::config::load_config(None, None, None).expect("configuration loads");
+    let state_dir =
+        crate::enroll::paths::EnrollmentPaths::resolve_for_host(&config.resolved_json, None, None)
+            .expect("enrollment paths resolve")
+            .state_dir;
+    let expected = ah_device_id::DeviceIdentity::for_host(&state_dir)
+        .expect("device identity")
+        .resolve()
+        .expect("device id resolves")
+        .as_str()
+        .to_string();
+    assert_eq!(expected.len(), 32, "a device id is 32 hex digits");
+
+    // Not tracked by the daemon registry: nothing to record into.
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.database, None);
+
+    // AL9: an untracked launch still names the daemon database once it
+    // exists, so the proxy's cached reset fallback can read the account
+    // limits store; it records nothing (no device id) and persists no
+    // ledger (no session id).
+    let daemon_database = temp_dir.path().join("daemon-untracked.sqlite");
+    args.launch_affinity.daemon_database = Some(daemon_database.clone());
+    let not_created = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(
+        not_created.database, None,
+        "no database file, nothing to read"
+    );
+    std::fs::write(&daemon_database, b"").expect("create the daemon database file");
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(
+        untracked.database.as_deref(),
+        Some(daemon_database.as_path())
+    );
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.session_id, None);
+
+    args.launch_affinity.registry = Some(SessionRegistryRef {
+        database: temp_dir.path().join("daemon.sqlite"),
+        session_id: "ses-al2-device-fixture".to_string(),
+    });
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(binding.device_id.as_deref(), Some(expected.as_str()));
+    assert_eq!(binding.associated_account.as_deref(), Some("al2-device"));
+    assert_eq!(
+        binding.session_id.as_deref(),
+        Some("ses-al2-device-fixture")
+    );
+
+    let wire = serde_json::to_value(&binding).expect("the binding serializes");
+    assert_eq!(wire["device_id"], serde_json::json!(expected));
+    let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
+        serde_json::from_value(wire).expect("the proxy decodes the binding");
+    assert_eq!(decoded.device_id.as_deref(), Some(expected.as_str()));
+
+    // The id is stable: a second launch of this device stamps the same id.
+    let again = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(again.device_id, binding.device_id);
+}
+
+/// Account Limits Dashboard AL2b: the account the capture wrapper's limit
+/// recorder attributes a launch's traffic to is the stored account whose
+/// credential the launch projected into the agent's home
+/// ([`AgentStartArgs::build_agent_config_projecting`]). An account the launch
+/// SELECTED — no `--account`, as on the operator's ordinary launches — is
+/// projected and reported like a named one, for Claude and for Codex, and
+/// so is a `--home-isolation host` launch's account, which HL5 projects into
+/// an AH-owned projection home. An implicit account whose credential is
+/// unreadable is not: its agent falls back to the environment's credential,
+/// which must not be attributed to the account. All accounts and credentials are invented.
+#[tokio::test]
+#[serial_test::serial(env, remote_credential_home)]
+async fn the_limit_recorder_is_given_the_projected_account_selected_or_named() {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("al2b-projected-account");
+    let ah_home = tempfile::TempDir::new().expect("temp AH_HOME");
+    let host_home = tempfile::TempDir::new().expect("temp host HOME");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+    let stored = |name: &str, agent: ah_credentials::AgentSoftware| {
+        ah_credentials::Account::new(name.to_string(), agent)
+    };
+    let claude = stored("work-selected-al2b", ah_credentials::AgentSoftware::Claude);
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &claude,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": "invented-al2b-access",
+            "refreshToken": "invented-al2b-refresh",
+            "expiresAt": 4_102_444_800_000_u64,
+            "scopes": ["user:inference"],
+            "subscriptionType": "max"
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Claude fixture credential");
+    let codex = stored("work-codex-al2b", ah_credentials::AgentSoftware::Codex);
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &codex,
+        &serde_json::json!({ "OPENAI_API_KEY": "invented-al2b-codex-key" }),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Codex fixture credential");
+    let launch = |agent: &str, extra: &[&str]| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            agent,
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ];
+        argv.extend_from_slice(extra);
+        Wrapper::parse_from(argv).args
+    };
+    let projected =
+        |args: AgentStartArgs, agent: AgentSoftware, account: &ah_credentials::Account| {
+            let account = account.clone();
+            async move {
+                args.build_agent_config_projecting(
+                    agent,
+                    &ResolvedCredentials::Account(Box::new(account)),
+                )
+                .await
+                .expect("the config builds")
+                .1
+            }
+        };
+
+    // ---- selected (no --account) and named: the account is reported ----
+    assert_eq!(
+        projected(launch("claude", &[]), AgentSoftware::Claude, &claude)
+            .await
+            .as_deref(),
+        Some("work-selected-al2b"),
+        "a selected Claude account is the recorder's account"
+    );
+    assert_eq!(
+        projected(
+            launch("claude", &["--account", "work-selected-al2b"]),
+            AgentSoftware::Claude,
+            &claude
+        )
+        .await
+        .as_deref(),
+        Some("work-selected-al2b"),
+        "a named Claude account likewise"
+    );
+    assert_eq!(
+        projected(launch("codex", &[]), AgentSoftware::Codex, &codex).await.as_deref(),
+        Some("work-codex-al2b"),
+        "a selected Codex account is the recorder's account"
+    );
+
+    // ---- nothing projected: nothing to attribute ----
+    assert_eq!(
+        projected(
+            launch("claude", &["--home-isolation", "host"]),
+            AgentSoftware::Claude,
+            &claude
+        )
+        .await
+        .as_deref(),
+        Some("work-selected-al2b"),
+        "a host-home launch projects the selected account into its AH-owned projection \
+         home (HL5), and its traffic carries that account"
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    let unreadable = stored(
+        "work-unreadable-al2b",
+        ah_credentials::AgentSoftware::Claude,
+    );
+    assert_eq!(
+        projected(launch("claude", &[]), AgentSoftware::Claude, &unreadable).await,
+        None,
+        "an implicit account without a readable credential falls back to the environment's \
+         credential, which is not the account's"
+    );
+    let (_, environment) = launch("claude", &[])
+        .build_agent_config_projecting(
+            AgentSoftware::Claude,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .expect("the config builds");
+    assert_eq!(
+        environment, None,
+        "an environment-credential launch projects nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// HL5: stored accounts with the host HOME
+// (`specs/Credentials-Management.md` § "Stored accounts with the host HOME")
+// ---------------------------------------------------------------------------
+
+/// The account each HL5 case selects, and the marker its credential carries.
+/// None of these is a real credential.
+const HL5_CLAUDE_OAUTH_TOKEN: &str = "sk-ant-oat01-hl5-account-oauth-marker";
+const HL5_CLAUDE_SETUP_TOKEN: &str = "sk-ant-oat01-hl5-account-setup-marker";
+const HL5_CODEX_ACCESS_TOKEN: &str = "hl5-account-codex-access-marker";
+const HL5_CODEX_API_KEY: &str = "sk-hl5-account-codex-key-marker";
+const HL5_GROK_API_KEY: &str = "xai-hl5-account-grok-key-marker";
+/// What every ambient credential variable holds in the precedence test.
+const HL5_AMBIENT: &str = "hl5-ambient-caller-credential";
+
+/// One HL5 launch case: the agent, the account it selects, and how the
+/// account's credential must reach the agent.
+#[derive(Clone, Copy, Debug)]
+struct Hl5Case {
+    agent: AgentSoftware,
+    account: &'static str,
+    /// The variable carrying the account's credential to the agent and the
+    /// value it must hold; `None` for a carrier that is a config directory.
+    env_carrier: Option<(&'static str, &'static str)>,
+    /// The config-directory variable naming the projection home's agent
+    /// directory (`CODEX_HOME`, `GROK_HOME`), if any.
+    dir_carrier: Option<&'static str>,
+}
+
+const HL5_CASES: &[Hl5Case] = &[
+    Hl5Case {
+        agent: AgentSoftware::Claude,
+        account: "hl5-claude-oauth",
+        env_carrier: Some(("ANTHROPIC_AUTH_TOKEN", HL5_CLAUDE_OAUTH_TOKEN)),
+        dir_carrier: None,
+    },
+    Hl5Case {
+        agent: AgentSoftware::Claude,
+        account: "hl5-claude-setup",
+        env_carrier: Some(("CLAUDE_CODE_OAUTH_TOKEN", HL5_CLAUDE_SETUP_TOKEN)),
+        dir_carrier: None,
+    },
+    Hl5Case {
+        agent: AgentSoftware::Codex,
+        account: "hl5-codex-chatgpt",
+        env_carrier: None,
+        dir_carrier: Some("CODEX_HOME"),
+    },
+    Hl5Case {
+        agent: AgentSoftware::Codex,
+        account: "hl5-codex-key",
+        env_carrier: Some(("OPENAI_API_KEY", HL5_CODEX_API_KEY)),
+        dir_carrier: Some("CODEX_HOME"),
+    },
+    Hl5Case {
+        agent: AgentSoftware::Grok,
+        account: "hl5-grok-key",
+        env_carrier: Some(("XAI_API_KEY", HL5_GROK_API_KEY)),
+        dir_carrier: Some("GROK_HOME"),
+    },
+];
+
+/// The stored credential of each HL5 account. Two accounts per agent, so a
+/// fresher host file can never be attributed to one of them by default.
+fn hl5_accounts() -> Vec<(&'static str, AgentSoftware, serde_json::Value)> {
+    vec![
+        (
+            "hl5-claude-oauth",
+            AgentSoftware::Claude,
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": HL5_CLAUDE_OAUTH_TOKEN,
+                "refreshToken": "sk-ant-ort01-hl5-account-refresh",
+                "expiresAt": 4_102_444_800_000_u64,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max"
+            }}),
+        ),
+        (
+            "hl5-claude-setup",
+            AgentSoftware::Claude,
+            serde_json::json!({
+                "CLAUDE_CODE_OAUTH_TOKEN": HL5_CLAUDE_SETUP_TOKEN,
+                "token_kind": "setup-token"
+            }),
+        ),
+        (
+            "hl5-codex-chatgpt",
+            AgentSoftware::Codex,
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": null,
+                "tokens": {
+                    "access_token": HL5_CODEX_ACCESS_TOKEN,
+                    "id_token": "hl5-account-codex-id",
+                    "refresh_token": "hl5-account-codex-refresh",
+                    "account_id": "hl5-account"
+                },
+                "last_refresh": "2026-10-01T00:00:00Z"
+            }),
+        ),
+        (
+            "hl5-codex-key",
+            AgentSoftware::Codex,
+            serde_json::json!({"auth_mode": "apikey", "OPENAI_API_KEY": HL5_CODEX_API_KEY}),
+        ),
+        (
+            "hl5-grok-key",
+            AgentSoftware::Grok,
+            serde_json::json!({"api_key": HL5_GROK_API_KEY, "credential_source": "XAI_API_KEY"}),
+        ),
+        (
+            "hl5-grok-other",
+            AgentSoftware::Grok,
+            serde_json::json!({"api_key": "xai-hl5-other-account", "credential_source": "XAI_API_KEY"}),
+        ),
+    ]
+}
+
+/// A temporary real HOME holding the agents' own (fake) host logins, and a
+/// temporary `AH_HOME` holding the HL5 stored accounts.
+struct Hl5Fixture {
+    home: tempfile::TempDir,
+    ah_home: tempfile::TempDir,
+    work: tempfile::TempDir,
+    _guards: Vec<EnvVarGuard>,
+}
+
+impl Hl5Fixture {
+    async fn new() -> Self {
+        let home = tempfile::tempdir().expect("temp real HOME");
+        let ah_home = tempfile::tempdir().expect("temp AH_HOME");
+        let work = tempfile::tempdir().expect("temp working directory");
+        let guards = vec![
+            EnvVarGuard::set_path("_AH_TEST_HOME", home.path()),
+            EnvVarGuard::set_path("HOME", home.path()),
+            EnvVarGuard::set_path("AH_HOME", ah_home.path()),
+            EnvVarGuard::remove("CODEX_HOME"),
+            EnvVarGuard::remove("GROK_HOME"),
+            EnvVarGuard::remove("AH_CLAUDE_CREDENTIALS_JSON_FILE"),
+            EnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV),
+            EnvVarGuard::remove("OPENAI_BASE_URL"),
+            EnvVarGuard::remove("OPENAI_API_BASE"),
+            EnvVarGuard::remove("CODEX_API_BASE"),
+            EnvVarGuard::remove("ANTHROPIC_BASE_URL"),
+        ];
+        // The agents' own logins in the caller's HOME.
+        for (relative, contents) in [
+            (
+                ".claude/.credentials.json",
+                r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-hl5-host-login","refreshToken":"sk-ant-ort01-hl5-host","expiresAt":4102444800000,"scopes":["user:inference"]}}"#,
+            ),
+            (".claude.json", r#"{"hasCompletedOnboarding":true}"#),
+            (
+                ".codex/auth.json",
+                r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"hl5-host-codex-login","id_token":"i","refresh_token":"r","account_id":"hl5-host"}}"#,
+            ),
+            (".codex/config.toml", "model = \"hl5-host-model\"\n"),
+            (
+                ".grok/auth.json",
+                r#"{"api_key":"xai-hl5-host-login","credential_source":"XAI_API_KEY"}"#,
+            ),
+        ] {
+            let path = home.path().join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create host dir");
+            std::fs::write(&path, contents).expect("write host login");
+        }
+        // The stored accounts, written after the host files so the registry
+        // copy is never the older one.
+        let config = ah_credentials::CredentialsConfig::default();
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        for (name, agent, credentials) in hl5_accounts() {
+            let account = ah_credentials::Account::new(name.to_string(), agent);
+            ah_credentials::storage::write_account_credentials(
+                &config,
+                &account,
+                &credentials,
+                None,
+                None,
+            )
+            .await
+            .expect("write stored account credentials");
+            registry.add_account(account).await.expect("register stored account");
+        }
+        registry.save().await.expect("save the account registry");
+        Self {
+            home,
+            ah_home,
+            work,
+            _guards: guards,
+        }
+    }
+
+    /// Every file under the agents' native paths in the temporary HOME, with
+    /// its bytes; directories are listed too, so a created one shows.
+    fn host_agent_state(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(path: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            let Ok(metadata) = std::fs::symlink_metadata(path) else {
+                return;
+            };
+            if metadata.is_dir() {
+                out.insert(path.to_path_buf(), None);
+                for entry in std::fs::read_dir(path).expect("read dir").flatten() {
+                    walk(&entry.path(), out);
+                }
+            } else {
+                out.insert(
+                    path.to_path_buf(),
+                    Some(std::fs::read(path).expect("read file")),
+                );
+            }
+        }
+        let mut state = BTreeMap::new();
+        for native in [".claude", ".claude.json", ".codex", ".grok", ".config"] {
+            walk(&self.home.path().join(native), &mut state);
+        }
+        // The one thing a host-home non-interactive launch may put in the
+        // real home: its transient stdin prompt file under
+        // `<agent dir>/agent-harbor-prompts`, which the launch's wrapper
+        // deletes (`write_prompt_stdin_file` in `ah_agents::claude` and
+        // `ah_agents::codex`). It is no credential.
+        let prompts = [".claude", ".codex"]
+            .map(|dir| self.home.path().join(dir).join("agent-harbor-prompts"));
+        state.retain(|path, _| !prompts.iter().any(|prompts| path.starts_with(prompts)));
+        state
+    }
+
+    fn projection_root(&self) -> PathBuf {
+        self.ah_home.path().join(host_home_projection::HOST_HOME_PROJECTIONS_DIR)
+    }
+
+    /// The projection homes under the temporary `AH_HOME`.
+    fn projection_homes(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.projection_root())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Run the real resolution, `build_agent_config` and the agent's adapter
+    /// for `ah <agent> --home-isolation host [--account <account>]`.
+    async fn launch(
+        &self,
+        agent: AgentSoftware,
+        account: Option<&str>,
+    ) -> (AgentLaunchConfig, tokio::process::Command) {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+        let mut argv = vec![
+            "cmd".to_string(),
+            "--agent".to_string(),
+            agent.cli_arg().to_string(),
+            "--home-isolation".to_string(),
+            "host".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+            "--cwd".to_string(),
+            self.work.path().to_string_lossy().into_owned(),
+            "--prompt".to_string(),
+            "hello".to_string(),
+            "--non-interactive".to_string(),
+        ];
+        if let Some(account) = account {
+            argv.extend(["--account".to_string(), account.to_string()]);
+        }
+        let wrapper = Wrapper::parse_from(argv);
+        let resolved = wrapper.args.resolve_credentials(None).await.expect("credentials resolve");
+        let config = wrapper
+            .args
+            .build_agent_config(agent, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{agent:?} {account:?}: config builds: {error:#}"));
+        let executor = ah_agents::agent_by_name(agent.cli_arg()).expect("adapter");
+        let cmd = executor
+            .prepare_launch(config.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{agent:?} {account:?}: launch prepares: {error}"));
+        (config, cmd)
+    }
+}
+
+/// What the agent process would see for `name`: the command's own setting
+/// (`None` when it removes the variable), else the inherited value. Blank
+/// counts as unset, as it does for the agent CLIs.
+fn hl5_effective_env(cmd: &tokio::process::Command, name: &str) -> Option<String> {
+    let value = match cmd.as_std().get_envs().find(|(key, _)| *key == OsStr::new(name)) {
+        Some((_, value)) => value.map(|value| value.to_string_lossy().into_owned()),
+        None => std::env::var(name).ok(),
+    };
+    value.filter(|value| !value.trim().is_empty())
+}
+
+/// The paths created, removed or rewritten between two
+/// [`Hl5Fixture::host_agent_state`] snapshots.
+fn hl5_changed_paths(
+    before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+    after: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Vec<PathBuf> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+#[cfg(unix)]
+fn hl5_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+}
+
+/// HL5: a host-home `--account` launch of claude, codex and grok projects
+/// the account into an AH-owned projection home and the agent's environment,
+/// and leaves the temporary HOME's native credential paths byte-identical.
+///
+/// Before HL5 the launch refused (`--home-isolation host cannot use stored
+/// credential account`), which fails every case at `build_agent_config`.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_account_projection_never_writes_real_home() {
+    let _log = create_test_log("hl5-host-home-account-projection");
+    let fixture = Hl5Fixture::new().await;
+    let before = fixture.host_agent_state();
+
+    for case in HL5_CASES {
+        let (config, cmd) = fixture.launch(case.agent, Some(case.account)).await;
+        let context = format!("{:?} account {}", case.agent, case.account);
+        assert_eq!(
+            config.home_dir,
+            fixture.home.path(),
+            "{context}: the agent keeps the caller's HOME"
+        );
+
+        let homes = fixture.projection_homes();
+        assert_eq!(homes.len(), 1, "{context}: one projection home: {homes:?}");
+        let projection = &homes[0];
+        let credential = projection.join(AgentStartArgs::agent_home_credential_relative_path(
+            case.agent,
+        ));
+        assert!(credential.is_file(), "{context}: projected credential file");
+
+        if let Some((name, value)) = case.env_carrier {
+            assert_eq!(
+                hl5_effective_env(&cmd, name).as_deref(),
+                Some(value),
+                "{context}: the account reaches the agent through {name}"
+            );
+        }
+        if let Some(name) = case.dir_carrier {
+            let dir = hl5_effective_env(&cmd, name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("{context}: {name} names the projection"));
+            assert_eq!(
+                dir,
+                credential.parent().expect("agent dir"),
+                "{context}: {name} is the projection home's agent directory"
+            );
+            if case.agent == AgentSoftware::Codex {
+                let entries: Vec<_> = std::fs::read_dir(&dir)
+                    .expect("read CODEX_HOME")
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .collect();
+                assert_eq!(
+                    entries,
+                    vec![std::ffi::OsString::from("auth.json")],
+                    "{context}: the projected CODEX_HOME holds only auth.json"
+                );
+            }
+        }
+        if case.agent == AgentSoftware::Codex {
+            let projected: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&credential).expect("read projection"))
+                    .expect("projected JSON");
+            let stored = hl5_accounts()
+                .into_iter()
+                .find(|(name, _, _)| *name == case.account)
+                .map(|(_, _, credentials)| credentials)
+                .expect("stored credentials");
+            assert_eq!(projected, stored, "{context}: auth.json is the account's");
+        }
+        #[cfg(unix)]
+        {
+            for dir in [
+                fixture.projection_root(),
+                projection.clone(),
+                credential.parent().expect("agent dir").to_path_buf(),
+            ] {
+                assert_eq!(
+                    hl5_mode(&dir),
+                    0o700,
+                    "{context}: {} is 0700",
+                    dir.display()
+                );
+            }
+            assert_eq!(
+                hl5_mode(&credential),
+                0o600,
+                "{context}: credential is 0600"
+            );
+        }
+
+        let changed = hl5_changed_paths(&before, &fixture.host_agent_state());
+        assert!(
+            changed.is_empty(),
+            "{context}: the caller's native agent paths changed during the launch: {changed:?}"
+        );
+
+        // The session ends: the projection home goes.
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+        assert!(
+            fixture.projection_homes().is_empty(),
+            "{context}: the projection home is removed when the session ends"
+        );
+        let changed = hl5_changed_paths(&before, &fixture.host_agent_state());
+        assert!(changed.is_empty(), "{context}: after release: {changed:?}");
+    }
+}
+
+/// HL5: an ambient credential in the caller's environment, in every spelling
+/// each agent accepts, does not displace the selected account.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_projected_credential_wins_over_ambient_env() {
+    let _log = create_test_log("hl5-projected-credential-wins");
+    let fixture = Hl5Fixture::new().await;
+    const AMBIENT: [&str; 8] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY_FILE",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "XAI_API_KEY",
+        "GROK_CODE_XAI_API_KEY",
+    ];
+    let _ambient: Vec<EnvVarGuard> =
+        AMBIENT.iter().map(|name| EnvVarGuard::set(name, HL5_AMBIENT)).collect();
+
+    for case in HL5_CASES {
+        let (_config, cmd) = fixture.launch(case.agent, Some(case.account)).await;
+        let context = format!("{:?} account {}", case.agent, case.account);
+        if let Some((name, value)) = case.env_carrier {
+            assert_eq!(
+                hl5_effective_env(&cmd, name).as_deref(),
+                Some(value),
+                "{context}: {name} carries the selected account, not the ambient value"
+            );
+        }
+        let competing: &[&str] = match case.agent {
+            AgentSoftware::Claude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_API_KEY_FILE",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+            AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY_FILE"],
+            AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
+            _ => &[],
+        };
+        for name in competing {
+            let effective = hl5_effective_env(&cmd, name);
+            match case.env_carrier {
+                Some((carrier, value)) if carrier == *name => {
+                    assert_eq!(effective.as_deref(), Some(value), "{context}: {name}")
+                }
+                _ => assert!(
+                    effective.as_deref() != Some(HL5_AMBIENT)
+                        && effective.as_deref().is_none_or(|value| {
+                            value == HL5_CODEX_API_KEY && case.account == "hl5-codex-key"
+                        }),
+                    "{context}: the ambient {name} must not reach the agent beside the \
+                     selected account (got {effective:?})"
+                ),
+            }
+        }
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+    }
+}
+
+/// HL5: a refresh the agent writes into its projection is re-imported into
+/// the registry when the session ends, as for an AH-managed home; a second
+/// live launch of the same account keeps the shared projection home; and a
+/// home whose launcher died is re-imported and removed by the next
+/// host-home launch.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_projection_reimports_refreshes_and_reclaims_abandoned_homes() {
+    let _log = create_test_log("hl5-projection-reimport");
+    let fixture = Hl5Fixture::new().await;
+    let config = ah_credentials::CredentialsConfig::default();
+    let account =
+        ah_credentials::Account::new("hl5-codex-chatgpt".to_string(), AgentSoftware::Codex);
+    let refreshed = |marker: &str| {
+        serde_json::json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "access_token": marker,
+                "id_token": "hl5-account-codex-id",
+                "refresh_token": format!("{marker}-refresh"),
+                "account_id": "hl5-account"
+            },
+            "last_refresh": "2026-10-20T00:00:00Z"
+        })
+    };
+    let stored = || async {
+        ah_credentials::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("read registry")
+    };
+
+    // 1. The session ends after the agent refreshed: re-imported, removed.
+    let (_config, cmd) = fixture.launch(AgentSoftware::Codex, Some(account.name.as_str())).await;
+    let codex_home = PathBuf::from(hl5_effective_env(&cmd, "CODEX_HOME").expect("CODEX_HOME"));
+    std::fs::write(
+        codex_home.join("auth.json"),
+        refreshed("hl5-refreshed-at-session-end").to_string(),
+    )
+    .expect("agent refresh");
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    assert_eq!(stored().await, refreshed("hl5-refreshed-at-session-end"));
+    assert!(fixture.projection_homes().is_empty());
+
+    // 2. Another live launch shares the home: releasing this one re-imports
+    // but keeps it; once that launcher is gone, the next host-home launch
+    // reclaims it.
+    let (_config, cmd) = fixture.launch(AgentSoftware::Codex, Some(account.name.as_str())).await;
+    let codex_home = PathBuf::from(hl5_effective_env(&cmd, "CODEX_HOME").expect("CODEX_HOME"));
+    let home = codex_home.parent().expect("projection home").to_path_buf();
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().expect("other launcher");
+    std::fs::write(
+        home.join(".agent-harbor/sessions").join(other.id().to_string()),
+        "",
+    )
+    .expect("register the other launcher");
+    let refreshed_while_shared = refreshed("hl5-refreshed-while-shared");
+    let mut later = refreshed_while_shared.clone();
+    later["last_refresh"] = serde_json::json!("2026-10-20T01:00:00Z");
+    std::fs::write(codex_home.join("auth.json"), later.to_string()).expect("agent refresh");
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    assert_eq!(stored().await, later, "re-imported although the home stays");
+    assert!(home.is_dir(), "a live launch still uses the shared home");
+    other.kill().expect("stop the other launcher");
+    other.wait().expect("reap the other launcher");
+    let mut abandoned = refreshed("hl5-refreshed-before-the-launcher-died");
+    abandoned["last_refresh"] = serde_json::json!("2026-10-20T02:00:00Z");
+    std::fs::write(codex_home.join("auth.json"), abandoned.to_string()).expect("agent refresh");
+    AgentStartArgs::reclaim_abandoned_host_home_projections().await;
+    assert_eq!(
+        stored().await,
+        abandoned,
+        "an abandoned home's refresh is re-imported"
+    );
+    assert!(!home.exists(), "an abandoned home is removed");
+}
+
+/// HL5 (operator decision): a host-home launch without `--account` that has
+/// active stored accounts for the agent picks one by the Multi-Account
+/// Selection Policy without prompting (even when interactive), projects it
+/// like an explicit `--account`, and a continuation's re-bound account (its
+/// session affinity) wins over the policy's choice.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_launch_without_account_auto_selects_and_honours_the_rebound_account() {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("hl5-host-home-auto-selection");
+    let fixture = Hl5Fixture::new().await;
+    let parse = || {
+        Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--home-isolation",
+            "host",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            fixture.work.path().to_str().expect("utf-8 cwd"),
+            "--prompt",
+            "hello",
+        ])
+    };
+
+    // Interactive (no --non-interactive) and two active Claude accounts: the
+    // picker would have run here; the policy chooses instead.
+    let wrapper = parse();
+    let resolved = wrapper.args.resolve_credentials(None).await.expect("resolves without a prompt");
+    let ResolvedCredentials::Account(chosen) = &resolved else {
+        panic!("a stored account is selected when the registry has active ones");
+    };
+    assert!(
+        ["hl5-claude-oauth", "hl5-claude-setup"].contains(&chosen.name.as_str()),
+        "chose {}",
+        chosen.name
+    );
+    let config = wrapper
+        .args
+        .build_agent_config(AgentSoftware::Claude, &resolved)
+        .await
+        .expect("the chosen account is projected");
+    assert_eq!(
+        fixture.projection_homes().len(),
+        1,
+        "projected like --account"
+    );
+    assert_eq!(
+        config.home_dir,
+        fixture.home.path(),
+        "the caller's HOME stays"
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+
+    // A continuation re-bound to the account the policy did NOT choose keeps
+    // it, every time.
+    let policy_choice = chosen.name.clone();
+    let (rebound, carrier, value) = if policy_choice == "hl5-claude-setup" {
+        ("hl5-claude-oauth", "AH_CLAUDE_CREDENTIALS_JSON_FILE", None)
+    } else {
+        (
+            "hl5-claude-setup",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            Some(HL5_CLAUDE_SETUP_TOKEN),
+        )
+    };
+    for _ in 0..3 {
+        let mut wrapper = parse();
+        wrapper.args.launch_affinity.rebound_account = Some(rebound.to_string());
+        let resolved = wrapper.args.resolve_credentials(None).await.expect("resolves");
+        let ResolvedCredentials::Account(chosen) = &resolved else {
+            panic!("the re-bound account is used");
+        };
+        assert_eq!(
+            chosen.name, rebound,
+            "session affinity wins over the policy's choice {policy_choice}"
+        );
+        let config = wrapper
+            .args
+            .build_agent_config(AgentSoftware::Claude, &resolved)
+            .await
+            .expect("the re-bound account is projected");
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(key, found)| key == carrier && value.is_none_or(|value| found == value)),
+            "the re-bound account's credential reaches the agent through {carrier}"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+    }
+}
+
+/// HL5 safety check: auto-selection for a host-home launch without
+/// `--account` never picks an account the launch cannot read. An encrypted
+/// account (its credential needs a passphrase the launch does not have) is
+/// skipped for the next usable one; with only encrypted accounts the agent
+/// keeps its host login; an explicit `--account` still names it.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_auto_selection_skips_accounts_that_need_a_passphrase() {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("hl5-host-home-skips-encrypted");
+    let home = tempfile::tempdir().expect("temp HOME");
+    let ah_home = tempfile::tempdir().expect("temp AH_HOME");
+    let _guards = [
+        EnvVarGuard::set_path("_AH_TEST_HOME", home.path()),
+        EnvVarGuard::set_path("HOME", home.path()),
+        EnvVarGuard::set_path("AH_HOME", ah_home.path()),
+        EnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV),
+    ];
+    let config = ah_credentials::CredentialsConfig::default();
+    let credentials = serde_json::json!({
+        "CLAUDE_CODE_OAUTH_TOKEN": HL5_CLAUDE_SETUP_TOKEN,
+        "token_kind": "setup-token"
+    });
+    let store = |name: &str, encrypted: bool| {
+        let config = config.clone();
+        let credentials = credentials.clone();
+        let name = name.to_string();
+        async move {
+            let mut account = ah_credentials::Account::new(name, AgentSoftware::Claude);
+            account.encrypted = encrypted;
+            ah_credentials::storage::write_account_credentials(
+                &config,
+                &account,
+                &credentials,
+                encrypted.then_some("hl5-test-passphrase"),
+                None,
+            )
+            .await
+            .expect("write credentials");
+            account
+        }
+    };
+    let parse = |account: Option<&str>| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            "claude",
+            "--home-isolation",
+            "host",
+            "--prompt",
+            "hello",
+        ];
+        if let Some(account) = account {
+            argv.extend(["--account", account]);
+        }
+        Wrapper::parse_from(argv)
+    };
+
+    // Only an encrypted account: the host login, not a failing launch.
+    let locked = store("hl5-locked", true).await;
+    let registry = ah_credentials::AccountRegistry::new(config.clone());
+    registry.add_account(locked).await.expect("register");
+    registry.save().await.expect("save");
+    let resolved = parse(None).args.resolve_credentials(None).await.expect("resolves");
+    assert!(
+        matches!(resolved, ResolvedCredentials::EnvironmentFallback),
+        "an encrypted account is never auto-selected"
+    );
+
+    // An encrypted and a usable account: the usable one, every time.
+    let usable = store("hl5-usable", false).await;
+    registry.add_account(usable).await.expect("register");
+    registry.save().await.expect("save");
+    for _ in 0..3 {
+        let resolved = parse(None).args.resolve_credentials(None).await.expect("resolves");
+        let ResolvedCredentials::Account(chosen) = &resolved else {
+            panic!("the usable account is selected");
+        };
+        assert_eq!(chosen.name, "hl5-usable");
+    }
+
+    // An explicit --account still names the encrypted account.
+    let resolved = parse(Some("hl5-locked"))
+        .args
+        .resolve_credentials(None)
+        .await
+        .expect("resolves");
+    let ResolvedCredentials::Account(chosen) = &resolved else {
+        panic!("an explicit account is resolved as given");
+    };
+    assert_eq!(chosen.name, "hl5-locked");
 }

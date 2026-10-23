@@ -5,6 +5,8 @@ pub mod access_point;
 pub mod account_resolution;
 pub mod agentharborfs_helpers;
 pub mod audit;
+#[cfg(unix)]
+pub mod background;
 pub mod branch;
 pub mod cloud_vm_session_launcher;
 pub mod command;
@@ -28,6 +30,7 @@ pub mod managed_home_env;
 pub mod models;
 pub mod monitor;
 pub mod notification_hook;
+pub mod turn_boundary;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
 // stack into agent launch. The broker itself depends on Unix-domain sockets,
 // `SO_PEERCRED`/`getpeereid`, and inherited FD control channels — the Windows
@@ -38,6 +41,7 @@ pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;
 pub mod reconciler;
+pub mod remote_llm_proxy;
 pub mod repo_llm_policy;
 #[cfg(unix)]
 pub mod request_domain;

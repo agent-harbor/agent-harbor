@@ -1,0 +1,301 @@
+#+TITLE: A clean restart of the snapshots daemon in one worktree destroys the ZFS test tree every other worktree's daemon is using
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ 732fd5dd43e (`agents`), source read; the run measured on nixos-ci-bare-004 used three checkouts at 732fd5dd43e, 9b36dfdcee6 and 65e057ff489 (the last two predate 78173518026)
+  :area: `scripts/cleanup-test-filesystems.sh` (the ZFS block: `destroy_zfs_test_tree_exact` on `$AH_ZFS_NATIVE_PARENT/$ZFS_POOL` and on the file-backed `$ZFS_POOL`), `scripts/test-filesystems-config.sh` (`ZFS_POOL`, `AH_ZFS_NATIVE_PARENT`), reached by `just clean-restart-ah-fs-snapshots-daemon`
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-004, after the 2026-10-20 reboot, =ai-restore-sessions=
+  ran the =[[branch.ensure-privileged-session-prerequisites]]= entry
+  =ah-fs-snapshots-daemon= (=command = "just clean-restart-ah-fs-snapshots-daemon"=)
+  for three checkouts, one at a time under its host =flock=:
+  =~/ah/agent-harbor-practices=, =~/ah/agent-harbor-inbox= and
+  =~/ah/agent-harbor=. Afterwards only one of the three daemons was running.
+
+  The operator reported, from the prerequisite pane (the panes no longer
+  exist, so this is the only record of the text), that the
+  =agent-harbor-inbox= run stopped at:
+
+  #+begin_example
+  cannot destroy zfs_root/AH_test_zfs/test_dataset: dataset is busy
+  #+end_example
+
+  Measured on the host at about 10:30 on 2026-10-23:
+
+  #+begin_example
+  $ zfs list -r -o name,creation zfs_root/AH_test_zfs
+  zfs_root/AH_test_zfs                 Fri Oct 23 10:20 2026
+  zfs_root/AH_test_zfs/test_dataset    Fri Oct 23 10:20 2026
+
+  $ ps -o pid,lstart,cmd -p 3219153
+  3219153 Fri Oct 23 10:20:46 2026 .../release/ah-fs-snapshots-daemon --socket-path /run/user/1004/agentharborfsd/agent-harbor-practices-07c89b65/ah-fs-snapshots-daemon ...
+  #+end_example
+
+  - The only running =ah-fs-snapshots-daemon= is the =agent-harbor-practices=
+    one, started at 10:20:46.
+  - The host-wide ZFS test tree was destroyed and recreated in the same
+    minute, by that checkout's clean restart.
+  - =/run/user/1004/agentharborfsd/agent-harbor-4ad6311a/= (the
+    =~/ah/agent-harbor= daemon) still exists. Its
+    =logs/ah-fs-snapshots-daemon.log= was last written at 10:20:25, and no
+    process serves its socket.
+  - =agent-harbor-inbox= has no runtime directory under
+    =/run/user/1004/agentharborfsd/= at all. Its readiness probe fails:
+
+    #+begin_example
+    $ direnv exec . just check-ah-fs-snapshots-daemon      # in ~/ah/agent-harbor-inbox
+    AH filesystem snapshots daemon is not running (socket: /run/user/1004/agentharborfsd/agent-harbor-inbox-15b4dc70/ah-fs-snapshots-daemon)
+    #+end_example
+
+  The ready markers in =~/.local/state/ai/prereq-ready/= for this boot
+  (=8afc39c1-...=) still claim all three are ready:
+
+  | Checkout                 | Marker written      | Daemon now |
+  |--------------------------+---------------------+------------|
+  | =agent-harbor-practices= | 2026-10-23 10:20:49 | running    |
+  | =agent-harbor-inbox=     | 2026-10-23 10:21:23 | down       |
+  | =agent-harbor=           | 2026-10-20 17:35:17 | down       |
+
+** The cause that remains on =agents=
+
+   The daemon is per worktree, but the ZFS test tree is per host.
+   =test-filesystems-config.sh= sets =ZFS_POOL="AH_test_zfs"= and
+   auto-detects =AH_ZFS_NATIVE_PARENT= from the pool behind =/home=
+   (=zfs_root= here). Every checkout therefore computes the same
+   =zfs_root/AH_test_zfs=, and every daemon is started on the same
+   =test_dataset=.
+
+   =cleanup-test-filesystems.sh=, the second step of the clean restart,
+   destroys that whole tree with =destroy_zfs_test_tree_exact= and does not
+   check whether another worktree's daemon is serving it. Running it in one
+   worktree then has one of two outcomes:
+
+   - the destroy succeeds, and every sibling daemon loses its dataset from
+     under it; or
+   - a sibling daemon holds the dataset open, the destroy fails with
+     "dataset is busy", =ZFS_CLEANUP_FAILED= is set, and this worktree's
+     restart stops before =create-test-filesystems= and
+     =start-ah-fs-snapshots-daemon=. Its own daemon was already stopped by
+     the first step, so it stays down.
+
+   Today's sequence matches both outcomes. The =agent-harbor-practices=
+   restart recreated the tree at 10:20, and the =agent-harbor= daemon's log
+   stops at 10:20:25. Then the =agent-harbor-inbox= restart hit "busy",
+   because the new practices daemon was serving the dataset. *Inferred, not
+   measured:* that losing the tree is what stopped the =agent-harbor= daemon.
+   Its log is root-only (0600) and was not read.
+
+** The part already fixed: =sudo killall=
+
+   The report that led here also named the recipe's
+   =sudo killall agentharborfs-daemon= / =sudo killall ah-fs-snapshots-daemon=,
+   which kill every checkout's daemon. That was fixed on =agents= by
+   78173518026 (2026-10-18, "fix(test-fs): make a clean-restart work in every
+   worktree, not just the first"). It replaced the =killall= calls with
+   =scripts/kill-worktree-ah-fs-snapshots-daemons.sh=.
+
+   =agent-harbor-practices= (732fd5dd43e) contains that fix.
+   =agent-harbor-inbox= (9b36dfdcee6) and =agent-harbor= (65e057ff489) do
+   not; both Justfiles still carry the =killall= calls. So on this host the
+   =killall= defect can still recur, until those two checkouts merge =agents=.
+
+   The report attributed the =agent-harbor= daemon's death to the practices
+   restart's =killall=. That cannot be the mechanism, since the practices
+   checkout no longer runs =killall=. The shared ZFS tree above is.
+
+** A second cause of "dataset is busy": leaked test processes, measured
+
+   On gpu-server-002 on 2026-10-23 the same =dataset is busy= appeared with
+   *no =ah-fs-snapshots-daemon= running anywhere on the host*, so the shared
+   tree above cannot have been the mechanism. The holders were leaked test
+   processes from the previous day:
+
+   #+begin_example
+   $ for f in /proc/[0-9]*/mounts; do sudo grep -q AH_test_zfs "$f" && echo "$f"; done
+   pid 2586904 (uid 1541792) agent-harbor-sandbox-setup
+   pid 2586923 (zahary)      /bin/sh -c while :; do :; done
+   pid 3198097 (uid 1541792) agent-harbor-sandbox-setup
+   pid 3198101 (zahary)      /bin/sh -c while :; do :; done
+
+   zfs_root/AH_test_zfs /zfs_root/AH_test_zfs zfs ro,noatime,... 0 0
+   zfs_root/AH_test_zfs/test_dataset /zfs_root/AH_test_zfs/test_dataset zfs ro,...
+   #+end_example
+
+   All four were orphaned (=ppid 1=), started Oct 21 05:29 and 05:44, and the
+   two shells had been spinning at 93.5% CPU for 30 hours. The datasets were
+   mounted *read-only inside those processes' own mount namespaces*, so
+   =mount= and =zfs get mounted= in the host namespace both reported the
+   dataset as not mounted while =zfs destroy= kept answering EBUSY. After
+   =kill -KILL= on the two namespace inits, which took their
+   =agent-harbor-sandbox-setup= parents with them, the host-namespace scan
+   was empty.
+
+   Three things made this hard to read, and each is worth recording:
+
+   - =/proc/<pid>/mounts= is readable only for a process you can ptrace, so
+     the same scan run *without* =sudo= reports no holder at all. The first
+     scan here was unprivileged and found nothing, which looked like the
+     unexplained case below.
+   - =SIGTERM= was ignored. Each spinning shell was PID 1 of its own PID
+     namespace, and a namespace init ignores signals for which it installs no
+     handler; =SIGKILL= from the ancestor namespace is what ends it.
+   - The message is identical to the one the permission defect fixed in
+     78173518026 produced in the same place, so on a host that had just taken
+     that fix it read as a regression of it.
+
+** The cleanup destroys the shared Btrfs and FUSE filesystems even when the ZFS step fails
+
+   Measured on gpu-server-002, 2026-10-23: =just clean-restart-ah-fs-snapshots-daemon=
+   failed at the ZFS step, exactly as above, and still went on to run
+
+   #+begin_example
+   Unmounting and cleaning up Btrfs...
+   Cleaning up FUSE/AgentHarborFS test filesystem...
+   ERROR: exact ZFS test cleanup left residue; see warnings above.
+   #+end_example
+
+   leaving =~/.cache/agent-harbor= removed and =/dev/loop99= detached. So a
+   clean restart that *fails* still takes the shared Btrfs and FUSE test
+   filesystems away from every sibling worktree, on top of the ZFS tree in
+   the report above. =create-test-filesystems= rebuilds =btrfs_backing.img=,
+   =btrfs_mount=, =fuse_config.json= and =fuse_mount=, but not the
+   =appium-home=, =vm-images= and =vm-work= directories that were in
+   =$CACHE_DIR=, so whatever owns those has to re-create or re-download them.
+
+** The unexplained residue
+
+   After the four processes above were killed, =zfs_root/AH_test_zfs/test_dataset=
+   still refused to be destroyed, as root, with nothing holding it that any
+   scan could name:
+
+   #+begin_example
+   $ sudo zfs destroy -v zfs_root/AH_test_zfs/test_dataset
+   cannot destroy 'zfs_root/AH_test_zfs/test_dataset': dataset is busy
+   will destroy zfs_root/AH_test_zfs/test_dataset
+
+   $ zfs get -H -o value mounted zfs_root/AH_test_zfs/test_dataset
+   no
+   #+end_example
+
+   =zfs list -t snapshot,bookmark= on the tree was empty, =zfs holds -r= was
+   empty, =clones= and =origin= were =-=, a privileged scan of every
+   =/proc/<pid>/mounts= and of every =/proc/<pid>/fd= found nothing, and
+   =dmesg= carried no ZFS line. The operator reports this state recurring and
+   clearing on reboot; its cause is not known. This is the state the
+   diagnostic added in =report_zfs_test_dataset_holders= reports as "no
+   holder found", so the next person can tell it apart from the two
+   mechanisms above instead of re-deriving the distinction.
+
+* Expected
+
+  Not specified that the ZFS test tree is per worktree. Proposed, from the
+  rules the specs do state:
+
+  - =specs/Test-Filesystem.md= §"Worktree Isolation": each worktree gets its
+    own daemon socket and FUSE mount point. "This prevents conflicts when
+    different worktrees contain incompatible daemon modifications." The same
+    file's table lists the ZFS pool =AH_test_zfs= as a single shared
+    resource, so the spec is silent on what one worktree's cleanup may do to
+    a dataset that another worktree's daemon is serving. A per-worktree
+    daemon whose dataset any sibling may destroy is not isolated.
+  - The =clean-restart-ah-fs-snapshots-daemon= recipe comment, "Sweep only
+    THIS worktree's leftovers ... the daemon is per worktree, not per host",
+    states the intent. The ZFS cleanup that follows does not honour it.
+  - =specs/Privileged-Session-Prerequisites.md= BP-2 ("Readiness is
+    level-triggered"): a ready proof must reflect current readiness. With
+    one entry per checkout and a shared host resource, a later checkout's
+    bring-up can invalidate an earlier checkout's proof within the same boot
+    generation. Nothing re-probes, so a session is unblocked against a
+    daemon that is down.
+
+* Evidence
+
+  - Source, at 732fd5dd43e: the ZFS block of
+    =scripts/cleanup-test-filesystems.sh= ("Clean up native dataset if it
+    exists" → =destroy_zfs_test_tree_exact "$NATIVE_DATASET"=), and
+    =ZFS_POOL= / the =AH_ZFS_NATIVE_PARENT= auto-detection in
+    =scripts/test-filesystems-config.sh=.
+  - Host, 2026-10-23 ~10:30: the =zfs list=, =ps= and readiness-probe
+    output quoted above, and the marker timestamps (=ls -l --time-style=full-iso
+    ~/.local/state/ai/prereq-ready/=). Each marker name maps to a checkout as
+    =printf %s <checkout path> | cksum= (=prereq_marker()= in
+    =~/dotfiles/bin/ai-restore-sessions=).
+  - Not reproduced in isolation. The steps to reproduce: start the daemon
+    in worktree A with =just clean-restart-ah-fs-snapshots-daemon=, then run
+    the same recipe in worktree B. B stops with "dataset is busy", and
+    =just check-ah-fs-snapshots-daemon= fails in B.
+  - Host, gpu-server-002, 2026-10-23, for the three sections added above:
+    the per-process mount scan
+    (=for f in /proc/[0-9]*/mounts; do sudo grep -q AH_test_zfs "$f" && echo "$f"; done=),
+    =ps -o pid,ppid,user,lstart,etime,pcpu,args=, =sudo zfs destroy -v=,
+    =zfs get -H -o value mounted,clones,origin=, =zfs holds -r=,
+    =zfs list -t snapshot,bookmark=, and the pane output of
+    =just clean-restart-ah-fs-snapshots-daemon=. The unprivileged form of
+    that first scan is what reports no holder; it needs =sudo=.
+  - =report_zfs_test_dataset_holders= in =scripts/lib/zfs-test-cleanup.sh=
+    was run against the live tree on that host in two of its three states:
+    dataset mounted in this namespace, and no holder found. Its
+    foreign-namespace branch is *not* covered by that run -- the four
+    processes that were in that state had already been killed, and nothing
+    else on the host was -- so that branch is reviewed, not measured. The
+    first draft of it reported every process on the host, because when the
+    dataset is mounted here every namespace cloned from this one lists it
+    too; that is why the branch is now entered only when the dataset is
+    *not* mounted in this namespace.
+
+* Suggested direction
+
+  The "could not remove" line now names what holds the dataset:
+  =report_zfs_test_dataset_holders=, called from the failure branch of
+  =destroy_zfs_test_tree_exact=. It distinguishes the sibling-daemon case,
+  the leaked-namespace case and the unexplained residue, and says when it
+  had to scan unprivileged and therefore cannot have seen a holder owned by
+  another user. It only explains the failure; it changes no exit status and
+  fixes none of the three options below.
+
+  A fourth option, for the consequence recorded above: make the cleanup stop
+  at the first failed stage instead of continuing into the Btrfs and FUSE
+  teardown, so a clean restart that cannot finish does not take the shared
+  filesystems with it. That is independent of which of the options below is
+  chosen.
+
+  The options, with their trade-offs:
+
+  - Give each worktree its own child dataset, =AH_test_zfs/test_dataset-<workspace identifier>=,
+    and have cleanup destroy only that child and leave the parent. This is
+    the most isolated option, and it matches how the socket and FUSE mount
+    are already keyed. It needs the daemon's =--allowed-zfs-dataset= and
+    every test that names =test_dataset= to take the per-worktree name. It
+    also depends on the identifier being stable
+    (=issues/2026-10-20-the-shell-worktree-identifier-does-not-match-the-rust-one.org=).
+  - Keep the shared tree, but make the cleanup refuse to destroy it while any
+    other worktree's daemon is serving it, and let the restart reuse the
+    existing tree. This is a smaller change. Worktrees still share test
+    state, so one worktree's test residue can still affect another's runs.
+  - Make the clean restart restart only this worktree's daemon, and
+    recreate the test filesystems only when they are missing or unhealthy.
+    This is the cheapest option, but it changes what "clean" means for
+    someone who uses the recipe to reset test state.
+
+  Separately, the restore driver (=ai-restore-sessions=, in the dotfiles
+  repo, outside this one) could re-run each readiness probe after the last
+  serialized prerequisite, not only right after its own run. That repairs
+  the stale-marker symptom whichever fix is chosen here.
+
+* Related
+
+  - 78173518026: the =killall= half of the same defect, fixed on =agents=.
+  - =issues/2026-10-20-the-shell-worktree-identifier-does-not-match-the-rust-one.org=:
+    =kill-worktree-ah-fs-snapshots-daemons.sh= can fail to match this
+    worktree's own daemon when it falls back to the shell identifier.
+  - =issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org=:
+    another worktree's test tooling reaching a sibling's resources.
+  - =issues/2026-09-28-a-second-checkout-cannot-reach-a-running-snapshots-daemon.org=:
+    the opposite side of the same shared dataset, where a second checkout
+    cannot use a daemon already serving it.
+  - =specs/Privileged-Session-Prerequisites.md= BP-2, BP-8.

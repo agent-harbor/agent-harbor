@@ -15,6 +15,9 @@
 //! - [`AntiHaltingMonitor`]: Main orchestrator that coordinates all diagnostic subsystems
 //! - [`AgentFeedback`] and [`FeedbackKind`]: Structured feedback for agent context injection
 //! - [`AntiHaltingEvent`] and [`EventEmitter`]: SSE event emission for real-time updates
+//! - [`ProcessTimeouts`]: `[anti_halting.process_timeouts]` — each concluded
+//!   stall's delivery (`monitor` or `auto_background`) and the exponential
+//!   backoff of the reminders while the command stays stuck
 //!
 //! # Diagnostic Subsystems
 //!
@@ -61,17 +64,34 @@ mod config;
 mod events;
 mod feedback;
 mod monitor;
+mod process_timeouts;
 
-pub use config::{AntiHaltingConfig, DEFAULT_EVIDENCE_DIR, DiagnosticDepth, DiagnosticsConfig};
+/// The loop detector's test outcome, re-exported so a caller that feeds
+/// [`AntiHaltingMonitor::record_test_run`] does not have to depend on
+/// `ah-loop-detector` directly.
+pub use ah_loop_detector::TestResult;
+pub use config::{
+    AntiHaltingConfig, AntiHaltingSettings, BehaviourTuning, DEFAULT_EVIDENCE_DIR, DiagnosticDepth,
+    DiagnosticsConfig, EngineTuning, InteractiveBackgroundSettings, LoopDetectorSettings,
+    NoticeLevel, OutputGuardSettings, SettingsNotice, ThinkingStallSettings, TimeoutSettings,
+    settings_notices,
+};
 pub use events::{
-    AntiHaltingEvent, BroadcastEventEmitter, ChannelEventEmitter, EventEmitter,
-    LadderEventForwarder, LoggingEventEmitter, StallIncident,
+    AntiHaltingEvent, BehaviourEventForwarder, BroadcastEventEmitter, ChannelEventEmitter,
+    EventEmitter, LadderEventForwarder, LoggingEventEmitter, RecoveryAction, StallIncident,
+    stall_type_for,
 };
 pub use feedback::{
     AgentFeedback, FeedbackKind, feedback_from_classification, feedback_from_loop_pattern,
     feedback_from_output_summary, feedback_from_stall,
 };
 pub use monitor::{AntiHaltingMonitor, HangAction, HangCheckResult, MonitorError, MonitorResult};
+pub use process_timeouts::{
+    BackoffSchedule, CommandLaunch, DEFAULT_BACKOFF_MULTIPLIER, DEFAULT_MAX_NOTIFICATION_INTERVAL,
+    DEFAULT_PROCESS_TIMEOUT_INITIAL, ForegroundDeliveryCapability, ManualClock, MonitorClock,
+    PROCESS_TIMEOUT_KEYS, ProcessTimeoutMode, ProcessTimeoutOverrideError, ProcessTimeoutProblem,
+    ProcessTimeoutSettings, ProcessTimeouts, ReminderSchedule, ResolvedDelivery, SystemClock,
+};
 
 #[cfg(test)]
 mod tests;

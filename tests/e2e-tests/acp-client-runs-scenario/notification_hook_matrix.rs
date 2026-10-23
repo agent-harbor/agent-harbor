@@ -1118,6 +1118,100 @@ async fn test_hook_preserves_the_trust_label() {
     }
 }
 
+/// Per agent, the installed hook tells the model a **replacement** from a
+/// **retraction**. Both carry `supersedes`, but a stalled command's
+/// `process.timeout` reminder replaces the line before it because the stall
+/// still holds, while a retraction says the condition is over. The context the
+/// model reads names the first "replaces event N: the same condition still
+/// holds" and never "withdraws", which an agent would read as the stall being
+/// over; the second "withdraws event N: its condition no longer holds".
+#[tokio::test(flavor = "multi_thread")]
+async fn test_hook_tells_a_replacement_from_a_retraction() {
+    let mut log = TestLog::new("hook-replacement-vs-retraction");
+    let fixture = Fixture::new().await;
+    let correlated = |summary: &str, correlation: &str| {
+        NewEvent::substrate(
+            EventKind::new(SUBSTRATE_KIND).expect("kind"),
+            EventSeverity::Warning,
+            "executor:builder-02",
+            summary,
+        )
+        .with_correlation_id(correlation)
+    };
+
+    for agent in Agent::ALL {
+        let session = format!("ses-supersession-{}", agent.name());
+        fixture.record_session(&session).await;
+        let fake = fixture.install(agent, &session, &mut log).await;
+        let queue = fixture.queue();
+
+        // A still-stuck command: its conclusion, then a reminder replacing it.
+        let concluded = queue
+            .append(ORG, &session, correlated("command 4100 is stuck", "cmd-1"))
+            .await
+            .expect("conclude");
+        let reminder = queue
+            .supersede(
+                ORG,
+                &session,
+                concluded.id,
+                correlated("command 4100 is still stuck after 3m", "cmd-1"),
+            )
+            .await
+            .expect("remind")
+            .replacement;
+        // A command that ended: its conclusion, then retracted.
+        let ended = queue
+            .append(ORG, &session, correlated("command 4200 is stuck", "cmd-2"))
+            .await
+            .expect("conclude");
+        let retraction = queue.retract(ORG, &session, ended.id).await.expect("retract").retraction;
+
+        let mut transcript = String::new();
+        let request = fake.tool_call(1, "ok", &mut transcript);
+        log.record(format!(
+            "{agent:?} transcript:\n{transcript}\nrequest: {}",
+            request.body
+        ));
+        let context = request
+            .notification_context
+            .unwrap_or_else(|| panic!("{agent:?}: the events must be delivered"));
+        let header = |id: u64| {
+            context
+                .lines()
+                .find(|line| line.starts_with(&format!("[event {id}]")))
+                .unwrap_or_else(|| panic!("{agent:?}: no header for event {id} in {context}"))
+                .to_string()
+        };
+        let reminder_header = header(reminder.id);
+        assert!(
+            reminder_header.contains(&format!(
+                "replaces event {}: the same condition still holds",
+                concluded.id
+            )),
+            "{agent:?}: the reminder is a replacement: {reminder_header}"
+        );
+        assert!(
+            !reminder_header.contains("withdraws") && !reminder_header.contains("no longer"),
+            "{agent:?}: a still-stuck command's reminder must not read as the stall being over: \
+             {reminder_header}"
+        );
+        let retraction_header = header(retraction.id);
+        assert!(
+            retraction_header.contains(&format!(
+                "withdraws event {}: its condition no longer holds, no action needed",
+                ended.id
+            )),
+            "{agent:?}: {retraction_header}"
+        );
+        assert!(
+            !context.contains(&format!("[event {}]", concluded.id)),
+            "{agent:?}: the replaced conclusion is not delivered beside its replacement: \
+             {context}"
+        );
+    }
+}
+
 /// Regression: the installed hook delivers in the environment `ah agent
 /// start` actually leaves the agent — no `AH_SESSION_ID`, no `AH_HOME`, no
 /// `AH_DAEMON_DB_PATH`, with the session's database under a custom `AH_HOME`

@@ -5,13 +5,13 @@
 #![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
 
 use agent_browser_profiles::{
-    AuthMethod, AuthenticatedOrigin, LoginExpectation, ProfileMetadata, load_profile,
-    resolve_base_dir, resolve_profile_dir, validate_profile_name,
+    AuthMethod, AuthenticatedOrigin, LoginExpectation, ProfileMetadata, SourceBrowserProfile,
+    load_profile, resolve_base_dir, resolve_profile_dir, validate_profile_name,
 };
 use agent_browser_profiles_utils::cookie_check::{self, CookieVerification};
 use anyhow::{Context, Result};
 use browser_credentials_migration::{
-    BrowserFamily, CookieReader, chromium::ChromiumCookieStore, discover_browsers,
+    BrowserFamily, Cookie, CookieReader, chromium::ChromiumCookieStore, discover_browsers,
     firefox::FirefoxCookieStore, migrate_cookies, migrate_cookies_decrypted,
 };
 use chrono::Utc;
@@ -763,6 +763,8 @@ fn import_from_browser_spec(
         source_path: &source_profile.path,
         source_family: installation.family,
         source_label: &format!("{}/{}", installation.name, source_profile.name),
+        source_browser: &installation.name,
+        source_profile_name: &source_profile.name,
         target_profile_dir,
         target_name,
         services,
@@ -787,7 +789,7 @@ fn import_interactive(
     let domain_refs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
 
     // Collect browser profiles that have AI service cookies
-    let mut candidates: Vec<(String, PathBuf, BrowserFamily, Vec<String>)> = Vec::new();
+    let mut candidates: Vec<ImportCandidate> = Vec::new();
 
     for install in &browsers {
         for profile_info in &install.profiles {
@@ -799,13 +801,14 @@ fn import_interactive(
 
             if let Ok(cookies) = reader.read_cookies(&domain_refs) {
                 if !cookies.is_empty() {
-                    let active_services = detect_services_from_cookies(&cookies);
-                    candidates.push((
-                        format!("{} / {}", install.name, profile_info.name),
-                        profile_info.path.clone(),
-                        install.family,
-                        active_services,
-                    ));
+                    candidates.push(ImportCandidate {
+                        label: format!("{} / {}", install.name, profile_info.name),
+                        browser: install.name.clone(),
+                        profile_name: profile_info.name.clone(),
+                        path: profile_info.path.clone(),
+                        family: install.family,
+                        services: detect_services_from_cookies(&cookies),
+                    });
                 }
             }
         }
@@ -821,8 +824,13 @@ fn import_interactive(
     }
 
     println!("SOURCE BROWSERS WITH AI SERVICE COOKIES:");
-    for (i, (label, _, _, services)) in candidates.iter().enumerate() {
-        println!("  [{}] {:<30} — {}", i + 1, label, services.join(", "));
+    for (i, candidate) in candidates.iter().enumerate() {
+        println!(
+            "  [{}] {:<30} — {}",
+            i + 1,
+            candidate.label,
+            candidate.services.join(", ")
+        );
     }
     println!();
 
@@ -836,12 +844,14 @@ fn import_interactive(
         anyhow::bail!("Invalid selection");
     }
 
-    let (label, path, family, _) = &candidates[selection - 1];
+    let candidate = &candidates[selection - 1];
 
     perform_import(&ImportParams {
-        source_path: path,
-        source_family: *family,
-        source_label: label,
+        source_path: &candidate.path,
+        source_family: candidate.family,
+        source_label: &candidate.label,
+        source_browser: &candidate.browser,
+        source_profile_name: &candidate.profile_name,
         target_profile_dir,
         target_name,
         services,
@@ -850,11 +860,27 @@ fn import_interactive(
     })
 }
 
+/// A browser profile the interactive import offers.
+struct ImportCandidate {
+    label: String,
+    /// The installation's display name (`Google Chrome`).
+    browser: String,
+    /// The profile's name within the browser (`Default`).
+    profile_name: String,
+    path: PathBuf,
+    family: BrowserFamily,
+    services: Vec<String>,
+}
+
 /// Parameters for a cookie import operation.
 struct ImportParams<'a> {
     source_path: &'a std::path::Path,
     source_family: BrowserFamily,
     source_label: &'a str,
+    /// The source installation's display name, recorded as `browserId`.
+    source_browser: &'a str,
+    /// The source profile's name, recorded as `displayName`.
+    source_profile_name: &'a str,
     target_profile_dir: &'a std::path::Path,
     target_name: &'a str,
     services: Option<&'a [String]>,
@@ -916,6 +942,8 @@ fn perform_import(params: &ImportParams<'_>) -> Result<()> {
         params.target_name,
         Some(format!("Imported from {}", params.source_label)),
     );
+    record_source_browser_profile(params);
+    clear_replaced_session_emails(params.target_profile_dir, &cookies);
 
     if params.json_output {
         println!(
@@ -943,6 +971,40 @@ fn perform_import(params: &ImportParams<'_>) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Record where the cookies came from as `sourceBrowserProfile` in the target
+/// profile's `metadata.json`, so `ah chat-history backfill` can tell a stale copy
+/// from a signed-out account and name the import that refreshes it
+/// (`specs/Agent-Browsers/Agent-Browser-Profiles.md`). Best effort, like the
+/// metadata sync it follows: a profile whose metadata cannot be read keeps its
+/// cookies and gets a warning.
+fn record_source_browser_profile(params: &ImportParams<'_>) {
+    let metadata_path = params.target_profile_dir.join("metadata.json");
+    let mut metadata = match load_profile(params.target_profile_dir) {
+        Ok(profile) => profile.metadata,
+        Err(e) => {
+            eprintln!("  Warning: cannot record the import source in metadata.json: {e}");
+            return;
+        }
+    };
+    let family = match params.source_family {
+        BrowserFamily::Chromium => "chromium",
+        BrowserFamily::Firefox => "firefox",
+        BrowserFamily::Safari => "safari",
+    };
+    let device = gethostname::gethostname().to_string_lossy().trim().to_string();
+    metadata.set_source_browser_profile(&SourceBrowserProfile {
+        browser_id: params.source_browser.to_string(),
+        display_name: params.source_profile_name.to_string(),
+        profile_dir: params.source_path.to_string_lossy().into_owned(),
+        browser_family: Some(family.to_string()),
+        device: (!device.is_empty()).then_some(device),
+        imported_at: Some(Utc::now()),
+    });
+    if let Err(e) = metadata.write_to(&metadata_path) {
+        eprintln!("  Warning: cannot record the import source in metadata.json: {e}");
+    }
 }
 
 /// Update `<profile>/metadata.json` (`login_expectations` and `authenticated_origins`)
@@ -1055,6 +1117,13 @@ fn cmd_copy_cookies(
     } else {
         migrate_cookies(&source, &target, &domain_refs)?
     };
+    // A managed target profile: its replaced sessions' recorded emails go
+    // (a raw `--to-path` directory has no `metadata.json` of its own).
+    if let (Some(name), None) = (to, to_path) {
+        if let Ok(dir) = resolve_profile_dir(Some(name)) {
+            clear_replaced_session_emails(&dir, &cookies);
+        }
+    }
 
     if json_output {
         println!(
@@ -1108,37 +1177,24 @@ fn resolve_cookie_store_dir(
 // discover
 // ---------------------------------------------------------------------------
 
+/// The display name and signed-in email `Local State` records for a Chromium
+/// profile (`profile.info_cache.<profile_name>`), or `(None, None)` when the
+/// file or entry is missing or unreadable. Parsing lives in
+/// `browser_credentials_migration::chromium`, shared with
+/// `ah credentials scan --browsers`.
 fn read_chromium_local_state_info(
     data_dir: &Path,
     profile_name: &str,
 ) -> (Option<String>, Option<String>) {
-    let local_state_path = data_dir.join("Local State");
-    let Ok(bytes) = std::fs::read(&local_state_path) else {
-        return (None, None);
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return (None, None);
-    };
-    let Some(info) = val
-        .get("profile")
-        .and_then(|p| p.get("info_cache"))
-        .and_then(|ic| ic.get(profile_name))
+    let Ok(mut cache) =
+        browser_credentials_migration::chromium::read_local_state_info_cache(data_dir)
     else {
         return (None, None);
     };
-    let display_name = info
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let user_email = info
-        .get("user_name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    (display_name, user_email)
+    match cache.remove(profile_name) {
+        Some(entry) => (entry.display_name, entry.email),
+        None => (None, None),
+    }
 }
 
 fn cmd_discover(json_output: bool) -> Result<()> {
@@ -1290,4 +1346,74 @@ fn detect_services_from_cookies(cookies: &[browser_credentials_migration::Cookie
         }
     }
     services
+}
+
+/// Forget the account emails `metadata.json` records for every backfill
+/// provider whose cookies were just written into `profile_dir`
+/// (`specs/Chat-History-Sync-State.md` §4.1.1 "Replacing a session clears
+/// its email"), so the next `ah chat-history backfill` records what the
+/// provider reports for the new session instead of the previous account's
+/// email. Best effort, like the metadata sync around it: a failed write is a
+/// warning.
+#[allow(clippy::disallowed_methods)]
+fn clear_replaced_session_emails(profile_dir: &Path, written: &[Cookie]) {
+    let mut providers: Vec<&str> = written
+        .iter()
+        .flat_map(|cookie| crate::chat_history_cmd::providers_of_cookie_host(&cookie.domain))
+        .collect();
+    providers.sort_unstable();
+    providers.dedup();
+    if let Err(e) = crate::chat_history_cmd::clear_recorded_provider_emails(profile_dir, &providers)
+    {
+        eprintln!("  Warning: cannot clear the recorded account emails in metadata.json: {e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_chromium_local_state_info;
+
+    /// `discover` reads names and emails through the shared `Local State`
+    /// parser; this pins the `(display_name, email)` contract it relied on
+    /// before the parser moved into `browser_credentials_migration`.
+    #[test]
+    fn local_state_info_trims_blanks_and_tolerates_missing_or_malformed_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Missing file.
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Default"),
+            (None, None)
+        );
+
+        std::fs::write(
+            dir.path().join("Local State"),
+            r#"{"profile":{"info_cache":{
+                "Default":{"name":"  Personal ","user_name":"alice@example.test"},
+                "Profile 1":{"name":"Work","user_name":"   "}
+            }}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Default"),
+            (
+                Some("Personal".to_string()),
+                Some("alice@example.test".to_string())
+            )
+        );
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Profile 1"),
+            (Some("Work".to_string()), None)
+        );
+        // A profile the cache does not list.
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Profile 2"),
+            (None, None)
+        );
+
+        std::fs::write(dir.path().join("Local State"), b"{ not json").unwrap();
+        assert_eq!(
+            read_chromium_local_state_info(dir.path(), "Default"),
+            (None, None)
+        );
+    }
 }

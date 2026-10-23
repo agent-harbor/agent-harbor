@@ -14,9 +14,9 @@
 //! (Executor-Enrollment.md §2.3).
 //!
 //! Catalog resolution and authentication are shared with the rest of the
-//! REST-backed CLI: an `api_key`/`api_key_file` entry authenticates with the
-//! OSS `Authorization: ApiKey <key>` scheme, and any other entry falls back to
-//! the bearer session `ah login` stored for that server's URL.
+//! REST-backed CLI ([`crate::server_access`]): the session `ah login` stored
+//! for the server's URL (renewed when expired), else the entry's
+//! `api_key`/`api_key_file` as `Authorization: ApiKey <key>`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
@@ -65,7 +65,13 @@ struct MintResponse {
 
 impl MintTokenArgs {
     pub async fn run(self, config: &ConfigResult, json: bool) -> Result<()> {
-        let (base_url, api_key, bearer) = resolve_target(&self.server, config)?;
+        // The resolver every REST-backed command shares (Self-Hosted-Fleet.md
+        // §3.5): the catalog entry's URL, authenticated with the session
+        // `ah login` stored for it (renewed when expired) or its API key.
+        let target = RestTargetArgs::default()
+            .client_for_server(&self.server, &config.config)
+            .with_context(|| format!("connect to server '{}'", self.server))?;
+        let base_url = target.base_url().as_str().trim_end_matches('/').to_string();
 
         let executor_id = match self.executor_id.as_deref().map(str::trim) {
             Some(id) if !id.is_empty() => id.to_string(),
@@ -82,14 +88,6 @@ impl MintTokenArgs {
         {
             body["project_id"] = serde_json::json!(project_id);
         }
-
-        let target = RestTargetArgs {
-            api_key,
-            bearer_token: bearer,
-            ..Default::default()
-        }
-        .client_for_base_url(&base_url)
-        .with_context(|| format!("connect to server '{}' ({base_url})", self.server))?;
 
         let resp: MintResponse =
             target.post_json(BOOTSTRAP_TOKEN_PATH, &body).await.with_context(|| {
@@ -118,41 +116,6 @@ impl MintTokenArgs {
     }
 }
 
-/// Resolve `--server <name>` to `(base_url, api_key, bearer_token)`.
-///
-/// A `[servers.<name>]` catalog entry wins: an `api_key`/`api_key_file` entry
-/// returns its key (ApiKey auth); any other entry returns the bearer session
-/// `ah login` stored for its URL. A raw URL or an unknown name falls through to
-/// [`crate::login::resolve_server`] and the session store.
-fn resolve_target(
-    server: &str,
-    config: &ConfigResult,
-) -> Result<(String, Option<String>, Option<String>)> {
-    let catalog = crate::server_catalog::load_catalog(&config.paths.user).unwrap_or_default();
-    if let Some(entry) = catalog.get(server) {
-        let api_key = entry.resolve_api_key().map_err(|err| anyhow!("server '{server}': {err}"))?;
-        if api_key.is_some() {
-            return Ok((entry.url.clone(), api_key, None));
-        }
-        let bearer = bearer_for_url(&entry.url, config);
-        return Ok((entry.url.clone(), None, bearer));
-    }
-
-    let url = crate::login::resolve_server(Some(server), config)?;
-    let bearer = bearer_for_url(&url, config);
-    Ok((url, None, bearer))
-}
-
-/// The bearer access token `ah login` stored for `url`, if any.
-fn bearer_for_url(url: &str, config: &ConfigResult) -> Option<String> {
-    let dir = crate::login::credentials_dir(config).ok()?;
-    let store = crate::login::session::SessionStore::load(
-        &crate::login::session::SessionStore::path_in(&dir),
-    )
-    .ok()?;
-    store.get(url).map(|entry| entry.access_token.clone())
-}
-
 /// This host's hostname as a default executor id, falling back to a random id
 /// when the hostname is unreadable or not a legal id.
 fn default_executor_id() -> String {
@@ -170,7 +133,7 @@ fn default_executor_id() -> String {
 }
 
 /// Parse a TTL as seconds or an `Ns`/`Nm`/`Nh` suffix.
-fn parse_ttl_seconds(raw: &str) -> Result<u64> {
+pub(crate) fn parse_ttl_seconds(raw: &str) -> Result<u64> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("--ttl must not be empty");

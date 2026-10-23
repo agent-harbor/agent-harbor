@@ -14,9 +14,9 @@
 > bridges are now a fallback, not the default.
 >
 > **Packaging note.** This file is the skill payload of the
-> `figma-wireframing` Extra (see `../extra.toml`). It is a distributable
+> `figma-wireframing` Extension (see `../extra.toml`). It is a distributable
 > copy of `ah-lib/skills/Figma-Wireframing.md` — `ah`'s own skill catalog
-> keeps the standalone file, while the Extra bundle carries this
+> keeps the standalone file, while the Extension bundle carries this
 > self-contained copy so it can be installed and shipped as one unit.
 
 ## 1. The recommended stack (three jobs)
@@ -48,7 +48,7 @@
 - Create a PAT with **`file_content:read`** scope.
 - **Vault-backed (Agent Harbor):** seal the PAT into the encrypted vault
   with `ah credentials add --service figma --credential figma-pat --kind
-bearer_token`; the `figma-wireframing` Extra injects it at launch as
+bearer_token`; the `figma-wireframing` Extension injects it at launch as
   the `FIGMA_API_KEY` env var — never a plaintext value in the repo.
 - **Framelink read MCP** (optional, lowest-friction read):
   `npx -y figma-developer-mcp --stdio` with `FIGMA_API_KEY` in env.

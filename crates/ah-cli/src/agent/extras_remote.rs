@@ -99,7 +99,7 @@ pub fn build_remote_extras_bundle(
 ///
 /// The overrides are the resolved per-task option map the local path builds via
 /// [`crate::agent::extras_launch::build_launch_option_overrides`] (stored
-/// per-scope `extras.<name>.options.<key>` values with the per-task `--with
+/// per-scope `extensions.<name>.options.<key>` values with the per-task `--with
 /// name:key=value` overrides layered on top, per-task winning), so the remote
 /// executor materializes exactly the same interpolated artifacts the local
 /// executor would.

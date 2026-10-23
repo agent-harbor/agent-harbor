@@ -5,9 +5,9 @@
 //! floor for security-critical Extra grants (EX3).
 //!
 //! Two resolution steps live here, mirroring the `manager.auto-answer` pattern
-//! (a precedence-participating `[extras] default`, then a post-merge override):
+//! (a precedence-participating `[extensions] default`, then a post-merge override):
 //!
-//! 1. [`compose_layered_default_with_floor`] composes the per-scope `[extras]
+//! 1. [`compose_layered_default_with_floor`] composes the per-scope `[extensions]
 //!    default` contributions into the effective **layered default** under the
 //!    monotonic policy floor. Because configuration arrays are replaced
 //!    wholesale on merge (`config-core`), the naïve merged array would let a
@@ -30,7 +30,7 @@
 //! Shared by the `ah extras` CLI, the launch path, and the REST server so the
 //! security-critical floor has one definition.
 //!
-//! See `specs/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
+//! See `specs/Extensions.md` §"Layering, Defaults & Per-Task Overrides" and
 //! `specs/Configuration.md` §"Security-critical keys and the monotonic
 //! policy floor".
 
@@ -40,11 +40,11 @@ use config_core::Scope;
 
 use crate::ExtraRef;
 
-/// The extensions key whose per-scope contributions the floor composes.
+/// The key whose per-scope contributions the floor composes: the
+/// `[extensions] default` array. The retired `extras.default` spelling is not
+/// read, so a lower-trust scope cannot route a grant around the floor through it
+/// and it cannot shadow the canonical key's history.
 pub const EXTENSIONS_DEFAULT_KEY: &str = "extensions.default";
-
-/// The legacy extras key whose per-scope contributions the floor composes.
-pub const EXTRAS_DEFAULT_KEY: &str = "extras.default";
 
 /// The name identity of an Extra reference, used for set membership so that a
 /// bare `name` and a pinned `name@version` are the same Extra for union, dedup,
@@ -121,7 +121,7 @@ impl std::fmt::Display for ExtraClampDiagnostic {
     }
 }
 
-/// The result of composing the layered `[extras] default` under the floor.
+/// The result of composing the layered `[extensions] default` under the floor.
 #[derive(Clone, Debug, Default)]
 pub struct LayeredDefault {
     /// The effective layered default Extra references after the floor clamp,
@@ -131,13 +131,13 @@ pub struct LayeredDefault {
     pub clamped: Vec<ExtraClampDiagnostic>,
 }
 
-/// Compose the per-scope `[extras] default` contributions into the effective
+/// Compose the per-scope `[extensions] default` contributions into the effective
 /// layered default under the monotonic policy floor.
 ///
-/// `per_scope` lists each scope that declared `[extras] default`, in precedence
+/// `per_scope` lists each scope that declared `[extensions] default`, in precedence
 /// order (lowest first: `System`, `User`, `Repo`, `RepoUser`, `Env`,
 /// `CliConfig`, `Flags`) — exactly the ordered history `config-core` records in
-/// `Resolved.provenance.changes["extras.default"]` (see
+/// `Resolved.provenance.changes["extensions.default"]` (see
 /// [`layered_default_contributions`]).
 ///
 /// `is_privileged` classifies an Extra *by name* as security-critical
@@ -190,7 +190,7 @@ pub fn compose_layered_default_with_floor_in<F>(
 where
     F: FnMut(&str) -> Option<bool>,
 {
-    // The highest-precedence scope that set `extras.default` wins wholesale.
+    // The highest-precedence scope that set `extensions.default` wins wholesale.
     let Some((winner_scope, winner_list)) = per_scope.last() else {
         return LayeredDefault::default();
     };
@@ -231,7 +231,7 @@ where
                 extra: reference.clone(),
                 scope: winner_scope,
                 reason: format!(
-                    "extras.default: {scope} scope may not grant privileged Extra '{reference}' \
+                    "extensions.default: {scope} scope may not grant privileged Extra '{reference}' \
                      — it is not permitted by the user/org policy floor (monotonic floor: a \
                      lower-trust scope may remove/narrow freely but may only add privileged \
                      Extras within the floor); the grant is clamped",
@@ -247,7 +247,7 @@ where
     LayeredDefault { effective, clamped }
 }
 
-/// Extract the per-scope `[extras] default` contributions from a resolved
+/// Extract the per-scope `[extensions] default` contributions from a resolved
 /// configuration's provenance, in precedence order (lowest first).
 ///
 /// `config-core` records every array value wholesale in
@@ -257,17 +257,86 @@ where
 pub fn layered_default_contributions(
     provenance: &config_core::provenance::Provenance,
 ) -> Vec<(Scope, Vec<String>)> {
-    let history = provenance
-        .changes
-        .get(EXTENSIONS_DEFAULT_KEY)
-        .or_else(|| provenance.changes.get(EXTRAS_DEFAULT_KEY));
-    let Some(history) = history else {
+    let Some(history) = provenance.changes.get(EXTENSIONS_DEFAULT_KEY) else {
         return Vec::new();
     };
     history
         .iter()
         .map(|(scope, value)| (*scope, json_array_to_refs(value)))
         .collect()
+}
+
+/// Apply the monotonic policy floor to the **per-Extension enablement keys**
+/// (`extensions.<name>.enabled`), the key model a launch resolves through
+/// besides the `[extensions] default` list.
+///
+/// The list and the keys are two spellings of one grant, so they obey one
+/// floor (`specs/Extensions.md` §"Capability-bearing parts and grants": the
+/// privileged classification "answers whether lower-trust configuration may
+/// enable the Extension by itself"). Without this, a repository's
+/// `.agents/config.toml` could write `[extensions.<name>] enabled = true` and
+/// grant itself a privileged Extension the list floor would have clamped.
+///
+/// For each Extension the merged document enables, the key's **winning** layer
+/// is read from `resolution`. When that layer is untrusted for the Extensions
+/// floor ([`is_trusted_layer`]: the repository files, a workspace file not at
+/// its enrolled revision) and the Extension is privileged (`None` from
+/// `is_privileged` — an unknown Extension — counts as privileged, fail-closed),
+/// the grant is clamped unless a trusted layer already permits it: a trusted
+/// layer's `extensions.<name>.enabled = true` in the key's history (the
+/// built-in default among them), or the name in a trusted layer's
+/// `[extensions] default` list (`per_scope`, as
+/// [`layered_default_contributions`] returns it). A lower-trust `false` is a
+/// narrowing and never clamped. A key with no recorded winner did not come from
+/// a configuration layer and is not judged here.
+///
+/// Returns one diagnostic per clamped Extension, in name order; the caller
+/// decides whether a clamp refuses (a launch does, before any vault access).
+pub fn clamp_untrusted_enablement_keys<F>(
+    merged: &serde_json::Value,
+    per_scope: &[(Scope, Vec<String>)],
+    resolution: &config_core::provenance::Provenance,
+    mut is_privileged: F,
+) -> Vec<ExtraClampDiagnostic>
+where
+    F: FnMut(&str) -> Option<bool>,
+{
+    let listed_by_trusted: HashSet<String> = per_scope
+        .iter()
+        .filter(|(scope, _)| is_trusted_layer(resolution, *scope))
+        .flat_map(|(_, list)| list.iter().map(|reference| ref_identity(reference)))
+        .collect();
+
+    let mut clamped = Vec::new();
+    for name in crate::fragment::enabled_flags(merged) {
+        let key = format!("extensions.{name}.enabled");
+        let Some(&winner) = resolution.winner.get(&key) else {
+            continue;
+        };
+        if is_trusted_layer(resolution, winner) || listed_by_trusted.contains(&name) {
+            continue;
+        }
+        let granted_by_trusted = resolution.changes.get(&key).is_some_and(|history| {
+            history.iter().any(|(scope, value)| {
+                value.as_bool() == Some(true) && is_trusted_layer(resolution, *scope)
+            })
+        });
+        if granted_by_trusted || !is_privileged(&name).unwrap_or(true) {
+            continue;
+        }
+        clamped.push(ExtraClampDiagnostic {
+            extra: name.clone(),
+            scope: winner,
+            reason: format!(
+                "{key}: {scope} scope may not enable privileged Extension '{name}' — no trusted \
+                 scope enables or lists it (monotonic floor: a lower-trust scope may disable \
+                 freely but may only enable privileged Extensions a trusted scope already \
+                 permits); the grant is clamped",
+                scope = format_scope(winner),
+            ),
+        });
+    }
+    clamped
 }
 
 /// Convert a JSON array value into a list of Extra reference strings, ignoring
@@ -318,6 +387,7 @@ pub fn resolve_extras(
 /// Render a scope for a diagnostic message.
 fn format_scope(scope: Scope) -> &'static str {
     match scope {
+        Scope::BuiltIn => "built-in",
         Scope::System => "system",
         Scope::DbOrg => "db-org",
         Scope::DbTeam => "db-team",
@@ -380,13 +450,15 @@ mod tests {
     /// `Scope::trust_tier`. A refactor of a security predicate needs a fixture
     /// that could have caught it moving a scope across the line, and the only
     /// honest form of that is the whole domain — the enum is closed and has
-    /// eleven variants, so it is swept rather than sampled. The expected column
+    /// thirteen variants, so it is swept rather than sampled. The expected column
     /// is transcribed from `specs/Configuration.md`'s layer list, not derived
     /// from the predicate.
     #[test]
     fn t_every_scope_variant_has_the_expected_extras_floor_trust() {
-        // (scope, trusted for the Extras floor) — eleven rows, one per variant.
+        // (scope, trusted for the Extras floor) — one row per variant.
         let expected: &[(Scope, bool)] = &[
+            // Shipped with Agent Harbor; resolved from trusted layers only.
+            (Scope::BuiltIn, true),
             (Scope::System, true),
             (Scope::DbOrg, true),
             (Scope::DbTeam, true),
@@ -402,10 +474,10 @@ mod tests {
             (Scope::CliConfig, true),
             (Scope::Flags, true),
         ];
-        // `Configuration.md` §"Configuration Layers and Precedence" lists twelve
-        // layers; a thirteenth variant without a row here fails the count below and
+        // `Configuration.md` §"Configuration Layers and Precedence" lists thirteen
+        // layers; a fourteenth variant without a row here fails the count below and
         // fails `Scope::trust_tier`'s wildcard-free `match` at compile time.
-        assert_eq!(expected.len(), 12);
+        assert_eq!(expected.len(), 13);
         for (scope, trusted) in expected {
             assert_eq!(
                 is_trusted_layer(&config_core::provenance::Provenance::default(), *scope),

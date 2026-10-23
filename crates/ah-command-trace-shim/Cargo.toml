@@ -40,6 +40,13 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 cc = "1.0"
 
 [dev-dependencies]
+# `tests/exec_check.rs` measures the exec-time veto against the real artifact:
+# the policy server it asks (`ah-command-trace-server`), the switch and the
+# refusal line it shares with it (`ah-command-trace-proto`), and the defence
+# layers that make running a destructive-shaped command safe
+# (`ah-safety-harness`). None of these is a dependency of the shim itself.
+ah-command-trace-server = { workspace = true }
+ah-safety-harness = { workspace = true }
 
 # Linux-specific dependencies
 [target.'cfg(target_os = "linux")'.dependencies]

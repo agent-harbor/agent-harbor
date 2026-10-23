@@ -293,6 +293,14 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
       await new Promise(resolve => setTimeout(resolve, 1500));
     }
 
+    // Logged-out indicators first on grok.com (a sign-in link is the stronger
+    // signal; `button[aria-label*="Account"]` alone also matches a "Create
+    // account" control). On x.com the signed-out X chrome is checked only after
+    // the grok.com pivot below, which may find a standalone grok.com session.
+    if (!currentUrl.includes('x.com') && (await this.hasLoggedOutIndicator(frame))) {
+      return { status: 'not_authenticated' };
+    }
+
     // Check for logged-in indicators (X profile image or Grok account menu)
     for (const selector of grokAuthSelectors.loggedIn) {
       try {
@@ -331,20 +339,27 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
     }
 
     // Check for logged-out indicators
+    if (await this.hasLoggedOutIndicator(frame)) {
+      return { status: 'not_authenticated' };
+    }
+
+    // Neither logged-in nor logged-out indicators found
+    return { status: 'unknown' };
+  }
+
+  /** Whether the page shows any of Grok's signed-out markers. */
+  private async hasLoggedOutIndicator(frame: Frame): Promise<boolean> {
     for (const selector of grokAuthSelectors.loggedOut) {
       try {
-        const element = await frame.$(selector);
-        if (element) {
-          return { status: 'not_authenticated' };
+        if (await frame.$(selector)) {
+          return true;
         }
       } catch {
         // Selector might fail, continue checking
         continue;
       }
     }
-
-    // Neither logged-in nor logged-out indicators found
-    return { status: 'unknown' };
+    return false;
   }
 
   /**

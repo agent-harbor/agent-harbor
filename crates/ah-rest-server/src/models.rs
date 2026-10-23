@@ -1769,11 +1769,180 @@ pub struct DatabaseSessionStore {
 #[async_trait::async_trait]
 pub trait SessionInsertProbe: Send + Sync + std::fmt::Debug {
     /// `session_id`'s row is written (uncommitted); its launch parameters are
-    /// not.
-    async fn row_written(&self, session_id: &str);
+    /// not. An error fails the insert here, as a failed commit would: the
+    /// transaction is rolled back and the insert returns the error.
+    async fn row_written(&self, session_id: &str) -> anyhow::Result<()>;
+}
+
+/// The cache entries an insert of one session published before its row
+/// committed, taken back out unless the insert reports them committed.
+///
+/// The session store publishes a new session to its caches FIRST (see
+/// `list_sessions`: the executor's poll reads the cache in that window). An
+/// insert that then fails must not leave the session there: it would still be
+/// served by id and listed as `queued`, over whatever its caller rolled back
+/// (a branch's workspace copy and AgentHarborFS branch record).
+///
+/// [`Self::forget`] removes the entries; [`Self::committed`] keeps them. An
+/// insert future dropped before either (its request was cancelled) may have
+/// been dropped inside its commit, which can still land: a spawned task (`Drop`
+/// cannot await) removes the entries only when the row is not in the database,
+/// and does not mark the session deleted, so a commit that lands after the
+/// check leaves an ordinary session the executor's updates re-cache.
+struct UncommittedSessionCache {
+    session_id: String,
+    /// Where the row would be, for the dropped-insert check; `None` when the
+    /// insert cannot name its tenant (it then fails before writing a row).
+    rows: Option<DbSessionStore>,
+    sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
+    deleted_sessions: Arc<tokio::sync::RwLock<HashSet<String>>>,
+    session_task_ids: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
+    session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
+    broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
+    events: Arc<tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>>,
+    armed: bool,
+}
+
+impl UncommittedSessionCache {
+    fn new(store: &DatabaseSessionStore, session_id: &str, org_id: Option<&str>) -> Self {
+        let rows = DatabaseSessionStore::tenant_context_for_optional_tenant_id(org_id)
+            .ok()
+            .map(|tenant| store.db_session_store(&tenant));
+        Self {
+            session_id: session_id.to_string(),
+            rows,
+            sessions: Arc::clone(&store.sessions),
+            deleted_sessions: Arc::clone(&store.deleted_sessions),
+            session_task_ids: Arc::clone(&store.session_task_ids),
+            session_team_ids: Arc::clone(&store.session_team_ids),
+            broadcasters: Arc::clone(&store.broadcasters),
+            events: Arc::clone(&store.events),
+            armed: true,
+        }
+    }
+
+    /// The row committed: the cache entries are the session's own.
+    fn committed(mut self) {
+        self.armed = false;
+    }
+
+    /// The insert failed: remove what it published.
+    async fn forget(mut self) {
+        self.armed = false;
+        self.remove(true).await;
+    }
+
+    /// Remove the entries; `mark_deleted` only when the row is known never to
+    /// commit (the insert returned its error).
+    async fn remove(&self, mark_deleted: bool) {
+        let id = self.session_id.as_str();
+        {
+            // As `delete_session` does: under the sessions lock, and marked
+            // deleted, so a late update from a copy the executor took in the
+            // window (it may have started the queued session) cannot put the
+            // session back.
+            let mut sessions = self.sessions.write().await;
+            if mark_deleted {
+                self.deleted_sessions.write().await.insert(id.to_string());
+            }
+            sessions.remove(id);
+        }
+        self.session_task_ids.write().await.remove(id);
+        self.session_team_ids.write().await.remove(id);
+        self.broadcasters.write().await.remove(id);
+        self.events.write().await.remove(id);
+    }
+}
+
+impl Drop for UncommittedSessionCache {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pending = Self {
+            session_id: std::mem::take(&mut self.session_id),
+            rows: self.rows.take(),
+            sessions: Arc::clone(&self.sessions),
+            deleted_sessions: Arc::clone(&self.deleted_sessions),
+            session_task_ids: Arc::clone(&self.session_task_ids),
+            session_team_ids: Arc::clone(&self.session_team_ids),
+            broadcasters: Arc::clone(&self.broadcasters),
+            events: Arc::clone(&self.events),
+            armed: false,
+        };
+        runtime.spawn(async move {
+            let committed = match pending.rows.as_ref() {
+                Some(rows) => rows.get(&pending.session_id).await.map(|row| row.is_some()),
+                None => Ok(false),
+            };
+            match committed {
+                Ok(false) => pending.remove(false).await,
+                Ok(true) => {}
+                Err(error) => warn!(
+                    session_id = %pending.session_id,
+                    error = %error,
+                    "a cancelled session insert could not tell whether its row committed; \
+                     its cache entries are kept"
+                ),
+            }
+        });
+    }
 }
 
 impl DatabaseSessionStore {
+    /// The fallible half of [`SessionStore::insert_session_for_team`], after
+    /// the caches are published: the session's events and its row (with its
+    /// launch parameters, in one transaction). Returns as soon as the row
+    /// commits.
+    async fn persist_inserted_session(
+        &self,
+        session: &InternalSession,
+        session_id: &str,
+        record: &SessionRecord,
+        launch_params: Option<TaskLaunchParamsRecord>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        let session_id = session_id.to_string();
+
+        let (tx, _) = broadcast::channel(128);
+        for (idx, event) in session.events.iter().enumerate() {
+            let _ = tx.send(event.clone());
+            self.persist_event_to_sqlite(&session_id, event).await?;
+            self.write_event_to_ahr_and_index(&session_id, event, idx as u32).await;
+        }
+        self.broadcasters.write().await.insert(session_id.clone(), tx);
+        self.events.write().await.insert(session_id.clone(), session.events.clone());
+
+        let tenant =
+            Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
+        let session_store = self.db_session_store(&tenant).with_team(team.cloned());
+        // The row and its launch parameters commit TOGETHER. A `queued` row is
+        // runnable by every executor polling the shared database, and the
+        // labels that decide how it runs live in the launch parameters:
+        // committed separately, an executor on another replica listed the
+        // session in between as an unlabelled "Unknown task" and launched an
+        // operation's execution session as an agent.
+        match launch_params {
+            Some(mut launch_params) => {
+                launch_params.session_id = session_id.clone();
+                let pending = session_store.insert_pending(record).await?;
+                #[cfg(feature = "test-support")]
+                if let Some(probe) = self.insert_probe.as_ref() {
+                    probe.row_written(&session_id).await?;
+                }
+                pending.commit_with_launch_params(&launch_params).await?;
+            }
+            None => session_store.insert(record).await?,
+        }
+        // Nothing is awaited between the commit and the caller's
+        // `UncommittedSessionCache::committed`, so a cancelled insert never
+        // takes a committed session back out of the cache.
+        Ok(())
+    }
+
     /// Install a [`SessionInsertProbe`] (tests of the insert window only).
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
@@ -3376,6 +3545,10 @@ impl SessionStore for DatabaseSessionStore {
                 );
 
                 let runtime_config_json = persisted_runtime_config_json(&internal_session);
+                // Taken back out of the cache if the row below never commits,
+                // as in `insert_session_for_team`.
+                let uncommitted =
+                    UncommittedSessionCache::new(self, &session_id, request.org_id.as_deref());
                 // Publish the authoritative nullable team scope before the
                 // cache row. A concurrent team-scoped list can therefore never
                 // observe a team-owned session as an unscoped cache-only row.
@@ -3397,12 +3570,15 @@ impl SessionStore for DatabaseSessionStore {
                 }
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
                 self.write_event_to_ahr_and_index(&session_id, &status_event, 0).await;
-                self.persist_event_to_sqlite(&session_id, &status_event).await?;
+                if let Err(error) = self.persist_event_to_sqlite(&session_id, &status_event).await {
+                    uncommitted.forget().await;
+                    return Err(error);
+                }
                 if let Some(sender) = self.broadcasters.read().await.get(&session_id) {
                     let _ = sender.send(status_event);
                 }
 
-                {
+                let persisted: anyhow::Result<()> = async {
                     // DB writes scoped to avoid holding the connection across awaits
                     let tenant =
                         Self::tenant_context_for_optional_tenant_id(request.org_id.as_deref())?;
@@ -3487,8 +3663,15 @@ impl SessionStore for DatabaseSessionStore {
                     session_store
                         .insert_with_launch_params(&session_record, &task_launch_params)
                         .await?;
-                    self.record_session_git(&internal_session.session).await;
+                    Ok(())
                 }
+                .await;
+                if let Err(error) = persisted {
+                    uncommitted.forget().await;
+                    return Err(error);
+                }
+                uncommitted.committed();
+                self.record_session_git(&internal_session.session).await;
 
                 session_ids.push(session_id.clone());
             }
@@ -3516,6 +3699,12 @@ impl SessionStore for DatabaseSessionStore {
         let session_id = session.session.id.clone();
         let record = Self::record_for_insert(&session, task_id.clone())?;
 
+        // The cache is published before the row commits (see `list_sessions`),
+        // so an insert that fails from here on takes it back out: a caller
+        // that answered with an error — a branch whose rollback deletes the
+        // workspace the session names — must leave no session behind.
+        let uncommitted =
+            UncommittedSessionCache::new(self, &session_id, session.session.org_id.as_deref());
         self.session_team_ids.write().await.insert(
             session_id.clone(),
             team.map(|team| team.as_str().to_string()),
@@ -3528,40 +3717,20 @@ impl SessionStore for DatabaseSessionStore {
             self.deleted_sessions.write().await.remove(&session_id);
             sessions.insert(session_id.clone(), session.clone());
         }
-
-        let (tx, _) = broadcast::channel(128);
-        for (idx, event) in session.events.iter().enumerate() {
-            let _ = tx.send(event.clone());
-            self.persist_event_to_sqlite(&session_id, event).await?;
-            self.write_event_to_ahr_and_index(&session_id, event, idx as u32).await;
-        }
-        self.broadcasters.write().await.insert(session_id.clone(), tx);
-        self.events.write().await.insert(session_id.clone(), session.events.clone());
-
-        let tenant =
-            Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
-        let session_store = self.db_session_store(&tenant).with_team(team.cloned());
-        // The row and its launch parameters commit TOGETHER. A `queued` row is
-        // runnable by every executor polling the shared database, and the
-        // labels that decide how it runs live in the launch parameters:
-        // committed separately, an executor on another replica listed the
-        // session in between as an unlabelled "Unknown task" and launched an
-        // operation's execution session as an agent.
-        match launch_params {
-            Some(mut launch_params) => {
-                launch_params.session_id = session_id.clone();
-                let pending = session_store.insert_pending(&record).await?;
-                #[cfg(feature = "test-support")]
-                if let Some(probe) = self.insert_probe.as_ref() {
-                    probe.row_written(&session_id).await;
-                }
-                pending.commit_with_launch_params(&launch_params).await?;
+        let result = self
+            .persist_inserted_session(&session, &session_id, &record, launch_params, team)
+            .await;
+        match result {
+            Ok(()) => {
+                uncommitted.committed();
+                self.record_session_git(&session.session).await;
+                Ok(())
             }
-            None => session_store.insert(&record).await?,
+            Err(error) => {
+                uncommitted.forget().await;
+                Err(error)
+            }
         }
-        self.record_session_git(&session.session).await;
-
-        Ok(())
     }
 
     async fn cache_persisted_session(

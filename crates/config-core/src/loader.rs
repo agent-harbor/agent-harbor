@@ -173,13 +173,80 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
         .map_err(|error| vec![crate::LayerFault::from_toml_error(content, &error)])?;
     let mut json = toml_to_json(toml);
     flatten_general_section(&mut json);
+    unwrap_legacy_default_agents_table(&mut json);
 
-    let faults = schema_faults(&json);
+    let mut faults = retired_key_faults(&json);
+    faults.extend(reserved_extension_name_faults(&json));
+    faults.extend(schema_faults(&json));
     if !faults.is_empty() {
         return Err(faults);
     }
 
     Ok(Layer { scope, json })
+}
+
+/// The retired top-level table, and the one that replaced it.
+///
+/// The Extensions rebrand moved the default set and the install-trust policy
+/// from `[extras]` to `[extensions]` with no alias
+/// (`milestones/2026-09-25-Extensions.milestones.org`, M2), and Enabled
+/// Practices EP1 moved the per-Extension `extras.<name>.*` keys (enablement,
+/// options, disabled state, grants) under `extensions.<name>.*` too. The root
+/// schema leaves unknown top-level tables open, so without this rule an old
+/// `[extras.trust] unsigned = "refuse"` or `[extras.figma] disabled = true`
+/// would load cleanly and **silently stop applying** — a security-critical
+/// restriction quietly gone. Every key under `[extras]` is therefore a fault of
+/// the layer, reported by name with its replacement through the same path as a
+/// schema failure (`specs/Configuration.md` §"A layer that does not load"):
+/// refused under the strict policy, warned about loudly under the lenient one.
+const RETIRED_TABLE: (&str, &str) = ("extras", "extensions");
+
+/// One [`crate::LayerFault`] per leaf key under the retired `[extras]` table in
+/// `json`, each naming its `extensions.*` replacement (the same path with the
+/// table renamed). A non-table `extras` value is one fault at `extras`.
+///
+/// The value itself is never quoted, for the same reason as [`schema_faults`].
+pub fn retired_key_faults(json: &J) -> Vec<crate::LayerFault> {
+    let (retired, replacement) = RETIRED_TABLE;
+    let Some(value) = json.get(retired) else {
+        return Vec::new();
+    };
+    let mut leaves = Vec::new();
+    collect_leaf_paths(value, retired.to_string(), &mut leaves);
+    leaves
+        .into_iter()
+        .map(|key| {
+            let renamed = format!("{replacement}{}", &key[retired.len()..]);
+            crate::LayerFault::Key {
+                key,
+                problem: format!("retired key; it is now {renamed}"),
+            }
+        })
+        .collect()
+}
+
+/// Every leaf's dotted path under `value` (rooted at `prefix`). An empty table
+/// is a leaf of its own, so `[extras.figma]` with no keys is still reported.
+fn collect_leaf_paths(value: &J, prefix: String, out: &mut Vec<String>) {
+    match value.as_object() {
+        Some(map) if !map.is_empty() => {
+            for (key, child) in map {
+                collect_leaf_paths(child, format!("{prefix}.{key}"), out);
+            }
+        }
+        _ => out.push(prefix),
+    }
+}
+
+/// Faults for per-Extension keys written under a name the `[extensions]`
+/// section reserves for itself (`ah_config_types::extensions::reserved_name_faults`):
+/// such a layer would otherwise fail later, at typed extraction, with an error
+/// that does not say why, or configure nothing at all.
+pub fn reserved_extension_name_faults(json: &J) -> Vec<crate::LayerFault> {
+    ah_config_types::extensions::reserved_name_faults(json)
+        .into_iter()
+        .map(|(key, problem)| crate::LayerFault::Key { key, problem })
+        .collect()
 }
 
 /// Hoist keys from the `[general]` TOML section to the root level.
@@ -216,5 +283,53 @@ pub fn flatten_general_section(json: &mut J) {
     for (key, value) in general_obj {
         // Root-level keys take precedence over [general] keys.
         root.entry(&key).or_insert(value);
+    }
+}
+
+/// The key of the default agent selections: a top-level array of
+/// `AgentChoice` entries (`specs/Configuration.md`, `default-agents`).
+const DEFAULT_AGENTS_KEY: &str = "default-agents";
+
+/// The one key of the table the TUI Settings dialog used to write
+/// `default-agents` as.
+const LEGACY_DEFAULT_AGENTS_SUBKEY: &str = "agents";
+
+/// Read the `default-agents` shapes the TUI Settings dialog wrote before
+/// FSA2w as the top-level array the schema defines.
+///
+/// From its first version (commit 9c031e6ee) until FSA2w the dialog saved the
+/// selection as a table, `[default-agents] agents = [...]`, and clearing the
+/// selection left an empty `[default-agents]` table. The schema
+/// (`ah_config_types::ui`, `default_agents: Option<Vec<AgentChoice>>`) rejects
+/// both, and a rejected key drops the whole layer (`specs/Configuration.md`,
+/// "A layer that does not load"), so every user who saved Settings with an
+/// agent selected lost their entire user file at the next start. The dialog
+/// now writes the array and replaces the table on its next save; this keeps
+/// the files it already wrote loading meanwhile:
+///
+/// - a table whose only key is `agents` holding an array becomes that array;
+/// - an empty table is removed (no selection, as when the key is absent).
+///
+/// Any other table is left for the schema to report, as are the array form
+/// and every other value.
+pub fn unwrap_legacy_default_agents_table(json: &mut J) {
+    let Some(root) = json.as_object_mut() else {
+        return;
+    };
+    let Some(J::Object(table)) = root.get(DEFAULT_AGENTS_KEY) else {
+        return;
+    };
+    let replacement = match table.get(LEGACY_DEFAULT_AGENTS_SUBKEY) {
+        None if table.is_empty() => None,
+        Some(agents @ J::Array(_)) if table.len() == 1 => Some(agents.clone()),
+        _ => return,
+    };
+    match replacement {
+        Some(agents) => {
+            root.insert(DEFAULT_AGENTS_KEY.to_string(), agents);
+        }
+        None => {
+            root.remove(DEFAULT_AGENTS_KEY);
+        }
     }
 }

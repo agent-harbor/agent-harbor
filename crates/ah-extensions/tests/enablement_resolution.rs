@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! EX12 verification: the shared **Enablement Resolution** pipeline
-//! (`ah_extensions::resolve_enablement`) over the merged `extras` fragment.
+//! (`ah_extensions::resolve_enablement`) over the merged `extensions` fragment.
 //!
 //! These tests assert the real resolution behavior end to end: the base set is
 //! the UNION of every scope's enabled keys by construction, the per-task
@@ -20,7 +20,7 @@ use config_core::{Scope, load_all_with_injected};
 use tempfile::TempDir;
 
 /// A [`Paths`] pointing only at non-existent files, so the merge draws from the
-/// injected database `extras` fragment layers alone.
+/// injected database `extensions` fragment layers alone.
 fn empty_paths(dir: &TempDir) -> Paths {
     Paths {
         system: dir.path().join("system.toml"),
@@ -44,7 +44,7 @@ fn all_session_free(_name: &str) -> Option<ExtraFacts> {
     })
 }
 
-/// The base set is the UNION of every scope's `extras.<name>.enabled = true` keys
+/// The base set is the UNION of every scope's `extensions.<name>.enabled = true` keys
 /// by construction (namespace-disjoint per-extra keys accumulate under the general
 /// merge — no bespoke union pass), and the per-task `--with`/`--without` apply
 /// AFTER the merge with `--without` winning a tie.
@@ -100,7 +100,7 @@ fn verify_effective_set_is_union_of_scope_keys() {
 /// The resolution is clamped by all three EX12 gates at once: a pinned-`false`
 /// Extra never enters the base (a lower scope cannot re-enable it — the pin was
 /// applied DURING the merge), an unentitled paid Extra is refused fail-closed, and
-/// a pinned `extras.<name>.disabled = true` Extra is excluded and reported with its
+/// a pinned `extensions.<name>.disabled = true` Extra is excluded and reported with its
 /// remediation.
 #[test]
 fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
@@ -131,7 +131,7 @@ fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
     let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
 
     // Pin held during the merge: `forbidden` stays disabled despite the repo layer.
-    assert_eq!(resolved.json["extras"]["forbidden"]["enabled"], false);
+    assert_eq!(resolved.json["extensions"]["forbidden"]["enabled"], false);
 
     // `paidx` is paid; the empty entitlement source entitles nothing → refused.
     let classify = |name: &str| -> Option<ExtraFacts> {
@@ -247,8 +247,8 @@ path = "ui/stats-panel"
     assert!(!out.workspace_extras.iter().any(|n| n == "repo-stats"));
 }
 
-/// When the database repo `extras` fragment and the in-tree repo scope set
-/// `extras.<name>.enabled` to DIFFERENT values, the database value wins the
+/// When the database repo `extensions` fragment and the in-tree repo scope set
+/// `extensions.<name>.enabled` to DIFFERENT values, the database value wins the
 /// ordinary merge (higher precedence) and the disagreement is surfaced as the
 /// reform's db-repo-vs-in-tree conflict WARNING (CFG3) — there is no bespoke
 /// "database authoritative when present" reconciliation in the resolver.
@@ -260,7 +260,7 @@ fn verify_db_repo_fragment_wins_over_in_tree_with_warning() {
     let repo_toml = dir.path().join("repo.toml");
     std::fs::write(
         &repo_toml,
-        "[extras.contested]\nenabled = false\n[extras.repo-only]\nenabled = true\n",
+        "[extensions.contested]\nenabled = false\n[extensions.repo-only]\nenabled = true\n",
     )
     .unwrap();
 
@@ -272,7 +272,7 @@ fn verify_db_repo_fragment_wins_over_in_tree_with_warning() {
         cli_config: None,
     };
 
-    // The database repo `extras` fragment ENABLES `contested` (the disagreement).
+    // The database repo `extensions` fragment ENABLES `contested` (the disagreement).
     let mut db_repo = ExtrasFragment::new();
     db_repo.set_enabled("contested", true);
     let injected = vec![db_repo.into_injected_layer(Scope::DbRepo)];
@@ -280,20 +280,20 @@ fn verify_db_repo_fragment_wins_over_in_tree_with_warning() {
     let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
 
     // The database repo value wins by ordinary layer precedence (DbRepo > Repo).
-    assert_eq!(resolved.json["extras"]["contested"]["enabled"], true);
+    assert_eq!(resolved.json["extensions"]["contested"]["enabled"], true);
 
     // The disagreement is surfaced as a conflict warning (CFG3), naming the key,
     // the winning database value, the shadowed in-tree value, and the fragment.
     let conflict = resolved
         .conflicts
         .iter()
-        .find(|c| c.key == "extras.contested.enabled")
+        .find(|c| c.key == "extensions.contested.enabled")
         .expect("db-repo vs in-tree disagreement is surfaced as a conflict warning");
     assert_eq!(conflict.db_value, serde_json::json!(true));
     assert_eq!(conflict.in_tree_value, serde_json::json!(false));
     assert_eq!(conflict.winning_scope, Scope::DbRepo);
     assert_eq!(conflict.shadowed_scope, Scope::Repo);
-    assert_eq!(conflict.fragment.as_deref(), Some("extras"));
+    assert_eq!(conflict.fragment.as_deref(), Some("extensions"));
 
     // The resolver reads the merged base with no config-vs-database reconciliation:
     // `contested` is enabled (database won) and `repo-only` accumulates as a union.

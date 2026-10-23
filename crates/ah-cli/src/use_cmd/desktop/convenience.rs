@@ -74,6 +74,11 @@ pub struct ListAppsArgs {
 
 impl LaunchArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_launch(&ga, &self).await;
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
@@ -224,6 +229,11 @@ impl LaunchArgs {
 
 impl ListAppsArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_list_apps(&ga, &self).await;
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;

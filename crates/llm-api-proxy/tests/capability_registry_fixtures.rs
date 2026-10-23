@@ -455,3 +455,201 @@ fn test_capability_model_consistent_with_captured_fixtures() {
         }
     }
 }
+
+// ── Muse Code (Muse-Build-Integration M1) ───────────────────────────────────
+//
+// `agent-requests/muse/` is not surveyed by the registry tests above yet:
+// `QuestionAgent::Muse` arrives in that campaign's M8. Until then the fixtures
+// are guarded on their own: they were captured from the real `muse` binary
+// (scripts/muse_capture_server.py), so the one thing that must hold before they
+// are trusted is that nothing from the capturing machine came along.
+
+/// The prompt every committed Muse capture sends (`DEFAULT_PROMPT` in
+/// `scripts/muse_capture_server.py`). Invented; a capture that carries any
+/// other user text is not one the harness produced.
+const MUSE_CAPTURE_PROMPT: &str = "Reply with the single word OK";
+
+/// Object keys that carry credentials or identify an account. A request body,
+/// tool schema or catalog row with one of these keys is not a fixture.
+const MUSE_FORBIDDEN_KEYS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "account_id",
+    "accountid",
+    "user_id",
+    "userid",
+    "fbid",
+    "email",
+];
+
+/// Every file below `dir`, recursively, in a stable order.
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let entries = std::fs::read_dir(&next)
+            .unwrap_or_else(|e| panic!("cannot list {}: {e}", next.display()));
+        for entry in entries {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Every object key and every string leaf of a JSON value.
+fn keys_and_strings<'a>(value: &'a JsonValue, keys: &mut Vec<&'a str>, strings: &mut Vec<&'a str>) {
+    match value {
+        JsonValue::String(s) => strings.push(s),
+        JsonValue::Array(items) => {
+            for item in items {
+                keys_and_strings(item, keys, strings);
+            }
+        }
+        JsonValue::Object(map) => {
+            for (key, item) in map {
+                keys.push(key);
+                keys_and_strings(item, keys, strings);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The Muse M1 verification test `test_muse_agent_request_fixtures_are_redacted`.
+///
+/// Every file under `agent-requests/muse/` parses as JSON and carries no bearer
+/// token, cookie, e-mail address, account identifier or absolute home/temp
+/// path; the request's only user text is the invented capture prompt; and
+/// `tools.json` is exactly the canonical tool set of the committed
+/// `request.json`, so the two cannot come from different captures.
+///
+/// @tag agent-question
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_agent_request_fixtures_are_redacted() {
+    use regex::Regex;
+
+    let muse_root = fixtures_root().join("muse");
+    let files = files_below(&muse_root);
+    for required in [
+        "1.4.8/tools.json",
+        "1.4.8/request.json",
+        "1.4.8/models.json",
+    ] {
+        assert!(
+            files.contains(&muse_root.join(required)),
+            "agent-requests/muse/{required} is missing (found {files:?})"
+        );
+    }
+
+    let bearer = Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("regex");
+    let jwt = Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}").expect("regex");
+    let cookie = Regex::new(r"(?i)\b(?:set-)?cookie:\s*\S").expect("regex");
+    let email = Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+        .expect("regex");
+    // Absolute temp roots that name the capturing machine: macOS per-user
+    // temp directories and their /private aliases. Home directories are the
+    // shared recorder rule (`personal_content_findings`) below.
+    let machine_temp = Regex::new(r"/var/folders/|/private/var/|/private/tmp/").expect("regex");
+    // The developer's own home and temp directory, literally, whatever their
+    // layout (catches a home outside /home and /Users, e.g. a CI runner's).
+    let mut local_paths: Vec<String> = Vec::new();
+    for dir in [
+        std::env::var("HOME").ok().map(PathBuf::from),
+        Some(std::env::temp_dir()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let text = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+        if text.len() > 1 {
+            local_paths.push(text);
+        }
+    }
+
+    for file in &files {
+        let shown = file.strip_prefix(repo_root()).unwrap_or(file).display().to_string();
+        let contents =
+            std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{shown}: cannot read: {e}"));
+        let value: JsonValue = serde_json::from_str(&contents)
+            .unwrap_or_else(|e| panic!("{shown}: not valid JSON: {e}"));
+
+        let findings = llm_api_proxy::request_recorder::personal_content_findings(&value);
+        assert!(
+            findings.is_empty(),
+            "{shown}: capturing-machine content: {findings:?}"
+        );
+
+        let (mut keys, mut strings) = (Vec::new(), Vec::new());
+        keys_and_strings(&value, &mut keys, &mut strings);
+        for key in keys {
+            assert!(
+                !MUSE_FORBIDDEN_KEYS.contains(&key.to_ascii_lowercase().as_str()),
+                "{shown}: carries a credential/account key `{key}`"
+            );
+        }
+        for text in strings {
+            for (rule, re) in [
+                ("bearer token", &bearer),
+                ("JWT", &jwt),
+                ("cookie header", &cookie),
+                ("e-mail address", &email),
+                ("machine temp path", &machine_temp),
+            ] {
+                if let Some(found) = re.find(text) {
+                    panic!("{shown}: carries a {rule}: {:?}", found.as_str());
+                }
+            }
+            for local in &local_paths {
+                assert!(
+                    !text.contains(local.as_str()),
+                    "{shown}: carries the local path {local}"
+                );
+            }
+        }
+    }
+
+    // The request's user text is the invented capture prompt and nothing else.
+    let request: JsonValue = serde_json::from_str(
+        &std::fs::read_to_string(muse_root.join("1.4.8/request.json")).expect("request.json"),
+    )
+    .expect("request.json parses");
+    let user_texts: Vec<&str> = request["input"]
+        .as_array()
+        .expect("request.json has an `input` array (Responses API)")
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .map(|item| item["content"].as_str().expect("user content is a string"))
+        .collect();
+    assert_eq!(user_texts, [MUSE_CAPTURE_PROMPT], "request.json user input");
+
+    // tools.json is the canonical tool set of request.json.
+    let tools: JsonValue = serde_json::from_str(
+        &std::fs::read_to_string(muse_root.join("1.4.8/tools.json")).expect("tools.json"),
+    )
+    .expect("tools.json parses");
+    assert_eq!(
+        Some(&tools),
+        canonical_tool_definitions(&request).as_ref(),
+        "agent-requests/muse/1.4.8/tools.json is not the canonical tool set of request.json; \
+         regenerate both with scripts/muse_capture_server.py capture"
+    );
+    assert!(
+        fixture_declares_question_tool(&tools, "request_user_input"),
+        "the 1.4.8 capture (exec --user-input-auto-resolve) declares request_user_input"
+    );
+}

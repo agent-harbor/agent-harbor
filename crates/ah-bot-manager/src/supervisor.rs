@@ -226,6 +226,7 @@ impl BackstopPoller {
 
 /// Multi-bot supervisor.  Owns the per-channel `AbortHandle` map, the
 /// notifier subscription, and the backstop poller.
+#[derive(Clone)]
 pub struct BotSupervisor {
     inner: Arc<SupervisorInner>,
 }
@@ -269,6 +270,33 @@ impl BotSupervisorHandle {
         self.subscriber_handle.abort();
         self.backstop_handle.abort();
         self.supervisor.abort_all().await;
+    }
+}
+
+/// Dropping the handle stops the supervisor, as its documentation promises:
+/// its subscriber and backstop tasks, and every per-bot worker. Without it a
+/// server whose serving future ended (a restart, a test that drops its
+/// server) left its workers polling their networks, answering messages a
+/// successor server was meant to take over.
+impl Drop for BotSupervisorHandle {
+    fn drop(&mut self) {
+        self.subscriber_handle.abort();
+        self.backstop_handle.abort();
+        // The subscriber is aborted, so nothing else takes the lock for
+        // long; if it is held right now, finish the abort on the runtime.
+        match self.supervisor.inner.running.try_lock() {
+            Ok(mut guard) => {
+                for (_, handle) in guard.drain() {
+                    handle.abort();
+                }
+            }
+            Err(_) => {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let supervisor = self.supervisor.clone();
+                    runtime.spawn(async move { supervisor.abort_all().await });
+                }
+            }
+        }
     }
 }
 

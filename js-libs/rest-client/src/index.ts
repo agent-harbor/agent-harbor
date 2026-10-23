@@ -49,7 +49,7 @@ export {
 export type { ApiClientOptions } from './client.js';
 
 // Re-export error types
-export { ApiClientError, TimeoutError, NetworkError } from './errors.js';
+export { ApiClientError, TimeoutError, NetworkError, isNonJsonResponseError } from './errors.js';
 export type { ApiError } from './errors.js';
 
 // Re-export all types
@@ -276,6 +276,14 @@ export type {
   ContractRepository,
   ExecutionContract,
   ExecutionContractRecord,
+  PutBindingBudgetRequest,
+  BindingLedgerSession,
+  BindingLedgerTask,
+  UnfinishedObligation,
+  BindingLedger,
+  ConversationDispatchState,
+  ConversationDispatch,
+  ConversationDispatchList,
   // Memory types
   MemoryType,
   MemoryFile,
@@ -353,6 +361,10 @@ export type {
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
+  LoginEnrollmentFactor,
+  LoginEnrollmentFactorState,
+  LoginEnrollmentFactorStatus,
+  LoginEnrollmentStatusResponse,
   LoginPurpose,
   LoginAutonomy,
   EnrollFactor,
@@ -541,6 +553,7 @@ export type {
   CredentialKind,
   ExecutorHealthEntry,
   CredentialHealthView,
+  CredentialLimitsSummary,
   CredentialFactorView,
   CredentialBrowserSessionView,
   CredentialVerifyOutcome,
@@ -646,6 +659,27 @@ export type {
   MarketplaceReloadResult,
   ConfigReloadRequest,
   ConfigReloadResponse,
+  // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
+  AccountLimitsSort,
+  AccountLimitsQuery,
+  AccountAvailability,
+  AccountLimitWindow,
+  AccountCredentialFactor,
+  AccountCredentialFacts,
+  AccountLimitCollector,
+  AccountLimits,
+  AccountCredentialSummary,
+  AccountLimitsList,
+  AccountLimitWindowUpdated,
+  AccountCredentialsUpdated,
+  AccountLimitsEvent,
+  AccountLimitsRefreshRequest,
+  AccountLimitsRefreshSkipped,
+  AccountLimitsRefreshAccepted,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshResult,
+  AccountLimitsRefreshStarted,
+  AccountLimitsRefreshFinished,
 } from './types.js';
 
 // EX16 — the removal → disabled fail-safe render model (disabled card + badge)

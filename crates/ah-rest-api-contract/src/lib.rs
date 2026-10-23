@@ -7,6 +7,8 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod account_limits;
+pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
 pub mod domain;
@@ -14,6 +16,8 @@ pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
 pub mod link_map;
+pub mod llm_proxy;
+pub mod login_mailboxes;
 pub mod org;
 pub mod recording;
 pub mod redaction;
@@ -27,9 +31,11 @@ pub mod types;
 pub mod validation;
 pub mod workflow;
 
+pub use account_limits::*;
 pub use ah_domain_types::{
     AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
 };
+pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use domain::*;
@@ -39,6 +45,13 @@ pub use fleet::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,
+};
+pub use llm_proxy::*;
+pub use login_mailboxes::{
+    ActivateLoginMailboxRequest, CreateLoginMailboxRequest, LoginMailboxAddressResponse,
+    LoginMailboxArrival, LoginMailboxView, NegativeProbeRecord, OpenPendingLoginRequest,
+    OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
+    login_mailbox_problem,
 };
 pub use recording::*;
 pub use speculation::*;
@@ -238,6 +251,14 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractLlmPolicy,
             ExecutionContract,
             ExecutionContractRecord,
+            PutBindingBudgetRequest,
+            BindingLedgerSession,
+            BindingLedgerTask,
+            UnfinishedObligation,
+            BindingLedger,
+            ConversationDispatchState,
+            ConversationDispatch,
+            ConversationDispatchList,
             FleetInfo,
             FollowerInfo,
             SessionEndpoints,
@@ -547,7 +568,49 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             switch_os::SwitchOsMaterialization,
             switch_os::SwitchOsAccountHandoff,
             switch_os::SwitchOsTargetAccount,
-            switch_os::AccountPortability
+            switch_os::AccountPortability,
+            // Remote LLM proxy (specs/Remote-LLM-Proxy.md) — /api/v1/llm-proxy/*
+            llm_proxy::LlmProxyTokenKind,
+            llm_proxy::IssueDeviceTokenRequest,
+            llm_proxy::IssueServiceTokenRequest,
+            llm_proxy::IssuedLlmProxyToken,
+            llm_proxy::LlmProxyTokenSummary,
+            llm_proxy::LlmProxyTokenList,
+            llm_proxy::RevokeLlmProxyDeviceRequest,
+            llm_proxy::LlmProxyDeviceState,
+            llm_proxy::LlmProxyIntrospectionRequest,
+            llm_proxy::LlmProxyInactiveReason,
+            llm_proxy::LlmProxyIntrospectionResponse,
+            llm_proxy::LlmProxyNameConstraints,
+            llm_proxy::LlmProxyRegistrationRequest,
+            llm_proxy::LlmProxyRegistration,
+            llm_proxy::LlmProxyHeldAccount,
+            llm_proxy::LlmProxyHeldState,
+            // Account limits dashboard (specs/Account-Limits-Dashboard.md) — /api/v1/account-limits/*
+            account_limits::AccountLimitsSort,
+            account_limits::AccountLimitsQuery,
+            account_limits::AccountAvailability,
+            account_limits::AccountLimitWindow,
+            account_limits::AccountCredentialFactor,
+            account_limits::AccountCredentialFacts,
+            account_limits::AccountLimitCollector,
+            account_limits::AccountLimits,
+            account_limits::AccountCredentialSummary,
+            account_limits::AgentCredentialSummary,
+            account_limits::SoftCredentialSummary,
+            account_limits::HardCredentialSummary,
+            account_limits::AccountLimitsList,
+            account_limits::AccountLimitWindowUpdated,
+            account_limits::AccountCredentialsUpdated,
+            account_limits::AccountLimitObservationsBatch,
+            account_limits::AccountLimitObservationUpload,
+            account_limits::AccountLimitObservationsAck,
+            account_limits::AccountLimitsRefreshRequest,
+            account_limits::AccountLimitsRefreshAccepted,
+            account_limits::AccountLimitsRefreshSkipped,
+            account_limits::AccountLimitsRefreshRefused,
+            account_limits::AccountLimitsRefreshStarted,
+            account_limits::AccountLimitsRefreshFinished
         ))
     )]
     struct ApiDoc;

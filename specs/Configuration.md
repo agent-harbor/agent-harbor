@@ -148,6 +148,11 @@ Precedence order for **ordinary preferences** (highest to lowest):
     [Non-overridable pins](#non-overridable-pins-generalized)). Because pins mask
     foundation-upward, an org pin binds the higher DB team scope.
 12. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
+13. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
+    today the default enablement of each built-in Extension
+    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)).
+    Never a file; every configured layer overrides it and may pin over it, and
+    `ah config <key> --explain` reports it as the `built-in` layer.
 
 The database layers are absent in a purely local/OSS run with no server; there,
 the order collapses to the original file/env/CLI chain. When a `remote-server`
@@ -157,7 +162,10 @@ workspace layer of an enrolled workspace — from this machine's database withou
 a server, from a server the invoking user named otherwise, and never from a
 server only the checkout names ([Workspaces → Where enrollment state
 lives](Workspaces.md#where-enrollment-state-lives)); the org, team and repo
-layers are merged by the server's session resolution. See
+layers are merged by the server's session resolution, the repo layer being the
+one of the catalog repository the session's task runs in (the `repos` row whose
+root is the task's `workspace_path`, else whose remote is its repository URL),
+recorded on the session. See
 [Database Configuration Source](#database-configuration-source) for how the
 layers are keyed, stored, and injected.
 
@@ -262,6 +270,17 @@ from the merge operating on whole documents, and it is not going to change
 cheaply — but it makes the diagnostic load-bearing, because the user's own
 belief about their configuration is now wrong in a way nothing about the
 resolved values reveals.
+
+A **retired key** — one renamed without a read alias — also makes its layer
+invalid, with a fault that names the key and its replacement. Without that, the
+old spelling would load cleanly and configure nothing. The retired keys are every
+key under `[extras]`, each now the same path under `[extensions]`: the section's
+`extras.default`, `extras.trust.unsigned` and `extras.trust.require-signature`,
+and the per-Extension `extras.<name>.*` keys (enablement, options, the disabled
+state) ([Extensions](Extensions.md)). So is a layer that writes per-Extension keys
+under a name the `[extensions]` section reserves — a table at
+`extensions.default`, or a key under `extensions.trust` that is not one of the
+trust policy's ([Extensions → Reserved names](Extensions.md#reserved-names)).
 
 Two policies, by **who chose the file**:
 
@@ -760,6 +779,7 @@ Examples:
 - `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — whether the per-user daemon starts when the computer starts. Records the user's **intent**; the platform supervisor's own registration is the source of truth for whether it is in effect, reported by `ah server autostart status`. The mechanism is a per-user LaunchAgent / `systemd --user` unit / logon task and never requires elevation. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Autostart_.
 - `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect `ah enroll install` rows. Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 - `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah enroll --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
+- `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `editor`: string — editor command.
@@ -793,7 +813,13 @@ Examples:
   between them. With the key unset or empty it refuses rather than defaulting to
   an agent, so the choice stays the configuration's. `ah task` reads the same
   key, and differs deliberately: it takes every entry (a fan-out) and falls back
-  to `codex` when there is none.
+  to `codex` when there is none. The TUI Settings dialog writes this array
+  (`[[default-agents]]`). Until FSA2w it wrote a table instead,
+  `[default-agents]` with an `agents = [...]` array, and an empty
+  `[default-agents]` table once the selection was cleared; the loader still
+  reads those two legacy shapes, as that array and as no selection, so files
+  the dialog already wrote keep loading (the dialog replaces the table on its
+  next save). Any other table under `default-agents` is rejected.
 - `experimental-features`: array — experimental features to enable.
 - `tui-font-style`: string — TUI symbol style (values: `"nerdfont"` | `"unicode"` | `"ascii"`). Auto-detected based on terminal capabilities.
 - `tui-font`: string — TUI font name for advanced terminal font customization.
@@ -830,6 +856,12 @@ stream = true                # Enable streaming output
 thinking-level = "instant"   # instant | think | xthink | deep-think
 allow-login = false           # Permit managed login acquisition
 browser-profile = "default"  # Browser profile for auth
+backfill-history = false     # Opt in to background chat history backfill
+backfill-interval-secs = 900 # Seconds between background sweeps
+backfill-batch-limit = 50    # Conversations per background sweep
+backfill-request-spacing-ms = 2000  # Least ms between two backfill requests to a provider
+backfill-full-listing-interval-days = 7  # Days between complete listings of an account
+backfill-unversioned-refresh-days = 30   # Days before a conversation listed without an update time is read again
 ```
 
 - `ask.service-preference`: Ordered list of chat services to try. First with an authenticated profile is used.
@@ -844,6 +876,43 @@ browser-profile = "default"  # Browser profile for auth
   survey, and best-effort session-import flow, but interactive login still
   fails closed until M9 lands (default: false).
 - `ask.browser-profile`: Browser profile name for authentication.
+- `ask.backfill-history`, `ask.backfill-interval-secs`, `ask.backfill-batch-limit`:
+  background chat history backfill, off by default
+  ([Encrypted-Chat-History-Database.md §6.1](Encrypted-Chat-History-Database.md#61-configuration-ask-in-configtoml)).
+- `ask.backfill-request-spacing-ms`: least time in milliseconds between the
+  starts of two requests a chat history backfill (`ah chat-history backfill`)
+  sends to a provider; `--request-spacing-ms` overrides it. `0` turns the
+  spacing off; values above 600000 are rejected. Default: 2000
+  ([Encrypted-Chat-History-Database.md §6.6](Encrypted-Chat-History-Database.md#66-paced-resumable-reads-and-reported-fallbacks)).
+- `ask.backfill-full-listing-interval-days`: days after which a backfill lists
+  an account context to the end again instead of stopping early at its
+  watermark, so deletions are seen and a missed change is caught up;
+  `ah chat-history backfill --full-listing` forces one. Default: 7
+  ([Chat-History-Sync-State.md §5.2](Chat-History-Sync-State.md#52-the-early-stop-and-the-watermark)).
+- `ask.backfill-unversioned-refresh-days`: days after which a conversation
+  the provider lists without an update time (Gemini without `MaZiqc`) is
+  read again; its stored body is replaced only if its content changed.
+  Default: 30
+  ([Chat-History-Sync-State.md §5.6.1](Chat-History-Sync-State.md#561-conversations-without-an-update-time)).
+
+### `[history]` Section
+
+Where the encrypted chat and session history keeps its master key
+([Encrypted-Chat-History-Database.md § Key storage](Encrypted-Chat-History-Database.md#key-storage)).
+
+```toml
+[history]
+key-storage = "os-store"   # default; or "file"
+```
+
+- `"os-store"`: the OS credential store only (macOS login Keychain, Windows
+  Credential Manager, Linux Secret Service). A Linux host with no Secret
+  Service falls back to a `0600` key file, with a warning.
+- `"file"`: Linux keeps the key in a `0600` key file (the OS store is still
+  consulted first). macOS and Windows ignore the value with a warning.
+
+Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
+startup and the `ah chat-history` commands on each run.
 
 ### `[milestones]` Section
 
@@ -959,6 +1028,13 @@ project = "storefront"
 window  = "90d"
 ```
 
+The per-Extension tables share `[extensions]` with the section's own keys
+(`default`, `trust`), which are therefore
+[reserved names](Extensions.md#reserved-names) no Extension may take. The
+per-Extension keys were `extras.<name>.*` until Enabled-Practices EP1; that
+spelling is retired (see [A layer that does not load](#a-layer-that-does-not-load)),
+and stored database fragments are migrated.
+
 - `extensions.<name>.enabled` (`true` | `false`): enablement of one Extension. An Extension
   bundles skill files, MCP servers, plugins, the credentials those pieces require,
   and workspace UI surfaces (`[[ui_plugins]]`), translated to each agent's native
@@ -1051,12 +1127,20 @@ auto-answer = ["questions", "permissions"]   # set of categories AH may answer a
     approvals).
   - `feedback` — async feedback requests.
   - `product-decisions` — the Manager decides an open product question itself.
-  - `all` — shorthand for the full set; `none` — shorthand for the empty set.
+  - `safety-prompts` — a third-party agent's **own** confirmation for a destructive command
+    (today Claude Code's critical-path `rm` prompt). Because that prompt exists for commands
+    that can wipe a disk, this category is **not** part of `all`: it must be named explicitly,
+    and acceptance is additionally gated on the session being veto-live and sandboxed — see
+    [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md#auto-accepting-safety-prompts).
+  - `all` — shorthand for every category above **except** `safety-prompts`; `none` — shorthand
+    for the empty set.
 
   The resolved set is compiled into a `ConsentBoundary` (`questions`/`permissions` →
   `allow_answer_blocking`; `feedback` → `allow_async_feedback`; `product-decisions` →
   `allow_product_decision`; `allow_continue` is always `true`) and fed into
-  `DecisionFramework::decide`.
+  `DecisionFramework::decide`. `safety-prompts` has no boundary flag — it does not describe one
+  of the Manager's four actions — and is read on its own with
+  `ah_domain_types::safety_prompts_enabled`.
 
 Flag / ENV / REST mapping:
 
@@ -1356,6 +1440,11 @@ allowed-accounts  = ["personal"]
 # reset time is more than N minutes away, switch to an alternate account allowed by
 # the session's governed repository set.
 wait-out-session-limit-up-to = "15m"
+
+[credentials.selection]
+# Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
+# The remote LLM proxy host applies it across every device's capture sessions.
+max-concurrent-per-account = 2
 ```
 
 - **Types.** `ah_config_types::repo::RepoLlmPolicyConfig` (`[repo.llm-policy]`, also the
@@ -1369,11 +1458,20 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   `manager_agent` field of `config_core::SchemaRoot`; the rest of `[manager_agent]` stays
   untyped for the Manager loop driver); `CredentialSwitchingConfig` /
   `WaitOutThreshold` (`[credentials.switching]`, carried by
-  `CredentialsConfig::switching`). `[repo.llm-policy]` is in the checked-in
+  `CredentialsConfig::switching`); `CredentialSelectionConfig`
+  (`[credentials.selection]`, carried by `CredentialsConfig::selection`).
+  `[repo.llm-policy]` is in the checked-in
   `specs/config.schema.expected.json`. Every table rejects unknown keys. Provider,
   account, classification and tag values are plain strings rather than closed enums:
   an unknown spelling matches nothing and so narrows to nothing, whereas a closed enum
   would make the whole layer fail to load and contribute no narrowing at all.
+- **`max-concurrent-per-account`** (`[credentials.selection]`, a positive integer,
+  default 2) is the hard per-account cap of `SelectionStrategy::Auto`
+  (`PolicyWeights::max_concurrent_per_account`). The remote LLM proxy reads it from
+  the configuration file given to `serve-remote --credentials-config`, together with
+  that file's `[credentials.switching]` threshold, and applies both to every device's
+  capture sessions
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
 - **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
   of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
   values and malformed strings are schema/deserialization errors. Its default is
@@ -1440,6 +1538,56 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   repository, its constraints and their origins. Its layer inputs are read from a resolved
   configuration by `ah_credentials::routing::{repo_policy_layers_from_resolved,
 routing_layers_from_resolved}`.
+
+### `[credentials.account-limits]` Section
+
+The account limits dashboard's refresh scheduler
+([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § "Refresh
+scheduler"). It runs only in a **device daemon** (a workstation or an executor),
+never in `ah server start`, and it is **off by default**: with
+`refresh-enabled = false` the daemon makes no unattended provider call. The
+passive collectors (limit headers and usage bodies recorded by the LLM API proxy)
+do not depend on it.
+
+```toml
+[credentials.account-limits]
+refresh-enabled = false        # unattended refresh by this device's daemon
+base-interval = "30m"          # the adaptive interval starts here
+min-interval = "2m"            # and is clamped to [min-interval, max-interval]
+max-interval = "4h"
+collectors = ["provider_api", "browser_page"]   # collector classes this device may run
+browser-enabled = false        # the browser collector also needs this
+sync-server = ""               # a [servers.<name>] to sync with (empty = none)
+```
+
+- **Re-read on every tick.** The daemon reads this table at the start of every
+  scheduler tick (every 30 seconds), so
+  `ah config --user credentials.account-limits.refresh-enabled true` takes effect
+  without a restart, and setting it back to `false` stops unattended calls on the
+  next tick.
+- **Aliases.** `credentials.usage-refresh.enabled` is read as
+  `refresh-enabled`, and `credentials.usage-refresh.interval-seconds` as
+  `base-interval`, when the `account-limits` key is absent.
+- **Value forms.** The flags accept `true`/`false` or the strings `"true"`/`"false"`
+  (`ah config <key> <value>` writes strings). The intervals accept the
+  configuration duration syntax (`45s`, `30m`, `2h`, `1d`, or a bare number of
+  seconds) as a string or an integer. An interval shorter than one minute, a
+  malformed interval, or `min-interval` above `max-interval` makes the table
+  invalid: the scheduler logs the key and makes no call that tick.
+- **What the interval is.** For each account: the base interval; at most 10
+  minutes while any window is at least 75 % used, 5 minutes at 90 % or
+  `warning`; at least 2 hours for an account with no session in 24 hours and
+  every window below 50 %; clamped to the bounds; then ±20 % jitter. A window
+  resetting within the interval is collected 30 seconds after its reset.
+  Throttling (`Retry-After`, or 5-minute exponential backoff capped at 6 hours),
+  the per-host cap (one call in flight, at most 6 a minute), the signed-out stop
+  and the 6-hour drift backoff are not configurable.
+- **Manual refresh** (milestone AL11) works with `refresh-enabled = false`; it
+  is still subject to backoff, the signed-out stop and the per-host cap.
+- **Types.** `ah_config_types::account_limits::{AccountLimitsConfig,
+UsageRefreshAliasConfig}` (carried by `credential_storage::CredentialsConfig`),
+  resolved by `AccountLimitsSettings::resolve`; the scheduler reads them through
+  `ah_rest_server::account_limits::settings`.
 
 ### `[starting-point]` Section
 
@@ -1666,6 +1814,80 @@ bridge is the process that runs and it has no system-prompt flag of its own.
 `rendezvous.url` (string) — base URL of the AH rendezvous directory server
 (`RendezvousConfig`, `crates/ah-config-types/src/rendezvous.rs`).
 
+### `[llm-proxy]` Section
+
+The remote LLM API proxy agent launches route through
+([Remote-LLM-Proxy-Launch.md § "Client side"](Remote-LLM-Proxy-Launch.md#client-side);
+`LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
+Any configuration layer may set it.
+
+| Key                          | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
+| ---------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `llm-proxy.url`              | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
+| `llm-proxy.server`           | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
+| `llm-proxy.ca-sha256`        | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
+| `llm-proxy.allow-plain-http` | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
+| `llm-proxy.direct-agents`    | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
+| `llm-proxy.unserved-agents`  | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
+
+```toml
+[llm-proxy]
+url = "https://proxy.example.com:18443"
+server = "home"
+# ca-sha256 = "…"
+# direct-agents = ["cursor-cli"]
+# unserved-agents = "direct"
+```
+
+- Remote mode is active when `llm-proxy.url` is set, or when `--llm-api-proxy-url` is given
+  while the section sets `llm-proxy.url`, `llm-proxy.server` or `llm-proxy.ca-sha256`. The
+  flag's URL then overrides `llm-proxy.url`, and must itself be an `https://` origin (anything
+  else fails the launch); the server and the pin always come from this section. A bare
+  `--llm-api-proxy-url`, with none of these keys configured, keeps its `/prepare-session`
+  managed-proxy behaviour. The section has no command-line flags of its own.
+- Before a remote-mode launch, the device reads the fingerprint report from the server
+  over its authenticated session, fetches the CA certificate from the proxy
+  (`/.well-known/agent-harbor/proxy-ca.pem`, never with a token), and requires the served
+  certificate's fingerprint to equal the report and the CA to be name-constrained. A
+  configured pin that disagrees with the report fails the launch, as does every other
+  mismatch, an unreachable proxy or server, or a refused token. There is no fallback to
+  direct provider access.
+- The verified certificate and the device proxy token are cached under
+  `$XDG_STATE_HOME/agent-harbor/llm-proxy/` (default `~/.local/state/agent-harbor/llm-proxy/`),
+  one owner-only (`0700`) directory per vouching server: `proxy-ca.pem` is fetched again when
+  the report's fingerprint changes, and `device-token.json` (mode `0600`) is the device token
+  store: `ah servers proxy register` writes it, and a launch that finds it empty registers the
+  device itself. It is reused until it expires (then renewed); a token the proxy refuses fails
+  the launch and is not replaced until `ah servers proxy register` runs again
+  ([Remote-LLM-Proxy-Trust.md § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication)).
+- `llm-proxy.allow-plain-http` is read by `ah servers proxy register`, `ah servers proxy
+service-token mint` and launches, whether or not remote mode is on; setting only this key
+  does not turn remote mode on.
+- `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
+  (decision Q31,
+  [Remote-LLM-Proxy-Launch.md § Which agents remote mode applies to](Remote-LLM-Proxy-Launch.md#which-agents-remote-mode-applies-to-decision-q31)).
+  Neither turns remote mode on. A direct launch they select is the launch `ah` makes without
+  `llm-proxy.url`: the device's own login and the local capture proxy. Every other refusal
+  (token, CA, reachability, an account the proxy has but cannot present, an `--account` it
+  lacks) still fails the launch. The server has its own key of the same name
+  ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)).
+
+### `[llm-proxy]` Section (server)
+
+The REST server's side of the remote LLM proxy rules ([Remote-LLM-Proxy-Trust.md § Device
+authentication](Remote-LLM-Proxy-Trust.md#device-authentication)). The server reads the section
+from its own TOML file (`ah-rest-server --config`; `TomlLlmProxyConfig`,
+`crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`).
+
+| Key                          | Type    | Purpose                                                                                                                                                                                                          | Default |
+| ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `llm-proxy.allow-plain-http` | boolean | Issue device and service proxy tokens to requests that reached the server over plain HTTP from another host (otherwise `403 llm_proxy_plain_http_refused`). Only for a network that protects the traffic itself. | `false` |
+
+```toml
+[llm-proxy]
+allow-plain-http = true   # the hub is reached over an encrypted overlay only
+```
+
 ### `[experimental]` Section
 
 `experimental.plugins` (boolean, off) — master gate for the Plugin Framework
@@ -1748,6 +1970,25 @@ address-template = "{slug}.{purpose}@ah.example.com"
 [inbound-email.imap]
 host = "imap.gmail.com"
 username = "catchall@mailhost.example.com"
+```
+
+Two keys govern the login mailboxes users set up through `/api/v1/login-mailboxes`
+([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
+The server validates them at startup and refuses to start on a malformed entry.
+
+| Key                                          | Type            | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Default |
+| -------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `inbound-email.max-login-mailboxes-per-user` | integer         | How many login mailboxes one user may set up; bounds `inbound_login_addresses`, which has no expiry of its own. 1 to 1000.                                                                                                                                                                                                                                                                                                                                                                              | 50      |
+| `inbound-email.login-sender-profiles`        | array of tables | Deployment-defined sender profiles a pending login may name, added to the built-in `claude`, `openai`, `cursor`, `google-forwarding-confirmation`, `yahoo-forwarding-confirmation` and `proton-forwarding-confirmation` (which cannot be redefined). Each entry (`deny_unknown_fields`) has `name` (lowercase `[a-z0-9]` joined by single `-`, at most 64), `sender-domains` (1 to 16 authenticated DKIM signing domains, matched exactly) and an optional `subject-contains` (at most 200 characters). | none    |
+
+```toml
+[inbound-email]
+mail-domain = "mail.agent-harbor.com"
+max-login-mailboxes-per-user = 50
+
+[[inbound-email.login-sender-profiles]]
+name = "acceptance"
+sender-domains = ["agent-harbor.com"]
 ```
 
 The adapter keys that sign requests to the API, the key that encrypts login mail
@@ -2288,9 +2529,35 @@ deliberate: the value it guards can come from a repository-scoped
 `.agents/config.toml`, and a refusal that the same untrusted layer could turn
 off would not be a refusal. It is enforced in four places, so no single caller
 can skip it — the identity resolver, the `run-as-user` wrapper, the
-`drop-privs-exec` wrapper, and the privilege-drop target used by the daemon's
-ancillary `git` invocations, which narrows to the built-in `agent` account
-rather than honouring a denied name.
+`drop-privs-exec` wrapper, and the Unix session-account decision, which the
+daemon's ancillary `git` invocations and session-file reads share with the
+agent: they are refused with it rather than run as anyone else.
+
+**An account equivalent to the executor daemon is refused too.** On an
+executor, the session account — a configured `agent-session-user`, the built-in
+`agent` account or one the lower sources name — must not be the account the
+executor daemon itself runs as (`ah-enroll`, or the account a user-mode daemon
+runs as: on Unix the privilege drop would see "already running as the target"
+and drop nothing), nor an account that can read the daemon's identity key or
+bootstrap handoff or its enrollment registry, or connect to its control
+socket. An agent running as such an account could read the executor's SVID
+private key by absolute path from any workspace
+([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
+The deny-list cannot know these accounts by name, so the operating system is
+asked: on Unix by uid (the daemon's, uid 0) and by the account's uid and groups
+against the owner, group and mode of each of those files and of every directory
+on the way to it (POSIX ACLs are not consulted); on Windows by SID (the daemon
+process's own account) and by opening each file while impersonating the
+account's logon token. A named administrator is therefore refused only when its
+logon token can actually read the daemon's identity (an unfiltered token); a
+UAC-filtered one passes, as above. The refusal is checked before an agent or a
+hosted workspace operation runs, answers `session_identity_refused` (terminal:
+a redelivery is refused the same way), and, like the deny-list, has no
+configuration switch. It asks what the account can read, not what it can become:
+the executor images give the `agent` account passwordless `sudo`, so on them
+the key is not yet out of an agent's reach; the key moves out of root's reach
+in a later batch
+([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
 
 The deny-list bounds the damage; it does not replace the pin. A repo-scoped
 value naming another _ordinary_ account on the host is still a redirection, and
@@ -2303,11 +2570,20 @@ value naming another _ordinary_ account on the host is still a redirection, and
   `%USERPROFILE%` / `%APPDATA%` resolve to the user's home rather than
   `C:\Windows\System32\config\systemprofile`), and creates the agent with
   `CreateProcessAsUserW`.
-- **Unix** — the resolved identity replaces the hard-coded `agent` account the
-  existing `ah server drop-privs-exec` wrapper drops to. With the key unset the
-  Unix path is unchanged.
-
-<a id="branch-ensure-privileged-session-prerequisites"></a>
+- **Unix** — `ah server drop-privs-exec` switches to the session account. With
+  the key unset, source 1 names the built-in `agent` account when the host has
+  one (the executor images and the NixOS module provision it). A daemon running
+  as root or `ah-enroll` on a host without it goes on to sources 2 and 3 —
+  never to its own account: when they name nothing it may run as, the session
+  is refused with `session_identity_refused` and a diagnostic naming both
+  remedies (set the key, or create the account)
+  ([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
+  The daemon is a service when it runs as uid 0, as `ah-enroll`, or as the
+  account its unit declares in `AH_ENROLLMENT_SERVICE_USER` (the NixOS module's
+  `user`). Any other daemon is a user's own: it runs its sessions as its user,
+  and it refuses a configured account, which it cannot switch to: the session
+  fails with `session_identity_refused` (since Batch E2; before, such a daemon
+  ignored the key and ran the session as its user).
 
 ### `[branch]` Section
 
@@ -2320,6 +2596,10 @@ create` — see [CLI](CLI.md#ah-branch)):
 pre-create  = "..."    # runs on the HOST, in the source workspace, BEFORE the branch is allocated
 post-create = "..."    # runs INSIDE the new branch (cwd = exec_path), AFTER allocation
 ```
+
+The same section also holds the reconciled, approval-gated
+[`[[branch.ensure-privileged-session-prerequisites]]`](#branch-ensure-privileged-session-prerequisites)
+entries, described after the creation hooks.
 
 - `branch.pre-create`: a command run on the host, with the current directory set
   to the source repository/workspace, **before** the branch resource is
@@ -2376,6 +2656,89 @@ floor](#security-critical-keys-and-the-monotonic-policy-floor)):
 - `ah config --explain-security` reports the effective `branch.pre-create` /
   `branch.post-create` values, their introducing scope, and whether consent was
   granted.
+
+<a id="branch-ensure-privileged-session-prerequisites"></a>
+
+#### `[[branch.ensure-privileged-session-prerequisites]]`
+
+Privileged, idempotent bring-up steps that must be **ready** before AH launches
+or resumes any agent session for the project — for example a host service that
+the branch provider itself depends on. Unlike `pre-create` / `post-create`,
+these entries are not one-shot creation hooks: they are reconciled before every
+new or recovered session execution and after every host/VM/container generation
+change. The lifecycle, approval, privilege-drop, and crash-recovery contract is
+[Privileged Session Prerequisites](Privileged-Session-Prerequisites.md)
+(BP-1..BP-8); this section defines only the configuration shape.
+
+```toml
+[[branch.ensure-privileged-session-prerequisites]]
+id = "ah-fs-snapshots-daemon"                        # required, stable
+target = "host"                                      # "host" | "execution-environment"
+command = "just clean-restart-ah-fs-snapshots-daemon" # required; string or argv
+readiness = "just check-ah-fs-snapshots-daemon"       # required; string or argv
+approval-inputs = ["Justfile", "scripts/start-ah-fs-snapshots-daemon.sh"]
+working-directory = "workspace"
+# privilege-profile = "ah-fs-snapshots"   # name of a host-enrolled profile
+timeout = "15m"
+readiness-timeout = "60s"
+depends-on = []
+environment-keys = ["NIX_PATH"]
+```
+
+| Key                 | Type                                     | Default                   | Meaning                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------- | ---------------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                | string, **required**                     | —                         | Stable identifier, unique within the effective configuration (`[A-Za-z0-9._-]+`). It keys approval records, durable preparation state, `depends-on`, and `--approve <id>`. Renaming an entry is a new entry that needs a new approval.                                                                                                                                            |
+| `target`            | `"host"` \| `"execution-environment"`    | `"execution-environment"` | Where the entry runs and when (BP-1). `host` runs on the machine that owns the branch provider, before the branch is attached or restored. `execution-environment` runs inside the VM/devcontainer (or on the host for plain local execution) after the branch workspace exists and before the agent starts.                                                                      |
+| `command`           | string \| array of strings, **required** | —                         | The idempotent bring-up. Same shape as `pre-create`: a string is run by the configured command interpreter, an array is run as argv with no shell. AH treats it as opaque (BP-6): it records, displays, approves, and replays these exact bytes and never rewrites or interprets them.                                                                                            |
+| `readiness`         | string \| array of strings, **required** | —                         | Probe run first and again after `command` (BP-2). Exit status 0 means ready. An entry without a readiness probe is a configuration error, never "always ready".                                                                                                                                                                                                                   |
+| `approval-inputs`   | array of paths                           | `[]`                      | Workspace-relative files whose **content digests** join the approval digest (BP-5), typically the runner definition and scripts an indirect command reaches. A convenience for invalidating consent, not a claim that AH found the command's closure; entries with mutable indirection and no inputs get a limited-integrity warning. Paths must not be absolute or contain `..`. |
+| `working-directory` | string                                   | `"workspace"`             | `"workspace"`: the checkout whose configuration declared the entry (for `host`, the source workspace on the host; for `execution-environment`, the branch's `exec_path` inside the environment). Any other value is a relative path resolved under that directory, with the same restrictions as `approval-inputs`.                                                               |
+| `privilege-profile` | string                                   | unset                     | Name of a privilege profile enrolled in **trusted host/executor policy** (bootstrap mechanism, drop-to identity, retained capabilities). The entry can only reference a profile, never define one; unset selects the host's default profile for the target, and with none enrolled preparation blocks with `privilege_required` (BP-6).                                           |
+| `timeout`           | duration string                          | `"15m"`                   | Upper bound for one `command` attempt. Expiry fails the attempt as non-terminal (BP-3) and is retried after backoff.                                                                                                                                                                                                                                                              |
+| `readiness-timeout` | duration string                          | `"60s"`                   | Upper bound for one `readiness` run; expiry counts as not ready.                                                                                                                                                                                                                                                                                                                  |
+| `depends-on`        | array of entry ids                       | `[]`                      | Entries that must be ready before this one is prepared. Unknown ids and cycles are configuration errors; an `execution-environment` entry may depend on a `host` entry, but not the reverse.                                                                                                                                                                                      |
+| `environment-keys`  | array of strings                         | `[]`                      | **Names** of variables passed from the invoking environment into the otherwise sanitized environment of `command` and `readiness`. Names must match `[A-Za-z_][A-Za-z0-9_]*`; only the names (never values) are recorded and included in the approval digest.                                                                                                                     |
+
+Merge semantics: entries from all layers are collected and keyed by `id`. A
+higher-precedence layer that defines the same `id` replaces the whole entry —
+fields are never merged across layers, because approval binds the complete
+resolved entry. The layer that supplied the winning definition is the entry's
+**introducing scope**. Entries have no flag or ENV mapping; they come only from
+configuration layers.
+
+**Security — trust-tiered, approval always required.** Like `pre-create` /
+`post-create`, entries are **security-critical** and execute arbitrary code,
+here with bootstrap privilege. They differ from the creation hooks in one way:
+**no** scope runs an entry without approval. The first use of every effective
+entry — and every change to its resolved digest (command, readiness, target,
+working directory, privilege profile, timeouts, dependencies, environment key
+names, introducing scope, or an `approval-inputs` file) — requires the
+interactive approval of BP-4/BP-5, stored outside the repository. The only
+exception is the administrator-enrolled disposable-CI policy of BP-5b.
+Repository scopes cannot select a privilege profile that host policy does not
+allow them, and under a **third-party BYOS grant** repo-provided entries are
+refused unless the grant's policy floor permits them. `ah config
+--explain-security` reports each effective entry, its introducing scope, and its
+approval status.
+
+Example — Agent Harbor's own checkout declares its per-worktree snapshot daemon
+(see [BP-6](Privileged-Session-Prerequisites.md#bp-6-bootstrap-privileged-then-drop-immediately)):
+
+```toml
+[[branch.ensure-privileged-session-prerequisites]]
+id = "ah-fs-snapshots-daemon"
+target = "host"
+command = "just clean-restart-ah-fs-snapshots-daemon"
+readiness = "just check-ah-fs-snapshots-daemon"
+approval-inputs = [
+  "Justfile",
+  "scripts/start-ah-fs-snapshots-daemon.sh",
+  "scripts/stop-ah-fs-snapshots-daemon.sh",
+  "scripts/check-ah-fs-snapshots-daemon.sh",
+  "scripts/create-test-filesystems.sh",
+  "scripts/cleanup-test-filesystems.sh",
+]
+```
 
 ### Sandbox Configuration
 
@@ -2825,10 +3188,13 @@ repository-class = "product"
 publish-landing-branch-on-start = true
 ```
 
-☐ Add exclusive-slot, `depends_on` and `conflicts` checks to Extension enablement
-resolution, reported as configuration errors before launch and explained with
-the origins of every enablement key involved. Built-in Extensions contribute
-their default enablement as the lowest-precedence value of their `enabled` key.
+✓ Exclusive-slot, slot-contract, `depends_on` and `conflicts` checks are the final
+step of Extension enablement resolution, reported as configuration errors before
+launch and explained with the origins of every enablement key involved. Built-in
+Extensions contribute their default enablement as the lowest-precedence value of
+their `enabled` key, the [built-in defaults](#configuration-layers-and-precedence)
+layer. A session's resolution selects its repository's DB repo layer
+(Enabled-Practices EP1).
 
 ☐ Add the mandatory **base-prompt** layer as two keys of their own,
 `prompts.base-lite-prompt` (default `ah-lib://AH-lite-system-prompt.md`) and
@@ -2927,6 +3293,12 @@ configuration (including provider/profile choices), then this policy. Native
 choices must not be displaced by a policy `--model` argument. The `default`
 sentinel requests that precedence chain. Custom ACP commands whose
 provider is unknown retain their own policy unless an explicit model is supplied.
+A policy model is also withheld when the agent has no credential for the
+provider it names: OpenCode, which serves many providers, gets the policy
+`provider/model` only when that provider has a credential OpenCode reads (its
+own `auth.json`, or the provider's key variable such as `OPENAI_API_KEY` in the
+launch environment). Otherwise OpenCode chooses its own default, since a model
+of a provider it cannot reach fails the launch.
 Proxy model mappings only route: they name the provider for a model pattern and
 no target model, so every request reaches the provider with the model it asked
 for — a family alias (`opus`, `sonnet`), a pinned dated ID

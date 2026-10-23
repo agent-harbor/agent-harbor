@@ -156,10 +156,10 @@ path unavailable (the default, unchanged behavior).
 
 Configuration keys (under the `[manager]` section):
 
-- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`.
+- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
   - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
-  - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`.
-  - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy")
+  - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`. Since `all` excludes `safety-prompts`, no default turns that category on.
+  - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy"), Agent-Safety-Prompts.md ("Auto-accepting safety prompts")
 
 Precedence: CLI flag > `AH_AUTO_ANSWER` env > config file (repo-user/repo/user/system).
 Declared as `Option<Vec<…>>` in clap (no `default_value`); the engine-derived default is
@@ -286,6 +286,77 @@ Configuration keys:
 
 Additional configuration structures for multi-environment setups:
 
+### 6a. Remote LLM Proxy Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`LlmProxyConfig`, `select_llm_proxy_mode`);
+consumed by `ah-cli` (`llm_proxy_client::RemoteProxyClient`)
+
+Configuration keys:
+
+- `llm-proxy.url` (string: `https://host[:port]`) - The remote LLM proxy's origin;
+  setting it turns remote mode on for agent launches. `--llm-api-proxy-url` overrides it, and
+  selects remote mode also when only `server` or `ca-sha256` is configured; with none of the
+  section's keys set, a bare `--llm-api-proxy-url` keeps its `/prepare-session` behaviour
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Launch.md §"Client side"
+- `llm-proxy.server` (string: catalog name or URL) - The Agent Harbor server that issues the
+  device proxy token and reports the proxy's CA fingerprint (default: the server `ah login`
+  resolves)
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Launch.md §"Client side"
+- `llm-proxy.ca-sha256` (string: 64 hex digits) - Optional pin of the proxy CA's SHA-256
+  fingerprint; must agree with the server's report
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Trust.md
+    §"Certificate distribution"
+- `llm-proxy.allow-plain-http` (boolean, default `false`) - Allow requesting a device or service
+  proxy token from a non-loopback `http://` server URL (the issue response carries the token);
+  setting only this key does not turn remote mode on
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Trust.md
+    §"Device authentication" (decision Q29)
+- `llm-proxy.direct-agents` (array of agent names, default `[]`) - Agents that launch directly
+  with the device's own login even in remote mode, announced on stderr
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Launch.md
+    §"Which agents remote mode applies to" (decision Q31)
+- `llm-proxy.unserved-agents` (string: `fail` | `direct`, default `fail`) - Whether a launch the
+  proxy answers with `remote_proxy_no_account` (no account of the agent on the proxy host, no
+  `--account`) falls back to a direct launch, announced on stderr
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Launch.md
+    §"Which agents remote mode applies to" (decision Q31)
+
+**Subsystem Config Type**: `LlmProxyConfig`
+
+### 6b. Account Limits Refresh Scheduler (ah-config-types, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`AccountLimitsConfig`, `UsageRefreshAliasConfig`,
+`AccountLimitsSettings`); consumed by `ah-rest-server`
+(`account_limits::scheduler::AccountLimitsScheduler`) in the device daemon that `ah-cli`'s
+daemon runtime starts
+
+Configuration keys (re-read on every scheduler tick):
+
+- `credentials.account-limits.refresh-enabled` (boolean or `"true"`/`"false"`, default
+  `false`) - Unattended refresh by this device's daemon; never runs in `ah server start`
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.base-interval` (duration, default `"30m"`) - The adaptive
+  interval's starting point
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+- `credentials.account-limits.min-interval` / `max-interval` (duration, defaults `"2m"` /
+  `"4h"`; at least 1 minute) - The interval's clamp
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+- `credentials.account-limits.collectors` (array of `"provider_api"` | `"browser_page"`,
+  default both) - Collector classes this device may run, cheapest first
+  - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.browser-enabled` (boolean, default `false`) - The browser
+  collector may run
+  - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
+  this device syncs observations with (milestone AL16)
+  - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"
+- `credentials.usage-refresh.enabled` / `interval-seconds` - Aliases of `refresh-enabled` and
+  `base-interval`, also read by `ah credentials refresh-usage`
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+
+**Subsystem Config Type**: `AccountLimitsConfig`
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays
@@ -311,6 +382,14 @@ Configuration keys:
     §"What it is fed"
 
 **Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
+
+- `llm-proxy.allow-plain-http` (boolean, default `false`) - Issue device and service proxy
+  tokens to requests that reached the server over plain HTTP from another host (otherwise
+  `403 llm_proxy_plain_http_refused`)
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy-Trust.md
+    §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
+
+**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
 
 ## Implementation Notes
 

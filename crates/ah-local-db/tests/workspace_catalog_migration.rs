@@ -388,26 +388,20 @@ async fn test_workspace_config_keys_migration_rekeys_a_populated_database() {
     };
     for statement in [
         // Moves to alpha's identity.
-        fragment(TENANT_ZERO, "workspace", "11", "extras", r#"{"a":1}"#),
-        // Beta already has `extras` under its identity: left, a conflict.
-        fragment(TENANT_ZERO, "workspace", "12", "extras", r#"{"legacy":1}"#),
-        fragment(
-            TENANT_ZERO,
-            "workspace",
-            &beta,
-            "extras",
-            r#"{"current":1}"#,
-        ),
+        fragment(TENANT_ZERO, "workspace", "11", "probe", r#"{"a":1}"#),
+        // Beta already has `probe` under its identity: left, a conflict.
+        fragment(TENANT_ZERO, "workspace", "12", "probe", r#"{"legacy":1}"#),
+        fragment(TENANT_ZERO, "workspace", &beta, "probe", r#"{"current":1}"#),
         // Beta's other fragment moves.
         fragment(TENANT_ZERO, "workspace", "12", "other", r#"{"b":1}"#),
         // Gamma belongs to another organization: left.
-        fragment(TENANT_ZERO, "workspace", "13", "extras", r#"{"c":1}"#),
+        fragment(TENANT_ZERO, "workspace", "13", "probe", r#"{"c":1}"#),
         // No workspace has id 999: left.
-        fragment(TENANT_ZERO, "workspace", "999", "extras", r#"{"d":1}"#),
+        fragment(TENANT_ZERO, "workspace", "999", "probe", r#"{"d":1}"#),
         // Not the canonical spelling of 11: left.
         fragment(TENANT_ZERO, "workspace", "011", "spelled", r#"{"e":1}"#),
         // A numeric key of another scope: left.
-        fragment(TENANT_ZERO, "team", "11", "extras", r#"{"f":1}"#),
+        fragment(TENANT_ZERO, "team", "11", "probe", r#"{"f":1}"#),
         // Virtual files follow the same rule.
         file(TENANT_ZERO, "11", "prompts/review.md", "moves"),
         file(TENANT_ZERO, "12", "prompts/review.md", "legacy"),
@@ -447,7 +441,7 @@ async fn test_workspace_config_keys_migration_rekeys_a_populated_database() {
         .map(|row| {
             let fields: Vec<&str> = row.split('|').collect();
             let rekey = match (fields[0], fields[2], fields[3], fields[4]) {
-                ("fragment", "workspace", "11", "extras") => Some(&alpha),
+                ("fragment", "workspace", "11", "probe") => Some(&alpha),
                 ("fragment", "workspace", "12", "other") => Some(&beta),
                 ("file", "workspace", "11", "prompts/review.md") => Some(&alpha),
                 _ => None,

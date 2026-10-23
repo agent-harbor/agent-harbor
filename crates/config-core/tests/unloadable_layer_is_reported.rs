@@ -147,6 +147,153 @@ fn an_unloadable_discovered_layer_is_recorded_with_its_failing_key_or_line() {
     );
 }
 
+/// A key the Extensions rebrand retired without an alias makes its layer
+/// invalid, naming the key and its replacement, instead of loading cleanly and
+/// configuring nothing.
+///
+/// Regression for Extensions M2: `[extras]` stopped being read as the
+/// `[extensions]` section, and the root schema leaves unknown tables open, so a
+/// user's `[extras.trust] unsigned = "refuse"` loaded with no diagnostic and
+/// silently stopped refusing unsigned installs. Since Enabled-Practices EP1 the
+/// per-Extension `extras.<name>.*` keys are retired the same way (they are now
+/// `extensions.<name>.*`), so a legacy `[extras.figma] disabled = true` is
+/// reported rather than silently re-enabling the Extension.
+///
+/// @tag config-core
+/// @tag unit
+#[test]
+fn a_retired_extras_key_is_reported_with_its_replacement() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    for (contents, key, replacement) in [
+        (
+            "[extras.trust]\nunsigned = \"refuse\"\n",
+            "extras.trust.unsigned",
+            "extensions.trust.unsigned",
+        ),
+        (
+            "[extras.trust]\nrequire-signature = true\n",
+            "extras.trust.require-signature",
+            "extensions.trust.require-signature",
+        ),
+        (
+            "[extras]\ndefault = [\"figma-wireframing\"]\n",
+            "extras.default",
+            "extensions.default",
+        ),
+        (
+            "[extras.figma]\ndisabled = true\n",
+            "extras.figma.disabled",
+            "extensions.figma.disabled",
+        ),
+        (
+            "[extras.repo-stats.options]\nwindow = \"90d\"\n",
+            "extras.repo-stats.options.window",
+            "extensions.repo-stats.options.window",
+        ),
+        (
+            "[extras.default]\nenabled = true\n",
+            "extras.default.enabled",
+            "extensions.default.enabled",
+        ),
+    ] {
+        let path = write(tmp.path(), &format!("editor = \"vim\"\n{contents}"));
+
+        // Discovered layer: skipped, and recorded with the key and replacement.
+        let resolved = load_all(&user_scope_only(&path), None).expect("lenient policy resolves");
+        assert_eq!(
+            resolved.json.get("editor"),
+            None,
+            "{key}: the layer must not load"
+        );
+        let error = resolved.layer_errors.first().expect("the retired key is recorded");
+        assert_eq!(error.kind, LayerLoadErrorKind::Invalid);
+        assert!(
+            error.faults.iter().any(|fault| matches!(
+                fault,
+                LayerFault::Key { key: k, problem } if k == key && problem.contains(replacement)
+            )),
+            "{key}: the fault must name the key and {replacement}, got {:?}",
+            error.faults
+        );
+
+        // Strict policy: refused, with the same names.
+        let refusal = load_all_with_policy(
+            &user_scope_only(&path),
+            None,
+            &[],
+            FileLayerPolicy::RejectInvalid,
+        )
+        .expect_err("the strict policy refuses a retired key");
+        let rendered = format!("{refusal:#}");
+        assert!(
+            rendered.contains(key) && rendered.contains(replacement),
+            "{key}: {rendered}"
+        );
+    }
+
+    // The canonical spellings, the section keys beside per-Extension keys,
+    // load with no error.
+    let path = write(
+        tmp.path(),
+        "[extensions]\ndefault = [\"figma-wireframing\"]\n[extensions.trust]\nunsigned = \
+         \"refuse\"\nrequire-signature = true\n[extensions.figma]\nenabled = true\n",
+    );
+    let resolved = load_all(&user_scope_only(&path), None).expect("resolve");
+    assert!(
+        resolved.layer_errors.is_empty(),
+        "{:?}",
+        resolved.layer_errors
+    );
+    assert_eq!(
+        resolved.json.pointer("/extensions/trust/unsigned").and_then(|v| v.as_str()),
+        Some("refuse")
+    );
+    assert_eq!(
+        resolved.json.pointer("/extensions/figma/enabled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+}
+
+/// A layer that writes per-Extension keys under a name the `[extensions]`
+/// section reserves (`default`, `trust`) is reported by key, instead of
+/// failing later at typed extraction or configuring an Extension that cannot
+/// exist (Enabled-Practices EP1; `specs/Extensions.md` §"Reserved names").
+///
+/// @tag config-core
+/// @tag unit
+#[test]
+fn a_reserved_extension_name_used_as_a_namespace_is_reported() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (contents, key) in [
+        (
+            "[extensions.default]\nenabled = true\n",
+            "extensions.default",
+        ),
+        (
+            "[extensions.trust]\nunsigned = \"warn\"\nenabled = true\n",
+            "extensions.trust.enabled",
+        ),
+    ] {
+        let path = write(tmp.path(), &format!("editor = \"vim\"\n{contents}"));
+        let resolved = load_all(&user_scope_only(&path), None).expect("lenient policy resolves");
+        assert_eq!(
+            resolved.json.get("editor"),
+            None,
+            "{key}: the layer must not load"
+        );
+        let error = resolved.layer_errors.first().expect("the reserved name is recorded");
+        assert!(
+            error.faults.iter().any(|fault| matches!(
+                fault,
+                LayerFault::Key { key: k, problem } if k == key && problem.contains("reserved")
+            )),
+            "{key}: {:?}",
+            error.faults
+        );
+    }
+}
+
 /// The diagnostic names keys and positions and **never a value from the file**.
 ///
 /// `jsonschema`'s own rendering of this failure is

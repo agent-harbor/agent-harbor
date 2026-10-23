@@ -423,16 +423,6 @@ pub fn spawn_missed_exec_notifier(listener: UnixListener, agent_pid: i32) -> Mis
     spawn_missed_exec_notifier_ex(listener, agent_pid, true)
 }
 
-/// Like [`spawn_missed_exec_notifier`] but `reap_exit` chooses who waits for the
-/// agent:
-///   * `true`  — the notifier OWNS the wait: after its RECV loop ends (agent
-///     exit → listener fd dead) it `waitpid`s `agent_pid` and reports the code in
-///     [`NotifierStats::exit_code`]. The caller must NOT `waitpid(agent_pid)`
-///     itself (that would race the notifier's ptrace stops). Used by the F2/F3
-///     ptrace-rewrite tests, where the notifier does multiple SEIZE cycles.
-///   * `false` — the CALLER owns the wait (e.g. the launcher waits on a bwrap
-///     monitor pid distinct from `agent_pid`). The notifier does not reap;
-///     `exit_code` stays `None`. Safe when misses (hence SEIZEs) are rare.
 /// Decode a `waitpid` status into the [`NotifierStats::exit_code`] convention:
 /// a clean exit gives the exit code; a signal-kill gives `128 + signo`; anything
 /// else is `i64::MIN` (reported as `None`).
@@ -446,6 +436,16 @@ fn exit_code_from_status(status: libc::c_int) -> i64 {
     }
 }
 
+/// Like [`spawn_missed_exec_notifier`] but `reap_exit` chooses who waits for the
+/// agent:
+///   * `true`  — the notifier OWNS the wait: after its RECV loop ends (agent
+///     exit → listener fd dead) it `waitpid`s `agent_pid` and reports the code in
+///     [`NotifierStats::exit_code`]. The caller must NOT `waitpid(agent_pid)`
+///     itself (that would race the notifier's ptrace stops). Used by the F2/F3
+///     ptrace-rewrite tests, where the notifier does multiple SEIZE cycles.
+///   * `false` — the CALLER owns the wait (e.g. the launcher waits on a bwrap
+///     monitor pid distinct from `agent_pid`). The notifier does not reap;
+///     `exit_code` stays `None`. Safe when misses (hence SEIZEs) are rare.
 #[must_use]
 pub fn spawn_missed_exec_notifier_ex(
     listener: UnixListener,

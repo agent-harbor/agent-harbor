@@ -50,6 +50,9 @@ pub struct LauncherConfig {
     pub allow_unix_sockets: Vec<String>,
     /// Allow network egress (default: off per strategy)
     pub allow_network: bool,
+    /// Loopback TCP ports denied even with the network allowed (SDS5: the
+    /// daemon's main REST port; see `ah_sandbox_macos::loopback_port_deny_rules`).
+    pub deny_loopback_tcp_ports: Vec<u16>,
     /// Harden process-info and limit signals to same-group
     pub harden_process: bool,
     /// Allow non-exec file mappings (data mmaps)
@@ -74,6 +77,7 @@ impl LauncherConfig {
             deny_read: Vec::new(),
             allow_unix_sockets: Vec::new(),
             allow_network: false,
+            deny_loopback_tcp_ports: Vec::new(),
             harden_process: false,
             allow_file_map: false,
             mmap_exec_policy: MmapExecPolicy::Allow,
@@ -128,6 +132,15 @@ impl LauncherConfig {
     /// Allow network access
     pub fn allow_network(mut self, allow: bool) -> Self {
         self.allow_network = allow;
+        self
+    }
+
+    /// Deny outbound TCP to this loopback port even when the network is
+    /// allowed (SDS5: keeps a sandbox off the daemon's main REST port).
+    pub fn deny_loopback_tcp_port(mut self, port: u16) -> Self {
+        if !self.deny_loopback_tcp_ports.contains(&port) {
+            self.deny_loopback_tcp_ports.push(port);
+        }
         self
     }
 
@@ -222,6 +235,7 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
     if config.allow_network {
         builder = builder.allow_network();
     }
+    builder = builder.deny_loopback_tcp_ports(config.deny_loopback_tcp_ports.iter().copied());
     if config.harden_process {
         builder = builder.harden_process_info();
         // Note: allow_signal_same_group() generates invalid SBPL, skipping for now

@@ -35,16 +35,10 @@ thiserror = { workspace = true }
 # OS keystore unlock backend (M5). `keyring-core` is the pure, dependency-light
 # API + the in-process mock store used in tests (no Secret Service / Keychain
 # required to run headless). The platform-native store backends (Keychain /
-# Credential Manager / Secret Service / kernel keyutils) are pulled in only by
-# the `os-keychain-native` feature via the heavier `keyring` meta-crate, so the
-# default build and the test suite stay light and headless-safe.
+# Credential Manager / Secret Service) are linked directly (see the target
+# tables below; Secret Service only with the `os-keychain-native` feature), so
+# the default build and the test suite stay light and headless-safe.
 keyring-core = "1.0"
-
-# OS-keystore native backends for Linux/BSD (behind the `os-keychain-native`
-# feature; the Secret Service store needs libdbus at build time and a running
-# Secret Service at runtime, so it stays opt-in there). The `keyring` meta-crate
-# is only the opt-in path: macOS and Windows link their store directly below.
-keyring = { version = "4.0", optional = true }
 
 [features]
 default = []
@@ -53,12 +47,26 @@ default = []
 # the build.rs `tpm_backend` cfg — so the feature is a harmless no-op there.
 tpm = ["dep:tss-esapi"]
 # Link the platform-native OS keystore backends so `install_native_keystore`
-# can select the real OS store at runtime on Linux (Secret Service / kernel
-# keyutils). On macOS and Windows the native store is ALWAYS linked (see the
+# can select the real OS store at runtime on Linux and FreeBSD (Secret
+# Service). On macOS and Windows the native store is ALWAYS linked (see the
 # target tables below), so this feature only matters elsewhere. Tests do NOT
 # need it (they use the mock). The build.rs `native_keystore` cfg is the single
 # switch the code tests.
-os-keychain-native = ["dep:keyring"]
+os-keychain-native = ["dep:dbus-secret-service-keyring-store"]
+
+# The Secret Service store for Linux and FreeBSD, behind the `os-keychain-native`
+# feature: it needs libdbus at build time and a running Secret Service at
+# runtime, so it stays opt-in. Taken directly rather than through the `keyring`
+# meta-crate (the store its `use_native_store(true)` selects there) because the
+# meta-crate unconditionally pulls its SQLite-backed `db-keystore`, whose `turso`
+# dependency installs a `#[global_allocator]`; that collides with every test
+# binary in the workspace that counts allocations with its own, as soon as the
+# feature is unified in (`cargo clippy --workspace --all-features`).
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+dbus-secret-service-keyring-store = { version = "1.0", features = [
+  "crypto-rust",
+  "vendored",
+], optional = true }
 
 # TPM 2.0 sealing unlock backend (M5), behind the `tpm` feature. Declared
 # Linux-only on purpose: TPM 2.0 / tpm2-tss is a Linux facility (macOS has no TPM
@@ -77,6 +85,9 @@ tss-esapi = { version = "7.7", optional = true }
 # meta-crate's CLI and SQLite-backed stores.
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+# The Keychain user-interface switch and status codes (`keystore_prompt`). The
+# same major version the store above uses, so its errors downcast to this type.
+security-framework = { version = "3.7", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1.1"

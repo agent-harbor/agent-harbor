@@ -80,3 +80,36 @@
   Alternatively, if the sandbox is meant to hide the session IPC by *not binding* it rather
   than by static mode, then =static_mode= is not the axis this test should vary, and the test
   should say what it actually distinguishes.
+
+* DETERMINED FURTHER (2026-10-18): the test drives a layer that does not implement the feature
+
+  Session-IPC hiding *is* implemented, and it is not where this test is looking.
+
+  - =sandbox-fs/src/policy.rs= computes it: =plan_write_policy= turns =session_runtime_dirs=
+    into a =WritePlan= with =ipc_endpoint_dirs= and =skipped_ipc_endpoint_dirs=, and it has
+    its own unit tests -- =static_mode_hides_session_ipc= and =every_posture_hides_session_ipc=
+    -- which pass.
+  - =plan_write_policy= has exactly one caller outside its own module:
+    =crates/sandbox-core/src/process/fs_policy.rs=. That is the path the real sandbox takes,
+    and =sandbox-core/src/tests.rs= covers it with
+    =test_sandbox_hides_session_ipc_and_seals_endpoint_dirs_in_every_posture=.
+  - The failing integration test takes a *different* path. =run_sandboxed= builds a
+    =sandbox_fs::FilesystemConfig= and goes through =setup_filesystem_isolation=, which reads
+    only =bind_mounts=, =readonly_paths=, =static_mode= and the overlay/blacklist fields.
+    =FilesystemConfig::ipc_endpoint_dirs= is declared and defaulted and *never read* there;
+    =lib.rs= mentions =policy::WritePlan= only in a doc comment and never builds one.
+
+  So the test asks a layer that has no session-IPC logic whether it hides session IPC. Nothing
+  binds =/run/user/<uid>= into the sandbox and nothing hides it, so both probes answer
+  ="hidden"= -- the =inside= half passing for a reason unrelated to the feature, and the
+  control correctly reporting that the comparison is empty.
+
+** Expected
+
+  Point the test at the layer that implements the behaviour -- drive =fs_policy= as
+  =sandbox-core='s own posture test does -- or delete it, because that test already covers
+  this at the right layer and a second one that cannot observe the feature is worse than none.
+
+  Note this is *not* a request to wire =ipc_endpoint_dirs= into =setup_filesystem_isolation=:
+  that would duplicate the posture logic in a second place. The field being inert there is a
+  tidiness question, not the cause.

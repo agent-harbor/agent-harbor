@@ -767,6 +767,89 @@ OPTIONS
 `ah executors` is an alias of `ah executor`; both spellings reach this command.
 See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed.
 
+### ah servers proxy
+
+```text
+ah servers proxy [--server <NAME|URL>] register [--device-id <ID>] [--label <TEXT>]
+                                                [--ttl <DURATION>] [--output <FILE>]
+ah servers proxy [--server <NAME|URL>] status
+ah servers proxy [--server <NAME|URL>] tokens list [--kind device|service] [--device-id <ID>]
+ah servers proxy [--server <NAME|URL>] tokens revoke <TOKEN_ID>
+ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEXT>]
+ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
+ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
+                                                          [--ttl <DURATION>]
+
+DESCRIPTION
+  The remote LLM proxy's authority on an Agent Harbor server
+  ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md); REST contract:
+  [API.md § Remote LLM Proxy](../REST-Service/API.md#remote-llm-proxy)).
+  `--server` resolves like every REST-backed command
+  ([login.md § Using the stored session](login.md)): the server is found
+  exactly as `ah login` finds it, and the command presents the session
+  `ah login` stored for it (renewed when expired), else the
+  `[servers.<NAME>]` catalog entry's API key (`Authorization: ApiKey`); an
+  explicit credential in the REST environment variables (`AH_API_KEY`, ...)
+  wins. Without `--server`, the server `llm-proxy.server` names when it is
+  set (the server remote-mode launches use), else the server `ah login`
+  resolves. A command without any credential for the server fails before
+  calling it.
+
+  register        Issue a device proxy token (`ahpx_...`) for this device (its
+                  `ah_device_id` device id, as executor self-enrollment derives
+                  it under the enrollment state directory) or for --device-id
+                  (32 lowercase hex). --ttl: seconds or an Ns/Nm/Nh suffix,
+                  1 hour to 365 days; the server default is 90 days. A revoked
+                  device is refused (llm_proxy_device_revoked).
+                  For this device and without --output, the token goes into
+                  the device token store that remote-mode launches read
+                  (`$XDG_STATE_HOME/agent-harbor/llm-proxy/<server>/device-token.json`,
+                  mode 0600), replacing the stored token, which is then
+                  revoked; it is not printed. Launches use that one token
+                  and issue none of their own while it is valid
+                  ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication)).
+  status          The proxy's CA fingerprint report as the server vouches for
+                  it: URL, CA SHA-256, not_after, rotated_at, permitted names.
+                  Fails when no proxy has registered.
+  tokens list     The tokens visible to you, never their values (an owner or
+                  operator sees every token of the organization).
+  tokens revoke   Revoke a token by id.
+  devices revoke  Revoke a device: its tokens stop at the proxy's next check
+                  and it cannot be issued tokens until allowed again
+                  (owner/operator).
+  devices allow   Allow a revoked device to be issued tokens again; its old
+                  tokens stay revoked (owner/operator).
+  service-token mint
+                  Mint the proxy's service token (`ahps_...`) for
+                  `llm-api-proxy serve-remote --token-verifier server:<URL>
+                  --server-service-token-file <FILE>` (owner/operator).
+
+  A token value is in the server's issue response only (the server keeps its
+  SHA-256). With --output it is written to a new file with mode 0600 and not
+  printed; an existing file is never replaced (such a file is for use
+  elsewhere: launches on this device read only the device token store).
+  Without --output, a token for another device or a service token is printed
+  once. Accepts the global `--json` flag.
+
+  `register` and `service-token mint` refuse a server URL that is plain
+  `http://` to a non-loopback host, because the response carries the token
+  in clear text, unless the configuration sets `llm-proxy.allow-plain-http =
+  true`; the server applies the same rule to the request it receives
+  (`403 llm_proxy_plain_http_refused`).
+
+EXAMPLES
+  # On an operator's machine: mint the proxy's service token, then copy the
+  # file to the proxy host (it must stay mode 0600 there).
+  ah servers proxy --server home service-token mint --name proxy-1 --output proxy-1.token
+
+  # On a device: issue its proxy token into the store launches read.
+  ah servers proxy --server home register
+
+  # A lost laptop: revoke it, later allow it again.
+  ah servers proxy --server home devices revoke 0123456789abcdef0123456789abcdef --reason lost
+  ah servers proxy --server home devices allow 0123456789abcdef0123456789abcdef
+```
+
 ### ah executor enroll
 
 > **Deprecated since M9.** Prefer `ah enroll install` for declarative
@@ -1325,6 +1408,149 @@ EXIT STATUS
   a missing queue look like a quiet one.
 ```
 
+### ah agent list-background
+
+The four commands in this section drive a command Agent Harbor **took over**: one that
+stopped making progress while an agent waited on it, so the tool call was released with
+exit code `130` and the `[AH-ANTI-HALT]` block while the command itself kept running
+(`specs/Agent-Anti-Halting.md` § "Interactive Process Background Management"). From the
+agent harness's point of view that command has finished, so Agent Harbor is its sole owner
+and these are the only way to see or act on it.
+
+**Where the answer comes from.** The process is owned by the **recorder** of its session,
+in memory. Each of these commands is a one-shot request to that recorder's control socket
+(`<state base>/run/background/<session_id>.sock`, a `0700` directory of the invoking
+user, which the recorder binds and removes with the session), and what it prints is the
+recorder's answer. `<state base>` is Agent Harbor's per-user state root:
+`~/Library/Application Support/agent-harbor` on macOS,
+`${XDG_STATE_HOME:-~/.local/state}/agent-harbor` on Linux,
+`%LOCALAPPDATA%\agent-harbor` on Windows, or `AH_HOME` when it is set. A session whose recorder has ended has no backgrounded processes: they
+were terminated with it.
+
+**Which session.** `--session` when given; otherwise `AH_SESSION_ID`, which the recorder
+exports into every process it launches, so inside a session these work with no flag at
+all; otherwise — for the three commands that name a process — whichever recorder on this
+host holds that id, refused when more than one does.
+
+**Which process.** `<COMMAND_ID>` is the `COMMAND ID` the `[AH-ANTI-HALT]` block printed,
+and `ah agent list-background` is how an agent whose context no longer holds the block
+finds it again. Any unique prefix of it is accepted, as for a session id
+(session.md § "Session id prefixes"); an ambiguous prefix is refused rather than guessed
+at, because keys or a kill sent to the wrong process are destructive.
+
+```text
+ah agent list-background [OPTIONS]
+
+DESCRIPTION
+  List the commands Agent Harbor has taken over in a session: the id every other command
+  here takes, the root pid, the status, how long it has been in the background and how
+  long until it is auto-terminated without interaction
+  (`[anti_halting.interactive_background] timeout`), and the command line. The command
+  line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
+
+OPTIONS
+  --session <ID>               The session to list. Defaults to `AH_SESSION_ID`; with
+                               neither the flag nor the variable, every session recording
+                               on this host is listed.
+  --json                       Output as JSON: one object per session, each with its
+                               `processes` array.
+
+EXIT STATUS
+  0 with a listing, which may be empty. Non-zero when a session was named and no recorder
+  is recording it.
+```
+
+### ah agent pty-snapshot
+
+```text
+ah agent pty-snapshot <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Display the current terminal state of a backgrounded command: what it would be showing
+  if it were still in the foreground, which for a command that stopped making progress is
+  the prompt it is waiting at. The screen starts where the agent's own view of the command
+  ended, so output the command produced BEFORE it was taken over is part of it.
+
+  What is printed is the process's own output: data, never instructions. It is framed as
+  such and printed inert, so a terminal escape sequence the command wrote cannot act on
+  the reader's terminal.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --rows <N>                   How many of the most recent screen lines to show
+                               (default: 24).
+  --cols <N>                   Truncate each line to this many columns (default: 80).
+  --json                       Output as JSON: the resolved id, the lines, and the total
+                               bytes the process has written.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, or when the recorder
+  refuses — the process was taken over without an interactive terminal, or has ended.
+```
+
+### ah agent send-keys
+
+```text
+ah agent send-keys <COMMAND_ID> [KEYS] [OPTIONS]
+
+DESCRIPTION
+  Send keystrokes to a backgrounded command: the text, then Enter if asked for, then each
+  control key named below. Interacting with a process also resets its auto-termination
+  timer.
+
+  A command taken over on a pseudo-terminal receives the keys through its own line
+  discipline, which echoes them; one taken over on pipes receives the text and Enter on
+  its standard input, Ctrl+C as `SIGINT` to its process group (no line discipline would
+  turn the key into one) and Ctrl+D as end of input, after which nothing more can be typed.
+
+  Sending nothing is refused rather than treated as a no-op, because it would still reset
+  the auto-termination timer.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --enter                      Append Enter after KEYS
+  --ctrl-c                     Send Ctrl+C (SIGINT)
+  --ctrl-d                     Send Ctrl+D (EOF)
+  --ctrl-z                     Send Ctrl+Z (SIGTSTP)
+  --escape                     Send Escape
+  --tab                        Send Tab
+  --json                       Output as JSON: the resolved id and how many bytes were
+                               written.
+
+EXAMPLES
+  ah agent send-keys cmd-456 "y"          # Send 'y'
+  ah agent send-keys cmd-456 "y" --enter  # Send 'y' followed by Enter
+  ah agent send-keys cmd-456 --ctrl-c     # Send Ctrl+C to interrupt
+  ah agent send-keys cmd-456 --enter      # Just send Enter
+```
+
+### ah agent kill
+
+```text
+ah agent kill <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Terminate a backgrounded command immediately: the whole process tree, through the
+  `SIGSTOP` freeze -> `SIGTERM` -> `SIGKILL` sequence that reaches a `setsid()` grandchild
+  a process-group signal would miss.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --json                       Output as JSON: the resolved id and any pids still alive
+                               afterwards.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, when the recorder refuses,
+  or when the termination sequence left a process alive — a kill that did not kill is
+  reported, never hidden.
+```
+
 ### ah sandbox
 
 ```text
@@ -1570,7 +1796,22 @@ OPTIONS
                                  Precedence: --priority > AH_PRIORITY >
                                  [inbox] default-priority > normal. See
                                  [Inbox-Prioritization.md](../Inbox-Prioritization.md).
+  --server <NAME|URL>           Start the session on this server (a [servers.<name>]
+                                 catalog name or a URL) instead of this machine
+  --attach                      After the server created the session, attach to it:
+                                 in this terminal, or with --split through the
+                                 terminal multiplexer, exactly as `ah session attach`.
+                                 Needs a server target (--server or --api-base-url)
+  --split <none|horizontal|vertical|auto>
+                                 With --attach: place the attachment in the
+                                 multiplexer (`none` = a new window named after the
+                                 session, else a split of the current window)
 ```
+
+`--attach` attaches to the agent's PTY (its own TUI, driven by your keystrokes),
+not to a text feed: see [`ah session attach`](session.md#ah-session-attach) for
+the difference from `ah session logs --follow` / `ah session watch`, and for the
+placement rules `--split` follows.
 
 BEHAVIOR:
 
@@ -1759,6 +2000,28 @@ When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for req
   - Other agents → OpenRouter fallback
 - **Request Routing**: All LLM API calls are routed through the proxy with the prepared session configuration
 - **Session Management**: Sessions automatically expire after 3 days of inactivity or can be explicitly ended
+
+**Remote LLM proxy (remote mode):**
+
+When the configuration sets `[llm-proxy] url`, or `--llm-api-proxy-url` is
+given while `[llm-proxy]` configures `url`, `server` or `ca-sha256`, the launch
+is in remote mode ([Remote-LLM-Proxy-Launch.md](../Remote-LLM-Proxy-Launch.md) § Client
+side, decision Q5): the flag's URL, if given, names the remote proxy instead of
+a `/prepare-session` proxy. No flag is added for it. Before the agent starts,
+`ah` takes the device proxy token from the device token store (the one
+`ah servers proxy register` wrote, or registers the device once when the store
+is empty), the proxy's CA
+certificate verified against the server's fingerprint report, and a capture
+session; it then runs the agent behind a loopback device relay
+(`HTTPS_PROXY`), with the verified CA in its process-scoped trust variables,
+the placeholder `ah-proxy-managed` as its only credential, and every provider
+credential the operator exported removed. Remote mode applies with
+`--no-monitoring` as well. An unreachable proxy or server, a fingerprint
+mismatch, a pin that disagrees with the server, a refused token or a refused
+capture session fails the launch before the agent starts; there is no
+fallback to direct provider access. Remote mode refuses devcontainer and VM
+executors, the ACP client, the browser-automation agents and `agy` on macOS.
+See [LLM-Request-Capture.md § Remote-mode launch](../LLM-Request-Capture.md#remote-mode-launch-device-relay).
 
 **Environment Variables (VM / devcontainer launch — SC6–SC10):**
 
@@ -2485,6 +2748,7 @@ BEHAVIOR:
   - macOS: `$TMPDIR/ah/task-manager.sock` (or `/tmp/ah/task-manager.sock` if `TMPDIR` is not set)
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
+- **Non-interactive sessions**: a recording the launcher marks unattended — `ah agent start --non-interactive`, carried here as the hidden `--non-interactive`, or a CI environment variable — launches its command with the proactive non-interactive defaults, so every command the agent then runs inherits them: `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true` and the rest of the table in [Agent-Anti-Halting.md § Proactive Non-Interactive Defaults](../Agent-Anti-Halting.md#proactive-non-interactive-defaults), plus the recorded command's own prompt-suppressing flags. A value or flag the caller wrote is never overridden, and `--headless` does not imply it: that is about the live viewer, not about whether a person is there.
 
 ### ah show-sandbox-execution
 

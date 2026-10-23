@@ -3,13 +3,14 @@
 
 //! In-process system-task handlers for the Scheduled Tasks Runner.
 //!
-//! The Phase S [`ah_scheduled_tasks_runtime::RestFireDispatcher`] consults a
-//! [`SystemTaskHandler`] before POSTing each
-//! [`ScheduledTaskSpec::Task`] fire to `/api/v1/tasks`.  This module
+//! The server's fire dispatcher
+//! ([`crate::scheduled_launch::AdmittingFireDispatcher`]) consults a
+//! [`SystemTaskHandler`] before admitting each
+//! [`ScheduledTaskSpec::Task`] fire as a task launch.  This module
 //! supplies the host-side handler that recognises Phase F.13's
 //! audit-log reaper sentinel payload and routes it to
 //! [`ah_delegated_agent_session::audit_log_reap_run_for_tenant`]
-//! instead of the regular REST round-trip.
+//! instead of a task launch.
 //!
 //! System tasks live alongside user-authored scheduled tasks in the
 //! `scheduled_tasks` table; the seeding helper in this module

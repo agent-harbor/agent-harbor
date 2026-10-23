@@ -327,7 +327,10 @@ impl EmailLinkError {
 }
 
 /// The extracted one-time material from a correlated, authenticated email.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The link and the code are bearer credentials: `Debug` prints whether each
+/// is present, never its value.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedLink {
     /// The correlation nonce that was consumed.
     pub nonce: Uuid,
@@ -338,6 +341,17 @@ pub struct ResolvedLink {
     pub code: Option<String>,
     /// The DKIM/SPF-authenticated sender domain the link came from.
     pub sender_domain: String,
+}
+
+impl std::fmt::Debug for ResolvedLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedLink")
+            .field("nonce", &self.nonce)
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field("sender_domain", &self.sender_domain)
+            .finish()
+    }
 }
 
 /// Tracks open pending link requests and enforces single-use / timing /
@@ -545,6 +559,44 @@ pub(crate) fn correlate<'r>(
         .ok_or(EmailLinkError::Uncorrelated)
 }
 
+/// How much earlier than its pending login was opened a message may have
+/// arrived and still be that login's mail ([`accept_for_request`]): the
+/// clock skew between Agent Harbor and a mail server's arrival time.
+pub const ARRIVAL_CLOCK_SKEW_SECS: i64 = 60;
+
+/// Accept `email` for the one open `request` at `now`, by the same rules the
+/// login mailboxes apply at their door (module documentation): an
+/// authenticated sender on the request's allowlist, the subject shape, the
+/// window, and extractable one-time material. A reader that fetches mail
+/// itself rather than receiving it as it arrives (the opt-in IMAP-read
+/// fallback, `specs/Email-Login-Link-Forwarding.md` § 6) also needs the
+/// message to have **arrived** inside the window: mail that arrived before
+/// the login was opened (less [`ARRIVAL_CLOCK_SKEW_SECS`]) is not its mail,
+/// so `email.received_at` must be the mail server's arrival time.
+///
+/// Nothing is consumed here: the caller drops the request on success
+/// (single use).
+pub fn accept_for_request(
+    request: &PendingLinkRequest,
+    email: &InboundEmail,
+    now: DateTime<Utc>,
+) -> std::result::Result<ResolvedLink, EmailLinkError> {
+    let domain = email.authenticated_domain.as_deref().ok_or(EmailLinkError::Unauthenticated)?;
+    let nonce = correlate(
+        std::iter::once(request),
+        Some(&request.account),
+        domain,
+        email,
+    )?;
+    if now > request.expires_at || email.received_at > request.expires_at {
+        return Err(EmailLinkError::Expired);
+    }
+    if email.received_at < request.issued_at - chrono::Duration::seconds(ARRIVAL_CLOCK_SKEW_SECS) {
+        return Err(EmailLinkError::Uncorrelated);
+    }
+    extract_resolved(nonce, domain, email)
+}
+
 /// Why a [`LoginLinkInbox`] produced no link.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InboxError {
@@ -555,10 +607,19 @@ pub enum InboxError {
     /// (its request was consumed by the attempt where the engine says so).
     #[error("email link refused: {0}")]
     Refused(EmailLinkError),
-    /// The inbox's storage failed, or held mail could not be opened. The
-    /// message never carries mail content.
+    /// The inbox's storage failed, or held mail was malformed. The message
+    /// never carries mail content.
     #[error("login mailbox unavailable: {0}")]
     Unavailable(String),
+    /// Mail is held, but it was sealed under a key this server does not hold
+    /// (replicas that disagree on `AH_INBOUND_LOGIN_MAIL_KEY`, or a process
+    /// key after a restart). Nothing was consumed: the login is left for a
+    /// correctly keyed replica, and otherwise expires with its mail.
+    #[error(
+        "held login mail does not open with this server's key; the replicas must share \
+         AH_INBOUND_LOGIN_MAIL_KEY"
+    )]
+    KeyMismatch,
 }
 
 /// Where an [`EmailLinkAuthenticator`] takes login links from: the next login
@@ -742,11 +803,10 @@ impl<'a> EmailLinkAuthenticator<'a> {
             )));
         }
 
-        let resolved = self
-            .inbox
-            .take_link(&self.account, now)
-            .await
-            .map_err(|e| Error::LoginFlow(e.to_string()))?;
+        // Kept structured: an empty inbox (poll again), a refusal (the login
+        // is gone) and a key mismatch (retry elsewhere) call for different
+        // answers.
+        let resolved = self.inbox.take_link(&self.account, now).await.map_err(Error::Inbox)?;
 
         // Mandatory audit on a consumed link — metadata only, never the link/code.
         self.audit.record(EmailLinkAuditEvent {
@@ -771,27 +831,12 @@ impl<'a> EmailLinkAuthenticator<'a> {
         now: DateTime<Utc>,
     ) -> Result<CapturedCredential> {
         let resolved = self.resolve(now).await?;
-        let url = resolved.url.ok_or_else(|| {
+        let url = resolved.url.as_deref().ok_or_else(|| {
             Error::LoginFlow(
                 "email carried a code, not a link; relay the code to the requester".into(),
             )
         })?;
-        let page = transport.navigate(&url).await?;
-        if page.has_testid("login-error") {
-            return Err(Error::LoginFlow(
-                "following the email link did not complete the login".into(),
-            ));
-        }
-        let access_token =
-            page.testid("minted-token").filter(|s| !s.is_empty()).ok_or_else(|| {
-                Error::LoginFlow("email link followed but no credential was captured".into())
-            })?;
-        Ok(CapturedCredential {
-            provider: "email".to_string(),
-            access_token,
-            expires_at: page.testid("token-expiry").filter(|s| !s.is_empty()),
-            mint_count: page.testid("mint-count").and_then(|s| s.parse().ok()),
-        })
+        crate::login_mail_channel::follow_login_link(transport, url).await
     }
 }
 
@@ -879,6 +924,60 @@ mod tests {
         assert_eq!(
             store.consume_matching_for_account("bob", &mail(), now).map(|r| r.nonce),
             Ok(bob_nonce)
+        );
+    }
+
+    /// `accept_for_request` applies the door's rules and the arrival window:
+    /// mail that arrived before the login was opened is not its mail.
+    #[test]
+    fn accept_for_request_checks_sender_window_and_arrival() {
+        let now = Utc::now();
+        let request = PendingLinkRequest {
+            nonce: Uuid::now_v7(),
+            account: "alice".into(),
+            allowed_sender_domains: vec!["mail.anthropic.com".into()],
+            subject_contains: None,
+            issued_at: now,
+            expires_at: now + Duration::minutes(10),
+        };
+        let mail = |domain: Option<&str>, received_at| InboundEmail {
+            authenticated_domain: domain.map(str::to_string),
+            from: "no-reply@mail.anthropic.com".into(),
+            subject: "Sign in".into(),
+            body: "Open https://claude.example.test/magic-link#x".into(),
+            received_at,
+        };
+        let accepted = accept_for_request(&request, &mail(Some("mail.anthropic.com"), now), now)
+            .expect("accepted");
+        assert_eq!(accepted.nonce, request.nonce);
+        for (email, at, expected) in [
+            (mail(None, now), now, EmailLinkError::Unauthenticated),
+            (
+                mail(Some("evil.example.test"), now),
+                now,
+                EmailLinkError::SenderNotAllowed,
+            ),
+            (
+                mail(Some("mail.anthropic.com"), now - Duration::minutes(5)),
+                now,
+                EmailLinkError::Uncorrelated,
+            ),
+            (
+                mail(Some("mail.anthropic.com"), now),
+                now + Duration::minutes(11),
+                EmailLinkError::Expired,
+            ),
+        ] {
+            assert_eq!(accept_for_request(&request, &email, at), Err(expected));
+        }
+        // Within the clock skew is still the login's mail.
+        assert!(
+            accept_for_request(
+                &request,
+                &mail(Some("mail.anthropic.com"), now - Duration::seconds(30)),
+                now
+            )
+            .is_ok()
         );
     }
 

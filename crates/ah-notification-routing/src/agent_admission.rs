@@ -36,7 +36,10 @@ pub enum AdmissionClass {
     /// Class 1 — halting and stall detection (`Agent-Anti-Halting.md`).
     /// The one thing an agent provably cannot detect for itself from
     /// outside: a stalled session keeps its pane, its process tree and
-    /// its workspace, so every cheap external signal stays green.
+    /// its workspace, so every cheap external signal stays green.  A
+    /// safety prompt Agent Harbor's acceptance gate refused to answer
+    /// (`Agent-Safety-Prompts.md`) is here for the same reason: the
+    /// session has stopped and will not be answered by the substrate.
     HaltingAndStalls,
     /// Class 2 — progress from sessions this agent spawned.  Admitted
     /// only where the parent would otherwise act on stale information or
@@ -264,6 +267,7 @@ mod tests {
         // between classes, fails this assertion instead of passing it.
         let mut allowlist = AdmissionAllowlist::new();
         crate::agent_session_anti_halting::register_anti_halting_producer(&mut allowlist);
+        crate::agent_session_safety_prompt::register_safety_prompt_producer(&mut allowlist);
         crate::agent_session_producers::register_m3_producers(&mut allowlist);
         crate::agent_session_producers::register_issue_confirmed_producer(&mut allowlist);
         crate::agent_session_workflow::register_workflow_milestone_producer(&mut allowlist);
@@ -278,9 +282,34 @@ mod tests {
         assert_eq!(
             registered,
             vec![
-                // Class 1 — halting and stall detection (M7).
+                // Class 1 — halting and stall detection: the hang ladder's
+                // conclusion (M7), its periodic reminder while the command
+                // stays stuck (M11, `[anti_halting.process_timeouts]`), and
+                // the two behavioural detectors' conclusions — the agent
+                // loop detector and the thinking-stall detector (M12).
+                (
+                    "loop.detected".to_string(),
+                    AdmissionClass::HaltingAndStalls
+                ),
+                (
+                    "process.timeout".to_string(),
+                    AdmissionClass::HaltingAndStalls
+                ),
+                // M-S3's class-1 kind: a destructive-removal confirmation
+                // Agent Harbor's acceptance gate refused to answer, so the
+                // session sits awaiting input. The only one in this class the
+                // substrate knows without diagnosing anything -- the gate's
+                // own refusal is the detection.
+                (
+                    "safety.prompt.parked".to_string(),
+                    AdmissionClass::HaltingAndStalls
+                ),
                 (
                     "stall.concluded".to_string(),
+                    AdmissionClass::HaltingAndStalls
+                ),
+                (
+                    "thinking.stall".to_string(),
                     AdmissionClass::HaltingAndStalls
                 ),
                 // Class 2 — progress from sessions this agent spawned.
@@ -317,7 +346,7 @@ mod tests {
             "the registered set changed: update the spec's enumerated kinds and this \
              assertion together, deliberately",
         );
-        assert_eq!(allowlist.len(), 8);
+        assert_eq!(allowlist.len(), 12);
 
         // Everything the spec explicitly refuses stays refused — `register`
         // admits a kind, never a neighbourhood of it.

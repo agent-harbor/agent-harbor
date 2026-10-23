@@ -154,12 +154,57 @@ pub struct UnifiedServerConfig {
     /// API-key exchange mints (so `ah login` sessions survive restarts too).
     /// `None` keeps the per-process ephemeral token key.
     pub token_signing_key: Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>,
+
+    /// Self-Hosted-Fleet M5: the signer of enrolled executors'
+    /// recording-upload tokens shared with this process's fleet gateway
+    /// (`AccessPointArgs::recording_upload_tokens`). `None`: the REST stack
+    /// derives it from its session secret, if it has one.
+    pub recording_upload_tokens:
+        Option<ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
+
+    /// Account limits (AL10): run the refresh scheduler
+    /// (`crate::daemon::account_limits_scheduler`). Set only for a **device
+    /// daemon** (`ah daemon serve`, and the auto-daemonization spawn target
+    /// `ah server start --no-access-point-loop`); `ah server start`, the fleet
+    /// hub and the executor gateway are servers and never run it
+    /// (`specs/Account-Limits-Dashboard.md` § Refresh scheduler).
+    pub account_limits_scheduler: bool,
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
+}
+
+/// The hub's session signing secret: `AH_JWT_SECRET`, or, on an
+/// API-key-authenticated hub with a persistent token-signing key, the secret
+/// derived from that key (Self-Hosted-Fleet.md §3.3).
+///
+/// Never derived for an unauthenticated server: a JWT secret alone would make
+/// every unauthenticated loopback client fail. This is the one resolution both
+/// the REST stack (which signs and verifies sessions and recording-upload
+/// tokens) and the fleet gateway (which issues recording-upload tokens to
+/// enrolled executors, §3.5) use, so the two cannot disagree about the key.
+pub fn session_signing_secret(
+    token_signing_key: Option<&ah_rest_server::enrollment::persistent::TokenSigningKey>,
+    api_key_auth_configured: bool,
+) -> Option<String> {
+    nonempty_env("AH_JWT_SECRET").or_else(|| {
+        api_key_auth_configured
+            .then(|| token_signing_key.map(|key| key.session_jwt_secret()))
+            .flatten()
+    })
+}
+
+/// Whether the process environment configures REST API-key authentication
+/// (`AH_API_KEY`, `AH_API_KEY_FILE` or `AH_API_KEYS_DIR`). An unreadable key
+/// source counts as not configured here; the REST stack refuses to start on
+/// it.
+pub fn api_key_auth_configured_from_env() -> bool {
+    ah_rest_server::config::ApiKeySources::from_process_env()
+        .resolve()
+        .is_ok_and(|(shared, named)| shared.is_some() || named.is_some())
 }
 
 /// Environment variable selecting the daemon's production sandbox VM backend.
@@ -213,6 +258,61 @@ async fn acquire_daemon_instance_lock(
             )
         }
     }
+}
+
+/// SDS5: the control socket's UI-credential minter over the REST server's
+/// credential store. The wire kind selects a WebUI login code or the GUI's
+/// token; anything else is refused (the control socket mints a
+/// connection-bound token as a GUI token, and revokes it through the same
+/// store when its connection closes). The control socket calls it only for a
+/// peer `ah_server::rpc::server::authorize_ui_credential_peer` accepted.
+pub(crate) fn ui_credential_minter_for(
+    ui_auth: Arc<ah_rest_server::data_auth::UiAuth>,
+) -> ah_server::rpc::server::UiCredentialMinter {
+    use ah_core::control_plane_wire::{UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE};
+    use ah_rest_server::data_auth::UiCredentialKind;
+    let revoker = Arc::clone(&ui_auth);
+    ah_server::rpc::server::UiCredentialMinter::new(
+        move |kind| {
+            let kind = match kind {
+                UI_CREDENTIAL_LOGIN_CODE => UiCredentialKind::LoginCode,
+                UI_CREDENTIAL_GUI_TOKEN => UiCredentialKind::GuiToken,
+                other => return Err(format!("unknown UI credential kind {other}")),
+            };
+            ui_auth.mint(kind).map_err(|error| error.to_string())
+        },
+        move |id| revoker.revoke(id).map_err(|error| error.to_string()),
+    )
+}
+
+/// Account Limits Dashboard AL2c: the control socket's minter of a capture
+/// wrapper's limit-ingest capability (`MintSessionCapability`): a session
+/// capability token from the REST server's issuer that grants no data source
+/// and names the accounts the wrapper may post limit observations for, and
+/// the URL of the token-only session listener it posts them to. The control
+/// socket calls it only for a peer
+/// `ah_server::rpc::server::authorize_ui_credential_peer` accepted, and
+/// releases a connection-bound token's lease through the same issuer when
+/// the launcher's connection closes.
+pub(crate) fn session_capability_minter_for(
+    issuer: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
+    session_listener: SocketAddr,
+) -> ah_server::rpc::server::SessionCapabilityMinter {
+    let session_url = format!("http://{session_listener}/api/v1");
+    let releaser = Arc::clone(&issuer);
+    ah_server::rpc::server::SessionCapabilityMinter::new(
+        move |session_id, accounts, binding| {
+            let grant = issuer
+                .mint_limit_ingest_token(session_id, accounts, binding)
+                .map_err(|error| error.to_string())?;
+            Ok(ah_server::rpc::server::MintedSessionCapability {
+                token: grant.token,
+                session_url: session_url.clone(),
+                lease: grant.lease,
+            })
+        },
+        move |lease| releaser.release_limit_ingest_lease(lease),
+    )
 }
 
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
@@ -278,6 +378,49 @@ fn resolve_presence_tick_interval() -> Duration {
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_millis(500))
         .max(Duration::from_millis(25))
+}
+
+/// Resolve the remote server URL and authenticated [`ServerAccess`] for a
+/// daemon instance.
+///
+/// - When `--remote-server` was passed explicitly, resolves it against the
+///   `[servers.<name>]` catalog and `SessionStore` if available, falling back
+///   to the raw value if config/catalog resolution is unavailable.
+/// - When `--remote-server` was not passed (e.g. when `ah <agent>` auto-spawns
+///   the local daemon), activates remote session persistence and workspace
+///   proxying if and only if a remote server is configured
+///   (`startup.remote_server`, `network.service_base_url`, `AH_REMOTE_SERVER`,
+///   `AH_REST_BASE_URL`, or a single enabled `[servers.<name>]` catalog entry)
+///   **and** the user has a logged-in session for that server in `SessionStore`
+///   (`access.renewal.is_some()`).
+pub(crate) fn resolve_daemon_remote_server(
+    explicit_remote_server: Option<String>,
+    cfg: Option<&crate::config::ConfigResult>,
+) -> (Option<String>, Option<crate::server_access::ServerAccess>) {
+    match explicit_remote_server {
+        Some(value) => {
+            if let Some(cfg) = cfg {
+                let ctx = crate::server_access::ServerAccessContext::from_config_result(cfg);
+                if let Ok(access) = crate::server_access::resolve_server_access(&value, &ctx) {
+                    return (Some(access.url.clone()), Some(access));
+                }
+            }
+            (Some(value), None)
+        }
+        None => {
+            let Some(cfg) = cfg else {
+                return (None, None);
+            };
+            let Ok(url) = crate::login::resolve_server(None, cfg) else {
+                return (None, None);
+            };
+            let ctx = crate::server_access::ServerAccessContext::from_config_result(cfg);
+            match crate::server_access::resolve_server_access(&url, &ctx) {
+                Ok(access) if access.renewal.is_some() => (Some(access.url.clone()), Some(access)),
+                _ => (None, None),
+            }
+        }
+    }
 }
 
 fn spawn_executor_presence_tick_loop(
@@ -536,7 +679,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         host_registry,
         executor_session_router,
         token_signing_key,
+        recording_upload_tokens,
+        account_limits_scheduler,
     } = config;
+
+    // Account limits (AL11): the REST refresh routes run on the refresh
+    // scheduler, which starts after the REST server; both hold this shared
+    // handle, and the scheduler is installed into it once it runs. Without a
+    // scheduler (`ah server start`, the fleet hub, the executor gateway) it
+    // stays empty and the refresh routes answer 503.
+    let account_limits_manual_refresh =
+        ah_rest_server::account_limits::manual::ManualRefresh::default();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
@@ -730,11 +883,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // derived from that key, so `ah login` works out of the box and sessions
     // survive restarts. Never derived for an unauthenticated server: a JWT
     // secret alone would make every unauthenticated loopback client fail.
-    let env_jwt_secret = nonempty_env("AH_JWT_SECRET").or_else(|| {
-        api_key_auth_configured
-            .then(|| token_signing_key.as_ref().map(|key| key.session_jwt_secret()))
-            .flatten()
-    });
+    let env_jwt_secret =
+        session_signing_secret(token_signing_key.as_deref(), api_key_auth_configured);
     let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
     let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
     // The REST server's task controller, handed to the recording aggregator so
@@ -835,8 +985,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // In particular, port 0 must remain an atomic OS allocation: reading the
     // assigned port and dropping the listener before `Server` re-binds would
     // create a TOCTOU window where another process can claim the port.
-    let (rest_endpoint, rest_join, rest_started_at) = if no_rest {
-        (None, None, None)
+    let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
+        (None, None, None, None)
     } else {
         if !rest_host.is_loopback() && !rest_auth_configured {
             bail!(
@@ -849,6 +999,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             .await
             .context("binding REST listener for daemon-hosted server")?;
         let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
+        // SDS5: the token-only session listener, the one daemon port a
+        // sandbox may reach (`ah_rest_server::data_auth`). Always loopback,
+        // on an OS-assigned port, bound now for the same TOCTOU reason as the
+        // REST listener.
+        let session_listener =
+            tokio::net::TcpListener::bind((std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0))
+                .await
+                .context("binding the daemon's session listener")?;
+        let session_bound: SocketAddr =
+            session_listener.local_addr().context("reading the session listener address")?;
         let started_at = Utc::now().to_rfc3339();
 
         // Persist the channels DB across daemon restarts.  ServerConfig's
@@ -861,10 +1021,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
             }
         }
+        // SDS6: the enrolled step-up factors live beside the daemon database,
+        // in the set every sandbox hides
+        // (`ah_domain_types::agent_harbor_state`).
+        let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
         let database_path = daemon_db_path.to_string_lossy().into_owned();
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
         let lease_db_path = database_path.clone();
+
+        // Account limits (AL1): import the accounts.toml usage snapshot into
+        // the daemon database's limit store, in the background. Idempotent,
+        // so it runs on every start; it never fails the daemon.
+        crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
         if reconcile_stale_sessions_on_startup {
             let db_url = format!("sqlite:{database_path}");
@@ -952,6 +1121,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
 
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
+            session_listener_addr: Some(session_bound),
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
@@ -962,6 +1132,33 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             public_base_url,
             platform_bot_token_source,
             named_api_keys: env_named_api_keys.clone(),
+            recording_upload_tokens,
+            chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
+            step_up_factors_path: Some(step_up_factors_path),
+            // Account limits (AL3): `/api/v1/account-limits` lists this
+            // daemon's registry. Without it the endpoints still serve the
+            // stored observations.
+            credential_registry: crate::daemon::account_limits_import::daemon_credentials_config()
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "account limits: no credential registry for the REST API"
+                    );
+                })
+                .ok(),
+            // Account limits (AL6): the registry's credential expiry facts
+            // are derived and kept current under this host's device id.
+            account_limits_device_id: crate::daemon::account_limits_import::daemon_device_id()
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "account limits: no device id; credential facts are not derived"
+                    );
+                })
+                .ok(),
+            // Account limits (AL11): installed below once the scheduler runs.
+            account_limits_manual_refresh: account_limits_manual_refresh.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -985,6 +1182,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // retained listener. Publish the same port through AppState so task
         // callbacks and the scheduled-task dispatcher never fall back to 0.
         state.server_port = Some(bound.port());
+        // SDS5: the control socket mints UI credentials into the same store
+        // the REST server's data endpoints check.
+        let ui_credential_minter = ui_credential_minter_for(std::sync::Arc::clone(&state.ui_auth));
+        // Account Limits AL2c: and a capture wrapper's limit-ingest
+        // capability, signed by the issuer the session listener verifies.
+        let session_capability_minter =
+            session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
@@ -1948,7 +2152,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             let bound_server = server
                 .bind_with_listener(rest_listener)
                 .await
-                .context("attaching retained REST listener to daemon-hosted server")?;
+                .context("attaching retained REST listener to daemon-hosted server")?
+                .with_session_listener(session_listener);
             bound_server.serve().await.context("daemon REST server exited with error")
         });
 
@@ -1964,6 +2169,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }),
             Some(join),
             Some(started_at),
+            Some((ui_credential_minter, session_capability_minter)),
         )
     };
 
@@ -2028,6 +2234,28 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let pre_listeners = pre_bound.take_listeners();
     let mut pre_iter = pre_listeners.into_iter();
     let mut handlers: Vec<ah_server::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
+
+    // Load configuration once for autostart self-heal, fleet reconciliation,
+    // and remote-server resolution (when a remote server is configured and the
+    // user is logged in, an auto-spawned daemon enables session persistence and
+    // workspace proxying automatically even when `--remote-server` was not
+    // passed on the CLI).
+    let loaded_config = match crate::config::load_config(None, None, None) {
+        Ok(cfg) => {
+            heal_stale_autostart_registration(&cfg);
+            Some(cfg)
+        }
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                "could not load configuration; skipping the autostart self-heal"
+            );
+            None
+        }
+    };
+    let (remote_server, remote_server_access) =
+        resolve_daemon_remote_server(remote_server, loaded_config.as_ref());
+
     let remote_workspace_proxy = match remote_server.as_deref() {
         Some(url) if url.starts_with("http://") || url.starts_with("https://") => Some(
             ah_server::rpc::server::RemoteWorkspaceProxy::from_url(url).map_err(|err| {
@@ -2037,26 +2265,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         _ => None,
     };
 
-    // Fleet Connect M4: the login registration is self-healing on daemon start
-    // as well as on `ah server autostart enable` (Auto-Daemonization.md
-    // §_Resident modes_). The case this covers is an upgrade or a new Nix
-    // generation: the daemon that is running now was started by a registration
-    // naming a path that no longer exists, and nothing would fix it before the
-    // next login — at which point the machine would silently stop starting at
-    // startup.
-    match crate::config::load_config(None, None, None)
-        .context("load configuration for the autostart self-heal")
-    {
-        Ok(cfg) => heal_stale_autostart_registration(&cfg),
-        Err(err) => warn!(
-            error = %format!("{err:#}"),
-            "could not load configuration; skipping the autostart self-heal"
-        ),
-    }
-
-    let fleet_context = match crate::config::load_config(None, None, None)
-        .context("load configuration for fleet reconciliation")
-        .and_then(|cfg| crate::fleet::FleetContext::for_host(&cfg))
+    let fleet_context = match loaded_config
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("configuration unavailable"))
+        .and_then(crate::fleet::FleetContext::for_host)
     {
         Ok(ctx) => Some(ctx),
         Err(err) => {
@@ -2152,29 +2364,38 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
     // stub in `control_plane_wire`; this resolver only serves local sessions.
     let session_socket_resolver = build_session_socket_resolver();
-    handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
-        control_pre,
-        move |stream| {
-            let tm = task_manager_for_loop.clone();
-            let remote_workspace = remote_workspace_for_loop.clone();
-            let resolver = session_socket_resolver.clone();
-            let fleet = fleet_reconciler.clone();
-            async move {
-                if let Err(err) =
-                    ah_server::rpc::server::serve_control_socket_with_remote_tunnel_and_fleet(
+    // SDS5: the handler is given the kernel's account of each peer, so the
+    // control socket can mint UI credentials for attested peers only.
+    handlers.push(
+        ah_server::lifecycle::BoundListenerWithHandler::new_with_peer(
+            control_pre,
+            move |stream, peer| {
+                let tm = task_manager_for_loop.clone();
+                let remote_workspace = remote_workspace_for_loop.clone();
+                let resolver = session_socket_resolver.clone();
+                let fleet = fleet_reconciler.clone();
+                let (ui_credential_minter, session_capability_minter) =
+                    credential_minters.clone().unzip();
+                let control_peer =
+                    ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
+                        .with_session_capability_minter(session_capability_minter);
+                async move {
+                    if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
                         stream,
                         remote_workspace,
                         Some(resolver),
                         fleet,
+                        control_peer,
                     )
                     .await
-                {
-                    warn!(?err, "control-socket session ended with error");
+                    {
+                        warn!(?err, "control-socket session ended with error");
+                    }
                 }
-            }
-        },
-    ));
+            },
+        ),
+    );
 
     if acp_sock_path.is_some() {
         let acp_pre = pre_iter.next().expect("acp pre-bound listener must be present");
@@ -2223,7 +2444,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 None
             }
             Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                match ah_server::uploader::AhrUploader::new(url, recordings_dir.clone()) {
+                let env_auth_set =
+                    std::env::var("AH_REST_TOKEN").ok().is_some_and(|s| !s.is_empty())
+                        || std::env::var("AH_REST_BEARER").ok().is_some_and(|s| !s.is_empty());
+                let uploader_res = match remote_server_access.as_ref() {
+                    Some(access)
+                        if !env_auth_set && access.method != ah_rest_client::AuthMethod::None =>
+                    {
+                        access.rest_client(ah_rest_client::AuthConfig::default()).map(|client| {
+                            ah_server::uploader::AhrUploader::with_client(
+                                client,
+                                recordings_dir.clone(),
+                            )
+                        })
+                    }
+                    _ => ah_server::uploader::AhrUploader::new(url, recordings_dir.clone()),
+                };
+                match uploader_res {
                     Ok(u) => {
                         info!(remote = %url, "daemon AHR upstream uploader configured");
                         Some(u)
@@ -2428,6 +2665,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     };
 
+    // Account limits (AL10): the opt-in refresh scheduler runs in a device
+    // daemon only, beside the background credential-sync driver, and stops
+    // with it below. It does nothing until
+    // `credentials.account-limits.refresh-enabled` is set, which it re-reads
+    // every tick. `ah server start` leaves `account_limits_scheduler` off.
+    let account_limits_handle = if account_limits_scheduler {
+        crate::daemon::account_limits_scheduler::start(
+            &ah_server::recorder::default_daemon_db_path(),
+        )
+        .await
+    } else {
+        None
+    };
+    if let Some(handle) = &account_limits_handle {
+        account_limits_manual_refresh.install(std::sync::Arc::clone(handle.scheduler()));
+    }
+
     // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
     // step 1: with the REST, control and task-manager listeners bound, run the
     // fleet-reconciliation pass **on a background task**. Two properties are
@@ -2517,6 +2771,14 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         debug!(
             passes,
             "background credential sync driver stopped on daemon exit"
+        );
+    }
+    if let Some(handle) = account_limits_handle {
+        account_limits_manual_refresh.uninstall();
+        let ticks = handle.shutdown().await;
+        debug!(
+            ticks,
+            "account limits refresh scheduler stopped on daemon exit"
         );
     }
 
@@ -3040,6 +3302,8 @@ mod tests {
             host_registry: None,
             executor_session_router: None,
             token_signing_key: None,
+            recording_upload_tokens: None,
+            account_limits_scheduler: false,
         };
 
         assert_send(run_unified_server(config));
@@ -3201,6 +3465,58 @@ mod tests {
             !path.exists(),
             "cleanup for owning pid should remove webui shim; log={}",
             log.display()
+        );
+    }
+
+    #[test]
+    fn resolve_daemon_remote_server_activates_when_configured_and_logged_in() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let config_dir = dir.path().join("config");
+        let credentials_dir = config_dir.join("credentials");
+        std::fs::create_dir_all(&credentials_dir).expect("create credentials dir");
+        let user_config_path = config_dir.join("config.toml");
+        std::fs::write(
+            &user_config_path,
+            "[servers.hub]\nurl = \"https://agent-harbor.example\"\nauth_mode = \"oauth2\"\n",
+        )
+        .expect("write user config");
+
+        let mut cfg = crate::config::load_config_in_workspace(None, None, None, &[], None)
+            .expect("load config in workspace");
+        cfg.config.startup.remote_server = None;
+        cfg.config.network.service_base_url = None;
+        cfg.resolved_json = serde_json::json!({ "credentials": { "storage-path": credentials_dir.to_string_lossy() } });
+        cfg.paths.user = user_config_path;
+
+        // 1. Configured server, NOT logged in -> returns (None, None) when explicit is None.
+        let (url, access) = resolve_daemon_remote_server(None, Some(&cfg));
+        assert!(
+            url.is_none() && access.is_none(),
+            "without a logged-in session, auto-spawned daemon must not enable remote uploader"
+        );
+
+        // 2. Store a logged-in session for the configured server -> activates automatically!
+        let mut store = crate::login::session::SessionStore::default();
+        store.upsert(crate::login::session::SessionEntry {
+            server: "https://agent-harbor.example".to_string(),
+            access_token: "jwt-access".to_string(),
+            refresh_token: "jwt-refresh".to_string(),
+            access_token_expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+            device_name: Some("test-host".to_string()),
+            kind: Some(crate::login::session::SessionKind::Platform),
+        });
+        store
+            .save(&crate::login::session::SessionStore::path_in(
+                &credentials_dir,
+            ))
+            .expect("save session store");
+
+        let (url, access) = resolve_daemon_remote_server(None, Some(&cfg));
+        assert_eq!(url.as_deref(), Some("https://agent-harbor.example"));
+        let access = access.expect("authenticated ServerAccess should be returned");
+        assert!(
+            access.renewal.is_some(),
+            "logged-in session renewal should be wired for session persistence"
         );
     }
 }

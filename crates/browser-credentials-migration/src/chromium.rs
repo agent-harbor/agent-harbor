@@ -10,10 +10,16 @@
 
 use super::{
     BrowserFamily, BrowserInstallation, BrowserProfileInfo, Cookie, CookieError, CookieExpiry,
-    CookieReader, CookieValue, CookieWriter, SameSite,
+    CookieMetadata, CookieReader, CookieValue, CookieWriter, MetadataError, SameSite,
+    locations::{BaseDir, BrowserLocations},
+    read_metadata_json,
 };
-use rusqlite::{Connection, OpenFlags, params};
+use ah_foreign_sqlite::{
+    ForeignOpenOptions, ForeignWriteOptions, open_foreign_sqlite, open_foreign_sqlite_read_write,
+};
+use rusqlite::{Connection, params};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -88,22 +94,51 @@ fn pbkdf2_hmac_sha1_16(password: &[u8], salt: &[u8], iterations: u32) -> Option<
     t[..16].try_into().ok()
 }
 
+/// Environment variable carrying an explicit Chromium Safe Storage password.
+/// When it is set and non-empty it is the *only* source of the Safe Storage
+/// key: the OS keychain is not consulted. That makes a run reproducible on a
+/// machine whose keychain must not be touched (CI, a hermetic test) and gives
+/// an operator a way to supply the password without a keychain prompt.
+pub const SAFE_STORAGE_PASSWORD_ENV: &str = "AH_CHROME_SAFE_STORAGE_PASSWORD";
+
+/// How many times this process resolved the Safe Storage key (see
+/// [`keystore_unlock_count`]).
+static KEYSTORE_UNLOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The number of times this process has resolved the Safe Storage key.
+///
+/// The key is resolved lazily on the first `v10` value and cached for the rest
+/// of the process, so the value is `0` before any such value was decrypted and
+/// `1` afterwards. On macOS the resolution is the Keychain lookup (an unlock can
+/// be an interactive OS prompt) unless [`SAFE_STORAGE_PASSWORD_ENV`] is set, in
+/// which case the key is derived from that password and counted the same way.
+/// The import report exposes it so a run can show the lookup happened once and
+/// not once per profile; two profiles of one installation are tested, several
+/// installations in one run are not.
+pub fn keystore_unlock_count() -> usize {
+    KEYSTORE_UNLOCKS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Return cached macOS Chromium Safe Storage AES-128 keys derived from the user's
 /// login Keychain (`PBKDF2-HMAC-SHA1(password, "saltysalt", 1003, 16)`).
 fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
     static KEYS: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
     KEYS.get_or_init(|| {
+        // Counted inside the one-time initializer: this is the unlock.
+        KEYSTORE_UNLOCKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut keys = Vec::new();
-        if let Ok(env_pw) = std::env::var("AH_CHROME_SAFE_STORAGE_PASSWORD") {
-            let trimmed = env_pw.trim();
-            if !trimmed.is_empty() {
-                if let Some(key) = pbkdf2_hmac_sha1_16(trimmed.as_bytes(), b"saltysalt", 1003) {
-                    keys.push(key);
-                }
+        let env_pw = std::env::var(SAFE_STORAGE_PASSWORD_ENV).unwrap_or_default();
+        let env_pw = env_pw.trim();
+        // Only the macOS branch below consults a keychain; elsewhere the flag is moot.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let explicit_password = !env_pw.is_empty();
+        if explicit_password {
+            if let Some(key) = pbkdf2_hmac_sha1_16(env_pw.as_bytes(), b"saltysalt", 1003) {
+                keys.push(key);
             }
         }
         #[cfg(target_os = "macos")]
-        {
+        if !explicit_password {
             for (account, service) in [
                 ("Chrome", "Chrome Safe Storage"),
                 ("Chromium", "Chromium Safe Storage"),
@@ -237,36 +272,39 @@ impl ChromiumCookieStore {
         self.profile_dir.join("Cookies")
     }
 
-    /// Open the Cookies database in read-only mode.
+    /// Open the Cookies database read-only, with the untrusted-database
+    /// hardening (`ah-foreign-sqlite`): a source store is written by a
+    /// browser, not by Agent Harbor. Reads of a managed import target go
+    /// through the same path; the hardening costs them nothing but the
+    /// `quick_check` of a small file.
     fn open_readonly(&self) -> Result<Connection, CookieError> {
         let db_path = self.cookie_db_path();
         if !db_path.exists() {
             return Err(CookieError::DatabaseNotFound(db_path));
         }
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        Ok(conn)
+        Ok(open_foreign_sqlite(&db_path, ForeignOpenOptions::new())?)
     }
 
     /// Open the Cookies database in read-write mode, creating it if needed.
     fn open_readwrite(&self) -> Result<Connection, CookieError> {
         let db_path = self.cookie_db_path();
 
-        // Ensure the parent directory exists.
+        // Ensure the parent directory exists; directories created for the
+        // store are owner-only.
         if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)?;
+            create_owner_only_dir_all(parent)?;
         }
 
         let needs_init = prepare_cookie_db_file_for_write(&db_path)?;
 
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        // The store may be a browser's own (a profile the browser has
+        // written), so it is opened with the untrusted-database hardening
+        // (`ah-foreign-sqlite`): `quick_check` runs before the first write,
+        // and a planted trigger on `cookies` cannot call a function that is
+        // not innocuous when the cookies are inserted. A store that
+        // `prepare_cookie_db_file_for_write` has just created is empty, which
+        // passes the check; the hardened open never creates a file itself.
+        let conn = open_foreign_sqlite_read_write(&db_path, ForeignWriteOptions::new())?;
 
         if needs_init {
             self.initialize_schema(&conn)?;
@@ -398,6 +436,30 @@ impl ChromiumCookieStore {
         Ok(cookies)
     }
 
+    /// Read the host, name and expiry of every cookie, and nothing else.
+    ///
+    /// This is the read `ah credentials scan --browsers` uses. The query
+    /// never selects `value` or `encrypted_value`, so no cookie value leaves
+    /// SQLite, nothing is decrypted, and the OS keystore is never asked for
+    /// the browser's key. Column semantics:
+    /// <https://source.chromium.org/chromium/chromium/src/+/main:net/extras/sqlite/sqlite_persistent_cookie_store.cc>
+    /// (`expires_utc` is microseconds since 1601-01-01 UTC; 0 means a
+    /// browser-session cookie).
+    pub fn read_cookie_metadata(&self) -> Result<Vec<CookieMetadata>, CookieError> {
+        crate::read_cookie_metadata_rows(
+            &self.cookie_db_path(),
+            &["cookies"],
+            "SELECT host_key, name, expires_utc FROM cookies",
+            |expires_utc| {
+                if expires_utc == 0 {
+                    CookieExpiry::Session
+                } else {
+                    CookieExpiry::AtUnixSeconds(chromium_to_unix_seconds(expires_utc))
+                }
+            },
+        )
+    }
+
     /// Read all cookies from this Chromium cookie store, decrypting any `v10`
     /// encrypted cookie values into plaintext so the resulting cookies are
     /// portable across machines/executors when sealed in the vault.
@@ -523,7 +585,6 @@ impl CookieWriter for ChromiumCookieStore {
             return Ok(0);
         }
 
-        let _sidecar_umask_guard = SqliteSidecarUmaskGuard::new();
         let conn = self.open_readwrite()?;
         let mut written = 0;
 
@@ -648,55 +709,41 @@ fn create_cookie_db_file_owner_only(db_path: &Path) -> Result<bool, CookieError>
     }
 }
 
+/// Without Unix modes the file is created plainly. It must exist before the
+/// hardened read-write open, which never creates a file.
 #[cfg(not(unix))]
-fn create_cookie_db_file_owner_only(_db_path: &Path) -> Result<bool, CookieError> {
-    Ok(true)
-}
+fn create_cookie_db_file_owner_only(db_path: &Path) -> Result<bool, CookieError> {
+    use std::io::ErrorKind;
 
-#[cfg(unix)]
-static SQLITE_SIDECAR_UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(unix)]
-struct SqliteSidecarUmaskGuard {
-    previous: libc::mode_t,
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(unix)]
-impl SqliteSidecarUmaskGuard {
-    fn new() -> Self {
-        let lock = SQLITE_SIDECAR_UMASK_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SQLite creates journal/WAL/SHM sidecars internally using the
-        // process umask. Hold a process-wide lock while narrowing the umask so
-        // those transient files are owner-only from creation, not merely after
-        // the post-write hardening sweep.
-        let previous = unsafe { libc::umask(0o077) };
-        Self {
-            previous,
-            _lock: lock,
+    match fs::OpenOptions::new().read(true).write(true).create_new(true).open(db_path) {
+        Ok(file) => {
+            drop(file);
+            Ok(true)
         }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.into()),
     }
 }
 
+/// `create_dir_all`, with every directory it creates owner-only (`0700`, or
+/// narrower if the umask removes owner bits).
+///
+/// SQLite needs no umask to keep the store's sidecars private: its Unix VFS
+/// creates the `-journal`, `-wal` and `-shm` files with the database file's
+/// own permission bits (and `fchmod`s them to exactly those), and the
+/// database is made `0600` before it is opened. Narrowing the process-wide
+/// umask instead would also narrow every directory and file another thread
+/// creates meanwhile.
 #[cfg(unix)]
-impl Drop for SqliteSidecarUmaskGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::umask(self.previous);
-        }
-    }
+fn create_owner_only_dir_all(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
 #[cfg(not(unix))]
-struct SqliteSidecarUmaskGuard;
-
-#[cfg(not(unix))]
-impl SqliteSidecarUmaskGuard {
-    fn new() -> Self {
-        Self
-    }
+fn create_owner_only_dir_all(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
 }
 
 #[cfg(unix)]
@@ -742,95 +789,183 @@ fn harden_cookie_storage_permissions(_db_path: &Path) -> Result<(), CookieError>
 // Browser discovery
 // ---------------------------------------------------------------------------
 
-/// Well-known Chromium-based browser data directories.
+/// A Chromium-family browser and the user-data directories it may use.
 ///
-/// Each entry is `(display_name, relative_path_from_config_or_data_dir)`.
-/// The path is OS-specific and resolved by [`discover_installations`].
+/// `id` is the stable kebab-case identifier reported by
+/// `ah credentials scan --browsers`; `name` is the human name. A browser can
+/// have several candidate directories (a distribution package next to a
+/// Snap or Flatpak build); each existing one is reported as its own
+/// installation.
+struct KnownChromiumBrowser {
+    id: &'static str,
+    name: &'static str,
+    dirs: &'static [(BaseDir, &'static str)],
+}
+
+/// Well-known Chromium-family user-data directories, per OS.
+///
+/// The table is the one in `specs/Credential-Minting-and-Sync.md`
+/// § "Browser Scan"; keep the two in step.
 #[cfg(target_os = "linux")]
-const KNOWN_BROWSERS: &[(&str, &str)] = &[
-    ("Google Chrome", "google-chrome"),
-    ("Chromium", "chromium"),
-    ("Microsoft Edge", "microsoft-edge"),
-    ("Brave", "BraveSoftware/Brave-Browser"),
-    ("Opera", "opera"),
-    ("Vivaldi", "vivaldi"),
+const KNOWN_BROWSERS: &[KnownChromiumBrowser] = &[
+    KnownChromiumBrowser {
+        id: "chrome",
+        name: "Google Chrome",
+        dirs: &[
+            (BaseDir::XdgConfig, "google-chrome"),
+            (
+                BaseDir::Home,
+                ".var/app/com.google.Chrome/config/google-chrome",
+            ),
+        ],
+    },
+    KnownChromiumBrowser {
+        id: "chromium",
+        name: "Chromium",
+        dirs: &[
+            (BaseDir::XdgConfig, "chromium"),
+            (BaseDir::Home, "snap/chromium/common/chromium"),
+        ],
+    },
+    KnownChromiumBrowser {
+        id: "edge",
+        name: "Microsoft Edge",
+        dirs: &[(BaseDir::XdgConfig, "microsoft-edge")],
+    },
+    KnownChromiumBrowser {
+        id: "brave",
+        name: "Brave",
+        dirs: &[(BaseDir::XdgConfig, "BraveSoftware/Brave-Browser")],
+    },
+    KnownChromiumBrowser {
+        id: "opera",
+        name: "Opera",
+        dirs: &[(BaseDir::XdgConfig, "opera")],
+    },
+    KnownChromiumBrowser {
+        id: "vivaldi",
+        name: "Vivaldi",
+        dirs: &[(BaseDir::XdgConfig, "vivaldi")],
+    },
 ];
 
 #[cfg(target_os = "macos")]
-const KNOWN_BROWSERS: &[(&str, &str)] = &[
-    ("Google Chrome", "Google/Chrome"),
-    ("Chromium", "Chromium"),
-    ("Microsoft Edge", "Microsoft Edge"),
-    ("Brave", "BraveSoftware/Brave-Browser"),
-    ("Opera", "com.operasoftware.Opera"),
-    ("Vivaldi", "Vivaldi"),
+const KNOWN_BROWSERS: &[KnownChromiumBrowser] = &[
+    KnownChromiumBrowser {
+        id: "chrome",
+        name: "Google Chrome",
+        dirs: &[(BaseDir::AppSupport, "Google/Chrome")],
+    },
+    KnownChromiumBrowser {
+        id: "chromium",
+        name: "Chromium",
+        dirs: &[(BaseDir::AppSupport, "Chromium")],
+    },
+    KnownChromiumBrowser {
+        id: "edge",
+        name: "Microsoft Edge",
+        dirs: &[(BaseDir::AppSupport, "Microsoft Edge")],
+    },
+    KnownChromiumBrowser {
+        id: "brave",
+        name: "Brave",
+        dirs: &[(BaseDir::AppSupport, "BraveSoftware/Brave-Browser")],
+    },
+    KnownChromiumBrowser {
+        id: "arc",
+        name: "Arc",
+        dirs: &[(BaseDir::AppSupport, "Arc/User Data")],
+    },
+    KnownChromiumBrowser {
+        id: "opera",
+        name: "Opera",
+        dirs: &[(BaseDir::AppSupport, "com.operasoftware.Opera")],
+    },
+    KnownChromiumBrowser {
+        id: "vivaldi",
+        name: "Vivaldi",
+        dirs: &[(BaseDir::AppSupport, "Vivaldi")],
+    },
 ];
 
 #[cfg(target_os = "windows")]
-const KNOWN_BROWSERS: &[(&str, &str)] = &[
-    ("Google Chrome", "Google\\Chrome\\User Data"),
-    ("Chromium", "Chromium\\User Data"),
-    ("Microsoft Edge", "Microsoft\\Edge\\User Data"),
-    ("Brave", "BraveSoftware\\Brave-Browser\\User Data"),
-    ("Opera", "Opera Software\\Opera Stable"),
-    ("Vivaldi", "Vivaldi\\User Data"),
+const KNOWN_BROWSERS: &[KnownChromiumBrowser] = &[
+    KnownChromiumBrowser {
+        id: "chrome",
+        name: "Google Chrome",
+        dirs: &[(BaseDir::LocalAppData, "Google\\Chrome\\User Data")],
+    },
+    KnownChromiumBrowser {
+        id: "chromium",
+        name: "Chromium",
+        dirs: &[(BaseDir::LocalAppData, "Chromium\\User Data")],
+    },
+    KnownChromiumBrowser {
+        id: "edge",
+        name: "Microsoft Edge",
+        dirs: &[(BaseDir::LocalAppData, "Microsoft\\Edge\\User Data")],
+    },
+    KnownChromiumBrowser {
+        id: "brave",
+        name: "Brave",
+        dirs: &[(
+            BaseDir::LocalAppData,
+            "BraveSoftware\\Brave-Browser\\User Data",
+        )],
+    },
+    KnownChromiumBrowser {
+        id: "opera",
+        name: "Opera",
+        // Opera keeps its profile in the roaming profile, unlike the others.
+        dirs: &[(BaseDir::RoamingAppData, "Opera Software\\Opera Stable")],
+    },
+    KnownChromiumBrowser {
+        id: "vivaldi",
+        name: "Vivaldi",
+        dirs: &[(BaseDir::LocalAppData, "Vivaldi\\User Data")],
+    },
 ];
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-const KNOWN_BROWSERS: &[(&str, &str)] = &[];
+const KNOWN_BROWSERS: &[KnownChromiumBrowser] = &[];
 
-/// Discover Chromium-based browser installations on the system.
+/// Discover Chromium-based browser installations under the process
+/// environment's home directory.
 pub fn discover_installations() -> Vec<BrowserInstallation> {
+    match BrowserLocations::from_process_env() {
+        Some(locations) => discover_installations_in(&locations),
+        None => Vec::new(),
+    }
+}
+
+/// Discover Chromium-based browser installations under `locations`.
+///
+/// Only directories that exist and hold at least one profile with a cookie
+/// store are reported. Nothing is opened: profiles are recognised by
+/// directory listing and `stat` alone.
+pub fn discover_installations_in(locations: &BrowserLocations) -> Vec<BrowserInstallation> {
     let mut results = Vec::new();
 
-    for (name, rel_path) in KNOWN_BROWSERS {
-        if let Some(data_dir) = resolve_chromium_data_dir(rel_path) {
-            if data_dir.is_dir() {
-                let profiles = discover_chromium_profiles(&data_dir);
-                if !profiles.is_empty() {
-                    results.push(BrowserInstallation {
-                        family: BrowserFamily::Chromium,
-                        name: name.to_string(),
-                        data_dir,
-                        profiles,
-                    });
-                }
+    for browser in KNOWN_BROWSERS {
+        for (base, rel_path) in browser.dirs {
+            let data_dir = locations.resolve(*base, rel_path);
+            if !data_dir.is_dir() {
+                continue;
+            }
+            let profiles = discover_chromium_profiles(&data_dir);
+            if !profiles.is_empty() {
+                results.push(BrowserInstallation {
+                    id: browser.id.to_string(),
+                    family: BrowserFamily::Chromium,
+                    name: browser.name.to_string(),
+                    data_dir,
+                    profiles,
+                });
             }
         }
     }
 
     results
-}
-
-/// Resolve the full data directory path for a Chromium browser.
-fn resolve_chromium_data_dir(rel_path: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        // Linux: ~/.config/<rel_path>
-        let home = std::env::var_os("HOME")?;
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&home).join(".config"));
-        Some(config.join(rel_path))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join("Library/Application Support").join(rel_path))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(local_app_data).join(rel_path))
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = rel_path;
-        None
-    }
 }
 
 /// Check if a Chromium profile directory has a Cookies database
@@ -852,6 +987,7 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
         profiles.push(BrowserProfileInfo {
             name: "Default".to_string(),
             path: default_dir,
+            is_default: true,
         });
     }
 
@@ -864,6 +1000,7 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
                 profiles.push(BrowserProfileInfo {
                     name: name_str.to_string(),
                     path: entry.path(),
+                    is_default: false,
                 });
             }
         }
@@ -872,6 +1009,101 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
     // Sort by name for deterministic ordering
     profiles.sort_by(|a, b| a.name.cmp(&b.name));
     profiles
+}
+
+// ---------------------------------------------------------------------------
+// Profile identity (`Local State` / `Preferences`)
+// ---------------------------------------------------------------------------
+
+/// One profile's entry in `Local State` → `profile.info_cache`.
+///
+/// Chromium keeps a cache of every profile's attributes in the user-data
+/// directory's `Local State` JSON file, keyed by the profile directory name.
+/// The keys used here are written by `ProfileAttributesEntry`
+/// (<https://source.chromium.org/chromium/chromium/src/+/main:chrome/browser/profiles/profile_attributes_entry.cc>):
+/// `name` is the profile's display name and `user_name` the email of the
+/// account signed in to the browser (empty when signed out).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InfoCacheEntry {
+    /// The profile's display name (`name`).
+    pub display_name: Option<String>,
+    /// The signed-in browser account's email (`user_name`).
+    pub email: Option<String>,
+}
+
+/// Read `<data_dir>/Local State` and return its `profile.info_cache`
+/// entries keyed by profile directory name.
+///
+/// A file without `profile.info_cache` yields an empty map; a missing,
+/// oversized or malformed file is an error the caller reports.
+pub fn read_local_state_info_cache(
+    data_dir: &Path,
+) -> Result<BTreeMap<String, InfoCacheEntry>, MetadataError> {
+    let path = data_dir.join("Local State");
+    let local_state: serde_json::Value = read_metadata_json(&path)?;
+    let mut entries = BTreeMap::new();
+    let Some(cache) = local_state
+        .get("profile")
+        .and_then(|profile| profile.get("info_cache"))
+        .and_then(|cache| cache.as_object())
+    else {
+        return Ok(entries);
+    };
+    for (dir, info) in cache {
+        entries.insert(
+            dir.clone(),
+            InfoCacheEntry {
+                display_name: non_empty_str(info.get("name")),
+                email: non_empty_str(info.get("user_name")),
+            },
+        );
+    }
+    Ok(entries)
+}
+
+/// Identity fields read from a profile's `Preferences` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreferencesIdentity {
+    /// `profile.name`: the profile's display name.
+    pub display_name: Option<String>,
+    /// Every distinct `account_info[].email`, in file order. The list is
+    /// maintained by Chromium's `AccountTrackerService`
+    /// (<https://source.chromium.org/chromium/chromium/src/+/main:components/signin/internal/identity_manager/account_tracker_service.cc>,
+    /// pref `account_info`); its first entry is the primary account.
+    pub account_emails: Vec<String>,
+}
+
+/// Read the identity fields of `<profile_dir>/Preferences`.
+///
+/// Absent keys yield empty fields; a missing, oversized or malformed file is
+/// an error the caller reports.
+pub fn read_preferences_identity(profile_dir: &Path) -> Result<PreferencesIdentity, MetadataError> {
+    let path = profile_dir.join("Preferences");
+    let preferences: serde_json::Value = read_metadata_json(&path)?;
+    let display_name =
+        non_empty_str(preferences.get("profile").and_then(|profile| profile.get("name")));
+    let mut account_emails: Vec<String> = Vec::new();
+    if let Some(accounts) = preferences.get("account_info").and_then(|a| a.as_array()) {
+        for email in accounts.iter().filter_map(|account| non_empty_str(account.get("email"))) {
+            if !account_emails.contains(&email) {
+                account_emails.push(email);
+            }
+        }
+    }
+    Ok(PreferencesIdentity {
+        display_name,
+        account_emails,
+    })
+}
+
+/// A JSON string value, trimmed, or `None` when absent, not a string, or
+/// blank.
+fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------
@@ -982,6 +1214,67 @@ mod tests {
         store
     }
 
+    /// SDS2: a source store goes through the hardened foreign open, whose
+    /// `quick_check` refuses a file that is not a database before any query.
+    #[test]
+    fn test_read_cookies_refuses_non_database_store() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("Cookies"),
+            b"invented non-database bytes ".repeat(300),
+        )
+        .unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+        let error = store.read_cookies(&[".example.test"]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CookieError::ForeignDatabase(
+                    ah_foreign_sqlite::ForeignSqliteError::IntegrityCheckFailed { .. }
+                )
+            ),
+            "{error}"
+        );
+    }
+
+    /// SDS2: the writer opens an existing store with the hardened read-write
+    /// open. A planted trigger that calls `sqlcipher_export()` (not innocuous)
+    /// on every cookie insert is refused under `trusted_schema = OFF` before
+    /// any cookie is written. A plain read-write open would fire it instead
+    /// (the crate's `hardened_write_open.rs` has that control), so this test
+    /// fails if the writer is switched back to one.
+    #[test]
+    fn test_write_cookies_refuses_planted_unsafe_trigger_through_hardened_open() {
+        let dir = TempDir::new().unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+        let db_path = store.cookie_db_path();
+        let conn = Connection::open(&db_path).unwrap();
+        // The planted function must exist, or a plain open would fail on it
+        // too ("no such function") and the test could not tell them apart.
+        let cipher: String = conn
+            .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+            .unwrap_or_default();
+        assert!(!cipher.is_empty(), "the test needs the SQLCipher engine");
+        store.initialize_schema(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER planted AFTER INSERT ON cookies
+             BEGIN SELECT sqlcipher_export('planted'); END",
+        )
+        .unwrap();
+        drop(conn);
+
+        let error = store.write_cookies(&[sample_cookie()]).unwrap_err();
+        assert!(
+            error.to_string().contains("unsafe use of sqlcipher_export"),
+            "{error}"
+        );
+        let count: i64 = Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM cookies", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "no cookie was written");
+    }
+
     #[test]
     fn test_read_cookies_by_domain() {
         let dir = TempDir::new().unwrap();
@@ -1082,58 +1375,100 @@ mod tests {
         assert_eq!(mode, 0o600, "existing Cookies DB must be hardened");
     }
 
+    /// Run `body` under the umask `0o000` in a child copy of this test binary
+    /// running only `test_path`. `umask(2)` is process-wide, and a plain
+    /// `cargo test` runs every test of the crate in one process: changing it
+    /// here would change the modes of whatever the other tests create.
     #[cfg(unix)]
-    struct RestoreUmask(libc::mode_t);
-
-    #[cfg(unix)]
-    impl Drop for RestoreUmask {
-        fn drop(&mut self) {
-            unsafe {
-                libc::umask(self.0);
-            }
+    fn run_under_permissive_umask(test_path: &str, body: impl FnOnce()) {
+        const CHILD_ENV: &str = "AH_COOKIE_PERMISSIVE_UMASK_TEST";
+        const DONE_ENV: &str = "AH_COOKIE_PERMISSIVE_UMASK_TEST_DONE";
+        if std::env::var(CHILD_ENV).as_deref() == Ok(test_path) {
+            // SAFETY: `umask` only swaps a per-process value; this process
+            // runs this one test only.
+            unsafe { libc::umask(0o000) };
+            body();
+            let done = std::env::var_os(DONE_ENV).expect("the parent names the done marker");
+            fs::write(PathBuf::from(done), b"done").expect("write the done marker");
+            return;
         }
+        let marker_dir = TempDir::new().unwrap();
+        let done = marker_dir.path().join("done");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_path, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, test_path)
+            .env(DONE_ENV, &done)
+            .output()
+            .expect("spawn the permissive-umask child");
+        assert!(
+            output.status.success() && done.exists(),
+            "the permissive-umask child for {test_path} failed (status {:?}, ran to completion: {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            done.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
+    /// The `-journal`, `-wal` and `-shm` sidecars SQLite creates while the
+    /// store is written are owner-only from creation, under the most
+    /// permissive umask: SQLite gives them the (owner-only) database file's
+    /// mode. The post-write hardening sweep does not run here, so it cannot
+    /// mask a sidecar that was born readable.
     #[cfg(unix)]
     #[test]
-    fn sqlite_sidecar_umask_guard_pins_owner_only_and_restores() {
-        use std::os::unix::fs::OpenOptionsExt;
+    fn sqlite_sidecars_are_owner_only_from_creation_under_permissive_umask() {
+        run_under_permissive_umask(
+            "chromium::tests::sqlite_sidecars_are_owner_only_from_creation_under_permissive_umask",
+            || {
+                let dir = TempDir::new().unwrap();
+                let store = ChromiumCookieStore::new(dir.path().join("Default"));
+                let db_path = store.cookie_db_path();
+                let sidecar = |suffix: &str| {
+                    let mut name = db_path.file_name().unwrap().to_os_string();
+                    name.push(suffix);
+                    db_path.with_file_name(name)
+                };
+                let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
 
-        let original = unsafe { libc::umask(0o000) };
-        let _restore = RestoreUmask(original);
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("sidecar");
-
-        {
-            let _guard = SqliteSidecarUmaskGuard::new();
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o666)
-                .open(&path)
+                let conn = store.open_readwrite().unwrap();
+                assert_eq!(mode(db_path.parent().unwrap()), 0o700);
+                // A rollback journal that outlives its transaction.
+                let journal_mode: String =
+                    conn.query_row("PRAGMA journal_mode=PERSIST", [], |row| row.get(0)).unwrap();
+                assert_eq!(journal_mode, "persist");
+                conn.execute_batch(
+                    "INSERT INTO cookies (creation_utc, host_key, name, path, expires_utc, \
+                       is_secure, is_httponly, last_access_utc, has_expires, is_persistent, \
+                       priority, samesite, source_scheme, source_port, last_update_utc) \
+                     VALUES (1, '.a.example', 'n', '/', 0, 0, 0, 1, 0, 0, 1, 0, 1, 80, 1);",
+                )
                 .unwrap();
-        }
-
-        let mode = path.metadata().unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "guarded sidecar-style file creation must be owner-only"
-        );
-        let current = unsafe { libc::umask(0o000) };
-        assert_eq!(
-            current, 0o000,
-            "guard should restore the previous permissive umask"
+                assert_eq!(mode(&sidecar("-journal")), 0o600, "-journal");
+                // A write-ahead log and its shared-memory index.
+                let journal_mode: String =
+                    conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+                assert_eq!(journal_mode, "wal");
+                conn.execute("DELETE FROM cookies WHERE host_key = '.a.example'", []).unwrap();
+                assert_eq!(mode(&sidecar("-wal")), 0o600, "-wal");
+                assert_eq!(mode(&sidecar("-shm")), 0o600, "-shm");
+            },
         );
     }
 
     #[cfg(unix)]
     #[test]
     fn write_cookies_under_permissive_umask_leaves_no_world_readable_files() {
-        let original = unsafe { libc::umask(0o000) };
-        let _restore = RestoreUmask(original);
+        run_under_permissive_umask(
+            "chromium::tests::write_cookies_under_permissive_umask_leaves_no_world_readable_files",
+            write_cookies_leaves_no_world_readable_files_under_the_current_umask,
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_cookies_leaves_no_world_readable_files_under_the_current_umask() {
         let dir = TempDir::new().unwrap();
         let store = ChromiumCookieStore::new(dir.path());
-
         let written = store.write_cookies(&[sample_cookie()]).unwrap();
         assert_eq!(written, 1);
 

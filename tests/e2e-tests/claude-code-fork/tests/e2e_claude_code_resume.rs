@@ -521,10 +521,13 @@ async fn e2e_claude_code_resume_command_generation() {
         "CLI args should contain --resume"
     );
 
-    // Verify session path is in CLI args
-    assert!(
-        cli_args.iter().any(|arg| arg.contains(".jsonl")),
-        "CLI args should contain session file path"
+    // Claude Code resumes the fork by its session ID, the stem of the
+    // session file (`projects/<slug>/<id>.jsonl`).
+    let resume_pos = cli_args.iter().position(|arg| arg == "--resume").expect("--resume");
+    assert_eq!(
+        forked.session_file_path.file_stem().and_then(|stem| stem.to_str()),
+        cli_args.get(resume_pos + 1).map(String::as_str),
+        "--resume names the fork's session ID"
     );
 
     // Verify --cwd is in CLI args
@@ -1330,13 +1333,19 @@ async fn e2e_claude_code_resume_fork_workflow() {
     // Should have entries
     assert!(!entries.is_empty(), "Forked session should have entries");
 
-    // Last entry should be the injected message
-    let last_msg = get_last_user_message(&entries);
-    assert!(last_msg.is_some(), "Should have user message");
+    // The injected message is the prompt `claude --resume` is launched with
+    // (a resumed Claude Code does not act on a trailing user turn, and
+    // `claude -p --resume` refuses to start without a prompt), so the session
+    // does not also carry it.
     assert_eq!(
-        last_msg.unwrap(),
-        injected_message,
-        "Last message should be injected"
+        get_last_user_message(&entries),
+        None,
+        "the injected message must not be a turn in the forked session"
+    );
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(injected_message),
+        "the injected message is the launch prompt"
     );
 
     // Should be in resume mode

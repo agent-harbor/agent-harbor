@@ -2265,6 +2265,16 @@ pub struct AppState {
     /// health/metadata ONLY — never credential plaintext.
     pub credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
 
+    /// Source of the chat history master key for `/api/v1/chat-history/*`
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Key storage"). The
+    /// production dependencies install a
+    /// [`ah_local_db::ChatHistoryMasterKeyLoader`] for
+    /// [`crate::config::ServerConfig::chat_history_key_storage`]; servers and
+    /// tests that configure none get an [`ah_local_db::UnavailableKeySource`],
+    /// so history endpoints answer `503 history-unavailable` rather than
+    /// touching the user's OS credential store.
+    pub chat_history_keys: Arc<dyn ah_local_db::ChatHistoryKeySource>,
+
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,
 
@@ -2399,6 +2409,15 @@ pub struct AppState {
 
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,
+
+    /// The daemon's UI credentials (WebUI login codes and sessions, the
+    /// Electron GUI's token), minted only over the control socket and checked
+    /// by `crate::data_auth` on data endpoints (SDS5).
+    pub ui_auth: Arc<crate::data_auth::UiAuth>,
+
+    /// Step-up grants, read budgets, masking and audit of data-endpoint reads
+    /// (`crate::data_access`, SDS6).
+    pub data_access: Arc<crate::data_access::DataAccess>,
 
     /// Tenant-scoped in-memory editor window focus broker.
     pub editor_windows: Arc<EditorWindowRegistry>,
@@ -3338,4 +3357,34 @@ pub trait ChannelRowApiClientResolver: Send + Sync {
         &self,
         row: &ah_bot_manager::SupervisorChannelRow,
     ) -> std::sync::Arc<dyn ah_bot_manager::TelegramApiClient>;
+}
+
+/// The chat history key source of a server that configured none: history is
+/// unavailable (`503 history-unavailable`) and no OS credential store is
+/// touched. Test harnesses and minimal servers use it.
+pub fn unconfigured_chat_history_keys() -> Arc<dyn ah_local_db::ChatHistoryKeySource> {
+    Arc::new(ah_local_db::UnavailableKeySource::new(
+        "this server has no chat history key source configured",
+    ))
+}
+
+/// The production chat history key source for `storage`: the OS credential
+/// store first, a `0600` key file only on Linux when configured or when no
+/// Secret Service exists, never a fallback key.
+///
+/// The daemon may let the store ask the user: it runs in the user's login
+/// session and serves the GUI, so after an update of an ad-hoc-signed build
+/// the macOS Keychain's "allow this build" dialog appears on the user's
+/// display, and answering it once is the only way the daemon's build gets on
+/// the item's access list. A request still waits at most the bounded prompt
+/// wait, and concurrent requests share one dialog
+/// (`specs/Encrypted-Chat-History-Database.md` § "Keystore prompts and
+/// updates").
+pub fn production_chat_history_keys(
+    storage: ah_local_db::ChatHistoryKeyStorage,
+) -> Arc<dyn ah_local_db::ChatHistoryKeySource> {
+    Arc::new(
+        ah_local_db::ChatHistoryMasterKeyLoader::new(storage)
+            .with_interaction(ah_local_db::KeystoreInteraction::Allowed),
+    )
 }

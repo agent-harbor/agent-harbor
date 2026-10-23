@@ -220,6 +220,42 @@ describe('ApiClient', () => {
     expect(session.agent.type).toBe('claude-code');
   });
 
+  it('keeps the context-reconstruction annotation of a session restored by replay', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          id: 'session-3',
+          status: 'queued',
+          createdAt: '2026-10-18T07:00:00Z',
+          task: { prompt: 'first user turn\n\ncontinue' },
+          agent: { agent: { software: 'agy', version: 'latest' } },
+          vcs: {},
+          runtime: { type: 'local' },
+          links: {
+            self: '/api/v1/sessions/session-3',
+            events: '/api/v1/sessions/session-3/events',
+            logs: '/api/v1/sessions/session-3/logs',
+          },
+          contextReconstruction: 'replay',
+          contextReconstructionWarning: 'AntiGravity cannot resume a restored session',
+        }),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const session = await client.getSession('session-3');
+
+    expect(session.contextReconstruction).toBe('replay');
+    expect(session.contextReconstructionWarning).toBe(
+      'AntiGravity cannot resume a restored session',
+    );
+  });
+
   it('fetches starting-point branch-maintenance status without normalizing nested wire fields', async () => {
     const body = {
       configuredTrackedRefs: [
@@ -1137,5 +1173,150 @@ describe('ApiClient', () => {
 
       vi.unstubAllGlobals();
     });
+  });
+});
+
+describe('ApiClient account limits', () => {
+  afterEach(() => {
+    TestEventSource.instances = [];
+    if (originalEventSource) {
+      globalThis.EventSource = originalEventSource;
+    } else {
+      Reflect.deleteProperty(globalThis, 'EventSource');
+    }
+    vi.restoreAllMocks();
+  });
+
+  function jsonFetch(body: unknown) {
+    return vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify(body),
+    });
+  }
+
+  it('lists account limits with the REST query names and encodes an account id', async () => {
+    const fetchMock = jsonFetch({ now_ms: 1, accounts: [] });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const list = await client.listAccountLimits({
+      provider: 'anthropic',
+      agent: 'claude',
+      sort: 'provider',
+      changed_since: 0,
+    });
+    expect(list).toEqual({ now_ms: 1, accounts: [] });
+    await client.listAccountLimits();
+    await client.getAccountLimits('claude:work-a');
+
+    const urls = fetchMock.mock.calls.map(([url]) => url);
+    const log = writeTestLog('account-limits-urls', urls.join('\n'));
+    expect(urls, testLogHint(log)).toEqual([
+      'http://example.test/api/v1/account-limits?provider=anthropic&agent=claude&sort=provider&changed_since=0',
+      'http://example.test/api/v1/account-limits',
+      'http://example.test/api/v1/account-limits/claude%3Awork-a',
+    ]);
+  });
+
+  it('posts a manual refresh with the WebUI header and returns accepted or refused', async () => {
+    const replies = [
+      { status: 202, body: { refresh_id: 'r-1', accounts: ['claude:work-a'] } },
+      { status: 409, body: { reason: 'backoff', until_ms: 1_800_000_300_000 } },
+      { status: 202, body: { refresh_id: 'r-2', accounts: [], skipped: [] } },
+    ];
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      const reply = replies.shift();
+      return {
+        ok: reply!.status < 300,
+        status: reply!.status,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify(reply!.body),
+      };
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const accepted = await client.refreshAccountLimits('claude:work-a');
+    const refused = await client.refreshAccountLimits('claude:work-a');
+    const all = await client.refreshAccountLimits(undefined, {
+      collectors: ['anthropic.oauth_usage'],
+    });
+
+    expect(accepted).toEqual({
+      status: 'accepted',
+      accepted: { refresh_id: 'r-1', accounts: ['claude:work-a'] },
+    });
+    expect(refused).toEqual({
+      status: 'refused',
+      refused: { reason: 'backoff', until_ms: 1_800_000_300_000 },
+    });
+    expect(all.status).toBe('accepted');
+    const calls = fetchMock.mock.calls.map(([url, init]) => ({
+      url,
+      method: (init as RequestInit).method,
+      requestedWith: new Headers((init as RequestInit).headers).get('x-ah-requested-with'),
+      body: (init as RequestInit).body,
+    }));
+    const log = writeTestLog('account-limits-refresh', JSON.stringify(calls, null, 2));
+    expect(calls, testLogHint(log)).toEqual([
+      {
+        url: 'http://example.test/api/v1/account-limits/claude%3Awork-a/refresh',
+        method: 'POST',
+        requestedWith: 'webui',
+        body: '{}',
+      },
+      {
+        url: 'http://example.test/api/v1/account-limits/claude%3Awork-a/refresh',
+        method: 'POST',
+        requestedWith: 'webui',
+        body: '{}',
+      },
+      {
+        url: 'http://example.test/api/v1/account-limits/refresh',
+        method: 'POST',
+        requestedWith: 'webui',
+        body: '{"collectors":["anthropic.oauth_usage"]}',
+      },
+    ]);
+  });
+
+  it('subscribes to the account limits events and parses their data', () => {
+    globalThis.EventSource = TestEventSource as unknown as typeof EventSource;
+    const client = new ApiClient({ baseUrl: 'http://example.test/api/v1' });
+    const received: unknown[] = [];
+
+    client.subscribeAccountLimits(event => received.push(event), { provider: 'openai-chatgpt' });
+
+    const source = TestEventSource.instances[0];
+    expect(source?.url).toBe(
+      'http://example.test/api/v1/account-limits/events?provider=openai-chatgpt',
+    );
+    const handlers = new Map(
+      (source?.addEventListener.mock.calls ?? []).map(
+        ([type, handler]) => [type, handler] as [string, (event: MessageEvent<string>) => void],
+      ),
+    );
+    expect([...handlers.keys()]).toEqual([
+      'snapshot',
+      'window_updated',
+      'credentials_updated',
+      'refresh_started',
+      'refresh_finished',
+    ]);
+
+    handlers.get('snapshot')?.({ data: '{"now_ms":5,"accounts":[]}' } as MessageEvent<string>);
+    handlers.get('window_updated')?.({
+      data: '{"account_id":"codex:work-b","now_ms":6}',
+    } as MessageEvent<string>);
+    expect(received).toEqual([
+      { type: 'snapshot', data: { now_ms: 5, accounts: [] } },
+      { type: 'window_updated', data: { account_id: 'codex:work-b', now_ms: 6 } },
+    ]);
   });
 });

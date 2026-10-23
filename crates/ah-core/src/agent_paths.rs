@@ -48,12 +48,89 @@
 //!
 //! [`etcetera`]: https://docs.rs/etcetera
 //!
+//! # OpenCode
+//!
+//! Unlike goose, OpenCode uses the XDG layout on EVERY platform, Windows and
+//! macOS included. Its global paths come from the XDG base directories
+//! (`xdg-basedir` until August 2026, then an inlined copy of the same rule):
+//!
+//! ```text
+//! // opencode packages/util/src/global-roots.ts (dev, 2026-08)
+//! const home = os.homedir()
+//! const data = process.env.XDG_DATA_HOME || (home ? path.join(home, ".local", "share") : undefined)
+//! // roots(app).data = path.join(data, "opencode")
+//! ```
+//!
+//! The released binaries 1.14.51 to 1.18.31 carry the same expression in
+//! their embedded bundle. So OpenCode's data directory (the one that holds
+//! `opencode.db`, `storage/`, `snapshot/`, `log/` and `auth.json`) is
+//! `$XDG_DATA_HOME/opencode` when that variable is set and non-empty, and
+//! `~/.local/share/opencode` otherwise:
+//!
+//! | | data dir |
+//! |---|---|
+//! | Linux, macOS, Windows | `$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`) |
+//!
+//! OpenCode has no `%LOCALAPPDATA%` or `~/Library/Application Support`
+//! default. On Windows, though, `XDG_DATA_HOME` is usually set to
+//! `%LOCALAPPDATA%` when it is set at all (Windows' counterpart of
+//! `~/.local/share`), and a store written under it stays there when the
+//! variable later changes or is absent from the reader's environment
+//! (eli-pc: `opencode.db` with 1,129 sessions under `%LOCALAPPDATA%\opencode`,
+//! and an older store under `~\.local\share\opencode`). A reader of whole
+//! stores therefore reads every directory of
+//! [`opencode_data_dir_candidates`], and a writer targets the one directory
+//! OpenCode would use now, [`opencode_data_dir`].
+//!
+//! Two OpenCode inputs are deliberately not modeled:
+//!
+//! - a relative `XDG_DATA_HOME`: OpenCode joins it to its own working
+//!   directory, which a reader cannot know. The XDG Base Directory
+//!   Specification says such a value "should be considered invalid and
+//!   ignored"; it is ignored here, so the default directory applies;
+//! - `OPENCODE_DB`: names the database file itself (relative to the data
+//!   directory unless absolute), a per-run override used by tests. A store
+//!   under an arbitrary name is not recognizable by its path.
+//!
+//! References:
+//! - OpenCode global roots: <https://github.com/anomalyco/opencode/blob/dev/packages/util/src/global-roots.ts>
+//!   (formerly `packages/opencode/src/global/index.ts` of `sst/opencode`)
+//! - `xdg-basedir`: <https://github.com/sindresorhus/xdg-basedir/blob/main/index.js>
+//! - XDG Base Directory Specification: <https://specifications.freedesktop.org/basedir-spec/latest/>
+//!
 //! # Gemini
 //!
 //! Gemini CLI identifies a project by TWO different spellings of the same
 //! directory, and they must never be swapped. See [`gemini_project_key`].
+//!
+//! # Codex
+//!
+//! Codex finds a thread by UUID among the rollouts under `$CODEX_HOME/sessions`.
+//! See [`codex_rollout_relative_path`].
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+
+/// The rollout path, relative to `$CODEX_HOME`, under which `codex` finds the
+/// thread `thread_id` created at `created_at`:
+/// `sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<thread_id>.jsonl`.
+///
+/// `codex` looks a thread up by ID in its state database and falls back to a
+/// search of `sessions/` for a rollout named after the ID, so `thread_id` must
+/// be the `id` in the file's `session_meta` header
+/// (`ah_agents::CodexSessionWriter` writes both).
+pub fn codex_rollout_relative_path(thread_id: &str, created_at: DateTime<Utc>) -> PathBuf {
+    PathBuf::from("sessions")
+        .join(created_at.format("%Y").to_string())
+        .join(created_at.format("%m").to_string())
+        .join(created_at.format("%d").to_string())
+        .join(format!(
+            "rollout-{}-{thread_id}.jsonl",
+            created_at.format("%Y-%m-%dT%H-%M-%S")
+        ))
+}
 
 /// AH control-plane state belongs to the ACP client/recorder, not to the
 /// untrusted vendor subprocess it launches. Both the HOME-projection filter in
@@ -145,19 +222,121 @@ pub fn gemini_project_key(project_path: &Path) -> String {
     }
 }
 
-/// Claude Code's per-project directory name for `project_path`.
+/// Claude Code caps a project directory name at this many characters; a
+/// longer name is truncated and suffixed with a hash of the path
+/// ([`claude_project_dir_name`]).
+pub const CLAUDE_MAX_PROJECT_DIR_NAME_LEN: usize = 200;
+
+/// Claude Code's per-project directory name (its "slug") for `project_path`.
 ///
 /// Claude Code stores a session as
-/// `~/.claude/projects/<encoded project path>/<session-id>.jsonl` and encodes
-/// the path by replacing every character outside `[A-Za-z0-9]` with `-`
-/// (`A.replace(/[^a-zA-Z0-9]/g, "-")` in the CLI). Kept in step with
-/// `ah_agents::claude_code::session_writer::encode_project_path`, which uses the
-/// same rule for the writer's own storage pattern.
+/// `$CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl` (`CLAUDE_CONFIG_DIR`
+/// defaults to `~/.claude`). The slug replaces every UTF-16 code unit of the
+/// path outside `[A-Za-z0-9]` with `-` (`path.replace(/[^a-zA-Z0-9]/g, "-")`
+/// in the CLI): `/home/u/my.repo` becomes `-home-u-my-repo`, `é` becomes one
+/// `-`, and a character outside the Basic Multilingual Plane (a surrogate
+/// pair in JavaScript) becomes two.
+///
+/// A slug longer than [`CLAUDE_MAX_PROJECT_DIR_NAME_LEN`] is cut to that
+/// length and suffixed with `-` and the path's hash: the 32-bit Java-style
+/// string hash (`h = h * 31 + unit`, wrapping) over the path's UTF-16 code
+/// units, its absolute value written in base 36. That rule was confirmed
+/// against Claude Code 2.1.300, which stored working directories of 259 and
+/// 344 UTF-16 units under the directory names this function produces.
+///
+/// This is a pure string function and does not canonicalize: Claude Code
+/// derives the slug from its process working directory, which the kernel
+/// reports with symlinks resolved, so pass the canonical path
+/// (`ah_agents::claude_code::session_store::claude_project_dir_for_cwd` does).
+///
+/// It is not the key of Claude Code's trust configuration in `.claude.json`
+/// (`ah_agents::claude::claude_project_key`, the raw path). It is the one
+/// implementation of the slug: `ah_agents::claude_code::session_store` and the
+/// Claude Code session writer's storage pattern call it.
 pub fn claude_project_dir_name(project_path: &Path) -> String {
+    let text = project_path.to_string_lossy();
+    let slug: String = text
+        .encode_utf16()
+        .map(|unit| match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte),
+            _ => '-',
+        })
+        .collect();
+    if slug.len() <= CLAUDE_MAX_PROJECT_DIR_NAME_LEN {
+        return slug;
+    }
+    // `slug` is ASCII, so byte and character offsets agree.
+    format!(
+        "{}-{}",
+        &slug[..CLAUDE_MAX_PROJECT_DIR_NAME_LEN],
+        java_string_hash_base36(&text)
+    )
+}
+
+/// JavaScript's `Math.abs(hash).toString(36)` of the 32-bit Java-style string
+/// hash over UTF-16 code units, which Claude Code appends to a truncated slug.
+fn java_string_hash_base36(text: &str) -> String {
+    let hash = text.encode_utf16().fold(0i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+    });
+    // `unsigned_abs` keeps `i32::MIN` exact, as `Math.abs` on a double does.
+    let mut value = hash.unsigned_abs();
+    if value == 0 {
+        return "0".to_string();
+    }
+    let mut digits = Vec::new();
+    while value > 0 {
+        let digit = (value % 36) as u8;
+        digits.push(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        });
+        value /= 36;
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("base-36 digits are ASCII")
+}
+
+/// Qwen Code's per-project directory name for `project_path`
+/// (`~/.qwen/projects/<name>/chats/<session-id>.jsonl`): every character
+/// outside `[A-Za-z0-9]` becomes `-` (qwen's `sanitizeCwd`), as
+/// `ah_agents::qwen_session` derives it. Claude Code's length cap
+/// ([`claude_project_dir_name`]) was measured against Claude Code only and is
+/// not assumed for Qwen Code.
+pub fn qwen_project_dir_name(project_path: &Path) -> String {
     project_path
         .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Grok Build's per-project directory name for `project_path`
+/// (`$GROK_HOME/sessions/<name>/<session-id>/`): the absolute path,
+/// percent-encoded byte by byte outside the URL-unreserved set, so `/` becomes
+/// `%2F` (docs/research/Grok-Session-File-Format.md, "CWD encoding"). A
+/// relative path is taken against the process working directory.
+pub fn grok_project_dir_name(project_path: &Path) -> String {
+    let absolute = if project_path.is_absolute() {
+        project_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(project_path)
+    };
+
+    absolute
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .map(|byte| match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (*byte as char).to_string()
+            }
+            b'/' => "%2F".to_string(),
+            other => format!("%{other:02X}"),
+        })
         .collect()
 }
 
@@ -356,6 +535,112 @@ pub fn goose_isolated_home_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
     ]
 }
 
+/// Name of OpenCode's directory below a data home (see the module docs).
+pub const OPENCODE_APP_DIR_NAME: &str = "opencode";
+
+/// The environment variable that relocates OpenCode's data home, on every
+/// platform.
+pub const OPENCODE_DATA_HOME_ENV_VAR: &str = "XDG_DATA_HOME";
+
+/// The Windows variable whose directory conventionally serves as
+/// `XDG_DATA_HOME` there (see the module docs).
+pub const WINDOWS_LOCAL_APP_DATA_ENV_VAR: &str = "LOCALAPPDATA";
+
+/// OpenCode's default data directory relative to a home directory:
+/// `.local/share/opencode` on every platform.
+pub fn opencode_data_dir_relative() -> PathBuf {
+    PathBuf::from(".local").join("share").join(OPENCODE_APP_DIR_NAME)
+}
+
+/// Windows' default `%LOCALAPPDATA%` relative to a home directory.
+pub fn windows_local_app_data_relative() -> PathBuf {
+    PathBuf::from("AppData").join("Local")
+}
+
+/// OpenCode's data directory below an explicit data home (`$XDG_DATA_HOME`).
+pub fn opencode_data_dir_under_data_home(data_home: &Path) -> PathBuf {
+    data_home.join(OPENCODE_APP_DIR_NAME)
+}
+
+/// A base directory taken from an environment value (`XDG_DATA_HOME`,
+/// `LOCALAPPDATA`), or `None` when the value cannot serve as one.
+///
+/// An unset or empty value is `None`, as OpenCode treats it (`||` on an empty
+/// string). A relative value (`data`, or `C:data` on Windows) is also `None`:
+/// OpenCode would resolve it against its own working directory, which a
+/// reader cannot know, and the XDG Base Directory Specification calls it
+/// invalid. Callers then fall back to the home-derived default. A rooted value
+/// is kept, including Windows' drive-relative `\data`, which Node and Rust
+/// both resolve on the current drive.
+pub fn rooted_env_dir(value: Option<&OsStr>) -> Option<PathBuf> {
+    let value = value.filter(|value| !value.is_empty())?;
+    let path = PathBuf::from(value);
+    path.has_root().then_some(path)
+}
+
+/// The data directory OpenCode itself uses for a user whose home is `home`
+/// and whose `XDG_DATA_HOME` is `xdg_data_home`: where a writer must put a
+/// store for that OpenCode to read it.
+pub fn opencode_data_dir(home: &Path, xdg_data_home: Option<&OsStr>) -> PathBuf {
+    rooted_env_dir(xdg_data_home)
+        .map(|data_home| opencode_data_dir_under_data_home(&data_home))
+        .unwrap_or_else(|| home.join(opencode_data_dir_relative()))
+}
+
+/// [`opencode_data_dir`] for this process's `XDG_DATA_HOME`.
+pub fn opencode_data_dir_for_current_env(home: &Path) -> PathBuf {
+    opencode_data_dir(
+        home,
+        std::env::var_os(OPENCODE_DATA_HOME_ENV_VAR).as_deref(),
+    )
+}
+
+/// Every directory that may hold an OpenCode store of the user whose home is
+/// `home`, most current first, without duplicate spellings: what a reader of
+/// whole stores (the import's audit, discovery) must read.
+///
+/// `env` looks up an environment variable; pass `|_| None` to read `home`
+/// alone, as if no variable were set (`ah session-file audit --root`). The
+/// directories are:
+///
+/// 1. `$XDG_DATA_HOME/opencode`, when `XDG_DATA_HOME` is a rooted path
+///    ([`rooted_env_dir`]): the directory OpenCode uses now;
+/// 2. `<home>/.local/share/opencode`: OpenCode's default on every platform;
+/// 3. on Windows only, `%LOCALAPPDATA%\opencode` (`LOCALAPPDATA` when it is a
+///    rooted path, else `<home>\AppData\Local`): the store of an OpenCode
+///    that ran with `XDG_DATA_HOME` set to `%LOCALAPPDATA%`, the conventional
+///    Windows value, read even when the reader's environment lacks it.
+///
+/// Two entries can still name one directory through a link or a different
+/// letter case; a reader that must not count a store twice compares the
+/// canonical paths of the directories that exist.
+pub fn opencode_data_dir_candidates(
+    home: &Path,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !candidates.contains(&dir) {
+            candidates.push(dir);
+        }
+    };
+    if let Some(data_home) = rooted_env_dir(env(OPENCODE_DATA_HOME_ENV_VAR).as_deref()) {
+        push(opencode_data_dir_under_data_home(&data_home));
+    }
+    push(home.join(opencode_data_dir_relative()));
+    if cfg!(windows) {
+        let local_app_data = rooted_env_dir(env(WINDOWS_LOCAL_APP_DATA_ENV_VAR).as_deref())
+            .unwrap_or_else(|| home.join(windows_local_app_data_relative()));
+        push(opencode_data_dir_under_data_home(&local_app_data));
+    }
+    candidates
+}
+
+/// [`opencode_data_dir_candidates`] for this process's environment.
+pub fn opencode_data_dir_candidates_for_current_env(home: &Path) -> Vec<PathBuf> {
+    opencode_data_dir_candidates(home, |variable| std::env::var_os(variable))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +670,40 @@ mod tests {
     /// Normalize to `/` so one expectation can describe both separators.
     fn norm(path: &Path) -> String {
         path.to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn java_hash_matches_javascript() {
+        assert_eq!(java_string_hash_base36(""), "0");
+        assert_eq!(java_string_hash_base36("a"), "2p");
+        // "hello".hashCode() == 99162322 in Java; base 36 "1n1e4y".
+        assert_eq!(java_string_hash_base36("hello"), "1n1e4y");
+        // A negative hash takes its absolute value: "polygenelubricants"
+        // hashes to i32::MIN, whose absolute value is 2^31 = "zik0zk".
+        assert_eq!(java_string_hash_base36("polygenelubricants"), "zik0zk");
+    }
+
+    #[test]
+    fn claude_project_dir_name_matches_claude_code_for_a_long_non_ascii_path() {
+        // Claude Code 2.1.300, run (with a temporary CLAUDE_CONFIG_DIR and the
+        // API pointed at a closed local port) in this 344-unit directory,
+        // created the project directory asserted here.
+        let path = format!(
+            "/private/tmp/claude-508/-Users-zahary-ah-session-migration/\
+             7a51eb70-6fb9-442d-9b57-8c56e676e5ad/scratchpad/slugcheck/w/{}/x_y.z/{}/\u{fc}n\u{ef}/end",
+            "Zq9".repeat(40),
+            "long dir ".repeat(10)
+        );
+        assert_eq!(path.encode_utf16().count(), 344);
+        assert_eq!(
+            claude_project_dir_name(Path::new(&path)),
+            "-private-tmp-claude-508--Users-zahary-ah-session-migration-\
+             7a51eb70-6fb9-442d-9b57-8c56e676e5ad-scratchpad-slugcheck-w-\
+             Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9-inb45a"
+        );
+        // Qwen Code's name is not capped.
+        assert_eq!(qwen_project_dir_name(Path::new(&path)).len(), 344);
+        assert_eq!(qwen_project_dir_name(Path::new("/a/b.c")), "-a-b-c");
     }
 
     #[test]
@@ -525,5 +844,187 @@ mod tests {
                 relative.display()
             );
         }
+    }
+
+    /// A per-test log of the OpenCode path resolutions, under
+    /// `target/test-logs/agent-paths/`. Its path and size are printed only
+    /// when the test fails.
+    struct PathsLog {
+        path: PathBuf,
+        text: String,
+    }
+
+    impl PathsLog {
+        fn new(name: &str) -> Self {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/agent-paths")
+                .join(uuid::Uuid::new_v4().to_string())
+                .join(format!("{name}.log"));
+            Self {
+                path,
+                text: String::new(),
+            }
+        }
+
+        fn record(&mut self, what: &str, value: &impl std::fmt::Debug) {
+            self.text.push_str(&format!("{what}: {value:?}\n"));
+        }
+    }
+
+    impl Drop for PathsLog {
+        // Test-only failure diagnostics, printed to the captured test stderr.
+        #[allow(clippy::disallowed_methods)]
+        fn drop(&mut self) {
+            let written = self
+                .path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&self.path, &self.text));
+            if std::thread::panicking() {
+                match written {
+                    Ok(()) => eprintln!(
+                        "agent-paths log: {} ({} bytes)",
+                        self.path.display(),
+                        self.text.len()
+                    ),
+                    Err(error) => eprintln!("cannot write {}: {error}", self.path.display()),
+                }
+            }
+        }
+    }
+
+    /// An absolute path on the current platform (`C:\…` on Windows, where
+    /// `/…` is not absolute).
+    fn absolute(tail: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\{}", tail.replace('/', r"\")))
+        } else {
+            PathBuf::from(format!("/{tail}"))
+        }
+    }
+
+    /// An environment of `vars` alone.
+    fn env_of(vars: &[(&str, &OsStr)]) -> impl Fn(&str) -> Option<OsString> {
+        let vars: Vec<(String, OsString)> = vars
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_os_string()))
+            .collect();
+        move |name| {
+            vars.iter()
+                .find(|(candidate, _)| candidate == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    /// With no variable set, OpenCode's data directory is
+    /// `~/.local/share/opencode` on every platform (it has no Windows or macOS
+    /// default of its own); on Windows the readers also look at
+    /// `%LOCALAPPDATA%\opencode`, defaulting `%LOCALAPPDATA%` to
+    /// `<home>\AppData\Local`.
+    #[test]
+    fn opencode_data_dir_is_the_xdg_default_on_every_platform() {
+        let mut log = PathsLog::new("opencode_data_dir_is_the_xdg_default_on_every_platform");
+        let home = absolute("home/user");
+        let xdg_default = home.join(".local").join("share").join("opencode");
+        assert_eq!(opencode_data_dir(&home, None), xdg_default);
+        assert_eq!(home.join(opencode_data_dir_relative()), xdg_default);
+
+        let candidates = opencode_data_dir_candidates(&home, |_| None);
+        log.record("candidates", &candidates);
+        let mut expected = vec![xdg_default];
+        if cfg!(windows) {
+            expected.push(home.join("AppData").join("Local").join("opencode"));
+        }
+        assert_eq!(candidates, expected);
+    }
+
+    /// An absolute `XDG_DATA_HOME` is where OpenCode writes now: the writer's
+    /// directory and the readers' first candidate. The default stays a
+    /// candidate, since a store written before the variable was set is still
+    /// there.
+    #[test]
+    fn opencode_xdg_data_home_override_comes_first() {
+        let mut log = PathsLog::new("opencode_xdg_data_home_override_comes_first");
+        let home = absolute("home/user");
+        let data_home = absolute("srv/data");
+        let env = env_of(&[(OPENCODE_DATA_HOME_ENV_VAR, data_home.as_os_str())]);
+        assert_eq!(
+            opencode_data_dir(&home, env(OPENCODE_DATA_HOME_ENV_VAR).as_deref()),
+            data_home.join("opencode")
+        );
+        let candidates = opencode_data_dir_candidates(&home, &env);
+        log.record("candidates", &candidates);
+        assert_eq!(candidates[0], data_home.join("opencode"));
+        assert_eq!(candidates[1], home.join(".local/share/opencode"));
+        assert_eq!(candidates.len(), if cfg!(windows) { 3 } else { 2 });
+    }
+
+    /// An empty `XDG_DATA_HOME` is unset to OpenCode (`||`), and a relative
+    /// one names a directory relative to OpenCode's own working directory,
+    /// which no reader knows: both fall back to the default, and neither
+    /// becomes a candidate relative to the reader's working directory.
+    #[test]
+    fn opencode_ignores_an_empty_or_relative_xdg_data_home() {
+        let mut log = PathsLog::new("opencode_ignores_an_empty_or_relative_xdg_data_home");
+        let home = absolute("home/user");
+        let unset = opencode_data_dir_candidates(&home, |_| None);
+        for value in ["", "relative/data", " ", "C:data"] {
+            let value = OsStr::new(value);
+            assert_eq!(
+                opencode_data_dir(&home, Some(value)),
+                home.join(".local/share/opencode"),
+                "XDG_DATA_HOME={value:?}"
+            );
+            let candidates =
+                opencode_data_dir_candidates(&home, env_of(&[(OPENCODE_DATA_HOME_ENV_VAR, value)]));
+            log.record(&format!("candidates for {value:?}"), &candidates);
+            assert_eq!(candidates, unset, "XDG_DATA_HOME={value:?}");
+        }
+    }
+
+    /// Windows: `LOCALAPPDATA` places the third candidate (a relative value
+    /// falls back to `<home>\AppData\Local`), and eli-pc's setting, where
+    /// `XDG_DATA_HOME` IS `%LOCALAPPDATA%`, lists that directory once.
+    /// Elsewhere `LOCALAPPDATA` means nothing.
+    #[test]
+    fn opencode_local_app_data_candidate_is_windows_only_and_listed_once() {
+        let mut log =
+            PathsLog::new("opencode_local_app_data_candidate_is_windows_only_and_listed_once");
+        let home = absolute("home/user");
+        let local = absolute("profiles/user/AppData/Local");
+        let candidates = opencode_data_dir_candidates(
+            &home,
+            env_of(&[(WINDOWS_LOCAL_APP_DATA_ENV_VAR, local.as_os_str())]),
+        );
+        log.record("LOCALAPPDATA only", &candidates);
+        if cfg!(windows) {
+            assert_eq!(
+                candidates,
+                vec![home.join(".local/share/opencode"), local.join("opencode")]
+            );
+        } else {
+            assert_eq!(candidates, vec![home.join(".local/share/opencode")]);
+        }
+
+        let relative = opencode_data_dir_candidates(
+            &home,
+            env_of(&[(WINDOWS_LOCAL_APP_DATA_ENV_VAR, OsStr::new("AppData"))]),
+        );
+        log.record("relative LOCALAPPDATA", &relative);
+        assert_eq!(relative, opencode_data_dir_candidates(&home, |_| None));
+
+        let same = opencode_data_dir_candidates(
+            &home,
+            env_of(&[
+                (OPENCODE_DATA_HOME_ENV_VAR, local.as_os_str()),
+                (WINDOWS_LOCAL_APP_DATA_ENV_VAR, local.as_os_str()),
+            ]),
+        );
+        log.record("XDG_DATA_HOME = LOCALAPPDATA", &same);
+        assert_eq!(
+            same,
+            vec![local.join("opencode"), home.join(".local/share/opencode")],
+            "the override is listed once, first"
+        );
     }
 }

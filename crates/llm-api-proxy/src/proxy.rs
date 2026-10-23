@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::account_limits::{AccountLimitRecorder, AccountLimitWindows};
 use crate::rate_limit_wait::{
     RateLimitWaitPolicy, RateLimitWaitSettings, SessionAccountBinding, SessionAccountLedger,
     unix_now_ms,
@@ -74,6 +75,32 @@ fn capture_response_headers(
         }
     }
     out
+}
+
+/// The shape of the credential a provider presents, which, with the agent,
+/// decides the limit provider of the account it serves
+/// (`ah_account_limits::limit_provider_for`; Account Limits Dashboard AL2).
+/// A browser-backend provider presents no credential to an API, so it has
+/// none.
+fn provider_credential_shape(
+    provider: &ProviderInfo,
+) -> Option<ah_account_limits::CredentialShape> {
+    use ah_account_limits::{CredentialAuth, CredentialFamily};
+    let family = if provider.name.eq_ignore_ascii_case("openrouter") {
+        CredentialFamily::OpenRouter
+    } else {
+        match provider.api_format {
+            ApiFormat::Anthropic => CredentialFamily::Anthropic,
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => CredentialFamily::OpenAi,
+        }
+    };
+    let auth = match provider.auth_mode {
+        AuthMode::ApiKey => CredentialAuth::ApiKey,
+        AuthMode::OAuthSubscription => CredentialAuth::OAuthSubscription,
+        AuthMode::BearerToken => CredentialAuth::BearerToken,
+        AuthMode::BrowserBackend => return None,
+    };
+    Some(ah_account_limits::CredentialShape { family, auth })
 }
 
 /// Parse `Retry-After` from a response header map. Honors the integer-seconds
@@ -340,26 +367,6 @@ impl DynamicCredentialSource {
             .iter()
             .position(|name| name == account_name)
             .unwrap_or(self.preferred_accounts.len())
-    }
-
-    /// The account's cached rate-limit telemetry
-    /// (`HealthTelemetry::rate_limits` in `accounts.toml`), the reset-time
-    /// fallback when a limit response carries none.
-    async fn cached_rate_limits(
-        &self,
-        account_name: &str,
-    ) -> Option<ah_credentials::RateLimitInfo> {
-        let registry = ah_credentials::AccountRegistry::new(ah_credentials::CredentialsConfig {
-            storage_path: Some(self.credentials_storage_path.clone()),
-            ..Default::default()
-        });
-        registry.load().await.ok()?;
-        registry
-            .active_accounts_for_agent(&self.agent)
-            .await
-            .into_iter()
-            .find(|account| account.name == account_name)
-            .and_then(|account| account.telemetry.rate_limits)
     }
 
     async fn load_primary_home_credential(
@@ -1572,21 +1579,22 @@ impl SessionManager {
         Some(config.active_account_label(provider_name))
     }
 
-    /// The cached rate-limit telemetry of `account_name`, read through the
-    /// provider's dynamic source (`None` without one).
-    async fn cached_rate_limits(
-        &self,
-        api_key: &str,
-        provider_name: &str,
-        account_name: &str,
-    ) -> Option<ah_credentials::RateLimitInfo> {
+    /// The account whose credential the session's next request to
+    /// `provider_name` carries (`ProviderCredentialState::active_account_name`
+    /// after a switch, else the session's bound primary account), or `None`
+    /// when the launcher named no account. Unlike
+    /// [`Self::active_account_label`] it never answers the `"primary"`
+    /// placeholder, so a limit observation is never attributed to an account
+    /// nobody named (Account Limits Dashboard AL2).
+    pub async fn serving_account(&self, api_key: &str, provider_name: &str) -> Option<String> {
         let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
-        let source = {
-            let config_cache = self.config_cache.read().await;
-            let (config, _) = config_cache.get(&config_hash)?;
-            config.dynamic_credential_sources.get(provider_name)?.clone()
-        };
-        source.cached_rate_limits(account_name).await
+        let config_cache = self.config_cache.read().await;
+        let (config, _) = config_cache.get(&config_hash)?;
+        config
+            .credential_state
+            .get(provider_name)
+            .and_then(|state| state.active_account_name.clone())
+            .or_else(|| config.primary_account_name(provider_name))
     }
 
     /// Refresh dynamic credential alternates for a provider from the on-disk
@@ -2079,6 +2087,17 @@ pub struct LlmApiProxy {
     /// Like the monitor bootstraps it belongs to one session, not to the
     /// routing configuration identical sessions may share.
     session_ledgers: Arc<RwLock<HashMap<String, Arc<SessionAccountLedger>>>>,
+    /// Account Limits Dashboard AL2: each prepared session's passive recorder of
+    /// provider limit headers, keyed by the session's API key. Present only when
+    /// the session binding names the daemon database, this device and the agent
+    /// ([`AccountLimitRecorder::for_session`]).
+    limit_recorders: Arc<RwLock<HashMap<String, Arc<AccountLimitRecorder>>>>,
+    /// Account Limits Dashboard AL9: each prepared session's reader of the
+    /// account limits store, the wait-out's cached reset fallback, keyed by
+    /// the session's API key. Present whenever the session binding names the
+    /// daemon database and the agent ([`AccountLimitWindows::for_session`]),
+    /// with or without a recorder.
+    limit_windows: Arc<RwLock<HashMap<String, Arc<AccountLimitWindows>>>>,
     /// Agent Notification Channel M5: each prepared `proxy-inject` session's
     /// response notes, keyed by the session's API key (kept apart from
     /// [`SessionConfig`] for the same reason as the bootstraps: the reader
@@ -2148,6 +2167,8 @@ impl LlmApiProxy {
             backend_router,
             monitor_bootstraps: Arc::new(RwLock::new(HashMap::new())),
             session_ledgers: Arc::new(RwLock::new(HashMap::new())),
+            limit_recorders: Arc::new(RwLock::new(HashMap::new())),
+            limit_windows: Arc::new(RwLock::new(HashMap::new())),
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
         })
     }
@@ -2207,6 +2228,8 @@ impl LlmApiProxy {
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
         self.monitor_bootstraps.write().await.remove(api_key);
         self.session_ledgers.write().await.remove(api_key);
+        self.limit_recorders.write().await.remove(api_key);
+        self.limit_windows.write().await.remove(api_key);
         self.note_injectors.write().await.remove(api_key);
         self.session_manager.end_session(api_key).await
     }
@@ -2220,6 +2243,10 @@ impl LlmApiProxy {
     /// A binding whose database cannot be opened is an error: a session whose
     /// account switches could not be persisted would silently drift from its
     /// durable `associated_account`.
+    ///
+    /// It also installs the session's passive limit-header recorder
+    /// (Account Limits Dashboard AL2), which opens that database lazily and
+    /// never fails the session: a recorder that cannot write only logs.
     pub async fn configure_session_rate_limits(
         &self,
         api_key: &str,
@@ -2230,8 +2257,39 @@ impl LlmApiProxy {
             Some(binding) => SessionAccountLedger::open(binding).await?,
             None => None,
         };
+        let recorder = AccountLimitRecorder::for_session(binding.as_ref(), settings.agent);
+        let windows = AccountLimitWindows::for_session(binding.as_ref(), settings.agent);
         self.install_session_rate_limits(api_key, settings.policy(), binding, ledger)
-            .await
+            .await?;
+        self.install_account_limit_recorder(api_key, recorder).await;
+        let mut readers = self.limit_windows.write().await;
+        match windows {
+            Some(windows) => {
+                readers.insert(api_key.to_string(), Arc::new(windows));
+            }
+            None => {
+                readers.remove(api_key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Install (or, with `None`, remove) the passive limit-header recorder of
+    /// the session whose API key is `api_key` (Account Limits Dashboard AL2).
+    pub async fn install_account_limit_recorder(
+        &self,
+        api_key: &str,
+        recorder: Option<AccountLimitRecorder>,
+    ) {
+        let mut recorders = self.limit_recorders.write().await;
+        match recorder {
+            Some(recorder) => {
+                recorders.insert(api_key.to_string(), Arc::new(recorder));
+            }
+            None => {
+                recorders.remove(api_key);
+            }
+        }
     }
 
     /// [`Self::configure_session_rate_limits`] with an explicit policy and an
@@ -2649,7 +2707,13 @@ impl LlmApiProxy {
                 }
             } else {
                 (
-                    self.send_provider_request(&provider, converted_request).await?,
+                    self.send_provider_request_recorded(
+                        api_key.as_deref(),
+                        None,
+                        &provider,
+                        converted_request,
+                    )
+                    .await?,
                     None,
                 )
             };
@@ -3097,6 +3161,92 @@ impl LlmApiProxy {
         })
     }
 
+    /// [`Self::send_provider_request`], recording the limit headers of the
+    /// response, successful or not, for the account whose credential the
+    /// request carried (Account Limits Dashboard AL2, spec § Rank 1).
+    ///
+    /// `sending_account` is that account when the caller tracks it: the
+    /// credential-switching loop knows which account `provider`'s headers
+    /// carry (it installed them), so its attribution cannot be moved by a
+    /// switch that another request of the same session makes meanwhile.
+    /// Otherwise (or for the `"primary"` placeholder) the session's serving
+    /// account is read, before the request is sent, so a failover that
+    /// completes while it is in flight cannot re-attribute its headers. The
+    /// recording never changes the result.
+    async fn send_provider_request_recorded(
+        &self,
+        api_key: Option<&str>,
+        sending_account: Option<&str>,
+        provider: &ProviderInfo,
+        request: serde_json::Value,
+    ) -> Result<ProviderResponse> {
+        let recording = match api_key {
+            Some(api_key) => self.limit_recording(api_key, sending_account, &provider.name).await,
+            None => None,
+        };
+        let result = self.send_provider_request(provider, request).await;
+        if let Some((recorder, account)) = recording {
+            let headers = match &result {
+                Ok(response) => Some(&response.headers),
+                Err(Error::Provider { headers, .. }) => Some(headers),
+                Err(_) => None,
+            };
+            if let Some(headers) = headers {
+                recorder.record_response(&account, provider_credential_shape(provider), headers);
+            }
+        }
+        result
+    }
+
+    /// The reset fallback for a limit response of `provider_name` that names
+    /// no reset time, for the account `sending_account` names (the session's
+    /// serving account for the `"primary"` placeholder): the spent window of
+    /// the account limits store of the session's daemon database, at `now_ms`
+    /// (milestone AL9; [`AccountLimitWindows::exhausted_window`]). A session
+    /// whose binding names no database has no fallback.
+    async fn cached_rate_limits(
+        &self,
+        api_key: &str,
+        sending_account: &str,
+        provider_name: &str,
+        now_ms: u64,
+    ) -> Option<ah_credentials::RateLimitInfo> {
+        let windows = self.limit_windows.read().await.get(api_key).cloned()?;
+        let account =
+            self.attributed_account(api_key, Some(sending_account), provider_name).await?;
+        windows
+            .exhausted_window(&account, i64::try_from(now_ms).unwrap_or(i64::MAX))
+            .await
+    }
+
+    /// The session's limit-header recorder and the account its next request
+    /// to `provider_name` is attributed to, when it has both.
+    async fn limit_recording(
+        &self,
+        api_key: &str,
+        sending_account: Option<&str>,
+        provider_name: &str,
+    ) -> Option<(Arc<AccountLimitRecorder>, String)> {
+        let recorder = self.limit_recorders.read().await.get(api_key).cloned()?;
+        let account = self.attributed_account(api_key, sending_account, provider_name).await?;
+        Some((recorder, account))
+    }
+
+    /// The account a request of the session to `provider_name` is attributed
+    /// to: `sending_account` when it names one, else (for `None` or the
+    /// `"primary"` placeholder) the session's serving account.
+    async fn attributed_account(
+        &self,
+        api_key: &str,
+        sending_account: Option<&str>,
+        provider_name: &str,
+    ) -> Option<String> {
+        match sending_account.filter(|account| *account != "primary") {
+            Some(account) => Some(account.to_string()),
+            None => self.session_manager.serving_account(api_key, provider_name).await,
+        }
+    }
+
     /// Send the request, transparently switching credentials on account/quota
     /// faults. Returns the response paired with the credentials account that
     /// ACTUALLY served the successful response (Platform-Analytics PM1) — this
@@ -3141,7 +3291,15 @@ impl LlmApiProxy {
         let mut holds: u32 = 0;
 
         loop {
-            let error = match self.send_provider_request(&active_provider, request.clone()).await {
+            let error = match self
+                .send_provider_request_recorded(
+                    Some(api_key),
+                    Some(&active_account),
+                    &active_provider,
+                    request.clone(),
+                )
+                .await
+            {
                 // The account currently active is the one that served this
                 // successful response (including after any prior switch below).
                 Ok(response) => {
@@ -3176,8 +3334,7 @@ impl LlmApiProxy {
                 .unwrap_or_else(|| active_account.clone());
             let now_ms = unix_now_ms();
             let cached_limits = self
-                .session_manager
-                .cached_rate_limits(api_key, &active_provider.name, &account_label)
+                .cached_rate_limits(api_key, &active_account, &active_provider.name, now_ms)
                 .await;
             let fault = ah_credentials::classify_upstream_fault(
                 status,
@@ -4610,6 +4767,173 @@ mod tests {
         assert_eq!(
             ids,
             vec![ah_domain_types::model_defaults::provider_model("xai")]
+        );
+    }
+
+    /// AL9 verification: a 429 that names no reset time falls back to the
+    /// account limits store of the session's daemon database, and takes the
+    /// reset of the window that is spent: with `rolling_5h` limited (reset in
+    /// 20 m) and `weekly` ok (reset in 5 d), the wait-out sees 20 m. The
+    /// fallback needs only the database, not a recorder, so a session whose
+    /// launch resolved no device id (or has no daemon session row) keeps it.
+    /// The store is a real SQLite daemon database written through the store's
+    /// own API; the session is a real prepared proxy session.
+    #[tokio::test]
+    async fn test_cached_reset_fallback_uses_the_exhausted_window() {
+        use crate::account_limits::{AccountLimitRecorder, DaemonDatabaseSink};
+        use ah_credentials::account_limits::{LimitSource, WindowKind, rate_limit_observation};
+        use ah_credentials::{RateLimitInfo, UpstreamFault, classify_upstream_fault};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let database_path = temp.path().join("daemon.sqlite");
+        let now_ms = crate::rate_limit_wait::unix_now_ms();
+        let at = |offset_ms: u64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now_ms + offset_ms) as i64)
+        };
+        let account = ah_credentials::Account::new("work-a".to_string(), AgentSoftware::Claude);
+        let observed_at = at(0).expect("now");
+        let five_hour_spent = RateLimitInfo {
+            requests_used: Some(50),
+            requests_limit: Some(50),
+            requests_remaining: Some(0),
+            reset_at: at(20 * 60_000),
+            window_seconds: Some(18_000),
+            observed_at,
+            ..RateLimitInfo::default()
+        };
+        let weekly_ok = RateLimitInfo {
+            requests_used: Some(40),
+            requests_limit: Some(100),
+            requests_remaining: Some(60),
+            reset_at: at(5 * 24 * 3_600_000),
+            window_seconds: Some(604_800),
+            observed_at,
+            ..RateLimitInfo::default()
+        };
+        {
+            let database = ah_local_db::Database::open_sqlite_path(
+                &database_path,
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .expect("daemon database");
+            let store = ah_local_db::AccountLimitStore::new(database.pool());
+            for (kind, reading) in [
+                (WindowKind::Rolling5h, &five_hour_spent),
+                (WindowKind::Weekly, &weekly_ok),
+            ] {
+                let observation = rate_limit_observation(
+                    &account,
+                    kind,
+                    "",
+                    reading,
+                    LimitSource::ProxyHeader,
+                    "dev-al9-proxy",
+                );
+                store
+                    .record_observation(
+                        ah_local_db::DEFAULT_TENANT_ID,
+                        &observation,
+                        None,
+                        now_ms as i64,
+                    )
+                    .await
+                    .expect("record a window");
+            }
+            database.close().await;
+        }
+
+        let (proxy, api_key) = proxy_with_switching_session_for_provider(
+            "http://127.0.0.1:9".to_string(),
+            "anthropic".to_string(),
+            AuthMode::OAuthSubscription,
+        )
+        .await;
+        // Without a store the session has no fallback.
+        assert_eq!(
+            proxy.cached_rate_limits(&api_key, "work-a", "anthropic", now_ms).await,
+            None
+        );
+        // The binding a launch without a daemon session row sends: the daemon
+        // database, but no session and no device id. Nothing is recorded (no
+        // recorder), yet the fallback reads the store.
+        proxy
+            .configure_session_rate_limits(
+                &api_key,
+                &RateLimitWaitSettings {
+                    wait_out_session_limit_up_to_secs: Some(15 * 60),
+                    agent: Some(AgentSoftware::Claude),
+                },
+                Some(SessionAccountBinding {
+                    database: Some(database_path.clone()),
+                    associated_account: Some("work-a".to_string()),
+                    provider: Some("anthropic".to_string()),
+                    ..SessionAccountBinding::default()
+                }),
+            )
+            .await
+            .expect("configure the session");
+        assert!(
+            proxy.limit_recorders.read().await.get(&api_key).is_none(),
+            "no device id, so nothing is recorded"
+        );
+
+        let cached = proxy
+            .cached_rate_limits(&api_key, "work-a", "anthropic", now_ms)
+            .await
+            .expect("the spent 5-hour window");
+        assert_eq!(cached.reset_at, five_hour_spent.reset_at);
+        assert_eq!(cached.window_seconds, Some(18_000));
+
+        // A bare 429 (no reset header, no body reset, no Retry-After).
+        let fault = classify_upstream_fault(429, &HashMap::new(), "{}", now_ms, Some(&cached));
+        let UpstreamFault::TimeBoundedLimit(reset) = fault else {
+            panic!("expected a time-bounded limit, got {fault:?}");
+        };
+        assert_eq!(reset.reset_at_ms, now_ms + 20 * 60_000);
+        assert_eq!(reset.source, ah_credentials::ResetSource::CachedTelemetry);
+
+        // Another account's windows are not this account's.
+        assert_eq!(
+            proxy.cached_rate_limits(&api_key, "work-b", "anthropic", now_ms).await,
+            None
+        );
+        // Once the 5-hour reset has passed, nothing is held any more: the ok
+        // weekly window's far reset is never taken for the spent window's.
+        assert_eq!(
+            proxy
+                .cached_rate_limits(&api_key, "work-a", "anthropic", now_ms + 21 * 60_000)
+                .await,
+            None
+        );
+
+        // A session that also records (device id resolved) reads the same
+        // store through the same reader.
+        proxy
+            .install_account_limit_recorder(
+                &api_key,
+                Some(AccountLimitRecorder::new(
+                    Arc::new(DaemonDatabaseSink::new(
+                        database_path,
+                        ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                    )),
+                    AgentSoftware::Claude,
+                    "dev-al9-proxy".to_string(),
+                )),
+            )
+            .await;
+        assert_eq!(
+            proxy
+                .cached_rate_limits(&api_key, "work-a", "anthropic", now_ms)
+                .await
+                .and_then(|cached| cached.reset_at),
+            five_hour_spent.reset_at
+        );
+        // Ending the session drops its reader.
+        proxy.end_session(&api_key).await.expect("end the session");
+        assert_eq!(
+            proxy.cached_rate_limits(&api_key, "work-a", "anthropic", now_ms).await,
+            None
         );
     }
 

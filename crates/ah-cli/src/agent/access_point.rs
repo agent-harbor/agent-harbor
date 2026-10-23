@@ -1768,6 +1768,10 @@ fn derive_executor_spiffe_prefix(server_id: &str) -> Option<String> {
     Some(format!("spiffe://{trust_domain}/ah/executor/*"))
 }
 
+/// See [`AccessPointArgs::recording_upload_signer`].
+pub type RecordingUploadSignerCell =
+    Arc<std::sync::OnceLock<Option<ah_rest_server::recording_upload_auth::RecordingUploadTokens>>>;
+
 #[derive(Debug, Clone, Args)]
 pub struct AccessPointArgs {
     /// Unix-domain socket path to bind for ACP clients (default: platform path)
@@ -1983,6 +1987,13 @@ pub struct AccessPointArgs {
     /// Target tokens-per-second value reported in the tray feed.
     #[arg(long = "target-tokens-per-sec", hide = true)]
     pub target_tokens_per_sec: Option<f64>,
+
+    /// The signer of enrolled executors' recording-upload tokens, resolved
+    /// once ([`Self::recording_upload_tokens`]) and shared by this process's
+    /// fleet gateway (which issues them) and REST stack (which verifies them).
+    /// Shared across clones so both halves see the same per-process key.
+    #[arg(skip)]
+    pub recording_upload_signer: RecordingUploadSignerCell,
 }
 
 impl AccessPointArgs {
@@ -2416,6 +2427,8 @@ impl AccessPointArgs {
                 .unwrap_or(0.0)
         });
 
+        let token_signing_key = self.load_token_signing_key().await?;
+        let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
             control_sock_path,
@@ -2437,8 +2450,40 @@ impl AccessPointArgs {
             executor_presence: shared_executor_presence,
             host_registry: shared_host_registry,
             executor_session_router: shared_executor_router,
-            token_signing_key: self.load_token_signing_key().await?,
+            token_signing_key,
+            recording_upload_tokens,
+            // `ah server start` is a server: it never runs the account limits
+            // refresh scheduler (AL10, spec § Refresh scheduler).
+            account_limits_scheduler: false,
         })
+    }
+
+    /// Whether this daemon-mode invocation (`--no-access-point-loop`) is the
+    /// per-user **device daemon**, which runs the account limits refresh
+    /// scheduler (AL10, `specs/Account-Limits-Dashboard.md` § Refresh
+    /// scheduler), rather than a hosted server role that reuses daemon mode.
+    ///
+    /// Daemon mode is shared by the auto-daemonization spawn targets (the
+    /// workstation daemon, with or without the VM-session fleet listener, and
+    /// the hot-upgrade successor) and by two server roles:
+    ///
+    /// * the OSS fleet hub (`nix/nixos-modules/ah-fleet-hub.nix`), which
+    ///   passes a durable `--db-path` and a durable fleet identity
+    ///   (`--server-ca-cert`, `--server-token-key`);
+    /// * `ah server executor-gateway`, which sets `--no-rest`, a PostgreSQL
+    ///   `--db-url` and an operator-managed identity.
+    ///
+    /// No auto-daemonization spawner passes any of those, so each marks a
+    /// server: a server never runs the scheduler, because it would poll the
+    /// accounts a second time and usually holds no account credentials.
+    fn is_device_daemon(&self) -> bool {
+        let identity = &self.fleet_identity;
+        self.db_url.is_none()
+            && self.db_path.is_none()
+            && !self.no_rest
+            && identity.mode == FleetServerIdentityMode::Dev
+            && identity.server_ca_cert.is_none()
+            && identity.server_token_key.is_none()
     }
 
     /// Build a [`crate::daemon::runtime::UnifiedServerConfig`] for the
@@ -2504,6 +2549,8 @@ impl AccessPointArgs {
                 .unwrap_or(0.0)
         });
 
+        let token_signing_key = self.load_token_signing_key().await?;
+        let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
             control_sock_path,
@@ -2522,7 +2569,12 @@ impl AccessPointArgs {
             executor_presence: shared_executor_presence,
             host_registry: shared_host_registry,
             executor_session_router: shared_executor_router,
-            token_signing_key: self.load_token_signing_key().await?,
+            token_signing_key,
+            recording_upload_tokens,
+            // The auto-daemonization spawn target is the device daemon: it
+            // runs the account limits refresh scheduler (AL10). The server
+            // roles that reuse daemon mode do not.
+            account_limits_scheduler: self.is_device_daemon(),
         })
     }
 
@@ -2775,7 +2827,12 @@ impl AccessPointArgs {
         // stateless-reset key is derived from it (Self-Hosted-Fleet M3), so a
         // restarted hub can tell executors their old connection is gone and
         // they reconnect at once instead of after the QUIC idle timeout.
-        let endpoint = match self.load_token_signing_key().await? {
+        let hub_key = self.load_token_signing_key().await?;
+        // Self-Hosted-Fleet M5: the gateway issues enrolled executors their
+        // recording-upload tokens with the signer the in-process REST stack
+        // verifies them with ([`Self::recording_upload_tokens`]).
+        let recording_upload_tokens = self.recording_upload_tokens(hub_key.as_deref());
+        let endpoint = match hub_key {
             Some(hub_key) => {
                 let socket = std::net::UdpSocket::bind(parsed_addr)
                     .with_context(|| format!("bind QUIC endpoint at {}", listen_addr))?;
@@ -2851,6 +2908,7 @@ impl AccessPointArgs {
             executor_router,
             host_registry,
             credential_key: executor_credential_key_from_env()?,
+            recording_upload_tokens,
         };
 
         // Accept incoming QUIC connections in a loop
@@ -3133,6 +3191,58 @@ impl AccessPointArgs {
 
     /// Load (or, on first start, generate) the persistent token-signing key
     /// named by `--server-token-key`. `None` without the flag.
+    /// The signer of enrolled executors' recording-upload tokens
+    /// (Self-Hosted-Fleet.md §3.5), resolved on first use and then shared by
+    /// the fleet gateway and the in-process REST stack.
+    ///
+    /// With a session signing secret (`AH_JWT_SECRET`, or derived from
+    /// `--server-token-key` on an API-key hub) the key is derived from it.
+    /// Without one, a hub that serves REST and runs the fleet gateway in this
+    /// process signs with a per-process random key, so a placed session's
+    /// recording still reaches the hub (tokens issued before a restart are
+    /// refused after it, and the executor asks for new ones). A dedicated
+    /// gateway without a secret issues none: no REST replica could verify a
+    /// key of its own.
+    fn recording_upload_tokens(
+        &self,
+        token_signing_key: Option<&ah_rest_server::enrollment::persistent::TokenSigningKey>,
+    ) -> Option<ah_rest_server::recording_upload_auth::RecordingUploadTokens> {
+        use ah_rest_server::recording_upload_auth::{
+            RecordingUploadSignerOrigin, RecordingUploadTokens,
+        };
+        self.recording_upload_signer
+            .get_or_init(|| {
+                let secret = crate::daemon::runtime::session_signing_secret(
+                    token_signing_key,
+                    crate::daemon::runtime::api_key_auth_configured_from_env(),
+                );
+                let rest_in_process = !self.no_rest && self.fleet_listen.is_some();
+                match RecordingUploadTokens::for_hub(secret.as_deref(), rest_in_process) {
+                    Some((tokens, RecordingUploadSignerOrigin::SessionSecret)) => Some(tokens),
+                    Some((tokens, RecordingUploadSignerOrigin::Ephemeral)) => {
+                        info!(
+                            "no session signing secret (AH_JWT_SECRET or --server-token-key): \
+                             enrolled executors' recording-upload tokens are signed with a \
+                             per-process key and re-issued after a restart"
+                        );
+                        Some(tokens)
+                    }
+                    None => {
+                        if self.fleet_listen.is_some() {
+                            warn!(
+                                "no session signing secret (AH_JWT_SECRET or --server-token-key) \
+                                 and no in-process REST server: this gateway issues no \
+                                 recording-upload tokens, so placed sessions' recordings stay \
+                                 on their executors"
+                            );
+                        }
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+
     async fn load_token_signing_key(
         &self,
     ) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
@@ -4088,6 +4198,11 @@ pub struct ExecutorConnectionContext {
     /// for its command ([`redeem_executor_credentials`]). `None`: every
     /// redemption is refused.
     pub credential_key: Option<ah_local_db::ExecutorCredentialKey>,
+    /// Signs the recording-upload tokens this gateway issues to enrolled
+    /// executors ([`issue_recording_upload_token`], Self-Hosted-Fleet.md §3.5).
+    /// `None` (no session signing secret): every request is refused.
+    pub recording_upload_tokens:
+        Option<ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
 }
 
 /// The deployment's executor credential key from `AH_EXECUTOR_CREDENTIAL_KEY`,
@@ -4182,6 +4297,69 @@ pub async fn redeem_executor_credentials(
     }
 }
 
+/// The single refusal code of [`issue_recording_upload_token`]; the reason is
+/// audited here and never told to the peer.
+pub const RECORDING_UPLOAD_REFUSED_CODE: &str = "recording_upload_refused";
+
+/// Answer an executor's [`ControlMessage::IssueRecordingUploadToken`]
+/// (Self-Hosted-Fleet.md §3.5, "The executor's recording credential").
+///
+/// `executor_id` and `org_id` are this connection's SVID-proven identity. The
+/// token is issued only for a session the hub placed on that executor
+/// ([`ah_rest_server::recording_upload_auth::issue_recording_upload_token`]),
+/// and lets the executor append to and finalize that session's recording, and
+/// nothing else. No token value is ever logged.
+pub async fn issue_recording_upload_token(
+    database: Option<&Database>,
+    tokens: Option<&ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
+    executor_id: &str,
+    org_id: &str,
+    request: &ah_connectivity::control_messages::IssueRecordingUploadToken,
+) -> ControlMessage {
+    use ah_connectivity::control_messages::{
+        RecordingUploadTokenIssued, RecordingUploadTokenRefused,
+    };
+    match ah_rest_server::recording_upload_auth::issue_recording_upload_token(
+        database,
+        tokens,
+        executor_id,
+        org_id,
+        &request.session_id,
+    )
+    .await
+    {
+        Ok((token, expires_in_secs)) => {
+            info!(
+                target: "ah_audit",
+                event = "recording_upload_token_issued",
+                executor_id = %executor_id,
+                org_id = %org_id,
+                session_id = %request.session_id,
+                expires_in_secs,
+                "issued an executor its session's recording-upload token"
+            );
+            ControlMessage::RecordingUploadTokenIssued(RecordingUploadTokenIssued {
+                token,
+                expires_in_secs,
+            })
+        }
+        Err(reason) => {
+            warn!(
+                target: "ah_audit",
+                event = "recording_upload_token_refused",
+                executor_id = %executor_id,
+                org_id = %org_id,
+                session_id = %request.session_id,
+                reason = %reason,
+                "refused an executor's recording-upload token"
+            );
+            ControlMessage::RecordingUploadTokenRefused(RecordingUploadTokenRefused {
+                code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+            })
+        }
+    }
+}
+
 /// Handle a single executor QUIC connection.
 ///
 /// This function implements the executor enrollment protocol:
@@ -4217,6 +4395,7 @@ pub async fn handle_executor_connection(
         executor_router,
         host_registry,
         credential_key,
+        recording_upload_tokens,
     } = context;
     let expected_tenant_id = expected_tenant_id.as_str();
     let remote_addr = connection.remote_address();
@@ -4817,6 +4996,29 @@ pub async fn handle_executor_connection(
                                         command_id = %redeem.command_id,
                                         error = %err,
                                         "Failed to answer a credential redemption"
+                                    );
+                                }
+                            }
+                            // Self-Hosted-Fleet M5: the executor asks for the
+                            // recording-upload token of a session placed on it,
+                            // bound to this connection's SVID-proven executor
+                            // and organization.
+                            Ok(ControlMessage::IssueRecordingUploadToken(ask)) => {
+                                let answer = issue_recording_upload_token(
+                                    database.as_deref(),
+                                    recording_upload_tokens.as_ref(),
+                                    &executor_id,
+                                    &authoritative_tenant_id,
+                                    &ask,
+                                )
+                                .await;
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        session_id = %ask.session_id,
+                                        error = %err,
+                                        "Failed to answer a recording-upload token request"
                                     );
                                 }
                             }
@@ -6858,6 +7060,72 @@ mod tests {
         assert_eq!(unique_agent_prefix(&mut seen, "Goose"), "Goose");
     }
 
+    /// AL10: of the invocations that share daemon mode
+    /// (`--no-access-point-loop`), only the auto-daemonization spawn targets
+    /// run the account limits refresh scheduler; the fleet hub and the
+    /// executor gateway are servers. The argument lists mirror the spawners
+    /// (`rest_cli.rs`, the VM-session launcher in `agent/start.rs`,
+    /// `daemon/upgrade.rs`) and `nix/nixos-modules/ah-fleet-hub.nix`.
+    #[test]
+    fn test_only_the_device_daemon_runs_the_account_limits_scheduler() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["test", "--no-access-point-loop"];
+            argv.extend_from_slice(args);
+            TestCli::parse_from(argv).args
+        };
+        let device_daemons: [&[&str]; 4] = [
+            &[],
+            &["--acp-uds", "/tmp/acp.sock"],
+            &[
+                "--fleet-listen",
+                "127.0.0.1:0",
+                "--rest-port",
+                "0",
+                "--acp-uds",
+                "/tmp/acp.sock",
+            ],
+            &[
+                "--daemon-child",
+                "--upgrade-from",
+                "/tmp/server.pid",
+                "--pid-file",
+                "/tmp/server.pid",
+                "--control-sock",
+                "/tmp/control.sock",
+            ],
+        ];
+        for args in device_daemons {
+            assert!(parse(args).is_device_daemon(), "a device daemon: {args:?}");
+        }
+        let fleet_hub = [
+            "--rest-host",
+            "0.0.0.0",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+            "--db-path",
+            "/var/lib/ah-fleet-hub/daemon.sqlite",
+            "--server-ca-cert",
+            "/var/lib/ah-fleet-hub/ca.pem",
+            "--server-ca-key",
+            "/var/lib/ah-fleet-hub/ca.key",
+            "--server-token-key",
+            "/var/lib/ah-fleet-hub/token.key",
+        ];
+        assert!(!parse(&fleet_hub).is_device_daemon(), "the fleet hub");
+        // Each server marker alone is enough.
+        let servers: [&[&str]; 6] = [
+            &["--db-path", "/srv/fleet.sqlite"],
+            &["--db-url", "postgres://gateway@db.example.invalid/fleet"],
+            &["--no-rest"],
+            &["--server-identity", "files"],
+            &["--server-ca-cert", "/srv/ca.pem"],
+            &["--server-token-key", "/srv/token.key"],
+        ];
+        for args in servers {
+            assert!(!parse(args).is_device_daemon(), "a server: {args:?}");
+        }
+    }
+
     #[test]
     fn test_parse_acp_uds_with_fleet() {
         // Custom UDS path with fleet services
@@ -6936,6 +7204,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            recording_upload_signer: RecordingUploadSignerCell::default(),
         };
 
         let result = args.load_fleet_config();
@@ -6990,6 +7259,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            recording_upload_signer: RecordingUploadSignerCell::default(),
         };
 
         let result = args.load_fleet_config();

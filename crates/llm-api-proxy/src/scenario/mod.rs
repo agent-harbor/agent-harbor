@@ -10879,7 +10879,7 @@ timeline:
         );
         assert_eq!(
             created_response.get("model").and_then(|value| value.as_str()),
-            Some("gpt-4o")
+            Some(ah_domain_types::model_defaults::OPENAI)
         );
         let mut saw_commentary_message = false;
         let mut saw_tool_call = false;

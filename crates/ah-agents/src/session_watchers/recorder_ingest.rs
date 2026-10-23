@@ -20,6 +20,7 @@
 //! [`SessionFileEvent`]: crate::session_watchers::SessionFileEvent
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -28,10 +29,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ah_core::agent_paths::{
-    GOOSE_PATH_ROOT_ENV_VAR, goose_data_home_env_var, goose_sessions_dir,
-    goose_sessions_dir_under_data_home, goose_sessions_dir_under_path_root,
+    GOOSE_PATH_ROOT_ENV_VAR, OPENCODE_DATA_HOME_ENV_VAR, goose_data_home_env_var,
+    goose_sessions_dir, goose_sessions_dir_under_data_home, goose_sessions_dir_under_path_root,
+    opencode_data_dir, opencode_data_dir_under_data_home, rooted_env_dir,
 };
 use ah_core::observed_events::AgentType;
+use ah_core::path_forms;
 use fs2::FileExt as _;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
@@ -41,6 +44,7 @@ use crate::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
     OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent, SessionFileWatcher,
+    stop_and_drain,
 };
 
 /// Poll interval while waiting for the agent's native session file to appear.
@@ -51,12 +55,14 @@ const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// immediately replace that initial inode before appending the real transcript.
 const SOURCE_STABILITY_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Maximum time to let a watcher consume source data flushed at child exit.
+/// Maximum time to let a watcher consume source data flushed at child exit
+/// before it is stopped. Stopping then still drains whatever it has read
+/// ([`stop_and_drain`]).
 const WATCHER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Delay before accepting a caught-up signal after child exit. This guarantees
-/// that polling watchers complete at least one post-exit scan instead of
-/// reusing a stale caught-up result from immediately before the final write.
+/// Delay before accepting a read-to-end signal after child exit. This
+/// guarantees that polling watchers complete at least one post-exit scan
+/// instead of reusing a stale result from immediately before the final write.
 const WATCHER_DRAIN_MINIMUM: Duration = Duration::from_millis(500);
 
 /// Maximum accepted native/host clock skew. A future timestamp must not be an
@@ -97,14 +103,47 @@ const NATIVE_SESSION_PENDING_TOOL_LIMIT: usize = 4096;
 #[derive(Clone, Debug, Default)]
 struct NativeSessionWatchBaseline {
     files: HashSet<PathBuf>,
-    /// Filesystem objects already present before launch. Tracking identity in
-    /// addition to path prevents a pre-spawn source from becoming eligible by
-    /// being renamed within the watched root after the child starts.
-    identities: HashSet<NativeSessionFileIdentity>,
+    /// Filesystem objects already present before launch, with their creation
+    /// time where the platform reports one. Tracking identity in addition to
+    /// path prevents a pre-spawn source from becoming eligible by being
+    /// renamed within the watched root after the child starts. The creation
+    /// time tells such a source apart from a new file that was handed the
+    /// inode number of a baseline file deleted since: see
+    /// [`Self::holds_object`].
+    identities: HashMap<NativeSessionFileIdentity, Option<SystemTime>>,
     /// Identity and session IDs already present in a shared SQLite store.
     /// Missing identity or session IDs means the pre-spawn store could not be
     /// proved stable, so that path remains ineligible for the entire launch.
     shared_stores: HashMap<PathBuf, NativeSessionSharedStoreBaseline>,
+}
+
+impl NativeSessionWatchBaseline {
+    /// Whether the object with `identity`, created at `created`, is one of the
+    /// files present before launch (possibly renamed since).
+    ///
+    /// `(st_dev, st_ino)` names one object only while it exists. Baseline
+    /// files are not held open (a large native home has thousands of them),
+    /// so once one is deleted the filesystem may give its inode number to the
+    /// next file it creates, and ext4 does so at once: a new session file
+    /// would then carry a baseline identity. A rename keeps an object's
+    /// creation (birth) time, and a new object gets a new one, so an identity
+    /// match whose creation times differ is a recycled number, not a baseline
+    /// file. When either creation time is unknown the match is trusted, which
+    /// keeps the candidate ineligible: a renamed pre-spawn file must never
+    /// become a source.
+    fn holds_object(
+        &self,
+        identity: NativeSessionFileIdentity,
+        created: Option<SystemTime>,
+    ) -> bool {
+        match self.identities.get(&identity) {
+            None => false,
+            Some(&baseline_created) => match (baseline_created, created) {
+                (Some(before), Some(now)) => before == now,
+                _ => true,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -132,6 +171,13 @@ pub struct NativeSessionWatchPlan {
 /// inequality means the path now names a different filesystem object (log
 /// rotation / atomic replace) rather than an appended-to one. `len` and
 /// `modified` are deliberately kept out of it — a rotation can reproduce both.
+///
+/// On Unix this is `(st_dev, st_ino)`, which names one object only while that
+/// object exists: once the last link and the last open descriptor are gone, the
+/// filesystem may hand the inode number to the next file it creates (ext4 does
+/// so immediately). A comparison that must survive a delete-and-recreate
+/// therefore needs the original kept alive, which is what
+/// [`NativeSessionSourceProof`] does by holding the source open.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(super) struct NativeSessionFileIdentity {
     primary: u64,
@@ -143,12 +189,45 @@ pub(super) struct NativeSessionFileIdentity {
 /// The filesystem identity is intentionally private. Callers can pin the
 /// declared session ID and revalidate the complete proof before forwarding an
 /// event, but cannot accidentally compare only path text or timestamps.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// On Unix the proof also holds the selected file open. That keeps its inode
+/// allocated for as long as the proof lives, so a file created after the
+/// source is deleted cannot be given the same `(st_dev, st_ino)` and pass
+/// [`Self::still_matches`] as the original. (Windows identities carry the NTFS
+/// sequence number, which changes when a file record is reused, and holding a
+/// handle there would get in the way of the agent replacing its own file.)
+///
+/// Shared SQLite stores (OpenCode's and Goose's databases) are not held open:
+/// closing any descriptor of a file drops every POSIX record lock this process
+/// holds on it, including the locks of the watchers' own SQLite connections
+/// to that database, and proofs are dropped on every discovery scan.
+#[derive(Clone, Debug)]
 struct NativeSessionSourceProof {
     session_id: String,
     parent_session_id: Option<String>,
     identity: NativeSessionFileIdentity,
+    /// When the selected file was created, where the platform reports it;
+    /// read from the same `stat` as `identity`. It tells the file apart from
+    /// a pre-spawn file whose inode number it was given
+    /// ([`NativeSessionWatchBaseline::holds_object`]).
+    created: Option<SystemTime>,
+    /// The selected file, open, so its inode number cannot be recycled
+    /// (`None` on Windows and for shared SQLite stores).
+    _inode_pin: Option<Arc<File>>,
 }
+
+/// Two proofs are equal when they name the same session in the same file; the
+/// descriptors that pin that file are not part of the comparison.
+impl PartialEq for NativeSessionSourceProof {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.parent_session_id == other.parent_session_id
+            && self.identity == other.identity
+            && self.created == other.created
+    }
+}
+
+impl Eq for NativeSessionSourceProof {}
 
 /// Require the same launch-owned source proof on consecutive discovery scans
 /// before opening a watcher. This keeps a native agent's initial atomic file
@@ -472,20 +551,27 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
             }
         }
         AgentType::OpenCode => {
-            if let Some(data_home) = child_env_lookup(env, "XDG_DATA_HOME").map(PathBuf::from) {
-                push(&mut roots, Some(data_home.join("opencode")));
+            // OpenCode honours `XDG_DATA_HOME` on every platform, Windows
+            // included, and otherwise uses `$HOME/.local/share/opencode`
+            // (`ah_core::agent_paths`, which also decides that an empty or
+            // relative value is no data home).
+            let data_home = child_env_lookup(env, OPENCODE_DATA_HOME_ENV_VAR);
+            if let Some(data_home) = rooted_env_dir(data_home.as_deref().map(OsStr::new)) {
+                push(
+                    &mut roots,
+                    Some(opencode_data_dir_under_data_home(&data_home)),
+                );
             } else if let Some(home) = explicit_child_home(env) {
-                push(&mut roots, Some(home.join(".local/share/opencode")));
+                push(&mut roots, Some(opencode_data_dir(&home, None)));
             }
             push(
                 &mut roots,
-                explicit_ah_managed_native_home(agent, env)
-                    .map(|h| h.join(".local/share/opencode")),
+                explicit_ah_managed_native_home(agent, env).map(|h| opencode_data_dir(&h, None)),
             );
             if roots.is_empty() {
                 push(
                     &mut roots,
-                    ah_managed_native_home(agent, env).map(|h| h.join(".local/share/opencode")),
+                    ah_managed_native_home(agent, env).map(|h| opencode_data_dir(&h, None)),
                 );
             }
         }
@@ -605,7 +691,12 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
 fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
     let path_str = path.to_string_lossy().replace('\\', "/");
     match agent {
-        AgentType::ClaudeCode => path.extension().is_some_and(|ext| ext == "jsonl"),
+        // Every `.jsonl` of the projects store but the workflow tool's
+        // journal, which sits beside the sub-agent transcripts it starts.
+        AgentType::ClaudeCode => {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                && crate::session_watchers::non_session_store_file(path).is_none()
+        }
         AgentType::Goose => {
             path.extension().is_some_and(|ext| ext == "jsonl")
                 || path
@@ -646,17 +737,89 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
             path.file_name().is_some_and(|name| name == "events.jsonl")
                 && crate::session_watchers::copilot::copilot_session_id_from_path(path).is_some()
         }
-        AgentType::AntiGravity => {
-            path.file_name().is_some_and(|name| name == "transcript.jsonl")
-                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "logs")
-                && path
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == ".system_generated")
-        }
+        // Both transcripts of a conversation qualify; discovery then keeps one
+        // per conversation (`collapse_antigravity_transcripts`).
+        AgentType::AntiGravity => crate::agy_session::source::is_agy_transcript_path(path),
         _ => false,
     }
+}
+
+/// Keep one AntiGravity transcript per conversation from a discovery scan.
+///
+/// `agy` writes `transcript_full.jsonl` and the lossy `transcript.jsonl` (long
+/// fields elided) with the same steps into the same logs directory, so a scan
+/// can find two files that declare one session ID. Treating both as
+/// candidates would make ownership ambiguous before pinning and fail the
+/// recording closed after it. Per logs directory this keeps:
+///
+/// 1. the transcript already being tailed. A pinned source is never switched:
+///    the other file's watcher would start from its first line and re-emit
+///    every step already forwarded, and a cut-over by step index could not
+///    tell whether the old watcher had forwarded all events of the last step.
+///    A `transcript_full.jsonl` that appears after the recorder pinned
+///    `transcript.jsonl` is reported once and the lossy file is tailed to the
+///    end, so the recording neither duplicates nor loses steps;
+/// 2. otherwise `transcript_full.jsonl` when the scan found it, else
+///    `transcript.jsonl` (the precedence of
+///    [`crate::agy_session::source::preferred_transcript_in_logs_dir`]).
+///    A lossy candidate still waiting for its stability proof is replaced as
+///    soon as the full file appears; nothing was forwarded from it yet.
+///
+/// A conversation with either transcript in the pre-spawn baseline predates
+/// the launch and is dropped, so a resumed old conversation cannot become
+/// eligible through its newer sibling file.
+fn collapse_antigravity_transcripts(
+    found: Vec<PathBuf>,
+    watched_sources: &HashMap<PathBuf, NativeSessionSourceProof>,
+    baseline_files: &HashSet<PathBuf>,
+    reported_late_full: &mut HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    use crate::agy_session::source::{
+        is_lossy_transcript_path, preferred_transcript_in_logs_dir, transcript_paths_in_logs_dir,
+    };
+
+    let found_set = found.iter().cloned().collect::<HashSet<_>>();
+    let mut logs_dirs = std::collections::BTreeSet::new();
+    let mut collapsed = Vec::with_capacity(found.len());
+    for path in found {
+        match path.parent() {
+            Some(logs_dir) => {
+                logs_dirs.insert(logs_dir.to_path_buf());
+            }
+            None => collapsed.push(path),
+        }
+    }
+    for logs_dir in logs_dirs {
+        let siblings = transcript_paths_in_logs_dir(&logs_dir);
+        if siblings.iter().any(|sibling| baseline_files.contains(sibling)) {
+            continue;
+        }
+        if let Some(watched) =
+            siblings.iter().find(|sibling| watched_sources.contains_key(*sibling))
+        {
+            if is_lossy_transcript_path(watched)
+                && found_set.contains(&siblings[0])
+                && reported_late_full.insert(watched.clone())
+            {
+                warn!(
+                    session_file = %watched.display(),
+                    full_transcript = %siblings[0].display(),
+                    "recorder session watcher: transcript_full.jsonl appeared after recording \
+                     started on the lossy transcript.jsonl; continuing on the lossy file so no \
+                     step is duplicated or lost (long fields stay elided in this recording)"
+                );
+            }
+            collapsed.push(watched.clone());
+            continue;
+        }
+        if let Some(preferred) =
+            preferred_transcript_in_logs_dir(&logs_dir, |candidate| found_set.contains(candidate))
+        {
+            collapsed.push(preferred);
+        }
+    }
+    collapsed.sort();
+    collapsed
 }
 
 fn collect_native_session_files(
@@ -726,7 +889,7 @@ fn capture_native_session_watch_baseline(
         .filter_map(|path| {
             let metadata = std::fs::symlink_metadata(path).ok()?;
             let identity = native_session_file_identity(path, &metadata);
-            identity.is_available().then_some(identity)
+            identity.is_available().then(|| (identity, metadata.created().ok()))
         })
         .collect();
     let files = found.into_iter().collect();
@@ -1576,8 +1739,11 @@ fn antigravity_user_request(content: &str) -> Option<&str> {
     (!request.is_empty()).then_some(request)
 }
 
+/// The conversation ID and data root of either AntiGravity transcript
+/// (`transcript_full.jsonl` or the lossy `transcript.jsonl`). Both declare the
+/// same conversation, so ownership is proved the same way for either file.
 fn antigravity_session_identity(path: &Path) -> Option<(String, PathBuf)> {
-    if path.file_name()?.to_str()? != "transcript.jsonl" {
+    if !crate::agy_session::source::is_transcript_file_name(path.file_name()?.to_str()?) {
         return None;
     }
     let logs = path.parent()?;
@@ -1637,7 +1803,7 @@ fn antigravity_history_sessions(
     request: &str,
     transcript_started_at: SystemTime,
 ) -> Option<Vec<NativeSessionFileMetadata>> {
-    let history_path = state_dir.join("history.jsonl");
+    let history_path = state_dir.join(crate::agy_session::history::HISTORY_FILE_NAME);
     let before = std::fs::symlink_metadata(&history_path).ok()?;
     if !before.file_type().is_file() {
         return None;
@@ -1670,11 +1836,13 @@ fn antigravity_history_sessions(
         if rows > NATIVE_SESSION_SHARED_STORE_ROW_LIMIT {
             return None;
         }
-        let value = serde_json::from_str::<serde_json::Value>(&line.ok()?).ok()?;
-        if value.get("display").and_then(serde_json::Value::as_str) != Some(request) {
+        // The one parser of a history line, shared with the import's source
+        // identity (`agy_session::history`).
+        let entry = crate::agy_session::history::AgyHistoryEntry::parse(&line.ok()?)?;
+        if entry.display.as_deref() != Some(request) {
             continue;
         }
-        let history_started_at = value.get("timestamp").and_then(timestamp_from_json_value)?;
+        let history_started_at = entry.timestamp.as_ref().and_then(timestamp_from_json_value)?;
         if !system_times_within(
             transcript_started_at,
             history_started_at,
@@ -1682,11 +1850,7 @@ fn antigravity_history_sessions(
         ) {
             continue;
         }
-        let cwd = value
-            .get("workspace")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|workspace| !workspace.is_empty())?;
+        let cwd = entry.workspace?;
         candidates.push(NativeSessionFileMetadata {
             session_id: Some(session_id.to_owned()),
             cwd: Some(PathBuf::from(cwd)),
@@ -2113,11 +2277,16 @@ fn declared_shared_sqlite_sessions(
 }
 
 fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
-    use rusqlite::{Connection, OpenFlags};
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 
-    let conn = Connection::open_with_flags(
+    // A third-party agent's store is a foreign file. Discovery may re-read it
+    // while it waits for a new session, so the whole-file `quick_check` is
+    // skipped; every other untrusted-database setting applies, and no file
+    // is created or written beside the store
+    // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+    let conn = open_foreign_sqlite(
         path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ForeignOpenOptions::new().without_side_files().polling(),
     )
     .ok()?;
     let mut statement = conn.prepare("SELECT id, directory, time_created FROM session").ok()?;
@@ -2144,11 +2313,16 @@ fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFil
 }
 
 fn declared_goose_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
-    use rusqlite::{Connection, OpenFlags};
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 
-    let conn = Connection::open_with_flags(
+    // A third-party agent's store is a foreign file. Discovery may re-read it
+    // while it waits for a new session, so the whole-file `quick_check` is
+    // skipped; every other untrusted-database setting applies, and no file
+    // is created or written beside the store
+    // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+    let conn = open_foreign_sqlite(
         path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ForeignOpenOptions::new().without_side_files().polling(),
     )
     .ok()?;
     let mut statement = conn
@@ -2461,9 +2635,13 @@ fn native_session_file_event_to_api_event_with_tool_name(
             content,
             is_error,
         } => {
-            let (tool_name, execution_id) = correlated_tool_name
-                .map(|name| (name.to_owned(), tool_id.clone()))
-                .unwrap_or_else(|| split_native_tool_result_id(tool_id));
+            // A result whose call this projection has not seen names no tool.
+            // Its ID is kept whole: no reader puts a tool name into a result's
+            // ID (OpenCode's `<tool>:<callID>` went in FSA2 round C), and the
+            // IDs that hold a `:` (AntiGravity's `agy:<step>:<ordinal>`) do not
+            // start with one.
+            let tool_name = correlated_tool_name.unwrap_or(ah_core::UNNAMED_TOOL).to_owned();
+            let execution_id = tool_id.clone();
             let status = if *is_error {
                 SessionToolStatus::Failed
             } else {
@@ -2498,15 +2676,6 @@ fn native_session_file_event_to_api_event_with_tool_name(
         }
         SessionEntryType::SessionHeader { .. } | SessionEntryType::Unknown { .. } => None,
     }
-}
-
-fn split_native_tool_result_id(tool_id: &str) -> (String, String) {
-    if let Some((tool_name, execution_id)) = tool_id.split_once(':') {
-        if !tool_name.is_empty() && !execution_id.is_empty() {
-            return (tool_name.to_owned(), execution_id.to_owned());
-        }
-    }
-    ("unknown".to_owned(), tool_id.to_owned())
 }
 
 fn truncate_native_session_text(value: &str, max_chars: usize) -> String {
@@ -2546,21 +2715,88 @@ fn native_session_file_source_proof(
     if !identity.is_available() {
         return None;
     }
+    let inode_pin = if cfg!(unix) && !is_shared_sqlite_store(path, agent) {
+        Some(Arc::new(open_native_session_inode(path, identity)?))
+    } else {
+        None
+    };
     let metadata =
         native_session_file_matching_metadata(path, agent, expected_cwd, launch_started_at)?;
     Some(NativeSessionSourceProof {
         session_id: metadata.session_id?,
         parent_session_id: metadata.parent_session_id,
         identity,
+        created: file_metadata.created().ok(),
+        _inode_pin: inode_pin,
     })
+}
+
+/// Open the regular file `path` names, provided it is still the object whose
+/// identity was just read. The open neither follows a symlink nor blocks on a
+/// FIFO swapped in since, and the descriptor's own identity is checked, so the
+/// returned file is exactly the one the proof describes.
+fn open_native_session_inode(path: &Path, expected: NativeSessionFileIdentity) -> Option<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    (metadata.file_type().is_file() && native_session_file_identity(path, &metadata) == expected)
+        .then_some(file)
 }
 
 /// Compare native and expected workspaces without treating failed
 /// canonicalization as equality.
 fn native_session_cwd_matches(declared_cwd: &Path, expected_cwd: &Path) -> bool {
-    match (declared_cwd.canonicalize(), expected_cwd.canonicalize()) {
-        (Ok(declared), Ok(expected)) => declared == expected,
-        _ => false,
+    native_session_cwds_agree(
+        declared_cwd,
+        expected_cwd,
+        &NativeCwdProbe::of(declared_cwd, expected_cwd),
+    )
+}
+
+/// What the file system says about a declared and an expected working
+/// directory, kept apart from the decision so that the decision can be
+/// tested for any path form on any host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct NativeCwdProbe {
+    declared_canonical: Option<PathBuf>,
+    expected_canonical: Option<PathBuf>,
+    expected_is_dir: bool,
+}
+
+impl NativeCwdProbe {
+    fn of(declared_cwd: &Path, expected_cwd: &Path) -> Self {
+        Self {
+            declared_canonical: declared_cwd.canonicalize().ok(),
+            expected_canonical: expected_cwd.canonicalize().ok(),
+            expected_is_dir: expected_cwd.is_dir(),
+        }
+    }
+}
+
+/// Does a native session's declared working directory name the recorder's
+/// launch directory?
+///
+/// Where both canonicalize, their canonical forms decide (symlinks and other
+/// aliases resolved). Where either cannot be canonicalized (an AgentHarborFS
+/// WinFsp volume answers `GetFinalPathNameByHandleW` with
+/// `ERROR_UNRECOGNIZED_VOLUME`, `specs/Test-Filesystem.md`), the two must be
+/// one directory lexically ([`path_forms::same_cwd`]: OpenCode records
+/// `C:/w/p` where the recorder launched in `C:\w\p`) and the expected one
+/// must exist. A missing workspace never matches, however it is spelled.
+fn native_session_cwds_agree(
+    declared_cwd: &Path,
+    expected_cwd: &Path,
+    probe: &NativeCwdProbe,
+) -> bool {
+    match (&probe.declared_canonical, &probe.expected_canonical) {
+        (Some(declared), Some(expected)) => declared == expected,
+        _ => probe.expected_is_dir && path_forms::same_cwd(declared_cwd, expected_cwd),
     }
 }
 
@@ -2660,6 +2896,7 @@ async fn run_watch_loop(
     let fail_closed = Arc::new(AtomicBool::new(false));
     let mut forwarders = Vec::new();
     let mut drain_discovery_started_at = None;
+    let mut reported_late_antigravity_full = HashSet::new();
 
     'discovery: loop {
         if tx.is_closed() || fail_closed.load(Ordering::Relaxed) {
@@ -2697,6 +2934,14 @@ async fn run_watch_loop(
             }
         }
         found.sort();
+        if agent == AgentType::AntiGravity {
+            found = collapse_antigravity_transcripts(
+                found,
+                &watched_sources,
+                &plan.baseline.files,
+                &mut reported_late_antigravity_full,
+            );
+        }
 
         // Revalidate already-selected sources on every discovery pass. Shared
         // SQLite stores can gain another launch-valid row without changing path
@@ -2746,7 +2991,7 @@ async fn run_watch_loop(
             };
             let session_id = source_proof.session_id().to_owned();
             if baseline_shared_store.is_none()
-                && plan.baseline.identities.contains(&source_proof.identity)
+                && plan.baseline.holds_object(source_proof.identity, source_proof.created)
             {
                 continue;
             }
@@ -2872,6 +3117,16 @@ async fn run_watch_loop(
                 session_file = %session_file.display(),
                 "recorder session watcher: found native session file, starting watcher"
             );
+            if agent == AgentType::AntiGravity
+                && crate::agy_session::source::is_lossy_transcript_path(&session_file)
+            {
+                warn!(
+                    session_file = %session_file.display(),
+                    "recorder session watcher: discovery found no regular transcript_full.jsonl \
+                     (absent, or a symlink the scan refuses), so the recording uses the lossy \
+                     transcript.jsonl; it elides long fields (listed in truncated_fields)"
+                );
+            }
             // `start_from_end = false`: also process entries already written
             // before we discovered the file (the agent may finish a short turn
             // before the recorder's poll notices the file).
@@ -2953,6 +3208,17 @@ struct NativeSessionForwardContext {
     fail_closed: Arc<AtomicBool>,
 }
 
+/// How a forwarder's read loop ended.
+enum ForwardEnd {
+    /// The recording was stopped and the watcher has read its source to the
+    /// end, or ran out of time doing so: stop it and forward what it still
+    /// yields.
+    Drain,
+    /// The watcher's channel closed, the recorder's receiver is gone, or the
+    /// source failed closed: nothing more may or can be forwarded.
+    Abandon,
+}
+
 async fn forward_events(
     mut watcher: Box<dyn SessionFileWatcher>,
     mut rx: mpsc::Receiver<SessionFileEvent>,
@@ -2960,48 +3226,33 @@ async fn forward_events(
     context: NativeSessionForwardContext,
 ) {
     let mut drain_started_at = None;
-    loop {
+    let end = loop {
         tokio::select! {
             event = rx.recv() => {
                 match event {
                     Some(ev) => {
-                        if context.fail_closed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if !context.source_proof.still_matches(
-                            &context.session_file,
-                            &context.agent,
-                            &context.expected_cwd,
-                            context.launch_started_at,
-                        ) {
-                            warn!(
-                                agent = ?context.agent,
-                                session_file = %context.session_file.display(),
-                                "recorder session watcher: source ownership changed; stopping forwarder"
-                            );
-                            context.fail_closed.store(true, Ordering::Relaxed);
-                            context.stop.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        if context.fail_closed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if tx.send(ev).await.is_err() {
-                            break;
+                        if !forward_event(&tx, &context, ev).await {
+                            break ForwardEnd::Abandon;
                         }
                     }
-                    None => break,
+                    None => break ForwardEnd::Abandon,
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
                 if context.fail_closed.load(Ordering::Relaxed) || tx.is_closed() {
-                    break;
+                    break ForwardEnd::Abandon;
                 }
                 if context.stop.load(Ordering::Relaxed) {
                     let started = *drain_started_at.get_or_insert_with(tokio::time::Instant::now);
                     let elapsed = started.elapsed();
-                    if elapsed >= WATCHER_DRAIN_MINIMUM && watcher.is_caught_up() {
-                        break;
+                    // The end of the input, not `is_caught_up`: the records
+                    // Claude Code's causal gate still holds are released by
+                    // stopping the watcher, below, not by waiting for its
+                    // clock, and a record the agent never completed (a last
+                    // line without its newline, an unfinished OpenCode part)
+                    // will not complete now that the session has ended.
+                    if elapsed >= WATCHER_DRAIN_MINIMUM && watcher.has_read_to_end() {
+                        break ForwardEnd::Drain;
                     }
                     if elapsed >= WATCHER_DRAIN_TIMEOUT {
                         warn!(
@@ -3009,15 +3260,67 @@ async fn forward_events(
                             session_file = %context.session_file.display(),
                             "recorder session watcher timed out draining native source"
                         );
-                        break;
+                        break ForwardEnd::Drain;
                     }
                 }
             }
         }
-    }
+    };
     // Keep the exclusive source leases alive until the watcher is stopped.
     let _ownership_locks = &context.ownership_locks;
-    let _ = watcher.stop().await;
+    match end {
+        ForwardEnd::Drain => match stop_and_drain(watcher.as_mut(), &mut rx).await {
+            Ok(released) => {
+                for ev in released {
+                    if !forward_event(&tx, &context, ev).await {
+                        break;
+                    }
+                }
+            }
+            Err(error) => warn!(
+                agent = ?context.agent,
+                session_file = %context.session_file.display(),
+                %error,
+                "recorder session watcher failed to stop; its held records are lost"
+            ),
+        },
+        ForwardEnd::Abandon => {
+            let _ = watcher.stop().await;
+        }
+    }
+}
+
+/// Forward one watcher event to the recorder, after checking that the source
+/// still belongs to this launch. Returns `false` when forwarding must end: the
+/// source failed closed (here or in another forwarder), or the recorder's
+/// receiver is gone.
+async fn forward_event(
+    tx: &mpsc::Sender<SessionFileEvent>,
+    context: &NativeSessionForwardContext,
+    ev: SessionFileEvent,
+) -> bool {
+    if context.fail_closed.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !context.source_proof.still_matches(
+        &context.session_file,
+        &context.agent,
+        &context.expected_cwd,
+        context.launch_started_at,
+    ) {
+        warn!(
+            agent = ?context.agent,
+            session_file = %context.session_file.display(),
+            "recorder session watcher: source ownership changed; stopping forwarder"
+        );
+        context.fail_closed.store(true, Ordering::Relaxed);
+        context.stop.store(true, Ordering::Relaxed);
+        return false;
+    }
+    if context.fail_closed.load(Ordering::Relaxed) {
+        return false;
+    }
+    tx.send(ev).await.is_ok()
 }
 
 #[cfg(test)]
@@ -3413,6 +3716,46 @@ mod tests {
         );
     }
 
+    /// OpenCode's watch root follows the child's `XDG_DATA_HOME` (on every
+    /// platform, Windows included: OpenCode has no Windows data directory of
+    /// its own), and a relative value, which OpenCode would resolve against
+    /// its own working directory, falls back to the child's HOME instead of
+    /// becoming a root relative to the recorder's working directory.
+    #[test]
+    fn opencode_watch_root_follows_a_rooted_xdg_data_home_only() -> Result<()> {
+        let log = RecorderIngestTestLog::new("opencode-watch-root-xdg-data-home")?;
+        let local_app_data = r"C:\Users\u\AppData\Local";
+        let overridden = native_session_watch_roots(
+            &AgentType::OpenCode,
+            &env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", local_app_data)]),
+        );
+        log.append(format!("overridden roots={overridden:?}"))?;
+        // `C:\…` is rooted on Windows only; elsewhere it is a relative name.
+        let expected = if cfg!(windows) {
+            PathBuf::from(local_app_data).join("opencode")
+        } else {
+            PathBuf::from("/home/u/.local/share/opencode")
+        };
+        anyhow::ensure!(
+            overridden.first() == Some(&expected),
+            "XDG_DATA_HOME root: roots={overridden:?}; {}",
+            log.failure_hint()
+        );
+        let relative = native_session_watch_roots(
+            &AgentType::OpenCode,
+            &env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "relative/data")]),
+        );
+        log.append(format!("relative roots={relative:?}"))?;
+        anyhow::ensure!(
+            relative.first() == Some(&PathBuf::from("/home/u/.local/share/opencode"))
+                && !relative.iter().any(|root| root.starts_with("relative")),
+            "a relative XDG_DATA_HOME became a root: roots={relative:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     #[test]
     fn codex_watch_root_honors_explicit_child_home() -> Result<()> {
         let log = RecorderIngestTestLog::new("codex-watch-root-explicit-child-home")?;
@@ -3453,9 +3796,12 @@ mod tests {
     fn gemini_watch_root_and_metadata_follow_current_project_registry() -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-current-project-registry-metadata")?;
         let temp = tempfile::TempDir::new().context("create Gemini metadata fixture")?;
-        let home = temp.path().join("home");
-        let workspace = temp.path().join("workspace");
-        let foreign_workspace = temp.path().join("foreign-workspace");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let foreign_workspace = root.join("foreign-workspace");
         std::fs::create_dir_all(&home).context("create Gemini fixture home")?;
         std::fs::create_dir(&workspace).context("create Gemini fixture workspace")?;
         std::fs::create_dir(&foreign_workspace).context("create foreign Gemini workspace")?;
@@ -3516,8 +3862,11 @@ mod tests {
 
         let log = RecorderIngestTestLog::new("gemini-linked-special-ownership-rejection")?;
         let temp = tempfile::TempDir::new().context("create Gemini link fixture")?;
-        let home = temp.path().join("home");
-        let workspace = temp.path().join("workspace");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let home = root.join("home");
+        let workspace = root.join("workspace");
         std::fs::create_dir_all(&home).context("create Gemini link home")?;
         std::fs::create_dir(&workspace).context("create Gemini link workspace")?;
         let project = write_gemini_project_state(&home, &workspace, "workspace")?;
@@ -3540,13 +3889,13 @@ mod tests {
             log.failure_hint()
         );
 
-        let hard_link_path = temp.path().join("gemini-session-hard-link");
+        let hard_link_path = root.join("gemini-session-hard-link");
         std::fs::hard_link(&session, &hard_link_path).context("create Gemini hard link")?;
         let hard_link_rejected = !matches(&session);
         std::fs::remove_file(&hard_link_path).context("remove Gemini hard link")?;
 
         let marker = project.join(".project_root");
-        let external_marker = temp.path().join("external-project-root");
+        let external_marker = root.join("external-project-root");
         std::fs::write(
             &external_marker,
             workspace.canonicalize()?.as_os_str().as_bytes(),
@@ -3559,7 +3908,7 @@ mod tests {
         std::fs::write(&marker, workspace.canonicalize()?.as_os_str().as_bytes())
             .context("restore Gemini project marker")?;
 
-        let external_session = temp.path().join("external-session.jsonl");
+        let external_session = root.join("external-session.jsonl");
         std::fs::copy(&session, &external_session).context("copy external Gemini session")?;
         std::fs::remove_file(&session).context("remove owned Gemini session")?;
         symlink(&external_session, &session).context("link Gemini session source")?;
@@ -3727,9 +4076,12 @@ mod tests {
             ]),
         );
         let temp = tempfile::TempDir::new().context("create Qwen metadata fixture")?;
-        let workspace = temp.path().join("workspace.with-punctuation");
-        let foreign_workspace = temp.path().join("foreign-workspace");
-        let runtime = temp.path().join("runtime");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let workspace = root.join("workspace.with-punctuation");
+        let foreign_workspace = root.join("foreign-workspace");
+        let runtime = root.join("runtime");
         std::fs::create_dir(&workspace).context("create Qwen fixture workspace")?;
         std::fs::create_dir(&foreign_workspace).context("create foreign Qwen workspace")?;
         let session_id = uuid::Uuid::new_v4();
@@ -3795,8 +4147,11 @@ mod tests {
 
         let log = RecorderIngestTestLog::new("qwen-source-identity-rejection")?;
         let temp = tempfile::TempDir::new().context("create Qwen source fixture")?;
-        let workspace = temp.path().join("workspace");
-        let runtime = temp.path().join("runtime");
+        // The ingest accepts only canonical paths (a link anywhere on the way
+        // is refused), and the temp root may sit behind one (macOS `/tmp`).
+        let root = dunce::canonicalize(temp.path()).context("canonicalize the fixture root")?;
+        let workspace = root.join("workspace");
+        let runtime = root.join("runtime");
         std::fs::create_dir(&workspace).context("create Qwen source workspace")?;
         let session_id = uuid::Uuid::new_v4();
         let session = write_qwen_session(
@@ -3830,19 +4185,22 @@ mod tests {
         )
         .context("capture Qwen source proof")?;
 
-        let hard_link = temp.path().join("qwen-session-hard-link");
+        let hard_link = root.join("qwen-session-hard-link");
         std::fs::hard_link(&session, &hard_link).context("create Qwen session hard link")?;
         let hard_link_rejected = !matches(&session);
         std::fs::remove_file(&hard_link).context("remove Qwen session hard link")?;
 
         let original = std::fs::read(&session).context("read Qwen source")?;
-        let external = temp.path().join("external-qwen-session.jsonl");
+        let external = root.join("external-qwen-session.jsonl");
         std::fs::write(&external, &original).context("write external Qwen source")?;
         std::fs::remove_file(&session).context("remove Qwen source before symlink")?;
         symlink(&external, &session).context("link Qwen source")?;
         let symlink_rejected = !matches(&session);
         std::fs::remove_file(&session).context("remove linked Qwen source")?;
 
+        // `source_proof` still holds the original open, so its inode stays
+        // allocated and this replacement gets a different one on every
+        // filesystem, including ext4, which would otherwise recycle it.
         let replacement = session.with_extension("replacement");
         std::fs::write(&replacement, &original).context("write Qwen replacement")?;
         std::fs::rename(&replacement, &session).context("install Qwen replacement")?;
@@ -4815,6 +5173,426 @@ mod tests {
         Ok(())
     }
 
+    /// One synthetic AntiGravity conversation under an isolated `GEMINI_DIR`,
+    /// correlated to `workspace` through `history.jsonl`.
+    struct AgyRecorderFixture {
+        _temp: tempfile::TempDir,
+        gemini_dir: PathBuf,
+        workspace: PathBuf,
+        logs_dir: PathBuf,
+        session_id: String,
+        prompt: String,
+    }
+
+    impl AgyRecorderFixture {
+        fn new(prompt: &str) -> Result<Self> {
+            let temp = tempfile::tempdir().context("create AntiGravity recorder fixture")?;
+            let root = temp.path().canonicalize().context("canonicalize fixture root")?;
+            let workspace = root.join("workspace");
+            std::fs::create_dir(&workspace).context("create AntiGravity workspace")?;
+            let gemini_dir = root.join("home/.gemini");
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let logs_dir = gemini_dir
+                .join("antigravity-cli/brain")
+                .join(&session_id)
+                .join(".system_generated/logs");
+            Ok(Self {
+                _temp: temp,
+                gemini_dir,
+                workspace,
+                logs_dir,
+                session_id,
+                prompt: prompt.to_owned(),
+            })
+        }
+
+        fn state_dir(&self) -> PathBuf {
+            self.gemini_dir.join("antigravity-cli")
+        }
+
+        fn full(&self) -> PathBuf {
+            self.logs_dir.join(crate::agy_session::source::TRANSCRIPT_FULL_FILE_NAME)
+        }
+
+        fn lossy(&self) -> PathBuf {
+            self.logs_dir.join(crate::agy_session::source::TRANSCRIPT_FILE_NAME)
+        }
+
+        fn env(&self) -> Result<Vec<(String, String)>> {
+            Ok(env(&[(
+                "GEMINI_DIR",
+                self.gemini_dir.to_str().context("UTF-8 GEMINI_DIR")?,
+            )]))
+        }
+
+        /// The USER_INPUT step plus the prompt-history row that proves
+        /// ownership, both stamped `started_at`.
+        fn user_input_line(&self, started_at: SystemTime) -> Result<String> {
+            std::fs::create_dir_all(&self.logs_dir).context("create AntiGravity logs dir")?;
+            let history_timestamp = started_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .context("history timestamp before epoch")?
+                .as_millis() as u64;
+            let history_line = serde_json::json!({
+                "display": self.prompt,
+                "timestamp": history_timestamp,
+                "workspace": self.workspace.display().to_string(),
+            });
+            std::fs::write(
+                self.state_dir().join("history.jsonl"),
+                format!("{history_line}\n"),
+            )
+            .context("write AntiGravity history")?;
+            Ok(serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::DateTime::<chrono::Utc>::from(started_at).to_rfc3339(),
+                "content": format!("<USER_REQUEST>\n{}\n</USER_REQUEST>", self.prompt),
+            })
+            .to_string())
+        }
+    }
+
+    /// A PLANNER_RESPONSE step whose prose names the transcript it came from.
+    fn agy_planner_line(step_index: u64, content: &str, lossy: bool) -> String {
+        let mut line = serde_json::json!({
+            "step_index": step_index,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": content,
+        });
+        if lossy {
+            line["truncated_fields"] = serde_json::json!(["content"]);
+        }
+        line.to_string()
+    }
+
+    fn append_line(path: &Path, line: &str) -> Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open {} for append", path.display()))?;
+        writeln!(file, "{line}").with_context(|| format!("append to {}", path.display()))
+    }
+
+    fn agent_message_text(event: &SessionFileEvent) -> Option<&str> {
+        match &event.entry_type {
+            SessionEntryType::AgentMessage { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Receive events until one carries `marker`, or time out.
+    async fn recv_until_marker(
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        seen: &mut Vec<String>,
+        marker: &str,
+    ) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                let text = agent_message_text(&event).unwrap_or_default().to_owned();
+                seen.push(format!("{:?}", event.entry_type));
+                if text.contains(marker) {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("recorder event stream closed before {marker}: {seen:?}")
+        })
+        .await
+        .with_context(|| format!("timed out waiting for {marker}: {seen:?}"))?
+    }
+
+    /// Stop the recorder and collect whatever it still drains.
+    async fn stop_and_drain(
+        stop: &AtomicBool,
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        seen: &mut Vec<String>,
+    ) -> Result<()> {
+        stop.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(event) = events.recv().await {
+                seen.push(format!("{:?}", event.entry_type));
+            }
+        })
+        .await
+        .context("recorder did not drain after stop")
+    }
+
+    fn occurrences(seen: &[String], marker: &str) -> usize {
+        seen.iter().filter(|event| event.contains(marker)).count()
+    }
+
+    #[test]
+    fn antigravity_classification_and_ownership_accept_either_transcript() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-either-transcript-ownership")?;
+        let fixture = AgyRecorderFixture::new("either transcript prompt")?;
+        let launch_started_at = SystemTime::now();
+        let user = fixture.user_input_line(launch_started_at + Duration::from_millis(200))?;
+        std::fs::write(fixture.full(), format!("{user}\n")).context("write full transcript")?;
+        std::fs::write(fixture.lossy(), format!("{user}\n")).context("write lossy transcript")?;
+
+        for transcript in [fixture.full(), fixture.lossy()] {
+            anyhow::ensure!(
+                is_native_session_file(&transcript, &AgentType::AntiGravity),
+                "{} was not classified as an AntiGravity session file; {}",
+                transcript.display(),
+                log.failure_hint()
+            );
+            let metadata = native_session_file_matching_metadata(
+                &transcript,
+                &AgentType::AntiGravity,
+                &fixture.workspace,
+                launch_started_at,
+            );
+            log.append(format!("{} -> {metadata:?}", transcript.display()))?;
+            anyhow::ensure!(
+                metadata.as_ref().and_then(|value| value.session_id.as_deref())
+                    == Some(fixture.session_id.as_str()),
+                "{} was not matched to its launch: {metadata:?}; {}",
+                transcript.display(),
+                log.failure_hint()
+            );
+        }
+        let other = fixture.logs_dir.join("transcript_other.jsonl");
+        anyhow::ensure!(
+            !is_native_session_file(&other, &AgentType::AntiGravity)
+                && antigravity_session_identity(&other).is_none(),
+            "a third file name in the logs directory was accepted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_discovery_keeps_one_transcript_per_conversation() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-collapse-transcripts")?;
+        let logs = |id: &str| {
+            PathBuf::from("/g/antigravity-cli/brain")
+                .join(id)
+                .join(".system_generated/logs")
+        };
+        let (a, b, c) = (logs("a"), logs("b"), logs("c"));
+        let full = |dir: &Path| dir.join("transcript_full.jsonl");
+        let lossy = |dir: &Path| dir.join("transcript.jsonl");
+        let proof = NativeSessionSourceProof {
+            session_id: "a".to_owned(),
+            parent_session_id: None,
+            identity: NativeSessionFileIdentity::default(),
+            created: None,
+            _inode_pin: None,
+        };
+        let none_watched = HashMap::new();
+        let no_baseline = HashSet::new();
+        let mut reported = HashSet::new();
+
+        // Both files: the full one only. Lossy only: the fallback.
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a), lossy(&b)],
+            &none_watched,
+            &no_baseline,
+            &mut reported,
+        );
+        log.append(format!("both_and_fallback={collapsed:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![full(&a), lossy(&b)],
+            "discovery did not prefer the full transcript or fall back: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A pinned lossy source stays pinned when its full sibling appears,
+        // and the late appearance is reported once.
+        let watched_lossy = HashMap::from([(lossy(&a), proof.clone())]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a)],
+            &watched_lossy,
+            &no_baseline,
+            &mut reported,
+        );
+        log.append(format!("late_full={collapsed:?} reported={reported:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![lossy(&a)] && reported.contains(&lossy(&a)),
+            "a pinned lossy transcript was switched or the late full file went unreported: \
+             {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A pinned full source keeps its lossy sibling out.
+        let watched_full = HashMap::from([(full(&a), proof)]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a)],
+            &watched_full,
+            &no_baseline,
+            &mut reported,
+        );
+        anyhow::ensure!(
+            collapsed == vec![full(&a)],
+            "a pinned full transcript admitted its lossy sibling: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A conversation with a pre-spawn transcript is dropped even when the
+        // other file is new.
+        let baseline = HashSet::from([lossy(&c)]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&b), full(&c)],
+            &none_watched,
+            &baseline,
+            &mut reported,
+        );
+        log.append(format!("baseline_sibling={collapsed:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![full(&b)],
+            "a pre-spawn conversation became eligible through its new sibling: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Both transcripts exist from the start: the recording carries the full
+    /// content, each step exactly once, and the second file is not a second
+    /// session (no ambiguity, no fail-closed).
+    #[tokio::test]
+    async fn antigravity_recorder_tails_the_full_transcript_once() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-recorder-tails-full")?;
+        let fixture = AgyRecorderFixture::new("record the full transcript")?;
+        let plan = prepare_recorder_session_watcher(
+            &AgentType::AntiGravity,
+            &fixture.env()?,
+            &fixture.workspace,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::AntiGravity, plan, Arc::clone(&stop))
+                .context("AntiGravity recorder watcher unavailable")?;
+
+        let user = fixture.user_input_line(SystemTime::now())?;
+        let full_step = agy_planner_line(1, "FULL_STEP_ONE complete output", false);
+        let lossy_step = agy_planner_line(1, "LOSSY_STEP_ONE", true);
+        std::fs::write(fixture.lossy(), format!("{user}\n{lossy_step}\n"))
+            .context("write lossy transcript")?;
+        std::fs::write(fixture.full(), format!("{user}\n{full_step}\n"))
+            .context("write full transcript")?;
+
+        let mut seen = Vec::new();
+        recv_until_marker(&mut events, &mut seen, "FULL_STEP_ONE").await?;
+        let full_step_two = agy_planner_line(2, "FULL_STEP_TWO", false);
+        append_line(
+            &fixture.lossy(),
+            &agy_planner_line(2, "LOSSY_STEP_TWO", true),
+        )?;
+        append_line(&fixture.full(), &full_step_two)?;
+        recv_until_marker(&mut events, &mut seen, "FULL_STEP_TWO").await?;
+        let failed_closed = stop.load(Ordering::Relaxed);
+        stop_and_drain(&stop, &mut events, &mut seen).await?;
+        log.append(format!("failed_closed={failed_closed} events={seen:?}"))?;
+
+        anyhow::ensure!(
+            !failed_closed,
+            "the second transcript of one conversation failed the recording closed; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            occurrences(&seen, "LOSSY_STEP") == 0,
+            "the lossy transcript was recorded next to the full one: {seen:?}; {}",
+            log.failure_hint()
+        );
+        for marker in [
+            "FULL_STEP_ONE",
+            "FULL_STEP_TWO",
+            "record the full transcript",
+        ] {
+            anyhow::ensure!(
+                occurrences(&seen, marker) == 1,
+                "{marker} was not recorded exactly once: {seen:?}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Only `transcript.jsonl` exists when recording starts, so the recorder
+    /// falls back to it. When `transcript_full.jsonl` appears later, the
+    /// recorder keeps tailing the lossy file: every step is recorded exactly
+    /// once, nothing from the full file is replayed, and the recording is not
+    /// failed closed as a second session.
+    #[tokio::test]
+    async fn antigravity_recorder_falls_back_and_ignores_a_late_full_transcript() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-recorder-late-full")?;
+        let fixture = AgyRecorderFixture::new("record the lossy fallback")?;
+        let plan = prepare_recorder_session_watcher(
+            &AgentType::AntiGravity,
+            &fixture.env()?,
+            &fixture.workspace,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::AntiGravity, plan, Arc::clone(&stop))
+                .context("AntiGravity recorder watcher unavailable")?;
+
+        let user = fixture.user_input_line(SystemTime::now())?;
+        let lossy_step_one = agy_planner_line(1, "LOSSY_STEP_ONE", true);
+        std::fs::write(fixture.lossy(), format!("{user}\n{lossy_step_one}\n"))
+            .context("write lossy transcript")?;
+
+        let mut seen = Vec::new();
+        recv_until_marker(&mut events, &mut seen, "LOSSY_STEP_ONE").await?;
+
+        // The full transcript appears mid-recording with the same steps, then
+        // both files gain step 2.
+        std::fs::write(
+            fixture.full(),
+            format!("{user}\n{}\n", agy_planner_line(1, "FULL_STEP_ONE", false)),
+        )
+        .context("write late full transcript")?;
+        // Let at least two discovery passes see both files before the next
+        // step, so a switch or a fail-closed would have happened by now.
+        tokio::time::sleep(DISCOVERY_POLL_INTERVAL * 3).await;
+        append_line(
+            &fixture.full(),
+            &agy_planner_line(2, "FULL_STEP_TWO", false),
+        )?;
+        append_line(
+            &fixture.lossy(),
+            &agy_planner_line(2, "LOSSY_STEP_TWO", true),
+        )?;
+        recv_until_marker(&mut events, &mut seen, "LOSSY_STEP_TWO").await?;
+        let failed_closed = stop.load(Ordering::Relaxed);
+        stop_and_drain(&stop, &mut events, &mut seen).await?;
+        log.append(format!("failed_closed={failed_closed} events={seen:?}"))?;
+
+        anyhow::ensure!(
+            !failed_closed,
+            "a late transcript_full.jsonl failed the recording closed; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            occurrences(&seen, "FULL_STEP") == 0,
+            "the recorder replayed steps from the late full transcript: {seen:?}; {}",
+            log.failure_hint()
+        );
+        for marker in [
+            "LOSSY_STEP_ONE",
+            "LOSSY_STEP_TWO",
+            "record the lossy fallback",
+        ] {
+            anyhow::ensure!(
+                occurrences(&seen, marker) == 1,
+                "{marker} was not recorded exactly once: {seen:?}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     #[test]
     fn native_file_classification() {
         assert!(is_native_session_file(
@@ -5037,11 +5815,62 @@ mod tests {
             "correlated projection changed tool identity; {}",
             log.failure_hint()
         );
+        // The call took its result, so the duplicate pairs with nothing: it
+        // keeps its ID whole and names no tool (FSA2 round C2; before, the
+        // ID was split at its first `:` into tool `agy` and ID `7:0`).
         anyhow::ensure!(
-            duplicate_name == "agy" && duplicate_id == "7:0",
+            duplicate_name == ah_core::UNNAMED_TOOL && duplicate_id == tool_id,
             "completed tool state was retained after the result; {}",
             log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// FSA2 round C2: a result whose call the projection has not seen keeps
+    /// its tool ID whole and names no tool. No reader writes a tool name into
+    /// a result's ID any more (OpenCode's `<tool>:<callID>` went in round C),
+    /// and the IDs that do hold a `:`, AntiGravity's positional
+    /// `agy:<step>:<ordinal>`, have no tool name in them: splitting one made
+    /// a tool `agy` with execution ID `3:0`.
+    #[test]
+    fn an_uncorrelated_result_keeps_its_id_and_names_no_tool() -> Result<()> {
+        let log = RecorderIngestTestLog::new("uncorrelated-result-keeps-its-id")?;
+        for (agent, tool_id) in [
+            (AgentType::AntiGravity, "agy:3:0"),
+            (AgentType::AntiGravity, "agy:unknown:1"),
+            (AgentType::ClaudeCode, "toolu_01"),
+            (AgentType::OpenCode, "call_abc"),
+        ] {
+            let result = SessionFileEvent::new(
+                "uncorrelated-result".to_owned(),
+                SessionEntryType::ToolResult {
+                    tool_id: tool_id.to_owned(),
+                    content: "output".to_owned(),
+                    is_error: false,
+                },
+                0,
+                agent.clone(),
+            );
+            let stateless = native_session_file_event_to_api_event(&result);
+            let projected = NativeSessionApiProjector::default().project(&result);
+            for (route, event) in [("stateless", stateless), ("projector", projected)] {
+                let Some(ah_rest_api_contract::SessionEvent::ToolResult(event)) = event else {
+                    anyhow::bail!(
+                        "{route} {tool_id}: not a tool result; {}",
+                        log.failure_hint()
+                    );
+                };
+                let name = String::from_utf8(event.tool_name)?;
+                let id = String::from_utf8(event.tool_execution_id)?;
+                log.append(format!("{agent:?} {route} {tool_id} -> {name} {id}"))?;
+                anyhow::ensure!(
+                    name == ah_core::UNNAMED_TOOL && id == tool_id,
+                    "{route} {tool_id}: projected as tool {name:?}, ID {id:?}; {}",
+                    log.failure_hint()
+                );
+            }
+        }
         log.append("result=ok")?;
         Ok(())
     }
@@ -5638,6 +6467,234 @@ mod tests {
         anyhow::ensure!(
             !still_matches,
             "same-size Copilot replacement inherited pinned recorder trust; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// An identity match against the pre-spawn baseline is a baseline file only
+    /// when the creation times agree (or one is unknown). The inode-reuse case
+    /// is simulated: the candidate carries a baseline `(dev, ino)` but was
+    /// created later, as a new file given a deleted baseline file's number is.
+    #[test]
+    fn baseline_identity_match_with_a_later_creation_time_is_a_recycled_inode() -> Result<()> {
+        let log = RecorderIngestTestLog::new("baseline-recycled-inode-identity")?;
+        let reused = NativeSessionFileIdentity {
+            primary: 7,
+            secondary: 42,
+        };
+        let unknown_birth = NativeSessionFileIdentity {
+            primary: 7,
+            secondary: 43,
+        };
+        let before = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let after = before + Duration::from_millis(1);
+        let mut baseline = NativeSessionWatchBaseline::default();
+        baseline.identities.insert(reused, Some(before));
+        baseline.identities.insert(unknown_birth, None);
+        let cases = [
+            ("recycled", reused, Some(after), false),
+            ("renamed", reused, Some(before), true),
+            ("candidate_birth_unknown", reused, None, true),
+            ("baseline_birth_unknown", unknown_birth, Some(after), true),
+            (
+                "unrelated",
+                NativeSessionFileIdentity {
+                    primary: 7,
+                    secondary: 44,
+                },
+                Some(after),
+                false,
+            ),
+        ];
+        for (case, identity, created, expected) in cases {
+            let held = baseline.holds_object(identity, created);
+            log.append(format!("{case}: held={held}"))?;
+            anyhow::ensure!(
+                held == expected,
+                "{case}: holds_object={held}, expected {expected}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A pre-spawn rollout renamed within the watched root keeps its identity
+    /// and creation time, so it stays a baseline object.
+    #[test]
+    fn renamed_baseline_rollout_stays_a_baseline_object() -> Result<()> {
+        let log = RecorderIngestTestLog::new("renamed-baseline-rollout-stays-baseline")?;
+        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/29");
+        std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create expected workspace")?;
+        let original = sessions.join("rollout-before.jsonl");
+        std::fs::write(&original, codex_session(&workspace, "pre-spawn"))
+            .context("write pre-spawn rollout")?;
+        let watcher_env = env(&[
+            (
+                "CODEX_HOME",
+                codex_home.to_str().context("UTF-8 Codex home")?,
+            ),
+            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
+        ]);
+        let plan = prepare_recorder_session_watcher(&AgentType::Codex, &watcher_env, &workspace)?;
+        let renamed = sessions.join("rollout-after.jsonl");
+        std::fs::rename(&original, &renamed).context("rename pre-spawn rollout")?;
+        let metadata = std::fs::symlink_metadata(&renamed).context("stat renamed rollout")?;
+        let identity = native_session_file_identity(&renamed, &metadata);
+        let created = metadata.created().ok();
+        let held = plan.baseline.holds_object(identity, created);
+        log.append(format!(
+            "identity={identity:?} created={created:?} held={held}"
+        ))?;
+        anyhow::ensure!(
+            held,
+            "a renamed pre-spawn rollout must stay ineligible; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// ext4 hands a deleted file's inode number to the next file it creates,
+    /// so a session file created after a pre-spawn file is deleted can carry
+    /// that file's `(dev, ino)`. The recorder must still record it. APFS does
+    /// not reuse numbers that quickly, so the reuse is simulated in the
+    /// baseline: the new rollout's identity is entered with the deleted
+    /// file's creation time, exactly what a recycled number leaves behind.
+    #[tokio::test]
+    async fn new_rollout_given_a_deleted_baseline_files_inode_is_recorded() -> Result<()> {
+        let log = RecorderIngestTestLog::new("new-rollout-recycled-baseline-inode")?;
+        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/29");
+        std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create expected workspace")?;
+        let deleted = sessions.join("rollout-deleted.jsonl");
+        std::fs::write(&deleted, codex_session(&workspace, "pre-spawn"))
+            .context("write pre-spawn rollout")?;
+        // The fix tells a recycled inode number apart by the creation (birth)
+        // time, so the test needs a filesystem that reports one; without it
+        // the recorder keeps its identity-only behaviour, which this test
+        // cannot tell from the fix. Skip, visibly, rather than fail or pass.
+        if let Err(error) =
+            std::fs::symlink_metadata(&deleted).context("stat pre-spawn rollout")?.created()
+        {
+            let reason = format!(
+                "the filesystem under {} reports no file creation (birth) time ({error}); the \
+                 recycled-inode check needs one",
+                temp.path().display()
+            );
+            log.append(format!("result=skipped reason={reason}"))?;
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "SKIP: new_rollout_given_a_deleted_baseline_files_inode_is_recorded: {reason}"
+                );
+            }
+            ci_skip_tracker::skip!(reason.as_str());
+        }
+        let watcher_env = env(&[
+            (
+                "CODEX_HOME",
+                codex_home.to_str().context("UTF-8 Codex home")?,
+            ),
+            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
+        ]);
+        let mut plan =
+            prepare_recorder_session_watcher(&AgentType::Codex, &watcher_env, &workspace)?;
+        let deleted_metadata = std::fs::symlink_metadata(&deleted).context("stat pre-spawn")?;
+        let deleted_identity = native_session_file_identity(&deleted, &deleted_metadata);
+        let deleted_created = plan
+            .baseline
+            .identities
+            .remove(&deleted_identity)
+            .context("the pre-spawn rollout is in the baseline")?;
+        anyhow::ensure!(
+            deleted_created.is_some(),
+            "the filesystem reports a creation time, but the baseline did not record it; {}",
+            log.failure_hint()
+        );
+        std::fs::remove_file(&deleted).context("delete pre-spawn rollout")?;
+
+        // ext4 stamps birth times from the coarse kernel clock (one tick is
+        // milliseconds) and recycles the deleted inode at once, so a file
+        // written right after the delete can carry the deleted file's
+        // identity AND birth time: that is indistinguishable from the deleted
+        // file, not the recycled number this test is about. Recreate it until
+        // the clock has moved past the deleted file's birth time. A launch
+        // cannot hit that tie: every baseline file was born before the
+        // pre-spawn baseline scan, and the agent creates its rollout only
+        // after it has been spawned and started up, which takes far longer
+        // than one tick. Were it to happen anyway, the rollout would be
+        // skipped (not recorded), never a pre-spawn file adopted.
+        //
+        // Each attempt writes a file of a new name: NTFS "tunnels" a deleted
+        // file's creation time to a file created under the same name in the
+        // same directory within 15 seconds, so recreating one name would
+        // hand every retry the tied birth time of the first attempt
+        // (<https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/file-system-tunneling-capabilities>).
+        // Codex names every rollout uniquely, so a launch never meets that.
+        let mut attempts = 0;
+        let (current, current_metadata) = loop {
+            let current = sessions.join(format!("rollout-current-{attempts}.jsonl"));
+            std::fs::write(&current, codex_session(&workspace, "current recording"))
+                .context("write current rollout")?;
+            let metadata = std::fs::symlink_metadata(&current).context("stat current")?;
+            if metadata.created().ok() != deleted_created {
+                break (current, metadata);
+            }
+            attempts += 1;
+            anyhow::ensure!(
+                attempts < 100,
+                "the current rollout keeps the deleted file's birth time; {}",
+                log.failure_hint()
+            );
+            std::fs::remove_file(&current).context("delete same-tick current rollout")?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let current_identity = native_session_file_identity(&current, &current_metadata);
+        plan.baseline.identities.insert(current_identity, deleted_created);
+        log.append(format!(
+            "deleted={deleted_identity:?}@{deleted_created:?} current={current_identity:?}@{:?}",
+            current_metadata.created().ok()
+        ))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
+                    return Some(event);
+                }
+            }
+            None
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "the new rollout was skipped as a baseline file; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| format!("recorder watcher closed; {}", log.failure_hint()))?;
+        stop.store(true, Ordering::Relaxed);
+        log.append(format!("first_event={:?}", event.entry_type))?;
+        anyhow::ensure!(
+            matches!(
+                &event.entry_type,
+                SessionEntryType::UserMessage { content } if content.contains("current recording")
+            ),
+            "unexpected first event {:?}; {}",
+            event.entry_type,
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -6328,6 +7385,175 @@ mod tests {
         Ok(())
     }
 
+    /// FSA2 round A2: a record the Claude Code causal gate still holds when
+    /// the session ends reaches the recording.
+    ///
+    /// The transcript's last record names a `parentUuid` the file does not
+    /// hold, as the root of a resumed, forked or compacted chain does, so the
+    /// live gate holds it for [`super::super::CAUSAL_HOLD_LIMIT`] of wall-clock
+    /// time. The recorder is stopped right after the write. Only stopping the
+    /// watcher releases the record before that clock runs out, and it is
+    /// released into the watcher's channel, after `stop`.
+    ///
+    /// Tokio's clock is paused, so the forwarder's drain deadline (tokio time)
+    /// passes as soon as the runtime is idle, while the gate's hold (the
+    /// system clock) does not expire during the test. That is the slow host
+    /// on which the drain deadline wins the race, made deterministic: a
+    /// forwarder that stops reading when it stops the watcher loses the
+    /// record every time, and one that drains the channel until it closes
+    /// keeps it.
+    #[tokio::test(start_paused = true)]
+    async fn stop_delivers_records_the_causal_gate_still_holds() -> Result<()> {
+        let log = RecorderIngestTestLog::new("stop-delivers-records-the-causal-gate-still-holds")?;
+        let temp = tempfile::TempDir::new().context("create held-record fixture")?;
+        let workspace = temp.path().join("workspace");
+        let claude_config = temp.path().join("claude-config");
+        std::fs::create_dir_all(&workspace).context("create held-record workspace")?;
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            claude_config.to_str().context("UTF-8 Claude config")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let session_path = plan.roots[0].join("held-session.jsonl");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, Arc::clone(&stop))
+                .context("Claude recorder watcher unavailable")?;
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let record = |uuid: &str, parent: Option<&str>, content: &str| {
+            serde_json::json!({
+                "parentUuid": parent,
+                "isSidechain": false,
+                "userType": "external",
+                "cwd": workspace,
+                "sessionId": session_id,
+                "version": "test",
+                "type": "user",
+                "message": { "role": "user", "content": content },
+                "uuid": uuid,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &session_path,
+            format!(
+                "{}{}",
+                record("00000000-0000-4000-8000-0000000000a1", None, "HELD_ROOT"),
+                // The parent is in another file: the gate holds this record.
+                record(
+                    "00000000-0000-4000-8000-0000000000a2",
+                    Some("00000000-0000-4000-8000-0000000000ff"),
+                    "HELD_UNDER_MISSING_PARENT"
+                ),
+            ),
+        )
+        .context("write held-record Claude transcript")?;
+        stop.store(true, Ordering::Relaxed);
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some(event) = events.recv().await {
+                seen.push(format!("{:?}", event.entry_type));
+            }
+        })
+        .await
+        .with_context(|| format!("recorder did not close its stream; {}", log.failure_hint()))?;
+        log.append(format!("events={seen:?}"))?;
+        let position = |marker: &str| seen.iter().position(|event| event.contains(marker));
+        let root = position("HELD_ROOT");
+        let held = position("HELD_UNDER_MISSING_PARENT");
+        anyhow::ensure!(
+            root.is_some() && held.is_some(),
+            "the recording lost a record released at stop (root={root:?}, held={held:?}); {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            root < held,
+            "the released record was not delivered after its predecessor in the file; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// OpenCode records a Windows working directory with forward slashes
+    /// (`C:/w/p`), the recorder launches in the native spelling (`C:\w\p`).
+    /// Where the directory cannot be canonicalized (an AgentHarborFS WinFsp
+    /// volume answers `GetFinalPathNameByHandleW` with
+    /// `ERROR_UNRECOGNIZED_VOLUME`, `specs/Test-Filesystem.md` "Windows-specific
+    /// caveats"), the two spellings must still name one directory, as long as
+    /// the expected one exists. The decision is pure, so it is checked for the
+    /// Windows forms on every host.
+    #[test]
+    fn opencode_forward_slash_cwd_matches_the_native_windows_recorder_cwd() -> Result<()> {
+        let log = RecorderIngestTestLog::new(
+            "opencode-forward-slash-cwd-matches-the-native-windows-recorder-cwd",
+        )?;
+        let uncanonicalizable = NativeCwdProbe {
+            declared_canonical: None,
+            expected_canonical: None,
+            expected_is_dir: true,
+        };
+        for (declared, expected) in [
+            ("C:/w/p", r"C:\w\p"),
+            ("c:/w/p/", r"C:\w\p"),
+            (r"\\?\C:\w\p", r"C:\w\p"),
+            (
+                "T:/branches/0123456789abcdef/p",
+                r"T:\branches\0123456789abcdef\p",
+            ),
+        ] {
+            log.append(format!("declared={declared} expected={expected}"))?;
+            anyhow::ensure!(
+                native_session_cwds_agree(
+                    Path::new(declared),
+                    Path::new(expected),
+                    &uncanonicalizable
+                ),
+                "{declared} and {expected} name one directory; {}",
+                log.failure_hint()
+            );
+        }
+        for (declared, expected, probe) in [
+            // A different directory never matches.
+            ("C:/w/q", r"C:\w\p", uncanonicalizable.clone()),
+            // A missing expected workspace never matches, however it is spelled.
+            (
+                "C:/w/p",
+                r"C:\w\p",
+                NativeCwdProbe {
+                    expected_is_dir: false,
+                    ..uncanonicalizable.clone()
+                },
+            ),
+            // Where both canonicalize, their canonical forms decide.
+            (
+                "C:/w/p",
+                r"C:\w\p",
+                NativeCwdProbe {
+                    declared_canonical: Some(PathBuf::from(r"C:\elsewhere")),
+                    expected_canonical: Some(PathBuf::from(r"C:\w\p")),
+                    expected_is_dir: true,
+                },
+            ),
+        ] {
+            log.append(format!(
+                "declared={declared} expected={expected} probe={probe:?}"
+            ))?;
+            anyhow::ensure!(
+                !native_session_cwds_agree(Path::new(declared), Path::new(expected), &probe),
+                "{declared} must not match {expected} with {probe:?}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     #[test]
     fn ownership_filter_handles_time_bounds_partial_metadata_and_aliases() -> Result<()> {
         let log = RecorderIngestTestLog::new(
@@ -6602,6 +7828,37 @@ mod tests {
                     &replacement_again,
                 ),
             "an unchanged replacement was not accepted on its consecutive observation; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// FSA2 round D, FSA1 class 9: the recorder must not take Claude Code's
+    /// workflow journal for the session it records. It sits in the projects
+    /// store beside the workflow's sub-agent transcripts, which are sessions.
+    #[test]
+    fn class9_claude_workflow_journal_is_not_a_native_session_file() -> Result<()> {
+        let log = RecorderIngestTestLog::new("class9-claude-workflow-journal")?;
+        let workflow = Path::new(
+            "/home/user/.claude/projects/-home-user-project/\
+             0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001",
+        );
+        let transcript = workflow.join("agent-a0b0e2f8e.jsonl");
+        let journal = workflow.join("journal.jsonl");
+        log.append(format!(
+            "transcript={} journal={}",
+            transcript.display(),
+            journal.display()
+        ))?;
+        anyhow::ensure!(
+            is_native_session_file(&transcript, &AgentType::ClaudeCode),
+            "a workflow's sub-agent transcript was not recognized; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !is_native_session_file(&journal, &AgentType::ClaudeCode),
+            "the workflow journal was taken for a Claude Code session; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

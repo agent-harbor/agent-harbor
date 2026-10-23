@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::evidence::ProgressEvidence;
 use crate::progress::{
@@ -39,7 +39,9 @@ struct Counters {
 /// Tree-aggregated progress tracking for one diagnosis.
 pub(crate) struct TreeProgress {
     window: ProgressWindow,
-    last_seen: HashMap<u32, Counters>,
+    /// Per pid: the start time of the process last sampled under it (when the
+    /// sampler reports one) and its counters then.
+    last_seen: HashMap<u32, (Option<SystemTime>, Counters)>,
     accumulated: Counters,
     syscalls_seen: bool,
     output: Option<Arc<AtomicU64>>,
@@ -78,7 +80,13 @@ impl TreeProgress {
                 network_bytes: sample.network_bytes,
                 file_changes: sample.file_changes_count,
             };
-            let before = self.last_seen.insert(pid, now).unwrap_or_default();
+            // A pid recycled since the last sample names a new process: it
+            // contributes everything it has done, like any new pid, rather
+            // than having the exited process's counters subtracted from it.
+            let before = match self.last_seen.insert(pid, (sample.process_started_at, now)) {
+                Some((started, counters)) if started == sample.process_started_at => counters,
+                _ => Counters::default(),
+            };
             let total = &mut self.accumulated;
             total.cpu_time_us += now.cpu_time_us.saturating_sub(before.cpu_time_us);
             total.io_bytes += now.io_bytes.saturating_sub(before.io_bytes);
@@ -212,6 +220,36 @@ mod tests {
         assert_eq!(evidence.samples, 3);
         assert_eq!(evidence.io_bytes, 400_000, "{evidence:?}");
         assert!(progress.is_progressing(), "{:?}", progress.decision());
+    }
+
+    /// A pid recycled between samples names a new process: its counters
+    /// count from zero instead of being differenced against the exited
+    /// process's (which, larger, would read as no activity at all).
+    #[test]
+    fn a_recycled_pid_is_a_new_process_not_negative_progress() {
+        let first_start = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let reused_start = first_start + std::time::Duration::from_secs(60);
+        let sample = |bytes: u64, started: SystemTime| {
+            ProgressSample::builder().io_bytes(bytes).process_started_at(started).build()
+        };
+        let sampler = Scripted(Mutex::new(HashMap::from([(
+            1,
+            vec![
+                sample(900_000, first_start),
+                sample(900_000, first_start),
+                // pid 1 now names another process that wrote 300 KB so far.
+                sample(300_000, reused_start),
+            ],
+        )])));
+        let mut progress = TreeProgress::new(ScoringConfig::default(), None);
+        for _ in 0..3 {
+            progress.sample(&sampler, &[1]);
+        }
+        let evidence = progress.evidence().expect("evidence");
+        assert_eq!(
+            evidence.io_bytes, 300_000,
+            "the new process's I/O is progress: {evidence:?}"
+        );
     }
 
     /// No activity anywhere in the tree is not progress.

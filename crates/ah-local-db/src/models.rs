@@ -3511,18 +3511,118 @@ impl<'a> FsSnapshotStore<'a> {
 
         let mut snapshots = Vec::new();
         for row in rows {
-            snapshots.push(FsSnapshotRecord {
-                id: row.try_get(0)?,
-                session_id: row.try_get(1)?,
-                ts: row.try_get(2)?,
-                provider: row.try_get(3)?,
-                ref_: row.try_get(4)?,
-                path: row.try_get(5)?,
-                parent_id: row.try_get(6)?,
-                metadata: row.try_get(7)?,
-            });
+            snapshots.push(Self::map_row(&row)?);
         }
         Ok(snapshots)
+    }
+
+    /// The earliest record of the current tenant whose `provider` and `ref`
+    /// are these, if any.
+    ///
+    /// A hosted session's snapshot is held by its executor; its record here is
+    /// the registry entry that says so, and the snapshot routes find it by the
+    /// snapshot id (`ref`). Another organization's record is invisible: the
+    /// statement runs in the tenant's signed transaction and names its
+    /// organization.
+    pub async fn find_by_ref(
+        &self,
+        provider: &str,
+        ref_: &str,
+    ) -> crate::Result<Option<FsSnapshotRecord>> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_id = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection}
+            FROM fs_snapshots
+            WHERE provider = ? AND ref = ? AND org_id = {org_id}
+            ORDER BY fs_snapshots.ts ASC, fs_snapshots.id ASC
+            LIMIT 1
+            "#
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(provider)
+            .bind(ref_)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
+        row.as_ref().map(Self::map_row).transpose()
+    }
+
+    /// Every record of the current tenant whose `provider` is this, oldest
+    /// first (a hosted deployment's registry of the snapshots its executors
+    /// hold, for `GET /api/v1/snapshots`).
+    pub async fn list_by_provider(&self, provider: &str) -> crate::Result<Vec<FsSnapshotRecord>> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_id = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection}
+            FROM fs_snapshots
+            WHERE provider = ? AND org_id = {org_id}
+            ORDER BY fs_snapshots.ts ASC, fs_snapshots.id ASC
+            "#
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(provider)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
+        rows.iter().map(Self::map_row).collect()
+    }
+
+    /// Delete every record of the current tenant whose `provider` and `ref`
+    /// are these, returning how many there were: the registry entry of a
+    /// snapshot its executor deleted. Another organization's records are
+    /// untouched: the statement runs in the tenant's signed transaction and
+    /// names its organization, under the forced tenant floor.
+    pub async fn delete_by_ref(&self, provider: &str, ref_: &str) -> crate::Result<u64> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let org_id = if crate::db_time::conn_is_postgres(transaction.as_mut()) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                "DELETE FROM fs_snapshots WHERE provider = ? AND ref = ? AND org_id = {org_id}"
+            ),
+        );
+        let deleted = sqlx::query(&sql)
+            .bind(provider)
+            .bind(ref_)
+            .bind(self.tenant.org_id().as_str())
+            .execute(transaction.as_mut())
+            .await?
+            .rows_affected();
+        transaction.commit().await?;
+        Ok(deleted)
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FsSnapshotRecord> {
+        Ok(FsSnapshotRecord {
+            id: row.try_get(0)?,
+            session_id: row.try_get(1)?,
+            ts: row.try_get(2)?,
+            provider: row.try_get(3)?,
+            ref_: row.try_get(4)?,
+            path: row.try_get(5)?,
+            parent_id: row.try_get(6)?,
+            metadata: row.try_get(7)?,
+        })
     }
 }
 
@@ -16483,20 +16583,27 @@ impl<'a> ChannelMessageStore<'a> {
 mod session_account_affinity_tests {
     use super::*;
     use crate::{Database, TenantContext};
+    use ah_credentials::account_limits::WindowKind;
     use ah_credentials::{
-        Account, AgentSoftware, RateLimitInfo, RotationState, candidates_with_live_counts,
-        select_assignments,
+        Account, AgentSoftware, InMemoryLimitSnapshots, RateLimitInfo, RotationState,
+        candidates_with_live_counts, select_assignments,
     };
     use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
     use chrono::{Duration, Utc};
 
     /// A Claude account; `fresh_quota` gives it a nearly untouched weekly
     /// window that resets soon, which the scored policy strongly prefers when
-    /// load is equal.
-    fn claude_account(name: &str, fresh_quota: bool) -> Account {
-        let mut account = Account::new(name.to_string(), AgentSoftware::Claude);
+    /// load is equal. The window is seeded into `limits` as the weekly and
+    /// rolling 5-hour windows (one merged snapshot fed both before the account
+    /// limits store, AL9).
+    fn claude_account(
+        name: &str,
+        fresh_quota: bool,
+        limits: &mut InMemoryLimitSnapshots,
+    ) -> Account {
+        let account = Account::new(name.to_string(), AgentSoftware::Claude);
         if fresh_quota {
-            account.telemetry.rate_limits = Some(RateLimitInfo {
+            let reading = RateLimitInfo {
                 requests_used: Some(10),
                 requests_limit: Some(100),
                 requests_remaining: Some(90),
@@ -16506,13 +16613,20 @@ mod session_account_affinity_tests {
                 usage_percent: Some(10),
                 available_resets: 0,
                 reset_expiries: Vec::new(),
-            });
+            };
+            for kind in [WindowKind::Weekly, WindowKind::Rolling5h] {
+                limits.insert(account.agent, name, kind, "", reading.clone());
+            }
         }
         account
     }
 
-    fn select_one(accounts: &[Account], live: &HashMap<String, u32>) -> String {
-        let candidates = candidates_with_live_counts(accounts, live);
+    fn select_one(
+        accounts: &[Account],
+        live: &HashMap<String, u32>,
+        limits: &InMemoryLimitSnapshots,
+    ) -> String {
+        let candidates = candidates_with_live_counts(accounts, live, limits);
         let picked = select_assignments(
             &candidates,
             1,
@@ -16641,14 +16755,18 @@ mod session_account_affinity_tests {
         // so it holds no live slot.
         assert_eq!(counts.get("corp-account-2"), None);
 
+        let mut limits = InMemoryLimitSnapshots::new();
         let accounts = vec![
-            claude_account("corp-account-1", true),
-            claude_account("corp-account-2", false),
+            claude_account("corp-account-1", true, &mut limits),
+            claude_account("corp-account-2", false, &mut limits),
         ];
         // Non-vacuity: with no load corp-account-1's fresh quota wins ...
-        assert_eq!(select_one(&accounts, &HashMap::new()), "corp-account-1");
+        assert_eq!(
+            select_one(&accounts, &HashMap::new(), &limits),
+            "corp-account-1"
+        );
         // ... the real live counts from SQLite make corp-account-2 win.
-        assert_eq!(select_one(&accounts, &counts), "corp-account-2");
+        assert_eq!(select_one(&accounts, &counts, &limits), "corp-account-2");
 
         // Negative control: once the three sessions complete, corp-account-1
         // holds no live session and wins again.
@@ -16664,7 +16782,7 @@ mod session_account_affinity_tests {
         }
         let drained = store.live_account_session_counts().await.expect("live counts");
         assert_eq!(drained.get("corp-account-1").copied().unwrap_or(0), 0);
-        assert_eq!(select_one(&accounts, &drained), "corp-account-1");
+        assert_eq!(select_one(&accounts, &drained, &limits), "corp-account-1");
     }
 }
 
@@ -16682,7 +16800,7 @@ mod session_priority_tests {
     use std::borrow::Cow;
 
     /// The migration that added `sessions.priority`.
-    const PRIORITY_MIGRATION_VERSION: i64 = 20261017000001;
+    const PRIORITY_MIGRATION_VERSION: i64 = 20261023000200;
 
     fn record(id: &str, priority: SessionPriority) -> SessionRecord {
         let mut record = SessionRecord::new(id, "running", "2026-10-14T09:00:00Z");

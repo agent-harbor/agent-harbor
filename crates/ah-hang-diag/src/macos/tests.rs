@@ -61,7 +61,28 @@ fn test_macos_thread_state() {
 fn test_macos_socket_connecting() {
     let mut log = TestLog::new("test_macos_socket_connecting");
     let connecting = fixture("hang_network_connect", FixtureStdin::Null);
-    let classification = MacosClassifier::new().classify_quick(connecting.pid()).expect("classify");
+    // This fixture calls `signal_ready()` BEFORE `TcpStream::connect`, so its
+    // "ready" means "about to try" rather than the "stuck" that `fixture()`
+    // documents. There is a window in which the process exists with no socket
+    // yet, and a single snapshot taken inside it classifies `Unknown` with no
+    // `SYN_SENT` evidence -- which is what the darwin leg of run 39246155416
+    // reported, and what does not reproduce on a quiet host.
+    //
+    // So wait for the socket this test is about, bounded, and assert exactly
+    // the same things about whatever the last classification was: a fixture
+    // that never reaches `SYN_SENT` still fails, on the assertion rather than
+    // on the race.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let classification = loop {
+        let classification =
+            MacosClassifier::new().classify_quick(connecting.pid()).expect("classify");
+        if classification.category == BlockedCategory::Network
+            || std::time::Instant::now() >= deadline
+        {
+            break classification;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     log.line(format!("{classification:#?}"));
     assert_eq!(classification.category, BlockedCategory::Network, "{log}");
     assert!(classification.confidence >= 0.85, "{log}");
@@ -174,5 +195,43 @@ fn test_sample_tool_fallback() {
         main.dominant().and_then(|path| path.leaf()).map(|frame| frame.symbol.as_str()),
         Some("read"),
         "the main thread is blocked in read(): {log}"
+    );
+}
+
+/// A pid recycled between two levels' reads aborts the reading instead of
+/// comparing two different processes: L1's second snapshot (and L2's
+/// re-read) is accepted only if it observed the process L0 did — same pid,
+/// same start time — and otherwise the diagnosed process is reported gone.
+///
+/// Recycling cannot be forced, so the first snapshot is taken of a live
+/// fixture and its start time moved: to the check that is a snapshot of an
+/// earlier process that held the same pid.
+#[test]
+fn test_macos_pid_reuse_between_levels_aborts_the_reading() {
+    let mut log = TestLog::new("test_macos_pid_reuse_between_levels_aborts_the_reading");
+    let blocked = fixture("hang_stdin_block", FixtureStdin::Pty);
+    let first = ProcessSnapshot::capture(blocked.pid()).expect("L0 snapshot");
+    let budget = crate::budget::DiagnosticBudget::new(Duration::from_secs(5));
+
+    let same = MacosClassifier::second_snapshot(&first, Duration::from_millis(50), &budget);
+    log.line(format!(
+        "same process: {:?}",
+        same.as_ref().map(|s| s.is_some())
+    ));
+    assert!(
+        matches!(same, Ok(Some(ref second)) if first.same_process(second)),
+        "the same process is continued: {log}"
+    );
+
+    let mut earlier = first.clone();
+    earlier.task.start_time -= Duration::from_secs(30);
+    let recycled = MacosClassifier::second_snapshot(&earlier, Duration::from_millis(50), &budget);
+    log.line(format!(
+        "recycled: {:?}",
+        recycled.as_ref().map(|s| s.is_some())
+    ));
+    assert!(
+        matches!(recycled, Err(DiagError::ProcessNotFound(pid)) if pid == blocked.pid()),
+        "a pid that now names another process ends the reading as gone: {log}"
     );
 }

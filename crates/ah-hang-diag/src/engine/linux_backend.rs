@@ -24,7 +24,7 @@ use crate::network::{
 };
 use crate::progress::{LinuxProgressSampler, ProgressSampler};
 use crate::stack::linux::{LinuxStackSampler, StackSampleError};
-use crate::stack::{StackClassification, StackWindow, classify_from_window};
+use crate::stack::{StackClassification, StackWindow, classify_from_window_with};
 
 /// How many frames of a thread's stack the bundle records.
 const STACK_FRAMES_RECORDED: usize = 8;
@@ -166,11 +166,26 @@ impl LevelSession for LinuxSession {
             progress.sample(pid).ok().map(|s| s.cpu_time_us),
             started.elapsed(),
         );
+        if windows.is_empty() {
+            // `sample_all_threads` skips a thread it may not read rather
+            // than failing, so "no stacks at all" arrives here as success.
+            // Say so, instead of handing the ladder a level that ran and
+            // found nothing.
+            return Ok(LevelFindings::degraded(format!(
+                "L2 unavailable: no thread of {pid} yielded a kernel stack (needs \
+                 CAP_SYS_ADMIN)"
+            )));
+        }
 
         let mut threads = Vec::new();
         let mut verdicts = Vec::new();
         for (tid, window) in &windows {
-            let (class, confidence) = classify_from_window(window, cpu, window.has_futex_wait());
+            let (class, confidence) = classify_from_window_with(
+                window,
+                cpu,
+                window.has_futex_wait(),
+                plan.stable_samples,
+            );
             verdicts.push((*tid, class, confidence));
             threads.push(ThreadStackSummary {
                 thread_id: u64::from(*tid),

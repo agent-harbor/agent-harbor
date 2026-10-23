@@ -287,14 +287,24 @@ impl MockServerDependencies {
         let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> = Arc::new(
             crate::grantee_resolver::DefaultGranteeResolver::new(Arc::clone(&db)),
         );
+        // A mock given a credential registry (the `mock_server` binary, for the
+        // WebUI e2e of the Credentials page, Account-Limits-Dashboard AL7)
+        // serves it through the production provider; otherwise the in-memory
+        // test double, which tests seed themselves.
+        let credentials =
+            crate::registry_credentials_provider::provider_for(&config, &db).or_else(|| {
+                Some(
+                    Arc::new(crate::credentials_provider::InMemoryCredentialsProvider::new())
+                        as Arc<dyn crate::credentials_provider::CredentialsProvider>,
+                )
+            });
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
             config,
+            chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
-            credentials: Some(Arc::new(
-                crate::credentials_provider::InMemoryCredentialsProvider::new(),
-            )),
+            credentials,
             session_store: session_store.clone(),
             background_session_store: Arc::clone(&session_store),
             agentharborfs_snapshots: Arc::new(
@@ -329,6 +339,8 @@ impl MockServerDependencies {
             pdf_renderer: None,
             onboarding: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            ui_auth: Default::default(),
+            data_access: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
@@ -2159,6 +2171,7 @@ impl RealAgentDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             config,
+            chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials: Some(Arc::new(
                 crate::credentials_provider::InMemoryCredentialsProvider::new(),
@@ -2195,6 +2208,8 @@ impl RealAgentDependencies {
             pdf_renderer: None,
             onboarding: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            ui_auth: Default::default(),
+            data_access: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),

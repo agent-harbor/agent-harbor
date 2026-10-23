@@ -43,6 +43,13 @@ pub struct CredentialsArgs {
     pub command: CredentialCommands,
 }
 
+// In an unoptimized build clap's derive builds every inline field of every
+// variant below in the one `augment_subcommands` function, so its stack frame
+// grows by several KiB per option. Tests parse the full `ah` command line on a
+// 2 MiB test thread, and this frame is the largest on that path: give a
+// variant with many options its own `Args` struct (`ImportArgs`,
+// `RefreshArgs`, `EnrollArgs`), which clap builds in a frame of its own. See
+// `issues/2026-10-22-ah-cli-parsing-tests-overflow-their-test-thread-stack.org`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum CredentialCommands {
     /// Mint a provider credential through the provider's own login and store it
@@ -75,13 +82,52 @@ pub enum CredentialCommands {
         /// `oauth_creds.json` or a `.gemini` directory for gemini.
         #[arg(long)]
         from_file: Option<PathBuf>,
-        /// Store the account's key file encrypted at rest with the vault
-        /// passphrase. Note: `ah agent start` cannot read encrypted accounts yet.
+        /// Refused: a mint's encrypted copy is the `ah-vault` object (create the
+        /// vault with `ah credentials init`), never the legacy passphrase-only
+        /// `.enc` file. The flag stays so the error can name the remedy.
         #[arg(long)]
         encrypted: bool,
         /// Browser command for the provider login (passed as `$BROWSER`).
         #[arg(long)]
         browser_cmd: Option<String>,
+        /// CDP-attached consent mint (claude): attach to this managed Agent
+        /// Browser Profile (e.g. one created by `import --from-browser`) and
+        /// approve the provider's CLI-token consent page for the account it is
+        /// signed in to, with no paste. Needs `--consent-url`.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["from_stdin", "from_file", "profile_dir"])]
+        browser_profile: Option<String>,
+        /// Like `--browser-profile`, for a Chromium-family user-data directory
+        /// (refused while a browser has it open).
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["from_stdin", "from_file"])]
+        profile_dir: Option<PathBuf>,
+        #[command(flatten)]
+        cdp: crate::credentials::cdp_consent::CdpMintSettings,
+    },
+    /// Log in to a provider in a real browser and seal what the login yields
+    /// (Credential-Automation M2): `codex`, `grok`, `gemini`, `copilot` or
+    /// `cursor`. Runs the provider's login adapter in Chromium, typing the
+    /// account's password and, when a TOTP factor is enrolled in the vault, its
+    /// second factor. Google (`gemini`) is escalation-first: it types nothing and
+    /// asks you to sign in yourself in the window it opens. See
+    /// `specs/Credential-Automation.md` and `specs/CLI/credentials.md`.
+    Login(crate::credentials::login::LoginArgs),
+    /// Survey this machine's personal browser profiles (read-only): per
+    /// profile, its directory, display name, signed-in email, and the
+    /// AI-provider and web-mail sessions it holds. Never reads cookie values,
+    /// never unlocks the OS keystore, never opens saved-password stores. See
+    /// `specs/Credential-Minting-and-Sync.md` § "Browser Scan".
+    Scan {
+        /// Scan installed personal browsers (the only scan source today).
+        #[arg(long)]
+        browsers: bool,
+        /// Resolve browser locations under this directory instead of the
+        /// user's home (env: `AH_PERSONAL_BROWSER_HOME`; the flag wins).
+        #[arg(long, value_name = "DIR")]
+        browser_home: Option<PathBuf>,
+        /// Emit the `ah-browser-scan/v1` JSON document. Accepted here as well
+        /// as before the subcommand, like `resolve --json`.
+        #[arg(long)]
+        json: bool,
     },
     /// Acquire and store credentials for an agent, or (with `--service`) seal a
     /// named service credential — a secret beyond the agent logins, e.g. a Figma
@@ -119,37 +165,9 @@ pub enum CredentialCommands {
     /// etc.), or (with `--service`) seal a named service credential read from a
     /// file/env into the vault.
     Import {
-        /// Agent to import credentials for (omit when using `--service`)
-        #[arg(value_enum)]
-        agent: Option<AgentKind>,
-        /// Account name/label (auto-generated when omitted)
-        name: Option<String>,
-        /// Store credentials encrypted at rest
-        #[arg(long)]
-        encrypted: bool,
-        /// Passphrase to use for encryption (falls back to prompt)
-        #[arg(long)]
-        passphrase: Option<String>,
-        /// Seal a named service credential for this service (e.g. `figma`)
-        /// instead of an agent login. Requires `--credential` and `--kind`.
-        #[arg(long, conflicts_with = "agent")]
-        service: Option<String>,
-        /// The service credential's name (e.g. `figma-pat`), with `--service`.
-        #[arg(long)]
-        credential: Option<String>,
-        /// The service credential kind (with `--service`).
-        #[arg(long, value_enum)]
-        kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
-        /// Read the service secret from this file (with `--service`).
-        #[arg(long)]
-        secret_file: Option<PathBuf>,
-        /// The secret material inline (with `--service`); falls back to
-        /// `--secret-file` / `AH_SERVICE_SECRET` / prompt.
-        #[arg(long)]
-        secret: Option<String>,
-        /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
-        #[arg(long)]
-        vault_passphrase: Option<String>,
+        /// The options (their own struct: see [`ImportArgs`]).
+        #[command(flatten)]
+        args: ImportArgs,
     },
     /// Resolve the repository LLM policy for this checkout (`RAR6`): which
     /// repositories govern the session, which providers and accounts their
@@ -189,14 +207,53 @@ pub enum CredentialCommands {
         #[arg(long)]
         services: bool,
     },
+    /// Show usage-limit windows, reset times, availability and credential
+    /// expiry for every account (or one), from the daemon's account limits
+    /// store. Never prints a secret. With no daemon reachable it reads the
+    /// stored observations (`specs/Account-Limits-Dashboard.md` § CLI).
+    Status {
+        /// One account: `<agent>:<name>`, a registry name or an alias.
+        account: Option<String>,
+        /// Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Only accounts of this agent (`claude`, `codex`, …).
+        #[arg(long)]
+        agent: Option<String>,
+        /// The order of the accounts.
+        #[arg(long, value_enum, default_value_t = crate::credentials::status::StatusSort::Provider)]
+        sort: crate::credentials::status::StatusSort,
+        /// Machine-readable output (the REST list shape); with `--watch`, one
+        /// JSON event per line (NDJSON).
+        #[arg(long)]
+        json: bool,
+        /// Keep the view live over the daemon's event stream until Ctrl-C.
+        #[arg(long)]
+        watch: bool,
+        /// Ask the daemon to refresh the listed accounts from their providers
+        /// first (even with unattended refresh off), wait for it, then print
+        /// the refreshed view. Says per account why one was not refreshed.
+        #[arg(long)]
+        refresh: bool,
+        /// The longest wait for `--refresh`, in seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
+    },
     /// Remove an account and its credentials, or (with `--service`) a named
-    /// service credential from the vault.
+    /// service credential from the vault. An account whose login mailbox was
+    /// set up with `email-forwarding setup` has it revoked on its server
+    /// first; a failed revoke stops the removal unless `--force`.
+    #[command(visible_alias = "delete")]
     Remove {
         /// Account name or alias (or, with `--service`, the service credential name)
         account: String,
         /// Remove the named service credential for this service from the vault.
         #[arg(long)]
         service: Option<String>,
+        /// Remove the account even when its login mailbox cannot be revoked
+        /// (prints the `revoke` command to run later).
+        #[arg(long)]
+        force: bool,
     },
     /// Verify an account by reading its stored credentials
     Verify {
@@ -218,20 +275,25 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
     },
-    /// Refresh browser-backed usage telemetry for stored accounts
+    /// Refresh the usage limits of every account (or one) now: an alias of
+    /// `ah credentials status --refresh [ACCOUNT]`.
     #[command(name = "refresh-usage")]
     RefreshUsage {
-        /// Optional account name or alias to refresh
+        /// Optional account: `<agent>:<name>`, a registry name or an alias
         account: Option<String>,
-        /// Run one refresh pass and exit
+        /// Accepted for compatibility and ignored: a refresh is always one pass
         #[arg(long)]
         once: bool,
-        /// UsageRecord fixture JSON for deterministic tests
+        /// UsageRecord fixture JSON: records the fixture's readings as a
+        /// browser reading would (tests only; makes no refresh)
         #[arg(long, hide = true)]
         fixture_json: Option<PathBuf>,
         /// Emit JSON instead of human output
         #[arg(long)]
         json: bool,
+        /// The longest wait for the refresh, in seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
     },
     /// Re-authenticate an account by re-running acquisition
     Reauth {
@@ -262,56 +324,9 @@ pub enum CredentialCommands {
     /// the WebUI remote desktop and the refreshed credential is captured from the
     /// executor, then signed by the authorized refresher and pushed to the vault.
     Refresh {
-        /// Account name or alias (omit when using `--service`)
-        account: Option<String>,
-        /// Refresh a **named service credential** (EX1) for this service (e.g.
-        /// `figma`) instead of an agent login: drive the service's provider
-        /// login through the real `ah browser`/`ah desktop` primitive to mint a
-        /// fresh secret and seal it back into the vault via
-        /// `seal_service_credential`. Requires `--credential`.
-        #[arg(long, conflicts_with_all = ["account", "remote"])]
-        service: Option<String>,
-        /// The service credential's name to seal the refreshed secret under
-        /// (e.g. `figma-pat`), with `--service`.
-        #[arg(long)]
-        credential: Option<String>,
-        /// Username/email submitted to the service login page (with `--service`);
-        /// falls back to `AH_SERVICE_LOGIN_USERNAME` / prompt.
-        #[arg(long)]
-        login_username: Option<String>,
-        /// Password/secret submitted to the service login page (with `--service`);
-        /// falls back to `AH_SERVICE_LOGIN_PASSWORD` / prompt.
-        #[arg(long)]
-        login_password: Option<String>,
-        /// Login flow to drive (`native` runs the agent's own login; `web`
-        /// routes the browser through an Agent Harbor browser profile).
-        #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
-        mode: ReauthMethod,
-        /// Agent Harbor browser profile used by the web flow
-        #[arg(long, default_value = "default")]
-        browser_profile: String,
-        /// Maximum time to wait for the login flow
-        #[arg(long, default_value_t = 1800)]
-        timeout_seconds: u64,
-        /// Passphrase for encrypted accounts (credential at-rest encryption)
-        #[arg(long)]
-        passphrase: Option<String>,
-        /// Vault passphrase used to unlock for the shared-credential re-sign +
-        /// re-wrap (falls back to AH_VAULT_PASSPHRASE / prompt). Only needed when
-        /// the account is shared to a team.
-        #[arg(long)]
-        vault_passphrase: Option<String>,
-        /// Run the refresh adapter on a remote executor and drive it through the
-        /// WebUI remote desktop (M9). Requires `--executor`.
-        #[arg(long)]
-        remote: bool,
-        /// The executor id to run the adapter on (with `--remote`).
-        #[arg(long)]
-        executor: Option<String>,
-        /// Base URL of the executor's refresh surface (with `--remote`). Falls
-        /// back to `AH_EXECUTOR_REFRESH_URL`.
-        #[arg(long)]
-        executor_url: Option<String>,
+        /// The options (their own struct: see [`RefreshArgs`]).
+        #[command(flatten)]
+        args: RefreshArgs,
     },
     /// Encrypt an existing plaintext account
     Encrypt {
@@ -469,10 +484,10 @@ pub enum CredentialCommands {
     /// Before uploading, every registry account whose sealed object is missing
     /// or out of date is (re)sealed, so credentials minted, imported or
     /// refreshed since are included. Rotating OAuth accounts (refresh-token
-    /// based, e.g. an imported Claude/Codex login) are only re-sealed once
-    /// opted in — by `mint`/`add`/`import` on a device with a vault, or by
-    /// `--include-rotating` — because two machines refreshing one such token
-    /// can invalidate it.
+    /// based, e.g. an imported Claude/Codex/agy login) are only sealed once
+    /// opted in — by `mint`/`add` on a device with a vault, or by
+    /// `--include-rotating` (an imported rotating login always needs it) —
+    /// because two machines refreshing one such token can invalidate it.
     Push {
         /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s)
         /// URL); defaults to the same resolution `ah login` uses.
@@ -510,6 +525,161 @@ pub enum CredentialCommands {
     /// `SecretTier::TwoFactor` and synced fleet-wide. Never prints a seed/code.
     #[command(name = "2fa", subcommand)]
     Twofa(TwofaCommands),
+    /// Login mailboxes for forwarded provider login mail (Inbound Email M3B):
+    /// `setup --mode manual`, `status`, `rotate`, `revoke` and `receive`.
+    /// See `specs/Email-Login-Link-Forwarding.md`.
+    #[command(name = "email-forwarding", subcommand)]
+    EmailForwarding(crate::credentials::email_forwarding::EmailForwardingCommands),
+    /// Establish the hard credentials a completed Add-account login asked
+    /// for (Credential-Automation M17): an AH-managed passkey created at the
+    /// provider and a TOTP seed captured from its authenticator setup — both
+    /// in a browser window over the account's Agent Browser Profile, sealed
+    /// in the vault — and the account's login mailbox. Consumes the login
+    /// request's recorded intent only when every credential was established.
+    /// Never prints a seed or key. See
+    /// `specs/Hard-Credential-Enrollment-and-Transfer.md` § 1.5.1.
+    Enroll {
+        /// The options (boxed: they make the variant large).
+        #[command(flatten)]
+        args: Box<crate::credentials::enroll::EnrollArgs>,
+    },
+}
+
+/// The options of `ah credentials import`.
+///
+/// A struct of its own, not inline variant fields, so that clap builds these
+/// options in a separate stack frame (see the comment on `CredentialCommands`).
+#[derive(Debug, Clone, Args)]
+pub struct ImportArgs {
+    /// Agent to import credentials for (omit when using `--service`)
+    #[arg(value_enum)]
+    pub agent: Option<AgentKind>,
+    /// Account name/label (auto-generated when omitted)
+    pub name: Option<String>,
+    /// Store credentials encrypted at rest
+    #[arg(long)]
+    pub encrypted: bool,
+    /// Passphrase to use for encryption (falls back to prompt)
+    #[arg(long)]
+    pub passphrase: Option<String>,
+    /// Seal a named service credential for this service (e.g. `figma`)
+    /// instead of an agent login. Requires `--credential` and `--kind`.
+    #[arg(long, conflicts_with = "agent")]
+    pub service: Option<String>,
+    /// The service credential's name (e.g. `figma-pat`), with `--service`.
+    #[arg(long)]
+    pub credential: Option<String>,
+    /// The service credential kind (with `--service`).
+    #[arg(long, value_enum)]
+    pub kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
+    /// Read the service secret from this file (with `--service`).
+    #[arg(long)]
+    pub secret_file: Option<PathBuf>,
+    /// The secret material inline (with `--service`); falls back to
+    /// `--secret-file` / `AH_SERVICE_SECRET` / prompt.
+    #[arg(long)]
+    pub secret: Option<String>,
+    /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
+    #[arg(long)]
+    pub vault_passphrase: Option<String>,
+
+    /// Bulk-import authenticated personal browser profiles into distinct
+    /// Agent Harbor accounts and managed Agent Browser Profiles (M20).
+    /// With no value, pass `--all-profiles` or `--provider` to pick what to
+    /// import; with a value, import one `Browser:Profile` (e.g.
+    /// `--from-browser Chrome:Default`). See
+    /// `specs/Credential-Minting-and-Sync.md`.
+    #[arg(long, value_name = "BROWSER:PROFILE", num_args = 0..=1, default_missing_value = "")]
+    pub from_browser: Option<String>,
+    /// With `--from-browser`: import every discovered profile's importable
+    /// provider sessions.
+    #[arg(long)]
+    pub all_profiles: bool,
+    /// With `--from-browser`: restrict to one provider
+    /// (`claude`, `chatgpt`, `cursor`, `gemini`, `grok`).
+    #[arg(long, conflicts_with = "service")]
+    pub provider: Option<String>,
+    /// With `--from-browser`: re-read the recorded `sourceBrowserProfile`
+    /// of every browser-imported profile and refresh its sealed session.
+    #[arg(long)]
+    pub refresh: bool,
+    /// With `--from-browser`: resolve browser locations under this directory
+    /// instead of the user's home (env: `AH_PERSONAL_BROWSER_HOME`).
+    #[arg(long, value_name = "DIR")]
+    pub browser_home: Option<PathBuf>,
+    /// With `--from-browser`: show what would be imported without writing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// With `--from-browser`: after the import, mint a CLI token for each
+    /// newly imported claude pair by driving the consent page in that
+    /// pair's own managed profile over CDP (one profile at a time), probe
+    /// it, and report duplicate organizations. Needs `--consent-url`.
+    #[arg(long)]
+    pub mint_tokens: bool,
+    #[command(flatten)]
+    pub mint_cdp: crate::credentials::cdp_consent::CdpMintSettings,
+    /// With `--from-browser`: emit the `ah-browser-import/v1` JSON document.
+    /// Accepted here as well as before the subcommand, like `scan --json`.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// The options of `ah credentials refresh`.
+///
+/// A struct of its own, not inline variant fields, so that clap builds these
+/// options in a separate stack frame (see the comment on `CredentialCommands`).
+#[derive(Debug, Clone, Args)]
+pub struct RefreshArgs {
+    /// Account name or alias (omit when using `--service`)
+    pub account: Option<String>,
+    /// Refresh a **named service credential** (EX1) for this service (e.g.
+    /// `figma`) instead of an agent login: drive the service's provider
+    /// login through the real `ah browser`/`ah desktop` primitive to mint a
+    /// fresh secret and seal it back into the vault via
+    /// `seal_service_credential`. Requires `--credential`.
+    #[arg(long, conflicts_with_all = ["account", "remote"])]
+    pub service: Option<String>,
+    /// The service credential's name to seal the refreshed secret under
+    /// (e.g. `figma-pat`), with `--service`.
+    #[arg(long)]
+    pub credential: Option<String>,
+    /// Username/email submitted to the service login page (with `--service`);
+    /// falls back to `AH_SERVICE_LOGIN_USERNAME` / prompt.
+    #[arg(long)]
+    pub login_username: Option<String>,
+    /// Password/secret submitted to the service login page (with `--service`);
+    /// falls back to `AH_SERVICE_LOGIN_PASSWORD` / prompt.
+    #[arg(long)]
+    pub login_password: Option<String>,
+    /// Login flow to drive (`native` runs the agent's own login; `web`
+    /// routes the browser through an Agent Harbor browser profile).
+    #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
+    pub mode: ReauthMethod,
+    /// Agent Harbor browser profile used by the web flow
+    #[arg(long, default_value = "default")]
+    pub browser_profile: String,
+    /// Maximum time to wait for the login flow
+    #[arg(long, default_value_t = 1800)]
+    pub timeout_seconds: u64,
+    /// Passphrase for encrypted accounts (credential at-rest encryption)
+    #[arg(long)]
+    pub passphrase: Option<String>,
+    /// Vault passphrase used to unlock for the shared-credential re-sign +
+    /// re-wrap (falls back to AH_VAULT_PASSPHRASE / prompt). Only needed when
+    /// the account is shared to a team.
+    #[arg(long)]
+    pub vault_passphrase: Option<String>,
+    /// Run the refresh adapter on a remote executor and drive it through the
+    /// WebUI remote desktop (M9). Requires `--executor`.
+    #[arg(long)]
+    pub remote: bool,
+    /// The executor id to run the adapter on (with `--remote`).
+    #[arg(long)]
+    pub executor: Option<String>,
+    /// Base URL of the executor's refresh surface (with `--remote`). Falls
+    /// back to `AH_EXECUTOR_REFRESH_URL`.
+    #[arg(long)]
+    pub executor_url: Option<String>,
 }
 
 /// `ah credentials 2fa …` — unattended-authentication factor enrollment (M3).
@@ -567,6 +737,53 @@ pub enum TwofaCommands {
 /// `ah credentials device …` — vault device management (milestone M3).
 #[derive(Debug, Clone, Subcommand)]
 pub enum DeviceCommands {
+    /// Enroll THIS host as a device of the vault that already exists on your
+    /// other machines: generate this device's keys, ask the server's blind
+    /// relay for an approval, wait for you to approve it on an enrolled device
+    /// (`device approve <FINGERPRINT>`), then join, unlock and pull. Needs
+    /// `ah login` (or a catalog server) first. The vault stays protected by a
+    /// passphrase of this device's own.
+    Enroll {
+        /// Server to enroll against (a `[servers.<name>]` entry or URL)
+        #[arg(long)]
+        server: Option<String>,
+        /// Human-readable name of this device (default: this host's hostname)
+        #[arg(long)]
+        device_name: Option<String>,
+        /// Passphrase to protect the vault on this device (falls back to
+        /// AH_VAULT_PASSPHRASE / prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Seconds to wait for the approval
+        #[arg(long, default_value_t = 900)]
+        wait: u64,
+        /// The vault fingerprint to require (as `device list` shows it on an
+        /// enrolled device); a grant from another vault is refused
+        #[arg(long)]
+        vault_fingerprint: Option<String>,
+        /// Join only: skip the pull of the vault's credentials
+        #[arg(long)]
+        no_pull: bool,
+    },
+    /// List the device enrollment requests waiting for approval
+    Pending {
+        /// Server whose relay to read
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Approve a pending device enrollment by the fingerprint the joining
+    /// device shows. Run on an enrolled device; this wraps the vault key to the
+    /// new device, so compare the fingerprint with the joining screen first.
+    Approve {
+        /// The joining device's fingerprint (at least its first 16 hex digits)
+        fingerprint: String,
+        /// Server whose relay to use
+        #[arg(long)]
+        server: Option<String>,
+        /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / OS keystore / prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
     /// List the enrolled devices for this vault
     List,
     /// Rename an enrolled device (metadata only)
@@ -734,7 +951,21 @@ impl CredentialsArgs {
                 from_file,
                 encrypted,
                 browser_cmd,
+                browser_profile,
+                profile_dir,
+                cdp,
             } => {
+                let cdp = match (browser_profile, profile_dir) {
+                    (Some(name), _) => Some(crate::credentials::mint::CdpMintRequest {
+                        source: crate::credentials::cdp_consent::ProfileSource::Managed(name),
+                        settings: cdp,
+                    }),
+                    (None, Some(dir)) => Some(crate::credentials::mint::CdpMintRequest {
+                        source: crate::credentials::cdp_consent::ProfileSource::Dir(dir),
+                        settings: cdp,
+                    }),
+                    (None, None) => None,
+                };
                 crate::credentials::mint::run_mint(
                     &credentials_config,
                     crate::credentials::mint::MintArgs {
@@ -746,11 +977,25 @@ impl CredentialsArgs {
                         from_file,
                         encrypted,
                         browser_cmd,
+                        cdp,
                     },
                 )
                 .await?;
                 Ok(())
             }
+            CredentialCommands::Login(login_args) => {
+                crate::credentials::login::run_login(&credentials_config, login_args, self.json)
+                    .await
+            }
+            CredentialCommands::Scan {
+                browsers,
+                browser_home,
+                json,
+            } => crate::credentials::scan::run_scan(crate::credentials::scan::ScanArgs {
+                browsers,
+                browser_home,
+                json: self.json || json,
+            }),
             CredentialCommands::Add {
                 agent,
                 name,
@@ -791,22 +1036,62 @@ impl CredentialsArgs {
                         pass.as_deref(),
                         vault_passphrase,
                         &credentials_config,
+                        self.json,
                     )
                     .await
                 }
             }
             CredentialCommands::Import {
-                agent,
-                name,
-                encrypted,
-                passphrase,
-                service,
-                credential,
-                kind,
-                secret_file,
-                secret,
-                vault_passphrase,
+                args:
+                    ImportArgs {
+                        agent,
+                        name,
+                        encrypted,
+                        passphrase,
+                        service,
+                        credential,
+                        kind,
+                        secret_file,
+                        secret,
+                        vault_passphrase,
+                        from_browser,
+                        all_profiles,
+                        provider,
+                        refresh,
+                        browser_home,
+                        dry_run,
+                        mint_tokens,
+                        mint_cdp,
+                        json,
+                    },
             } => {
+                if let Some(from_browser) = from_browser {
+                    if agent.is_some() || name.is_some() || service.is_some() {
+                        anyhow::bail!(
+                            "`import --from-browser` imports browser sessions; it takes no agent, \
+                             account name or `--service`"
+                        );
+                    }
+                    // `--from-browser` with a value is the `Browser:Profile`
+                    // selector; the empty default value means "no selector".
+                    let selector = (!from_browser.is_empty()).then_some(from_browser);
+                    return crate::credentials::import_browser::run_import_from_browser(
+                        &credentials_config,
+                        crate::credentials::import_browser::ImportFromBrowserArgs {
+                            selector,
+                            all_profiles,
+                            provider,
+                            refresh,
+                            browser_home,
+                            vault_passphrase,
+                            dry_run,
+                            mint_tokens,
+                            mint_cdp,
+                            json: json || self.json,
+                        },
+                    )
+                    .await;
+                }
                 if let Some(service) = service {
                     let input = resolve_service_input(
                         service,
@@ -868,7 +1153,36 @@ impl CredentialsArgs {
                     list_accounts(&credentials_config, self.json, self.compact).await
                 }
             }
-            CredentialCommands::Remove { account, service } => {
+            CredentialCommands::Status {
+                account,
+                provider,
+                agent,
+                sort,
+                json,
+                watch,
+                refresh,
+                timeout_seconds,
+            } => {
+                crate::credentials::status::run_status(
+                    &credentials_config,
+                    crate::credentials::status::StatusOptions {
+                        account,
+                        provider,
+                        agent,
+                        sort,
+                        json: json || self.json,
+                        watch,
+                        refresh,
+                        refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
+                    },
+                )
+                .await
+            }
+            CredentialCommands::Remove {
+                account,
+                service,
+                force,
+            } => {
                 if let Some(service) = service {
                     crate::credentials::service_credentials::remove_service_credential(
                         &credentials_config,
@@ -877,8 +1191,28 @@ impl CredentialsArgs {
                         self.json,
                     )
                 } else {
-                    remove_account(&credentials_config, &account, self.json).await
+                    remove_account_revoking_first(
+                        config,
+                        &credentials_config,
+                        &account,
+                        force,
+                        self.json,
+                    )
+                    .await
                 }
+            }
+            CredentialCommands::EmailForwarding(command) => {
+                crate::credentials::email_forwarding::run_email_forwarding(
+                    config,
+                    &credentials_config,
+                    command,
+                    self.json,
+                )
+                .await
+            }
+            CredentialCommands::Enroll { mut args } => {
+                args.json |= self.json;
+                crate::credentials::enroll::run_enroll(config, &credentials_config, *args).await
             }
             CredentialCommands::Verify {
                 account,
@@ -901,19 +1235,39 @@ impl CredentialsArgs {
             }
             CredentialCommands::RefreshUsage {
                 account,
-                once,
+                // Accepted and ignored (`specs/Account-Limits-Dashboard.md`
+                // § CLI): the foreground loop it selected against is gone.
+                once: _,
                 fixture_json,
                 json,
-            } => {
-                crate::credentials::usage_refresh::run_refresh_usage_command(
-                    &credentials_config,
-                    account.as_deref(),
-                    once,
-                    fixture_json.as_deref(),
-                    self.json || json,
-                )
-                .await
-            }
+                timeout_seconds,
+            } => match fixture_json {
+                Some(fixture_json) => {
+                    crate::credentials::usage_refresh::record_fixture_usage(
+                        &credentials_config,
+                        account.as_deref(),
+                        &fixture_json,
+                        self.json || json,
+                    )
+                    .await
+                }
+                None => {
+                    crate::credentials::status::run_status(
+                        &credentials_config,
+                        crate::credentials::status::StatusOptions {
+                            account,
+                            provider: None,
+                            agent: None,
+                            sort: crate::credentials::status::StatusSort::Provider,
+                            json: self.json || json,
+                            watch: false,
+                            refresh: true,
+                            refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
+                        },
+                    )
+                    .await
+                }
+            },
             CredentialCommands::Reauth {
                 account,
                 passphrase,
@@ -933,19 +1287,22 @@ impl CredentialsArgs {
                 .await
             }
             CredentialCommands::Refresh {
-                account,
-                service,
-                credential,
-                login_username,
-                login_password,
-                mode,
-                browser_profile,
-                timeout_seconds,
-                passphrase,
-                vault_passphrase,
-                remote,
-                executor,
-                executor_url,
+                args:
+                    RefreshArgs {
+                        account,
+                        service,
+                        credential,
+                        login_username,
+                        login_password,
+                        mode,
+                        browser_profile,
+                        timeout_seconds,
+                        passphrase,
+                        vault_passphrase,
+                        remote,
+                        executor,
+                        executor_url,
+                    },
             } => {
                 if let Some(service) = service {
                     // Service-keyed refresh (EX1): mint a named service secret via
@@ -1048,7 +1405,7 @@ impl CredentialsArgs {
                 .await
             }
             CredentialCommands::Device { command } => {
-                run_device_command(&credentials_config, command, self.json)
+                run_device_command(config, &credentials_config, command, self.json).await
             }
             CredentialCommands::Sync {
                 push,
@@ -1992,7 +2349,63 @@ fn parse_duration(s: &str) -> Result<std::time::Duration> {
 }
 
 /// Dispatch `ah credentials device …` against the local vault.
-fn run_device_command(
+async fn run_device_command(
+    cli_config: &ConfigResult,
+    config: &CredentialsConfig,
+    command: DeviceCommands,
+    json: bool,
+) -> Result<()> {
+    // The three relay-backed commands (Self-Hosted-Fleet M7, G2) do their own
+    // vault checks: `enroll` needs NO vault yet, the other two need an
+    // unlocked one.
+    match command {
+        DeviceCommands::Enroll {
+            server,
+            device_name,
+            passphrase,
+            wait,
+            vault_fingerprint,
+            no_pull,
+        } => {
+            crate::credentials::device_enrollment::run_enroll(
+                cli_config,
+                config,
+                crate::credentials::device_enrollment::EnrollArgs {
+                    server,
+                    device_name,
+                    passphrase,
+                    wait: std::time::Duration::from_secs(wait),
+                    vault_fingerprint,
+                    pull: !no_pull,
+                    json,
+                },
+            )
+            .await
+        }
+        DeviceCommands::Pending { server } => {
+            crate::credentials::device_enrollment::run_pending(cli_config, config, server, json)
+                .await
+        }
+        DeviceCommands::Approve {
+            fingerprint,
+            server,
+            passphrase,
+        } => {
+            crate::credentials::device_enrollment::run_approve(
+                cli_config,
+                config,
+                &fingerprint,
+                server,
+                passphrase,
+                json,
+            )
+            .await
+        }
+        other => run_local_device_command(config, other, json),
+    }
+}
+
+fn run_local_device_command(
     config: &CredentialsConfig,
     command: DeviceCommands,
     json: bool,
@@ -2009,9 +2422,19 @@ fn run_device_command(
     }
 
     match command {
+        DeviceCommands::Enroll { .. }
+        | DeviceCommands::Pending { .. }
+        | DeviceCommands::Approve { .. } => {
+            anyhow::bail!("relay-backed device commands are dispatched by run_device_command")
+        }
         DeviceCommands::List => {
             let roster = vault.read_devices()?;
             let this_id = vault.read_this_device().ok().map(|d| d.id);
+            // The vault identity fingerprint: what a joining device pins with
+            // `device enroll --vault-fingerprint`.
+            let vault_fingerprint = vault.read_wrapped().ok().map(|w| {
+                ah_vault::Fingerprint::from_public_keys(&w.x25519_public, &w.ed25519_public).short
+            });
             if json {
                 let devices: Vec<_> = roster
                     .devices
@@ -2031,6 +2454,7 @@ fn run_device_command(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "umk_epoch": roster.umk_epoch,
+                        "vault_fingerprint": vault_fingerprint,
                         "devices": devices,
                     }))?
                 );
@@ -2038,6 +2462,9 @@ fn run_device_command(
                 println!("No enrolled devices.");
             } else {
                 println!("Enrolled devices (UMK epoch {}):", roster.umk_epoch);
+                if let Some(fp) = &vault_fingerprint {
+                    println!("  vault fingerprint: {fp}");
+                }
                 for d in &roster.devices {
                     let marker = if Some(&d.id) == this_id.as_ref() {
                         " (this device)"
@@ -2187,6 +2614,7 @@ fn maybe_prompt_passphrase(
     Ok(Some(buf.trim_end().to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn add_account(
     agent: AgentKind,
     name: Option<String>,
@@ -2194,6 +2622,7 @@ async fn add_account(
     passphrase: Option<&str>,
     vault_passphrase: Option<String>,
     config: &CredentialsConfig,
+    json_output: bool,
 ) -> Result<()> {
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
@@ -2218,6 +2647,12 @@ async fn add_account(
     if registry.is_alias_taken(&account_name).await {
         anyhow::bail!("'{}' is already used as an alias", account_name);
     }
+
+    // On the remote LLM proxy's credential store a Codex ChatGPT or Grok
+    // OIDC login is taken into custody (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a
+    // login reaches the proxy host); the proxy cannot open an encrypted one.
+    let proxy_device = proxy_store_device_for(config, agent_software);
+    refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
 
     let acquisition = match agent {
         AgentKind::Codex => {
@@ -2282,7 +2717,27 @@ async fn add_account(
         }
     };
 
-    print_add_output(&acquisition.account, &acquisition.credential_file, false);
+    if let Some(device) = proxy_device.as_deref() {
+        let payload = read_account_credentials(config, &acquisition.account, passphrase).await?;
+        if crate::credentials::custody::holdable_login(agent_software, &payload) {
+            return finish_with_custody(
+                config,
+                acquisition.account.clone(),
+                payload,
+                device,
+                vault_passphrase,
+                "added",
+                json_output,
+            )
+            .await;
+        }
+    }
+    record_agy_google_oauth_client(config, &acquisition.account, passphrase).await;
+
+    // `add` seals whatever the kind: running a fresh login for Agent Harbor
+    // on a vault-enrolled device is the opt-in into sync, as it is for `mint`
+    // (unlike `import`, which keeps a rotating login local). The account's
+    // `credential_kind` was recorded by `acquire_and_store`.
     let seal = vault_bridge::seal_after_store(
         config,
         &acquisition.account.name,
@@ -2291,7 +2746,42 @@ async fn add_account(
         passphrase,
     )
     .await;
-    eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
+    let account = &acquisition.account;
+    if json_output {
+        let vault_object = match &seal {
+            vault_bridge::SealAfterStore::Sealed(id) => Some(id.clone()),
+            _ => None,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "added",
+                "account": account.name,
+                "agent": format!("{:?}", agent),
+                "encrypted": encrypted,
+                "credential_file": acquisition.credential_file.display().to_string(),
+                "credential_kind": account.credential_kind.map(|kind| kind.as_str()),
+                "vault_object": vault_object,
+            }))?
+        );
+    } else {
+        print_add_output(account, &acquisition.credential_file, false);
+        eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
+    }
+    // A sealed rotating login is uploaded by the next plain `push`, which
+    // says nothing about it (its object is then unchanged), so warn here. The
+    // notice goes to stderr in both modes, so `--json` stdout stays a single
+    // JSON document.
+    if account.credential_kind.is_some() && matches!(seal, vault_bridge::SealAfterStore::Sealed(_))
+    {
+        eprintln!(
+            "  Note: {}",
+            vault_bridge::rotating_credential_warning(&vault_bridge::account_label(
+                &account.name,
+                &account.agent
+            ))
+        );
+    }
     Ok(())
 }
 
@@ -2378,6 +2868,9 @@ async fn import_account(
     }
 
     // Read credentials from the system using agent-specific logic
+    let proxy_device = proxy_store_device_for(config, agent_software);
+    refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
+
     let (credentials, agent_software) = match agent {
         AgentKind::Codex => {
             let agent = CodexAgent::new();
@@ -2436,11 +2929,13 @@ async fn import_account(
         }
         AgentKind::Agy | AgentKind::Antigravity => {
             let agent = AntiGravityAgent::new();
+            // The error lists every location checked (keyring entry and both
+            // token files) with the reason each was not used.
             let creds = agent.read_system_credentials().await.map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to read AntiGravity credentials from system: {}\n\
-                     Hint: run `agy` once and sign in to populate \
-                     ~/.gemini/antigravity-cli/antigravity-oauth-token.",
+                     Hint: run `agy` once and sign in; agy keeps its login in the OS \
+                     keyring, or in a token file when the keyring is unavailable.",
                     e
                 )
             })?;
@@ -2448,11 +2943,48 @@ async fn import_account(
         }
     };
 
+    // A remote-proxy placeholder login carries no credential: the proxy host
+    // holds the real one (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
+    // agent sees, "The placeholder is never imported").
+    if ah_credentials::held_placeholder::is_placeholder_login(agent_software, &credentials) {
+        anyhow::bail!(
+            "the {} login found on this system is a remote LLM proxy placeholder \
+             (refresh token `{}`), not a credential: the proxy host holds the real login. Import \
+             the login on the proxy host instead.",
+            agent_software.cli_arg(),
+            ah_credentials::held_placeholder::PLACEHOLDER_REFRESH_TOKEN
+        );
+    }
+
     // Create account metadata
     let mut account = Account::new(account_name.clone(), agent_software);
     account.encrypted = encrypted;
     account.status = AccountStatus::Active;
     account.last_used = Utc::now();
+    // Record a rotating login as executor-scoped; other payloads keep an
+    // unrecorded kind (see `recorded_login_kind`).
+    account.credential_kind =
+        crate::credentials::acquisition_service::recorded_login_kind(&agent_software, &credentials);
+    // On the remote LLM proxy's credential store a Codex ChatGPT or Grok
+    // OIDC login is taken into custody instead of being stored for sync. The
+    // file it was imported from is the other copy: it is moved aside only on
+    // the operator's confirmation, asked before anything is stored.
+    if let Some(device) = proxy_device.as_deref() {
+        if crate::credentials::custody::holdable_login(agent_software, &credentials) {
+            return finish_with_custody(
+                config,
+                account,
+                credentials,
+                device,
+                vault_passphrase,
+                "imported",
+                json_output,
+            )
+            .await;
+        }
+    }
+
+    let executor_scoped = account.credential_kind.is_some();
 
     // Store in registry
     registry.add_account(account.clone()).await?;
@@ -2467,22 +2999,34 @@ async fn import_account(
 
     let credential_file =
         write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
+    record_agy_google_oauth_client(config, &account, passphrase).await;
 
-    // Seal the imported credential for sync when this device has a vault. An
-    // import is the user's explicit opt-in, so a rotating OAuth login imported
-    // here is included in later `push` reconciles.
-    let seal = vault_bridge::seal_after_store(
-        config,
-        &account.name,
-        &account.agent,
-        vault_passphrase,
-        passphrase,
-    )
-    .await;
+    // Seal the imported credential for sync when this device has a vault,
+    // unless it is executor-scoped (a rotating OAuth login). Sealing it here
+    // would opt it into every later `push` reconcile, which skips rotating
+    // accounts only while they have no vault object. Two machines refreshing
+    // one rotating token can invalidate it (refresh-token reuse detection), so
+    // it stays on this device until the user pushes it with
+    // `--include-rotating`.
+    let seal = if executor_scoped {
+        None
+    } else {
+        Some(
+            vault_bridge::seal_after_store(
+                config,
+                &account.name,
+                &account.agent,
+                vault_passphrase,
+                passphrase,
+            )
+            .await,
+        )
+    };
+    let label = vault_bridge::account_label(&account.name, &account.agent);
 
     if json_output {
         let vault_object = match &seal {
-            vault_bridge::SealAfterStore::Sealed(id) => Some(id.clone()),
+            Some(vault_bridge::SealAfterStore::Sealed(id)) => Some(id.clone()),
             _ => None,
         };
         println!(
@@ -2493,12 +3037,27 @@ async fn import_account(
                 "agent": format!("{:?}", agent),
                 "encrypted": encrypted,
                 "credential_file": credential_file.display().to_string(),
+                "credential_kind": account.credential_kind.map(|kind| kind.as_str()),
                 "vault_object": vault_object,
             }))?
         );
     } else {
         print_add_output(&account, &credential_file, true);
-        eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
+        if let Some(seal) = &seal {
+            eprintln!("  {}", vault_bridge::seal_after_store_note(seal));
+        }
+    }
+    // The rotating notice goes to stderr in both modes, so `--json` stdout
+    // stays a single JSON document.
+    if seal.is_none() {
+        eprintln!(
+            "  Note: {}",
+            vault_bridge::rotating_credential_warning(&label)
+        );
+        eprintln!(
+            "  {}",
+            vault_bridge::rotating_import_kept_local_note(&label)
+        );
     }
 
     Ok(())
@@ -2534,11 +3093,13 @@ async fn resolve_repo_llm_policy(
 
     let start = std::env::current_dir()
         .map_err(|error| anyhow::anyhow!("cannot read the current directory: {error}"))?;
-    let Some(inputs) =
-        crate::agent::repo_llm_policy::preview_policy_inputs(&start, config).await?
+    let Some(inputs) = crate::agent::repo_llm_policy::preview_policy_inputs(&start, config).await?
     else {
         if json {
-            println!("{}", json!({ "governedRepositories": [], "policy": serde_json::Value::Null }));
+            println!(
+                "{}",
+                json!({ "governedRepositories": [], "policy": serde_json::Value::Null })
+            );
         } else {
             println!(
                 "No repository LLM policy applies here: no governed repository constrains \
@@ -2601,8 +3162,14 @@ async fn resolve_repo_llm_policy(
         return Ok(());
     }
 
-    println!("Governed repositories: {}", join_or_dash(&policy.governed_repositories));
-    println!("  remaining:       {}", join_or_dash(&resolved.remaining_repositories));
+    println!(
+        "Governed repositories: {}",
+        join_or_dash(&policy.governed_repositories)
+    );
+    println!(
+        "  remaining:       {}",
+        join_or_dash(&resolved.remaining_repositories)
+    );
     if !resolved.history_exposed_repositories.is_empty() {
         println!(
             "  history exposes: {}",
@@ -2610,15 +3177,28 @@ async fn resolve_repo_llm_policy(
         );
     }
     if !resolved.parked_repositories.is_empty() {
-        println!("  parked:          {}", join_or_dash(&resolved.parked_repositories));
+        println!(
+            "  parked:          {}",
+            join_or_dash(&resolved.parked_repositories)
+        );
     }
     println!(
         "Allowed providers: {}{}",
         join_or_dash(&policy.allowed_providers),
-        if policy.providers_restricted { " (restricted)" } else { "" }
+        if policy.providers_restricted {
+            " (restricted)"
+        } else {
+            ""
+        }
     );
-    println!("Allowed accounts:  {}", join_or_dash(&policy.allowed_accounts));
-    println!("Preferred order:   {}", join_or_dash(&policy.preferred_accounts));
+    println!(
+        "Allowed accounts:  {}",
+        join_or_dash(&policy.allowed_accounts)
+    );
+    println!(
+        "Preferred order:   {}",
+        join_or_dash(&policy.preferred_accounts)
+    );
     match &resolved.associated_account {
         Some(account) => println!("Would bind:        {account}"),
         None => println!("Would bind:        (ambient credentials)"),
@@ -2678,12 +3258,12 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
         println!("{} Accounts:", agent);
         for acct in list {
             if compact {
-                println!("- {} [{}]", acct.name, status_label(&acct.status, true));
+                println!("- {} [{}]", acct.name, list_status_label(acct, true));
             } else {
                 println!(
                     "  {} {} (aliases: {})",
                     acct.name,
-                    status_label(&acct.status, false),
+                    list_status_label(acct, false),
                     if acct.aliases.is_empty() {
                         "-".to_string()
                     } else {
@@ -2698,6 +3278,28 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
     Ok(())
 }
 
+/// `ah credentials remove <ACCOUNT>`: revoke the account's login mailbox on
+/// its recorded server first — a registration left behind would never expire
+/// on the server (`specs/Email-Login-Link-Forwarding.md` § "CLI") — then
+/// remove the account. A failed revoke stops here unless `force`.
+async fn remove_account_revoking_first(
+    cli_config: &ConfigResult,
+    config: &CredentialsConfig,
+    identifier: &str,
+    force: bool,
+    json: bool,
+) -> Result<()> {
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let target = registry
+        .find_account(identifier)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+    crate::credentials::email_forwarding::revoke_before_remove(cli_config, config, &target, force)
+        .await?;
+    remove_account(config, identifier, json).await
+}
+
 async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool) -> Result<()> {
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
@@ -2707,6 +3309,43 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
+    // A retired copy (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Retiring the other copies):
+    // removing it is the operator's confirmation, so its renamed key file and
+    // the AH-managed home copies carrying the handed-over token go too. A
+    // held login's refresh journal goes with it; its vault tombstone stays.
+    let mut removed_retired = Vec::new();
+    if target.status == AccountStatus::Retired {
+        let mut files = ah_credentials::custody::retired_key_files(config, &target);
+        if let (Some(holder), Some(managed)) = (
+            target.holder.as_ref(),
+            crate::credentials::custody::managed_home_file(target.agent),
+        ) {
+            for file in ah_credentials::custody::retired_siblings(
+                &managed,
+                ah_credentials::custody::RETIRED_SUFFIX,
+            ) {
+                let same = std::fs::read(&file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|payload| {
+                        ah_credentials::custody::refresh_token_sha256(target.agent, &payload)
+                    })
+                    .is_some_and(|sha| sha == holder.handed_over_refresh_token_sha256);
+                if same {
+                    files.push(file);
+                }
+            }
+        }
+        for file in files {
+            tokio::fs::remove_file(&file).await.map_err(|error| {
+                anyhow::anyhow!("remove the retired copy {}: {error}", file.display())
+            })?;
+            removed_retired.push(file);
+        }
+    } else if target.holder.is_some() {
+        let _ = ah_credentials::held::remove_journal(config, &target).await;
+    }
+
     registry
         .remove_account_by_name_and_agent(&target.name, &target.agent)
         .await?
@@ -2714,24 +3353,40 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
     registry.save().await?;
 
     // Remove credential files (both enc/plain variants if present)
-    for encrypted in [true, false] {
-        let path = credential_file_path(config, &target.name, &target.agent, encrypted)?;
-        if path.exists() {
-            let _ = tokio::fs::remove_file(&path).await;
-        }
-        // Try to remove account directory if empty
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::remove_dir(parent).await; // Only succeeds if empty
-        }
-    }
+    crate::credentials::vault_bridge::remove_credential_files(config, &target).await?;
+
+    // Tell the vault, so the removal reaches the other devices as a tombstone
+    // instead of coming back with their next pull (Self-Hosted-Fleet G9c). A
+    // vault failure never undoes the removal; it is reported.
+    let (vault_removal, vault_removal_note) =
+        match crate::credentials::vault_bridge::sync_removal(config, &target).await {
+            Ok(outcome) => {
+                let (word, note) = outcome.describe();
+                (word, note)
+            }
+            Err(error) => (
+                "failed",
+                format!("The removal could not be recorded in the vault: {error:#}"),
+            ),
+        };
 
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "removed": target.name }))?
+            serde_json::to_string_pretty(&json!({
+                "removed": target.name,
+                "vault_removal": vault_removal,
+                "removed_retired_files": removed_retired
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>(),
+            }))?
         );
     } else {
         println!("Removed credentials for account '{}'", target.name);
+        if vault_removal != "not-synced" {
+            println!("{vault_removal_note}");
+        }
     }
     Ok(())
 }
@@ -2784,12 +3439,14 @@ async fn verify_account(
     registry.add_account(account.clone()).await?;
     registry.save().await?;
 
+    let usage = verify_usage(&account, &health).await?;
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&verify_output_json(
                 &account,
                 &health,
+                usage.as_ref(),
                 method,
                 browser_profile
             ))?
@@ -2940,6 +3597,19 @@ async fn reauth_account(
     if method == ReauthMethod::Web {
         updated.browser_profile = Some(browser_profile.to_string());
     }
+    // A login the remote LLM proxy holds keeps its holder record; the new
+    // login starts a new token family, so the recorded refresh failure is
+    // cleared and a refresh journal of the replaced login is dropped under
+    // the credential-file lock (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a
+    // held login: a stale `received` answer is never merged over it).
+    if let Some(holder) = updated.holder.as_mut() {
+        if updated.status != AccountStatus::Retired {
+            holder.last_refresh_error.clear();
+            holder.last_refresh_error_reason.clear();
+            let _lock = ah_credentials::storage::lock_account_credentials(config, &updated).await?;
+            ah_credentials::held::remove_journal(config, &updated).await?;
+        }
+    }
 
     registry
         .remove_account_by_name_and_agent(&existing.name, &existing.agent)
@@ -3001,6 +3671,13 @@ async fn encrypt_account(
 
     if account.encrypted {
         anyhow::bail!("Account '{}' is already encrypted", account.name);
+    }
+    if account.holder.is_some() && account.status != AccountStatus::Retired {
+        anyhow::bail!(
+            "{}: {} is held by the remote LLM proxy, which cannot open an encrypted account",
+            crate::credentials::custody::CREDENTIAL_HELD_BY_LLM_PROXY,
+            account.name
+        );
     }
 
     let data = read_account_credentials(config, &account, None).await?;
@@ -3168,11 +3845,88 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
                 "error".red().to_string()
             }
         }
+        AccountStatus::Retired => {
+            if compact {
+                "retired".to_string()
+            } else {
+                "retired".dark_grey().to_string()
+            }
+        }
     }
 }
 
-fn usage_observation_json(account: &ah_credentials::Account) -> serde_json::Value {
-    let Some(rate_limits) = account.telemetry.rate_limits.as_ref() else {
+/// The status shown for `account` by `ah credentials list`: its status, and
+/// for a held or retired login its custody state
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, "Where it
+/// surfaces").
+fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String {
+    let status = status_label(&account.status, compact);
+    match ah_credentials::held::custody_label(account) {
+        // A retired account's label already says it.
+        Some(custody) if account.status == AccountStatus::Retired => {
+            format!("{status} {}", custody.trim_start_matches("retired "))
+        }
+        Some(custody) => format!("{status}; {custody}"),
+        None => status,
+    }
+}
+
+/// Record the limit windows the verification probe's response reported in the
+/// account limits store of the daemon database, and read back the account's
+/// usage window for `--json` (`specs/Account-Limits-Dashboard.md`, milestone
+/// AL9): its usage window ([`ah_credentials::AccountLimits::usage_window`]),
+/// else the API-key requests window a probe reports. `None` when the store
+/// has neither (or does not exist yet and the probe reported nothing).
+async fn verify_usage(
+    account: &ah_credentials::Account,
+    health: &AccountHealthResult,
+) -> Result<Option<ah_credentials::RateLimitInfo>> {
+    use ah_credentials::LimitSnapshotSource as _;
+    let path = ah_local_db::Database::default_daemon_path()?;
+    if health.limit_windows.is_empty() && !path.is_file() {
+        return Ok(None);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let database =
+        ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default()).await?;
+    let store = ah_local_db::AccountLimitStore::for_database(&database);
+    let read = async {
+        if !health.limit_windows.is_empty() {
+            let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
+            let now_ms = Utc::now().timestamp_millis();
+            for observation in ah_credentials::account_limits::probe_observations(
+                account,
+                &health.limit_windows,
+                &device_id,
+                now_ms,
+            ) {
+                store
+                    .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, now_ms)
+                    .await?;
+            }
+        }
+        let id = ah_account_limits::account_id(account.agent, &account.name);
+        let limits = ah_credentials::StoreLimitSnapshots::load_account(
+            &store,
+            ah_local_db::DEFAULT_TENANT_ID,
+            &id,
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(
+            limits.account_limits(account).usage_window().cloned().or_else(|| {
+                limits.window(&id, ah_account_limits::WindowKind::PerMinute, "requests")
+            }),
+        )
+    }
+    .await;
+    database.close().await;
+    read
+}
+
+fn usage_observation_json(usage: Option<&ah_credentials::RateLimitInfo>) -> serde_json::Value {
+    let Some(rate_limits) = usage else {
         return serde_json::Value::Null;
     };
     json!({
@@ -3191,6 +3945,7 @@ fn usage_observation_json(account: &ah_credentials::Account) -> serde_json::Valu
 fn verify_output_json(
     account: &ah_credentials::Account,
     health: &AccountHealthResult,
+    usage: Option<&ah_credentials::RateLimitInfo>,
     method: ReauthMethod,
     browser_profile: &str,
 ) -> serde_json::Value {
@@ -3199,7 +3954,7 @@ fn verify_output_json(
         "status": account_status_json_label(&account.status),
         "method": format!("{:?}", method),
         "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None },
-        "usage": usage_observation_json(account),
+        "usage": usage_observation_json(usage),
         "api_verified": health.api_verified,
         "error": health.error.clone(),
     })
@@ -3211,6 +3966,7 @@ fn account_status_json_label(status: &AccountStatus) -> &'static str {
         AccountStatus::Expired => "expired",
         AccountStatus::Inactive => "inactive",
         AccountStatus::Error => "error",
+        AccountStatus::Retired => "retired",
     }
 }
 
@@ -3255,6 +4011,32 @@ mod tests {
         registry.save().await?;
         write_account_credentials(config, &account, &credentials, None, None).await?;
         Ok(account)
+    }
+
+    /// `ah credentials list` shows a held login's custody state and a
+    /// retired copy's holder (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure
+    /// behaviour of held logins).
+    #[test]
+    fn list_labels_show_held_and_retired_accounts() {
+        let mut account = Account::new("work".into(), AgentSoftware::Codex);
+        assert_eq!(list_status_label(&account, true), "active");
+        account.holder = Some(ah_credentials::HolderRecord::new("device-a", ""));
+        assert_eq!(list_status_label(&account, true), "active; held");
+        account.status = AccountStatus::Expired;
+        if let Some(holder) = account.holder.as_mut() {
+            holder.last_refresh_error = ah_credentials::held::NEEDS_LOGIN.into();
+            holder.last_refresh_error_reason = "invalid_grant".into();
+        }
+        assert_eq!(
+            list_status_label(&account, true),
+            "expired; held: needs login (invalid grant)"
+        );
+        account.status = AccountStatus::Retired;
+        assert_eq!(
+            list_status_label(&account, true),
+            "retired (held by device device-a)"
+        );
+        assert_eq!(account_status_json_label(&account.status), "retired");
     }
 
     #[tokio::test]
@@ -3506,4 +4288,140 @@ mod unlock_method_show_tests {
         assert!(report.operator_private);
         assert!(report.defects.is_empty());
     }
+}
+
+/// This host's vault device when `config`'s store is the remote LLM proxy's
+/// credential store and `agent` has a login shape the proxy can hold
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host).
+fn proxy_store_device_for(config: &CredentialsConfig, agent: AgentSoftware) -> Option<String> {
+    if !crate::credentials::custody::holdable_agent(agent) {
+        return None;
+    }
+    ah_credentials::proxy_store::proxy_store_device(config)
+}
+
+/// On the proxy's credential store, record the agy Google OAuth client
+/// (its secret candidates, scanned from the installed agy binary) alongside
+/// a stored agy `consumer` login, so the remote proxy can refresh the Google
+/// access token without a hard-coded secret (`specs/Remote-LLM-Proxy-Google-Logins.md`
+/// § Google OAuth logins (agy), decision Q32). A no-op unless this is a proxy
+/// store and the stored login is a servable agy Google login. Never fails the
+/// command: when no agy binary or secret is found it prints a diagnostic and
+/// leaves the login stored (the proxy then answers
+/// `remote_proxy_google_login_needs_login`, reason `oauth_client_unavailable`,
+/// until the client is recorded).
+async fn record_agy_google_oauth_client(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+    passphrase: Option<&str>,
+) {
+    if account.agent != AgentSoftware::AntiGravity
+        || ah_credentials::proxy_store::proxy_store_device(config).is_none()
+    {
+        return;
+    }
+    let Ok(mut payload) = read_account_credentials(config, account, passphrase).await else {
+        return;
+    };
+    // Only a servable (`consumer`) Google login needs the client; a `gcp`
+    // login is not served, and recording a secret on it would be misleading.
+    if !matches!(
+        ah_credentials::google_login::GoogleLogin::of(account.agent, &payload),
+        Some(Ok(_))
+    ) {
+        return;
+    }
+    if account.encrypted {
+        eprintln!(
+            "  Note: the remote LLM proxy cannot open an encrypted account, so this agy login \
+             cannot be served through it"
+        );
+        return;
+    }
+    match ah_agents::antigravity::agy_google_oauth_client() {
+        Some(client) => {
+            client.record_into(&mut payload);
+            let kdf = config.kdf_params().ok().filter(|_| account.encrypted);
+            if let Err(error) =
+                write_account_credentials(config, account, &payload, passphrase, kdf).await
+            {
+                eprintln!("  Note: could not record the agy OAuth client: {error}");
+            } else {
+                eprintln!(
+                    "  Recorded the agy Google OAuth client from the installed agy binary, so \
+                     the remote LLM proxy can refresh this login."
+                );
+            }
+        }
+        None => eprintln!(
+            "  Note: could not read the agy Google OAuth client secret from an installed agy \
+             binary (set AH_AGY_BINARY, or run `ah credentials import agy` where agy is \
+             installed). The remote LLM proxy will report it needs a login until the client is \
+             recorded."
+        ),
+    }
+}
+
+/// `add` / `import --encrypted` of a Codex or Grok login on the proxy's
+/// store is refused before anything is acquired: the proxy cannot open an
+/// encrypted account, so it could not hold the login.
+fn refuse_encrypted_on_proxy_store(
+    proxy_device: Option<&str>,
+    encrypted: bool,
+    agent: AgentSoftware,
+) -> Result<()> {
+    if proxy_device.is_some() && encrypted {
+        anyhow::bail!(
+            "this host's credential store is served by the remote LLM proxy, which holds {} \
+             subscription logins and cannot open an encrypted account; omit --encrypted",
+            agent.cli_arg()
+        );
+    }
+    Ok(())
+}
+
+/// Take custody of `payload` as `account` on the proxy's store (`add` and
+/// `import`), confirming native copies first, and report it.
+async fn finish_with_custody(
+    config: &CredentialsConfig,
+    account: ah_credentials::Account,
+    payload: serde_json::Value,
+    device: &str,
+    vault_passphrase: Option<String>,
+    action: &str,
+    json_output: bool,
+) -> Result<()> {
+    use crate::credentials::custody;
+    use anyhow::Context as _;
+    let sha = ah_credentials::custody::refresh_token_sha256(account.agent, &payload)
+        .context("a holdable login has a refresh token")?;
+    let copies = custody::find_local_copies(account.agent, &sha);
+    let command = if action == "added" {
+        "ah credentials add"
+    } else {
+        "ah credentials import"
+    };
+    custody::confirm_native_copies(&copies, command)?;
+    let (held, report) =
+        custody::take_custody(config, account, &payload, device, &copies, vault_passphrase).await?;
+    let credential_file =
+        credential_file_path(config, &held.name, &held.agent, false).context("credential path")?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": action,
+                "account": held.name,
+                "agent": held.agent.cli_arg(),
+                "encrypted": false,
+                "credential_file": credential_file.display().to_string(),
+                "credential_kind": held.credential_kind.map(|kind| kind.as_str()),
+                "vault_object": report.tombstone,
+                "held": true,
+            }))?
+        );
+    } else {
+        print_add_output(&held, &credential_file, action == "imported");
+    }
+    custody::finish_custody_report(&held, &report)
 }

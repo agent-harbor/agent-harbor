@@ -183,8 +183,15 @@ impl LevelSession for MacosSession {
                 )));
             }
         };
-        // The descriptor inventory as it is now, after the sampling second.
-        let snapshot = match ProcessSnapshot::capture(pid) {
+        // The descriptor inventory as it is now, after the sampling second —
+        // of the process L0 diagnosed, not of one that received its pid while
+        // `sample(1)` ran (whose stacks would then be the wrong process's).
+        let recaptured =
+            ProcessSnapshot::capture(pid).and_then(|snapshot| match self.first.get(&pid) {
+                Some(first) => first.continued_by(snapshot),
+                None => Ok(snapshot),
+            });
+        let snapshot = match recaptured {
             Ok(snapshot) => snapshot,
             Err(DiagError::ProcessNotFound(pid)) => return Err(DiagError::ProcessNotFound(pid)),
             Err(_) => match self.latest.get(&pid) {
@@ -196,7 +203,12 @@ impl LevelSession for MacosSession {
                 }
             },
         };
-        let verdict = classify_stacks(&snapshot, self.delta.as_ref(), &observation);
+        let verdict = classify_stacks(
+            &snapshot,
+            self.delta.as_ref(),
+            &observation,
+            plan.stable_samples,
+        );
         let classification = verdict.classification.map(|classification| {
             classification.with_evidence(observation.degraded_reason.clone())
         });
@@ -225,6 +237,17 @@ impl LevelSession for MacosSession {
                 )));
             }
         };
+        // The sockets are the diagnosed process's only if its pid was not
+        // recycled since L0 read it.
+        if let Some(first) = self.first.get(&pid) {
+            ah_proc_inspect::macos::libproc::ensure_same_process(pid, first.task.start_time)
+                .map_err(|error| match error {
+                    ah_proc_inspect::InspectError::ProcessExited(pid) => {
+                        DiagError::ProcessNotFound(pid)
+                    }
+                    other => other.into(),
+                })?;
+        }
         let mut findings = LevelFindings {
             classification: classify_network(&diagnostics),
             ..LevelFindings::default()

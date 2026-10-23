@@ -35,6 +35,12 @@ const EXTRA_PUBLISH_DOMAIN: &[u8] = b"AH/extra/publish/v1";
 /// Account-authenticated Extra signatures must never verify as legacy tuples.
 const EXTRA_ACCOUNT_PUBLISH_DOMAIN: &[u8] = b"AH/extra/publish/v2";
 
+/// Domain-separation prefix for **chat history bundle** signatures (the `AHH1`
+/// file of `ah chat-history export`, `specs/Encrypted-Chat-History-Database.md`
+/// § "Moving history between devices"). The signed message is this prefix
+/// followed by the SHA-256 digest of every bundle byte before the signature.
+const CHAT_HISTORY_BUNDLE_DOMAIN: &[u8] = b"AH/chat-history/bundle/v1";
+
 /// An Ed25519 signing keypair. The signing key zeroizes on drop.
 pub struct ProvenanceSigner {
     signing: SigningKey,
@@ -112,6 +118,13 @@ impl ProvenanceSigner {
         let msg = canonical_extra_account_message(publisher_account, name, version, content_hash);
         self.signing.sign(&msg).to_bytes()
     }
+
+    /// Sign the SHA-256 `digest` of a chat history bundle (every byte before
+    /// its signature) under the dedicated bundle domain, so the signature can
+    /// never be confused with a provenance or Extra signature.
+    pub fn sign_chat_history_bundle(&self, digest: &[u8; 32]) -> [u8; 64] {
+        self.signing.sign(&chat_history_bundle_message(digest)).to_bytes()
+    }
 }
 
 /// An Ed25519 public verifying key.
@@ -185,6 +198,33 @@ impl ProvenanceVerifier {
             .verify_strict(&msg, &Signature::from_bytes(signature))
             .map_err(|_| CryptoError::SignatureVerification)
     }
+
+    /// Strictly verify a chat history bundle signature over `digest` (see
+    /// [`ProvenanceSigner::sign_chat_history_bundle`]). Returns
+    /// [`CryptoError::SignatureVerification`] for a wrong key, a changed
+    /// digest or a tampered signature; weak-key and malleable forgeries are
+    /// rejected (`verify_strict`).
+    pub fn verify_chat_history_bundle(
+        &self,
+        digest: &[u8; 32],
+        signature: &[u8; 64],
+    ) -> Result<()> {
+        self.verifying
+            .verify_strict(
+                &chat_history_bundle_message(digest),
+                &Signature::from_bytes(signature),
+            )
+            .map_err(|_| CryptoError::SignatureVerification)
+    }
+}
+
+/// The signed message of a chat history bundle: the domain, then the
+/// fixed-length digest (a fixed-size field needs no length prefix).
+fn chat_history_bundle_message(digest: &[u8; 32]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(CHAT_HISTORY_BUNDLE_DOMAIN.len() + digest.len());
+    m.extend_from_slice(CHAT_HISTORY_BUNDLE_DOMAIN);
+    m.extend_from_slice(digest);
+    m
 }
 
 /// Canonical, unambiguous serialization of the provenance tuple. Each
@@ -320,5 +360,41 @@ mod tests {
         // NOT a valid Extra signature (and vice versa).
         let cross = publisher.sign(name.as_bytes(), 0, version.as_bytes(), 0);
         assert!(verifier.verify_extra(name, version, hash, &cross).is_err());
+    }
+
+    /// A chat history bundle signature verifies only for its own key and
+    /// digest, every flipped signature byte fails, and signatures of the other
+    /// domains never verify as bundle signatures.
+    #[test]
+    fn test_chat_history_bundle_sign_verify() {
+        let signer = ProvenanceSigner::generate();
+        let verifier = signer.verifying_key();
+        let digest = [0x5au8; 32];
+
+        let sig = signer.sign_chat_history_bundle(&digest);
+        verifier.verify_chat_history_bundle(&digest, &sig).unwrap();
+
+        let mut other_digest = digest;
+        other_digest[31] ^= 0x01;
+        assert!(verifier.verify_chat_history_bundle(&other_digest, &sig).is_err());
+
+        let attacker = ProvenanceSigner::generate();
+        let forged = attacker.sign_chat_history_bundle(&digest);
+        assert!(verifier.verify_chat_history_bundle(&digest, &forged).is_err());
+
+        for i in 0..sig.len() {
+            let mut bad = sig;
+            bad[i] ^= 0x01;
+            assert!(
+                verifier.verify_chat_history_bundle(&digest, &bad).is_err(),
+                "flipped signature byte {i} must fail"
+            );
+        }
+
+        // Domain separation from the provenance and Extra domains.
+        let provenance = signer.sign(&digest, 0, &digest, 0);
+        assert!(verifier.verify_chat_history_bundle(&digest, &provenance).is_err());
+        let extra = signer.sign_extra("a", "b", "c");
+        assert!(verifier.verify_chat_history_bundle(&digest, &extra).is_err());
     }
 }

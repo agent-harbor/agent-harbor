@@ -7,7 +7,7 @@
 //!
 //! Nothing here prints; callers render the returned data (human text, `--json`,
 //! or a REST contract type). `add`/`install` reduce to the add-from-file
-//! primitive ([`crate::load_extra`]); edits land in the `[extras] default` set
+//! primitive ([`crate::load_extra`]); edits land in the `[extensions] default` set
 //! at the chosen config scope via an array-aware read-modify-write; and the EX3
 //! monotonic policy floor ([`crate::floor`]) composes the effective set.
 
@@ -72,8 +72,17 @@ impl ExtrasScope {
         }
     }
 
+    /// The configuration layer a write at this scope lands in.
+    pub fn config_scope(self) -> config_core::Scope {
+        match self {
+            ExtrasScope::User => config_core::Scope::User,
+            ExtrasScope::Repo => config_core::Scope::Repo,
+            ExtrasScope::RepoUser => config_core::Scope::RepoUser,
+        }
+    }
+
     /// The config file a write at this scope lands in.
-    fn config_path(self, paths: &Paths) -> Result<PathBuf> {
+    pub fn config_path(self, paths: &Paths) -> Result<PathBuf> {
         match self {
             ExtrasScope::User => Ok(paths.user.clone()),
             ExtrasScope::Repo => paths
@@ -203,7 +212,7 @@ pub struct DefaultSet {
 /// The result of a mutating operation (`add`/`remove`/`install`).
 #[derive(Debug, Clone, Default)]
 pub struct MutationOutcome {
-    /// The resulting `[extras] default` list at the edited scope.
+    /// The resulting `[extensions] default` list at the edited scope.
     pub default: Vec<String>,
     /// An honest warning when a privileged Extra is added at an untrusted scope
     /// (the EX3 monotonic policy floor may clamp it at launch).
@@ -215,7 +224,7 @@ pub struct MutationOutcome {
 }
 
 /// Disposition for an unsigned/untrusted Extra source under the trust policy —
-/// the runtime classification of `[extras.trust] unsigned`.
+/// the runtime classification of `[extensions.trust] unsigned`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsignedDisposition {
     /// Refuse to install (fail closed).
@@ -228,7 +237,7 @@ pub enum UnsignedDisposition {
 
 /// The install-time trust policy (EX7): how to treat an unsigned/untrusted
 /// source, plus a hard `require_signature` switch. Classified downstream from
-/// the raw `[extras.trust]` config (`ah-config-types`) so this crate carries no
+/// the raw `[extensions.trust]` config (`ah-config-types`) so this crate carries no
 /// config dependency.
 ///
 /// A **signed** source (a Marketplace artifact whose Ed25519 signature verifies
@@ -258,7 +267,7 @@ impl Default for TrustPolicy {
 }
 
 impl TrustPolicy {
-    /// Build a policy from raw config tokens (`[extras.trust]`), classifying the
+    /// Build a policy from raw config tokens (`[extensions.trust]`), classifying the
     /// `unsigned` disposition string (`refuse` | `warn` | `allow`) downstream so
     /// this crate carries no `ah-config-types` dependency. An unrecognized /
     /// absent token falls back to the engine default (`warn`).
@@ -303,12 +312,12 @@ impl TrustPolicy {
                 "Extra '{name}' is being installed from an UNSIGNED / untrusted source (no \
                  trust-anchored signature). Its declared capabilities are not vouched for by a \
                  publisher key. Review `ah extras info {name}` before enabling it. \
-                 (`[extras.trust] unsigned = \"refuse\"` to fail closed.)"
+                 (`[extensions.trust] unsigned = \"refuse\"` to fail closed.)"
             ))),
             UnsignedDisposition::Refuse => bail!(
                 "refusing to install Extra '{name}': the source is UNSIGNED / untrusted and the \
                  trust policy is `refuse` (or `require-signature = true`). Install a signed Extra \
-                 from a Marketplace registry, or relax `[extras.trust]`."
+                 from a Marketplace registry, or relax `[extensions.trust]`."
             ),
         }
     }
@@ -331,7 +340,8 @@ pub fn effective_default(provenance: &Provenance) -> DefaultSet {
     }
 }
 
-/// Extra names installed in the local store (`<root>/<name>/extra.toml`).
+/// Extra names installed in the local store (`<root>/<name>/extension.toml`, or
+/// the legacy `extra.toml`).
 pub fn installed_extras() -> Vec<String> {
     let mut names = Vec::new();
     for root in extras_store_roots() {
@@ -340,7 +350,10 @@ pub fn installed_extras() -> Vec<String> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.join("extension.toml").is_file() || path.join("extra.toml").is_file() {
+            if ah_config_types::extensions::MANIFEST_FILENAMES
+                .iter()
+                .any(|manifest| path.join(manifest).is_file())
+            {
                 if let Some(name) = entry.file_name().to_str() {
                     if !names.iter().any(|n| n == name) {
                         names.push(name.to_string());
@@ -412,11 +425,22 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
     if extra.manifest.name != name {
         bail!(
             "Extra manifest name '{}' does not match the requested name '{name}' \
-             (the store key and the `[extras] default` reference must agree)",
+             (the store key and the `[extensions] default` reference must agree)",
             extra.manifest.name
         );
     }
     validate_host_compatibility(&extra)?;
+    // `default_enabled` is a built-in's declaration (`specs/Extensions.md`
+    // §"Built-in Extensions"): an installed Extension is enabled by
+    // configuration alone, so a manifest asking to enable itself by default is
+    // refused rather than having the declaration silently ignored.
+    if extra.manifest.default_enabled.is_some() {
+        bail!(
+            "Extension '{name}' declares `default_enabled`, which only a built-in Extension \
+             (ah-lib://extensions/{name}) may declare; remove it and enable the Extension with \
+             `ah extensions enable {name}`"
+        );
+    }
     let dst = extras_store_root().join(name);
     materialize_into_store(from, &dst)?;
     Ok(extra)
@@ -463,7 +487,7 @@ fn floor_warning(scope: ExtrasScope, privileged: bool, name: &str) -> Option<Str
     }
 }
 
-/// Array-aware read-modify-write of the `[extras] default` list in a single
+/// Array-aware read-modify-write of the `[extensions] default` list in a single
 /// scope's config file. De-duplicates by Extra **name identity** (a bare `name`
 /// and a pinned `name@version` are the same Extra), then either appends
 /// `element` (`add = true`) or drops every entry sharing its identity
@@ -494,7 +518,7 @@ pub fn write_extras_default(
 
     let identity = ref_identity(element);
     let mut array: Vec<toml::Value> = document
-        .get("extras")
+        .get("extensions")
         .and_then(|e| e.get("default"))
         .and_then(|d| d.as_array())
         .cloned()
@@ -509,16 +533,16 @@ pub fn write_extras_default(
     let result: Vec<String> =
         array.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
 
-    // Ensure the `[extras]` table exists, then set/remove `default`.
+    // Ensure the `[extensions]` table exists, then set/remove `default`.
     let table = document
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("config root of '{}' is not a table", path.display()))?;
     let extras = table
-        .entry("extras".to_string())
+        .entry("extensions".to_string())
         .or_insert_with(|| toml::Value::Table(Default::default()));
     let extras_table = extras
         .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("[extras] in '{}' is not a table", path.display()))?;
+        .ok_or_else(|| anyhow::anyhow!("[extensions] in '{}' is not a table", path.display()))?;
     if array.is_empty() {
         extras_table.remove("default");
     } else {
@@ -534,7 +558,7 @@ pub fn write_extras_default(
     Ok(result)
 }
 
-/// Add `name` to the `[extras] default` set at `scope`. When `from` is set, the
+/// Add `name` to the `[extensions] default` set at `scope`. When `from` is set, the
 /// tree is added-from-file into the store first; otherwise `name` must already
 /// exist in the store.
 pub fn add_extra(
@@ -579,7 +603,7 @@ pub fn add_extra(
     })
 }
 
-/// Remove `name` from the `[extras] default` set at `scope`, optionally purging
+/// Remove `name` from the `[extensions] default` set at `scope`, optionally purging
 /// the Extra's files from the store.
 pub fn remove_extra(
     paths: &Paths,

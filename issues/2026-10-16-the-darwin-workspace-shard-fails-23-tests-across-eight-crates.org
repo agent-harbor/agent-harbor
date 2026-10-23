@@ -64,7 +64,7 @@
   before this shard ran: ten failures at 6cf3f1eb3, two at d2bdfe353, and zero now. The same
   pattern has held throughout this promotion -- each fixed layer uncovers the next -- and it is
   a direct consequence of =agents= never having been exercised by CI (see
-  =issues/2026-10-15-no-workflow-runs-on-the-agents-branch-so-it-accumulates-breakage-invisibly.org=).
+  issue =2026-10-15-no-workflow-runs-on-the-agents-branch-so-it-accumulates-breakage-invisibly=, fixed in =6f9769efa5=).
 
 * One mechanism confirmed, as a sample
 
@@ -171,3 +171,75 @@
   darwin shard passes, or the tests that cannot hold on macOS say so instead of panicking on a
   missing =/proc=. The same judgement the =hidepid= work needed: assert the platform you are
   on, not the one the code was written for.
+
+* 2026-10-18: reproduced locally, and the confident correction above was over-stated
+
+  The three =agentharborfs-core= failures reproduce on a macOS workstation, not just on the
+  CI runner -- =374 tests run: 371 passed, 3 failed=, the same three. So they are real and
+  debuggable locally, which is the useful half of this update.
+
+  The other half is a correction to the correction. Calling them "defects in =FsCore= on this
+  platform" was more confident than the evidence supports. What is actually known:
+
+  - The junction is *created* and =link_query= returns it correctly; both assertions before
+    the failure pass, as does "never a reparse point in the backstore".
+  - Only *following* it fails: =s.read(&s.ws("l_junc").join("inner.txt"))= answers =NotFound=
+    at =windows_links.rs:297=.
+  - The three that fail all involve an absolute or out-of-workspace target in NT form
+    (=\??\= plus an absolute path). The relative file-symlink case in the same module passes
+    and resolves to =s.bs("tfile.txt")=.
+  - =win_host_object=, the module that builds junction host objects, is
+    =#[cfg(windows)] pub mod win_host_object;=. The resolver =read= uses
+    (=vfs::resolve_path_impl=) is not gated.
+
+  That =#[cfg(windows)]= is evidence for the *first* reading in this note -- Windows-only
+  behaviour exercised on a macOS host -- which I had talked myself out of. It is not
+  conclusive either: the resolver itself is cross-platform, and a junction stored in the
+  branch is branch data, not a host object.
+
+  So the crux is intent, and it is not readable from the code in reasonable time: is
+  =vfs::resolve_path_impl= *meant* to follow an NT =\??\= target on a POSIX host? Whoever owns
+  =agentharborfs-core= can answer that in a minute; inferring it from ~5000 lines of =vfs.rs=
+  is how a wrong answer gets written down confidently for the third time.
+
+  Pending that answer, treat the group as *unclassified* rather than as either "gate it away"
+  or "fix the product" -- the two answers lead to opposite patches, and gating would hide a
+  real bug if the resolver is meant to work.
+
+* 2026-10-18: the twenty-three reproduce exactly on a macOS workstation
+
+  Running the same shard locally -- =just test-rust-unit-shard 1 1= -- reproduces the CI list
+  crate for crate:
+
+  #+begin_example
+  16561 tests run: 16533 passed (5 slow), 27 failed, 1 timed out, 64 skipped
+
+  7 llm-api-proxy    4 ah-native-root        3 ah-cli         3 agentharborfs-core
+  2 ah-server        2 ah-credential-broker  1 ah-domain-types 1 agentharborfs-daemon
+  #+end_example
+
+  Those eight counts are the twenty-three, identical to the runner's. The four extras
+  (=exec-image-compat=, =ah-rest-server=, =ah-proc-inspect=, one =ah-hang-diag=) and the
+  timeout appeared at load average 49 on a host that also serves CI runners, so treat them as
+  local noise until seen on a quiet machine.
+
+  The practical point: *this layer does not need the runner*. Whoever owns these crates can
+  reproduce and debug on a Mac, which is the cheapest thing anyone can know about it.
+
+** A footgun worth avoiding on the way in
+
+  Build the fixture binaries first:
+
+  #+begin_src sh
+  just build-rust-test-binaries      # NOT build-rust-unit-test-binaries
+  just test-rust-unit-shard 1 1
+  #+end_src
+
+  =test-rust-unit-shard= depends on =build-rust-unit-test-binaries=, which does *not* build
+  =ah-hang-diag='s fixtures. Without the step above, twelve =ah-hang-diag= tests fail with
+  "Fixture binary 'hang_busyloop_cpu' not found" and the shard reports 47 failures rather than
+  27 -- eleven of them phantom. The error message names the right recipe, but only if you read
+  past the panic location.
+
+  Also note the recipe takes =shard total=. Invoked with neither, it runs nothing and prints
+  no summary, which greps as "no failures".

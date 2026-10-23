@@ -1,0 +1,241 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 684" width="100%" height="auto" role="img" aria-label="Agent Harbor Architecture Diagram">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090D16"/>
+      <stop offset="50%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#00F5D4"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect width="1120" height="684" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Main Title -->
+  <text x="560" y="34" text-anchor="middle" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif" font-size="16" font-weight="700" letter-spacing="0.6">
+    AGENT HARBOR — THREE-PILLAR ARCHITECTURE
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- TIER 3: PERSONAL DEVICES & CONTROL SURFACES                           -->
+  <!-- ===================================================================== -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="52" width="1064" height="148" rx="12" fill="#111827" stroke="#38BDF8" stroke-width="1.5" stroke-opacity="0.55"/>
+    <rect x="28" y="52" width="1064" height="32" rx="12" fill="#1E293B"/>
+    <rect x="28" y="70" width="1064" height="14" fill="#1E293B"/>
+    <circle cx="48" cy="68" r="5" fill="#38BDF8"/>
+    <text x="62" y="73" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.3">
+      3. PERSONAL DEVICES &amp; CONTROL SURFACES
+    </text>
+    <text x="1072" y="73" text-anchor="end" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
+      Monitor, approve &amp; steer from anywhere
+    </text>
+
+    <!-- 6 Control Surface Cards (uniform 166px width, 9.2px gap) -->
+    <g transform="translate(38, 96)" font-family="ui-sans-serif, system-ui, sans-serif">
+      <!-- Card 1 -->
+      <g transform="translate(0, 0)">
+        <rect width="166" height="90" rx="8" fill="#0F172A" stroke="#334155"/>
+        <text x="83" y="23" text-anchor="middle" fill="#38BDF8" font-size="11.5" font-weight="700">Web UI &amp; Mobile PWA</text>
+        <line x1="14" y1="32" x2="152" y2="32" stroke="#1E293B" stroke-width="1"/>
+        <text x="83" y="48" text-anchor="middle" fill="#CBD5E1" font-size="10">agent-harbor.com</text>
+        <text x="83" y="64" text-anchor="middle" fill="#CBD5E1" font-size="10">Desktop &amp; mobile browsers</text>
+        <text x="83" y="80" text-anchor="middle" fill="#CBD5E1" font-size="10">Live GUI, browser &amp; TUI view</text>
+      </g>
+
+      <!-- Card 2 -->
+      <g transform="translate(175.6, 0)">
+        <rect width="166" height="90" rx="8" fill="#0F172A" stroke="#334155"/>
+        <text x="83" y="23" text-anchor="middle" fill="#38BDF8" font-size="11.5" font-weight="700">Desktop App</text>
+        <line x1="14" y1="32" x2="152" y2="32" stroke="#1E293B" stroke-width="1"/>
+        <text x="83" y="48" text-anchor="middle" fill="#CBD5E1" font-size="10">macOS · Linux · Windows</text>
+        <text x="83" y="64" text-anchor="middle" fill="#CBD5E1" font-size="10">Global hotkeys &amp; notifications</text>
+        <text x="83" y="80" text-anchor="middle" fill="#CBD5E1" font-size="10">Live metrics &amp; system tray</text>
+      </g>
+
+      <!-- Card 3 -->
+      <g transform="translate(351.2, 0)">
+        <rect width="166" height="90" rx="8" fill="#0F172A" stroke="#334155"/>
+        <text x="83" y="23" text-anchor="middle" fill="#38BDF8" font-size="11.5" font-weight="700">Terminal TUI</text>
+        <line x1="14" y1="32" x2="152" y2="32" stroke="#1E293B" stroke-width="1"/>
+        <text x="83" y="48" text-anchor="middle" fill="#CBD5E1" font-size="10">tmux · zellij · GNU Screen</text>
+        <text x="83" y="64" text-anchor="middle" fill="#CBD5E1" font-size="10">iTerm2 · Kitty · WezTerm</text>
+        <text x="83" y="80" text-anchor="middle" fill="#CBD5E1" font-size="10">Ghostty · Tilix · Windows Term</text>
+      </g>
+
+      <!-- Card 4 -->
+      <g transform="translate(526.8, 0)">
+        <rect width="166" height="90" rx="8" fill="#0F172A" stroke="#334155"/>
+        <text x="83" y="23" text-anchor="middle" fill="#38BDF8" font-size="11.5" font-weight="700">Editor Plugins</text>
+        <line x1="14" y1="32" x2="152" y2="32" stroke="#1E293B" stroke-width="1"/>
+        <text x="83" y="48" text-anchor="middle" fill="#CBD5E1" font-size="10">CodeTracer &amp; VS Code</text>
+        <text x="83" y="64" text-anchor="middle" fill="#CBD5E1" font-size="10">Neovim &amp; Vim</text>
+        <text x="83" y="80" text-anchor="middle" fill="#CBD5E1" font-size="10">Emacs &amp; JetBrains</text>
+      </g>
+
+      <!-- Card 5 -->
+      <g transform="translate(702.4, 0)">
+        <rect width="166" height="90" rx="8" fill="#0F172A" stroke="#334155"/>
+        <text x="83" y="23" text-anchor="middle" fill="#38BDF8" font-size="11.5" font-weight="700">Chat &amp; Agent Email</text>
+        <line x1="14" y1="32" x2="152" y2="32" stroke="#1E293B" stroke-width="1"/>
+        <text x="83" y="48" text-anchor="middle" fill="#CBD5E1" font-size="10">Slack · Telegram · WhatsApp</text>
+        <text x="83" y="64" text-anchor="middle" fill="#CBD5E1" font-size="10">Matrix · Zulip · IRC</text>
+        <text x="83" y="80" text-anchor="middle" fill="#CBD5E1" font-size="10">Dedicated Agent Email</text>
+      </g>
+
+      <!-- Card 6 -->
+      <g transform="translate(878, 0)">
+        <rect width="166" height="90" rx="8" fill="#0F172A" stroke="#334155"/>
+        <text x="83" y="23" text-anchor="middle" fill="#38BDF8" font-size="11.5" font-weight="700">Voice &amp; Smart Inbox</text>
+        <line x1="14" y1="32" x2="152" y2="32" stroke="#1E293B" stroke-width="1"/>
+        <text x="83" y="48" text-anchor="middle" fill="#CBD5E1" font-size="10">Real-time voice (ah voice)</text>
+        <text x="83" y="64" text-anchor="middle" fill="#CBD5E1" font-size="10">Wake-word trigger listener</text>
+        <text x="83" y="80" text-anchor="middle" fill="#CBD5E1" font-size="10">Prioritized async Smart Inbox</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- CONNECTOR: TIER 3 <-> TIER 1                                          -->
+  <!-- ===================================================================== -->
+  <line x1="290" y1="205" x2="290" y2="245" stroke="#38BDF8" stroke-width="2" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <line x1="830" y1="205" x2="830" y2="245" stroke="#38BDF8" stroke-width="2" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <rect x="410" y="213" width="300" height="24" rx="12" fill="#0F172A" stroke="#334155"/>
+  <text x="560" y="229" text-anchor="middle" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
+    REST · WebSocket · SSE · ACP · Voice
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- TIER 1: THE CENTRAL HUB                                               -->
+  <!-- ===================================================================== -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="250" width="1064" height="156" rx="12" fill="#111827" stroke="#818CF8" stroke-width="1.5" stroke-opacity="0.65"/>
+    <rect x="28" y="250" width="1064" height="32" rx="12" fill="#1E1B4B"/>
+    <rect x="28" y="268" width="1064" height="14" fill="#1E1B4B"/>
+    <circle cx="48" cy="266" r="5" fill="#818CF8"/>
+    <text x="62" y="271" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.3">
+      1. THE CENTRAL HUB (agent-harbor.com WITH TEE PRIVACY OR SELF-HOSTED OSS)
+    </text>
+    <text x="1072" y="271" text-anchor="end" fill="#A5B4FC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
+      Coordination, planning, credentials &amp; auditability
+    </text>
+
+    <!-- 4 Hub Cards (uniform 249px width, 16px gap) -->
+    <g transform="translate(38, 296)" font-family="ui-sans-serif, system-ui, sans-serif">
+      <g transform="translate(0, 0)">
+        <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#312E81"/>
+        <text x="124.5" y="24" text-anchor="middle" fill="#A5B4FC" font-size="12" font-weight="700">Executive Manager &amp; Campaigns</text>
+        <line x1="20" y1="33" x2="229" y2="33" stroke="#1E1B4B" stroke-width="1"/>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Multi-milestone execution workflows</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Scheduled tasks &amp; supervisor loops</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Parallel cross-vendor code review</text>
+      </g>
+
+      <g transform="translate(265, 0)">
+        <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#312E81"/>
+        <text x="124.5" y="24" text-anchor="middle" fill="#A5B4FC" font-size="12" font-weight="700">Online Web LLM Bridge</text>
+        <line x1="20" y1="33" x2="229" y2="33" stroke="#1E1B4B" stroke-width="1"/>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">ChatGPT: Pro &amp; Deep Research</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Gemini: Deep Think &amp; Deep Research</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Feature maps, specs &amp; milestone plans</text>
+      </g>
+
+      <g transform="translate(530, 0)">
+        <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#312E81"/>
+        <text x="124.5" y="24" text-anchor="middle" fill="#A5B4FC" font-size="12" font-weight="700">Smart Inbox &amp; Credentials</text>
+        <line x1="20" y1="33" x2="229" y2="33" stroke="#1E1B4B" stroke-width="1"/>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Async user feedback collection</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Encrypted credential vault &amp; rotation</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Quota tracking &amp; automatic failover</text>
+      </g>
+
+      <g transform="translate(795, 0)">
+        <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#312E81"/>
+        <text x="124.5" y="24" text-anchor="middle" fill="#A5B4FC" font-size="12" font-weight="700">Auditability &amp; Recordings</text>
+        <line x1="20" y1="33" x2="229" y2="33" stroke="#1E1B4B" stroke-width="1"/>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Full .ahr terminal &amp; LLM traffic logs</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Online chat archive across accounts</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Git, forge &amp; issue tracker webhooks</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- CONNECTOR: TIER 1 <-> TIER 2                                          -->
+  <!-- ===================================================================== -->
+  <line x1="290" y1="411" x2="290" y2="451" stroke="#00F5D4" stroke-width="2" marker-start="url(#arrowCyan)" marker-end="url(#arrowCyan)"/>
+  <line x1="830" y1="411" x2="830" y2="451" stroke="#00F5D4" stroke-width="2" marker-start="url(#arrowCyan)" marker-end="url(#arrowCyan)"/>
+  <rect x="390" y="419" width="340" height="24" rx="12" fill="#0F172A" stroke="#334155"/>
+  <text x="560" y="435" text-anchor="middle" fill="#00F5D4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
+    SPIFFE/SVID mTLS over QUIC (ah login)
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- TIER 2: ENLISTED EXECUTORS                                            -->
+  <!-- ===================================================================== -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="456" width="1064" height="204" rx="12" fill="#111827" stroke="#00F5D4" stroke-width="1.5" stroke-opacity="0.6"/>
+    <rect x="28" y="456" width="1064" height="32" rx="12" fill="#064E3B"/>
+    <rect x="28" y="474" width="1064" height="14" fill="#064E3B"/>
+    <circle cx="48" cy="472" r="5" fill="#00F5D4"/>
+    <text x="62" y="477" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.3">
+      2. ENLISTED EXECUTORS (WORKSTATIONS · BARE-METAL · CLOUD VMs)
+    </text>
+    <text x="1072" y="477" text-anchor="end" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
+      macOS · Linux · Windows · AWS · GCP · Azure · Hetzner · OCI · K8s
+    </text>
+
+    <!-- 4 Executor Cards (uniform 249px width, 16px gap) -->
+    <g transform="translate(38, 502)" font-family="ui-sans-serif, system-ui, sans-serif">
+      <g transform="translate(0, 0)">
+        <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#065F46"/>
+        <text x="124.5" y="24" text-anchor="middle" fill="#00F5D4" font-size="12" font-weight="700">Continuous Execution Engine</text>
+        <line x1="20" y1="33" x2="229" y2="33" stroke="#064E3B" stroke-width="1"/>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Binary command &amp; prompt interception</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Stack &amp; process-tree hang diagnosis</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Active Proxy command &amp; lint auto-fix</text>
+      </g>
+
+      <g transform="translate(265, 0)">
+        <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#065F46"/>
+        <text x="124.5" y="24" text-anchor="middle" fill="#00F5D4" font-size="12" font-weight="700">Sub-Second CoW Filesystem</text>
+        <line x1="20" y1="33" x2="229" y2="33" stroke="#064E3B" stroke-width="1"/>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Replaces git worktrees at scale</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">AgentHarborFS · ZFS · Btrfs · APFS · ReFS</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Preserves warm incremental builds</text>
+      </g>
+
+      <g transform="translate(530, 0)">
+        <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#065F46"/>
+        <text x="124.5" y="24" text-anchor="middle" fill="#00F5D4" font-size="12" font-weight="700">Custom Cross-OS Sandbox</text>
+        <line x1="20" y1="33" x2="229" y2="33" stroke="#064E3B" stroke-width="1"/>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Linux-namespace-like isolation on all OSes</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">No port conflicts or cross-session kills</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Containers, VMs &amp; debuggers work inside</text>
+      </g>
+
+      <g transform="translate(795, 0)">
+        <rect width="249" height="94" rx="8" fill="#0F172A" stroke="#065F46"/>
+        <text x="124.5" y="24" text-anchor="middle" fill="#00F5D4" font-size="12" font-weight="700">Secret Shielding &amp; Egress</text>
+        <line x1="20" y1="33" x2="229" y2="33" stroke="#064E3B" stroke-width="1"/>
+        <text x="124.5" y="50" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Swaps secrets for safe placeholders</text>
+        <text x="124.5" y="67" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Domain-policed outbound proxy</text>
+        <text x="124.5" y="84" text-anchor="middle" fill="#CBD5E1" font-size="10.5">Scoped sudo &amp; capability brokers</text>
+      </g>
+    </g>
+
+    <!-- Bottom Bar: Driven Agents -->
+    <rect x="38" y="608" width="1044" height="38" rx="8" fill="#090D16" stroke="#1E293B"/>
+    <text x="560" y="631" text-anchor="middle" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">
+      Agents Driven:  Claude Code · OpenAI Codex · xAI Grok · GitHub Copilot · Cursor · Amp · OpenCode · Qwen Code · Goose · AntiGravity (agy)
+    </text>
+  </g>
+</svg>

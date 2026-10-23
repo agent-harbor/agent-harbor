@@ -1,142 +1,90 @@
-#+TITLE: The =ah-rest-server= package suite fails twelve tests on macOS, in three unrelated families
+#+TITLE: Of the =ah-rest-server= package failures first seen on macOS, only the live devcontainer launch remains
 
 * Issue
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-17
-  :observed_in: agent-harbor @ f72b57268a (agents), macOS aarch64, `just test-rust-package ah-rest-server`
-  :area: crates/ah-rest-server (snapshots, session diff routing, sharing redaction, legacy metadata)
+  :observed_in: agent-harbor @ f72b57268a (agents), macOS aarch64, `just test-rust-package ah-rest-server`; Linux x86_64 @ 097c035f2 and aarch64 @ 44687bd638
+  :area: crates/ah-rest-server (`devcontainer_image_task_launch_live`)
   :END:
 
 * Observed
 
-  #+begin_example
-  Summary [2264.139s] 2466 tests run: 2452 passed (1 slow), 14 failed, 9 skipped
-  #+end_example
+  The macOS package run at f72b57268a failed twelve tests in unrelated families,
+  and a Linux run at 097c035f2 failed six. All but one are now fixed or
+  explained:
 
-  Twelve distinct tests, and they are not one bug. Grouped by the reason they actually give:
+  | family | tests | outcome |
+  |--------+-------+---------|
+  | AgentHarborFS AHR import mount under a shared =/tmp= | 3 (=agentharborfs_snapshots=, =tenant_isolation=) | fixed 2026-10-17: the import directory is per-uid |
+  | session diff/files of an unrouted VM workspace answer 404, not 503 | 4 (=session_diff_executor_routing=) | fixed 2026-10-20, below |
+  | redaction test's owner =/diff= answers 404 | =session_sharing_redaction_honesty::external_grant_redacts_diff_files_and_content= | fixed 2026-10-20, below |
+  | =rest_list_uses_batched_agent_config_provenance_for_recording_reconciliation= | 1 | fixed 2026-10-18: the test takes the default model from the same policy |
+  | =executor::tests::legacy_terminal_event_publishes_status_without_ack_or_duplicate_event= | 1 | load artefact; fixed 2026-10-20, below |
+  | =devcontainer_image_task_launch_live::devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target= | 1 | *open*, below |
 
-** 1. AgentHarborFS store creation (3 tests) -- and the Windows issue is not Windows-only
+** Fixed 2026-10-20: the 404s were a missing launch baseline answering first
 
-  | test | reason |
-  |------+--------|
-  | =agentharborfs_snapshots::tests::an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried= | =org A imports its own content: Internal("failed to create A…")= |
-  | =agentharborfs_snapshots::tests::static_import_materialization_never_follows_a_link_on_disk= | =the manifest is a valid tree: Internal("failed to create A…")= |
-  | =tenant_isolation::test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant= | =tenant A should create a…= |
+  Both 404 families were the same check, not routing. =/diff= and =/files= of a
+  session with no AgentHarborFS snapshots fall back to its Git worktree, and
+  =load_git_inspection= (=handlers/sessions.rs=) answered 404 "has no recorded
+  Git launch baseline" before =git_worktree_workspace= could see the workspace
+  provider.
 
-**** Corrected (2026-10-17): not the Windows issue, and now fixed
+  - A VM, remote-VM, devcontainer or remote-devcontainer workspace has no
+    worktree on the server whatever its baseline, so =load_git_inspection=
+    now refuses it as unroutable (503, "without a live executor route") before
+    loading the baseline. That is the contract =session_requires_remote_executor=
+    and =remote_workspace_unavailable= already stated; it was unreachable. The
+    =session_diff_executor_routing= file is 15 run, 15 passed on Linux.
+  - The redaction test's session over a real worktree had no launch baseline at
+    all: its fixture predates =session_git=, which refuses to reconstruct a
+    diff from HEAD. The fixture now records the baseline the way a launch does
+    (=session_git::record_start=) and then makes the change. The mock control
+    store could not hold that baseline: it kept inspections only in the
+    =sessions= row, and a fixture session added to =MockControlState= has none.
+    It now keeps a row-less session's inspection in memory. The file is 3 run,
+    3 passed on macOS.
 
-  This note first said these share the root cause of
-  =issues/2026-10-14-server-agentharborfs-snapshots-fail-on-windows-with-persistent-stores.org=
-  and that "that root cause is not a Windows peculiarity". *That was wrong.* The evidence was
-  matching test *names*; the errors differ:
+** Fixed 2026-10-20: the one-second bound in the legacy terminal event test
 
-  | where | error |
-  |-------+-------|
-  | that issue, Windows | a =BackstoreMode::Persistent= store under =storage_root/stores/=, =Access is denied. (os error 5)= |
-  | here, macOS | an AHR *import mount* under =/tmp=, =Permission denied (os error 13)= |
+  Before it closes the connection, the handler records the terminal status and
+  captures the session's Git inspection (a =git= run). The test bounded that at
+  1 s, which a 2264-second full-suite run on a host at load average 50 exceeded.
+  The bound is a hang guard, not a latency requirement, and is now 30 s.
 
-  Different code path, different cause. Same-named tests failing on two platforms is as
-  consistent with two causes meeting at one assertion as with one shared cause, and the former
-  is what this was.
+** Open: the live devcontainer launch ends =Failed= on Linux
 
-  The macOS cause, in full:
-
-  #+begin_example
-  failed to create AgentHarborFS AHR import mount
-    '/tmp/agent-harbor-agentharborfs-imports/<uuid>/mount': Permission denied (os error 13)
-
-  drwxr-xr-x 74 _github-runner-agent-harbor wheel /tmp/agent-harbor-agentharborfs-imports
-  #+end_example
-
-  =AgentHarborFsSnapshots::import_mount_path= mounts under a short fixed =/tmp= path on macOS
-  rather than under =storage_root= as every other platform does -- plausibly because a mount
-  path has length limits, though the arm carried no stated reason. =/tmp= is shared between
-  users, so on a machine that runs CI *and* interactive work the runner user creates the
-  directory =drwxr-xr-x= first and every other user's run then fails at =create_dir_all=. The
-  74 links are that many CI runs.
-
-  Fixed by making the directory per-uid, which keeps the path short so whatever the arm exists
-  for still holds: =ah-rest-server agentharborfs_snapshots= goes 14 run, 14 passed.
-
-** 2. Session diff/files routing answers 404 where the test wants 503 (4 tests)
-
-  =session_diff_executor_routing=:
-  =session_diff_returns_503_for_unrouted_vm_workspace=,
-  =session_diff_returns_503_for_unrouted_remote_vm_workspace=,
-  =session_files_returns_503_for_unrouted_vm_workspace=,
-  =session_files_returns_503_for_unrouted_remote_vm_workspace=.
-
-  #+begin_example
-  assertion `left == right` failed
-    left: 404
-   right: 503
-  #+end_example
-
-  A behavioural disagreement, not a timeout: an unrouted VM workspace is being reported as
-  absent rather than as unroutable. Four tests agree on it.
-
-*** Traced (2026-10-17): local fallback swallows the distinction
-
-  The 503 these tests want comes from one place --
-  =resolve_executor_dispatch= (=crates/ah-rest-server/src/executor_routing.rs:1247=)
-  answering =DispatchDecision::Unreachable=, which
-  =crates/ah-rest-server/src/handlers/sessions.rs:5960= turns into
-  =ServerError::ServiceUnavailable=. The 404 comes from the sibling arm:
-  =ExecutorRoute::Local => DispatchDecision::LocalFallback=, which the handler reads as
-  =Ok(None)= and then serves locally -- and a VM workspace has nothing local to serve, so the
-  answer is "absent".
-
-  The fixture is the tell. =insert_vm_session= (=session_diff_executor_routing.rs:284=) builds
-  the session with =workspace_provider: "vm"= *and* =runtime: RuntimeConfig { runtime_type:
-  RuntimeType::Local, .. }=, so the route resolves =Local=, takes the fallback and 404s.
-  =executor_routing.rs= never consults =workspace_provider= at all (no occurrence in the
-  file), while =handlers/sessions.rs= does elsewhere (around =:1103=-=:1230=).
-
-  So the decision is whether a *non-local workspace provider* may take the local fallback:
-
-  1. *The tests are right.* A workspace that lives in a VM cannot be served from the daemon's
-     own filesystem, so routing should refuse the fallback and report the session unroutable.
-     That means =resolve_executor_dispatch= (or its caller) has to see the workspace provider,
-     which today it cannot.
-  2. *The implementation is right* and these four tests encode an older contract, in which a
-     =RuntimeType::Local= session is local whatever its workspace provider says, and 404 is
-     the honest answer for a diff that does not exist locally.
-
-  Nothing in =specs/= settles it: "unrouted" appears nowhere, and there is no REST spec file
-  stating the rule. Both readings are coherent, which is why this is recorded rather than
-  decided here -- picking one would be changing an API's status code on a guess, and the four
-  tests are evidence of intent rather than proof of it. It wants whoever owns session-diff
-  routing.
-
-** 3. Two more behavioural assertions, each its own
-
-  - =session_sharing_redaction_honesty::external_grant_redacts_diff_files_and_content= --
-    =assertion `left == right` failed=. A redaction test, so worth looking at before the
-    routing ones.
-  - =rest_sessions_legacy_metadata::rest_list_uses_batched_agent_config_provenance_for_recording_reconciliation=
-    -- =assertion `left == right` failed: a malformed non-null con…=.
-
-** Not a failure: one load artefact, measured
-
-  =executor::tests::legacy_terminal_event_publishes_status_without_ack_or_duplicate_event=
-  failed with =legacy connection cleanup timeout: Elapsed(())= -- a
-  =timeout(Duration::from_secs(1), …)= at =executor.rs:15959=, during a 2264-second suite run
-  on a host whose load average was above 50. Re-run alone it passes in 4.165 s
-  (=1 test run: 1 passed=). A one-second bound inside a full-suite run is not a result; it is
-  the host. Counted here only so the next reader does not chase it.
-
-* Not caused by the RAR5 work on this branch
-
-  =f72b57268a feat(rar): wake a terminal-owned parked session in place, not twice= added
-  =AgentProcessOwnership=, =TaskController::agent_process_ownership= (a *default* trait
-  method, so no existing implementor changed behaviour) and the =External= branch of the
-  rate-limit wake-up worker. None of the twelve is in that path -- no failure names
-  =rate_limit=, ownership or parking -- and the only one in a file it touched
-  (=executor.rs=) is the load artefact above, which passes alone.
+  The test needs a working Docker or Podman. It builds a busybox image carrying
+  a real =ah= and =mock-agent= (the =target-acp-complete.yaml= scenario). Its
+  per-test log
+  (=target/test-logs/ah-rest-server/devcontainer-image-task-launch-live/…=) shows
+  the image build, the retained launch and the target session reaching
+  =Running=, and then ends. The terminal session and its =failure_reason= are not
+  written to it, so that run does not say why the target session failed. Its
+  sibling =devcontainer_oci_image_task_launch_live_cleans_retained_container_after_remote_terminal=,
+  which uses a synthetic remote status instead of a real target =ah=, did not
+  fail. That points at the in-container =ah= or =mock-agent= run, or at the
+  container environment, rather than at the REST handoff. Not re-run on
+  2026-10-20: neither host available had a container runtime.
 
 * Expected
 
-  Each family tracked and fixed on its own. The first one should be folded into the
-  2026-10-14 issue with its scope widened beyond Windows, since the same creation failure is
-  what both see.
+  The live devcontainer launch completes, or its assertion logs the target
+  session's =failure_reason= so the cause can be read from one run.
+
+* Evidence
+
+  - Linux aarch64 (linux-builder VM) @ 44687bd638 with the 2026-10-20 fixes:
+    =session_diff_executor_routing= 15 passed; three =--lib= runs did not fail
+    =legacy_terminal_event_publishes_status_without_ack_or_duplicate_event=.
+  - macOS @ 44687bd638 with the fixes: =session_sharing_redaction_honesty= 3
+    passed. Before the fixture change, the owner =/diff= answered
+    ="has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD"=.
+  - The devcontainer evidence is from the Linux x86_64 run at 097c035f2.
+
+* Related
+
+  - =specs/REST-Service/API.md= (the =503= + =executor_unreachable= contract)
+  - =specs/Session-Sharing.md= (view grants on =/diff= and =/files=)
+  - =issues/2026-10-14-server-agentharborfs-snapshots-fail-on-windows-with-persistent-stores.org=

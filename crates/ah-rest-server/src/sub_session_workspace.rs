@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use ah_rest_api_contract::SubSessionLaunchEnvelope;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Prefix of every label this module owns.
 pub const WORKSPACE_LABEL_PREFIX: &str = "ah.workspace.";
@@ -83,12 +83,15 @@ pub const WORKSPACE_REQUESTED_PATH_LABEL: &str = "ah.workspace.requestedPath";
 pub const LAUNCH_LABEL_PREFIX: &str = "ah.launch.";
 /// The slot of the task's launch envelope a session takes (`launchSlot`).
 ///
-/// The ONLY launch state a session record carries. The launcher flags and the
-/// supervisor environment are not stored on the session at all: the executor
-/// derives them, every time it launches a session, from the envelope stored on
-/// the TASK row (`tasks.sub_session_launch`) — so nothing a label map can hold
-/// turns into a command-line flag, and a slot can only select an assignment
-/// the task's creator declared.
+/// The only envelope state a session record carries. The launcher flags and
+/// the supervisor environment are not stored on the session at all: the
+/// executor derives them, every time it launches a session, from the envelope
+/// stored on the TASK row (`tasks.sub_session_launch`) — so nothing a label
+/// map can hold turns into a command-line flag, and a slot can only select an
+/// assignment the task's creator declared. (The one other `ah.launch.*`
+/// label, a session branch's `ah.launch.resume`, names the native session the
+/// branch seeded; the executor derives the resume arguments from it and checks
+/// it against the session's own workspace, `crate::branch_resume`.)
 pub const LAUNCH_SLOT_LABEL: &str = "ah.launch.slot";
 
 /// Whether `key` is a label only the server may write.
@@ -193,7 +196,11 @@ pub struct PathRequest {
 }
 
 /// What a resolved workspace request puts on the new session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serializable because a hosted executor resolves a sub-session's
+/// `workspace: { path }` against the task's workspace on its own disk and
+/// returns this ([`ah_executor_control_proto::WorkspaceInspection::LinkedWorktree`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedWorkspace {
     /// `WorkspaceInfo::snapshot_provider` — the executor's provisioning mode.
     pub snapshot_provider: String,
@@ -330,11 +337,12 @@ pub fn resolve_same_as(
 /// `git worktree list --porcelain` reports them, canonicalized: the main
 /// worktree first (`None` for a bare repository), then every linked worktree
 /// that still exists on disk.
-fn worktree_roots(dir: &Path) -> Option<(Option<PathBuf>, Vec<PathBuf>)> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["worktree", "list", "--porcelain", "-z"])
+fn worktree_roots(
+    git_invocation: &crate::git_invocation::GitInvocation,
+    dir: &Path,
+) -> Option<(Option<PathBuf>, Vec<PathBuf>)> {
+    let output = git_invocation
+        .std_command(dir, &["worktree", "list", "--porcelain", "-z"])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -384,6 +392,20 @@ pub fn resolve_path(
     request: &PathRequest,
     task_workspace: &str,
 ) -> Result<ResolvedWorkspace, String> {
+    resolve_path_with(
+        &crate::git_invocation::GitInvocation::plain(),
+        request,
+        task_workspace,
+    )
+}
+
+/// [`resolve_path`] with `git` invoked as `git_invocation` says: the hardened
+/// invocation a hosted executor uses in a tenant's repository.
+pub fn resolve_path_with(
+    git_invocation: &crate::git_invocation::GitInvocation,
+    request: &PathRequest,
+    task_workspace: &str,
+) -> Result<ResolvedWorkspace, String> {
     let requested = PathBuf::from(&request.path);
     if !requested.is_absolute() || request.path.chars().any(char::is_control) {
         return Err(format!(
@@ -403,12 +425,13 @@ pub fn resolve_path(
             request.path
         ));
     }
-    let (_main, linked) = worktree_roots(Path::new(task_workspace)).ok_or_else(|| {
-        format!(
-            "the task's workspace {task_workspace:?} is not a git checkout, so no path is a \
+    let (_main, linked) =
+        worktree_roots(git_invocation, Path::new(task_workspace)).ok_or_else(|| {
+            format!(
+                "the task's workspace {task_workspace:?} is not a git checkout, so no path is a \
              worktree of it"
-        )
-    })?;
+            )
+        })?;
     if !linked.contains(&canonical) {
         return Err(format!(
             "workspace.path {:?} is not a linked git worktree of the task's repository; a \
@@ -501,6 +524,11 @@ pub struct SubSessionLaunchPlan {
     pub args: Vec<String>,
     /// The supervisor channel, exactly `SubSessionSupervisor::launcher_env`.
     pub env: Vec<(String, String)>,
+    /// Whether the launched agent's binary runs on this host, exactly
+    /// [`SubSessionLaunchEnvelope::runs_agent_on_launching_host`]. When it does
+    /// not (a container or VM sandbox, a cloud variant), nothing this host
+    /// resolves or probes describes the binary that runs.
+    pub agent_runs_on_this_host: bool,
 }
 
 /// The launch a session of a task gets from the task's envelope.
@@ -540,7 +568,11 @@ pub fn launch_plan(
         .as_ref()
         .map(ah_rest_api_contract::SubSessionSupervisor::launcher_env)
         .unwrap_or_default();
-    Ok(Some(SubSessionLaunchPlan { args, env }))
+    Ok(Some(SubSessionLaunchPlan {
+        args,
+        env,
+        agent_runs_on_this_host: envelope.runs_agent_on_launching_host(),
+    }))
 }
 
 /// Read a task's stored launch envelope.
@@ -929,13 +961,18 @@ pub(crate) mod tests {
     /// cannot be honoured is a refusal — never the launcher defaults.
     #[test]
     fn a_launch_plan_comes_from_the_tasks_envelope_and_fails_closed() {
+        // A path absolute on the host running the test: the database is a path
+        // on the host that launches the session, checked by that platform's
+        // rule (`/…` on Unix, a drive or UNC prefix on Windows).
+        let database = std::env::temp_dir().join("h").join("daemon.sqlite");
+        let database = database.to_string_lossy().into_owned();
         let declared = envelope(serde_json::json!({
             "sandbox": true,
             "sandboxType": "local",
             "homeIsolation": "isolated",
             "account": "everyone",
             "slots": { "security": { "account": "work" } },
-            "supervisor": { "sessionId": "ses_parent", "database": "/h/daemon.sqlite" },
+            "supervisor": { "sessionId": "ses_parent", "database": database },
         }));
         let no_slot = launch_plan(Some(&declared), &HashMap::new())
             .expect("no slot is fine")
@@ -950,10 +987,7 @@ pub(crate) mod tests {
                     "AH_SUPERVISOR_SESSION_ID".to_string(),
                     "ses_parent".to_string()
                 ),
-                (
-                    "AH_SUPERVISOR_DAEMON_DB_PATH".to_string(),
-                    "/h/daemon.sqlite".to_string()
-                ),
+                ("AH_SUPERVISOR_DAEMON_DB_PATH".to_string(), database.clone()),
             ]
         );
         let slotted = HashMap::from([(LAUNCH_SLOT_LABEL.to_string(), "security".to_string())]);
@@ -961,6 +995,18 @@ pub(crate) mod tests {
         assert!(plan.args.windows(2).any(|pair| pair == ["--account", "work"]));
         assert!(plan.args.contains(&"__enable_sandbox".to_string()));
         assert!(!plan.args.iter().any(|arg| arg == "--no-sandbox"));
+        assert!(
+            plan.agent_runs_on_this_host,
+            "the host-local sandbox runs this host's agent binary"
+        );
+        let in_a_vm = envelope(serde_json::json!({ "sandbox": true, "sandboxType": "vm" }));
+        assert!(
+            !launch_plan(Some(&in_a_vm), &HashMap::new())
+                .expect("a valid envelope")
+                .expect("a plan")
+                .agent_runs_on_this_host,
+            "a VM sandbox runs the agent inside the VM"
+        );
 
         let undeclared = HashMap::from([(LAUNCH_SLOT_LABEL.to_string(), "other".to_string())]);
         assert!(launch_plan(Some(&declared), &undeclared).is_err());

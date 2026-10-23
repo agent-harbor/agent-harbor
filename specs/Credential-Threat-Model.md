@@ -10,14 +10,14 @@ deployment.
 
 ## 1. Assets
 
-| Asset                                                                                  | Value to an attacker                                                                         | Lifetime / revocation                      |
-| -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)            | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover    | ~1 year; revocable in the provider account |
-| Rotating OAuth credentials (Codex/ChatGPT, Gemini/Google)                              | Session-level access to provider features the CLI uses                                       | Rotating; revocable                        |
-| Hard credentials (TOTP seeds, soft-passkeys)                                           | **Account takeover** together with a password, or alone (passkey)                            | Until removed from the account             |
-| Vault passphrase                                                                       | With the device's `umk.json`, decrypts every vault object                                    | Until rotated                              |
-| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys) | With the passphrase, everything; without it, nothing (Argon2id)                              | Per device                                 |
-| Server API key (OSS)                                                                   | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors | Until rotated on the server                |
+| Asset                                                                                               | Value to an attacker                                                                         | Lifetime / revocation                                                 |
+| --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)                         | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover    | ~1 year; revocable in the provider account                            |
+| OAuth logins (rotating: Codex/ChatGPT, Claude Code, `grok login`; non-rotating: Gemini/Google, agy) | Session-level access to provider features the CLI uses                                       | Rotating, or (Google) until revoked or unused for 6 months; revocable |
+| Hard credentials (TOTP seeds, soft-passkeys)                                                        | **Account takeover** together with a password, or alone (passkey)                            | Until removed from the account                                        |
+| Vault passphrase                                                                                    | With the device's `umk.json`, decrypts every vault object                                    | Until rotated                                                         |
+| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys)              | With the passphrase, everything; without it, nothing (Argon2id)                              | Per device                                                            |
+| Server API key (OSS)                                                                                | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors | Until rotated on the server                                           |
 
 Hard credentials raise the stakes from inference abuse to losing accounts:
 controls that are optional for issued tokens are required before the product
@@ -58,6 +58,15 @@ can read every file the user can, regardless of disk encryption.
      so access prompts become routine.
   4. **After release:** a token placed in an agent's environment or a projected
      file is readable by any same-user process that can read those.
+- **T4c screen capture:** malware running as the user can capture the screen
+  and OCR it. On Windows and X11 this needs no permission; on macOS it needs
+  the Screen Recording permission, and on Wayland a portal consent, which
+  malware can obtain by social engineering. Anything Agent Harbor displays is
+  therefore extractable. Defense is not secrecy of the display but cost:
+  display charged to read budgets, per-item short-lived unmasking with its own
+  budget, audit of reveals and clipboard copies, and capture exclusion of
+  secret-revealing windows as friction
+  ([Sensitive-Data-Sources.md § Display is disclosure](Sensitive-Data-Sources.md#display-is-disclosure)).
 
 ### T5 — Autonomous agents with the user's privileges
 
@@ -106,3 +115,47 @@ rotating it everywhere.
 9. **Gate before hard credentials:** 1, 3, 5 and 7 available before the product
    enrolls TOTP seeds or passkeys; option to require user presence (Touch ID,
    security-key touch) for releasing them.
+10. **Executors hold no user REST credential.** An enrolled executor
+    authenticates its own calls to the hub with what its enrollment provides.
+    Its recording upload uses a token the hub issues over the executor's
+    SVID-authenticated fleet connection, scoped to the recording routes of one
+    session the hub placed on that executor and valid for an hour
+    ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) §3.5). A compromised
+    executor can therefore append to the recordings of its own sessions, but
+    reaches no other route and no other session, and copying its token
+    elsewhere is worth at most an hour of that (T4, T6, T7).
+11. **Display is disclosure.** The UIs charge displayed content to the read
+    budget, reveal secrets one at a time with a short timeout and a separate
+    unmask budget, audit reveals and clipboard copies, and exclude
+    secret-revealing windows from screen capture where the OS supports it
+    (T4c). The screen activity archive excludes Agent Harbor windows by default
+    so it cannot carry their content past these controls.
+12. **Device enrollment through a relay that cannot approve.** A device joins the
+    vault only when an already-enrolled device wraps the vault key to it after the
+    operator typed the joining screen's fingerprint. The hub's enrollment relay
+    carries two opaque documents (a request of public keys and a grant of
+    ciphertext), holds no key and has no approve action; each side re-verifies
+    what it receives. A relay can therefore delay or drop an enrollment, and
+    cannot add a device to the vault or read it: the approver wraps the key to the
+    keys whose fingerprint the operator typed, recomputed from the request. What
+    the joining side cannot check by itself is _which vault_ answered: a relay
+    could answer a request with a grant from a vault of its own making, whose
+    signature verifies against its own identity key. `--vault-fingerprint` (the
+    value `device list` shows on a trusted device) makes the joiner refuse such a
+    grant; without it the join prints the vault fingerprint for the operator to
+    compare, and the relay is trusted to that extent (it is the user's own
+    server)
+    ([Self-Hosted-Fleet.md §3.6.1](Self-Hosted-Fleet.md#361-enrolling-a-device-into-an-existing-vault-g2); T6).
+13. **Credentials reach a remote executor sealed for it.** A launching device
+    seals a setup token for the executor's vault device; the hub, its database
+    and its logs carry the envelope and can neither open nor forge it, and the
+    executor holds the token in plaintext only in the agent's environment for the
+    run. The residual risk is a hub that is itself malicious and replays the
+    envelope within its ten-minute lifetime in a session of its own choosing; the
+    hub is the user's own server. The executor daemon must hold
+    `AH_VAULT_PASSPHRASE` to open the envelope (its device key is sealed under
+    the passphrase-derived key), so that passphrase is part of the executor
+    host's trust boundary and is withheld from the agent processes it starts
+    ([Self-Hosted-Fleet.md
+    §3.6.5](Self-Hosted-Fleet.md#365-launcher-projection-to-a-remote-executor);
+    T6).

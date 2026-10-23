@@ -1,0 +1,1373 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Passive recording of provider limit headers (`specs/Account-Limits-Dashboard.md`
+//! § Collectors, "Rank 1: passive recording in the proxy"; milestone AL2 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! Every provider response the proxy relays, successful or not, carries the
+//! account's limit state in its headers at no extra request cost. An
+//! [`AccountLimitRecorder`] reads them with the shared header table
+//! ([`ah_account_limits::parse_limit_headers`]), attributes the windows to the
+//! account the proxy injected for that request, and hands them to an
+//! [`AccountLimitSink`]:
+//!
+//! * **(a) [`DaemonDatabaseSink`]**: a direct write to the daemon database
+//!   the session binding names (`SessionAccountBinding::database`), the same
+//!   database `SessionAccountLedger` writes;
+//! * **(b) [`IngestBufferSink`]** (milestone AL15): a bounded in-memory
+//!   buffer flushed to the daemon's
+//!   `POST /api/v1/account-limits/observations:batch` on its token-only
+//!   session listener. A capture wrapper that runs inside a sandbox, where
+//!   the daemon database is hidden, records this way (milestone AL2c);
+//! * (c) the remote proxy's server ingest (AL17) comes later.
+//!
+//! The parse runs on the response path (it is a few map lookups); the write
+//! is spawned off it. A sink failure is logged at debug level and never
+//! changes the proxied request's status, body or outcome. The spawned writes
+//! are tracked, so that a process about to exit can wait for them, for a
+//! bounded time, with [`AccountLimitRecorder::drain`] (milestone AL2b: the
+//! last response of a short `raw-tls-mitm-launch` session is otherwise lost
+//! when the process exits right after its agent).
+//!
+//! **Bodies** (milestone AL8). When an agent's own usage call passes through
+//! the MITM proxy (Claude Code's `/api/oauth/usage`, Codex's
+//! `/backend-api/wham/usage`, Gemini CLI's `retrieveUserQuota`), the response
+//! body is decoded and parsed in memory with the shared body parsers
+//! ([`ah_account_limits::parse_usage_body`]), and the derived windows are
+//! recorded with `source = proxy_body`
+//! ([`AccountLimitRecorder::record_usage_body`]). The body itself is never
+//! stored, logged or handed to the sink.
+//!
+//! Only the header table's and the body parsers' numbers, statuses and window
+//! names are recorded; no authorization header, cookie, identifier or body
+//! text reaches the sink.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::io::Read as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_account_limits::{
+    CredentialShape, LimitSource, ObservedAccount, UsageBodyError, UsageEndpoint,
+    WindowObservation, WindowValues, account_id, limit_provider_for, parse_limit_headers,
+};
+use ah_domain_types::{AgentSoftware, account_label};
+use ah_local_db::{AccountLimitStore, Database, PoolConfig};
+use anyhow::Context as _;
+use futures::future::BoxFuture;
+use tokio_util::task::TaskTracker;
+use tracing::debug;
+
+use crate::rate_limit_wait::SessionAccountBinding;
+
+/// Where the observations of a proxy session go (spec § Rank 1, "Sink").
+pub trait AccountLimitSink: Send + Sync + fmt::Debug {
+    /// Store `observations`, all made by this proxy's device. An error is
+    /// only logged by the caller.
+    fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>>;
+
+    /// The latest window rows of `account_id` in the store this sink writes,
+    /// for the wait-out's cached reset fallback (milestone AL9). A sink with
+    /// no readable store (a buffered flush to another process) has none.
+    fn latest_windows<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<WindowValues>>> {
+        let _ = account_id;
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// Sink (a): a direct write to the daemon database the session binding
+/// names. The database is opened, and migrated, on the first write; a
+/// failed open is retried on the next response.
+#[derive(Debug)]
+pub struct DaemonDatabaseSink {
+    path: PathBuf,
+    org_id: String,
+    database: tokio::sync::OnceCell<Database>,
+}
+
+impl DaemonDatabaseSink {
+    /// A sink writing to the SQLite daemon database at `path`, under
+    /// organization `org_id`.
+    pub fn new(path: PathBuf, org_id: String) -> Self {
+        Self {
+            path,
+            org_id,
+            database: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    async fn database(&self) -> anyhow::Result<&Database> {
+        self.database
+            .get_or_try_init(|| async {
+                Database::open_sqlite_path(&self.path, &PoolConfig::default())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "open the daemon database {} for account limits",
+                            self.path.display()
+                        )
+                    })
+            })
+            .await
+    }
+}
+
+impl AccountLimitSink for DaemonDatabaseSink {
+    fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            let database = self.database().await?;
+            let store = AccountLimitStore::new(database.pool());
+            for observation in &observations {
+                store
+                    .record_observation(&self.org_id, observation, None, unix_now_ms())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "record the {} window of {}",
+                            observation.values.window_kind, observation.values.account_id
+                        )
+                    })?;
+            }
+            Ok(())
+        })
+    }
+
+    fn latest_windows<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<WindowValues>>> {
+        Box::pin(async move {
+            let database = self.database().await?;
+            let rows = AccountLimitStore::new(database.pool())
+                .latest_windows(&self.org_id, Some(account_id))
+                .await
+                .with_context(|| format!("read the limit windows of {account_id}"))?;
+            Ok(rows.into_iter().map(|row| row.values).collect())
+        })
+    }
+}
+
+/// The most observations [`IngestBufferSink`] holds while the session
+/// listener does not take them. A session's proxy produces a few
+/// observations per response, so this is minutes of traffic with the
+/// listener down; beyond it the oldest are dropped and counted.
+pub const INGEST_BUFFER_CAPACITY: usize = 2_000;
+
+/// How long one flush to the session listener may take. The listener is on
+/// loopback (or the slirp host address); a flush that takes longer is
+/// retried with the next response, and a process about to exit bounds its
+/// wait separately ([`AccountLimitRecorder::drain`]).
+const INGEST_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sink (b): a bounded buffer of this proxy's observations, flushed to the
+/// daemon's ingest route on its session listener with the session's token
+/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+/// proxy", "Sink"; milestones AL15 and AL2c).
+///
+/// [`AccountLimitSink::record`] appends to the buffer, numbering each
+/// observation with this sink's own `local_seq`, then flushes everything
+/// buffered in batches of at most 500, in order. The daemon acknowledges a
+/// batch only after committing it, with the batch's last `local_seq`; only
+/// then are those observations dropped from the buffer. A failed flush keeps
+/// them for the next record. When the buffer is full the oldest observations
+/// are dropped, and counted ([`IngestBufferSink::dropped`]). The daemon takes
+/// the device from the token and numbers the observations in its own
+/// device's sequence, so this sink's numbers only drive the
+/// acknowledgements.
+///
+/// The token is the session's credential: it is never logged, and `Debug`
+/// does not render it.
+pub struct IngestBufferSink {
+    endpoint: String,
+    token: String,
+    client: reqwest::Client,
+    capacity: usize,
+    buffer: std::sync::Mutex<IngestBuffer>,
+    /// One flush at a time, so batches reach the daemon in `local_seq` order.
+    flushing: tokio::sync::Mutex<()>,
+    dropped: std::sync::atomic::AtomicU64,
+    /// Observations the listener refused for good ([`Self::rejected`]).
+    rejected: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct IngestBuffer {
+    entries: std::collections::VecDeque<(i64, WindowObservation)>,
+    next_seq: i64,
+}
+
+impl fmt::Debug for IngestBufferSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IngestBufferSink")
+            .field("endpoint", &self.endpoint)
+            .field("token", &"<redacted>")
+            .field("capacity", &self.capacity)
+            .field("dropped", &self.dropped())
+            .field("rejected", &self.rejected())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IngestBufferSink {
+    /// A sink posting to the session listener `session_url` (its `…/api/v1`
+    /// base, as the daemon hands it out) with the session token `token`,
+    /// buffering at most `capacity` observations.
+    pub fn new(session_url: &str, token: String, capacity: usize) -> anyhow::Result<Self> {
+        let base = reqwest::Url::parse(session_url.trim())
+            .with_context(|| "the session listener URL does not parse".to_string())?;
+        if !matches!(base.scheme(), "http" | "https") {
+            anyhow::bail!("the session listener URL is not HTTP");
+        }
+        if token.trim().is_empty() {
+            anyhow::bail!("the session token is empty");
+        }
+        let endpoint = format!(
+            "{}{}",
+            base.as_str().trim_end_matches('/'),
+            ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH
+        );
+        // The listener is a local daemon port: never route it through a proxy
+        // the agent's environment names.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(INGEST_FLUSH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("build the ingest client")?;
+        Ok(Self {
+            endpoint,
+            token: token.trim().to_string(),
+            client,
+            capacity: capacity.max(1),
+            buffer: std::sync::Mutex::new(IngestBuffer {
+                entries: std::collections::VecDeque::new(),
+                next_seq: 1,
+            }),
+            flushing: tokio::sync::Mutex::new(()),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            rejected: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// How many observations the buffer dropped because it was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many observations the listener refused for good (a `4xx` other
+    /// than `408` and `429`) and the buffer therefore dropped.
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many observations wait for the listener.
+    pub fn pending(&self) -> usize {
+        self.buffer.lock().map(|buffer| buffer.entries.len()).unwrap_or(0)
+    }
+
+    fn lock_buffer(&self) -> anyhow::Result<std::sync::MutexGuard<'_, IngestBuffer>> {
+        self.buffer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the account limits ingest buffer is poisoned"))
+    }
+
+    /// Append `observations`, dropping (and counting) the oldest beyond the
+    /// capacity.
+    fn push(&self, observations: Vec<WindowObservation>) -> anyhow::Result<()> {
+        let mut buffer = self.lock_buffer()?;
+        for observation in observations {
+            let seq = buffer.next_seq;
+            buffer.next_seq += 1;
+            buffer.entries.push_back((seq, observation));
+        }
+        let mut dropped = 0u64;
+        while buffer.entries.len() > self.capacity {
+            buffer.entries.pop_front();
+            dropped += 1;
+        }
+        drop(buffer);
+        if dropped > 0 {
+            let total = self
+                .dropped
+                .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(dropped);
+            debug!(
+                dropped,
+                total,
+                capacity = self.capacity,
+                "account limits: the ingest buffer is full; dropped the oldest observations"
+            );
+        }
+        Ok(())
+    }
+
+    /// Post everything buffered, oldest first, in batches of at most 500.
+    /// Stops at the first failure that may pass (the listener unreachable or
+    /// slow, a `5xx`, `408` or `429`), keeping the rest for the next flush. A
+    /// batch the listener refuses for good (any other `4xx`: a malformed
+    /// observation, an account the token may not write, a token whose launch
+    /// has ended) is dropped and counted ([`Self::rejected`]), and the flush
+    /// goes on: retried, it would be refused again, and at the head of the
+    /// buffer it would hold back every later observation of the session
+    /// until the buffer overflowed. The refusal is still returned, after the
+    /// rest is flushed, so the recorder logs it.
+    pub async fn flush(&self) -> anyhow::Result<()> {
+        let _flushing = self.flushing.lock().await;
+        let mut refusal: Option<anyhow::Error> = None;
+        loop {
+            let batch: Vec<(i64, WindowObservation)> = {
+                let buffer = self.lock_buffer()?;
+                buffer
+                    .entries
+                    .iter()
+                    .take(ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH)
+                    .cloned()
+                    .collect()
+            };
+            let Some(last_seq) = batch.last().map(|(seq, _)| *seq) else {
+                return refusal.map_or(Ok(()), Err);
+            };
+            let body = ah_rest_api_contract::AccountLimitObservationsBatch {
+                sent_at_ms: unix_now_ms(),
+                observations: batch
+                    .iter()
+                    .map(|(seq, observation)| observation_upload(*seq, observation))
+                    .collect(),
+            };
+            let response = self
+                .client
+                .post(&self.endpoint)
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("AhSessionToken {}", self.token),
+                )
+                .json(&body)
+                .send()
+                .await
+                // reqwest's error names the URL, never the header.
+                .context("post limit observations to the session listener")?;
+            let status = response.status();
+            if is_permanent_refusal(status) {
+                let removed = self.remove_through(last_seq)?;
+                let total = self
+                    .rejected
+                    .fetch_add(removed, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(removed);
+                debug!(
+                    %status,
+                    removed,
+                    total,
+                    "account limits: the session listener refused a batch for good; dropped it"
+                );
+                refusal = Some(anyhow::anyhow!(
+                    "the session listener refused {removed} limit observations: {status}"
+                ));
+                continue;
+            }
+            if !status.is_success() {
+                anyhow::bail!("the session listener refused the limit observations: {status}");
+            }
+            let ack: ah_rest_api_contract::AccountLimitObservationsAck =
+                response.json().await.context("read the ingest acknowledgement")?;
+            if ack.acked_through_seq < last_seq {
+                anyhow::bail!(
+                    "the session listener acknowledged {} of a batch through {last_seq}",
+                    ack.acked_through_seq
+                );
+            }
+            self.remove_through(ack.acked_through_seq)?;
+        }
+    }
+
+    /// Remove every buffered observation numbered `seq` or lower; returns
+    /// how many were removed.
+    fn remove_through(&self, seq: i64) -> anyhow::Result<u64> {
+        let mut buffer = self.lock_buffer()?;
+        let mut removed = 0u64;
+        while buffer.entries.front().is_some_and(|(entry, _)| *entry <= seq) {
+            buffer.entries.pop_front();
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+
+/// Whether the session listener's `status` refuses a batch for good: a
+/// client error, except `408 Request Timeout` and `429 Too Many Requests`,
+/// which say "later" (RFC 9110 § 15.5.9, RFC 6585 § 4).
+fn is_permanent_refusal(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+        && status != reqwest::StatusCode::REQUEST_TIMEOUT
+        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+impl AccountLimitSink for IngestBufferSink {
+    fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.push(observations)?;
+            self.flush().await
+        })
+    }
+}
+
+/// `observation` as one element of an ingest batch, numbered `local_seq`.
+/// The device is not sent: the daemon takes it from the token.
+pub fn observation_upload(
+    local_seq: i64,
+    observation: &WindowObservation,
+) -> ah_rest_api_contract::AccountLimitObservationUpload {
+    let values = &observation.values;
+    ah_rest_api_contract::AccountLimitObservationUpload {
+        observation_id: values.observation_id.as_str().to_string(),
+        local_seq,
+        account_id: values.account_id.clone(),
+        agent: values.agent.clone(),
+        limit_provider: values.limit_provider.as_str().to_string(),
+        window_kind: values.window_kind.as_str().to_string(),
+        scope: values.scope.clone(),
+        label: values.label.clone(),
+        used_percent: values.used_percent,
+        used: values.used,
+        limit_value: values.limit_value,
+        unit: values.unit.clone(),
+        status: values.status.as_str().to_string(),
+        reset_at_ms: values.reset_at_ms,
+        window_seconds: values.window_seconds,
+        observed_at_raw_ms: observation.observed_at_raw_ms,
+        reset_basis: observation.reset_basis.as_str().to_string(),
+        source: values.source.as_str().to_string(),
+        source_detail: values.source_detail.clone(),
+    }
+}
+
+/// Records the limit headers of one proxy session's (or one MITM capture
+/// process's) responses.
+///
+/// Clones share one set of outstanding writes, so [`Self::drain`] on any
+/// clone waits for the writes every clone spawned.
+#[derive(Debug, Clone)]
+pub struct AccountLimitRecorder {
+    sink: Arc<dyn AccountLimitSink>,
+    agent: AgentSoftware,
+    device_id: String,
+    /// The writes [`Self::spawn_record`] spawned that have not finished.
+    pending: TaskTracker,
+}
+
+impl AccountLimitRecorder {
+    /// A recorder for the accounts of `agent`, observed by device
+    /// `device_id`, writing to `sink`.
+    pub fn new(sink: Arc<dyn AccountLimitSink>, agent: AgentSoftware, device_id: String) -> Self {
+        Self {
+            sink,
+            agent,
+            device_id,
+            pending: TaskTracker::new(),
+        }
+    }
+
+    /// Wait, at most `bound`, for every write this recorder (or a clone of
+    /// it) has spawned so far, and for any spawned while waiting. `true` when
+    /// none is left; `false` when the bound ran out first. The writes still
+    /// running are then left to the runtime, and are lost if the process
+    /// exits.
+    ///
+    /// A process about to exit calls this once its connections are drained
+    /// (`raw-tls-mitm-launch`, milestone AL2b): the writes are spawned off the
+    /// response path, so without it the observations of the last responses
+    /// die with the runtime. The bound keeps a slow or locked database from
+    /// holding the exit: the caller's own outcome never waits longer than
+    /// `bound` for the recorder. Recording after a drain still works, and a
+    /// later drain waits for those writes too.
+    pub async fn drain(&self, bound: Duration) -> bool {
+        // `close` only lets `wait` finish once the tracker is empty; it does
+        // not refuse later spawns, which keep being tracked.
+        self.pending.close();
+        let drained = tokio::time::timeout(bound, self.pending.wait()).await.is_ok();
+        if !drained {
+            debug!(
+                pending = self.pending.len(),
+                bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+                "account limits: writes were still running when the drain bound ran out"
+            );
+        }
+        drained
+    }
+
+    /// The recorder of a `/prepare-session` session: sink (a) when the
+    /// binding names the daemon database and this device, and the launcher
+    /// named the agent. `None` otherwise (nothing is recorded; spec: "Until
+    /// AL15 lands, a proxy with no database records nothing").
+    pub fn for_session(
+        binding: Option<&SessionAccountBinding>,
+        agent: Option<AgentSoftware>,
+    ) -> Option<Self> {
+        let binding = binding?;
+        let (Some(database), Some(device_id), Some(agent)) =
+            (&binding.database, &binding.device_id, agent)
+        else {
+            debug!(
+                has_database = binding.database.is_some(),
+                has_device_id = binding.device_id.is_some(),
+                has_agent = agent.is_some(),
+                "account limits: this proxy session records no limit headers"
+            );
+            return None;
+        };
+        let org_id = binding
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        Some(Self::new(
+            Arc::new(DaemonDatabaseSink::new(database.clone(), org_id)),
+            agent,
+            device_id.clone(),
+        ))
+    }
+
+    /// The account an observation of `account` names: `<agent>:<name>`,
+    /// whether the proxy knows the account by its bare registry name
+    /// (`work-a`) or by a qualified label (`claude:work-a`).
+    pub fn observed_account(
+        &self,
+        account: &str,
+        shape: Option<CredentialShape>,
+    ) -> ObservedAccount {
+        ObservedAccount {
+            account_id: account_id(self.agent, account_label(account)),
+            agent: self.agent.cli_arg().to_string(),
+            limit_provider: limit_provider_for(self.agent, shape),
+        }
+    }
+
+    /// The observations the limit headers of one response make, attributed
+    /// to `account` (the account whose credential the request carried) and
+    /// observed at `now_ms`. Pure: nothing is written.
+    pub fn observations<I, N, V>(
+        &self,
+        account: &str,
+        shape: Option<CredentialShape>,
+        headers: I,
+        now_ms: i64,
+    ) -> Vec<WindowObservation>
+    where
+        I: IntoIterator<Item = (N, V)>,
+        N: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let observed = self.observed_account(account, shape);
+        parse_limit_headers(observed.limit_provider, headers, now_ms)
+            .into_iter()
+            .map(|window| window.into_observation(&observed, &self.device_id, now_ms))
+            .collect()
+    }
+
+    /// Record the limit headers of one response for `account`. The headers
+    /// are parsed here; the write is spawned on the current Tokio runtime
+    /// and its failure logged at debug level, so the response path neither
+    /// waits for nor sees the sink.
+    pub fn record_response<I, N, V>(
+        &self,
+        account: &str,
+        shape: Option<CredentialShape>,
+        headers: I,
+    ) where
+        I: IntoIterator<Item = (N, V)>,
+        N: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let observations = self.observations(account, shape, headers, unix_now_ms());
+        self.spawn_record(observations, "the limit headers of a proxied response");
+    }
+
+    /// The observations one usage-endpoint body makes, attributed to
+    /// `account` and observed at `now_ms`, with `source = proxy_body`. Pure:
+    /// nothing is written.
+    ///
+    /// `body` is the endpoint's decoded body. A body of another provider's
+    /// endpoint than this recorder's agent uses (Anthropic's usage seen by a
+    /// Codex session, say) is not this account's and makes no observation.
+    pub fn usage_body_observations(
+        &self,
+        account: &str,
+        endpoint: UsageEndpoint,
+        body: &[u8],
+        now_ms: i64,
+    ) -> Result<Vec<WindowObservation>, UsageBodyError> {
+        let observed = self.observed_account(account, None);
+        if observed.limit_provider != endpoint.limit_provider() {
+            debug!(
+                endpoint = endpoint.path(),
+                agent = %self.agent,
+                "account limits: a usage call of another provider is not recorded"
+            );
+            return Ok(Vec::new());
+        }
+        Ok(endpoint
+            .parse(body, now_ms)?
+            .into_iter()
+            .map(|window| {
+                window.into_observation(&observed, &self.device_id, now_ms, LimitSource::ProxyBody)
+            })
+            .collect())
+    }
+
+    /// Record the body of one successful `endpoint` response for `account`.
+    /// `content_encoding` is the response's `Content-Encoding`, which the
+    /// body still carries (the proxy relays it to the agent as received).
+    ///
+    /// The body is decoded and parsed here, in memory, and dropped; only the
+    /// derived windows are written, spawned on the current Tokio runtime. An
+    /// undecodable or drifted body records nothing and is logged at debug
+    /// level by its endpoint alone, never by its content.
+    pub fn record_usage_body(
+        &self,
+        account: &str,
+        endpoint: UsageEndpoint,
+        content_encoding: Option<&str>,
+        body: &[u8],
+    ) {
+        let Some(decoded) = decode_usage_body(content_encoding, body) else {
+            debug!(
+                endpoint = endpoint.path(),
+                content_encoding = content_encoding.unwrap_or("identity"),
+                "account limits: a usage body could not be decoded and is not recorded"
+            );
+            return;
+        };
+        match self.usage_body_observations(account, endpoint, &decoded, unix_now_ms()) {
+            Ok(observations) => {
+                self.spawn_record(observations, "the windows of an agent's usage call");
+            }
+            Err(error) => debug!(
+                %error,
+                endpoint = endpoint.path(),
+                "account limits: an agent's usage call has an unknown body shape"
+            ),
+        }
+    }
+
+    /// Write `observations` off the response path; a failure is logged at
+    /// debug level, naming `what` was being recorded.
+    fn spawn_record(&self, observations: Vec<WindowObservation>, what: &'static str) {
+        if observations.is_empty() {
+            return;
+        }
+        let sink = Arc::clone(&self.sink);
+        self.pending.spawn(async move {
+            let count = observations.len();
+            if let Err(error) = sink.record(observations).await {
+                debug!(
+                    error = %format!("{error:#}"),
+                    observations = count,
+                    "account limits: could not record {what}"
+                );
+            }
+        });
+    }
+}
+
+/// The read side of a proxy session's account limits store: the cached reset
+/// fallback of the wait-out, when a limit response carries no reset time
+/// (milestone AL9; `specs/Credentials-Management.md` § Extracting the Limit
+/// Reset Timestamp, "Cached telemetry fallback").
+///
+/// It is kept apart from [`AccountLimitRecorder`] because reading attributes
+/// nothing: it needs the daemon database and the agent, but not this
+/// device's id, so a session that records nothing (no device id resolved)
+/// still has its fallback.
+#[derive(Debug, Clone)]
+pub struct AccountLimitWindows {
+    sink: Arc<dyn AccountLimitSink>,
+    agent: AgentSoftware,
+}
+
+impl AccountLimitWindows {
+    /// The windows of the accounts of `agent` in the store `sink` reads.
+    pub fn new(sink: Arc<dyn AccountLimitSink>, agent: AgentSoftware) -> Self {
+        Self { sink, agent }
+    }
+
+    /// The reader of a `/prepare-session` session: the daemon database the
+    /// binding names, when the launcher named the agent. `None` otherwise
+    /// (the session has no cached reset fallback).
+    pub fn for_session(
+        binding: Option<&SessionAccountBinding>,
+        agent: Option<AgentSoftware>,
+    ) -> Option<Self> {
+        let binding = binding?;
+        let (Some(database), Some(agent)) = (&binding.database, agent) else {
+            return None;
+        };
+        let org_id = binding
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        Some(Self::new(
+            Arc::new(DaemonDatabaseSink::new(database.clone(), org_id)),
+            agent,
+        ))
+    }
+
+    /// The cached limit of `account` (a bare registry name or a qualified
+    /// label): the window whose limit holds longest at `now_ms`, as the fault
+    /// classifier reads it ([`ah_account_limits::latest_held_window`]). That is
+    /// the window that is spent, never another window that merely resets
+    /// sooner or later. `None` when no window is limited with a reset ahead,
+    /// or the store cannot be read (logged at debug level).
+    pub async fn exhausted_window(
+        &self,
+        account: &str,
+        now_ms: i64,
+    ) -> Option<ah_credentials::RateLimitInfo> {
+        use ah_credentials::LimitSnapshotSource as _;
+        let id = account_id(self.agent, account_label(account));
+        let windows = match self.sink.latest_windows(&id).await {
+            Ok(windows) => windows,
+            Err(error) => {
+                debug!(
+                    error = %format!("{error:#}"),
+                    "account limits: could not read the cached limit windows"
+                );
+                return None;
+            }
+        };
+        ah_credentials::StoreLimitSnapshots::from_windows(windows).exhausted_window(&id, now_ms)
+    }
+}
+
+/// The largest decoded usage body read (1 MiB). Usage bodies are a few
+/// kilobytes; the bound keeps a hostile compressed body from expanding
+/// without limit in the proxy's memory.
+pub const MAX_USAGE_BODY_BYTES: usize = 1024 * 1024;
+
+/// The largest zstd window a usage body may declare (2^23 = 8 MiB), the
+/// limit RFC 8878 sets for the HTTP `zstd` content coding
+/// (<https://www.rfc-editor.org/rfc/rfc8878#section-3.1.1.1.2>). A frame
+/// declaring a larger window is refused before libzstd allocates it, so a
+/// hostile frame header cannot make the proxy reserve its default 128 MiB.
+///
+/// The other codings bound their own working memory: gzip and deflate use a
+/// 32 KiB window, and brotli at most 16 MiB (`brotli-decompressor` reads the
+/// standard format; its large-window extension is off unless a caller asks
+/// for it).
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
+/// `body` decoded from its `Content-Encoding`
+/// (<https://www.rfc-editor.org/rfc/rfc9110#section-8.4.1>): identity (no
+/// header), `gzip`, `deflate` (zlib-wrapped, or raw deflate as some servers
+/// send it), `br` (<https://www.rfc-editor.org/rfc/rfc7932>) or `zstd`
+/// (<https://www.rfc-editor.org/rfc/rfc8878>). `None` for any other or stacked
+/// coding, a corrupt body, or one larger than [`MAX_USAGE_BODY_BYTES`]
+/// decoded.
+pub fn decode_usage_body<'a>(
+    content_encoding: Option<&str>,
+    body: &'a [u8],
+) -> Option<Cow<'a, [u8]>> {
+    let coding = content_encoding.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let decoded = match coding.as_str() {
+        "" | "identity" => {
+            return (body.len() <= MAX_USAGE_BODY_BYTES).then_some(Cow::Borrowed(body));
+        }
+        "gzip" | "x-gzip" => read_bounded(flate2::read::GzDecoder::new(body)),
+        "deflate" => read_bounded(flate2::read::ZlibDecoder::new(body))
+            .or_else(|| read_bounded(flate2::read::DeflateDecoder::new(body))),
+        "br" => read_bounded(brotli_decompressor::Decompressor::new(body, 4096)),
+        "zstd" => zstd::stream::read::Decoder::new(body)
+            .and_then(|mut decoder| {
+                decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+                Ok(decoder)
+            })
+            .ok()
+            .and_then(read_bounded),
+        _ => None,
+    }?;
+    Some(Cow::Owned(decoded))
+}
+
+/// Everything `reader` yields, unless reading fails or it yields more than
+/// [`MAX_USAGE_BODY_BYTES`]. The bound is enforced while decoding: `take`
+/// stops the decoder one byte past it, so a body that expands without limit
+/// costs at most that much output memory and is never decoded to the end.
+fn read_bounded(reader: impl std::io::Read) -> Option<Vec<u8>> {
+    let mut decoded = Vec::new();
+    reader.take(MAX_USAGE_BODY_BYTES as u64 + 1).read_to_end(&mut decoded).ok()?;
+    (decoded.len() <= MAX_USAGE_BODY_BYTES).then_some(decoded)
+}
+
+fn unix_now_ms() -> i64 {
+    i64::try_from(crate::rate_limit_wait::unix_now_ms()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_account_limits::{CredentialAuth, CredentialFamily, LimitProvider, WindowKind};
+
+    /// Test-only sink: it records into memory so the pure attribution logic
+    /// can be checked without a database. The database sink itself is
+    /// exercised end to end in `tests/account_limits_recording.rs`.
+    #[derive(Debug, Default)]
+    struct MemorySink(std::sync::Mutex<Vec<WindowObservation>>);
+
+    impl AccountLimitSink for MemorySink {
+        fn record(
+            &self,
+            observations: Vec<WindowObservation>,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            self.0.lock().expect("sink lock").extend(observations);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn recorder(agent: AgentSoftware) -> AccountLimitRecorder {
+        AccountLimitRecorder::new(Arc::new(MemorySink::default()), agent, "device-a".into())
+    }
+
+    #[test]
+    fn observations_name_the_qualified_account_and_its_provider() {
+        let claude = recorder(AgentSoftware::Claude);
+        let headers = [("anthropic-ratelimit-unified-5h-utilization", "0.5")];
+        for label in ["work-a", "claude:work-a"] {
+            let observations = claude.observations(label, None, headers, 1_000);
+            assert_eq!(observations.len(), 1);
+            let values = &observations[0].values;
+            assert_eq!(values.account_id, "claude:work-a");
+            assert_eq!(values.agent, "claude");
+            assert_eq!(values.limit_provider, LimitProvider::Anthropic);
+            assert_eq!(values.window_kind, WindowKind::Rolling5h);
+            assert_eq!(values.device_id, "device-a");
+        }
+
+        // An API-key credential is read for API families only.
+        let api_key = CredentialShape {
+            family: CredentialFamily::Anthropic,
+            auth: CredentialAuth::ApiKey,
+        };
+        let api = claude.observations(
+            "work-b",
+            Some(api_key),
+            [
+                ("anthropic-ratelimit-requests-remaining", "3"),
+                ("x-codex-primary-used-percent", "10"),
+            ],
+            1_000,
+        );
+        assert_eq!(api.len(), 1);
+        assert_eq!(api[0].values.limit_provider, LimitProvider::AnthropicApi);
+        assert_eq!(api[0].values.window_kind, WindowKind::PerMinute);
+    }
+
+    /// An invented `/backend-api/wham/usage` body in the real shape.
+    fn wham_usage_body() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "plan_type": "plus",
+            "email": "work-a@example.com",
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {"used_percent": 40, "limit_window_seconds": 18000,
+                                   "reset_after_seconds": 60, "reset_at": 1_793_000_000},
+                "secondary_window": null
+            }
+        }))
+        .expect("serialize")
+    }
+
+    #[test]
+    fn usage_bodies_are_proxy_body_observations_of_the_agents_provider_only() {
+        let codex = recorder(AgentSoftware::Codex);
+        let observations = codex
+            .usage_body_observations(
+                "codex:work-a",
+                UsageEndpoint::ChatgptWhamUsage,
+                &wham_usage_body(),
+                5_000,
+            )
+            .expect("the fixture parses");
+        assert_eq!(observations.len(), 1);
+        let values = &observations[0].values;
+        assert_eq!(values.account_id, "codex:work-a");
+        assert_eq!(values.limit_provider, LimitProvider::OpenAiChatgpt);
+        assert_eq!(values.window_kind, WindowKind::Rolling5h);
+        assert_eq!(values.used_percent, Some(40.0));
+        assert_eq!(values.source, LimitSource::ProxyBody);
+        assert_eq!(
+            values.source_detail.as_deref(),
+            Some("/backend-api/wham/usage")
+        );
+        assert_eq!(values.device_id, "device-a");
+        assert_eq!(values.observed_at_ms, 5_000);
+        assert!(!format!("{observations:?}").contains("example.com"));
+
+        // Another provider's usage endpoint is not this agent's account.
+        let claude = recorder(AgentSoftware::Claude);
+        assert_eq!(
+            claude.usage_body_observations(
+                "work-a",
+                UsageEndpoint::ChatgptWhamUsage,
+                &wham_usage_body(),
+                5_000
+            ),
+            Ok(Vec::new())
+        );
+        // A drifted body is an error naming the surface, not a window.
+        assert_eq!(
+            codex.usage_body_observations(
+                "work-a",
+                UsageEndpoint::ChatgptWhamUsage,
+                b"{\"usage\": 1}",
+                5_000
+            ),
+            Err(UsageBodyError::Drift {
+                surface: UsageEndpoint::ChatgptWhamUsage.surface()
+            })
+        );
+    }
+
+    #[test]
+    fn usage_bodies_decode_every_supported_content_encoding() {
+        use std::io::Write as _;
+        let body = wham_usage_body();
+        let gzip = {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&body).expect("gzip");
+            encoder.finish().expect("gzip")
+        };
+        let zlib = {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&body).expect("zlib");
+            encoder.finish().expect("zlib")
+        };
+        let raw_deflate = {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&body).expect("deflate");
+            encoder.finish().expect("deflate")
+        };
+        let brotli = {
+            let mut encoded = Vec::new();
+            {
+                let mut encoder = brotli::CompressorWriter::new(&mut encoded, 4096, 5, 22);
+                encoder.write_all(&body).expect("brotli");
+            }
+            encoded
+        };
+        let zstd = zstd::stream::encode_all(&body[..], 3).expect("zstd");
+        for (coding, encoded) in [
+            (None, body.clone()),
+            (Some("identity"), body.clone()),
+            (Some("gzip"), gzip.clone()),
+            (Some(" X-GZIP "), gzip.clone()),
+            (Some("deflate"), zlib),
+            (Some("deflate"), raw_deflate),
+            (Some("br"), brotli),
+            (Some("zstd"), zstd),
+        ] {
+            assert_eq!(
+                decode_usage_body(coding, &encoded).as_deref(),
+                Some(&body[..]),
+                "{coding:?}"
+            );
+        }
+        // Unknown and stacked codings, and a corrupt body, are not guessed at.
+        assert_eq!(decode_usage_body(Some("compress"), &gzip), None);
+        assert_eq!(decode_usage_body(Some("gzip, br"), &gzip), None);
+        assert_eq!(decode_usage_body(Some("gzip"), b"not gzip"), None);
+    }
+
+    #[test]
+    fn a_usage_body_that_expands_past_the_bound_is_refused() {
+        use std::io::Write as _;
+        let huge = vec![b' '; MAX_USAGE_BODY_BYTES + 1];
+        assert_eq!(decode_usage_body(None, &huge), None);
+        let bomb = {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            encoder.write_all(&huge).expect("gzip");
+            encoder.finish().expect("gzip")
+        };
+        assert!(bomb.len() < 64 * 1024, "the compressed body is small");
+        assert_eq!(decode_usage_body(Some("gzip"), &bomb), None);
+        let at_bound = vec![b' '; MAX_USAGE_BODY_BYTES];
+        assert_eq!(
+            decode_usage_body(None, &at_bound).map(|body| body.len()),
+            Some(MAX_USAGE_BODY_BYTES)
+        );
+        // A compressed body exactly at the bound decodes.
+        let at_bound_gzip = {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            encoder.write_all(&at_bound).expect("gzip");
+            encoder.finish().expect("gzip")
+        };
+        assert_eq!(
+            decode_usage_body(Some("gzip"), &at_bound_gzip).map(|body| body.len()),
+            Some(MAX_USAGE_BODY_BYTES)
+        );
+    }
+
+    /// The bound is enforced while decoding, not after: a source that never
+    /// ends is cut off one byte past the bound.
+    #[test]
+    fn the_decoded_bound_is_enforced_incrementally() {
+        assert_eq!(read_bounded(std::io::repeat(b'{')), None);
+        // A reader that counts what is drawn from it: the decoder stops long
+        // before the end of a 64 MiB bomb.
+        struct Counting<'a> {
+            inner: &'a [u8],
+            drawn: &'a std::cell::Cell<usize>,
+        }
+        impl std::io::Read for Counting<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.drawn.set(self.drawn.get() + n);
+                Ok(n)
+            }
+        }
+        let expanded = 64 * MAX_USAGE_BODY_BYTES;
+        let bomb = {
+            use std::io::Write as _;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let chunk = vec![0_u8; MAX_USAGE_BODY_BYTES];
+            for _ in 0..64 {
+                encoder.write_all(&chunk).expect("gzip");
+            }
+            encoder.finish().expect("gzip")
+        };
+        let drawn = std::cell::Cell::new(0);
+        let reader = flate2::read::GzDecoder::new(Counting {
+            inner: &bomb,
+            drawn: &drawn,
+        });
+        assert_eq!(read_bounded(reader), None);
+        assert!(
+            drawn.get() < bomb.len() / 4,
+            "read {} of {} compressed bytes ({expanded} decoded)",
+            drawn.get(),
+            bomb.len()
+        );
+    }
+
+    /// Small `br` and `zstd` bodies that expand far beyond the bound record
+    /// nothing, and a zstd frame declaring a window beyond RFC 8878's 8 MiB
+    /// is refused before its window is allocated.
+    #[test]
+    fn brotli_and_zstd_bombs_are_refused() {
+        use std::io::Write as _;
+        let chunk = vec![0_u8; MAX_USAGE_BODY_BYTES];
+        let brotli_bomb = {
+            let mut encoded = Vec::new();
+            {
+                let mut encoder = brotli::CompressorWriter::new(&mut encoded, 4096, 1, 22);
+                for _ in 0..32 {
+                    encoder.write_all(&chunk).expect("brotli");
+                }
+            }
+            encoded
+        };
+        assert!(brotli_bomb.len() < 64 * 1024, "{}", brotli_bomb.len());
+        assert_eq!(decode_usage_body(Some("br"), &brotli_bomb), None);
+
+        let zstd_bomb = {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).expect("zstd");
+            for _ in 0..32 {
+                encoder.write_all(&chunk).expect("zstd");
+            }
+            encoder.finish().expect("zstd")
+        };
+        assert!(zstd_bomb.len() < 64 * 1024, "{}", zstd_bomb.len());
+        assert_eq!(decode_usage_body(Some("zstd"), &zstd_bomb), None);
+
+        // A tiny, valid body whose frame declares a 128 MiB window.
+        let body = wham_usage_body();
+        let wide_window = {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("zstd");
+            encoder.include_contentsize(false).expect("zstd");
+            encoder.window_log(27).expect("zstd");
+            encoder.write_all(&body).expect("zstd");
+            encoder.finish().expect("zstd")
+        };
+        assert_eq!(decode_usage_body(Some("zstd"), &wide_window), None);
+        // The same body within the limit decodes.
+        let narrow_window = {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("zstd");
+            encoder.include_contentsize(false).expect("zstd");
+            encoder.window_log(ZSTD_WINDOW_LOG_MAX).expect("zstd");
+            encoder.write_all(&body).expect("zstd");
+            encoder.finish().expect("zstd")
+        };
+        assert_eq!(
+            decode_usage_body(Some("zstd"), &narrow_window).as_deref(),
+            Some(&body[..])
+        );
+    }
+
+    #[test]
+    fn a_session_without_database_device_or_agent_records_nothing() {
+        let complete = SessionAccountBinding {
+            database: Some(PathBuf::from("/nonexistent/daemon.sqlite")),
+            device_id: Some("device-a".into()),
+            ..SessionAccountBinding::default()
+        };
+        assert!(
+            AccountLimitRecorder::for_session(Some(&complete), Some(AgentSoftware::Claude))
+                .is_some()
+        );
+        assert!(AccountLimitRecorder::for_session(Some(&complete), None).is_none());
+        assert!(AccountLimitRecorder::for_session(None, Some(AgentSoftware::Claude)).is_none());
+        for incomplete in [
+            SessionAccountBinding {
+                database: None,
+                ..complete.clone()
+            },
+            SessionAccountBinding {
+                device_id: None,
+                ..complete.clone()
+            },
+        ] {
+            assert!(
+                AccountLimitRecorder::for_session(Some(&incomplete), Some(AgentSoftware::Codex))
+                    .is_none()
+            );
+        }
+    }
+
+    /// A sink whose write takes `delay`, or never finishes (`None`), before
+    /// it lands in memory: the slow or locked database a short session's
+    /// last write meets. Test-only, like [`MemorySink`]: what is checked is
+    /// whether the recorder waits for its spawned writes, not the database.
+    #[derive(Debug)]
+    struct SlowSink {
+        delay: Option<Duration>,
+        written: std::sync::Mutex<Vec<WindowObservation>>,
+    }
+
+    impl SlowSink {
+        fn new(delay: Option<Duration>) -> Arc<Self> {
+            Arc::new(Self {
+                delay,
+                written: std::sync::Mutex::default(),
+            })
+        }
+
+        fn written(&self) -> usize {
+            self.written.lock().expect("sink lock").len()
+        }
+    }
+
+    impl AccountLimitSink for SlowSink {
+        fn record(
+            &self,
+            observations: Vec<WindowObservation>,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            Box::pin(async move {
+                match self.delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => futures::future::pending::<()>().await,
+                }
+                self.written.lock().expect("sink lock").extend(observations);
+                Ok(())
+            })
+        }
+    }
+
+    const FIVE_HOUR_HEADER: [(&str, &str); 1] =
+        [("anthropic-ratelimit-unified-5h-utilization", "0.5")];
+
+    /// Milestone AL2b, the residual risk of a short session: a write spawned
+    /// for the last response is lost when the runtime ends right after it
+    /// (as `raw-tls-mitm-launch` ends right after its agent), and is kept
+    /// when the process drains the recorder first. Both halves run the same
+    /// slow write on a fresh runtime that is dropped when `block_on` returns.
+    #[test]
+    fn a_drain_keeps_the_last_write_that_an_exiting_runtime_would_lose() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime")
+        };
+        let delay = Some(Duration::from_millis(200));
+
+        // ---- without a drain: the write dies with the runtime ----
+        let sink = SlowSink::new(delay);
+        let recorder =
+            AccountLimitRecorder::new(sink.clone(), AgentSoftware::Claude, "device-a".into());
+        runtime().block_on(async {
+            recorder.record_response("work-a", None, FIVE_HOUR_HEADER);
+        });
+        assert_eq!(
+            sink.written(),
+            0,
+            "the spawned write did not survive the runtime"
+        );
+
+        // ---- with a drain: the write lands before the runtime ends ----
+        let sink = SlowSink::new(delay);
+        let recorder =
+            AccountLimitRecorder::new(sink.clone(), AgentSoftware::Claude, "device-a".into());
+        let drained = runtime().block_on(async {
+            recorder.record_response("work-a", None, FIVE_HOUR_HEADER);
+            // A clone's drain waits for the original's writes.
+            recorder.clone().drain(Duration::from_secs(30)).await
+        });
+        assert!(drained, "the drain saw the write finish");
+        assert_eq!(sink.written(), 1, "the last response's window was written");
+
+        // ---- and recording after a drain is still tracked ----
+        let drained = runtime().block_on(async {
+            recorder.record_response("work-a", None, FIVE_HOUR_HEADER);
+            recorder.drain(Duration::from_secs(30)).await
+        });
+        assert!(drained);
+        assert_eq!(
+            sink.written(),
+            2,
+            "a write after the first drain is waited for too"
+        );
+    }
+
+    /// The drain never holds the caller longer than its bound: a write that
+    /// never finishes (a database locked for good) leaves it after `bound`,
+    /// reporting that writes were left.
+    #[tokio::test]
+    async fn a_drain_gives_up_on_a_write_that_never_finishes_after_its_bound() {
+        let sink = SlowSink::new(None);
+        let recorder =
+            AccountLimitRecorder::new(sink.clone(), AgentSoftware::Claude, "device-a".into());
+        recorder.record_response("work-a", None, FIVE_HOUR_HEADER);
+        let started = std::time::Instant::now();
+        let drained = recorder.drain(Duration::from_millis(150)).await;
+        let waited = started.elapsed();
+        assert!(!drained, "the write never finished");
+        assert!(
+            waited >= Duration::from_millis(150),
+            "the drain waited its bound: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "and not much longer: {waited:?}"
+        );
+        assert_eq!(sink.written(), 0);
+
+        // A recorder with nothing outstanding drains at once.
+        let idle = AccountLimitRecorder::new(
+            Arc::new(MemorySink::default()),
+            AgentSoftware::Claude,
+            "device-a".into(),
+        );
+        assert!(idle.drain(Duration::from_millis(1)).await);
+    }
+}
+
+/// Sink (b)'s buffer (milestone AL15) without a listener: the network legs
+/// are `tests/account_limits_recording.rs`'s
+/// `e2e_proxy_buffer_sink_flushes_to_session_listener`, against the real
+/// daemon routes.
+#[cfg(test)]
+mod ingest_buffer_tests {
+    use super::*;
+    use ah_account_limits::{LimitProvider, ObservationId, ResetBasis, WindowKind, WindowStatus};
+
+    fn observation(n: i64) -> WindowObservation {
+        WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-fixture".into(),
+                agent: "claude".into(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(n as f64),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(1_000_000 + n),
+                window_seconds: None,
+                observed_at_ms: 1_000 + n,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".into()),
+                device_id: "device-fixture".into(),
+                observation_id: ObservationId::derived(1_000 + n, &n.to_le_bytes()),
+            },
+            observed_at_raw_ms: 1_000 + n,
+            reset_basis: ResetBasis::Absolute,
+        }
+    }
+
+    /// A port nothing listens on: bound, then released.
+    fn closed_port_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/api/v1")
+    }
+
+    #[tokio::test]
+    async fn a_full_buffer_drops_the_oldest_and_counts_them() {
+        let sink =
+            IngestBufferSink::new(&closed_port_url(), "invented-token".into(), 3).expect("sink");
+        // The listener is down: every record keeps its observations.
+        assert!(sink.record(vec![observation(1), observation(2)]).await.is_err());
+        assert_eq!((sink.pending(), sink.dropped()), (2, 0));
+        assert!(sink.record(vec![observation(3), observation(4), observation(5)]).await.is_err());
+        assert_eq!((sink.pending(), sink.dropped()), (3, 2));
+        let kept: Vec<f64> = sink
+            .lock_buffer()
+            .expect("buffer")
+            .entries
+            .iter()
+            .filter_map(|(_, observation)| observation.values.used_percent)
+            .collect();
+        assert_eq!(kept, vec![3.0, 4.0, 5.0], "the newest survive, in order");
+        let seqs: Vec<i64> = sink
+            .lock_buffer()
+            .expect("buffer")
+            .entries
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect();
+        assert_eq!(seqs, vec![3, 4, 5], "numbering continues across drops");
+    }
+
+    #[test]
+    fn the_sink_refuses_unusable_coordinates_and_never_renders_its_token() {
+        assert!(IngestBufferSink::new("not a url", "t".into(), 1).is_err());
+        assert!(IngestBufferSink::new("file:///tmp/x", "t".into(), 1).is_err());
+        assert!(IngestBufferSink::new("http://127.0.0.1:1/api/v1", "  ".into(), 1).is_err());
+        let sink = IngestBufferSink::new(
+            "http://127.0.0.1:1/api/v1/",
+            "invented-secret-token".into(),
+            1,
+        )
+        .expect("sink");
+        let rendered = format!("{sink:?}");
+        assert!(!rendered.contains("invented-secret-token"), "{rendered}");
+        assert!(
+            rendered.contains("http://127.0.0.1:1/api/v1/account-limits/observations:batch"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn an_upload_carries_the_window_and_never_the_device() {
+        let upload = observation_upload(7, &observation(9));
+        let json = serde_json::to_value(&upload).expect("json");
+        assert_eq!(json["local_seq"], 7);
+        assert_eq!(json["account_id"], "claude:work-fixture");
+        assert_eq!(json["window_kind"], "rolling_5h");
+        assert_eq!(json["reset_basis"], "absolute");
+        assert!(json.get("device_id").is_none(), "{json}");
+    }
+}

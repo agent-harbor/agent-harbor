@@ -31,6 +31,7 @@ import {
   trackedPathObjection,
 } from '../loops/program/artifact.js';
 import {
+  ASSET_DIRECTORIES,
   AUTHORING_DIR,
   AUTHORING_PACKAGES,
   packagesNamedIn,
@@ -41,7 +42,7 @@ import {
   resolvesFrom,
   type AuthoringWorkspace,
 } from '../loops/program/workspace.js';
-import { ahLibCandidates } from '../loops/utils.js';
+import { ahLibCandidates, ahLibPath } from '../loops/utils.js';
 
 let tmp: string;
 
@@ -187,6 +188,30 @@ describe('the authoring workspace', () => {
     expect(fs.existsSync(path.join(ws.root, 'AH-lite-system-prompt.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AH-full-system-prompt.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AGENTS.md'))).toBe(true);
+  });
+
+  it('names only asset directories the shipped ah-lib actually has', () => {
+    // A missing asset directory is skipped silently at checkout, so a name
+    // left stale by a rename (`extras` after the move to `extensions`) would
+    // drop that whole category from the Manager's copy without any error.
+    const missing = ASSET_DIRECTORIES.filter(dir => !fs.existsSync(ahLibPath(dir)));
+    expect(missing, 'asset directories absent from the shipped ah-lib').toEqual([]);
+  });
+
+  it('checks out the built-in Extensions', () => {
+    // The built-in Extensions live under `ah-lib/extensions/<name>`
+    // (`ah-lib://extensions/<name>`); the Manager adapting a campaign needs
+    // them beside the skills and workflows they extend.
+    const shipped = fs
+      .readdirSync(ahLibPath('extensions'), { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name);
+    expect(shipped.length).toBeGreaterThan(0);
+    const ws = prepareAuthoringWorkspace(tmp);
+    for (const name of shipped) {
+      expect(fs.existsSync(path.join(ws.root, 'extensions', name)), name).toBe(true);
+    }
+    expect(fs.existsSync(path.join(ws.root, 'extras'))).toBe(false);
   });
 
   it('checks out workflows when the loop runs with the campaign workspace as its cwd', () => {
@@ -513,6 +538,10 @@ describe('the authored program is a run artifact, not a repository file', () => 
     expect(credentialObjection("headers['x'] = 'ahk_9931aa77c1';", env)).toMatch(
       /embeds the literal value of AH_API_KEY/,
     );
+    // An explicit bearer token is handed down as `AH_BEARER` (its scheme).
+    expect(
+      credentialObjection("const t = 'eyJhbGciOi.bearer';", { AH_BEARER: 'eyJhbGciOi.bearer' }),
+    ).toMatch(/embeds the literal value of AH_BEARER/);
     // A short value is a fixture, not a secret; matching it would reject any
     // program containing that substring anywhere.
     expect(credentialObjection('const mode = "abc";', { AH_SDK_TOKEN: 'abc' })).toBeNull();

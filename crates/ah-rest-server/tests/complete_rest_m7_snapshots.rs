@@ -59,13 +59,24 @@ impl Drop for TestLog {
 
 struct RunningServer {
     base_url: String,
+    shutdown: tokio::sync::oneshot::Sender<()>,
     handle: JoinHandle<()>,
 }
 
 impl RunningServer {
+    /// Stop the server the way a process exit would: through the production
+    /// graceful-shutdown path, waiting until it has torn down.
+    ///
+    /// Aborting the serve task is not enough for a restart in the same
+    /// process. The connection tasks `axum::serve` spawned outlive it and keep
+    /// the application state, and with it the snapshot service's persistent
+    /// AgentHarborFS store, which holds its `store.lock` for as long as it is
+    /// open (`AgentHarborFS-Persistence.md`). The restarted server then cannot
+    /// open the store ("is owned by another process") and every snapshot call
+    /// answers 500.
     async fn stop(self) {
-        self.handle.abort();
-        let _ = self.handle.await;
+        let _ = self.shutdown.send(());
+        self.handle.await.expect("server task should finish cleanly");
     }
 }
 
@@ -78,12 +89,22 @@ async fn start_server(state: AppState) -> anyhow::Result<RunningServer> {
     let bound = server.bind().await?;
     let addr = bound.local_addr();
     let base_url = format!("http://{addr}");
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
-        bound.serve().await.expect("server should run");
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .expect("server should run");
     });
     wait_for_health(&base_url).await;
 
-    Ok(RunningServer { base_url, handle })
+    Ok(RunningServer {
+        base_url,
+        shutdown,
+        handle,
+    })
 }
 
 async fn wait_for_health(base_url: &str) {

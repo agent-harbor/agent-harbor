@@ -6,16 +6,21 @@
 //! This crate provides persistent storage for tasks, sessions, agent recordings,
 //! and other local state using SQLite as the backing database.
 
+pub mod account_limit_changes;
+pub mod account_limits;
 pub mod active_team;
 pub mod admission;
+pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod chat_history;
+pub mod chat_history_keys;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
 pub mod config_files;
 pub mod config_fragments;
 pub mod connection;
+pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
@@ -35,8 +40,10 @@ pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
 pub mod inbound_email_nonces;
+pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
+pub mod llm_proxy;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -50,6 +57,7 @@ pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
+pub mod secret_file;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
@@ -60,6 +68,7 @@ pub mod session_suggestions;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod sqlcipher;
 pub mod starting_point_selection;
 pub mod task_operations;
 pub mod task_wait_events;
@@ -146,11 +155,40 @@ pub use enrollment::{
 /// Replay / retry state of the provider-neutral inbound message API.
 pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
 
+/// The owners of the login mailboxes (the production login-mailbox entry
+/// point, Inbound Email M3B): the tenant-scoped owner rows whose mailbox ids
+/// key the tenant-less login tables.
+pub use inbound_login_mailbox_owners::{
+    CHANNEL_STATE_ACTIVE, CHANNEL_STATE_PENDING_VERIFICATION, ClosePendingOutcome,
+    InboundLoginMailboxOwners, LOGIN_MAILBOX_OWNERS_TABLE, LoginArrivalRow, LoginMailboxChange,
+    LoginMailboxCreateOutcome, LoginMailboxOwnerRow, NewLoginMailbox, NewPendingLogin,
+    RotatedAddress,
+};
 /// Shared login-mailbox state of the inbound email bridge: the login address
 /// registry, pending logins and the sealed login mail held for them.
 pub use inbound_login_mailboxes::{
-    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LoginAddressRow,
-    LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome, login_token_sha256,
+    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LOGIN_ARRIVAL_RETENTION_MS,
+    LoginAddressRow, LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome,
+    login_token_sha256,
+};
+
+/// Change notification for the account limits tables (in-process broadcast plus
+/// a watcher for other processes' writes), for the dashboard's SSE stream.
+pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeOrigin};
+/// The account limits dashboard store: usage-limit windows, their history,
+/// credential facts and collector bookkeeping
+/// (specs/Account-Limits-Dashboard.md).
+pub use account_limits::{
+    AccountLimitStore, CollectorStateRow, DeviceIngestProgress, ImportReport, LatestChange,
+    LatestWindowRow, LimitObservationRow, RecordOutcome, WindowKey,
+};
+
+/// The remote LLM proxy's tokens, device revocations and fingerprint report
+/// (specs/Remote-LLM-Proxy.md).
+pub use llm_proxy::{
+    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LlmProxyStore, NewProxyToken,
+    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
+    SERVICE_TOKEN_SCOPES,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -203,6 +241,7 @@ pub use resource_intents::{
     hosted_org_resource_ledger_clear_policy_using,
 };
 
+pub use binding_budgets::{BUDGET_UNITS, BindingBudgets, StoredBindingBudget};
 /// Where a persistent branch's working copy lives: the durable locator
 /// `ah branch exec` / `ah branch enter` resolve a branch id or `--name`
 /// against. It is a locator only — cleanup authority stays in
@@ -220,6 +259,9 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 /// fragments plus their pins) for injection into `config_core`.
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
+};
+pub use conversation_dispatches::{
+    APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
@@ -658,6 +700,21 @@ pub use chat_history::{
     compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
     decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
     load_or_provision_keychain_master_key,
+};
+/// Structured history filters and value facets (`GET /api/v1/chat-history/sessions`
+/// and `/facets`, §7.1 of `specs/Encrypted-Chat-History-Database.md`).
+pub use chat_history::{
+    ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
+    ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
+    ChatStructuredSearchHit, EncryptedSessionRow,
+};
+
+/// Where the chat history master key lives and how it is loaded (OS store
+/// first, no fallback key; `specs/Encrypted-Chat-History-Database.md`
+/// § "Key storage").
+pub use chat_history_keys::{
+    ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
+    KeyStoreSource, KeystoreInteraction, UnavailableKeySource,
 };
 
 #[cfg(test)]

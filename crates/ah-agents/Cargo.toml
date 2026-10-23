@@ -43,9 +43,15 @@ windsurf = []
 rust-proxy-tests = []
 
 [dependencies]
+# Decrypts the AntiGravity IDE's sealed trajectories
+# (`agy_session::trajectory`, `conversations/<id>.pb`).
+aes-gcm = "0.10.3"
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-extensions = { workspace = true }
+# SDS2: third-party agent session stores (OpenCode, Goose, Cursor, agy) are
+# foreign files, opened with the untrusted-database hardening.
+ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 # EP16: a compaction record's context tokens are the prompt tokens of the
 # typed usage EP14's normaliser fills.
@@ -55,6 +61,15 @@ ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
+# `claude_code::session_verify` answers the resumed `claude`'s model requests
+# on a loopback port (already in the dependency graph through other crates).
+axum = { version = "0.7", default-features = false, features = [
+  "tokio",
+  "http1",
+] }
+# Decodes go-keyring's `go-keyring-base64:` / `go-keyring-encoded:` (hex)
+# Keychain value encodings (`os_keyring::decode_go_keyring_value`).
+base64 = { workspace = true }
 chrono = "0.4"
 dirs = "5.0"
 # `dunce::canonicalize` keeps a canonicalized Windows path in the ordinary
@@ -66,6 +81,10 @@ dunce = "1.0"
 flate2 = "1.0"
 fs2 = { workspace = true }
 futures = { workspace = true }
+hex = { workspace = true }
+# The Cursor CLI names a workspace's chats directory after the MD5 of its
+# path; `cursor_session::paths` verifies a recorded working directory by it.
+md-5 = "0.10"
 # Decodes the AntiGravity conversation database's protobuf metadata
 # (`agy_session::metadata`).
 prost = "0.14"
@@ -98,6 +117,9 @@ url = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
 which = "6.0"
+# Zed stores its agent threads zstd-compressed (`zed_session`,
+# `threads/threads.db` rows with `data_type = 'zstd'`).
+zstd = { workspace = true }
 
 # Additional dependencies for agent management
 [dependencies.agent-client-protocol]
@@ -106,6 +128,9 @@ optional = true
 
 [dependencies.ah-acp-bridge]
 path = "../ah-acp-bridge"
+
+[dependencies.ah-background-proc]
+path = "../ah-background-proc"
 
 [dependencies.ah-cmdtrace-allowlist]
 path = "../ah-cmdtrace-allowlist"
@@ -119,8 +144,36 @@ path = "../ah-command-trace-server"
 [dependencies.ah-config-types]
 path = "../ah-config-types"
 
+[dependencies.ah-core]
+path = "../ah-core"
+
+# M10: the live Anti-Halting Monitor in `command_trace_bridge` shares one
+# `HangDiagnosticEngine` across a session's commands, checks their processes
+# with the engine's inspector, and runs M7's class-1 producer
+# (`AntiHaltingChannel`) for the session.
+[dependencies.ah-hang-diag]
+workspace = true
+
+[dependencies.ah-ipc]
+workspace = true
+
+[dependencies.ah-logging]
+path = "../ah-logging"
+
+[dependencies.ah-notification-routing]
+workspace = true
+
 [dev-dependencies]
+# M10 bridge tests: the prevented-halts derivation the resume-confirmed event
+# feeds, the daemon database `ah agent monitor` reads (and its `sessions`
+# row), and the built `ah` binary.
+ah-analytics = { workspace = true }
+ah-local-db = { workspace = true }
 ah-repo = { workspace = true }
+ah-test-paths = { workspace = true }
+# The real shells the live-monitor tests run are torn down with everything
+# they start on drop and on the test runner's termination signals.
+ah-test-process-tree = { workspace = true }
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = [
@@ -128,18 +181,25 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
 ] }
 serial_test = "3"
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+  "chrono",
+] }
 tempfile = "3.8"
+# `test-util` pauses tokio's clock: the recorder's drain-at-stop test lets the
+# drain deadline pass while the causal gate's wall-clock hold has not.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 tracing-subscriber = { workspace = true }
 
-[dependencies.ah-core]
-path = "../ah-core"
-
-[dependencies.ah-ipc]
+# The command supervisor's re-exec marker: the live monitor tells the
+# recorded command (the agent) from the commands it runs.
+[dependencies.ah-proc-contain]
 workspace = true
 
-[dependencies.ah-logging]
-path = "../ah-logging"
+[dependencies.ah-proc-inspect]
+workspace = true
 
 [dependencies.ah-recorder]
 path = "../ah-recorder"
@@ -152,7 +212,13 @@ path = "../ah-running-agent"
 [dependencies.ah-static-inject]
 path = "../ah-static-inject"
 
+# Whether the recorded command's image can run with the command-trace shim
+# inserted (macOS dyld), before the recorder injects it.
+[dependencies.exec-image-compat]
+workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
+# `os_keyring`'s Secret Service backend (agy's go-keyring login).
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
 
 # Linux-specific test dependencies for sandbox integration tests
@@ -164,6 +230,8 @@ sandbox-devices = { workspace = true }
 security-framework = "2.9"
 
 [target.'cfg(unix)'.dependencies]
+# The `auto_background` takeover transport (`command_trace_bridge::relay_takeover`).
+ah-command-relay = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -175,4 +243,8 @@ windows = { version = "0.52", features = [
   # `src/session_watchers/recorder_ingest.rs`.
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
+  # The live Anti-Halting Monitor observes a command's exit (and exit code)
+  # through a process handle where the Windows shim reports no end
+  # (`OpenProcess`, `GetExitCodeProcess`).
+  "Win32_System_Threading",
 ] }

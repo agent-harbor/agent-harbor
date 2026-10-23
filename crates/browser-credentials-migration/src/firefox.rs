@@ -15,9 +15,12 @@
 
 use super::{
     BrowserFamily, BrowserInstallation, BrowserProfileInfo, Cookie, CookieError, CookieExpiry,
-    CookieReader, CookieValue, SameSite,
+    CookieMetadata, CookieReader, CookieValue, MetadataError, SameSite,
+    locations::{BaseDir, BrowserLocations},
+    read_metadata_text,
 };
-use rusqlite::{Connection, OpenFlags};
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -47,17 +50,32 @@ impl FirefoxCookieStore {
         self.profile_dir.join("cookies.sqlite")
     }
 
-    /// Open the database in read-only mode.
+    /// Open the database read-only, with the untrusted-database hardening
+    /// (`ah-foreign-sqlite`): Firefox writes this file, not Agent Harbor.
     fn open_readonly(&self) -> Result<Connection, CookieError> {
         let db_path = self.cookie_db_path();
         if !db_path.exists() {
             return Err(CookieError::DatabaseNotFound(db_path));
         }
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        Ok(conn)
+        Ok(open_foreign_sqlite(&db_path, ForeignOpenOptions::new())?)
+    }
+
+    /// Read the host, name and expiry of every cookie, and nothing else.
+    ///
+    /// This is the read `ah credentials scan --browsers` uses; the query
+    /// never selects `value`. Schema:
+    /// <https://searchfox.org/mozilla-central/source/netwerk/cookie/CookiePersistentStorage.cpp>.
+    /// `expiry` is documented as Unix seconds. So that a store written in
+    /// milliseconds (as some Firefox builds may write it) is not read as an
+    /// expiry thousands of years away, a value too large to be a plausible
+    /// second count (beyond the year 5000) is read as milliseconds.
+    pub fn read_cookie_metadata(&self) -> Result<Vec<CookieMetadata>, CookieError> {
+        crate::read_cookie_metadata_rows(
+            &self.cookie_db_path(),
+            &["moz_cookies"],
+            "SELECT host, name, expiry FROM moz_cookies",
+            firefox_expiry,
+        )
     }
 
     /// Expand domain filters to match Firefox's `host` column conventions.
@@ -160,21 +178,153 @@ impl CookieReader for FirefoxCookieStore {
     }
 }
 
+/// Map a `moz_cookies.expiry` value to a [`CookieExpiry`].
+///
+/// 0 (or a negative value) has no expiry. Values above
+/// [`FIREFOX_EXPIRY_MILLIS_THRESHOLD`] are milliseconds.
+fn firefox_expiry(raw: i64) -> CookieExpiry {
+    if raw <= 0 {
+        CookieExpiry::Session
+    } else if raw > FIREFOX_EXPIRY_MILLIS_THRESHOLD {
+        CookieExpiry::AtUnixSeconds(raw / 1000)
+    } else {
+        CookieExpiry::AtUnixSeconds(raw)
+    }
+}
+
+/// 100 billion seconds is past the year 5000, but as milliseconds it is
+/// 1973; any real expiry above it is therefore in milliseconds.
+const FIREFOX_EXPIRY_MILLIS_THRESHOLD: i64 = 100_000_000_000;
+
+// ---------------------------------------------------------------------------
+// Signed-in Firefox Account (`prefs.js`)
+// ---------------------------------------------------------------------------
+
+/// The preference holding the signed-in Firefox Account's email.
+const SYNC_USERNAME_PREF: &str = "services.sync.username";
+
+/// Read the signed-in Firefox Account email from `<profile_dir>/prefs.js`.
+///
+/// `prefs.js` is a list of `user_pref("<name>", <value>);` lines
+/// (<https://kb.mozillazine.org/Prefs.js_file>); the account email is the
+/// string preference `services.sync.username`. `Ok(None)` means the profile
+/// is not signed in. This deliberately avoids `signedInUser.json`, which
+/// also holds the account's session tokens.
+pub fn read_sync_username(profile_dir: &Path) -> Result<Option<String>, MetadataError> {
+    let prefs = read_metadata_text(&profile_dir.join("prefs.js"))?;
+    Ok(prefs.lines().find_map(parse_sync_username_line))
+}
+
+/// Extract the string value from a `user_pref("services.sync.username", "…");`
+/// line, or `None` for any other line or a non-string value.
+fn parse_sync_username_line(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("user_pref(")?.trim_start();
+    let rest = rest.strip_prefix('"')?.strip_prefix(SYNC_USERNAME_PREF)?.strip_prefix('"')?;
+    let rest = rest.trim_start().strip_prefix(',')?.trim_start().strip_prefix('"')?;
+    // Emails contain neither quotes nor backslashes; refuse an escaped value
+    // rather than half-decode it.
+    let end = rest.find('"')?;
+    let value = &rest[..end];
+    (!value.is_empty() && !value.contains('\\')).then(|| value.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Browser discovery
 // ---------------------------------------------------------------------------
 
-/// Discover Firefox installations on the system.
+/// A Firefox-family browser and the profile roots (the directories holding
+/// `profiles.ini`) it may use. Each existing root is reported as its own
+/// installation.
+struct KnownFirefoxBrowser {
+    id: &'static str,
+    name: &'static str,
+    dirs: &'static [(BaseDir, &'static str)],
+}
+
+/// Well-known Firefox-family profile roots, per OS.
+///
+/// The table is the one in `specs/Credential-Minting-and-Sync.md`
+/// § "Browser Scan"; keep the two in step.
+#[cfg(target_os = "linux")]
+const KNOWN_BROWSERS: &[KnownFirefoxBrowser] = &[
+    KnownFirefoxBrowser {
+        id: "firefox",
+        name: "Firefox",
+        dirs: &[
+            (BaseDir::Home, ".mozilla/firefox"),
+            (BaseDir::Home, "snap/firefox/common/.mozilla/firefox"),
+            (
+                BaseDir::Home,
+                ".var/app/org.mozilla.firefox/.mozilla/firefox",
+            ),
+        ],
+    },
+    KnownFirefoxBrowser {
+        id: "librewolf",
+        name: "LibreWolf",
+        dirs: &[(BaseDir::Home, ".librewolf")],
+    },
+];
+
+#[cfg(target_os = "macos")]
+const KNOWN_BROWSERS: &[KnownFirefoxBrowser] = &[
+    KnownFirefoxBrowser {
+        id: "firefox",
+        name: "Firefox",
+        dirs: &[(BaseDir::AppSupport, "Firefox")],
+    },
+    KnownFirefoxBrowser {
+        id: "librewolf",
+        name: "LibreWolf",
+        dirs: &[(BaseDir::AppSupport, "librewolf")],
+    },
+];
+
+#[cfg(target_os = "windows")]
+const KNOWN_BROWSERS: &[KnownFirefoxBrowser] = &[
+    KnownFirefoxBrowser {
+        id: "firefox",
+        name: "Firefox",
+        dirs: &[(BaseDir::RoamingAppData, "Mozilla\\Firefox")],
+    },
+    KnownFirefoxBrowser {
+        id: "librewolf",
+        name: "LibreWolf",
+        dirs: &[(BaseDir::RoamingAppData, "librewolf")],
+    },
+];
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const KNOWN_BROWSERS: &[KnownFirefoxBrowser] = &[];
+
+/// Discover Firefox installations under the process environment's home
+/// directory.
 pub fn discover_installations() -> Vec<BrowserInstallation> {
+    match BrowserLocations::from_process_env() {
+        Some(locations) => discover_installations_in(&locations),
+        None => Vec::new(),
+    }
+}
+
+/// Discover Firefox-family installations under `locations`.
+///
+/// Only roots that exist and list at least one profile with a
+/// `cookies.sqlite` are reported.
+pub fn discover_installations_in(locations: &BrowserLocations) -> Vec<BrowserInstallation> {
     let mut results = Vec::new();
 
-    if let Some(firefox_dir) = resolve_firefox_data_dir() {
-        if firefox_dir.is_dir() {
+    for browser in KNOWN_BROWSERS {
+        for (base, rel_path) in browser.dirs {
+            let firefox_dir = locations.resolve(*base, rel_path);
+            if !firefox_dir.is_dir() {
+                continue;
+            }
             let profiles = discover_firefox_profiles(&firefox_dir);
             if !profiles.is_empty() {
                 results.push(BrowserInstallation {
+                    id: browser.id.to_string(),
                     family: BrowserFamily::Firefox,
-                    name: "Firefox".to_string(),
+                    name: browser.name.to_string(),
                     data_dir: firefox_dir,
                     profiles,
                 });
@@ -185,94 +335,96 @@ pub fn discover_installations() -> Vec<BrowserInstallation> {
     results
 }
 
-/// Resolve the Firefox data directory for the current platform.
-fn resolve_firefox_data_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join(".mozilla/firefox"))
-    }
+/// One `[section]` of an INI file with its `key=value` entries in order.
+struct IniSection {
+    name: String,
+    entries: Vec<(String, String)>,
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME")?;
-        Some(PathBuf::from(home).join("Library/Application Support/Firefox"))
+impl IniSection {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        let appdata = std::env::var_os("APPDATA")?;
-        Some(PathBuf::from(appdata).join("Mozilla\\Firefox"))
+/// Split `profiles.ini` into sections. Lines outside any section, comments
+/// (`;` / `#`) and lines without `=` are ignored.
+fn parse_ini_sections(content: &str) -> Vec<IniSection> {
+    let mut sections: Vec<IniSection> = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            sections.push(IniSection {
+                name: name.trim().to_string(),
+                entries: Vec::new(),
+            });
+            continue;
+        }
+        if let (Some(section), Some((key, value))) = (sections.last_mut(), line.split_once('=')) {
+            section.entries.push((key.trim().to_string(), value.trim().to_string()));
+        }
     }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        None
-    }
+    sections
 }
 
 /// Discover profiles by parsing Firefox's `profiles.ini`.
 ///
-/// The file format is a simple INI with sections like:
+/// The file format (<https://kb.mozillazine.org/Profiles.ini_file>) is an INI
+/// with one section per profile, plus — since Firefox 67 — one
+/// `[Install<hash>]` section per installation naming that installation's
+/// default profile:
 /// ```text
 /// [Profile0]
 /// Name=default-release
 /// IsRelative=1
 /// Path=a1b2c3d4.default-release
 /// Default=1
+///
+/// [Install4F96D1932A9F858E]
+/// Default=a1b2c3d4.default-release
+/// Locked=1
 /// ```
+/// When any `[Install…]` section names a default, those are the default
+/// profiles; otherwise the legacy `Default=1` marks it. Profiles whose
+/// directory resolves outside the root, or that have no `cookies.sqlite`, are
+/// skipped.
 fn discover_firefox_profiles(firefox_dir: &Path) -> Vec<BrowserProfileInfo> {
     let ini_path = firefox_dir.join("profiles.ini");
-    let content = match std::fs::read_to_string(&ini_path) {
+    let content = match read_metadata_text(&ini_path) {
         Ok(c) => c,
         Err(e) => {
-            debug!("Could not read {}: {e}", ini_path.display());
+            debug!("Could not read profiles.ini: {e}");
             return Vec::new();
         }
     };
 
+    let sections = parse_ini_sections(&content);
+    let install_defaults: Vec<&str> = sections
+        .iter()
+        .filter(|section| section.name.starts_with("Install"))
+        .filter_map(|section| section.get("Default"))
+        .collect();
+
     let mut profiles = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut current_path: Option<String> = None;
-    let mut is_relative: Option<bool> = None;
-
-    for line in content.lines() {
-        let line = line.trim();
-
-        if line.starts_with('[') {
-            // Flush previous section
-            if let (Some(name), Some(rel_path)) = (current_name.take(), current_path.take()) {
-                if let Some(profile_path) =
-                    resolve_firefox_profile_path(firefox_dir, &rel_path, is_relative)
-                {
-                    profiles.push(BrowserProfileInfo {
-                        name,
-                        path: profile_path,
-                    });
-                }
-            }
-            is_relative = None;
+    for section in sections.iter().filter(|section| section.name.starts_with("Profile")) {
+        let (Some(name), Some(rel_path)) = (section.get("Name"), section.get("Path")) else {
             continue;
-        }
-
-        if let Some((key, value)) = line.split_once('=') {
-            match key.trim() {
-                "Name" => current_name = Some(value.trim().to_string()),
-                "Path" => current_path = Some(value.trim().to_string()),
-                "IsRelative" => is_relative = Some(value.trim() == "1"),
-                _ => {}
-            }
-        }
-    }
-
-    // Flush last section
-    if let (Some(name), Some(rel_path)) = (current_name, current_path) {
-        if let Some(profile_path) =
-            resolve_firefox_profile_path(firefox_dir, &rel_path, is_relative)
+        };
+        let is_relative = section.get("IsRelative").map(|value| value == "1");
+        let is_default = if install_defaults.is_empty() {
+            section.get("Default") == Some("1")
+        } else {
+            install_defaults.contains(&rel_path)
+        };
+        if let Some(profile_path) = resolve_firefox_profile_path(firefox_dir, rel_path, is_relative)
         {
             profiles.push(BrowserProfileInfo {
-                name,
+                name: name.to_string(),
                 path: profile_path,
+                is_default,
             });
         }
     }
@@ -373,6 +525,29 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// SDS2: the store goes through the hardened foreign open, whose
+    /// `quick_check` refuses a file that is not a database before any query.
+    #[test]
+    fn test_read_firefox_cookies_refuses_non_database_store() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("cookies.sqlite"),
+            b"invented non-database bytes ".repeat(300),
+        )
+        .unwrap();
+        let store = FirefoxCookieStore::new(dir.path());
+        let error = store.read_cookies(&[".example.test"]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CookieError::ForeignDatabase(
+                    ah_foreign_sqlite::ForeignSqliteError::IntegrityCheckFailed { .. }
+                )
+            ),
+            "{error}"
+        );
     }
 
     #[test]

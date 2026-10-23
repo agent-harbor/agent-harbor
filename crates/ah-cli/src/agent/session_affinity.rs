@@ -37,7 +37,10 @@ use std::path::{Path, PathBuf};
 
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::routing::ConfiguredAccount;
-use ah_credentials::{Account, AccountStatus, AgentSoftware, CredentialsConfig, LiveSessionCounts};
+use ah_credentials::{
+    Account, AccountStatus, AgentSoftware, CredentialsConfig, LimitSnapshotSource,
+    LiveSessionCounts, StoreLimitSnapshots,
+};
 use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
 use ah_local_db::{
     Database, LIVE_ACCOUNT_SESSION_STATUSES, ResumeAccountCandidate, ResumedAccountBinding,
@@ -143,6 +146,25 @@ impl LaunchAccountAffinity {
         counts
     }
 
+    /// The accounts' usage windows: the latest rows of the account limits
+    /// store in the daemon database (`specs/Account-Limits-Dashboard.md`,
+    /// milestone AL9), which launch-time selection scores. Empty without a
+    /// database, or when the read fails (logged): selection then works as it
+    /// does with no telemetry, never fails the launch.
+    pub async fn limit_snapshots(&self) -> StoreLimitSnapshots {
+        let Some(db) = self.db.as_ref() else {
+            return StoreLimitSnapshots::default();
+        };
+        let store = ah_local_db::AccountLimitStore::new(db.pool());
+        match StoreLimitSnapshots::load(&store, ah_local_db::DEFAULT_TENANT_ID).await {
+            Ok(snapshots) => snapshots,
+            Err(error) => {
+                warn!("Could not read the account limits store for account selection: {error}");
+                StoreLimitSnapshots::default()
+            }
+        }
+    }
+
     /// Re-bind a continuation's persisted account (see the module docs).
     /// `None` when the session has no persisted binding (a first launch).
     pub async fn rebind_continuation(
@@ -151,6 +173,7 @@ impl LaunchAccountAffinity {
         credentials_config: &CredentialsConfig,
         agent: &AgentSoftware,
         live: &LiveSessionCounts,
+        limits: &dyn LimitSnapshotSource,
     ) -> Result<Option<ResumedAccountBinding>> {
         if record.associated_account.is_none() {
             return Ok(None);
@@ -187,6 +210,7 @@ impl LaunchAccountAffinity {
                     &accounts,
                     &names,
                     live,
+                    limits,
                     &rotation,
                     agent,
                     chrono::Utc::now(),
@@ -242,6 +266,21 @@ impl LaunchAccountAffinity {
             .await
             .context("recording the session's account binding")?;
         Ok(())
+    }
+
+    /// Record the remote LLM proxy host's account `account` of `agent` as
+    /// the session's associated account when the session has none yet
+    /// (`RAR-AREQ6`; `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// § Affinity). A later proxy-side switch is not mirrored here; the
+    /// proxy's own affinity record follows it.
+    pub async fn record_remote_launch(
+        &self,
+        record: &SessionRecord,
+        account: &str,
+        agent: AgentSoftware,
+    ) -> Result<()> {
+        let account = Account::new(account.to_string(), agent);
+        self.record_launch(record, &account, None).await
     }
 
     /// Complete `Resuming` → `Live` for a continuation this launch resumed.

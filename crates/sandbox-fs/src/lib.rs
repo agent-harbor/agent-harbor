@@ -54,6 +54,21 @@ pub struct FilesystemConfig {
     /// posture; see [`policy::WritePlan::ipc_endpoint_dirs`].
     #[serde(default)]
     pub ipc_endpoint_dirs: Vec<String>,
+    /// Read-only bind mounts (source -> target), in the style of
+    /// `bwrap --ro-bind`. Unlike [`Self::bind_mounts`] these are never a
+    /// writable area: each is attached from a clone that is already read-only
+    /// and is re-sealed after the writable areas are re-opened, so it stays
+    /// read-only even when its target lies inside the workspace.
+    ///
+    /// The target must already exist and be its own canonical path (no
+    /// symbolic link in any component): the sandbox never creates a
+    /// mountpoint on the host filesystem for it, and never lets `mount(2)`
+    /// follow a link to a different file than the one named. Any failure
+    /// aborts the launch. The safety-prompt test harness uses this to make an
+    /// absolute `/usr/bin/rm` resolve to a recording stub inside the sandbox
+    /// (`specs/Agent-Safety-Prompts.md` § Testing, layer 4).
+    #[serde(default)]
+    pub readonly_bind_mounts: Vec<(String, String)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -83,6 +98,7 @@ impl Default for FilesystemConfig {
             session_state_dir: None,
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
+            readonly_bind_mounts: Vec::new(),
         }
     }
 }

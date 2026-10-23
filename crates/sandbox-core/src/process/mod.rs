@@ -56,7 +56,7 @@ use crate::namespaces::NamespaceConfig;
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
 /// Termination signals sent to a launcher reach the command it waits for.
-mod forward_signals;
+use ah_proc_contain::forward_signals;
 mod fs_policy;
 /// Hosts-only name resolution for offline sandboxes: a synthesized
 /// `/etc/hosts` is the only name source the guest has.
@@ -1463,7 +1463,7 @@ impl ProcessManager {
         };
         let launched = self.launch(&ChildStdio::default())?;
         if let Some(forwarding) = &forwarding {
-            forwarding.target(launched.child);
+            forwarding.target(launched.child.as_raw());
         }
         started(launched.child.as_raw() as u32);
         let status = self.reap(launched);
@@ -1548,6 +1548,25 @@ impl ProcessManager {
 
         if self.launch_options.deny_risky_syscalls {
             prepared.syscall_filter = Some(Self::compile_syscall_filter()?);
+        }
+
+        // A read-only bind is asked for to replace what the workload sees at a
+        // path (a recording stub over `/usr/bin/rm`, see
+        // specs/Agent-Safety-Prompts.md § Testing, layer 4). Without a mount
+        // namespace there is nowhere to attach it, and the workload would
+        // reach the real file instead: refuse the launch rather than run it
+        // with the protection silently absent.
+        if self
+            .filesystem_config
+            .as_ref()
+            .is_some_and(|fs| !fs.readonly_bind_mounts.is_empty())
+            && !self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
+        {
+            return Err(Error::Config(
+                "read-only bind mounts need a mount namespace to attach to; without one the \
+                 workload would see the original files"
+                    .to_string(),
+            ));
         }
 
         // A pinned bind replaces how one configured bind of a directory onto
@@ -2422,6 +2441,10 @@ impl ProcessManager {
         // sandbox from accessing secrets that might exist on the host.
         self.hide_sensitive_paths(child_env.get("HOME").map(std::ffi::OsStr::to_os_string))?;
 
+        // Hide Agent Harbor's own state: databases, key files, recordings and
+        // the vault (`Sensitive-Data-Sources.md` § "Session availability").
+        self.hide_agent_harbor_state(child_env, &mounted_overlays)?;
+
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
         // false, /dev/fuse is also hidden.
@@ -2819,6 +2842,56 @@ impl ProcessManager {
             debug!("Protected {} sensitive directories", protected_count);
         }
 
+        Ok(())
+    }
+
+    /// Hide Agent Harbor's sensitive state
+    /// ([`ah_domain_types::agent_harbor_state`]): the daemon and CLI
+    /// databases, the key files, `recordings/` and the credential vault.
+    ///
+    /// The set is resolved from the environment captured before forking (the
+    /// sandbox launcher's `HOME`, XDG directories and `AH_*` overrides), plus
+    /// the per-worktree state directories that exist. Directories are covered
+    /// by an empty tmpfs and files by `/dev/null`, carrying this sandbox's own
+    /// mounts across: the session's read-write
+    /// `recordings/<session>/artifacts` directory stays reachable while every
+    /// other recording is hidden. Unlike the `~/.ssh`-style list above, a
+    /// failure here aborts the launch: running a session that can read the
+    /// history key is not an acceptable degradation.
+    fn hide_agent_harbor_state(
+        &self,
+        child_env: &ChildEnv,
+        mounted_overlays: &[std::path::PathBuf],
+    ) -> Result<()> {
+        use ah_domain_types::agent_harbor_state::{
+            StatePlatform, agent_harbor_sensitive_paths_on_host,
+        };
+        let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
+        let paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        let mut carry = self.sandbox_mount_targets();
+        carry.extend(mounted_overlays.iter().cloned());
+        let mut hidden = 0usize;
+        for path in &paths {
+            if !path.exists() {
+                // Nothing to cover yet. A mount can only cover an existing
+                // path; the roots themselves are never hidden (they hold the
+                // daemon socket under `AH_HOME`; see
+                // `ah_domain_types::agent_harbor_state`).
+                continue;
+            }
+            self.hide_carrying(path, "0700", &carry).map_err(|e| {
+                Error::Execution(format!(
+                    "failed to hide Agent Harbor state {}: {e}",
+                    path.display()
+                ))
+            })?;
+            hidden += 1;
+        }
+        debug!(
+            hidden,
+            candidates = paths.len(),
+            "Agent Harbor state hidden"
+        );
         Ok(())
     }
 
@@ -3323,7 +3396,59 @@ impl ProcessManager {
             }
         }
 
+        self.setup_readonly_bind_mounts(fs_config)?;
+
         debug!("Filesystem bind mount setup complete");
+        Ok(())
+    }
+
+    /// Attach the configured read-only bind mounts
+    /// ([`sandbox_fs::FilesystemConfig::readonly_bind_mounts`]).
+    ///
+    /// Unlike the read-write binds above, every failure here aborts the
+    /// launch: a caller asks for a read-only bind to replace what the
+    /// workload sees at a path (a recording stub over `/usr/bin/rm`), and a
+    /// silently missing one would leave the real file in its place. The
+    /// target must already exist and be canonical, so nothing is created on
+    /// the host filesystem (this runs before the tree is sealed) and no
+    /// symbolic link redirects the mount onto another file.
+    fn setup_readonly_bind_mounts(&self, fs_config: &sandbox_fs::FilesystemConfig) -> Result<()> {
+        use std::path::Path;
+
+        for (source, target) in &fs_config.readonly_bind_mounts {
+            let source_path = Path::new(source);
+            let target_path = Path::new(target);
+            let fail = |why: String| {
+                Error::Execution(format!("read-only bind {source} -> {target}: {why}"))
+            };
+            if !sandbox_fs::policy::is_normalized_absolute(target_path)
+                || target_path == Path::new("/")
+            {
+                return Err(fail(
+                    "the target must be an absolute, normalized path other than /".to_string(),
+                ));
+            }
+            let source_meta = std::fs::metadata(source_path)
+                .map_err(|e| fail(format!("source not accessible: {e}")))?;
+            let target_meta = std::fs::metadata(target_path)
+                .map_err(|e| fail(format!("target not accessible: {e}")))?;
+            if source_meta.is_dir() != target_meta.is_dir() {
+                return Err(fail(
+                    "source and target must both be directories or both be files".to_string(),
+                ));
+            }
+            let canonical = std::fs::canonicalize(target_path)
+                .map_err(|e| fail(format!("cannot resolve the target: {e}")))?;
+            if canonical != target_path {
+                return Err(fail(format!(
+                    "the target is not canonical (it resolves to {})",
+                    canonical.display()
+                )));
+            }
+            sandbox_fs::mount_api::bind_readonly(source_path, target_path)
+                .map_err(|e| fail(e.to_string()))?;
+            info!("Created read-only bind mount: {} -> {}", source, target);
+        }
         Ok(())
     }
 
@@ -4033,6 +4158,7 @@ mod tests {
             session_state_dir: None,
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
+            readonly_bind_mounts: Vec::new(),
         };
         let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
         assert!(refused(with_ns().with_pinned_bind(&pinned)));
@@ -4050,6 +4176,36 @@ mod tests {
             with_ns()
                 .with_filesystem_config(fs(vec![(path_str.clone(), path_str)]))
                 .with_pinned_bind(&pinned)
+                .prepare_launch()
+                .is_ok()
+        );
+    }
+
+    /// A read-only bind is a guarantee about what the workload sees at a path
+    /// (specs/Agent-Safety-Prompts.md § Testing, layer 4). Without a mount
+    /// namespace it cannot be attached at all, so the launch is refused before
+    /// forking instead of running with the original file still in place.
+    #[test]
+    fn readonly_binds_need_a_mount_namespace() {
+        let fs = sandbox_fs::FilesystemConfig {
+            readonly_bind_mounts: vec![("/stub".to_string(), "/usr/bin/rm".to_string())],
+            ..sandbox_fs::FilesystemConfig::default()
+        };
+        let without_ns = ProcessManager::new().with_filesystem_config(fs.clone());
+        assert!(
+            matches!(without_ns.prepare_launch(), Err(Error::Config(m)) if m.contains("read-only bind mounts need a mount namespace")),
+            "a read-only bind without a mount namespace was accepted"
+        );
+        // The same configuration with a mount namespace passes validation
+        // (the bind itself is attached and checked later, in the child).
+        assert!(
+            ProcessManager::new()
+                .with_namespace_config(NamespaceConfig {
+                    user_ns: true,
+                    mount_ns: true,
+                    ..NamespaceConfig::default()
+                })
+                .with_filesystem_config(fs)
                 .prepare_launch()
                 .is_ok()
         );

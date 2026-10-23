@@ -358,10 +358,26 @@ pub(crate) async fn resolve_per_reviewer_accounts(
         }
     };
     let weights = ah_credentials::PolicyWeights::default();
+    // The accounts' usage windows (the daemon database's account limits
+    // store, AL9). Like the registry, best effort: without them the policy
+    // scores as it does with no telemetry.
+    let limits = match ah_local_db::Database::default_daemon_path() {
+        Ok(path) => ah_credentials::StoreLimitSnapshots::load_daemon_database(&path)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::debug!(
+                    error = %err,
+                    "account limits store unreadable; review fan-out scores without usage"
+                );
+                ah_credentials::StoreLimitSnapshots::default()
+            }),
+        Err(_) => ah_credentials::StoreLimitSnapshots::default(),
+    };
     let result = fan_out_accounts_via_policy(
         &common.agent,
         reviewers,
         &active_accounts,
+        &limits,
         &rotation,
         &weights,
         now,
@@ -403,22 +419,25 @@ pub(crate) fn effective_review_account_strategy(
 /// fan-out (so a reviewer is never assigned one), `preferred-accounts` rank
 /// first, and an account list the policy filters to nothing is the
 /// fail-closed [`ah_credentials::NoPermittedAccountError`].
+// Each argument is one independent input of the pure policy (the accounts,
+// their usage, the rotation, the weights, the clock and the repository
+// policy); bundling them would only move the list into a struct literal.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fan_out_accounts_via_policy(
     agent: &ah_credentials::AgentSoftware,
     reviewers: &[String],
     active_accounts: &[ah_credentials::Account],
+    limits: &dyn ah_credentials::LimitSnapshotSource,
     rotation: &ah_credentials::RotationState,
     weights: &ah_credentials::PolicyWeights,
     now: chrono::DateTime<chrono::Utc>,
     repo_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
 ) -> Result<Vec<Option<String>>, ah_credentials::NoPermittedAccountError> {
-    let candidates: Vec<ah_credentials::AccountCandidate> = active_accounts
-        .iter()
-        .map(|account| ah_credentials::AccountCandidate {
-            account: account.clone(),
-            concurrent_sessions: 0,
-        })
-        .collect();
+    let candidates = ah_credentials::candidates_with_live_counts(
+        active_accounts,
+        &ah_credentials::LiveSessionCounts::new(),
+        limits,
+    );
     let permitted = match repo_policy {
         Some(policy) => {
             ah_credentials::filter_candidates_by_repo_policy(&candidates, policy, agent)?.candidates
@@ -1142,14 +1161,9 @@ mod tests {
     fn review_changes_cli_accepts_grok_agent() {
         use clap::Parser;
 
-        let cli = crate::Cli::try_parse_from([
-            "ah",
-            "review",
-            "changes",
-            "--agent",
-            "grok",
-            "--security",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from(["ah", "review", "changes", "--agent", "grok", "--security"])
+        })
         .expect("ah review changes --agent grok should parse");
 
         let command = cli.command.expect("command");
@@ -1345,6 +1359,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &[],
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &rotation,
             &weights,
             fan_out_now(),
@@ -1360,6 +1375,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &one,
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &rotation,
             &weights,
             fan_out_now(),
@@ -1383,6 +1399,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &accounts,
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &rotation,
             &weights,
             fan_out_now(),
@@ -1415,6 +1432,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &accounts,
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &rotation,
             &weights,
             fan_out_now(),
@@ -1461,6 +1479,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &accounts,
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &ah_credentials::RotationState::new(),
             &ah_credentials::PolicyWeights::default(),
             fan_out_now(),
@@ -1480,6 +1499,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &accounts[..1],
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &ah_credentials::RotationState::new(),
             &ah_credentials::PolicyWeights::default(),
             fan_out_now(),

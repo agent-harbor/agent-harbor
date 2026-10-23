@@ -111,15 +111,16 @@ pub fn refuse_unavailable_execution(config: &ServerConfig) -> ServerResult<Sessi
 
 /// Refuse to touch this server's own filesystem on a tenant's behalf.
 ///
-/// The server-side AgentHarborFS routes (a session's filesystem snapshot,
-/// moment, checkpoint and seek, and `POST /api/v1/snapshots`) read or write
-/// the session's workspace path ON THIS SERVER. In a hosted deployment that
-/// path names a directory on the organization's executor, which the server
-/// never validates: reading it here snapshots whatever the hosted server holds
-/// at that path, and the snapshot's manifest and blobs hand it to the tenant.
-/// The routes refuse with `501` after authorizing the caller and before any
-/// filesystem access, until they act on the session's executor. See
-/// `issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org`.
+/// A hosted session's workspace path, and a hosted task's, name a directory on
+/// the organization's executor, which the server never validates: reading it
+/// here would hand whatever the hosted server holds at that path to the
+/// tenant. Every route that has an executor to ask serves the workspace from
+/// that executor instead ([`crate::hosted_workspace`], Batch E1). The routes
+/// left calling this have none: the git-worktree fallback of a session with no
+/// executor placement, and the `workspacePath` filters of the snapshot and
+/// branch listings, which would probe this server's own directories. They
+/// refuse with `501` after authorizing the caller and before any filesystem
+/// access (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem").
 pub fn refuse_server_filesystem(config: &ServerConfig, operation: &str) -> ServerResult<()> {
     if local_execution_allowed(config) {
         return Ok(());
@@ -227,6 +228,196 @@ fn placement_unavailable(tenant: &TenantContext, detail: String) -> ServerError 
     ServerError::ServiceUnavailable("Hosted executor placement is temporarily unavailable".into())
 }
 
+/// The executors of `tenant` connected right now (a live gateway lease bound to
+/// an active issued SVID) that serve `query.team` and that `query.owner_user`
+/// may use, in the gateway store's order (the order [`choose_executor`] has
+/// always taken its first candidate from). `query.required_executor` is NOT
+/// applied here.
+///
+/// Fleet Connect M1 §2.4.5: a self-enrolled executor is someone's personal
+/// machine, a candidate only for its owner or for a member of a team it was
+/// widened to — the same predicate the capability matcher applies, here for
+/// connected executors that may advertise no inventory at all.
+async fn connected_admitted_executors_on(
+    tx: &mut sqlx::AnyConnection,
+    tenant: &TenantContext,
+    query: &PlacementQuery<'_>,
+) -> ServerResult<Vec<String>> {
+    let org_id = tenant.org_id().as_ref();
+    let active = ExecutorGatewayStore::list_active_for_team_on(
+        &mut *tx,
+        DEFAULT_CELL_ID,
+        org_id,
+        query.team,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    let mut admitted_ids = Vec::with_capacity(active.len());
+    for gateway in active {
+        let admitted = ah_local_db::placement::owner_admits_executor_on(
+            &mut *tx,
+            org_id,
+            &gateway.executor_id,
+            query.owner_user,
+        )
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+        if admitted {
+            admitted_ids.push(gateway.executor_id);
+        }
+    }
+    Ok(admitted_ids)
+}
+
+/// Whether a single-user deployment places this task's session on one of its
+/// enrolled executors rather than running it itself
+/// (`specs/Self-Hosted-Fleet.md` §3.4).
+///
+/// A single-user server runs its own sessions ([`SessionExecution::Local`]).
+/// With BYO executors enabled (`platform.byo_executor_enabled`, the hub's
+/// fleet listener) a **native** task that names an executor
+/// (`agentHarbor.executorId`, what `ah agent start --executor` sends) or
+/// declares `requires` (`ah agent start --requires`) is instead placed through
+/// the very path a hosted deployment uses — [`choose_executor`],
+/// [`place_session`], [`spawn_jobs`] — so the two cannot disagree about which
+/// executors are connected, which ones a principal may use, or what they
+/// advertise. Everything else keeps running locally, exactly as before: a
+/// task with neither, a deployment without BYO executors, and an orchestrated
+/// (`agent-harbor` / `manager-harness`) task, whose `requires` bounds its
+/// sub-sessions' envelope rather than placing the task itself.
+pub fn single_user_places_on_enrolled_executor(
+    config: &ServerConfig,
+    native_engine: bool,
+    names_executor: bool,
+    requires: &[RequiredFeature],
+) -> bool {
+    config.deployment_mode == DeploymentMode::SingleUser
+        && config.platform.byo_executor_enabled
+        && native_engine
+        && (names_executor || !requires.is_empty())
+}
+
+/// The refusal a single-user caller reads when [`choose_executor`] could not
+/// place its work: what was asked, and every connected executor with the
+/// features it advertises (`specs/Self-Hosted-Fleet.md` §3.4).
+///
+/// Only for a single-user deployment, whose one principal owns every executor
+/// it lists (see [`ServerError::ExecutorPlacementRefused`]); a hosted refusal
+/// goes through [`PlacementRefusal::into_unavailable`] and names no executor.
+/// The connected set is read with the same filters the placement applied
+/// (team, owner), in a fresh signed transaction; when even that read fails,
+/// the refusal still says what was asked and that the list is unavailable.
+pub async fn single_user_refusal(
+    state: &AppState,
+    tenant: &TenantContext,
+    query: &PlacementQuery<'_>,
+    refusal: PlacementRefusal,
+) -> ServerError {
+    let connected = match connected_executor_summaries(state, tenant, query).await {
+        Ok(connected) => Some(connected),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not list connected executors for a placement refusal");
+            None
+        }
+    };
+    let listing = match connected.as_deref() {
+        Some([]) => "No executor is connected to this server; enroll one (`ah login` on the \
+                     machine, or `ah enroll install` with a token from `ah executors mint-token`)."
+            .to_string(),
+        Some(connected) => format!(
+            "Connected executors (with what each advertises in `connectedExecutors`): {}.",
+            connected
+                .iter()
+                .map(|summary| summary.split_once(' ').map_or(summary.as_str(), |(id, _)| id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "The connected executors could not be listed.".to_string(),
+    };
+    let (asked, unmet) = match &refusal {
+        PlacementRefusal::NoConnectedExecutor {
+            requested: Some(executor_id),
+        } => (
+            format!("executor '{executor_id}' is not connected to this server"),
+            Vec::new(),
+        ),
+        PlacementRefusal::NoConnectedExecutor { requested: None } => (
+            "no enrolled executor is connected to take this session".to_string(),
+            Vec::new(),
+        ),
+        PlacementRefusal::Unmet(unmet) => {
+            let unmet: Vec<String> = unmet
+                .iter()
+                .map(|reason| format!("{}: {}", reason.name.as_str(), reason.reason))
+                .collect();
+            let asked = match query.required_executor {
+                Some(executor_id) => format!(
+                    "executor '{executor_id}' does not satisfy the required features ({})",
+                    unmet.join("; ")
+                ),
+                None => format!(
+                    "no connected executor satisfies the required features ({})",
+                    unmet.join("; ")
+                ),
+            };
+            (asked, unmet)
+        }
+    };
+    ServerError::ExecutorPlacementRefused {
+        detail: format!("Cannot place this session: {asked}. {listing}"),
+        connected_executors: connected.unwrap_or_default(),
+        unmet,
+    }
+}
+
+/// `<executor id> [<feature>, …]` for every executor [`choose_executor`] could
+/// consider for `query`, sorted by id; an unavailable feature is marked
+/// `(unavailable)`, a degraded one `(degraded)`.
+async fn connected_executor_summaries(
+    state: &AppState,
+    tenant: &TenantContext,
+    query: &PlacementQuery<'_>,
+) -> ServerResult<Vec<String>> {
+    use ah_domain_types::executor_features::FeatureHealth;
+    let org_id = tenant.org_id().as_ref();
+    let mut tx = state
+        .db
+        .begin_tenant_tx(org_id)
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    let mut connected = connected_admitted_executors_on(&mut tx, tenant, query).await?;
+    connected.sort();
+    connected.dedup();
+    let mut summaries = Vec::with_capacity(connected.len());
+    for executor_id in connected {
+        let features =
+            ah_local_db::ExecutorFeaturesStore::list_for_executor_on(&mut tx, &executor_id)
+                .await
+                .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+        let mut names: Vec<String> = features
+            .iter()
+            .map(|feature| match feature.health {
+                FeatureHealth::Available => feature.name.as_str().to_string(),
+                FeatureHealth::Degraded { .. } => format!("{} (degraded)", feature.name.as_str()),
+                FeatureHealth::Unavailable { .. } => {
+                    format!("{} (unavailable)", feature.name.as_str())
+                }
+            })
+            .collect();
+        names.sort();
+        summaries.push(if names.is_empty() {
+            format!("{executor_id} [no advertised features]")
+        } else {
+            format!("{executor_id} [{}]", names.join(", "))
+        });
+    }
+    tx.commit()
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    Ok(summaries)
+}
+
 /// Choose the organization executor a session runs on.
 ///
 /// Everything is read in the organization's signed transaction: the gateway
@@ -244,40 +435,10 @@ pub async fn choose_executor(
         .begin_tenant_tx(org_id)
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-    let mut active: Vec<String> = ExecutorGatewayStore::list_active_for_team_on(
-        &mut tx,
-        DEFAULT_CELL_ID,
-        org_id,
-        query.team,
-        chrono::Utc::now().timestamp(),
-    )
-    .await
-    .map_err(|err| placement_unavailable(tenant, err.to_string()))?
-    .into_iter()
-    .map(|gateway| gateway.executor_id)
-    .collect();
+    let mut active = connected_admitted_executors_on(&mut tx, tenant, query).await?;
     if let Some(required) = query.required_executor {
         active.retain(|executor_id| executor_id == required);
     }
-    // Fleet Connect M1 §2.4.5: a self-enrolled executor is someone's personal
-    // machine, a candidate only for its owner or for a member of a team it was
-    // widened to — the same predicate the capability matcher applies, here for
-    // connected executors that may advertise no inventory at all.
-    let mut owner_admitted = Vec::with_capacity(active.len());
-    for executor_id in active {
-        let admitted = ah_local_db::placement::owner_admits_executor_on(
-            &mut tx,
-            org_id,
-            &executor_id,
-            query.owner_user,
-        )
-        .await
-        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-        if admitted {
-            owner_admitted.push(executor_id);
-        }
-    }
-    let active = owner_admitted;
     let candidates = if query.required_features.is_empty() {
         Ok(active)
     } else {
@@ -417,6 +578,7 @@ pub fn execute_agent_request(
         // Filled in by the durable dispatch, which moves `credential_env`
         // behind a single-use reference (`executor_routing`).
         credential_reference: None,
+        credential_projection: None,
         output_files: Vec::new(),
     }
 }
@@ -444,6 +606,9 @@ pub struct PlacedSession {
 pub struct HostedByoExecutionJob {
     session_id: String,
     request: PullRpcRequest,
+    /// The agent run has ended; only the task-state merge-back is left
+    /// (a `merging` placement recovered after a restart).
+    merge_only: bool,
 }
 
 impl HostedByoExecutionJob {
@@ -548,6 +713,7 @@ pub async fn place_session(
     Ok(HostedByoExecutionJob {
         session_id,
         request,
+        merge_only: false,
     })
 }
 
@@ -580,15 +746,158 @@ pub fn spawn_jobs(state: &AppState, tenant: &TenantContext, jobs: Vec<HostedByoE
     }
 }
 
+/// The placement status of a session whose agent run has ended while its
+/// task-state merge-back is still pending (`specs/Hosted-Tenant-Isolation.md`
+/// §"Task state on more than one executor"). It is incomplete: every replica
+/// resumes it after a restart ([`recover_jobs`]).
+pub const MERGING_ASSIGNMENT_STATUS: &str = "merging";
+
+/// Run one placed session: copy the task's state in when it is placed on
+/// another executor than its task's, dispatch it, record its outcome and its
+/// task's, merge the task's state back, and only then mark its placement
+/// finished.
 async fn run_job(state: AppState, tenant: TenantContext, job: HostedByoExecutionJob) {
     let session_id = job.session_id.clone();
-    execute_job(&state, &tenant, job).await;
+    let replica_root =
+        crate::hosted_task_state_sync::execute_agent_cwd(&job.request).map(str::to_string);
+    let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
+    if job.merge_only {
+        crate::hosted_task_state_sync::merge_back(
+            &state,
+            &tenant,
+            &session_id,
+            replica_root.as_deref(),
+        )
+        .await;
+        finish_assignment(&state, &tenant, &session_id).await;
+        return;
+    }
+
+    // The task's state, into the session's workspace, before its agent starts.
+    // A session whose agent had already started (recovered after a restart)
+    // is not copied in again.
+    let not_started = match ah_local_db::SessionStore::new(state.background_db.pool(), &tenant)
+        .get(&session_id)
+        .await
+    {
+        Ok(Some(session)) => crate::hosted_task_state_sync::not_started(&session.status),
+        Ok(None) => false,
+        // Unknown is treated as not started, so a session never starts on
+        // state it was not given. That is safe for one whose agent did start:
+        // its replica already has a base (its copy-in wrote it), so the
+        // reconcile merges rather than copies.
+        Err(err) => {
+            tracing::error!(session_id, error = %err, "failed to read the hosted session");
+            true
+        }
+    };
+    if not_started {
+        if let Err(reason) = crate::hosted_task_state_sync::copy_in(
+            &state,
+            &tenant,
+            &session_id,
+            replica_root.as_deref(),
+        )
+        .await
+        {
+            append_log(&state, &session_id, SessionLogLevel::Error, reason).await;
+            let _ = crate::handlers::tasks::update_background_session_status(
+                &state,
+                &session_id,
+                SessionStatus::Failed,
+            )
+            .await;
+            let _ = assignment_store.set_status(&session_id, "failed").await;
+            if let Err(err) = reconcile_task(&state, &tenant, &session_id).await {
+                tracing::error!(session_id, error = %err, "failed to reconcile hosted task outcome");
+            }
+            return;
+        }
+    }
+
+    let outcome = execute_job(&state, &tenant, job).await;
+    let Some(succeeded) = outcome else {
+        if let Err(err) = reconcile_task(&state, &tenant, &session_id).await {
+            tracing::error!(session_id, error = %err, "failed to reconcile hosted task outcome");
+        }
+        return;
+    };
+    // A session placed on another executor than its task's has its task state
+    // to merge back; its placement stays incomplete until that has landed.
+    let synced = match crate::hosted_task_state_sync::SyncedSession::resolve(
+        &state,
+        &tenant,
+        &session_id,
+        replica_root.as_deref(),
+    )
+    .await
+    {
+        Ok(synced) => synced.is_some(),
+        // Unknown is treated as synced: the merge-back resolves again, and
+        // finds nothing to do for a session that is not.
+        Err(err) => {
+            tracing::warn!(session_id, error = %err, "could not tell whether the hosted session's task state is synced");
+            true
+        }
+    };
+    let status = if synced {
+        MERGING_ASSIGNMENT_STATUS
+    } else if succeeded {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    if let Err(err) = assignment_store.set_status(&session_id, status).await {
+        tracing::error!(session_id, error = %err, "failed to persist hosted assignment outcome");
+    }
     if let Err(err) = reconcile_task(&state, &tenant, &session_id).await {
         tracing::error!(session_id, error = %err, "failed to reconcile hosted task outcome");
     }
+    if synced {
+        crate::hosted_task_state_sync::merge_back(
+            &state,
+            &tenant,
+            &session_id,
+            replica_root.as_deref(),
+        )
+        .await;
+        finish_assignment(&state, &tenant, &session_id).await;
+    }
 }
 
-async fn append_log(state: &AppState, session_id: &str, level: SessionLogLevel, message: String) {
+/// Mark a merged session's placement finished, by the outcome its session
+/// recorded.
+async fn finish_assignment(state: &AppState, tenant: &TenantContext, session_id: &str) {
+    let status = match ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
+        .get(session_id)
+        .await
+    {
+        Ok(Some(session)) => match session.status.as_str() {
+            "completed" => "succeeded",
+            "cancelled" | "stopped" => "cancelled",
+            _ => "failed",
+        },
+        Ok(None) => "failed",
+        Err(err) => {
+            tracing::error!(session_id, error = %err, "failed to read the merged hosted session");
+            "failed"
+        }
+    };
+    if let Err(err) = HostedExecutorAssignmentStore::new(state.background_db.pool())
+        .set_status(session_id, status)
+        .await
+    {
+        tracing::error!(session_id, error = %err, "failed to finish the merged hosted assignment");
+    }
+}
+
+/// Append `message` to `session_id`'s log (nothing when it is empty).
+pub(crate) async fn append_log(
+    state: &AppState,
+    session_id: &str,
+    level: SessionLogLevel,
+    message: String,
+) {
     if message.is_empty() {
         return;
     }
@@ -673,7 +982,15 @@ async fn dispatch_request(
 
 /// Dispatch a placed session to its executor through the durable command
 /// queue, and record the executor's result as the SESSION's outcome.
-async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExecutionJob) -> bool {
+///
+/// `Some(succeeded)` once the agent ran (the caller records the placement's
+/// outcome); `None` when it never started, in which case the placement is
+/// already `failed`.
+async fn execute_job(
+    state: &AppState,
+    tenant: &TenantContext,
+    job: HostedByoExecutionJob,
+) -> Option<bool> {
     let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
     let request = match dispatch_request(state, tenant, &job).await {
         Ok(request) => request,
@@ -693,12 +1010,12 @@ async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExe
             )
             .await;
             let _ = assignment_store.set_status(&job.session_id, "failed").await;
-            return false;
+            return None;
         }
     };
     if let Err(err) = assignment_store.set_status(&job.session_id, "running").await {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted assignment running");
-        return false;
+        return None;
     }
     if let Err(err) = crate::handlers::tasks::update_background_session_status(
         state,
@@ -709,7 +1026,7 @@ async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExe
     {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted session running");
         let _ = assignment_store.set_status(&job.session_id, "failed").await;
-        return false;
+        return None;
     }
 
     // The command carries the run's credentials only as a single-use
@@ -779,16 +1096,7 @@ async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExe
     {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted session outcome");
     }
-    if let Err(err) = assignment_store
-        .set_status(
-            &job.session_id,
-            if succeeded { "succeeded" } else { "failed" },
-        )
-        .await
-    {
-        tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted assignment outcome");
-    }
-    succeeded
+    Some(succeeded)
 }
 
 /// Reconcile the task a finished placed session belongs to.
@@ -889,14 +1197,7 @@ pub async fn recover_jobs(state: AppState) {
             ),
             None => false,
         };
-        if task_cancelled || matches!(session.status.as_str(), "cancelled" | "stopped") {
-            let _ = CommandStore::new(pool).cancel(&assignment.command_id).await;
-            let _ = HostedExecutorAssignmentStore::new(pool)
-                .set_status(&assignment.session_id, "cancelled")
-                .await;
-            continue;
-        }
-        let request = match serde_json::from_str(&assignment.request_payload) {
+        let request: PullRpcRequest = match serde_json::from_str(&assignment.request_payload) {
             Ok(request) => request,
             Err(err) => {
                 tracing::error!(session_id = %assignment.session_id, error = %err, "hosted recovery request is invalid");
@@ -906,12 +1207,61 @@ pub async fn recover_jobs(state: AppState) {
                 continue;
             }
         };
+        // A session whose agent run ended with its task-state merge pending:
+        // the merge is resumed, never dropped.
+        if assignment.status == MERGING_ASSIGNMENT_STATUS {
+            spawn_jobs(
+                &state,
+                &tenant,
+                vec![HostedByoExecutionJob {
+                    session_id: assignment.session_id,
+                    request,
+                    merge_only: true,
+                }],
+            );
+            continue;
+        }
+        if task_cancelled || matches!(session.status.as_str(), "cancelled" | "stopped") {
+            let _ = CommandStore::new(pool).cancel(&assignment.command_id).await;
+            // A cancelled session's agent may have written task state on
+            // another executor: that is merged back before its placement
+            // ends.
+            let synced = crate::hosted_task_state_sync::SyncedSession::resolve(
+                &state,
+                &tenant,
+                &assignment.session_id,
+                crate::hosted_task_state_sync::execute_agent_cwd(&request),
+            )
+            .await
+            .map(|synced| synced.is_some())
+            .unwrap_or(true);
+            if synced {
+                let _ = HostedExecutorAssignmentStore::new(pool)
+                    .set_status(&assignment.session_id, MERGING_ASSIGNMENT_STATUS)
+                    .await;
+                spawn_jobs(
+                    &state,
+                    &tenant,
+                    vec![HostedByoExecutionJob {
+                        session_id: assignment.session_id,
+                        request,
+                        merge_only: true,
+                    }],
+                );
+            } else {
+                let _ = HostedExecutorAssignmentStore::new(pool)
+                    .set_status(&assignment.session_id, "cancelled")
+                    .await;
+            }
+            continue;
+        }
         spawn_jobs(
             &state,
             &tenant,
             vec![HostedByoExecutionJob {
                 session_id: assignment.session_id,
                 request,
+                merge_only: false,
             }],
         );
     }
@@ -957,6 +1307,48 @@ mod tests {
             assert_eq!(
                 refuse_unavailable_execution(&config).is_err(),
                 expected == Unavailable
+            );
+        }
+    }
+
+    /// Self-Hosted-Fleet M4: only a single-user deployment with BYO executors
+    /// places native work that names an executor or declares `requires`;
+    /// everything else keeps its previous execution.
+    #[test]
+    fn single_user_placement_needs_byo_native_and_a_placement_request() {
+        use DeploymentMode::{MultiTenant, SingleUser};
+        let requires: Vec<RequiredFeature> =
+            serde_json::from_value(serde_json::json!([{"feature": "os.linux"}])).unwrap();
+        let single_user_byo = config(SingleUser, false, false, true);
+        for (native, names_executor, requires, expected) in [
+            (true, true, &[][..], true),
+            (true, false, &requires[..], true),
+            (true, true, &requires[..], true),
+            (true, false, &[][..], false),
+            (false, true, &requires[..], false),
+        ] {
+            assert_eq!(
+                single_user_places_on_enrolled_executor(
+                    &single_user_byo,
+                    native,
+                    names_executor,
+                    requires
+                ),
+                expected,
+                "native={native} names_executor={names_executor} requires={}",
+                requires.len()
+            );
+        }
+        for config in [
+            config(SingleUser, false, false, false),
+            config(MultiTenant, true, false, true),
+            config(MultiTenant, false, false, true),
+        ] {
+            assert!(
+                !single_user_places_on_enrolled_executor(&config, true, true, &requires),
+                "{:?} byo={}",
+                config.deployment_mode,
+                config.platform.byo_executor_enabled
             );
         }
     }

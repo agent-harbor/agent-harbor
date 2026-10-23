@@ -598,6 +598,12 @@ mod tests {
 
     /// The OS readers are real. This asserts the *premise* the profile rests on
     /// rather than leaving it inferred: `current_uid` agrees with `/proc/self`.
+    ///
+    /// Linux only: the second of the two readers is `/proc/self/status`, so off
+    /// Linux there is no independent answer to agree with and the test has no
+    /// subject. `current_uid` itself (a `getuid` syscall) is portable and keeps
+    /// its own coverage through `owner_uid_reads_the_filesystem`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn current_uid_agrees_with_proc_self_status() {
         let from_syscall = current_uid();
@@ -632,6 +638,14 @@ mod tests {
     /// A process can always read its own `/proc`. This is the positive control the
     /// cross-uid denial is measured against, asserted here so it is a property of
     /// the code rather than an inline step of one test.
+    ///
+    /// Linux only, and for a reason worth stating rather than gating silently:
+    /// `/proc/$PID/environ` is one of the five routes this module exists to close
+    /// (see the thesis above), and on a platform without `/proc` that route does
+    /// not exist at all. The absence is a stronger position than the denial this
+    /// test is the control for -- but it leaves the control itself with nothing to
+    /// read.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_process_can_read_its_own_proc_environ() {
         let bytes =

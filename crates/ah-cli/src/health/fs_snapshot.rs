@@ -186,7 +186,7 @@ mod tests {
     /// Auto-detection must report every probed provider, not only the winner:
     /// a ZFS dataset whose snapshots daemon is unreachable scores 0, loses to
     /// Git, and its note is the only explanation an operator gets
-    /// (issues/2026-10-07-linux-clients-never-find-a-machine-wide-snapshots-daemon.md).
+    /// (issue `2026-10-07-linux-clients-never-find-a-machine-wide-snapshots-daemon`, closed in `35425c1f9e`).
     /// Uses the real providers on the real temp directory: what is asserted is
     /// that health loses nothing the probe found, whatever the host offers.
     #[test]

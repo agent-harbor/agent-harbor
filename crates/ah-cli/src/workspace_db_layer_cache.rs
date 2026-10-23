@@ -241,10 +241,30 @@ impl LayerCache {
     }
 
     /// The kept answer of the pair, if any.
+    ///
+    /// An answer kept before Enabled-Practices EP1 renamed the `extras`
+    /// fragment carries it under its legacy name and spelling, which no reader
+    /// looks up any more; it is translated here, by the one renaming rule
+    /// ([`ah_extensions::fragment::migrate_legacy_document`]), so the
+    /// enablement it holds keeps standing in for the server until the server
+    /// answers again or the answer grows too old — as the server's own
+    /// migrated rows do.
     pub fn kept_answer(&self, server: &str, workspace_id: &str) -> Option<KeptAnswer> {
         let entry = self.read(server, workspace_id)?;
+        let mut fragments = entry.fragments?;
+        for fragment in &mut fragments {
+            if fragment.name == ah_extensions::fragment::LEGACY_FRAGMENT_NAME {
+                fragment.name = ah_extensions::fragment::FRAGMENT_NAME.to_string();
+            }
+            if fragment.name == ah_extensions::fragment::FRAGMENT_NAME {
+                ah_extensions::fragment::migrate_legacy_document(
+                    &mut fragment.document,
+                    &mut fragment.enforced,
+                );
+            }
+        }
         Some(KeptAnswer {
-            fragments: entry.fragments?,
+            fragments,
             confirmed_at: entry.confirmed_at?,
         })
     }
@@ -340,9 +360,9 @@ mod tests {
 
     fn fragment(value: bool) -> Vec<CachedFragment> {
         vec![CachedFragment {
-            name: "extras".to_string(),
-            document: serde_json::json!({ "extras": { "probe": { "enabled": value } } }),
-            enforced: vec!["extras.probe.enabled".to_string()],
+            name: "extensions".to_string(),
+            document: serde_json::json!({ "extensions": { "probe": { "enabled": value } } }),
+            enforced: vec!["extensions.probe.enabled".to_string()],
         }]
     }
 
@@ -455,6 +475,43 @@ mod tests {
         cache.forget(SERVER, UID).expect("forget");
         assert_eq!(cache.kept_answer(SERVER, UID), None);
         assert_eq!(cache.backoff(SERVER, UID, 1_001), None);
+    }
+
+    /// Regression (Enabled-Practices EP1 review): an answer kept before the
+    /// `extras` fragment was renamed is read back under the `extensions`
+    /// name and spelling — document subtree and pins — so the enablement it
+    /// holds is merged, not silently dropped until the answer expires. A
+    /// fragment of another subsystem is left as it is.
+    #[test]
+    fn a_pre_rename_kept_answer_is_read_in_the_extensions_spelling() {
+        let (_dir, cache) = cache();
+        let legacy = vec![
+            CachedFragment {
+                name: "extras".to_string(),
+                document: serde_json::json!({ "extras": { "probe": { "enabled": true } } }),
+                enforced: vec!["extras.probe.enabled".to_string()],
+            },
+            CachedFragment {
+                name: "other".to_string(),
+                document: serde_json::json!({ "extras": { "x": 1 } }),
+                enforced: vec!["extras.x".to_string()],
+            },
+        ];
+        cache.record_answer(SERVER, UID, &legacy, 1_000).expect("record");
+        let stored = std::fs::read_to_string(cache.path(SERVER, UID)).expect("read the entry");
+        assert!(
+            stored.contains("\"name\":\"extras\""),
+            "vacuity: the file holds the legacy spelling: {stored}"
+        );
+        let mut expected = fragment(true);
+        expected.push(legacy[1].clone());
+        assert_eq!(
+            cache.kept_answer(SERVER, UID),
+            Some(KeptAnswer {
+                fragments: expected,
+                confirmed_at: 1_000
+            })
+        );
     }
 
     /// A corrupt file, a file of another format version, and a file that

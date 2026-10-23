@@ -377,13 +377,20 @@ fn test_session_record(
     }
 }
 
+/// The agent the server projects for a session whose `agent_config` it cannot
+/// read: Claude with the Claude Code quality-first default model.
+///
+/// The model comes from the shared policy, not a literal: the server takes it
+/// from `model_defaults::provider_model("claude")` (`specs/Configuration.md`
+/// §"Quality-first model defaults"), so a literal here goes stale whenever the
+/// policy moves — `"sonnet"` did when the default became `fable`.
 fn persisted_default_agent_choice() -> AgentChoice {
     AgentChoice {
         agent: AgentSoftwareBuild {
             software: AgentSoftware::Claude,
             version: "latest".to_string(),
         },
-        model: "sonnet".to_string(),
+        model: ah_domain_types::model_defaults::provider_model("claude"),
         count: 1,
         settings: Default::default(),
         display_name: None,

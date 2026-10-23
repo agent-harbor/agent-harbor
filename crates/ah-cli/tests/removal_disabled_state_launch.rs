@@ -9,7 +9,7 @@
 //! Drives the SAME shared launch-path resolver the CLI runs
 //! (`ah_extras::resolve_enablement`, which `crates/ah-extras/src/enablement.rs`
 //! documents as the one definition the CLI, the launch path, and the REST server
-//! share) over a merged `extras` fragment produced by the EX16 removal → disabled
+//! share) over a merged `extensions` fragment produced by the EX16 removal → disabled
 //! transition (org sets + pins `disabled`, retaining `enabled`), then threads the
 //! resulting per-task session set through the CLI's real per-role launch glue
 //! (`ah_cli::role_extras::resolve_launch_role_extras`) to prove the disabled Extra
@@ -90,7 +90,7 @@ fn verify_disabled_session_extra_not_injected() {
     let paths = empty_paths(&dir);
     let resolved = load_all_with_injected(&paths, None, &[org_layer, repo_layer]).unwrap();
     // The pin held during the merge.
-    assert_eq!(resolved.json["extras"][DISABLED]["disabled"], true);
+    assert_eq!(resolved.json["extensions"][DISABLED]["disabled"], true);
 
     // ── Resolve the launch effective set via the shared resolver ────────────
     let classify = |name: &str| -> Option<ExtraFacts> {

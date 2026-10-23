@@ -1031,7 +1031,8 @@ merge.
 
 ## Personal-assistant agent role
 
-The private-chat handler can't be the same `RealAgentHandler` that the
+The private-chat handler can't be the same conversation-dispatch handler
+(`ConversationTaskHandler`, which replaced `RealAgentHandler`) that the
 group/single-workspace path uses, because it has multi-workspace context
 to manage. A new agent role — call it `PersonalAssistant` — surfaces
 through a different `MessageHandler`. It needs:
@@ -1047,7 +1048,7 @@ through a different `MessageHandler`. It needs:
   `session_id` so the existing 30-min clustering still applies.
 
 This is a meaty piece; it gets its own milestone file when the work
-starts. The Telegram-Chat M2 `AckHandler` / `RealAgentHandler` stay as
+starts. The Telegram-Chat M2 `AckHandler` and conversation dispatch stay as
 the fallback for single-tenant / single-workspace users.
 
 ## Edge cases
@@ -1193,11 +1194,83 @@ variant uniformly.
   delivered into an agent session (buffered ambient messages render as attributed
   lines; trust follows the RBAC mapping).
 
+## Conversation dispatch
+
+✓ (Workspace and Execution Profiles WA5) An inbound chat message that the
+dispatcher routes to an agent becomes an ordinary **task created through
+[admission](Execution-Profiles.md#admission)**. The handler that used to start
+an agent process per message (`RealAgentHandler`: `claude --print`,
+`codex --prompt` in the registration's workspace, no task, no contract) is
+gone; `ah_rest_server::conversation_dispatch::ConversationTaskHandler`
+replaces it wherever a channel registration names an agent or an execution
+profile (the per-bot workers of the bot supervisor, and the legacy
+single-dispatcher path). The dispatcher's routing, binding resolution,
+attention model and RBAC are unchanged and run first.
+
+- **Settings come only from authenticated configuration.** A channel
+  registration (its `channels` row, set through the channel API) carries the
+  launch settings: `execution_profile` (an
+  [execution profile](Execution-Profiles.md) name), or the legacy `agent`,
+  `model` and `workspace` (run in place), and `approval` (`autonomous`, the
+  default, or `draft`). A per-bot worker's registration names its row
+  (`channel_row_id`), which is re-read at every launch, so a change through
+  the channel API applies to the next message. The message text is the task's
+  prompt and nothing else: text naming a profile, tenant, credential or
+  permission changes nothing in the contract, and the tenant is the one the
+  dispatcher resolved from the sender's binding.
+- **Channel identity.** A dispatch belongs to the channel that received the
+  message: its `channels` row id, or the channel type of a registration that
+  has no row (`channelId`). Two bots of one organization may sit in the same
+  chat (per-team branded bots, a platform bot beside them); each records,
+  orders and answers only its own dispatches, through itself, and an
+  interrupted dispatch is relaunched under its own channel's registration,
+  read in its organization.
+- **Admission.** Caller `conversation`, reference
+  `<channel type>/<conversation>/<message>`, the channel as the launch's
+  binding (`conversation:<channel-id>`: each bot has its own
+  [budget ledger](Execution-Profiles.md#binding-budgets), which must admit
+  it), and
+  the dispatch as the idempotency key. A refusal is posted as the reply.
+- **Durable dispatch state** (`conversation_dispatches`): one row per message,
+  keyed by the message's identity on its network (`msg:<platform message id>`,
+  or a digest of sender, time and text), at the next position (`seq`) of its
+  conversation as its channel sees it. A redelivered webhook or a re-polled
+  update finds its dispatch and launches nothing; a dispatch interrupted
+  before its task was
+  recorded is launched again under the same idempotency key, which recovers
+  the task when it was created.
+- **Output ordering.** A delivery loop beside each dispatcher posts a
+  conversation's replies in `seq` order: a reply waits until every earlier
+  dispatch of its conversation is delivered or rejected. A task's reply is its
+  sessions' agent text, read once every session has finished (child sessions'
+  output is their parent's input, not the reply).
+- **Draft approval.** Under `approval = "draft"` a finished reply is held as a
+  `draft` until it is approved or rejected
+  (`POST /api/v1/conversation-dispatches/{id}/approve|reject`, organization
+  owner or operator); a rejected draft sends nothing and no longer holds the
+  conversation back.
+- **Outbound receipts.** A delivery is recorded once: the reply's outbound
+  `channel_messages` row is the receipt (`outboundMessageId`, `deliveredAt`),
+  and the transition to `delivered` is conditional on the state it leaves.
+  The reply is posted before its receipt is recorded, so a crash between the
+  two can post it again (at least once); a reply the network refuses is not
+  recorded and is retried on the next pass.
+
+All of it is read back from the database on every pass, so ordering, pending
+drafts and receipts carry over a server restart. Limits: a delivery loop
+serves its dispatcher's organization and every organization it dispatched for
+since it started, so after a restart a platform bot resumes delivering a
+binding-resolved tenant's replies when that tenant's next message arrives.
+Email has no agent dispatch yet (the production email dispatcher's inner
+dispatcher is not constructed); when it gets one it must dispatch through the
+same path.
+
 ## Planned Changes: Shared Processing Execution Profile
 
-☐ Messaging, email, and issue-handler bindings reference
-[Execution Profiles](Execution-Profiles.md) for launch settings and admission.
-Keep install/sender identity, attention, context, reply destination, ordering, and
-session reuse here. Profile selection never comes from incoming message text;
-shared webhook delivery uses one receipt and launcher. Persist active contract
-revisions across reuse and require explicit migration for changes.
+✓ Chat conversations reference [Execution Profiles](Execution-Profiles.md)
+for launch settings and admission ("Conversation dispatch" above). ☐ Email and
+issue-handler bindings follow. Keep install/sender identity, attention,
+context, reply destination, ordering, and session reuse here. Profile
+selection never comes from incoming message text; shared webhook delivery uses
+one receipt and launcher. Persist active contract revisions across reuse and
+require explicit migration for changes.

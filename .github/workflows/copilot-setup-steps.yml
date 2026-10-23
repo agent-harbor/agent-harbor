@@ -11,8 +11,8 @@ jobs:
   copilot-setup-steps:
     # Documented GitHub-hosted exception (ci-workflow-standards.md, "When to use
     # self-hosted vs. GitHub-hosted"). Leg: the Copilot coding agent's setup
-    # job, which Copilot runs on its own runner and which cannot take a
-    # `needs:` on the CI_RUNNER_MODE preflight. Owner: agent-harbor CI.
+    # job, which Copilot runs on its own runner and which therefore cannot
+    # follow the CI_RUNNER_MODE switch. Owner: agent-harbor CI.
     # Follow-up: move it to self-hosted once Copilot can use the org's runners
     # (it accepts only ARC-managed self-hosted runners).
     runs-on: ubuntu-latest

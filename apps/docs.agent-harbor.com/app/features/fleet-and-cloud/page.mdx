@@ -1,0 +1,118 @@
+---
+title: Multi-Host Fleet, Cloud VMs & Self-Hosting
+description: Connect workstations, servers, and auto-scaled cloud VMs into a unified execution cluster with agent-harbor.com or a self-hosted hub.
+---
+
+import { Callout } from 'nextra/components';
+
+# Multi-Host Fleet, Cloud VMs & Self-Hosting
+
+You cannot run hundreds of concurrent agents on a single computer, and cross-platform software needs to be tested on every target OS. Agent Harbor lets you connect your workstations, on-prem build servers, and cloud VMs into a unified execution cluster across **Linux, macOS, and Windows** without copying SSH keys or plaintext API credentials between machines.
+
+## Three-Tier Fleet Architecture
+
+1. **Central Hub (`agent-harbor.com` or `ah server start`)**: Coordinates multi-milestone campaigns, runs the Executive Manager Agent and scheduled tasks, bridges online web LLM services, routes async input requests to the Smart Inbox, synchronizes the zero-knowledge encrypted credential vault, and indexes `.ahr` session recordings.
+2. **Enlisted Executors (`ah login`)**: Any machine where you run `ah login` dials outbound to the hub over mutually authenticated **SPIFFE/SVID mTLS QUIC**, pulls down your encrypted credentials, and registers itself as an executor in your account.
+3. **Personal Control Surfaces**: Every enlisted executor and running session is controllable in real time from the **Web UI (`agent-harbor.com`)**, **Native Desktop App**, **Terminal TUI (`ah` / `ah tui`)**, **Editor Plugins** (**CodeTracer**, **Neovim/Vim**, **VS Code**, **Emacs**, **JetBrains**), **Mobile PWA**, **Chat & Email Bridges**, and **Real-Time Voice (`ah voice`)**.
+
+---
+
+## Enlisting Machines into Your Account
+
+### Automatic Onboarding & `ah login` (Workstations & Dev Machines)
+
+On first use, launching `ah` (or opening the Desktop App) automatically starts the onboarding wizard, which runs `ah login` as one of its first steps:
+
+```bash
+ah login
+```
+
+Logging in performs three actions automatically:
+
+1. **Authenticates your device** via browser OAuth 2.0 / Passkey or Device Flow.
+2. **Pulls down your existing account data and synced encrypted credentials**, so onboarding automatically skips importing agent credentials that are already stored in your account.
+3. **Enlists your machine as an executor in your account** over mTLS QUIC, so you can immediately dispatch and monitor tasks on it from the Web UI, Desktop App, TUI, or mobile.
+
+### Headless Server Provisioning (Optional Token / SPIFFE / Vault)
+
+On a headless build server where you do not sign in interactively, you can either run `ah login` via device-code flow or provision a machine-scoped executor service using a bootstrap token or enterprise PKI (`SPIFFE/SPIRE` or `HashiCorp Vault`):
+
+```bash
+# Mint a single-use token from your logged-in workstation with capability labels
+ah executors mint-token --name build-linux-01 --labels os=linux,arch=x86_64,gpu=rtx4090,ram=128gb
+
+# On the headless server: install the systemd / launchd / Windows executor service
+sudo ah enroll install --token <enrolment-token> --server https://agent-harbor.com
+```
+
+Manage your enlisted executors at any time:
+
+```bash
+ah executors list
+ah executors status build-linux-01
+ah executors drain build-linux-01
+```
+
+---
+
+## Running Parallel Agents Across Machines & OSes (`--executor` & `--requires`)
+
+Once your machines are enlisted, any `ah <agent>`, `ah implement`, or test workflow can target a specific host by name or schedule work across executors matching OS and hardware requirements:
+
+```bash
+# Target a specific enlisted machine by name
+ah claude --executor build-linux-01 --branch feat/cuda-kernels "Compile and benchmark the CUDA kernels"
+
+# Route automatically to any online executor matching capability constraints
+ah codex --requires os=linux,arch=aarch64,ram>=32gb "Run the ARM64 integration test suite"
+```
+
+---
+
+## Auto-Scaled Cloud VM Executors (`ah-cloud-*`)
+
+When your local machines are busy—or when a campaign requires clean, ephemeral VMs—Agent Harbor can provision and tear down cloud instances on demand using built-in cloud provider adapters:
+
+| Provider                  | Adapter            | Prepared Base Image Family                                                               |
+| :------------------------ | :----------------- | :--------------------------------------------------------------------------------------- |
+| **AWS EC2**               | `ah-cloud-aws`     | Official AMI (`agent-harbor-base-x86_64-<version>`, `agent-harbor-base-arm64-<version>`) |
+| **Google Cloud (GCP)**    | `ah-cloud-gcp`     | Public Compute Engine Image (`agent-harbor-base-*`)                                      |
+| **Microsoft Azure**       | `ah-cloud-azure`   | Azure Compute Gallery Image (`agent-harbor-base-*`)                                      |
+| **Hetzner Cloud**         | `ah-cloud-hetzner` | Snapshot / ISO Image (`agent-harbor-base-*`)                                             |
+| **DigitalOcean**          | `ah-cloud-do`      | Custom Droplet Image (`agent-harbor-base-*`)                                             |
+| **Oracle Cloud (OCI)**    | `ah-cloud-oci`     | Custom Compute Image (`agent-harbor-base-*`)                                             |
+| **Kubernetes / KubeVirt** | `ah-cloud-k8s`     | Container / KubeVirt Executor Pod (`ghcr.io/agent-harbor/executor:<version>`)            |
+
+<Callout type="info">
+  Every prepared `agent-harbor-base` cloud image ships with a pre-configured Btrfs/ZFS Copy-on-Write
+  volume, the `ah` daemon, Docker/Podman, Nix, and all supported AI coding CLIs pre-installed so
+  cloud executors boot and start executing tasks in seconds.
+</Callout>
+
+---
+
+## Self-Hosting the Central Hub (`ah server start`)
+
+Organizations that prefer to run their own infrastructure can deploy the **self-hosted Agent Harbor OSS edition** via prepared cloud images, Docker Compose, Kubernetes, NixOS / ReproOS modules, or directly from the `ah` binary:
+
+```bash
+# Start a self-hosted Agent Harbor server
+ah server start --host 0.0.0.0 --port 8080
+
+# Connect any workstation or executor to your self-hosted server
+ah login --server https://harbor.yourcompany.com
+```
+
+### Connecting Clients to Multiple Hubs (`ah servers`)
+
+Your CLI and Desktop App can connect to both `agent-harbor.com` and one or more self-hosted hubs simultaneously:
+
+```bash
+# Add and authenticate against a self-hosted hub
+ah servers add corp https://harbor.yourcompany.com
+ah login --server corp
+
+# List configured hubs and switch the default profile
+ah servers list
+ah servers use corp
+```

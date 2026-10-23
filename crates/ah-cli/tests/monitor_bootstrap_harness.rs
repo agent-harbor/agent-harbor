@@ -1140,14 +1140,16 @@ const LAUNCH_DEADLINE: Duration = Duration::from_secs(180);
 /// The proxy that sits in the launched session's path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyPath {
-    /// `AH_REQUEST_CAPTURE=1`: the launcher wraps the agent in
+    /// Request capture (on by default, required here with
+    /// `AH_REQUEST_CAPTURE=1`): the launcher wraps the agent in
     /// `llm-api-proxy raw-tls-mitm-launch`, whose MITM serves the agent's
     /// provider base URL.
     TransparentCapture,
     /// `--llm-api-proxy-url`: the launcher prepares a session with a managed
     /// LLM API proxy (`/prepare-session`) and points the agent at it.
     ManagedProxy,
-    /// Neither: no LLM API proxy is in the session's path.
+    /// Neither: capture is turned off (`AH_REQUEST_CAPTURE=0`), so no LLM API
+    /// proxy is in the session's path.
     Unproxied,
 }
 
@@ -1720,7 +1722,10 @@ async fn launch_with_ah_agent_start(
             command.arg("--llm-api-proxy-url").arg(&managed.url);
             Some(managed)
         }
-        ProxyPath::Unproxied => None,
+        ProxyPath::Unproxied => {
+            command.env("AH_REQUEST_CAPTURE", "0");
+            None
+        }
     };
     let stdout = dir.path().join("ah-agent-start.stdout");
     let stderr = dir.path().join("ah-agent-start.stderr");

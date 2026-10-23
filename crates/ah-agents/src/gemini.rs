@@ -9,8 +9,6 @@ use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
-#[cfg(not(windows))]
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
@@ -773,38 +771,11 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
 
     #[cfg(not(windows))]
     {
-        let program = original.as_std().get_program().to_os_string();
-        let args: Vec<OsString> =
-            original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
-        let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
-        let envs: Vec<(OsString, Option<OsString>)> = original
-            .as_std()
-            .get_envs()
-            .map(|(key, value)| (key.to_os_string(), value.map(|value| value.to_os_string())))
-            .collect();
-
-        let mut wrapped = Command::new("sh");
-        if let Some(current_dir) = current_dir {
-            wrapped.current_dir(current_dir);
-        }
-        for (key, value) in envs {
-            if let Some(value) = value {
-                wrapped.env(key, value);
-            } else {
-                wrapped.env_remove(key);
-            }
-        }
-
-        wrapped
-            .arg("-c")
-            .arg(
-                r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
-            )
-            .arg("ah-gemini-stdin-prompt")
-            .arg(prompt_file)
-            .arg(program)
-            .args(args);
-        wrapped
+        crate::prompt_stdin::wrap_command_with_prompt_stdin_shell(
+            original,
+            prompt_file,
+            "ah-gemini-stdin-prompt",
+        )
     }
 }
 
@@ -1005,6 +976,20 @@ impl AgentExecutor for GeminiAgent {
             None
         };
 
+        // A resumed launch continues the session its fork seeded: register it
+        // for this launch's working directory in the Gemini home the agent runs
+        // with, where `gemini --resume <id>` finds it (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let home = crate::resumed_session::child_home(&config, using_custom_home);
+            let carried =
+                crate::resumed_session::carry_gemini_session(source, &home, &config.working_dir)?;
+            info!(
+                session = %carried.display(),
+                "Carried the resumed Gemini CLI session into its home"
+            );
+        }
+
         // Read authentication type from whichever HOME this launch will use.
         // In host-home mode config.home_dir is the caller's real HOME.
         let auth_type = self.get_auth_type(&config.home_dir).await?;
@@ -1191,6 +1176,10 @@ impl AgentExecutor for GeminiAgent {
             );
         }
 
+        // The operator's arguments after `--`, verbatim, before the stdin
+        // wrapper below turns `cmd` into an `sh -c` invocation.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         if let Some(prompt_file) = prompt_file {
             cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
             // On Windows the wrap already set stdin to the prompt file via
@@ -1207,6 +1196,14 @@ impl AgentExecutor for GeminiAgent {
         }
 
         debug!("Gemini CLI command prepared successfully");
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Gemini,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -2728,6 +2725,7 @@ mod tests {
     /// Regression: generated review prompts can include sensitive context and
     /// must not be exposed through `/proc/<pid>/cmdline` or `ps`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_uses_stdin_file_for_non_interactive_prompt() {
         let agent = GeminiAgent::new();
@@ -2818,6 +2816,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_trusts_workspace_for_non_interactive_mode() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2855,6 +2854,7 @@ mod tests {
     /// with "Invalid auth method selected" — which is how every per-version
     /// gemini record-matrix cell failed on Windows.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_isolates_home_under_both_windows_and_unix_vars() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2894,6 +2894,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_uses_prompt_interactive_for_interactive_mode() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2913,6 +2914,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_selects_gemini_api_key_auth_when_api_key_is_configured() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2937,6 +2939,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_after_agent_launch_config_preserves_and_normalizes_gemini_alias() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2972,6 +2975,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_preserves_existing_gemini_auth_selection() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3008,6 +3012,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_replaces_oauth_selection_when_api_key_is_available() {
         use crate::test_support::EnvVarGuard;
 
@@ -3050,6 +3055,7 @@ mod tests {
 
     /// Verifies prepare_launch includes --allowed-mcp-server-names flag.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3128,6 +3134,7 @@ mod tests {
 
     /// Verifies no --allowed-mcp-server-names when no servers configured.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_without_mcp_servers() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();

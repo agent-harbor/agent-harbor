@@ -5,12 +5,15 @@
 
 #![allow(clippy::too_many_arguments)] // libc interpose signatures exceed clippy thresholds
 
+use crate::command_relay::{RelayConfig, spawner};
 use crate::core::{self, ShimState};
 #[cfg(target_os = "macos")]
 use crate::hook_safe_io::HookSafeIO;
 use crate::passthrough::{EnvBuffers, PassthroughConfig, RewriteBuffers, SudoInterceptConfig};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
-use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart};
+use ah_command_trace_proto::{
+    CommandChunk, CommandEnd, CommandStart, UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, OsString, c_void};
@@ -29,7 +32,7 @@ type ShimIO = HookSafeIO;
 #[cfg(not(target_os = "macos"))]
 type ShimIO = ah_command_trace_client::io_trait::StandardIO;
 
-fn make_shim_io() -> ShimIO {
+pub(crate) fn make_shim_io() -> ShimIO {
     #[cfg(target_os = "macos")]
     {
         HookSafeIO
@@ -101,10 +104,10 @@ struct ThreadClient {
 /// the child.
 static SELF_REPORTED_PID: AtomicU32 = AtomicU32::new(0);
 
-struct TraceGuard;
+pub(crate) struct TraceGuard;
 
 impl TraceGuard {
-    fn try_enter() -> Option<Self> {
+    pub(crate) fn try_enter() -> Option<Self> {
         // `try_with` instead of `with`: during thread shutdown the TLS slot
         // may already be destroyed. A hook firing then (e.g. from a
         // destructor that writes to stderr) would otherwise panic with
@@ -319,7 +322,7 @@ pub fn send_command_start(
             .as_nanos() as u64;
 
         let command_start = CommandStart {
-            command_id: 0, // Will be assigned by server
+            command_id: command_id_for_pid(pid),
             pid,
             ppid,
             cwd,
@@ -346,7 +349,8 @@ pub fn send_command_chunk(fd: i32, data: &[u8]) {
             .as_nanos() as u64;
 
         let chunk = CommandChunk {
-            command_id: 0, // Server resolves this
+            // The writer is this process: its output is attributed to it.
+            command_id: command_id_for_pid(std::process::id()),
             stream_type: stream_type as u8,
             sequence_no: 0,
             data: data.to_vec(),
@@ -397,7 +401,10 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: O
             .as_nanos() as u64;
 
         let command_end = CommandEnd {
-            command_id: 0, // Server resolves this based on PID
+            // The message carries no pid; the id is what names the process
+            // that ended (this process from an exit hook, the reaped child
+            // from a wait hook).
+            command_id: u32::try_from(pid).map_or(UNATTRIBUTED_COMMAND_ID, command_id_for_pid),
             exit_code,
             signal,
             end_time_ns,
@@ -460,7 +467,7 @@ fn build_self_command_start() -> CommandStart {
         .as_nanos() as u64;
 
     CommandStart {
-        command_id: 0,
+        command_id: command_id_for_pid(pid),
         pid,
         ppid,
         cwd,
@@ -576,10 +583,22 @@ stackable_hooks::hook! {
         // Post-fork mutex hygiene is handled by the `pthread_atfork` child
         // handler registered in `ensure_atfork_installed`: it resets the
         // inherited static mutexes to a fresh, unlocked state and stamps
-        // the new owner PID. We deliberately do no extra work in this hook
-        // — any blocking lock here could deadlock on a mutex held by a
+        // the new owner PID. We deliberately do no extra work in the child
+        // — any blocking lock there could deadlock on a mutex held by a
         // non-forking thread in the parent at the moment of fork().
-        stackable_hooks::call_next!()
+        let pid = stackable_hooks::call_next!();
+        // In the parent: the child is a process this one will reap, so its
+        // end (and exit code) is reported from the wait hooks, as for a
+        // `posix_spawn`ed child. That is the only report of it when the image
+        // the child executes does not load the shim — a system shell on a
+        // SIP-enabled Mac (dyld ignores `DYLD_*` there), or an image the
+        // shim is withheld from — and the only way a command started with
+        // fork+exec can be seen to end with its exit code.
+        // `register_spawned_child` never blocks (`try_lock`).
+        if pid > 0 {
+            register_spawned_child(pid);
+        }
+        pid
     }
 }
 
@@ -628,6 +647,13 @@ fn passthrough_config_for_spawn() -> Option<PassthroughConfig> {
 
 stackable_hooks::hook! {
     unsafe fn execve(path: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execve {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(path, argv) } {
+            return crate::exec_veto::eperm();
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
             if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
@@ -652,6 +678,16 @@ stackable_hooks::hook! {
                 unsafe { emit_exec_command_start(path, argv, env_buffers.env_ptr()) };
                 return stackable_hooks::call_next!(path, argv, env_buffers.env_ptr());
             }
+        } else if let Some(relay) = RelayConfig::from_env() {
+            // The takeover transport: an agent's command runs under the relay.
+            if let Some(buffers) = unsafe { relay.rewrite(path, argv, envp, false, spawner(true)) } {
+                unsafe { emit_exec_command_start(relay.relay().as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
+                return stackable_hooks::call_next!(
+                    relay.relay().as_ptr(),
+                    buffers.argv_ptr(),
+                    buffers.env_ptr()
+                );
+            }
         }
         // Send CommandStart before exec replaces the process image
         unsafe { emit_exec_command_start(path, argv, envp) };
@@ -662,6 +698,13 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execvp(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execvp {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+            return crate::exec_veto::eperm();
+        }
         let envp_ptr = environ as *const *mut libc::c_char;
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
@@ -679,6 +722,16 @@ stackable_hooks::hook! {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return libc::execve(
                     cfg.ah_path.as_ptr(),
+                    buffers.argv_ptr() as *const *const libc::c_char,
+                    buffers.env_ptr() as *const *const libc::c_char,
+                );
+            }
+        } else if let Some(relay) = RelayConfig::from_env() {
+            // The takeover transport: an agent's command runs under the relay.
+            if let Some(buffers) = unsafe { relay.rewrite(file, argv, envp_ptr, true, spawner(true)) } {
+                unsafe { emit_exec_command_start(relay.relay().as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
+                return libc::execve(
+                    relay.relay().as_ptr(),
                     buffers.argv_ptr() as *const *const libc::c_char,
                     buffers.env_ptr() as *const *const libc::c_char,
                 );
@@ -693,6 +746,13 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execv(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execv {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+            return crate::exec_veto::eperm();
+        }
         let envp_ptr = environ as *const *mut libc::c_char;
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
@@ -710,6 +770,16 @@ stackable_hooks::hook! {
                 unsafe { emit_exec_command_start(cfg.ah_path.as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
                 return libc::execve(
                     cfg.ah_path.as_ptr(),
+                    buffers.argv_ptr() as *const *const libc::c_char,
+                    buffers.env_ptr() as *const *const libc::c_char,
+                );
+            }
+        } else if let Some(relay) = RelayConfig::from_env() {
+            // The takeover transport: an agent's command runs under the relay.
+            if let Some(buffers) = unsafe { relay.rewrite(file, argv, envp_ptr, false, spawner(true)) } {
+                unsafe { emit_exec_command_start(relay.relay().as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
+                return libc::execve(
+                    relay.relay().as_ptr(),
                     buffers.argv_ptr() as *const *const libc::c_char,
                     buffers.env_ptr() as *const *const libc::c_char,
                 );
@@ -725,6 +795,13 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn execveat(dirfd: libc::c_int, pathname: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char, flags: libc::c_int) -> libc::c_int => my_execveat {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv) } {
+            return crate::exec_veto::eperm();
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
             if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
@@ -760,6 +837,13 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn execvpe(file: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execvpe {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+            return crate::exec_veto::eperm();
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         if let Some(scfg) = SudoInterceptConfig::from_env() {
             if let Some(buffers) = unsafe { scfg.rewrite(argv, envp) } {
@@ -782,6 +866,16 @@ stackable_hooks::hook! {
                 unsafe { emit_exec_command_start(file, argv, env_buffers.env_ptr()) };
                 return stackable_hooks::call_next!(file, argv, env_buffers.env_ptr());
             }
+        } else if let Some(relay) = RelayConfig::from_env() {
+            // The takeover transport: an agent's command runs under the relay.
+            if let Some(buffers) = unsafe { relay.rewrite(file, argv, envp, true, spawner(true)) } {
+                unsafe { emit_exec_command_start(relay.relay().as_ptr(), buffers.argv_ptr(), buffers.env_ptr()) };
+                return stackable_hooks::call_next!(
+                    relay.relay().as_ptr(),
+                    buffers.argv_ptr(),
+                    buffers.env_ptr()
+                );
+            }
         }
         unsafe { emit_exec_command_start(file, argv, envp) };
         stackable_hooks::call_next!(file, argv, envp)
@@ -790,6 +884,13 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawn(pid: *mut libc::pid_t, path: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawn {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(path, argv) } {
+            return libc::EPERM;
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         let sudo_cfg = SudoInterceptConfig::from_env();
         let mut _sudo_buffers: Option<RewriteBuffers> = None;
@@ -800,6 +901,20 @@ stackable_hooks::hook! {
         let rewrite_cfg = passthrough_config_for_spawn();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
         let mut _rewrite_env_buffers: Option<EnvBuffers> = None;
+        // The takeover transport (when neither rewrite above applies): an
+        // agent's command runs under the relay.
+        let relay_cfg = if rewrite_cfg.is_none() { RelayConfig::from_env() } else { None };
+        let mut _relay_buffers: Option<RewriteBuffers> = None;
+        let mut relay_or_original = |p: *const libc::c_char, a: *const *mut libc::c_char, e: *const *mut libc::c_char| {
+            if let Some(relay) = relay_cfg.as_ref() {
+                if let Some(buffers) = unsafe { relay.rewrite(p, a, e, false, spawner(false)) } {
+                    _relay_buffers = Some(buffers);
+                    let buf_ref = _relay_buffers.as_ref().unwrap();
+                    return (relay.relay().as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr());
+                }
+            }
+            (p, a, e)
+        };
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = sudo_cfg.as_ref() {
@@ -808,7 +923,7 @@ stackable_hooks::hook! {
                 let buf_ref = _sudo_buffers.as_ref().unwrap();
                 (cfg.broker_client.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
             } else {
-                (path, argv, envp)
+                relay_or_original(path, argv, envp)
             }
         } else if let Some(cfg) = rewrite_cfg.as_ref() {
             if let Some(buffers) = unsafe { cfg.rewrite(path, argv, envp) } {
@@ -823,7 +938,7 @@ stackable_hooks::hook! {
                 (path, argv, envp)
             }
         } else {
-            (path, argv, envp)
+            relay_or_original(path, argv, envp)
         };
 
         // Call the real posix_spawn first
@@ -898,6 +1013,13 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawnp(pid: *mut libc::pid_t, file: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawnp {
+        // The exec-time veto, before anything else this hook does: a
+        // destructive-class command must not be rewritten, reported or
+        // executed when the policy refuses it.
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+            return libc::EPERM;
+        }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
         let sudo_cfg = SudoInterceptConfig::from_env();
         let mut _sudo_buffers: Option<RewriteBuffers> = None;
@@ -908,6 +1030,20 @@ stackable_hooks::hook! {
         let rewrite_cfg = passthrough_config_for_spawn();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
         let mut _rewrite_env_buffers: Option<EnvBuffers> = None;
+        // The takeover transport (when neither rewrite above applies): an
+        // agent's command runs under the relay.
+        let relay_cfg = if rewrite_cfg.is_none() { RelayConfig::from_env() } else { None };
+        let mut _relay_buffers: Option<RewriteBuffers> = None;
+        let mut relay_or_original = |p: *const libc::c_char, a: *const *mut libc::c_char, e: *const *mut libc::c_char| {
+            if let Some(relay) = relay_cfg.as_ref() {
+                if let Some(buffers) = unsafe { relay.rewrite(p, a, e, true, spawner(false)) } {
+                    _relay_buffers = Some(buffers);
+                    let buf_ref = _relay_buffers.as_ref().unwrap();
+                    return (relay.relay().as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr());
+                }
+            }
+            (p, a, e)
+        };
 
         // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = sudo_cfg.as_ref() {
@@ -916,7 +1052,7 @@ stackable_hooks::hook! {
                 let buf_ref = _sudo_buffers.as_ref().unwrap();
                 (cfg.broker_client.as_ptr(), buf_ref.argv_ptr(), buf_ref.env_ptr())
             } else {
-                (file, argv, envp)
+                relay_or_original(file, argv, envp)
             }
         } else if let Some(cfg) = rewrite_cfg.as_ref() {
             if let Some(buffers) = unsafe { cfg.rewrite(file, argv, envp) } {
@@ -931,7 +1067,7 @@ stackable_hooks::hook! {
                 (file, argv, envp)
             }
         } else {
-            (file, argv, envp)
+            relay_or_original(file, argv, envp)
         };
 
         // Call the real posix_spawnp first
@@ -1375,7 +1511,7 @@ stackable_hooks::hook! {
 
 /// Send a CommandEnd event for the current process with the given exit code.
 fn send_self_command_end(exit_code: i32) {
-    // Use the current PID as the command_id (will be resolved by the server)
+    // The end is about this process: `send_command_end` names it by its pid.
     let pid = unsafe { libc::getpid() };
 
     // Construct a wait-style status value where WIFEXITED is true

@@ -84,6 +84,57 @@ pub enum ServerError {
     #[error("Service unavailable: {0}")]
     ServiceUnavailable(String),
 
+    /// The chat history cannot be read or written because its master key
+    /// cannot be loaded (`specs/Encrypted-Chat-History-Database.md`
+    /// § "Key storage"). The detail carries the reason; the response is `503`
+    /// with problem type `…/errors/history-unavailable`, so clients can tell
+    /// it from a generic outage.
+    #[error("History unavailable: {0}")]
+    HistoryUnavailable(String),
+
+    /// A data endpoint (`crate::data_auth`) was called without a data
+    /// credential: no session capability token, no UI credential and no
+    /// validated REST credential. `401`, problem type
+    /// `…/errors/data-auth-required`
+    /// (`specs/Sensitive-Data-Sources.md` § "Daemon authentication").
+    #[error("Data endpoint authentication required: {0}")]
+    DataAuthRequired(String),
+
+    /// A session capability token reached a data endpoint whose sources it
+    /// does not list. `403`, problem type `…/errors/data-source-not-granted`.
+    #[error("Data source not granted: {0}")]
+    DataSourceNotGranted(String),
+
+    /// A human UI's content read needs a step-up first: its read budget is
+    /// exhausted, or the source is `human-access = "step-up"`
+    /// (`crate::data_access`). `403`, problem type `…/errors/step-up-required`,
+    /// with the usable methods in `errors.stepUpMethods`.
+    #[error("Step-up required: {reason}")]
+    StepUpRequired {
+        reason: String,
+        methods: Vec<String>,
+    },
+
+    /// A principal that cannot step up (an agent session, a REST client, or a
+    /// human already stepped up) exhausted its read budget. `429`, problem type
+    /// `…/errors/read-budget-exhausted`, with `errors.retryAfterSeconds` when
+    /// the read will fit again.
+    #[error("Read budget exhausted: {reason}")]
+    ReadBudgetExhausted {
+        reason: String,
+        retry_after_secs: Option<u64>,
+    },
+
+    /// A step-up proof did not verify. `403`, problem type
+    /// `…/errors/step-up-failed`.
+    #[error("Step-up failed: {0}")]
+    StepUpFailed(String),
+
+    /// Too many step-up attempts failed recently. `429`, problem type
+    /// `…/errors/step-up-locked-out`.
+    #[error("Step-up locked out for {retry_after_secs}s")]
+    StepUpLockedOut { retry_after_secs: u64 },
+
     #[error("Internal server error: {0}")]
     Internal(String),
 
@@ -141,6 +192,30 @@ pub enum ServerError {
         unmet: Vec<ah_local_db::placement::UnmetFeatureReason>,
     },
 
+    /// A single-user server could not place work on any of its connected
+    /// enrolled executors (`specs/Self-Hosted-Fleet.md` §3.4: "an
+    /// unsatisfiable request fails listing the connected executors").
+    ///
+    /// Separate from [`ServerError::NoMatchingExecutor`] on purpose. That
+    /// refusal names requirements and never executors, because in a hosted
+    /// deployment the candidate set is an organization's or a team's fleet and
+    /// the refusal must not disclose it. A single-user deployment has one
+    /// principal who owns every executor, and for that person the list of what
+    /// IS connected, and what each advertises, is the remedy: it says whether
+    /// to fix the request or enroll a machine. Rendered as a `409` problem
+    /// document whose `errors` carry the list as data
+    /// (`connectedExecutors`, `unmet`).
+    #[error("{detail}")]
+    ExecutorPlacementRefused {
+        /// One human sentence naming what was asked and what is connected.
+        detail: String,
+        /// `<executor id> [<feature>, …]` per connected executor, sorted.
+        connected_executors: Vec<String>,
+        /// `<feature>: <reason>` per unmet requirement (empty when the
+        /// request named an executor that is not connected).
+        unmet: Vec<String>,
+    },
+
     /// Admission refused the launch's execution contract
     /// (`specs/Execution-Profiles.md` § "Admission"): a dependency outside the
     /// repository grant, a credential the contract does not release, an
@@ -156,6 +231,22 @@ pub enum ServerError {
         /// Every diagnostic that refused it.
         diagnostics: Vec<ah_rest_api_contract::FieldDiagnostic>,
     },
+
+    /// The executor that holds a hosted session's workspace (or a hosted
+    /// task's `.ah/` state) is not connected, or did not answer
+    /// (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem").
+    ///
+    /// Its own variant, rendered as `503 {"code": "executor_unavailable", …}`,
+    /// because a hosted server never falls back to its own disk: the caller
+    /// must be able to tell "retry when the executor is back" from every
+    /// other failure without parsing prose.
+    #[error("executor {executor_id} is unavailable: {detail}")]
+    ExecutorUnavailable {
+        /// The organization's executor that holds the workspace.
+        executor_id: String,
+        /// Why it cannot serve the request now.
+        detail: String,
+    },
 }
 
 /// The `422` body for [`ServerError::AdmissionRefused`].
@@ -167,6 +258,18 @@ pub struct AdmissionRefusedBody {
     pub detail: String,
     /// The field-level diagnostics.
     pub diagnostics: Vec<ah_rest_api_contract::FieldDiagnostic>,
+}
+
+/// The `503` body for [`ServerError::ExecutorUnavailable`]: the same `code`
+/// key as the `executor_unreachable` body of the executor-routed session routes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExecutorUnavailableBody {
+    /// Always `executor_unavailable`.
+    pub code: String,
+    /// The organization's executor that holds the workspace.
+    pub executor: String,
+    /// Why it cannot serve the request now.
+    pub detail: String,
 }
 
 /// The `409` body for [`ServerError::NoMatchingExecutor`].
@@ -342,6 +445,73 @@ impl ServerError {
                 detail: msg.clone(),
                 errors: Default::default(),
             },
+            ServerError::DataAuthRequired(reason) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/data-auth-required".to_string(),
+                title: "Data Endpoint Authentication Required".to_string(),
+                status: Some(StatusCode::UNAUTHORIZED.as_u16()),
+                detail: reason.clone(),
+                errors: Default::default(),
+            },
+            ServerError::DataSourceNotGranted(reason) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/data-source-not-granted".to_string(),
+                title: "Data Source Not Granted".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: reason.clone(),
+                errors: Default::default(),
+            },
+            ServerError::StepUpRequired { reason, methods } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/step-up-required".to_string(),
+                title: "Step-Up Required".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: reason.clone(),
+                errors: std::collections::HashMap::from([(
+                    "stepUpMethods".to_string(),
+                    methods.clone(),
+                )]),
+            },
+            ServerError::ReadBudgetExhausted {
+                reason,
+                retry_after_secs,
+            } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/read-budget-exhausted".to_string(),
+                title: "Read Budget Exhausted".to_string(),
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                detail: reason.clone(),
+                errors: retry_after_secs
+                    .map(|secs| {
+                        std::collections::HashMap::from([(
+                            "retryAfterSeconds".to_string(),
+                            vec![secs.to_string()],
+                        )])
+                    })
+                    .unwrap_or_default(),
+            },
+            ServerError::StepUpFailed(reason) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/step-up-failed".to_string(),
+                title: "Step-Up Failed".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: reason.clone(),
+                errors: Default::default(),
+            },
+            ServerError::StepUpLockedOut { retry_after_secs } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/step-up-locked-out".to_string(),
+                title: "Step-Up Locked Out".to_string(),
+                status: Some(StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                detail: format!(
+                    "too many step-up attempts failed; try again in {retry_after_secs} seconds"
+                ),
+                errors: std::collections::HashMap::from([(
+                    "retryAfterSeconds".to_string(),
+                    vec![retry_after_secs.to_string()],
+                )]),
+            },
+            ServerError::HistoryUnavailable(reason) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/history-unavailable".to_string(),
+                title: "History Unavailable".to_string(),
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                detail: reason.clone(),
+                errors: Default::default(),
+            },
             ServerError::ServiceUnavailable(msg) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/service-unavailable".to_string(),
                 title: "Service Unavailable".to_string(),
@@ -422,6 +592,14 @@ impl ServerError {
                     errors: Default::default(),
                 }
             }
+            // The real body is rendered by `IntoResponse` below.
+            ServerError::ExecutorUnavailable { detail, .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/executor-unavailable".to_string(),
+                title: "Executor Unavailable".to_string(),
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                detail: detail.clone(),
+                errors: Default::default(),
+            },
             // The real body is rendered by `IntoResponse` below, which carries
             // the diagnostics as data.
             ServerError::AdmissionRefused { diagnostics } => ProblemDetails {
@@ -430,6 +608,24 @@ impl ServerError {
                 status: Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16()),
                 detail: crate::admission::describe(diagnostics),
                 errors: Default::default(),
+            },
+            ServerError::ExecutorPlacementRefused {
+                detail,
+                connected_executors,
+                unmet,
+            } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/no-matching-executor".to_string(),
+                title: "No Matching Executor".to_string(),
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: detail.clone(),
+                errors: [
+                    ("connectedExecutors", connected_executors),
+                    ("unmet", unmet),
+                ]
+                .into_iter()
+                .filter(|(_, values)| !values.is_empty())
+                .map(|(key, values)| (key.to_string(), values.clone()))
+                .collect(),
             },
             // The real body is rendered by `IntoResponse` below, which carries
             // the unmet list as data rather than as prose.
@@ -488,6 +684,21 @@ impl IntoResponse for ServerError {
                     error: "admission_refused".to_string(),
                     detail: crate::admission::describe(diagnostics),
                     diagnostics: diagnostics.clone(),
+                }),
+            )
+                .into_response();
+        }
+        if let ServerError::ExecutorUnavailable {
+            executor_id,
+            detail,
+        } = &self
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ExecutorUnavailableBody {
+                    code: "executor_unavailable".to_string(),
+                    executor: executor_id.clone(),
+                    detail: detail.clone(),
                 }),
             )
                 .into_response();

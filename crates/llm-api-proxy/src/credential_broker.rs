@@ -160,6 +160,30 @@ impl BrokerEndpoint {
 // ---------------------------------------------------------------------------
 // The launch gate
 // ---------------------------------------------------------------------------
+//
+// # The gate's platform scope, stated rather than left to be found
+//
+// Every quantity this gate decides on is a Linux one. TPWI's third-party grant
+// credential isolation profile is written in `ptrace`, `/proc/$PID/{mem,environ}`,
+// `CAP_SYS_PTRACE` and yama-ptrace-scope, and the three readers here are
+// `/proc`-based: the broker's real uid, its dumpable state
+// (`/proc/<pid>/environ`'s owner) and its `RLIMIT_CORE` soft limit
+// (`/proc/<pid>/limits`).
+//
+// Off Linux all three take their fail-safe branch, so the gate REFUSES rather
+// than admitting anything it cannot verify -- which is the correct behaviour and
+// not a defect. What it cannot do is say why in the kernel's terms: a macOS
+// launch is refused `broker_gate_handshake_unreadable` where the decision table
+// expects `broker_colocated_with_agent`.
+//
+// Closing that gap is not a matter of porting the readers. macOS has no
+// equivalent of another process's `PR_SET_DUMPABLE` state, and no API to read
+// another process's `RLIMIT_CORE` at all; only the pid-to-real-uid reader has an
+// analogue (`proc_bsdshortinfo`'s `pbsi_ruid`). Supplying that one alone would
+// change the refusal's id without making the broker usable, so it is left
+// undone deliberately. The tests for these readers are `cfg(target_os = "linux")`
+// for the same reason: a fail-safe branch carries no information about the
+// property each one is asserting.
 
 /// Why a launch may not be served.
 ///
@@ -1099,6 +1123,10 @@ mod tests {
     /// The pid/uid reader reads the uid from `/proc`, agreeing with `getuid` for
     /// this process — the premise the launcher's isolation profile rests on,
     /// asserted rather than assumed.
+    ///
+    /// Linux only: the reader IS `/proc`, and so is the profile it is a premise
+    /// for (see the module's note on the gate's platform scope).
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_the_pid_and_uid_reader_reads_the_kernel() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1153,11 +1181,16 @@ mod tests {
         assert!(!forward_to_provider("host"));
     }
 
+    // Only the `cfg(target_os = "linux")` sweeps below call these, so on every
+    // other target they are dead code and the workspace's `-D warnings` clippy
+    // hook refuses the build. The gate matches their callers'.
+    #[cfg(target_os = "linux")]
     fn trusted() -> ah_config_types::session_trust::SessionTrustClass {
         ah_config_types::session_trust::SessionTrustClass::for_session(
             ah_config_types::session_trust::ThirdPartyGrantPresence::Absent,
         )
     }
+    #[cfg(target_os = "linux")]
     fn third_party() -> ah_config_types::session_trust::SessionTrustClass {
         ah_config_types::session_trust::SessionTrustClass::for_session(
             ah_config_types::session_trust::ThirdPartyGrantPresence::Present,
@@ -1174,6 +1207,13 @@ mod tests {
     /// **same-uid handshake directory under a grant**: a broker at this process's
     /// own uid must be refused, which is what makes the positive row in the
     /// namespace test about the uid rather than about the directory existing.
+    ///
+    /// Linux only: the table's expected *reasons* are the kernel-level ones, and
+    /// off Linux every row that needs a broker uid refuses earlier with
+    /// `broker_gate_handshake_unreadable` instead — the gate still refuses, it
+    /// just cannot say why in the kernel's terms (see the module's note on the
+    /// gate's platform scope).
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_the_broker_gate_decision_table_is_swept() {
         #[derive(Debug, Eq, PartialEq)]
@@ -1316,6 +1356,11 @@ mod tests {
     /// Every gate refusal arm is reachable, and each one's `Display` names its own
     /// id — a refusal whose rendering is wrong is as much a defect as one that never
     /// fires.
+    ///
+    /// Linux only, for the same reason as the decision-table sweep: the arms that
+    /// delegate their id to an `IsolationRefusal` are unreachable where the uid
+    /// behind that refusal cannot be read.
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_every_gate_refusal_renders_its_own_id() {
         let scratch = tempfile::tempdir().expect("tempdir");
@@ -1416,6 +1461,12 @@ mod tests {
     /// `an_unhardened_process_starts_dumpable` asserts in the broker crate) against
     /// the same pid with a **different** uid claimed, which must read as
     /// not-dumpable because the `/proc` entry is not owned by that uid.
+    ///
+    /// Linux only: the one-variable pair is two readings of `/proc/<pid>/environ`,
+    /// and where that path does not exist both readings take the fail-safe branch,
+    /// so the pair carries no information about which pid was named. macOS has no
+    /// equivalent at all — there is no API for another process's dumpable state.
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_the_broker_dumpable_reader_is_about_the_named_pid() {
         let me = ah_credential_broker::Pid(std::process::id());
@@ -1446,6 +1497,11 @@ mod tests {
     /// reading `core_dumps_disabled()`, which answers for the **calling** process,
     /// and the launcher's own soft limit is whatever the invoking shell left it at.
     /// The assertion below is the one-variable pair that makes the fix checkable.
+    ///
+    /// Linux only: the reader is `/proc/<pid>/limits`, and no other platform has a
+    /// way to read another process's `RLIMIT_CORE` — which is why the fail-safe
+    /// direction, not a second implementation, is what answers off Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_the_broker_core_dump_reader_is_about_the_named_pid() {
         let me = ah_credential_broker::Pid(std::process::id());
@@ -2118,6 +2174,7 @@ mod tests {
                             provider: Some("anthropic".to_string()),
                             permitted_accounts: binding_permits,
                             preferred_accounts: Vec::new(),
+                            device_id: None,
                         }),
                     )
                     .await

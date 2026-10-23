@@ -337,14 +337,16 @@ sub-session's contract (`launchSlot`). The contract is read back with
 records the contract its session launched under (`executionContract`).
 
 **`ah.launch.*` and `ah.workspace.*` are written only by the server.** The
-session record carries only `ah.launch.slot` — no launcher flag and no
-environment is stored in a label map. A request that names any of these
+session record carries only `ah.launch.slot`, and a session branch's child
+`ah.launch.resume` (the native session its branch seeded, which the executor
+resumes; see [Agent Time Travel](Agent-Time-Travel.md)) — no launcher flag and
+no environment is stored in a label map. A request that names any of these
 labels is refused with `400` on every route that creates a session
 (`POST /tasks`, `POST /sessions`, `spawnSession`); a branch drops its
 parent's `ah.workspace.*` (the child works in a copy of its own, and the
-parent's cleanup token would release the parent's tree) and keeps its
-parent's `ah.launch.slot` (the fork continues the parent's conversation
-under the same account).
+parent's cleanup token would release the parent's tree) and its parent's
+`ah.launch.resume`, and keeps its parent's `ah.launch.slot` (the fork
+continues the parent's conversation under the same account).
 
 #### Who records parentage
 
@@ -507,10 +509,10 @@ also lets the Manager fork its own execution (e.g. "try two
 implementation strategies in parallel from the same review point").
 
 In a hosted deployment the inherited fleet is the source session's
-executor: the branch runs there, where the snapshot lives, and never on
-the hosted server. The executor protocol cannot yet fork a workspace at a
-snapshot, so a hosted `branchSession` is refused with `501` until it can
-([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches-decided-placement-not-yet-implemented)).
+executor: that executor forks the snapshot it holds into the branch's
+workspace and the branch runs there, never on the hosted server, carrying the
+source session's conversation by prompt replay
+([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches)).
 
 #### `subscribeEvents`
 

@@ -923,7 +923,7 @@ pub async fn drive_settings_extras_tab(
 /// The Extras-tab dispatch for a single [`SettingsDialogState`], factored out of
 /// [`drive_settings_extras_tab`] so it is directly testable (the dashboard loop
 /// only adds the `view_model.settings_dialog` lookup around it). Mirrors
-/// [`drive_teams_tab_dialog`]: key handling accumulated the `extras.<name>.enabled`
+/// [`drive_teams_tab_dialog`]: key handling accumulated the `extensions.<name>.enabled`
 /// / `.options.<key>` fragment projection; here we drain it into a structured PUT
 /// and reload, or lazily load the effective set the first time the tab is shown,
 /// degrading to the gated notice when there is no live server.

@@ -126,6 +126,30 @@ pub struct UsageModelBreakdown {
     pub window_reset_at: Option<DateTime<Utc>>,
 }
 
+/// One limit window of a usage reading: one meter of the provider's usage
+/// page.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Default)]
+pub struct UsageWindow {
+    /// `""` for an account-wide window, otherwise the model family the meter
+    /// is limited to (`opus`, `sonnet`).
+    #[serde(default)]
+    pub scope: String,
+    /// The page's name for the meter, if it shows one.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Messages consumed in this window.
+    pub messages_used: u64,
+    /// This window's message limit, or none when undisclosed.
+    #[serde(default)]
+    pub messages_limit: Option<u64>,
+    /// This window's length in seconds.
+    pub window_seconds: u64,
+    /// UTC timestamp when this window resets, if shown.
+    #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    pub window_reset_at: Option<DateTime<Utc>>,
+}
+
 /// Usage-limit telemetry emitted by browser service adapters.
 ///
 /// This mirrors `electron-app/src/main/browser-automation/adapters/types.ts`.
@@ -143,6 +167,14 @@ pub struct UsageRecord {
     /// Optional provider/model-level breakdowns.
     #[serde(default)]
     pub model_breakdown: Vec<UsageModelBreakdown>,
+    /// Every limit window the page showed, one entry per meter, each with its
+    /// own counts, length and reset. When present, these are the reading's
+    /// windows and the top-level fields only repeat the first; when empty,
+    /// the top-level fields are the reading's one window. Adapters emit one
+    /// entry per meter and never sum meters or merge their windows
+    /// (`specs/Account-Limits-Dashboard.md` § Window kinds and scopes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<UsageWindow>,
     /// Provider identifier such as claude or gemini.
     pub provider: Option<String>,
     /// Provider-reported subscription tier, if visible.
@@ -192,8 +224,17 @@ pub struct HealthTelemetry {
     #[schemars(with = "Option<String>")]
     pub next_verify_after: Option<DateTime<Utc>>,
 
-    /// Rate limit information from the provider API
-    #[serde(default)]
+    /// The legacy usage snapshot of `accounts.toml`: one merged reading per
+    /// account, from before usage moved to the account limits store
+    /// (`specs/Account-Limits-Dashboard.md` § What happens to the
+    /// `accounts.toml` snapshot). Nothing writes it any more, and nothing
+    /// reads it but the one-time import
+    /// (`crate::account_limits::legacy_import`), whose daemon task clears it
+    /// once the store holds it ([`crate::account_limits::clear_imported_snapshots`]).
+    /// An absent value is not written, so a saved registry has no
+    /// `rate-limits` table once imported. It stays readable so older files
+    /// parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limits: Option<RateLimitInfo>,
 
     /// When the credential is expected to expire (if known)
@@ -229,26 +270,28 @@ impl HealthTelemetry {
         Self::default()
     }
 
-    /// Record a successful verification
-    pub fn record_success(
-        &mut self,
-        rate_limits: Option<RateLimitInfo>,
-        plan_tier: Option<String>,
-    ) {
+    /// Record a successful verification.
+    ///
+    /// Usage readings never land here: they are window observations of the
+    /// account limits store (`specs/Account-Limits-Dashboard.md` § What
+    /// happens to the `accounts.toml` snapshot, milestone AL9), so
+    /// `rate_limits` is left as it is.
+    pub fn record_success(&mut self, plan_tier: Option<String>) {
         self.last_verified = Some(Utc::now());
         self.last_verify_result = Some(VerifyResult::Success);
         self.consecutive_failures = 0;
         self.next_verify_after = None;
-        self.rate_limits = rate_limits;
         if plan_tier.is_some() {
             self.plan_tier = plan_tier;
         }
         self.verify_notes = None;
     }
 
-    /// Record usage telemetry without treating it as a credential verification probe.
-    pub fn record_usage_observation(&mut self, record: &UsageRecord) {
-        self.rate_limits = Some(RateLimitInfo::from_usage_record(record));
+    /// Record the plan tier a usage reading reported, if any. The reading's
+    /// windows go to the account limits store
+    /// (`crate::account_limits::usage_record_observations`), never to
+    /// `rate_limits`.
+    pub fn record_plan_tier(&mut self, record: &UsageRecord) {
         if let Some(tier) = record.tier.as_ref().filter(|tier| !tier.trim().is_empty()) {
             self.plan_tier = Some(tier.clone());
         }
@@ -300,6 +343,61 @@ pub enum AccountStatus {
     Inactive,
     Expired,
     Error,
+    /// The copy of a login that another device now holds
+    /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Retiring the other copies). A retired
+    /// account is never projected, refreshed, imported, pushed or used for a
+    /// launch; `ah credentials remove` deletes it.
+    Retired,
+}
+
+/// The holder record of a rotating login that one vault device holds alone
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Holding a login; the `[accounts.holder]`
+/// table of `accounts.toml`).
+///
+/// On the proxy host that holds the login, the remote LLM proxy refreshes it
+/// and serves it; every other copy is retired. The record carries no secret:
+/// the refresh token appears only as the SHA-256 recorded when custody started.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct HolderRecord {
+    /// The vault device id of the device that holds the login (as
+    /// `ah credentials device list` prints it).
+    pub device: String,
+    /// When custody started.
+    #[schemars(with = "String")]
+    pub since: DateTime<Utc>,
+    /// SHA-256 (lowercase hex) of the refresh token handed over when custody
+    /// started; finds the copies to retire.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub handed_over_refresh_token_sha256: String,
+    /// When the holder last committed a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub last_refresh: Option<DateTime<Utc>>,
+    /// The failure code of the last refresh
+    /// (`remote_proxy_held_credential_*`), or empty after a success.
+    #[serde(default)]
+    pub last_refresh_error: String,
+    /// Why the last refresh failed when the code alone does not say: the
+    /// provider's error code, or `interrupted_refresh`. Empty after a success.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_refresh_error_reason: String,
+}
+
+impl HolderRecord {
+    /// A record of custody starting now on `device`.
+    pub fn new(
+        device: impl Into<String>,
+        handed_over_refresh_token_sha256: impl Into<String>,
+    ) -> Self {
+        Self {
+            device: device.into(),
+            since: Utc::now(),
+            handed_over_refresh_token_sha256: handed_over_refresh_token_sha256.into(),
+            last_refresh: None,
+            last_refresh_error: String::new(),
+            last_refresh_error_reason: String::new(),
+        }
+    }
 }
 
 /// Account metadata and configuration
@@ -345,6 +443,20 @@ pub struct Account {
     /// [`crate::kind::CredentialKind::classify`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_kind: Option<crate::kind::CredentialKind>,
+
+    /// The server holding this account's login mailbox, as the base URL
+    /// `ah credentials email-forwarding setup` used (Inbound Email M3B,
+    /// `specs/Email-Login-Link-Forwarding.md` § "CLI"). Not secret: the
+    /// address itself is stored nowhere client-side. `ah credentials remove`
+    /// revokes the mailbox there before removing the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_mailbox_server: Option<String>,
+
+    /// The holder record of a rotating login one device holds alone
+    /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Holding a login). `None` for every
+    /// account that is not held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HolderRecord>,
 }
 
 impl Account {
@@ -362,6 +474,8 @@ impl Account {
             status: AccountStatus::Active,
             telemetry: HealthTelemetry::default(),
             credential_kind: None,
+            login_mailbox_server: None,
+            holder: None,
         }
     }
 
@@ -1218,26 +1332,26 @@ usage-percent = 10
         assert!(!telemetry.should_skip_verification());
         assert!(!telemetry.is_known_expired());
 
-        // Test record_success
-        telemetry.record_success(
-            Some(RateLimitInfo {
-                requests_used: Some(50),
-                requests_limit: Some(100),
-                requests_remaining: Some(50),
-                reset_at: None,
-                window_seconds: None,
-                observed_at: Utc::now(),
-                usage_percent: Some(50),
-                ..Default::default()
-            }),
-            Some("enterprise".to_string()),
-        );
+        // Test record_success. A legacy usage snapshot not yet imported is
+        // left exactly as it was: usage is the account limits store's (AL9).
+        let legacy = RateLimitInfo {
+            requests_used: Some(50),
+            requests_limit: Some(100),
+            requests_remaining: Some(50),
+            reset_at: None,
+            window_seconds: None,
+            observed_at: Utc::now(),
+            usage_percent: Some(50),
+            ..Default::default()
+        };
+        telemetry.rate_limits = Some(legacy.clone());
+        telemetry.record_success(Some("enterprise".to_string()));
 
         assert!(telemetry.last_verified.is_some());
         assert_eq!(telemetry.last_verify_result, Some(VerifyResult::Success));
         assert_eq!(telemetry.consecutive_failures, 0);
         assert!(telemetry.next_verify_after.is_none());
-        assert!(telemetry.rate_limits.is_some());
+        assert_eq!(telemetry.rate_limits, Some(legacy));
         assert_eq!(telemetry.plan_tier, Some("enterprise".to_string()));
 
         // Test record_failure

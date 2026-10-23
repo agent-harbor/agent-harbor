@@ -171,6 +171,32 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: tpwi-ledger-citations
+        name: TPWI ledger citations resolve to their parts
+        # M14 residual 10 split the campaign ledger into an index plus six
+        # parts. Platform's own `tpwi_m28_ledger_parts.rs` gates the citations
+        # under `platform/crates/`, driven from the sources it walks -- it
+        # cannot gate this repository's, because a source-driven parent walk is
+        # 5 329 files / 155 MB against platform's 349 / 12.1 MB, and the
+        # list-driven alternative is the transcribed-list anti-pattern the same
+        # unit's method forbids.
+        #
+        # A hook over the files prek SELECTS has neither cost. It gates a
+        # citation when its file is touched rather than continuously, which is
+        # the right shape: a reference breaks when someone edits it or when the
+        # ledger moves, and the ledger moving touches the parts.
+        #
+        # The needle is a PART filename, so the ~40 references to the SPEC
+        # document (`Third-Party-Web-Integration.md`, which the split did not
+        # touch) are excluded by shape rather than by a filter list. A quoted
+        # phrase is checked against the cited milestone's OWN extent, because a
+        # phrase found in a neighbouring milestone is a citation that resolves
+        # to the wrong place while looking correct.
+        entry: python3 scripts/hooks/check-ledger-citations.py
+        language: system
+        files: \.(rs|ts|tsx|toml|org|md)$
+        types: [file]
+
       - id: migrations-append-only
         name: database migrations are append-only (comment edits excepted)
         # Refuses a commit that deletes or renames an existing file under a
@@ -271,6 +297,18 @@ repos:
         entry: python3 -m unittest scripts/test_check_cache_substitution.py
         language: system
         files: ^scripts/(?:(?:check|test_check)_cache_substitution\.py|fixtures/cache-substitution/.*\.json)$
+        pass_filenames: false
+
+      - id: verify-macos-app-assembly
+        name: verify the Nix macOS app assembly scripts
+        # The `agent-harbor-macos-app` flake output (nix/macos-app.nix) runs
+        # these two scripts only inside an aarch64-darwin build, which most
+        # contributors cannot run. Their tests use a synthetic Electron.app and
+        # stub Mach-O tools, so a broken rebrand or dylib relocation is caught
+        # on any host instead of on the next Mac build.
+        entry: python3 -m unittest scripts/test_assemble_macos_app.py
+        language: system
+        files: ^scripts/(?:assemble-macos-app\.py|bundle-macos-dylib-closure\.sh|lib/macos-binary-utils\.sh|test_assemble_macos_app\.py)$
         pass_filenames: false
 
       - id: verify-drift-watcher-is-passive

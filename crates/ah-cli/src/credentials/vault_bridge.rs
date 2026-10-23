@@ -49,6 +49,10 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::credentials::sync_policy::{
+    self, CredentialOutcome, DroppedReason, OutcomeStatus, SESSION_TIER, device_bound_reason,
+    device_bound_refusal, registry_session_refusal,
+};
 use crate::credentials::vault_unlock;
 
 /// What a bridge pass did, per account (`name/agent` labels; no secrets).
@@ -60,12 +64,22 @@ pub struct BridgeReport {
     pub unchanged: Vec<String>,
     /// Pulled objects written into the registry.
     pub materialized: Vec<String>,
+    /// Local entries removed because another device deleted the account
+    /// (a deletion tombstone, Self-Hosted-Fleet G9c).
+    pub removed: Vec<String>,
     /// Pulled objects not applied because the local entry is newer.
     pub kept_local: Vec<String>,
     /// Entries skipped, each with the reason.
     pub skipped: Vec<String>,
     /// Non-fatal advisories (e.g. a rotating OAuth credential was synced).
     pub warnings: Vec<String>,
+    /// Credentials the sync policy refused outright (a device-bound session),
+    /// as `label: reason`. Unlike `skipped` this is the policy working, not a
+    /// failure, so it never makes a push exit non-zero.
+    pub refused: Vec<String>,
+    /// One entry per credential the pass looked at: its tier, what happened and
+    /// why (see [`CredentialOutcome`]).
+    pub outcomes: Vec<CredentialOutcome>,
 }
 
 impl BridgeReport {
@@ -73,9 +87,12 @@ impl BridgeReport {
         self.sealed.extend(other.sealed);
         self.unchanged.extend(other.unchanged);
         self.materialized.extend(other.materialized);
+        self.removed.extend(other.removed);
         self.kept_local.extend(other.kept_local);
         self.skipped.extend(other.skipped);
         self.warnings.extend(other.warnings);
+        self.refused.extend(other.refused);
+        self.outcomes.extend(other.outcomes);
     }
 }
 
@@ -115,6 +132,15 @@ pub fn rotating_credential_warning(label: &str) -> String {
         "{label} is a rotating OAuth credential (it carries a refresh token): if two machines \
          use it concurrently, the first refresh can invalidate the other copy (refresh-token \
          reuse detection). Prefer a long-lived token where the provider offers one."
+    )
+}
+
+/// The notice `ah credentials import` prints when it keeps a rotating login
+/// out of the vault.
+pub fn rotating_import_kept_local_note(label: &str) -> String {
+    format!(
+        "{label} was not sealed into the vault: it stays on this device unless you push it \
+         with `ah credentials push --include-rotating`."
     )
 }
 
@@ -166,6 +192,17 @@ fn open_payload(vault: &mut Vault, id: &str) -> Result<Option<RegistryVaultPaylo
     Ok(RegistryVaultPayload::parse(&plaintext))
 }
 
+/// Whether `(name, agent)` has a sealed copy in the vault that is not a
+/// holder tombstone (the account was opted into sync).
+pub fn has_sealed_copy(vault: &mut Vault, name: &str, agent: &AgentSoftware) -> bool {
+    matches!(open_payload(vault, &registry_object_id(name, agent)), Ok(Some(p)) if !p.tombstone)
+}
+
+/// Whether the object `id` opens under the UMK as a holder tombstone.
+pub fn is_tombstone_object(vault: &mut Vault, id: &str) -> bool {
+    matches!(open_payload(vault, id), Ok(Some(p)) if p.tombstone)
+}
+
 /// Seal `payload` under its object id unless the existing object already holds
 /// the same content. Requires an unlocked vault.
 fn seal_payload(vault: &mut Vault, payload: &RegistryVaultPayload) -> Result<SealOutcome> {
@@ -204,8 +241,9 @@ pub async fn seal_account(
 ///
 /// Rotating OAuth credentials (see [`RegistryVaultPayload::is_rotating`]) are
 /// only re-sealed when an object for them **already exists** — i.e. the user
-/// opted that account into sync by minting/adding/importing it with a vault, or
-/// by passing `include_rotating`. Fanning a rotating token out to every device
+/// opted that account into sync by minting/adding it with a vault, or by
+/// passing `include_rotating`. `import` never seals a rotating login, so an
+/// imported one is uploaded only with `include_rotating`. Fanning a rotating token out to every device
 /// silently would break it the first time two devices refresh.
 pub async fn reconcile_registry_into_vault(
     vault: &mut Vault,
@@ -213,44 +251,162 @@ pub async fn reconcile_registry_into_vault(
     passphrase: Option<&str>,
     include_rotating: bool,
 ) -> Result<BridgeReport> {
+    reconcile_registry_into_vault_except(
+        vault,
+        config,
+        passphrase,
+        include_rotating,
+        &BTreeMap::new(),
+    )
+    .await
+}
+
+/// [`reconcile_registry_into_vault`], skipping the accounts in `skip`
+/// (`(name, agent)` to the reason reported), which the caller has handled
+/// or must not seal (a handed-over login, one whose proxy custody could not
+/// be checked).
+///
+/// A held or retired account is never sealed
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins). For an account this
+/// device holds, the vault object is made a holder tombstone if it is not
+/// one yet (custody taken while the vault was locked).
+pub async fn reconcile_registry_into_vault_except(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    passphrase: Option<&str>,
+    include_rotating: bool,
+    skip: &BTreeMap<(String, String), String>,
+) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
     let registry = load_registry(config).await.context("load the credential registry")?;
+    // Removals made while the vault was locked become tombstones now.
+    for label in apply_pending_removals(vault, config).await? {
+        report.warnings.push(format!(
+            "{label}: sealed the removal recorded while the vault was locked"
+        ));
+    }
+    let this_device = ah_credentials::held::this_host_device_id(config);
     for account in &registry.accounts {
+        // One credential per pass of this block, so its outcome (and tier) is
+        // exact; `break 'item` ends the credential's decision.
+        let mut one = BridgeReport::default();
+        let mut tier = registry_tier(account);
         let label = account_label(&account.name, &account.agent);
-        let path = credential_file_path(config, &account.name, &account.agent, account.encrypted);
-        match path {
-            Ok(path) if path.is_file() => {}
-            _ => {
-                report.skipped.push(format!("{label}: no credential file"));
-                continue;
+        'item: {
+            if let Some(reason) =
+                skip.get(&(account.name.clone(), account.agent.cli_arg().to_string()))
+            {
+                one.skipped.push(format!("{label}: {reason}"));
+                break 'item;
             }
-        }
-        let payload = match registry_payload(config, account, passphrase).await {
-            Ok(payload) => payload,
-            Err(reason) => {
-                report.skipped.push(format!("{label}: {reason}"));
-                continue;
+            if account.status == ah_credentials::AccountStatus::Retired {
+                one.skipped.push(format!(
+                    "{label}: retired copy of a login another device holds; never synced"
+                ));
+                break 'item;
             }
-        };
-        let id = registry_object_id(&account.name, &account.agent);
-        if payload.is_rotating() && !include_rotating && vault.read_object(&id)?.is_none() {
-            report.skipped.push(format!(
-                "{label}: rotating OAuth credential not yet opted into sync \
-                 (pass --include-rotating to seal it)"
-            ));
-            continue;
-        }
-        match seal_payload(vault, &payload)? {
-            SealOutcome::Sealed(_) => {
-                if payload.is_rotating() {
-                    report.warnings.push(rotating_credential_warning(&label));
+            if let Some(holder) = &account.holder {
+                if Some(holder.device.as_str()) == this_device.as_deref() {
+                    let id = registry_object_id(&account.name, &account.agent);
+                    let is_tombstone = open_payload(vault, &id)?.is_some_and(|p| p.tombstone);
+                    if !is_tombstone {
+                        let tombstone = RegistryVaultPayload::tombstone(account, holder.clone());
+                        vault
+                            .seal_registry_credential(
+                                &account.name,
+                                account.agent.cli_arg(),
+                                &tombstone.to_bytes()?,
+                            )
+                            .context("seal a holder tombstone")?;
+                    }
                 }
-                report.sealed.push(label);
+                one.skipped.push(format!("{label}: held by the LLM proxy; never synced"));
+                break 'item;
             }
-            SealOutcome::Unchanged(_) => report.unchanged.push(label),
+            // The account was removed on another device and this copy predates
+            // the removal: sealing it would resurrect it. `pull` retires it. A
+            // copy created after the removal (the name was re-added) seals over
+            // the tombstone as usual.
+            let id = registry_object_id(&account.name, &account.agent);
+            if let Some(existing) = open_payload(vault, &id)? {
+                if let Some(deleted_at) = existing.deleted_at.filter(|_| existing.tombstone) {
+                    if account.created <= deleted_at {
+                        one.skipped.push(format!(
+                            "{label}: removed on another device; not sealed (run `ah credentials \
+                             pull` to retire this copy)"
+                        ));
+                        break 'item;
+                    }
+                }
+            }
+            let path =
+                credential_file_path(config, &account.name, &account.agent, account.encrypted);
+            match path {
+                Ok(path) if path.is_file() => {}
+                _ => {
+                    one.skipped.push(format!("{label}: no credential file"));
+                    break 'item;
+                }
+            }
+            let payload = match registry_payload(config, account, passphrase).await {
+                Ok(payload) => payload,
+                Err(reason) => {
+                    one.skipped.push(format!("{label}: {reason}"));
+                    break 'item;
+                }
+            };
+            if payload.is_rotating() && account.credential_kind.is_none() {
+                tier = "rotating-token".to_string();
+            }
+            // A device-bound (DBSC) session is refused unconditionally: no opt-in
+            // flag and no earlier seal changes that.
+            let refusal = registry_session_refusal(&payload.credential);
+            if !refusal.is_empty() {
+                one.refuse(
+                    label.clone(),
+                    tier.clone(),
+                    device_bound_reason(&refusal),
+                    refusal,
+                );
+                break 'item;
+            }
+            let id = registry_object_id(&account.name, &account.agent);
+            if payload.is_rotating() && !include_rotating && vault.read_object(&id)?.is_none() {
+                one.skipped.push(format!(
+                    "{label}: rotating OAuth credential not yet opted into sync \
+                 (pass --include-rotating to seal it)"
+                ));
+                break 'item;
+            }
+            match seal_payload(vault, &payload)? {
+                SealOutcome::Sealed(_) => {
+                    if payload.is_rotating() {
+                        one.warnings.push(rotating_credential_warning(&label));
+                    }
+                    one.sealed.push(label);
+                }
+                // Already sealed at mint/add (which printed the warning) or by an
+                // earlier push: no second warning
+                // (specs/Credential-Minting-and-Sync.md "Minting or adding a rotating
+                // login").
+                SealOutcome::Unchanged(_) => one.unchanged.push(label),
+            }
         }
+        one.derive_outcomes(&tier);
+        report.merge(one);
     }
     Ok(report)
+}
+
+/// The tier a registry account is reported under: its recorded
+/// `credential_kind` (`long-lived-issued-token`, `rotating-token`, ...), or
+/// `unclassified` when it has none.
+fn registry_tier(account: &Account) -> String {
+    account
+        .credential_kind
+        .and_then(|kind| serde_json::to_value(kind).ok())
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unclassified".to_string())
 }
 
 /// Snapshot the decrypted envelopes of every personal agent-login object, taken
@@ -330,10 +486,33 @@ pub async fn materialize_into_registry(
 ) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
     for id in ids.iter().filter(|id| id.starts_with("acct_")) {
-        let one = materialize_one(vault, config, id, previous.get(id), passphrase).await?;
+        let mut one = materialize_one(vault, config, id, previous.get(id), passphrase).await?;
+        let tier = pulled_tier(vault, id);
+        one.derive_outcomes(&tier);
         report.merge(one);
     }
     Ok(report)
+}
+
+/// The tier a pulled object is reported under, read from its (already sealed
+/// and verified) envelope: the profile session tier, the registry
+/// `credential_kind`, or `unclassified` when the object is not an envelope.
+fn pulled_tier(vault: &mut Vault, id: &str) -> String {
+    if let Ok(Some(payload)) = open_payload(vault, id) {
+        if payload.account.credential_kind.is_none() && payload.is_rotating() {
+            return "rotating-token".to_string();
+        }
+        return payload
+            .account
+            .credential_kind
+            .and_then(|kind| serde_json::to_value(kind).ok())
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unclassified".to_string());
+    }
+    if matches!(open_browser_profile_payload(vault, id), Ok(Some(_))) {
+        return SESSION_TIER.to_string();
+    }
+    "unclassified".to_string()
 }
 
 async fn materialize_one(
@@ -347,6 +526,10 @@ async fn materialize_one(
     let remote = match open_payload(vault, id) {
         Ok(Some(payload)) => payload,
         Ok(None) => {
+            // An enrolled hard factor (TOTP seed, soft passkey).
+            if let Ok(Some(factor)) = sync_policy::open_factor_payload(vault, id) {
+                return sync_policy::materialize_factor(config, id, &factor, passphrase).await;
+            }
             if let Ok(Some(bp_payload)) = open_browser_profile_payload(vault, id) {
                 match agent_browser_profiles::resolve_base_dir() {
                     Ok(base_dir) => {
@@ -387,6 +570,38 @@ async fn materialize_one(
 
     let registry = load_registry(config).await.context("load the credential registry")?;
     let local = registry.find_account_by_name_and_agent(&meta.name, &meta.agent).cloned();
+
+    // A deletion tombstone (Self-Hosted-Fleet G9c): the operator removed the
+    // account on another device. It is never materialized as a credential; it
+    // removes this device's copy, unless that copy was created after the
+    // removal (the name was re-added here).
+    if remote.is_deletion() {
+        return apply_deletion(config, &remote, local.as_ref(), label).await;
+    }
+
+    // A holder tombstone (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins)
+    // is never materialized: it retires the local copies of the account on
+    // every device except the holder.
+    if remote.tombstone {
+        let (retired, warnings) = crate::credentials::custody::apply_tombstone(config, &remote)
+            .await
+            .with_context(|| format!("retire the local copies of {label}"))?;
+        if retired.is_empty() {
+            report.unchanged.push(label);
+        }
+        report.skipped.extend(retired);
+        report.warnings.extend(warnings);
+        return Ok(report);
+    }
+    if let Some(local) = &local {
+        if local.status == ah_credentials::AccountStatus::Retired || local.holder.is_some() {
+            report.skipped.push(format!(
+                "{label}: the local entry is held by the LLM proxy or retired; a pulled copy is \
+                 not applied over it (`ah credentials remove` a retired copy first)"
+            ));
+            return Ok(report);
+        }
+    }
 
     let Some(local) = local else {
         // New account on this device.
@@ -480,6 +695,348 @@ async fn materialize_one(
     }
     report.materialized.push(label);
     Ok(report)
+}
+
+// =============================================================================
+// Deleting an account across devices (Self-Hosted-Fleet G9c)
+// =============================================================================
+
+/// File, under the credentials directory, that records removals made while the
+/// vault could not be unlocked. It holds account metadata (the registry's own
+/// non-secret fields) and the removal time, never a credential.
+const PENDING_REMOVALS_FILE: &str = "pending-removals.json";
+
+/// One removal waiting for an unlocked vault to be sealed as a tombstone.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PendingRemoval {
+    account: Account,
+    deleted_at: DateTime<Utc>,
+}
+
+/// What recording an account's removal in the vault did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalSync {
+    /// The account was never sealed into the vault (no other device can hold
+    /// it from this one), so there is nothing to propagate.
+    NotSynced,
+    /// A deletion tombstone is sealed; the next push uploads it and a pull on
+    /// another device removes its copy.
+    Tombstoned,
+    /// The vault could not be unlocked here; the removal is recorded and is
+    /// sealed by the next unlocked `push`/`sync` or background sync pass. The
+    /// string says why.
+    Pending(String),
+    /// A holder tombstone (a proxy host holds this login) already stands for
+    /// the account and is kept: custody outranks a plain removal.
+    HolderKept,
+}
+
+impl RemovalSync {
+    /// A stable machine word (`--json`) and a sentence for the operator.
+    pub fn describe(&self) -> (&'static str, String) {
+        match self {
+            Self::NotSynced => (
+                "not-synced",
+                "This account was never synced, so no other device holds it from here.".to_string(),
+            ),
+            Self::Tombstoned => (
+                "tombstoned",
+                "Recorded the removal in the vault; the next push or background sync removes the \
+                 account on your other devices."
+                    .to_string(),
+            ),
+            Self::Pending(reason) => (
+                "pending",
+                format!("The removal is recorded but not yet in the vault: {reason}."),
+            ),
+            Self::HolderKept => (
+                "holder-kept",
+                "The LLM proxy host holds this login, and its custody record is kept.".to_string(),
+            ),
+        }
+    }
+}
+
+fn pending_removals_path(config: &CredentialsConfig) -> Result<std::path::PathBuf> {
+    Ok(config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?
+        .join(PENDING_REMOVALS_FILE))
+}
+
+fn read_pending_removals(config: &CredentialsConfig) -> Result<Vec<PendingRemoval>> {
+    let path = pending_removals_path(config)?;
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse the pending removals {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("read the pending removals {}", path.display())),
+    }
+}
+
+fn write_pending_removals(config: &CredentialsConfig, pending: &[PendingRemoval]) -> Result<()> {
+    let path = pending_removals_path(config)?;
+    if pending.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+        };
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(pending).context("encode the pending removals")?;
+    // Written next to its destination and renamed, so a crash leaves the old
+    // ledger rather than half a new one.
+    let tmp = path.with_extension("json.tmp");
+    // A leftover temp file from a crash could carry looser permissions.
+    let _ = std::fs::remove_file(&tmp);
+    // Owner-only from the first byte (not chmod after the write): the ledger is
+    // account metadata, but it is not for other users of the machine.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write as _;
+        let mut file = options.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        file.write_all(&bytes).with_context(|| format!("write {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).with_context(|| format!("replace {}", path.display()))
+}
+
+/// Seal the deletion tombstone of `account` into the (unlocked) vault. A
+/// holder tombstone already standing for the account is kept; a deletion
+/// tombstone already standing is left alone (no version churn).
+fn seal_deletion_tombstone(
+    vault: &mut Vault,
+    account: &Account,
+    deleted_at: DateTime<Utc>,
+) -> Result<RemovalSync> {
+    let id = registry_object_id(&account.name, &account.agent);
+    if let Some(existing) = open_payload(vault, &id)? {
+        if existing.tombstone && !existing.is_deletion() {
+            return Ok(RemovalSync::HolderKept);
+        }
+        if existing.is_deletion() {
+            return Ok(RemovalSync::Tombstoned);
+        }
+    }
+    let tombstone = RegistryVaultPayload::deletion_tombstone(account, deleted_at);
+    vault
+        .seal_registry_credential(
+            &account.name,
+            account.agent.cli_arg(),
+            &tombstone.to_bytes()?,
+        )
+        .context("seal a deletion tombstone")?;
+    Ok(RemovalSync::Tombstoned)
+}
+
+/// Record, in the vault, that the operator removed `account` from this
+/// device's registry: the other half of `ah credentials remove`.
+///
+/// Only an account this vault already sealed (a live object under its id, or
+/// one the sync ledger knows) gets a tombstone: an account the sync policy
+/// never sealed (a rotating login that was not opted in, a refused
+/// device-bound session) has nothing to propagate, and a skipped or refused
+/// credential never becomes a deletion. With the vault locked and no
+/// non-interactive unlock available the removal is recorded in the pending
+/// ledger instead, so a locked vault cannot lose it
+/// ([`apply_pending_removals`]).
+pub async fn sync_removal(config: &CredentialsConfig, account: &Account) -> Result<RemovalSync> {
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let mut vault = Vault::open(&credentials_dir);
+    if !vault.is_initialized() {
+        return Ok(RemovalSync::NotSynced);
+    }
+    let id = registry_object_id(&account.name, &account.agent);
+    if !vault.read_sync_state()?.objects.contains_key(&id) {
+        return Ok(RemovalSync::NotSynced);
+    }
+    let deleted_at = Utc::now();
+    let unlocked =
+        vault_unlock::try_unlock_vault(&mut vault, None, vault_unlock::PromptPolicy::IfTerminal);
+    if !matches!(unlocked, Ok(Some(_))) {
+        let mut pending = read_pending_removals(config)?;
+        pending.retain(|p| !(p.account.name == account.name && p.account.agent == account.agent));
+        pending.push(PendingRemoval {
+            account: account.clone(),
+            deleted_at,
+        });
+        write_pending_removals(config, &pending)?;
+        return Ok(RemovalSync::Pending(
+            "the vault is locked; unlock it (`ah credentials unlock`) and the next push or \
+             background sync seals the removal"
+                .to_string(),
+        ));
+    }
+    let outcome = seal_deletion_tombstone(&mut vault, account, deleted_at)?;
+    vault.lock();
+    Ok(outcome)
+}
+
+/// Seal the removals recorded while the vault was locked. Called with an
+/// unlocked `vault` at the start of a push reconcile and of a background sync
+/// pass. Returns the labels sealed. A removal whose name was re-added since is
+/// dropped from the ledger without a tombstone (the account is back).
+pub async fn apply_pending_removals(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+) -> Result<Vec<String>> {
+    let pending = read_pending_removals(config)?;
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let registry = load_registry(config).await.context("load the credential registry")?;
+    let mut applied = Vec::new();
+    for removal in &pending {
+        let readded = registry
+            .find_account_by_name_and_agent(&removal.account.name, &removal.account.agent)
+            .is_some_and(|current| current.created > removal.deleted_at);
+        if !readded {
+            seal_deletion_tombstone(vault, &removal.account, removal.deleted_at)?;
+            applied.push(account_label(&removal.account.name, &removal.account.agent));
+        }
+    }
+    write_pending_removals(config, &[])?;
+    Ok(applied)
+}
+
+/// Remove `account` from this device's registry and delete its credential
+/// files. Used by a pull that applies another device's deletion tombstone;
+/// `ah credentials remove` removes the registry entry through its own registry
+/// handle and shares [`remove_credential_files`].
+pub async fn remove_local_account(config: &CredentialsConfig, account: &Account) -> Result<()> {
+    let mut registry = load_registry(config).await.context("load the credential registry")?;
+    registry.remove_account_by_name_and_agent(&account.name, &account.agent);
+    save_registry(config, &registry).await.context("save the credential registry")?;
+    remove_credential_files(config, account).await
+}
+
+/// Delete `account`'s credential files (both the plain and the encrypted
+/// variant) and its key directory once empty.
+pub async fn remove_credential_files(config: &CredentialsConfig, account: &Account) -> Result<()> {
+    for encrypted in [true, false] {
+        let path = credential_file_path(config, &account.name, &account.agent, encrypted)?;
+        if path.exists() {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        if let Some(parent) = path.parent() {
+            // Only succeeds when the account's directory is empty.
+            let _ = tokio::fs::remove_dir(parent).await;
+        }
+    }
+    Ok(())
+}
+
+/// Apply a pulled deletion tombstone to this device's copy of the account.
+///
+/// The copy is removed unless it is held by the LLM proxy or retired (custody
+/// outranks a removal), or was created after the removal (the name was re-added
+/// here, which the next push seals over the tombstone). No local copy is
+/// already the outcome and is reported unchanged.
+async fn apply_deletion(
+    config: &CredentialsConfig,
+    tombstone: &RegistryVaultPayload,
+    local: Option<&Account>,
+    label: String,
+) -> Result<BridgeReport> {
+    let mut report = BridgeReport::default();
+    let Some(deleted_at) = tombstone.deleted_at else {
+        return Ok(report);
+    };
+    match local {
+        None => report.unchanged.push(label),
+        Some(local)
+            if local.holder.is_some() || local.status == ah_credentials::AccountStatus::Retired =>
+        {
+            report.skipped.push(format!(
+                "{label}: removed on another device, but this entry is held by the LLM proxy or \
+                 retired; it is kept (`ah credentials remove` it to confirm)"
+            ));
+        }
+        Some(local) if local.created > deleted_at => report.kept_local.push(label),
+        Some(local) => {
+            remove_local_account(config, local)
+                .await
+                .with_context(|| format!("remove {label}, deleted on another device"))?;
+            report.removed.push(label);
+        }
+    }
+    Ok(report)
+}
+
+// =============================================================================
+// Encrypted-at-rest accounts launch through the unlocked vault (G9b)
+// =============================================================================
+
+/// Read an account's credential for a launch.
+///
+/// A plaintext registry entry is read as always. An entry the registry records
+/// as **encrypted at rest** cannot be read without its passphrase, and a launch
+/// has none. The vault holds the same credential sealed under the UMK, so the
+/// launch reads it from there when the vault can be unlocked without a prompt
+/// (`AH_VAULT_PASSPHRASE`, the passphrase file or the OS keystore). When it
+/// cannot, the error names the remedy instead of the bare "passphrase
+/// required". Nothing here prints or logs a credential.
+pub async fn read_account_credentials_for_launch(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<serde_json::Value> {
+    if account.encrypted {
+        match read_through_vault(config, account) {
+            Ok(Some(credential)) => return Ok(credential),
+            Ok(None) => {}
+            Err(reason) => {
+                // The registry read below fails with the plain reason; add
+                // why the vault could not stand in for the passphrase.
+                let error = match read_account_credentials(config, account, None).await {
+                    Ok(credential) => return Ok(credential),
+                    Err(error) => error,
+                };
+                // Keep the typed error in the chain: the launch classifies it.
+                return Err(anyhow::Error::new(error).context(format!(
+                    "the vault could not provide it either ({reason}); unlock the vault \
+                     (`ah credentials unlock`, or set AH_VAULT_PASSPHRASE) and launch again"
+                )));
+            }
+        }
+    }
+    Ok(read_account_credentials(config, account, None).await?)
+}
+
+/// The credential of `account` from the vault object that holds it. `Ok(None)`
+/// when this device has no vault or the vault holds no live copy (the registry
+/// read then reports its own error); `Err(reason)` when the vault exists but
+/// cannot be unlocked here without a prompt.
+fn read_through_vault(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> std::result::Result<Option<serde_json::Value>, String> {
+    let credentials_dir = config.storage_dir().map_err(|e| e.to_string())?;
+    let mut vault = Vault::open(&credentials_dir);
+    if !vault.is_initialized() {
+        return Ok(None);
+    }
+    let id = registry_object_id(&account.name, &account.agent);
+    if vault.read_object(&id).map_err(|e| e.to_string())?.is_none() {
+        return Ok(None);
+    }
+    match vault_unlock::try_unlock_vault(&mut vault, None, vault_unlock::PromptPolicy::Never) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err("the vault is locked".to_string()),
+        Err(e) => return Err(format!("{e:#}")),
+    }
+    let payload = open_payload(&mut vault, &id).map_err(|e| format!("{e:#}"))?;
+    vault.lock();
+    Ok(payload.filter(|p| !p.tombstone).map(|p| p.credential))
 }
 
 fn local_key_file_present(config: &CredentialsConfig, account: &Account) -> bool {
@@ -579,6 +1136,28 @@ pub fn seal_after_store_note(outcome: &SealAfterStore) -> String {
 /// Format tag for an Agent Harbor managed browser profile sealed in the vault.
 pub const BROWSER_PROFILE_VAULT_PAYLOAD_FORMAT: &str = "ah-browser-profile-session/v1";
 
+/// Why a managed browser profile directory produced no [`BrowserProfileVaultPayload`].
+///
+/// [`reconcile_browser_profiles_into_vault`] reports the two cases differently:
+/// a profile that holds no cookies has nothing to push (an advisory), while an
+/// unreadable or invalid profile is one the user expected to sync and did not
+/// (a skip, which makes `ah credentials push` fail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserProfilePayloadError {
+    /// The profile has no Chromium cookie database, or an empty one.
+    NoCookies(String),
+    /// The profile's metadata or cookie database cannot be read or is invalid.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for BrowserProfilePayloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoCookies(reason) | Self::Unreadable(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Sealed plaintext envelope for an Agent Harbor managed browser profile (`<profile>/metadata.json`
 /// plus normalized cookies from `<profile>/browsers/chromium/Default/Cookies`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -601,9 +1180,12 @@ pub struct BrowserProfileVaultPayload {
 
 impl BrowserProfileVaultPayload {
     /// Build a vault payload from an on-disk Agent Harbor browser profile directory.
-    pub fn from_profile_dir(profile_dir: &Path) -> std::result::Result<Self, String> {
-        let discovered = agent_browser_profiles::load_profile(profile_dir)
-            .map_err(|e| format!("cannot load profile metadata: {e}"))?;
+    pub fn from_profile_dir(
+        profile_dir: &Path,
+    ) -> std::result::Result<Self, BrowserProfilePayloadError> {
+        let discovered = agent_browser_profiles::load_profile(profile_dir).map_err(|e| {
+            BrowserProfilePayloadError::Unreadable(format!("cannot load profile metadata: {e}"))
+        })?;
         let default_chromium = profile_dir.join("browsers").join("chromium").join("Default");
         let root_chromium = profile_dir.join("browsers").join("chromium");
         let default_store =
@@ -611,7 +1193,9 @@ impl BrowserProfileVaultPayload {
         let root_store =
             browser_credentials_migration::chromium::ChromiumCookieStore::new(&root_chromium);
         if !default_store.cookie_db_path().exists() && !root_store.cookie_db_path().exists() {
-            return Err("no Chromium Cookies database in profile".to_string());
+            return Err(BrowserProfilePayloadError::NoCookies(
+                "no Chromium Cookies database in profile".to_string(),
+            ));
         }
 
         let cookie_rank = |c: &browser_credentials_migration::Cookie| -> (bool, i64, i64, i64) {
@@ -634,9 +1218,9 @@ impl BrowserProfileVaultPayload {
             if !store.cookie_db_path().exists() {
                 continue;
             }
-            let store_cookies = store
-                .read_all_cookies_decrypted()
-                .map_err(|e| format!("cannot read cookies: {e}"))?;
+            let store_cookies = store.read_all_cookies_decrypted().map_err(|e| {
+                BrowserProfilePayloadError::Unreadable(format!("cannot read cookies: {e}"))
+            })?;
             for cookie in store_cookies {
                 let key = (
                     cookie.domain.clone(),
@@ -655,7 +1239,9 @@ impl BrowserProfileVaultPayload {
 
         let cookies: Vec<browser_credentials_migration::Cookie> = merged.into_values().collect();
         if cookies.is_empty() {
-            return Err("profile cookie database is empty".to_string());
+            return Err(BrowserProfilePayloadError::NoCookies(
+                "profile cookie database is empty".to_string(),
+            ));
         }
 
         let now = Utc::now().timestamp();
@@ -706,7 +1292,11 @@ impl BrowserProfileVaultPayload {
     }
 }
 
-fn open_browser_profile_payload(
+/// Open the local vault object `id` as a [`BrowserProfileVaultPayload`]:
+/// `Ok(None)` when there is no such personal object or it holds something
+/// else. The copy this device last pushed or pulled; the stale-session check
+/// of `ah chat-history backfill` falls back to it when the relay is unreachable.
+pub(crate) fn open_browser_profile_payload(
     vault: &mut Vault,
     id: &str,
 ) -> Result<Option<BrowserProfileVaultPayload>> {
@@ -736,8 +1326,24 @@ pub fn seal_browser_profile(vault: &mut Vault, profile_dir: &Path) -> Result<Sea
     Ok(SealOutcome::Sealed(sealed))
 }
 
-/// Reconcile all Agent Harbor managed browser profiles under `base_dir` that hold
-/// non-empty cookie stores into the unlocked vault before a push.
+/// Reconcile all Agent Harbor managed browser profiles under `base_dir` into the
+/// unlocked vault before a push.
+///
+/// Every directory under `base_dir` that carries a `metadata.json` is a managed
+/// profile, and each one lands in exactly one bucket of the returned report, so
+/// none is dropped silently:
+///
+/// - `sealed` / `unchanged` — the profile's cookies are (now) in the vault;
+/// - `warnings` — the profile holds no cookies, so there is nothing to push;
+/// - `skipped` — the profile could not be pushed, as
+///   `"<name>/browser-profile: <reason>"`. The reasons are: unreadable or
+///   invalid metadata, a `metadata.json` naming another profile than its
+///   directory, an unreadable cookie database, a vault object id already used
+///   by another profile name ([`ah_vault::object_id`] maps `@` and `_` alike),
+///   an existing vault object this device cannot open, or a sealing failure.
+///
+/// `ah credentials push` exits non-zero when `skipped` is non-empty. An `Err` is
+/// returned only when `base_dir` itself cannot be listed.
 pub fn reconcile_browser_profiles_into_vault(
     vault: &mut Vault,
     base_dir: &Path,
@@ -747,32 +1353,144 @@ pub fn reconcile_browser_profiles_into_vault(
         return Ok(report);
     }
     let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(base_dir)
-        .context("read browser profiles base dir")?
+        .with_context(|| format!("read browser profiles dir {}", base_dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir() && p.join("metadata.json").is_file())
         .collect();
     entries.sort();
 
+    // Vault object id -> the profile name that claimed it in this pass.
+    let mut claimed: BTreeMap<String, String> = BTreeMap::new();
     for profile_dir in entries {
-        let payload = match BrowserProfileVaultPayload::from_profile_dir(&profile_dir) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let label = browser_profile_label(&payload.profile_name);
-        let id = browser_profile_object_id(&payload.profile_name);
-        if let Some(existing) = open_browser_profile_payload(vault, &id)? {
-            if existing.same_content(&payload) {
-                report.unchanged.push(label);
-                continue;
+        let dir_name = profile_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let label = browser_profile_label(&dir_name);
+        match reconcile_one_browser_profile(vault, &profile_dir, &dir_name, &mut claimed) {
+            ProfileReconcile::Sealed => {
+                report.sealed.push(label.clone());
+                report.note(label, SESSION_TIER, OutcomeStatus::Synced, None);
+            }
+            ProfileReconcile::Unchanged => {
+                report.unchanged.push(label.clone());
+                report.note(label, SESSION_TIER, OutcomeStatus::Unchanged, None);
+            }
+            ProfileReconcile::NothingToPush(reason) => {
+                report.warnings.push(format!("{label}: nothing to push ({reason})"));
+                report.note(
+                    label,
+                    SESSION_TIER,
+                    OutcomeStatus::Skipped,
+                    Some(format!("nothing to push ({reason})")),
+                );
+            }
+            ProfileReconcile::Refused(dropped) => {
+                report.refuse(label, SESSION_TIER, device_bound_reason(&dropped), dropped);
+            }
+            ProfileReconcile::Skipped(reason) => {
+                report.skipped.push(format!("{label}: {reason}"));
+                report.note(label, SESSION_TIER, OutcomeStatus::Skipped, Some(reason));
             }
         }
-        let bytes = payload.to_bytes()?;
-        vault
-            .seal_registry_credential(&payload.profile_name, "browser-profile", &bytes)
-            .context("seal browser profile into the vault")?;
-        report.sealed.push(label);
     }
     Ok(report)
+}
+
+/// The outcome of reconciling one managed browser profile directory.
+enum ProfileReconcile {
+    Sealed,
+    Unchanged,
+    NothingToPush(String),
+    /// A device-bound (DBSC) session: refused by policy, with the dropped items.
+    Refused(Vec<DroppedReason>),
+    Skipped(String),
+}
+
+/// Reconcile the profile in `profile_dir` (named `dir_name`) into the vault.
+/// `claimed` records the object ids earlier profiles of the same pass sealed.
+fn reconcile_one_browser_profile(
+    vault: &mut Vault,
+    profile_dir: &Path,
+    dir_name: &str,
+    claimed: &mut BTreeMap<String, String>,
+) -> ProfileReconcile {
+    use ProfileReconcile::{NothingToPush, Refused, Sealed, Skipped, Unchanged};
+
+    let payload = match BrowserProfileVaultPayload::from_profile_dir(profile_dir) {
+        Ok(payload) => payload,
+        Err(BrowserProfilePayloadError::NoCookies(reason)) => return NothingToPush(reason),
+        Err(BrowserProfilePayloadError::Unreadable(reason)) => return Skipped(reason),
+    };
+    // A pull materializes the profile under the name its metadata carries, so a
+    // mismatch would move it to another directory on every other device.
+    if payload.profile_name != dir_name {
+        return Skipped(format!(
+            "metadata.json names profile '{}', but its directory is '{dir_name}'",
+            payload.profile_name
+        ));
+    }
+    // Structural policy: a device-bound session never leaves the device, however
+    // it got into the profile (a hand-made profile, an old import).
+    let dropped = profile_device_bound_refusal(&payload);
+    if !dropped.is_empty() {
+        return Refused(dropped);
+    }
+    let id = browser_profile_object_id(&payload.profile_name);
+    if let Some(other) = claimed.get(&id) {
+        return Skipped(format!(
+            "its vault object id {id} is already used by profile '{other}'; rename one of them"
+        ));
+    }
+    claimed.insert(id.clone(), payload.profile_name.clone());
+
+    match open_browser_profile_payload(vault, &id) {
+        // Another device sealed a different profile whose name maps to this id;
+        // sealing over it would replace that profile everywhere.
+        Ok(Some(existing)) if existing.profile_name != payload.profile_name => {
+            return Skipped(format!(
+                "its vault object id {id} already holds profile '{}'; rename one of them",
+                existing.profile_name
+            ));
+        }
+        Ok(Some(existing)) if existing.same_content(&payload) => return Unchanged,
+        Ok(_) => {}
+        Err(e) => return Skipped(format!("cannot open its existing vault object: {e:#}")),
+    }
+    let bytes = match payload.to_bytes() {
+        Ok(bytes) => bytes,
+        Err(e) => return Skipped(format!("cannot serialize the profile: {e:#}")),
+    };
+    match vault.seal_registry_credential(&payload.profile_name, "browser-profile", &bytes) {
+        Ok(_) => Sealed,
+        Err(e) => Skipped(format!("cannot seal it into the vault: {e:#}")),
+    }
+}
+
+/// The dropped items that make `payload`'s cookie jar device-bound (empty when
+/// the session may be synced). See [`device_bound_refusal`].
+fn profile_device_bound_refusal(payload: &BrowserProfileVaultPayload) -> Vec<DroppedReason> {
+    device_bound_refusal(payload.cookies.iter().map(|c| (c.domain.clone(), c.name.clone())))
+}
+
+/// Whether vault object `id` holds a managed browser profile that has no
+/// directory under `base_dir` on this device yet.
+///
+/// The profile name is read from the sealed envelope rather than recovered from
+/// `id`: the id is sanitized (`alice@example.test` becomes `alice_example.test`),
+/// so it does not spell the directory name of an email-named profile. Any
+/// object that is not a browser profile, or that cannot be opened, is reported
+/// as not missing; [`materialize_into_registry`] reports unreadable objects
+/// when they are pulled.
+pub fn browser_profile_missing_locally(vault: &mut Vault, base_dir: &Path, id: &str) -> bool {
+    if !(id.starts_with("acct_") && id.ends_with("_browser-profile")) {
+        return false;
+    }
+    let Ok(Some(payload)) = open_browser_profile_payload(vault, id) else {
+        return false;
+    };
+    agent_browser_profiles::validate_profile_name(&payload.profile_name).is_ok()
+        && !base_dir.join(&payload.profile_name).join("metadata.json").exists()
 }
 
 /// Materialize a pulled [`BrowserProfileVaultPayload`] into `base_dir/<profile_name>/`.
@@ -793,6 +1511,14 @@ pub fn materialize_browser_profile_in_dir(
     }
     if let Err(e) = agent_browser_profiles::validate_profile_name(&remote.profile_name) {
         report.skipped.push(format!("{label}: invalid profile name ({e})"));
+        return Ok(report);
+    }
+
+    // The pull side of the structural rule: a relay or an older device may deliver
+    // a device-bound session; it is never written into a profile.
+    let dropped = profile_device_bound_refusal(remote);
+    if !dropped.is_empty() {
+        report.refuse(label, SESSION_TIER, device_bound_reason(&dropped), dropped);
         return Ok(report);
     }
 

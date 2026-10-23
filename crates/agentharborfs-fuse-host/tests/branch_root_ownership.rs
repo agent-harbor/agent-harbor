@@ -124,6 +124,22 @@ mod linux_tests {
         );
         // Writes land in the upper layer, never in the overlaid tree.
         assert!(!workspace.join("created-at-root").exists());
+
+        // AH9.1-BUG: a directory that exists only in the lower layer (never
+        // copied up) must accept a new file through the branch path, exactly
+        // as it does through the mount root. This used to fail with ENOENT.
+        fs::write(branch_root.join("src/created-in-lower-dir.rs"), b"upper")
+            .expect("create a file in a lower-only directory through /branches/<id>/");
+        assert_eq!(
+            fs::read(branch_root.join("src/created-in-lower-dir.rs")).unwrap(),
+            b"upper"
+        );
+        // The lower file next to it is still visible through the branch.
+        assert_eq!(fs::read(branch_root.join("src/lib.rs")).unwrap(), b"lower");
+        fs::create_dir(branch_root.join("src/made-in-lower-dir"))
+            .expect("mkdir in a lower-only directory through /branches/<id>/");
+        assert!(!workspace.join("src/created-in-lower-dir.rs").exists());
+        assert!(!workspace.join("src/made-in-lower-dir").exists());
         drop(host);
     }
 }

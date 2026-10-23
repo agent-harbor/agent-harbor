@@ -17,6 +17,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::error;
 
+/// The configuration key of the default agent selections: a top-level array
+/// of `AgentChoice` entries (`specs/Configuration.md`, `default-agents`).
+const DEFAULT_AGENTS_KEY: &str = "default-agents";
+
 /// Configuration scope determines which configuration file to write to
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigurationScope {
@@ -539,10 +543,10 @@ pub struct ExtrasTabState {
     /// Extras the user turned OFF for the selected scope (overlay over the loaded
     /// enablement, so the EX16 disabled state is preserved).
     pub disabled_by_user: std::collections::BTreeSet<String>,
-    /// The `extras.<name>.enabled` / `extras.<name>.options.<key>` fragment writes
+    /// The `extensions.<name>.enabled` / `extensions.<name>.options.<key>` fragment writes
     /// the keybindings produced for an ADD (mirrors `fragment_edits_for_add`).
     pub pending_edits: Vec<(String, String)>,
-    /// The `extras.<name>.enabled` keys a REMOVE cleared (mirrors
+    /// The `extensions.<name>.enabled` keys a REMOVE cleared (mirrors
     /// `fragment_key_for_remove`).
     pub pending_removes: Vec<String>,
     /// The gating notice when the Extras defaults surface is unavailable (no live
@@ -660,7 +664,7 @@ impl ExtrasTabState {
     }
 
     /// Toggle the selected Extra's enablement for the scope, recording the
-    /// `extras.<name>.enabled` (+ `extras.<name>.options.<key>` on enable)
+    /// `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>` on enable)
     /// fragment-key projection the edit writes. EX16 disabled rows (removed from
     /// the catalog) are not user-toggleable and are left untouched.
     ///
@@ -694,7 +698,7 @@ impl ExtrasTabState {
     }
 
     /// Record a per-task/​per-scope option override for the selected Extra,
-    /// writing the `extras.<name>.options.<key>` fragment-key projection.
+    /// writing the `extensions.<name>.options.<key>` fragment-key projection.
     /// Returns true when applied.
     pub fn set_selected_option(&mut self, key: &str, value: &str) -> bool {
         let Some(entry) = self.editor.entries.get_mut(self.selected_row) else {
@@ -702,8 +706,10 @@ impl ExtrasTabState {
         };
         entry.options.insert(key.to_string(), value.to_string());
         let name = entry.name.clone();
-        self.pending_edits
-            .push((format!("extras.{name}.options.{key}"), value.to_string()));
+        self.pending_edits.push((
+            format!("extensions.{name}.options.{key}"),
+            value.to_string(),
+        ));
         true
     }
 }
@@ -1511,7 +1517,7 @@ impl SettingsDialogState {
     ///
     /// Everything not listed here is foreign and is left untouched by a save.
     /// Mirrors the sections the dialog used to write wholesale (`[general]`,
-    /// `[agent]`, `[default-agents]`, `[keyboard]`), but as per-key edits so a
+    /// `[agent]`, `default-agents`, `[keyboard]`), but as per-key edits so a
     /// foreign key living inside one of those tables survives too.
     fn owned_edits(&self) -> Result<Vec<(String, toml::Value)>, String> {
         use toml::Value as V;
@@ -1600,11 +1606,19 @@ impl SettingsDialogState {
             edits.push(("agent.mcp-config-path".into(), V::String(path.clone())));
         }
 
+        // `default-agents` is a top-level array of `AgentChoice` entries
+        // (`specs/Configuration.md`: "`default-agents`: array"; the schema's
+        // `default_agents: Option<Vec<AgentChoice>>`), written as
+        // `[[default-agents]]` tables. The dialog used to write it as
+        // `[default-agents] agents = [...]`, a table, which the schema
+        // rejects, and a rejected key drops the whole layer: one save with an
+        // agent selected made the next start ignore the entire user file.
+        // Setting the top-level key replaces such a table too.
         if !self.active_agents.enabled_agents.is_empty() {
             let json = serde_json::to_value(&self.active_agents.enabled_agents)
                 .map_err(|e| format!("failed to serialize default agents: {e}"))?;
             if let Some(array) = Self::json_to_toml(&json) {
-                edits.push(("default-agents.agents".into(), array));
+                edits.push((DEFAULT_AGENTS_KEY.into(), array));
             }
         }
 
@@ -1631,14 +1645,17 @@ impl SettingsDialogState {
             removals.push("agent.mcp-config-path");
         }
         if self.active_agents.enabled_agents.is_empty() {
-            removals.push("default-agents.agents");
+            // The whole key, whichever shape a file has it in: removing only
+            // `default-agents.agents` from the old table left an empty
+            // `[default-agents]` table, which the schema rejects as well.
+            removals.push(DEFAULT_AGENTS_KEY);
         }
         removals
     }
 
     /// Convert a JSON value to a TOML value, dropping `null` (TOML has no null).
     ///
-    /// Used for `default-agents.agents`, whose entries serialize through
+    /// Used for `default-agents`, whose entries serialize through
     /// `serde_json` (their `settings` map is `serde_json::Value`).
     fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
         use serde_json::Value as J;
@@ -2139,7 +2156,7 @@ impl SettingsDialogState {
     ///   repo, wrapping), mirroring the `extras_defaults` view-model.
     /// - `Up`/`k`, `Down`/`j`: move the enabled-set row cursor.
     /// - `Space`: toggle the selected Extra's enablement for the scope, recording
-    ///   the `extras.<name>.enabled` (+ `extras.<name>.options.<key>`) fragment-key
+    ///   the `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>`) fragment-key
     ///   projection.
     fn handle_extras_tab_key(&mut self, key: &KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;

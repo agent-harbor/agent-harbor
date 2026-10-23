@@ -1,0 +1,93 @@
+---
+title: ah session & Cross-Agent Conversion
+description: CLI reference for monitoring, attaching, prompting, rewinding, forking mid-turn, and converting sessions across any coding agent (ah session).
+---
+
+# `ah session` & Cross-Agent Session Conversion
+
+Inspect, steer, attach to, rewind, fork mid-turn, or **convert sessions from any coding agent to any other coding agent**.
+
+---
+
+## Cross-Agent Session Conversion (`ah session migrate` & `ah session-file convert`)
+
+Agent Harbor can convert an active or recorded conversation from one coding agent (such as **AntiGravity (`agy`)**, **Claude Code**, **OpenAI Codex**, **Grok**, **Cursor**, or **OpenCode**) into the native session format of another agent, install it directly into the target agent's session store, and print the exact command to resume where the previous agent left off.
+
+### Why Convert Between Agents?
+
+- **Switch Models or Harnesses Mid-Task**: Start architectural exploration in AntiGravity or Claude Code, then hand the full conversation and workspace state off to Codex or Grok (or vice versa) without losing context.
+- **Avoid Rate Limits or Vendor Outages**: When one provider hits a quota ceiling or outage, migrate the live session to another vendor in seconds.
+- **Preserve Identity, Working Directory, and Live State**: `ah session migrate` automatically resolves the source conversation's UUID and recorded workspace directory (never guessing from your current shell directory), stamps the converted transcript for your installed target CLI version, and reports or re-arms live state such as recurring schedules.
+
+### Migrating a Session (`ah session migrate`)
+
+```bash
+# 1. Preview the conversion and verify that the target agent can load it (writes nothing)
+ah session migrate 3fa31519-9046-4507-bdb3-244210a985dc --to claude-code --dry-run --verify
+
+# 2. Convert and install the session into the target agent's native store
+ah session migrate 3fa31519-9046-4507-bdb3-244210a985dc --to claude-code --verify
+
+# 3. Resume immediately using the command printed by ah session migrate:
+cd '/path/to/workspace' && ah claude --resume 3fa31519-9046-4507-bdb3-244210a985dc
+```
+
+### Supported Source Inputs & Subcommands
+
+| Command                                                                | Description                                                                                                                                                                                            |
+| :--------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah session migrate <source> --to <agent> [--verify] [--dry-run]`      | Converts `<source>` (a session UUID, conversation `.db`, brain directory, or transcript path), installs it in `<agent>`'s native session store, verifies that it loads, and prints the resume command. |
+| `ah session-file convert <input> --from <agent> --to <agent> -o <out>` | Converts a native session file between agent formats or to/from `.ahr` without installing it into a live store.                                                                                        |
+| `ah session-file inspect <source>`                                     | Displays the source session's metadata, detected workspace root, turn count, tool calls, and fidelity report.                                                                                          |
+| `ah session-file list [--agent <agent>]`                               | Lists discoverable native sessions across installed third-party coding agents on this machine.                                                                                                         |
+| `ah session import [--audit]`                                          | Converts local native agent sessions into `.ahr` recordings and uploads them to your encrypted Fleet Session Archive.                                                                                  |
+
+---
+
+## Inspection & Control Subcommands
+
+| Subcommand                                             | Description                                                                                     |
+| :----------------------------------------------------- | :---------------------------------------------------------------------------------------------- |
+| `ah session list [--all] [--executor <name>] [--json]` | Lists active and historical sessions across your local daemon and fleet.                        |
+| `ah session status <id> [--json]`                      | Prints the current lifecycle state, per-turn token/cost breakdown, and active branch of `<id>`. |
+| `ah session view <id> [--follow] [--json]`             | Views the structured turn-by-turn conversation and tool call log.                               |
+| `ah session attach <id>`                               | Attaches your terminal directly to the live interactive PTY of session `<id>`.                  |
+| `ah session prompt <id> "<text>" [--wait]`             | Sends a prompt or steering instruction to a running or idle session.                            |
+| `ah session logs <id> [--tail <n>] [--follow]`         | Streams raw stdout/stderr and supervisor telemetry logs.                                        |
+| `ah session stop <id>`                                 | Gracefully terminates the running session.                                                      |
+
+---
+
+## Time Travel, Mid-Turn Forking & Hierarchy Subcommands
+
+| Subcommand                                                                 | Description                                                                                                                                      |
+| :------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah session timeline <id>`                                                 | Displays the chronological sequence of turns, mid-turn tool calls, and synchronized CoW filesystem snapshots.                                    |
+| `ah session snapshots <id>`                                                | Lists all CoW filesystem snapshots captured during session `<id>`.                                                                               |
+| `ah session seek <id> --to-turn <N>`                                       | Rewinds both the session's conversation state and workspace filesystem to Turn `<N>` (or `--to-snapshot <id>`).                                  |
+| `ah session branch <id> --at-turn <N> --name <branch> [--prompt "<text>"]` | Forks a new child session and writable CoW workspace branch starting from Turn `<N>` (or mid-turn via `--from-snapshot <id>`) of session `<id>`. |
+| `ah session branches <id>`                                                 | Lists all sessions forked from `<id>` via `ah session branch`.                                                                                   |
+| `ah session children <id>`                                                 | Lists all cross-client or remote child subagent sessions spawned from inside session `<id>`.                                                     |
+| `ah session tree [<id>]`                                                   | Renders the complete parent/child and fork hierarchy tree of sessions and CoW branches across your fleet.                                        |
+
+---
+
+## Cache-Efficient Self-Forking & Cross-Computer Session Migration
+
+### Cheaply Forking a Session to Fix Discovered Issues
+
+When an agent discovers an orthogonal bug, flaky test, or prerequisite refactoring while working on a larger objective, it does not need to pollute its main context window or start a cold session from scratch. Using `ah session branch`, an agent (or operator) can cheaply fork the current session:
+
+- **Token-Cache Efficient**: Because the forked session preserves the exact conversation prefix up to the branch point, LLM providers serve the shared history directly from the **prompt cache** rather than re-prefilling tokens from scratch.
+- **Instant Copy-on-Write Workspace**: The forked session gets an instant writable CoW snapshot of the filesystem with warm build artifacts (`target/`, `node_modules/`) intact.
+
+### Migrating a Session to Another Computer (`ah agent command switch-os`)
+
+An agent can also migrate its live session to a different computer in your fleet — for example, moving from a Linux workstation to a Windows or macOS executor to reproduce and fix an OS-specific failure — with a single command that transports **both the session files and the filesystem state**:
+
+```bash
+# Invoked by an agent inside its session (or by an operator) to continue on another machine
+ah agent command switch-os windows
+```
+
+When invoked, Agent Harbor flushes the active `.ahr` session transcript and native agent session state, transfers the content-addressed workspace filesystem snapshot/delta to the target machine (skipping blocks already present on synced fleet followers), and seamlessly resumes the agent on the destination computer.

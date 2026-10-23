@@ -12,23 +12,31 @@
 //! # Endpoints
 //!
 //! - `GET /api/v1/chat-history/status` — Summary counts and backfill cursors.
-//! - `GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100` —
-//!   List or keyword-search unified coding and chat sessions.
+//! - `GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=` —
+//!   List or keyword-search unified coding and chat sessions with the
+//!   structured filters of [`filters`].
+//! - `GET /api/v1/chat-history/facets` — Filter values with counts, for completion.
 //! - `GET /api/v1/chat-history/sessions/:id` — Fetch decrypted conversation turns
 //!   and metadata for a single session.
 
 use std::collections::BTreeMap;
 
+mod filters;
+pub use filters::{ChatHistorySessionsParams, SessionsRequest, get_facets, sessions_response};
+
+use crate::data_access::{ReadKind, ReadRequest, budget::Charge, masking};
+use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use ah_local_db::TenantContext;
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchQuery, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
-    EncryptedChatHistoryStore, SessionKind, SessionKindFilter, SymmetricKey,
+    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
+    SessionKind, SessionKindFilter,
 };
 use ah_rest_api_contract::{FilterQuery, SessionEvent};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
@@ -37,22 +45,6 @@ use tracing::warn;
 // =============================================================================
 // Request / Response DTOs
 // =============================================================================
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListChatHistorySessionsQuery {
-    /// Session kind filter: `"all"` (or `"both"`), `"coding"`, or `"chat"`.
-    pub kind: Option<String>,
-    /// Optional keyword search query evaluated against the HMAC-SHA-256 blind
-    /// index and post-decryption BM25 ranker.
-    pub q: Option<String>,
-    /// Optional provider filter (`"chatgpt"`, `"claude"`, `"gemini"`, `"grok"`, `"coding"`, etc.).
-    pub provider: Option<String>,
-    /// Optional origin filter (`"human"`, `"agent_ask"`, or `"all"`).
-    pub origin: Option<String>,
-    /// Maximum number of results to return (default: 100, max: 500).
-    pub limit: Option<usize>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,48 +160,29 @@ pub struct ChatHistoryStatusResponse {
 // =============================================================================
 
 fn map_chat_history_err(err: ChatHistoryError) -> ServerError {
-    ServerError::Internal(format!("Encrypted chat history error: {err}"))
+    match err {
+        ChatHistoryError::KeyUnavailable(reason) => ServerError::HistoryUnavailable(reason),
+        other => ServerError::Internal(format!("Encrypted chat history error: {other}")),
+    }
 }
 
+/// Open the history store under the master key from `state.chat_history_keys`.
+///
+/// There is no fallback key: when the key cannot be loaded every history
+/// endpoint answers `503 history-unavailable` with the reason
+/// (`specs/Encrypted-Chat-History-Database.md` § Known Defects item 2, fixed
+/// by SDS1). Content sealed under a constant key would be plaintext in all
+/// but name.
 async fn open_store_for_state(state: &AppState) -> ServerResult<EncryptedChatHistoryStore> {
     let pool = state.db.pool().clone();
-    match EncryptedChatHistoryStore::open_with_os_keychain(pool.clone()).await {
-        Ok(store) => Ok(store),
-        Err(err) => {
-            warn!(
-                error = %err,
-                "Falling back to deterministic process master key for EncryptedChatHistoryStore"
-            );
-            let fallback_key = SymmetricKey::from_bytes([0x5A; 32]);
-            EncryptedChatHistoryStore::open_with_master_key(pool, fallback_key)
-                .await
-                .map_err(map_chat_history_err)
-        }
-    }
-}
-
-fn parse_kind_filter(raw: Option<&str>) -> (SessionKindFilter, String) {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("coding") | Some("code") | Some("tasks") => {
-            (SessionKindFilter::Coding, "coding".to_string())
-        }
-        Some("chat") | Some("chats") | Some("conversations") => {
-            (SessionKindFilter::Chat, "chat".to_string())
-        }
-        _ => (SessionKindFilter::All, "all".to_string()),
-    }
-}
-
-fn parse_origin_filter(raw: Option<&str>, kind_filter: SessionKindFilter) -> ChatOriginFilter {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("human") | Some("human_only") => ChatOriginFilter::HumanOnly,
-        Some("agent_ask") | Some("agent_ask_only") => ChatOriginFilter::AgentAskOnly,
-        Some("all") => ChatOriginFilter::All,
-        _ => match kind_filter {
-            SessionKindFilter::Chat => ChatOriginFilter::HumanOnly,
-            SessionKindFilter::All | SessionKindFilter::Coding => ChatOriginFilter::All,
-        },
-    }
+    EncryptedChatHistoryStore::open_with_key_source(pool, state.chat_history_keys.clone())
+        .await
+        .map_err(|err| {
+            if let ChatHistoryError::KeyUnavailable(reason) = &err {
+                warn!(reason = %reason, "chat history is unavailable: no master key");
+            }
+            map_chat_history_err(err)
+        })
 }
 
 /// Synchronize active/recent coding sessions from `state.session_store` into
@@ -444,103 +417,169 @@ pub async fn get_status(
     }))
 }
 
-/// `GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100`
+// =============================================================================
+// SDS6: budgets, masking and audit of content reads
+// =============================================================================
+
+/// The sources the history endpoints serve (both, until SDS8 splits them).
+fn history_sources() -> &'static [&'static str] {
+    crate::data_auth::data_endpoint_sources(&axum::http::Method::GET, "/api/v1/chat-history")
+        .unwrap_or(&[])
+}
+
+/// The organization whose audit chain a read is recorded in: the request's
+/// tenant, which the data-auth layer sets to tenant zero on a single-user
+/// daemon.
+fn audit_org(tenant: Option<&Extension<TenantContext>>) -> String {
+    tenant
+        .map(|Extension(tenant)| tenant.org_id().as_str().to_string())
+        .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string())
+}
+
+/// Mask the content fields of a list item: titles, snippets and the source
+/// URL (a URL can carry a token in its query).
+fn mask_item(item: &mut ChatHistorySessionItem, masked: &mut usize) {
+    masking::mask_in_place(&mut item.title, masked);
+    masking::mask_in_place(&mut item.preview_snippet, masked);
+    masking::mask_option_in_place(&mut item.snippet, masked);
+    masking::mask_option_in_place(&mut item.matched_snippet, masked);
+    masking::mask_option_in_place(&mut item.source_url, masked);
+}
+
+/// Mask every content field of a transcript: the turns, their citations, the
+/// title, the preview, the source URL, tags and metadata values.
+fn mask_detail(detail: &mut ChatHistorySessionDetailResponse, masked: &mut usize) {
+    masking::mask_in_place(&mut detail.title, masked);
+    masking::mask_in_place(&mut detail.preview_snippet, masked);
+    masking::mask_option_in_place(&mut detail.source_url, masked);
+    for tag in &mut detail.tags {
+        masking::mask_in_place(tag, masked);
+    }
+    for value in detail.extra_metadata.values_mut() {
+        masking::mask_in_place(value, masked);
+    }
+    for turn in &mut detail.turns {
+        masking::mask_in_place(&mut turn.content, masked);
+        for citation in &mut turn.citations {
+            masking::mask_option_in_place(&mut citation.url, masked);
+            masking::mask_option_in_place(&mut citation.title, masked);
+            masking::mask_option_in_place(&mut citation.cited_text, masked);
+        }
+    }
+}
+
+/// The serialized size of a response, which is what the bytes budget counts.
+fn response_bytes(value: &impl Serialize) -> ServerResult<u64> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|error| ServerError::Internal(format!("encoding the response: {error}")))
+}
+
+/// `GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`
+///
+/// Parameters are validated before the store is opened; an invalid value is
+/// a 400 naming the parameter (see [`SessionsRequest::parse`]). Every result
+/// is a snippet against the caller's read budget, masked unless the caller's
+/// masking is lifted, and audited (`crate::data_access`).
 pub async fn list_or_search_sessions(
     State(state): State<AppState>,
-    Query(query): Query<ListChatHistorySessionsQuery>,
+    principal: Option<Extension<DataPrincipal>>,
+    tenant: Option<Extension<TenantContext>>,
+    Query(params): Query<ChatHistorySessionsParams>,
 ) -> ServerResult<Json<ChatHistorySessionsResponse>> {
+    let request = SessionsRequest::parse(&params)?;
+    let search = params.q.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let read = state
+        .data_access
+        .begin_read(
+            &state.db,
+            &audit_org(tenant.as_ref()),
+            principal.as_ref().map(|Extension(principal)| principal),
+            ReadRequest {
+                sources: history_sources(),
+                kind: ReadKind::List,
+                resource: "chat-history/sessions",
+                search,
+            },
+        )
+        .await?;
     let store = open_store_for_state(&state).await?;
-    let (kind_filter, kind_label) = parse_kind_filter(query.kind.as_deref());
-    let origin_filter = parse_origin_filter(query.origin.as_deref(), kind_filter);
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let provider_filter = query.provider.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
-    if kind_filter.matches(SessionKind::Coding) {
+    if request.may_include_coding() {
         let _ = sync_live_coding_sessions(&state, &store).await;
     }
-
-    let trimmed_q = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
-
-    let sessions = if let Some(q_str) = trimmed_q {
-        let search_query = ChatSearchQuery {
-            query: q_str.to_string(),
-            origin_filter,
-            provider: provider_filter.map(ToOwned::to_owned),
-            profile_name: None,
-            limit,
-        };
-        let hits = store
-            .search_unified(&search_query, kind_filter)
-            .await
-            .map_err(map_chat_history_err)?;
-
-        let mut items = Vec::with_capacity(hits.len());
-        for hit in hits {
-            if let Ok(Some(full)) = store.get_session(&hit.session_id).await {
-                let mut item = item_from_decrypted(full);
-                item.snippet = Some(hit.snippet.clone());
-                item.matched_snippet = Some(hit.snippet.clone());
-                item.preview_snippet = hit.snippet;
-                item.score = Some(hit.bm25_score);
-                items.push(item);
-            } else {
-                let external_id =
-                    hit.provider_conversation_id.clone().unwrap_or_else(|| hit.session_id.clone());
-                items.push(ChatHistorySessionItem {
-                    id: hit.session_id.clone(),
-                    session_id: hit.session_id,
-                    session_kind: SessionKind::Chat,
-                    provider: hit.provider,
-                    profile_name: hit.profile_name,
-                    account_email: None,
-                    external_id,
-                    provider_conversation_id: hit.provider_conversation_id,
-                    task_id: None,
-                    origin: hit.origin,
-                    title: hit.title,
-                    preview_snippet: hit.snippet.clone(),
-                    snippet: Some(hit.snippet.clone()),
-                    matched_snippet: Some(hit.snippet),
-                    score: Some(hit.bm25_score),
-                    model: None,
-                    turn_count: 0,
-                    source_url: None,
-                    recording_path: None,
-                    encrypted_at_rest: true,
-                    created_at: hit.updated_at.clone(),
-                    updated_at: hit.updated_at,
-                });
-            }
+    let mut response = sessions_response(&store, &request, &store).await?;
+    let mut masked = 0usize;
+    if read.masks() {
+        for item in response.items.iter_mut() {
+            mask_item(item, &mut masked);
         }
-        items
-    } else {
-        let listed = store
-            .list_sessions(kind_filter, origin_filter, provider_filter, limit)
-            .await
-            .map_err(map_chat_history_err)?;
-        listed.into_iter().map(item_from_decrypted).collect()
+        // `sessions` repeats `items` for older clients; mask it the same way
+        // but count each secret once.
+        let mut repeated = 0usize;
+        for item in response.sessions.iter_mut() {
+            mask_item(item, &mut repeated);
+        }
+    }
+    let items: Vec<String> = response.items.iter().map(|item| item.session_id.clone()).collect();
+    let charge = Charge {
+        sessions: 0,
+        snippets: items.len() as u64,
+        bytes: response_bytes(&response)?,
     };
-
-    let total = sessions.len();
-    Ok(Json(ChatHistorySessionsResponse {
-        items: sessions.clone(),
-        sessions,
-        total,
-        kind: kind_label,
-        query: trimmed_q.map(ToOwned::to_owned),
-    }))
+    read.commit(charge, items, masked).await?;
+    Ok(Json(response))
 }
 
 /// `GET /api/v1/chat-history/sessions/:id`
+///
+/// One transcript against the caller's read budget, masked unless the
+/// caller's masking is lifted, and audited (`crate::data_access`).
 pub async fn get_session_detail(
     State(state): State<AppState>,
+    principal: Option<Extension<DataPrincipal>>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ChatHistorySessionDetailResponse>> {
-    let store = open_store_for_state(&state).await?;
-    let _ = sync_live_coding_sessions(&state, &store).await;
+    let resource = format!("chat-history/sessions/{id}");
+    let read = state
+        .data_access
+        .begin_read(
+            &state.db,
+            &audit_org(tenant.as_ref()),
+            principal.as_ref().map(|Extension(principal)| principal),
+            ReadRequest {
+                sources: history_sources(),
+                kind: ReadKind::Transcript,
+                resource: &resource,
+                search: false,
+            },
+        )
+        .await?;
+    let mut detail = find_session_detail(&state, &id).await?;
+    let mut masked = 0usize;
+    if read.masks() {
+        mask_detail(&mut detail, &mut masked);
+    }
+    let charge = Charge {
+        sessions: 1,
+        snippets: 0,
+        bytes: response_bytes(&detail)?,
+    };
+    read.commit(charge, vec![detail.session_id.clone()], masked).await?;
+    Ok(Json(detail))
+}
 
-    if let Some(session) = store.get_session(&id).await.map_err(map_chat_history_err)? {
-        return Ok(Json(detail_from_decrypted(session)));
+/// The transcript `id` names: a session id, else a task id or a provider
+/// conversation id.
+async fn find_session_detail(
+    state: &AppState,
+    id: &str,
+) -> ServerResult<ChatHistorySessionDetailResponse> {
+    let store = open_store_for_state(state).await?;
+    let _ = sync_live_coding_sessions(state, &store).await;
+
+    if let Some(session) = store.get_session(id).await.map_err(map_chat_history_err)? {
+        return Ok(detail_from_decrypted(session));
     }
 
     // Fallback: check if `id` matches a `task_id` or `provider_conversation_id`
@@ -548,22 +587,259 @@ pub async fn get_session_detail(
         .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 500)
         .await
         .map_err(map_chat_history_err)?;
-    if let Some(matched) = candidates.into_iter().find(|s| {
-        s.task_id() == Some(id.as_str())
-            || s.provider_conversation_id.as_deref() == Some(id.as_str())
-    }) {
-        return Ok(Json(detail_from_decrypted(matched)));
+    if let Some(matched) = candidates
+        .into_iter()
+        .find(|s| s.task_id() == Some(id) || s.provider_conversation_id.as_deref() == Some(id))
+    {
+        return Ok(detail_from_decrypted(matched));
     }
 
-    Err(ServerError::SessionNotFound(id))
+    Err(ServerError::SessionNotFound(id.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
+    //! Mock justification: `FailingKeys` and `FixedKeys` stand in for the
+    //! production key loader, whose failure modes (a locked Keychain, an
+    //! absent Secret Service) cannot be produced on demand on a test host; the
+    //! loader itself is tested against real files and the `keyring_core` mock
+    //! in `ah_local_db::chat_history_keys`. `MockServerDependencies` supplies
+    //! the rest of `AppState` (task manager, sandbox backends) that the
+    //! history handlers never touch; the history store under test is the real
+    //! one on a real SQLite database.
     use super::*;
     use ah_local_db::{
-        ChatAeadCipher, ChatConversationPayload, ChatSurface, Database, UpsertChatSessionRequest,
+        ChatAeadCipher, ChatConversationPayload, ChatHistoryKeySource, ChatHistoryResult,
+        ChatSearchQuery, ChatSurface, Database, SymmetricKey, UpsertChatSessionRequest,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A key source that fails, counting its calls. Mock justification: the
+    /// production loader's failure modes (locked Keychain, absent Secret
+    /// Service) cannot be produced on demand on a test host; what is under
+    /// test here is the handler's reaction to *any* loader failure, and the
+    /// loader itself is tested against real files and the keyring mock in
+    /// `ah_local_db::chat_history_keys`.
+    #[derive(Debug, Default)]
+    struct FailingKeys {
+        calls: AtomicUsize,
+    }
+
+    impl ChatHistoryKeySource for FailingKeys {
+        fn load_master_key(&self) -> ChatHistoryResult<SymmetricKey> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ChatHistoryError::KeyUnavailable(
+                "the macOS login Keychain is unavailable: locked".to_string(),
+            ))
+        }
+    }
+
+    /// A key source holding a fixed key (the positive control).
+    #[derive(Debug)]
+    struct FixedKeys;
+
+    impl ChatHistoryKeySource for FixedKeys {
+        fn load_master_key(&self) -> ChatHistoryResult<SymmetricKey> {
+            Ok(SymmetricKey::from_bytes([0x17; 32]))
+        }
+    }
+
+    async fn state_with_keys(keys: Arc<dyn ChatHistoryKeySource>) -> AppState {
+        let config = crate::ServerConfig {
+            deployment_mode: crate::DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = keys;
+        state
+    }
+
+    fn router(state: AppState) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/api/v1/chat-history/status",
+                axum::routing::get(get_status),
+            )
+            .route(
+                "/api/v1/chat-history/sessions",
+                axum::routing::get(list_or_search_sessions),
+            )
+            .route(
+                "/api/v1/chat-history/sessions/:id",
+                axum::routing::get(get_session_detail),
+            )
+            .route(
+                "/api/v1/chat-history/facets",
+                axum::routing::get(get_facets),
+            )
+            // The data-auth layer is not under test here; it is the signed-in
+            // UI principal it would insert (`tests/data_endpoint_auth.rs`
+            // tests that layer).
+            .layer(axum::Extension(DataPrincipal::HumanUi {
+                credential: crate::data_auth::UiCredentialId::from_digest([7; 32]),
+            }))
+            .with_state(state)
+    }
+
+    async fn get(router: &axum::Router, uri: &str) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("body");
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    async fn history_tables_exist(state: &AppState) -> bool {
+        sqlx::query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_history_meta'",
+        )
+        .fetch_optional(state.db.pool())
+        .await
+        .expect("query sqlite_master")
+        .is_some()
+    }
+
+    /// SDS1 verification: when the key loader fails, every history endpoint
+    /// answers `503 history-unavailable` with the reason, and the store is
+    /// never opened (so nothing is ever sealed under a constant key).
+    #[tokio::test]
+    async fn test_chat_history_handler_refuses_without_key() {
+        let keys = Arc::new(FailingKeys::default());
+        let state = state_with_keys(keys.clone()).await;
+        let app = router(state.clone());
+        // The HSF2 endpoints (structured sessions filters and facets) take the
+        // same key path as the others.
+        let uris = [
+            "/api/v1/chat-history/status",
+            "/api/v1/chat-history/sessions?kind=all",
+            "/api/v1/chat-history/sessions?q=zstd",
+            "/api/v1/chat-history/sessions?provider=claude&origin=human&has=citations",
+            "/api/v1/chat-history/sessions/chat-1",
+            "/api/v1/chat-history/facets",
+        ];
+        for uri in uris {
+            let (status, body) = get(&app, uri).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{uri}: {body}"
+            );
+            assert_eq!(
+                body["type"].as_str(),
+                Some("https://docs.example.com/errors/history-unavailable"),
+                "{uri}: {body}"
+            );
+            assert!(
+                body["detail"].as_str().is_some_and(|d| d.contains("Keychain is unavailable")),
+                "{uri}: the reason is reported: {body}"
+            );
+        }
+        assert_eq!(
+            keys.calls.load(Ordering::SeqCst),
+            uris.len(),
+            "every request asks the loader"
+        );
+        assert!(
+            !history_tables_exist(&state).await,
+            "the store must never be opened without the real key"
+        );
+
+        // Positive control: the same requests succeed once a key is available.
+        let state = state_with_keys(Arc::new(FixedKeys)).await;
+        let (status, body) = get(&router(state.clone()), "/api/v1/chat-history/status").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let (status, body) = get(&router(state.clone()), "/api/v1/chat-history/facets").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(history_tables_exist(&state).await);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_servers_report_history_unavailable() {
+        let state = state_with_keys(crate::state::unconfigured_chat_history_keys()).await;
+        let (status, body) = get(&router(state), "/api/v1/chat-history/sessions").await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{body}"
+        );
+    }
+
+    /// SDS6 masking covers the source URL as well as the text: a provider
+    /// link can carry a token in its query string. The token is an invented
+    /// fixture.
+    #[tokio::test]
+    async fn masking_covers_the_source_url_of_items_and_transcripts() {
+        const URL_TOKEN: &str = "ghp_Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2";
+        let db = Database::open_in_memory().await.expect("in-memory DB");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([0x3C; 32]),
+        )
+        .await
+        .expect("open store");
+        store
+            .upsert_session(&UpsertChatSessionRequest {
+                session_id: "chat-url-token".to_string(),
+                provider: "chatgpt".to_string(),
+                profile_name: "invented-profile".to_string(),
+                provider_conversation_id: Some("c-url".to_string()),
+                origin: ChatOrigin::Human {
+                    surface: ChatSurface::Backfill,
+                },
+                cipher: ChatAeadCipher::Aes256Gcm,
+                source: None,
+                created_at: "2026-10-21T01:00:00Z".to_string(),
+                updated_at: "2026-10-21T01:00:05Z".to_string(),
+                payload: ChatConversationPayload {
+                    title: "A shared link".to_string(),
+                    provider_url: Some(format!(
+                        "https://chat.example.invalid/c/c-url?access_token={URL_TOKEN}"
+                    )),
+                    model: None,
+                    turns: vec![ChatTurn {
+                        turn_index: 0,
+                        role: ChatRole::User,
+                        content: "nothing secret here".to_string(),
+                        created_at: None,
+                        model: None,
+                        citations: Vec::new(),
+                    }],
+                    extra_metadata: BTreeMap::new(),
+                },
+            })
+            .await
+            .expect("upsert");
+        let session = store.get_session("chat-url-token").await.expect("get").expect("present");
+
+        let mut item = item_from_decrypted(session.clone());
+        let mut masked = 0;
+        mask_item(&mut item, &mut masked);
+        let url = item.source_url.as_deref().expect("url kept");
+        assert!(!url.contains(URL_TOKEN), "{url}");
+        assert!(url.starts_with("https://chat.example.invalid/c/c-url?access_token="));
+        assert_eq!(masked, 1);
+
+        let mut detail = detail_from_decrypted(session);
+        let mut masked = 0;
+        mask_detail(&mut detail, &mut masked);
+        let url = detail.source_url.as_deref().expect("url kept");
+        assert!(!url.contains(URL_TOKEN), "{url}");
+        assert_eq!(masked, 1);
+    }
 
     #[tokio::test]
     async fn test_chat_history_rest_list_search_and_detail() {

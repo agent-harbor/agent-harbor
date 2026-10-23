@@ -14,8 +14,6 @@ use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
 use std::ffi::OsStr;
-#[cfg(not(windows))]
-use std::ffi::OsString;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -69,7 +67,17 @@ const CODEX_NO_DAEMON_FLAG: &str = "--no-daemon";
 /// prints clap's usage text (about 0.1 s for Codex 0.159.2), so this bound
 /// only matters for a wedged binary. A timeout is not cached, so a binary that
 /// hangs costs this much on every launch; keep it short.
-const CODEX_HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Unit tests probe `#!/bin/sh` stand-ins while the rest of the suite is
+/// spawning hundreds of processes; on a loaded macOS host a probe has taken
+/// longer than five seconds, and a timed-out probe answers "unsupported",
+/// which the tests (correctly) read as the wrong decision. No test exercises
+/// the timeout itself, so under `cfg(test)` the bound is only a hang guard.
+const CODEX_HELP_PROBE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(120)
+} else {
+    Duration::from_secs(5)
+};
 
 /// Whether `help` (the output of `codex --help`) lists `flag` as an option.
 ///
@@ -231,38 +239,11 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
 
     #[cfg(not(windows))]
     {
-        let program = original.as_std().get_program().to_os_string();
-        let args: Vec<OsString> =
-            original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
-        let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
-        let envs: Vec<(OsString, Option<OsString>)> = original
-            .as_std()
-            .get_envs()
-            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
-            .collect();
-
-        let mut wrapped = Command::new("sh");
-        if let Some(current_dir) = current_dir {
-            wrapped.current_dir(current_dir);
-        }
-        for (key, value) in envs {
-            if let Some(value) = value {
-                wrapped.env(key, value);
-            } else {
-                wrapped.env_remove(key);
-            }
-        }
-
-        wrapped
-            .arg("-c")
-            .arg(
-                r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
-            )
-            .arg("ah-codex-stdin-prompt")
-            .arg(prompt_file)
-            .arg(program)
-            .args(args);
-        wrapped
+        crate::prompt_stdin::wrap_command_with_prompt_stdin_shell(
+            original,
+            prompt_file,
+            "ah-codex-stdin-prompt",
+        )
     }
 }
 
@@ -608,6 +589,15 @@ fn explicit_codex_home() -> Option<PathBuf> {
         .filter(|path| !path.as_os_str().is_empty())
 }
 
+/// The `CODEX_HOME` a host-home launch runs with: one named in the launch's
+/// own environment (`ah agent start` names the projection home of a selected
+/// stored account there), else the caller's explicit one, else
+/// `<home>/.codex`.
+fn host_launch_codex_home(config: &AgentLaunchConfig) -> PathBuf {
+    crate::resumed_session::child_env(config, "CODEX_HOME")
+        .unwrap_or_else(|| config.home_dir.join(".codex"))
+}
+
 async fn copy_from_explicit_codex_home(
     source_codex_home: &Path,
     destination_codex_home: &Path,
@@ -799,6 +789,84 @@ pub fn auth_value_allows_api_key_projection(parsed: &serde_json::Value) -> bool 
         Some(serde_json::Value::String(mode)) => matches!(mode.as_str(), "apikey" | "api_key"),
         Some(_) => false,
     }
+}
+
+/// Whether a Codex launch built from `config` will authenticate with a
+/// credential the caller already has: an API key configured for this launch or
+/// exported by the operator, or an `auth.json` (ChatGPT login or API key) in
+/// the Codex home this launch reads.
+///
+/// Transparent request capture asks this before it touches Codex's
+/// configuration. When it is true, capture must leave that credential alone and
+/// observe the traffic through the MITM's explicit HTTP proxy interface
+/// (`HTTPS_PROXY`) only. Pointing `CODEX_HOME` at an empty directory or
+/// exporting a placeholder key would replace the user's login, which is what
+/// made every captured Codex request fail with `401 Unauthorized`
+/// (`specs/LLM-Request-Capture.md` §"Codex keeps its own authentication").
+///
+/// Placeholders never count: a known placeholder key, and an `auth.json` that
+/// holds nothing but placeholder key material, are not credentials
+/// ([`crate::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS`]).
+///
+/// The Codex homes inspected mirror [`CodexAgent::prepare_launch`]: a
+/// host-home launch reads the explicit `CODEX_HOME`, else `$HOME/.codex`; an
+/// isolated launch reads its session home, which `prepare_session_codex_home`
+/// fills from the explicit `CODEX_HOME` or the real user home when credentials
+/// are copied. A host-home launch against a custom API server reads a fresh
+/// home and therefore relies on its key alone, as `prepare_launch` does.
+pub async fn launch_has_native_credential(config: &AgentLaunchConfig) -> bool {
+    fn usable_key(value: &str) -> bool {
+        let value = value.trim();
+        !value.is_empty() && !codex_api_key_is_known_placeholder(value)
+    }
+
+    const KEY_VARS: [&str; 2] = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+    if !config.api_key_is_placeholder && config.api_key.as_deref().is_some_and(usable_key) {
+        return true;
+    }
+    let configured_or_exported = KEY_VARS.iter().any(|var| {
+        config.credential_for_var("codex", var).as_deref().is_some_and(usable_key)
+            || config.env_vars.iter().any(|(key, value)| key == var && usable_key(value))
+            || std::env::var(var).is_ok_and(|value| usable_key(&value))
+    });
+    if configured_or_exported {
+        return true;
+    }
+
+    let mut codex_homes = Vec::new();
+    if config.uses_isolated_home() {
+        codex_homes.push(config.home_dir.join(".codex"));
+        if config.copy_credentials {
+            codex_homes.extend(explicit_codex_home());
+            codex_homes.extend(ah_core::resolve_real_user_home().map(|home| home.join(".codex")));
+        }
+    } else if config.api_server.is_none() && CodexAgent::inherited_api_server().is_none() {
+        codex_homes.push(host_launch_codex_home(config));
+    }
+    for codex_home in codex_homes {
+        if auth_json_holds_usable_credential(&codex_home.join("auth.json")).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `auth_path` is a Codex `auth.json` carrying ChatGPT OAuth tokens
+/// or API-key material that is not a known placeholder.
+async fn auth_json_holds_usable_credential(auth_path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(auth_path).await else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return false;
+    };
+    if auth_value_contains_oauth_tokens(&parsed) {
+        return true;
+    }
+    let mut saw_placeholder = false;
+    let mut saw_usable = false;
+    collect_codex_auth_api_key_material(&parsed, &mut saw_placeholder, &mut saw_usable);
+    saw_usable
 }
 
 fn collect_codex_auth_api_key_material(
@@ -1719,8 +1787,20 @@ impl AgentExecutor for CodexAgent {
         } else if api_server.is_some() {
             host_home_custom_api_codex_home(&config.home_dir)?
         } else {
-            explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex"))
+            host_launch_codex_home(&config)
         };
+
+        // A resumed launch continues the thread its fork seeded: carry the
+        // rollout into the CODEX_HOME Codex runs with, where `codex resume
+        // <thread>` finds it (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let carried = crate::resumed_session::carry_codex_rollout(source, &codex_home)?;
+            info!(
+                rollout = %carried.display(),
+                "Carried the resumed Codex rollout into the session CODEX_HOME"
+            );
+        }
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         // Codex 0.159.x accepts TOML config overrides and carries these in a
@@ -1892,7 +1972,12 @@ impl AgentExecutor for CodexAgent {
 
         // Add security and capability flags
         if config.unrestricted {
-            cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            if !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX,
+            ) {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
         } else {
             // Codex 0.144.1 removed the top-level `--full-auto` flag. Preserve
             // its former restricted policy with the supported explicit flags.
@@ -1989,6 +2074,10 @@ impl AgentExecutor for CodexAgent {
                 // Text/BasicText is the default, no flag needed (BasicText handled via exec above)
             }
         }
+
+        // The operator's arguments after `--`, verbatim. They must precede the
+        // prompt (or the `-` that reads it from stdin) and its optional `--`.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let mut prompt_file = None;
         if let Some(prompt) = &config.prompt {
@@ -2645,6 +2734,119 @@ mod tests {
         );
     }
 
+    /// HL3: what counts as a Codex launch's own credential for transparent
+    /// capture. Placeholders never count, and only the Codex home the launch
+    /// actually reads is consulted.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn launch_has_native_credential_ignores_placeholders_and_unread_homes() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let other_home = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+        let host = || AgentLaunchConfig::new(host_home.path()).copy_credentials(false);
+        let write_auth = |dir: &Path, contents: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("auth.json"), contents).unwrap();
+        };
+
+        assert!(
+            !launch_has_native_credential(&host()).await,
+            "nothing at all"
+        );
+
+        // A launch-configured key counts unless it is a placeholder.
+        assert!(launch_has_native_credential(&host().api_key("fake-configured-key")).await);
+        assert!(!launch_has_native_credential(&host().api_key("ah-mock-api-key")).await);
+        // A per-launch environment key counts the same way.
+        assert!(
+            launch_has_native_credential(&host().env("CODEX_API_KEY", "fake-launch-key")).await
+        );
+        assert!(!launch_has_native_credential(&host().env("OPENAI_API_KEY", "test-api-key")).await);
+        {
+            let _exported = EnvVarGuard::set("OPENAI_API_KEY", "fake-exported-key");
+            assert!(launch_has_native_credential(&host()).await, "exported key");
+        }
+        {
+            let _exported = EnvVarGuard::set("OPENAI_API_KEY", "mock-key");
+            assert!(
+                !launch_has_native_credential(&host()).await,
+                "exported placeholder"
+            );
+        }
+
+        // `$HOME/.codex/auth.json`: a key or a login counts, placeholder-only
+        // or malformed material does not.
+        let home_codex = host_home.path().join(".codex");
+        write_auth(&home_codex, r#"{"OPENAI_API_KEY":"ah-mock-api-key"}"#);
+        assert!(
+            !launch_has_native_credential(&host()).await,
+            "placeholder-only auth.json"
+        );
+        write_auth(&home_codex, "not json");
+        assert!(
+            !launch_has_native_credential(&host()).await,
+            "malformed auth.json"
+        );
+        write_auth(
+            &home_codex,
+            r#"{"tokens":{"access_token":"fake-access","id_token":"fake-id"}}"#,
+        );
+        assert!(launch_has_native_credential(&host()).await, "ChatGPT login");
+
+        // An explicit CODEX_HOME replaces `$HOME/.codex` for a host-home
+        // launch: the login above is no longer the one Codex reads.
+        let explicit = other_home.path().join("codex-home");
+        std::fs::create_dir_all(&explicit).unwrap();
+        {
+            let _explicit = EnvVarGuard::set("CODEX_HOME", explicit.as_os_str());
+            assert!(
+                !launch_has_native_credential(&host()).await,
+                "empty explicit home"
+            );
+            write_auth(&explicit, r#"{"OPENAI_API_KEY":"fake-explicit-key"}"#);
+            assert!(
+                launch_has_native_credential(&host()).await,
+                "explicit home key"
+            );
+        }
+
+        // A host-home launch against a custom API server reads a fresh home.
+        assert!(
+            !launch_has_native_credential(&host().api_server("http://127.0.0.1:9/v1")).await,
+            "custom API server ignores the host login"
+        );
+
+        // An isolated launch reads its own session home, and the host login
+        // only when credentials are copied into it.
+        let isolated = |copy| AgentLaunchConfig::new(other_home.path()).copy_credentials(copy);
+        assert!(
+            !launch_has_native_credential(&isolated(false)).await,
+            "not copied"
+        );
+        assert!(
+            launch_has_native_credential(&isolated(true)).await,
+            "copied host login"
+        );
+        std::fs::remove_file(home_codex.join("auth.json")).unwrap();
+        write_auth(
+            &other_home.path().join(".codex"),
+            r#"{"OPENAI_API_KEY":"fake-session-key"}"#,
+        );
+        assert!(
+            launch_has_native_credential(&isolated(false)).await,
+            "session home key"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn prepare_launch_rejects_placeholder_host_auth_for_real_provider() {
@@ -2740,6 +2942,127 @@ mod tests {
         assert_eq!(
             env_map.get("OPENAI_BASE_URL").map(String::as_str),
             Some("http://127.0.0.1:52795/v1")
+        );
+    }
+
+    /// A forked session resumed with `codex resume <uuid>` has its rollout in
+    /// the fork's workspace, which the launch names
+    /// (`--resume-session-file`). Codex runs in its own session CODEX_HOME,
+    /// where the user's credentials are projected, and the rollout of that
+    /// thread, and only it, is carried there, where `codex` looks it up; the
+    /// fork workspace gets no credentials.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_carries_the_resumed_fork_rollout_into_the_session_codex_home() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let fork_codex_home = workspace.path().join(".codex");
+        let thread_id = "0199f0a0-1111-7222-8333-444455556666";
+        let relative = PathBuf::from(format!(
+            "sessions/2026/10/18/rollout-2026-10-18T07-05-09-{thread_id}.jsonl"
+        ));
+        let rollout = fork_codex_home.join(&relative);
+        fs::create_dir_all(rollout.parent().unwrap()).await.unwrap();
+        fs::write(&rollout, "{\"type\":\"session_meta\"}\n").await.unwrap();
+        let other = fork_codex_home.join(
+            "sessions/2026/10/18/rollout-2026-10-18T07-05-09-0199f0a0-9999-7222-8333-444455556666.jsonl",
+        );
+        fs::write(&other, "{}\n").await.unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(session_home.path())
+            .working_dir(workspace.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("agent-harbor-custom-llm-api-key")
+            .passthrough_args(vec!["resume".to_string(), thread_id.to_string()])
+            .resumed_session_file(Some(rollout.clone()));
+        let cmd = agent.prepare_launch(config).await.expect("prepare the resumed launch");
+
+        let session_codex_home = session_home.path().join(".codex");
+        assert_eq!(
+            command_env_path(&cmd, "CODEX_HOME").as_deref(),
+            Some(session_codex_home.as_path()),
+            "the launch runs in the isolated session CODEX_HOME"
+        );
+        assert_eq!(
+            command_env_path(&cmd, "HOME").as_deref(),
+            Some(session_home.path()),
+            "the launch runs in the session home, not the workspace"
+        );
+        assert_eq!(
+            std::fs::read_to_string(session_codex_home.join(&relative)).unwrap(),
+            "{\"type\":\"session_meta\"}\n",
+            "the resumed thread's rollout is where codex looks it up"
+        );
+        assert_eq!(
+            find_codex_rollout_files(&session_codex_home.join("sessions")).len(),
+            1,
+            "only the resumed thread's rollout is carried"
+        );
+        assert!(
+            !fork_codex_home.join("auth.json").exists(),
+            "no credentials are written into the fork workspace"
+        );
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(
+            args.windows(2).any(|pair| pair == ["resume", thread_id]),
+            "{args:?}"
+        );
+    }
+
+    /// `--home-isolation host`: Codex runs in the caller's own CODEX_HOME,
+    /// and the resumed thread's rollout is carried there.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_carries_the_resumed_fork_rollout_into_the_host_codex_home() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "sk-test-host");
+        let thread_id = "0199f0a0-1111-7222-8333-444455557777";
+        let relative = PathBuf::from(format!(
+            "sessions/2026/10/18/rollout-2026-10-18T07-05-09-{thread_id}.jsonl"
+        ));
+        let rollout = workspace.path().join(".codex").join(&relative);
+        fs::create_dir_all(rollout.parent().unwrap()).await.unwrap();
+        fs::write(&rollout, "{\"type\":\"session_meta\"}\n").await.unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(workspace.path())
+            .interactive(false)
+            .passthrough_args(vec!["resume".to_string(), thread_id.to_string()])
+            .resumed_session_file(Some(rollout));
+        let cmd = agent.prepare_launch(config).await.expect("prepare the resumed launch");
+
+        assert_eq!(
+            command_env_path(&cmd, "HOME"),
+            None,
+            "the caller's HOME is kept"
+        );
+        assert!(
+            host_home.path().join(".codex").join(&relative).is_file(),
+            "the rollout is in the caller's CODEX_HOME"
         );
     }
 
@@ -2854,6 +3177,7 @@ mod tests {
 
     /// Verifies effort-suffixed model ids are stripped when using ChatGPT OAuth auth.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_strips_effort_suffix_for_chatgpt_oauth() {
         use tempfile::TempDir;
 
@@ -2899,7 +3223,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2914,6 +3241,7 @@ mod tests {
     /// Verifies effort-suffixed model ids are stripped when Codex auth.json uses the
     /// modern `tokens` format (used by ChatGPT OAuth-based Codex sessions).
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_strips_effort_suffix_for_chatgpt_tokens_format() {
         use tempfile::TempDir;
 
@@ -2958,7 +3286,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2973,6 +3304,7 @@ mod tests {
     /// Verifies AH does not invent a Codex model when the user did not provide one.
     /// In that case Codex should use `$CODEX_HOME/config.toml` and its native defaults.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_without_model_uses_codex_native_default() {
         use tempfile::TempDir;
 
@@ -3174,6 +3506,7 @@ mod tests {
     /// locally; with no API server Codex runs on its built-in OpenAI provider
     /// and compacts remotely.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_carries_compaction_and_its_provider() {
         use crate::agent_compaction::{CompactionLaunch, CompactionProvider};
         use tempfile::TempDir;
@@ -3234,6 +3567,7 @@ mod tests {
     /// Verifies custom API endpoints are passed via both legacy environment
     /// variables and Codex's current `openai_base_url` config override.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_sets_openai_base_url_config_override() {
         use tempfile::TempDir;
 
@@ -3290,6 +3624,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_uses_inline_tui_for_interactive_recording() {
         use tempfile::TempDir;
 
@@ -3509,6 +3844,7 @@ Options:
     /// fake (which colours like clap) sees `NO_COLOR=1` and no
     /// `CLICOLOR_FORCE`, and the launch still gets the flag.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     async fn no_daemon_probe_asks_for_plain_help_under_clicolor_force() {
         use tempfile::TempDir;
@@ -3601,6 +3937,7 @@ Options:
     /// interactive command line carries `--no-daemon`. A Codex that lists the
     /// flag gets it, once, before the prompt; the probe runs once per binary.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn interactive_launch_passes_no_daemon_when_codex_supports_it() {
         use tempfile::TempDir;
@@ -3666,6 +4003,7 @@ Options:
     /// would refuse the unknown flag and the launch would fail instead.
     /// `codex exec` never receives it either, whatever the TUI supports.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn no_daemon_is_omitted_without_support_and_for_exec() {
         use tempfile::TempDir;
@@ -3732,6 +4070,7 @@ Options:
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_uses_stdin_file_for_exec_prompt() {
         use tempfile::TempDir;
@@ -4509,6 +4848,7 @@ exit 17
 
     /// Verifies MCP server TOML config generated with env vars and features.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -4595,7 +4935,10 @@ exit 17
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

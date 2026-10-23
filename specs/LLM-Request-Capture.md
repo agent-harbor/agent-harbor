@@ -1,7 +1,7 @@
 ---
 title: LLM Request Capture Design Rationale
 status: Draft
-last_updated: 2026-05-14
+last_updated: 2026-10-20
 ---
 
 # LLM Request Capture Design Rationale
@@ -39,7 +39,10 @@ executions.
 
 ## Non-goals
 
-- Install a global CA root by default.
+- Install a global CA root by default. The one exception is the
+  name-constrained proxy CA that installation trusts on macOS
+  ([RLP-AREQ2](Remote-LLM-Proxy.md#rlp-areq2-on-macos-installing-agent-harbor-makes-the-proxy-ca-trusted));
+  a launch never changes trust settings.
 - Require provider base URL override flags as the production monitoring path.
 - Route all provider-host traffic to a custom backend.
 - Make live OpenAI/Anthropic/Gemini/etc. calls part of ordinary CI.
@@ -188,6 +191,39 @@ The production-grade path is transparent capture:
    model's turn in every later request before it is forwarded
    ([Agent-Notification-Channel.md § Active Proxy delivery](Agent-Notification-Channel.md#active-proxy-delivery-proxy-inject)).
 
+#### Codex keeps its own authentication
+
+Capture must not replace the credential an agent uses. Codex is the one agent
+whose capture route used to change it, so its rule is stated here.
+
+Codex's own provider transport is statically linked, so the shim cannot
+redirect it. The wrapper reaches it through the MITM's explicit HTTP proxy
+interface instead (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` child environment)
+and trusts the MITM CA with `--inject-codex-ca`. Both of Codex's provider
+origins are capture routes: `api.openai.com` (API-key authentication) and
+`chatgpt.com` (a ChatGPT login, served from `chatgpt.com/backend-api/codex`).
+
+- **The launch has a credential of its own.** That is an API key configured
+  for the launch or exported by the operator (`OPENAI_API_KEY`/`CODEX_API_KEY`),
+  or an `auth.json` with a ChatGPT login or a key in the Codex home the launch
+  reads: the explicit `CODEX_HOME`, else `$HOME/.codex` for a host-home launch,
+  or the AH-owned session home and the sources it is seeded from for an
+  isolated one. In this case capture adds only the proxy environment and the CA.
+  `CODEX_HOME`, the key and the provider origin stay as Codex would have them.
+  No base URL is set, because Codex's base-URL override also moves a ChatGPT
+  login off `chatgpt.com`
+  ([`ModelProviderInfo::to_api_provider`](https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs)).
+- **There is nothing to keep, or a hermetic test chose a scenario key with
+  `AH_REQUEST_CAPTURE_CODEX_API_KEY`.** Codex is pinned to the OpenAI API
+  origin with that key, or with the non-secret `ah-mock-api-key` placeholder,
+  and given a fresh AH-owned `CODEX_HOME`. A broken redirect is then rejected
+  by the real provider instead of reaching it with a user's token.
+
+Placeholder keys, and an `auth.json` holding only placeholder key material, are
+not credentials and select the second case. Capture never writes the credential
+files themselves
+([Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)).
+
 #### Egress capture guard
 
 Redirecting a single literal provider IP is not sufficient to _guarantee_ capture:
@@ -227,6 +263,79 @@ ah agent start ... --no-monitoring
 Users should not need to select `mitm` as a separate mode. The implementation
 can choose the appropriate monitoring transport for each agent and platform.
 
+#### When capture runs: the default and the opt-outs
+
+Transparent request capture is **on by default**. Every `ah <agent>` direct
+launcher and every `ah agent start` wraps the agent in the capture proxy
+whenever monitoring is on. Nothing has to be set to get it. Two existing
+switches turn it off:
+
+- **`--no-monitoring`** turns monitoring off as a whole, and request capture
+  with it. The recording reports the "Monitoring disabled" profile
+  ([Monitoring Capability Model](#monitoring-capability-model)).
+- **`AH_REQUEST_CAPTURE` set to `0`, `false`, `no` or `off`** (in any case)
+  turns off request capture only. Monitoring stays on, and the recording
+  reports the degraded profile. This is a developer override, used mainly by
+  tests whose agent must reach its endpoint directly.
+
+`AH_REQUEST_CAPTURE` set to `1`, `true`, `yes`, `on` or `required`
+**requires** capture. That differs from the default only for a launch that
+already points the agent at an endpoint of its own. Unset, empty and any other
+value leave the default in place.
+
+**A launch with its own endpoint is not wrapped by default.** Such a launch
+uses `--llm-api` or `--llm-api-proxy-url`, or the agent's own base-URL variable
+is set in its environment: `ANTHROPIC_BASE_URL` (Claude); `OPENAI_BASE_URL`,
+`OPENAI_API_BASE` or `CODEX_API_BASE` (Codex); `OPENAI_BASE_URL` (OpenCode and
+Qwen); `GOOGLE_GEMINI_BASE_URL` (Gemini); `GROK_CLI_CHAT_PROXY_BASE_URL`,
+`GROK_API_BASE_URL` or `GROK_MODELS_BASE_URL` (Grok); `CURSOR_API_ENDPOINT`
+(Cursor); `COPILOT_PROVIDER_BASE_URL` (Copilot); `AGY_API_BASE_URL`
+(AntiGravity); `OPENAI_HOST` (Goose); and `AMP_URL` (Amp). There are two reasons. Capture routes
+cover the providers' production hosts only, so the wrapper has nothing to
+observe at another endpoint. And the wrapper would move Claude off that
+endpoint, because it points `ANTHROPIC_BASE_URL` at the MITM. Such a launch
+keeps its endpoint and records the degraded profile. When that endpoint is
+an Agent Harbor LLM API proxy, the
+[explicit proxy path](#explicit-proxyconfiguration-override-path) observes
+it. Requiring capture wraps the launch anyway; hermetic tests that route a
+provider host to a local backend do this.
+
+Two cases take precedence over the rules above:
+
+- **AntiGravity with `--llm-api`** is wrapped whenever monitoring is on and
+  the launch is not nested, whatever `AH_REQUEST_CAPTURE` says. `agy` has no base-URL override, so the
+  capture wrapper is the only way its custom backend is reached.
+- **Capture never nests.** An agent launched inside a captured session is
+  already in the outer proxy's path. The wrapper marks its child with
+  `AH_REQUEST_CAPTURE_ACTIVE=1`, and a launch that sees the marker is not
+  wrapped again.
+
+One predicate makes this decision for every entry point:
+`ah_agents::request_capture::transparent_request_capture_enabled`. The Grok
+adapter consults it too, because it moves an API-key Grok launch to the
+`cli-chat-proxy.grok.com` origin only when capture runs.
+
+A captured launch must look the same to its caller as an uncaptured one, in
+which the agent replaces the launcher process. The wrapper adds two processes
+between them: `ah agent start` waits for `llm-api-proxy`, and the proxy waits
+for the agent. On Linux each of them runs its child as a stand-in
+(`ah_proc_contain::forward_signals::run_as_stand_in`). `SIGTERM`, `SIGHUP`
+and `SIGINT` addressed to the launcher reach the agent. The terminal's own
+Ctrl-C, which the agent already received, is not sent a second time. The
+child is killed when its parent dies (`PR_SET_PDEATHSIG`), and the launcher
+exits with the agent's code. A session stop, a closed terminal or a killed
+launcher therefore ends the agent as it did before capture was on by default.
+For the same reason the command-trace shim that the wrapper loads into the agent
+does not log to the agent's stderr unless `AH_CMDTRACE_LOG` (or
+`STACKABLE_HOOKS_LOG`) is set.
+
+A default that cannot be met fails open, as described under
+[Current Implementation Status](#current-implementation-status): the agent
+launches and the recording reports the degraded profile. The installed
+`agent-harbor` package ships `llm-api-proxy` in `bin/` and the command-trace
+shim in `lib/`, next to `ah`, so the default also works outside a development
+tree.
+
 ## Process-Scoped Trust Injection
 
 Agent Harbor should prefer per-process trust configuration over global trust
@@ -243,6 +352,10 @@ Supported mechanisms are runtime- and agent-specific:
 
 Trust injection must be scoped to the launched agent process tree. Agent
 Harbor should not install a global root CA as part of normal monitoring setup.
+The exception is macOS, where installation (and `ah health fix-proxy-trust`)
+trusts the proxy CA, name-constrained and with its key in the Keychain, so
+that agents verifying only against the system trust settings can be served
+([Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
 If a client cannot be made to trust a local CA safely, that agent/platform
 combination should expose a degraded monitoring capability instead of silently
 disabling TLS verification.
@@ -555,6 +668,46 @@ to bypass capture, the session downgrades to `degraded`. A `third_party_no_store
 grant treats any such downgrade as fail-closed — the grant fails rather than
 recording `full` monitoring over a capture gap.
 
+Monitoring enabled without request capture (the degraded profile):
+
+```json
+{
+  "monitoring": {
+    "enabled": true,
+    "transport": "command-trace/session-hooks",
+    "llm_request_capture": false,
+    "token_usage_source": "session-file-if-available",
+    "tool_boundary_source": "session-file-or-command-trace",
+    "snapshot_indicators": true,
+    "event_fusion": "degraded",
+    "notification_socket": false,
+    "secret_shielding": "off"
+  }
+}
+```
+
+`event_fusion` is `full` in this profile when the recorder fuses the agent's
+native session files, which is a fusion source of its own
+([AHR-Event-Fusion.md](AHR-Event-Fusion.md)).
+
+`llm_request_capture: true` is claimed only when a capture wrapper actually
+runs around the agent. A launch asks for capture before anyone knows whether a
+wrapper can be built: the launcher hands the session a notification socket
+whenever monitoring is on, and the wrapper may then find no proxy, no redirect
+shim, or no production route for the agent (amp: `ampcode.com` speaks amp's
+own wire and has no production route). The recorder therefore checks the
+evidence when the session ends. Only a capture proxy binds the notification
+socket, so a recorder that never connected to it and recorded no `LlmRequest`
+event knows that no wrapper ran. It then writes a second capability event with
+the degraded profile, with `secret_shielding: "off"` because no proxy was in
+the traffic path. The same session-end event reports a runtime shielding
+degrade. **The last capability event in an AHR is the authoritative one**;
+consumers must not read the first.
+
+The agent itself is told the same through `AH_MONITORING_CAPABILITIES`: `ah
+agent start` gives it the uncaptured profile, and replaces it with the captured
+one only on the command of a wrapper it has built.
+
 Monitoring disabled:
 
 ```json
@@ -597,6 +750,15 @@ The first production integration is in place:
 - `ah claude`, `ah codex`, `ah gemini`, `ah cursor`, `ah opencode`, `ah grok`,
   `ah qwen`, and similar launchers enable monitoring by default and expose
   `--no-monitoring` for the degraded profile.
+- The listener's CA key never leaves the `raw-tls-mitm-launch` process: it
+  writes only `ca.pem` to `--out-dir` for the child's trust environment
+  (RLP-AREQ3). On macOS, `ah` passes `--device-ca-dir` when the local
+  proxy's persistent device CA exists; the listener then signs with it (its
+  key read from the Keychain without a dialog), so agents that verify only
+  against the system trust settings accept it, and falls back to a
+  per-session CA with a warning naming `ah health fix-proxy-trust` when the
+  device CA is unusable or does not permit a routed host
+  ([Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
 - CA injection is agent-specific: Node-oriented clients receive
   `NODE_EXTRA_CA_CERTS`, curl/OpenSSL-oriented clients receive
   `SSL_CERT_FILE`/`CURL_CA_BUNDLE`, and Gemini currently avoids curl/OpenSSL
@@ -627,9 +789,14 @@ The first production integration is in place:
   third-party process with transparent request capture when monitoring is
   enabled.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
-  binary, redirect shim, routes, or connect origins cannot be resolved, a trusted
+  binary, redirect shim, routes, or connect origins cannot be resolved, or the
+  capture directory or socket directory cannot be written (a read-only static
+  sandbox), a trusted
   session still launches and the AHR capability profile records the degraded
-  monitoring mode. For a **`third_party_no_store` grant this is fail-closed**: a
+  monitoring mode (see [Monitoring Capability Model](#monitoring-capability-model)
+  for how the recorder knows). An explicitly configured `AH_LLM_API_PROXY_BIN`
+  that does not exist counts as unresolved; it is never replaced by another
+  binary. For a **`third_party_no_store` grant this is fail-closed**: a
   missing shim/route/origin, an unscannable body, a capture-guard bypass, or any
   `degraded` monitoring/shielding event MUST **fail the launch or block the request**
   with a typed error (`third_party_monitoring_required` / `residency_egress_denied`
@@ -642,8 +809,10 @@ The first production integration is in place:
 
 Useful developer overrides:
 
-- `AH_REQUEST_CAPTURE=0` disables transparent request capture even when
-  monitoring is otherwise enabled.
+- `AH_REQUEST_CAPTURE=0` (or `false`, `no`, `off`) disables transparent
+  request capture even when monitoring is otherwise enabled, and
+  `AH_REQUEST_CAPTURE=1` (or `required`) requires it. See
+  [When capture runs](#when-capture-runs-the-default-and-the-opt-outs).
 - `AH_REQUEST_CAPTURE_ROUTES` supplies semicolon-separated
   `HOST=UPSTREAM[,backend=CUSTOM_BACKEND]` routes.
 - `AH_REQUEST_CAPTURE_ROUTE` supplies one route.
@@ -662,14 +831,17 @@ current real client versions, credentials, and provider behavior.
 ### Remote proxy service (`llm-api-proxy serve-remote`)
 
 `llm-api-proxy serve-remote` runs the MITM as a long-lived service that the
-agents of several devices route through (`specs/Remote-LLM-Proxy.md`). It
+agents of several devices route through ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)). It
 shares the request path of the local listener above; it differs in how a
 connection reaches that path.
 
 ```text
 llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
-    --device-tokens FILE [--listen ADDR] [--route HOST=URL]... \
-    [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
+    (--device-tokens FILE | --token-verifier file:FILE|server:URL) \
+    [--server-service-token-file FILE] [--server-ca-cert PEM] \
+    [--token-cache-ttl SECONDS] [--token-revalidate-interval SECONDS] \
+    [--ca-watch-interval SECONDS] [--advertised-url URL] \
+    [--listen ADDR] [--route HOST=URL]... [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
     [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
     [--capture-sessions-per-device COUNT]
 llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
@@ -679,10 +851,20 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   terminates TLS on a leaf for the `--public-name` values (DNS names or IP
   addresses) before it reads any request, so device-to-proxy traffic and the
   device token are encrypted in transit. It speaks HTTP/1.1.
-- `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`),
-  `ca-key.pem` (`0600`) and `ca.json`
-  (`{sha256, not_after, rotated_at, name_constraints}`). They are generated on
-  the first start and reused afterwards. The CA is name-constrained to the
+- `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`) and
+  `ca.json` (`{sha256, not_after, rotated_at, name_constraints}`). They are
+  generated on the first start and reused afterwards. The CA private key is
+  kept in the OS secret store (RLP-AREQ3,
+  [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)):
+  the login Keychain on macOS, with an access list of `llm-api-proxy` and
+  `ah`; the Secret Service on Linux; under service `agent-harbor.llm-proxy-ca`
+  and the CA fingerprint, and no key file is written. There is no option to
+  choose a key file. A Linux host without a Secret Service falls back to
+  `ca-key.pem` (`0600`) automatically, with a warning at every start, and
+  `ah health --proxy-state-dir` reports it; macOS never falls back. A
+  `ca-key.pem` left by an earlier version
+  keeps working, with a warning naming `ah health fix-proxy-trust`, the only
+  thing that moves it. The CA is name-constrained to the
   intercepted provider hosts plus the public names. A start refuses a state
   directory that is incomplete, that is writable by group or others or owned
   by another user, whose key is a symlink, owned by another user or
@@ -692,8 +874,11 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   permit every public name.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
-  (`ca.json` last). `rotated_at` strictly increases. A running `serve-remote`
-  on that directory notices the changed `ca.json` on its next connection,
+  (`ca.json` last). With the OS store the new key is stored (and read back)
+  before the certificate is written; afterwards the replaced CA's store item
+  and any `ca-key.pem` are removed. `rotated_at` strictly increases. A running `serve-remote`
+  on that directory notices the changed `ca.json` on its next connection, or
+  within `--ca-watch-interval` seconds (default 5; 0: connections only),
   re-checks the directory, and serves the new CA from then on.
 - `GET /.well-known/agent-harbor/proxy-ca.pem` returns the CA certificate and
   `GET /.well-known/agent-harbor/proxy-ca.json` returns the `ca.json` metadata.
@@ -706,15 +891,45 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `407`, a malformed, unknown, revoked or expired token `401`, and a verifier
   that cannot decide `503`. `--device-tokens` names a file of
   `<sha256-hex-of-token> <device-id>` lines (`#` comments allowed); only token
-  digests are stored. The verifier is a trait, so other token sources can
-  replace the file.
+  digests are stored (`--token-verifier file:FILE` is the same).
+- `--token-verifier server:URL` verifies tokens with the Agent Harbor server at
+  URL (`https://`; `http://` only to a loopback host, because every request
+  carries the service token and a device token)
+  instead ([REST-Service/API.md § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)):
+  `POST /api/v1/llm-proxy/tokens/introspect`, authenticated with the proxy's
+  service token, read from `--server-service-token-file` (a regular file owned
+  by the proxy user with no group or other permission bit, not a symlink;
+  anything else stops the start; the token is never accepted on the command
+  line). A positive answer is cached for `--token-cache-ttl` seconds (default
+  30, 0 disables the cache, never past the token's expiry); a negative answer
+  is never cached. When the server is unreachable or answers anything but an
+  introspection result, the request is refused (`503`): there is no fallback.
+  A rejected token closes every capture session issued under it, so a tunnel
+  opened earlier carries nothing more, and the tokens of open connections are
+  verified again every `--token-revalidate-interval` seconds (default 30; 0
+  disables), so a revoked token stops even without a new connection.
+  Revalidation fails closed as admission does: when the server cannot be
+  reached and no positive answer younger than the cache TTL is held, the
+  token's capture sessions are closed too, and the device opens a new one once
+  the server answers again. With the
+  server verifier the proxy also pushes its CA fingerprint report
+  (`PUT /api/v1/llm-proxy/registration`: `--advertised-url`, default
+  `https://<first --public-name>:<port>`, and the `ca.json` fields; never the
+  key) at start and after every rotation it serves, retrying until the server
+  accepts it. Devices read that report over their own session
+  (`ah servers proxy status`). `--server-ca-cert` adds a root certificate
+  trusted for the server only.
 - `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
   never forwarded) opens a **capture session**. Its JSON body is
   `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with
-  `account` optional. The proxy checks at once that the selection resolves to
-  a credential it can inject (below), so a launch fails before its agent
-  starts, and answers `201` with
-  `{"capture_session_id", "ah_session_id", "agent", "account", "created_at"}`.
+  `account` optional, and the optional `associated_account` and
+  `llm_policy` of
+  [Remote-LLM-Proxy-Account-Selection.md § The capture-session request](Remote-LLM-Proxy-Account-Selection.md#the-capture-session-request)
+  (at most 64 KiB). The proxy selects the account and checks at once that it
+  resolves to a credential it can inject (below), so a launch fails before
+  its agent starts, and answers `201` with
+  `{"capture_session_id", "ah_session_id", "agent", "account",
+"selection_reason", "created_at"}`, `account` naming the bound account.
   The id is a UUIDv7. The session is bound to the device and to the token it
   was opened with.
 - Every `CONNECT` tunnel and base-URL request must name a capture session in
@@ -756,7 +971,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
   `remote_proxy_host_not_served_by_account`,
   `remote_proxy_credential_store_unavailable` or
-  `remote_proxy_no_injection_rule`. The last code is for an intercepted host
+  `remote_proxy_no_injection_rule`; a session whose repository LLM policy
+  admits no proxy-host account is refused `403`
+  `disjoint-repository-llm-policy`. The `no_injection_rule` code is for an intercepted host
   that no storable account's credential belongs to. Today those are
   `opencode.ai` and the Gemini and agy Cloud Code hosts. The registry stores
   no OpenCode accounts, so the proxy never holds OpenCode's own key; if one is
@@ -771,16 +988,19 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   logged; `RUST_LOG=trace` cannot enable the one third-party trace line that
   would print a forwarded WebSocket upgrade.
 - `--credentials-config FILE` names an Agent Harbor configuration file whose
-  `[credentials]` table (`storage-path`, `default-accounts`) locates the
-  registry and names each agent's default account; `--credentials-dir DIR`
-  overrides the registry directory. Both are re-read for every new
-  connection, so a changed default or a re-added account applies without a
-  restart. Without them the host's standard credentials directory is used and
-  no account is a default.
+  `[credentials]` table (`storage-path`, `default-accounts`,
+  `[credentials.selection]`, `[credentials.switching]`) locates the registry,
+  names each agent's preferred default account, the per-account cap and the
+  wait-out threshold; `--credentials-dir DIR` overrides the registry
+  directory. Both are re-read for every selection, so a changed setting or a
+  re-added account applies without a restart. Without them the host's
+  standard credentials directory and the defaults are used.
 - **Capture logs.** Each session has a directory
   `STATE_DIR/capture-sessions/<id>/` (`0700`) holding `session.json` (the
-  device id, the token's SHA-256, the AHR session id, the agent, the account
-  selection and the creation time) and `requests.jsonl`, one line per served
+  device id, the token's SHA-256, the AHR session id, the agent, the
+  bound account, its source, the session's portable LLM policy and the
+  creation time), `events.jsonl` (account selection, switches and limit
+  waits) and `requests.jsonl`, one line per served
   request: time, method, host, path without its query, status, request and
   response byte counts, latency and the account presented. No body and no
   header value is written; both files are `0600`. A restarted proxy reloads
@@ -797,15 +1017,205 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   route table is answered `403`, a path without the prefix `404`, and a path that would
   resolve to another origin (`//...`, a backslash) is refused. Requests whose
   upstream URL leaves the route's origin are not forwarded on either path.
-- The route table is exactly the intercepted provider host set, the same set
-  the CA's name constraints come from. `--route HOST=URL` changes the upstream
-  of a host already in that set (for simulated providers in tests) and is
-  refused for any other host. `--upstream-ca-cert` adds a CA trusted only by
-  the upstream client.
+- The route table is exactly the intercepted host set, the same set the CA's
+  name constraints come from: the provider hosts plus the token endpoint
+  hosts of the logins the proxy refreshes (`auth.openai.com`, `auth.x.ai`,
+  `oauth2.googleapis.com`), on which nothing is forwarded (below), and agy's
+  identity host `www.googleapis.com`, on which only the user-info lookup of
+  an agy Google login is forwarded. `--route HOST=URL` changes the upstream of a host
+  already in that set (for simulated providers in tests) and is refused for
+  any other host; for an auth host it redirects the proxy's own refreshes of
+  held logins and its fetches of the issuer's discovery document.
+  `--upstream-ca-cert` adds a CA trusted only by the upstream client (and by
+  those refreshes and fetches).
 
 On start the service prints
 `[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
 prints the new fingerprint and `rotated_at`.
+
+✓ **Held rotating logins.** The service serves Codex ChatGPT and Grok OIDC
+logins that the proxy host holds, refreshing them itself and injecting the
+current access token per request (`ah_credentials::held`,
+`crates/llm-api-proxy/tests/remote_held_logins.rs`). ✓ At start it marks the
+credential store it serves as a proxy store (`llm-proxy-store.json`, naming
+the store's vault device), and its registration carries `vault_device`,
+`vault_fingerprint` and `held_accounts`, pushed again when a held login is
+added or removed or its state changes (`ah_credentials::proxy_store`,
+`llm_api_proxy::remote::custody`;
+`serve_remote_marks_its_store_and_registers_held_accounts`). ✓ It intercepts the
+agents' token endpoint hosts (`auth.openai.com`, `auth.x.ai`, which are in the
+route table and the CA's name constraints) and answers every request there
+itself (`llm_api_proxy::remote::auth_host`): a refresh grant carrying the
+device's placeholder refresh token is answered once the held account has a
+current token pair and is never forwarded (a held login that needs a login
+answers its `502` code), a refresh grant carrying any other refresh token is
+refused (`403` `remote_proxy_device_refresh_token_refused`), the issuer's
+discovery document and JWKS are fetched by the proxy without any header of
+the agent's (a `token_endpoint` naming another host is moved to the issuer
+host), and everything else on those hosts is refused (`403`
+`remote_proxy_auth_host_refused`). These answers are logged in the capture
+session's `requests.jsonl` like forwarded exchanges. For a held account the
+capture-session `201` answer carries a `placeholder` descriptor, and a CA
+generated before the auth hosts joined the set makes the proxy refuse that
+capture session (`502` `remote_proxy_ca_rotation_required`) until `rotate-ca`
+while it keeps serving everything else
+([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md);
+`device_agent_refresh_is_answered_by_the_proxy_and_never_forwarded`,
+`held_logins_need_a_ca_that_permits_the_auth_hosts`).
+
+✓ **agy's Google login.** The service also serves an agy Google-account
+login without custody (Google refresh tokens do not rotate): it refreshes the
+access token at `oauth2.googleapis.com` itself, keeps it in memory, injects
+it on agy's Cloud Code hosts and for the user-info lookup on
+`www.googleapis.com` (every other path there is refused, `403`
+`remote_proxy_identity_path_refused`), and answers agy's own placeholder
+refresh on `oauth2.googleapis.com` like the other auth hosts. The CA check of
+the hosts added after the first CAs is per host: a CA that lacks the Google
+hosts refuses an agy Google session with
+`remote_proxy_ca_rotation_required` and keeps serving held Codex and grok
+logins ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md);
+`crates/llm-api-proxy/tests/remote_google_login.rs`).
+
+### Remote-mode launch (device relay)
+
+When a launch is in remote mode ([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)
+§ Client side: `[llm-proxy] url` is set, or `--llm-api-proxy-url` is given
+while `[llm-proxy]` configures `url`, `server` or `ca-sha256`), `ah` does not
+start a local MITM. It prepares the remote proxy and starts the agent behind a
+**device relay** instead. Remote mode does not depend on `--no-monitoring`:
+monitoring decides what is recorded, remote mode decides where the agent's
+provider traffic goes.
+
+1. Before the agent is built, `ah` obtains the CA certificate verified
+   against the server's fingerprint report (and the optional `ca-sha256`
+   pin), the device token and a capture session for the launch
+   (`RemoteProxyClient`). A recorded launch (`ah claude`, …) opens the capture
+   session before the recorder starts, records it, and the inner launch joins
+   it. Any failure fails the launch here, with a diagnostic naming the proxy
+   or the server.
+2. The agent adapter is given the placeholder credential
+   (`ah-proxy-managed`) and copies no credential: neither the developer's own
+   agent login nor a stored account of the device's credential registry is
+   projected into the session home. `--account` names an account of the
+   **proxy host's** registry: remote mode is decided before any account is
+   resolved, the name travels in the capture-session request, and the proxy
+   resolves it, so an account that exists only on the proxy host works and
+   one the proxy does not have fails the launch before the agent starts
+   (`remote_proxy_account_not_found`). The device's own registry is not
+   consulted. Without `--account` the proxy host selects the account
+   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+   A session under a repository LLM policy sends the policy in portable form
+   and is served within it on the proxy host
+   ([Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
+
+   When the proxy's `201` answer carries a `placeholder` descriptor (the
+   account is a Codex ChatGPT or grok login the proxy host holds), the
+   adapter is given no API key at all, and `ah` writes the placeholder login
+   in the agent's own format into a session-scoped configuration directory
+   (`held-login-<id>`, `0700`, under `.agent-harbor/held-login/` of the
+   agent's isolated session home, else under the relay directory) that links
+   every other entry of the agent's own configuration directory, and points
+   `CODEX_HOME` / `GROK_HOME` at it
+   ([Remote-LLM-Proxy-Placeholder-Logins.md § What the device's agent sees](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees);
+   `e2e_held_login_launch_writes_the_placeholder_and_scrubs_credentials`). A
+   recorded launch hands the descriptor to the inner launch with the capture
+   session (`AH_RECORD_LLM_PROXY`); it is not recorded.
+
+3. `ah` runs the relay in place of the agent:
+
+   ```text
+   llm-api-proxy raw-tls-mitm-launch --out-dir DIR --inherit-child-stdio \
+       --remote-proxy https://HOST:PORT --remote-proxy-ca PEM \
+       --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
+       [--remote-proxy-dial IP:PORT] \
+       [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \
+       [--strip-cmdtrace-skip-guard] -- AGENT ARGS...
+   ```
+
+   These are options of the internal helper, not `ah` flags. Every
+   local-interception option (`--origin`, `--route`, `--shim`, the secret
+   shielding, broker and account-credential options, …) is refused with
+   `--remote-proxy`.
+
+4. The relay re-checks the CA file against the verified fingerprint and its
+   name constraints, copies it to `DIR/remote-proxy-ca.pem`, and binds a
+   loopback listener. The agent gets `HTTPS_PROXY`/`https_proxy` pointing at
+   that listener, `NO_PROXY`/`no_proxy` replaced by `localhost,127.0.0.1,::1`
+   (so an inherited `NO_PROXY` cannot exempt a provider host), and the same
+   per-agent trust variables as a local launch, pointing at the verified CA
+   ([Process-Scoped Trust Injection](#process-scoped-trust-injection)).
+5. The relay holds no CA and terminates no TLS. A `CONNECT` to a provider
+   host (the intercepted host set the remote route table and the CA's name
+   constraints come from) is forwarded to the remote proxy over TLS that
+   trusts only the verified CA, with
+   `Proxy-Authorization: Basic base64(capture_session_id:token)` added by the
+   relay; a `Proxy-Authorization` the agent sent is never forwarded. A
+   refusal (`401`, `403`, `407`, …) is passed back to the agent verbatim. A
+   `CONNECT` to any other host is tunnelled from the device directly, because
+   the remote proxy refuses non-provider targets. Any other request is
+   answered `405` (`remote_relay_connect_only`).
+6. Every provider credential the operator exported
+   (`ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS`) is removed from
+   the agent's environment and the agent's own credential variables are set
+   to the placeholder (for a held login they stay unset, because Codex
+   prefers an API key over its `auth.json`). The proxy replaces whatever the
+   agent presents
+   ([Credentials-Management.md](Credentials-Management.md) § Remote proxy
+   accounts).
+
+**The device token never reaches the agent.** It is not in the relay's or the
+agent's argv or environment, which every process of the same user can read
+(`/proc/<pid>/cmdline`, `/proc/<pid>/environ`), and not in any file the agent
+can read. `ah` creates a FIFO (`0600`) in a fresh `0700` directory under the
+launch's output directory, writes the credential into the pipe and keeps a
+descriptor of it open, and passes only its path; the relay opens it, checks
+its owner and modes, unlinks it at once, drains it and only then starts the
+agent. A pipe's contents exist only in the kernel's buffer, never on disk.
+(An inherited descriptor alone would not survive every launch substrate: the
+Linux sandbox marks every descriptor above stderr close-on-exec, and the
+macOS sandbox launcher `exec`s.) An agent running as the same user without a
+sandbox can still read the device's token cache
+(`$XDG_STATE_HOME/agent-harbor/llm-proxy/<server>/device-token.json`, `0600`)
+or attach to the relay process; keeping the token out of the agent's own
+inputs prevents it from being disclosed through the agent's logs,
+transcripts and tool output, not from a hostile agent with the user's full
+privileges.
+
+**Under the Linux namespace sandbox** (the default for `ah claude` and the
+other direct launchers), the relay runs inside the sandbox with the agent,
+exactly where the local capture wrapper runs, so the agent's network
+namespace, egress firewall and PID namespace apply to it too. Only the
+destination of the agent's LLM traffic changes: the sandbox's
+deny-by-default egress allowlist admits the remote proxy's host as the
+agent's LLM endpoint, in place of the provider host a local launch admits,
+and the relay's uplink is the sandbox's slirp uplink. When the proxy URL
+names this host's loopback (`localhost` or a loopback address, which the
+namespace has its own copy of), the sandbox may reach that one port of the
+host's `127.0.0.1` at its gateway `10.0.2.2`, the mechanism every
+host-loopback LLM endpoint uses, and `ah` passes the relay
+`--remote-proxy-dial 10.0.2.2:PORT`: the relay dials there while its TLS
+handshake still verifies the URL's own host against the verified CA, so
+only the route changes. The FIFO and the CA copy live in the launch's output
+directory, which the sandbox mounts for the wrapper as it does for local
+capture.
+
+**Refused launches.** Remote mode refuses, with a diagnostic and no fallback
+to direct access: `agy` on macOS (its Go frontend ignores `SSL_CERT_FILE` there
+and would need the CA in the login keychain, which a launch never modifies;
+☐ served once installation trusts the CA, RLP-AREQ2);
+the ACP client and the browser-automation agents (no local agent process the
+relay could attribute); devcontainer and VM executors (the guest starts the
+agent outside this device's relay; ☐ served by the relay on the host,
+RLP-AREQ5); non-Unix hosts (no credential pipe); and a launch whose
+configuration cannot say whether `[llm-proxy]` is set because
+the configuration did not load, or a layer was dropped as invalid, while one of
+the sources it could not use mentions `llm-proxy`. When none of them does,
+remote mode is ruled out and the launch proceeds as before.
+
+**Session metadata.** The recorder reads `AH_RECORD_LLM_PROXY`
+(`{"url", "capture_session_id"}`, never the token) and writes it as
+`session_metadata.llm_proxy`, so the remote proxy's per-session capture log
+can be correlated with the AHR recording.
 
 ## Automated Test Strategy
 

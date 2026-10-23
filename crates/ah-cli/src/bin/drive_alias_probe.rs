@@ -7488,11 +7488,32 @@ mod win {
     /// A path written `pending:<path>` is read while this process holds a
     /// delete disposition on it (`<label>_PENDING_SET`); it is deleted when
     /// the handle is closed, at the end.
+    ///
+    /// A path written `nameless-pending:`, `nameless-posix:` or
+    /// `nameless-moved:<path>` is asked only through the handles, after its
+    /// object has lost its name with them open ([`by_name_nameless`]; `H_…`
+    /// and `HX_…` as above, `PRE_H_…` / `PRE_HX_…` before the name went).
+    /// `<label>=signal:<dir>` names the directory the probe signals in for
+    /// the `nameless-moved:` objects to be renamed on the host.
     fn by_name(key: &str, items: &[String]) {
         let win32 = get_file_information_by_name();
-        let items: Vec<(String, String, bool)> = items
+        let pairs: Vec<(&str, &str)> =
+            items.iter().filter_map(|item| item.split_once('=')).collect();
+        let signal = pairs
             .iter()
-            .filter_map(|item| item.split_once('='))
+            .find_map(|(_, path)| path.strip_prefix("signal:"))
+            .map(str::to_string);
+        let nameless: Vec<(String, String, Nameless)> = pairs
+            .iter()
+            .filter_map(|(label, path)| {
+                NAMELESS_PREFIXES.iter().find_map(|(prefix, how)| {
+                    path.strip_prefix(prefix).map(|p| (label.to_string(), p.to_string(), *how))
+                })
+            })
+            .collect();
+        let items: Vec<(String, String, bool)> = pairs
+            .iter()
+            .filter(|(_, path)| !path.starts_with("signal:") && !path.starts_with("nameless-"))
             .map(|(label, path)| match path.strip_prefix("pending:") {
                 Some(p) => (label.to_string(), p.to_string(), true),
                 None => (label.to_string(), path.to_string(), false),
@@ -7531,35 +7552,157 @@ mod win {
             println!("{}={}", k(label, "W_SHORT"), by_win32(path, 0, 68, 71));
         }
         for (label, path, _) in &items {
-            match nt_open_itself(path) {
-                Ok(h) => {
-                    for (name, _, class, size) in BY_NAME_CLASSES {
-                        println!(
-                            "{}={}",
-                            k(label, &format!("H_{name}")),
-                            handle_by_class(h, class, size)
-                        );
-                    }
-                    println!("{}={}", k(label, "H_INTERNAL"), handle_identity_class(h, 6));
-                    println!("{}={}", k(label, "H_ID"), handle_identity_class(h, 59));
-                    // SAFETY: closes the handle opened above.
-                    unsafe { NtClose(h) };
-                }
-                Err(status) => println!("{}=ERR:{status}", k(label, "H_OPEN")),
-            }
-            match nt_open_itself_for(path, FILE_READ_ATTRIBUTES_ | FILE_READ_EA_ACCESS) {
-                Ok(h) => {
-                    println!("{}={}", k(label, "HX_STATLX"), handle_by_class(h, 70, 96));
-                    // SAFETY: closes the handle opened above.
-                    unsafe { NtClose(h) };
-                }
-                Err(status) => println!("{}=ERR:{status}", k(label, "HX_OPEN")),
-            }
+            let handles = ByNameHandles::open(path);
+            handles.print(&|s| k(label, s));
+            handles.close();
         }
         for h in holders {
             // SAFETY: closes a handle opened above.
             unsafe { CloseHandle(h) };
         }
+        by_name_nameless(key, &nameless, signal.as_deref());
+    }
+
+    /// The two handles `by-name` asks the handle classes of, on one object:
+    /// `h` opened for `FILE_READ_ATTRIBUTES`, `hx` for that and
+    /// `FILE_READ_EA` (which `FileStatLxInformation` needs); each the
+    /// `NtOpenFile` status when it failed.
+    struct ByNameHandles {
+        h: Result<HANDLE, String>,
+        hx: Result<HANDLE, String>,
+    }
+
+    impl ByNameHandles {
+        fn open(path: &str) -> Self {
+            ByNameHandles {
+                h: nt_open_itself(path),
+                hx: nt_open_itself_for(path, FILE_READ_ATTRIBUTES_ | FILE_READ_EA_ACCESS),
+            }
+        }
+
+        /// Print what each class reports on the handles, keyed by `k`:
+        /// `H_<C>`, `H_INTERNAL`, `H_ID`, `HX_STATLX` (`H_OPEN` / `HX_OPEN`
+        /// for an open that failed).
+        fn print(&self, k: &dyn Fn(&str) -> String) {
+            match self.h {
+                Ok(h) => {
+                    for (name, _, class, size) in BY_NAME_CLASSES {
+                        println!(
+                            "{}={}",
+                            k(&format!("H_{name}")),
+                            handle_by_class(h, class, size)
+                        );
+                    }
+                    println!("{}={}", k("H_INTERNAL"), handle_identity_class(h, 6));
+                    println!("{}={}", k("H_ID"), handle_identity_class(h, 59));
+                }
+                Err(ref status) => println!("{}=ERR:{status}", k("H_OPEN")),
+            }
+            match self.hx {
+                Ok(h) => println!("{}={}", k("HX_STATLX"), handle_by_class(h, 70, 96)),
+                Err(ref status) => println!("{}=ERR:{status}", k("HX_OPEN")),
+            }
+        }
+
+        fn close(self) {
+            for h in [self.h, self.hx].into_iter().flatten() {
+                // SAFETY: closes a handle `open` opened.
+                unsafe { NtClose(h) };
+            }
+        }
+    }
+
+    /// How a `by-name` handle loses its object's name: a delete pending on
+    /// the object (`nameless-pending:`), a delete with POSIX semantics that
+    /// took the name (`nameless-posix:`), or a rename of the object made on
+    /// the host, outside the sandbox (`nameless-moved:`).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Nameless {
+        Pending,
+        Posix,
+        Moved,
+    }
+
+    /// The `nameless-<how>:` prefixes [`by_name`] takes, and what each does.
+    const NAMELESS_PREFIXES: [(&str, Nameless); 3] = [
+        ("nameless-pending:", Nameless::Pending),
+        ("nameless-posix:", Nameless::Posix),
+        ("nameless-moved:", Nameless::Moved),
+    ];
+
+    /// How long `by-name` waits for the host to rename the `nameless-moved:`
+    /// objects (`<signal>\GO`) once it holds its handles on them.
+    const NAMELESS_MOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// The `nameless-<how>:` part of `by-name`: open the handles on every
+    /// such object, take each object's name from it as its item says, then
+    /// ask the handles the classes, keyed `<key>_<label>_…` as for an
+    /// object that keeps its name (`<key>_<label>_NL_SET` the step that took
+    /// the name; `<key>_<label>_PRE_…` what the same handles reported
+    /// before).
+    ///
+    /// The objects to be renamed on the host are renamed by whoever runs
+    /// the probe: once it holds its handles the probe makes
+    /// `<signal>\READY` and waits for `<signal>\GO` ([`NAMELESS_MOVE_WAIT`];
+    /// `<key>_NL_MOVED` is `OK`, or `ERR:<why>` when it does not come).
+    /// Pending deletes are held until the end; the handles are closed then,
+    /// which deletes those objects.
+    fn by_name_nameless(key: &str, items: &[(String, String, Nameless)], signal: Option<&str>) {
+        if items.is_empty() {
+            return;
+        }
+        let k = |label: &str, s: &str| format!("{key}_{label}_{s}");
+        let opened: Vec<ByNameHandles> =
+            items.iter().map(|(_, path, _)| ByNameHandles::open(path)).collect();
+        // What the handles report while their objects have their names.
+        for ((label, _, _), handles) in items.iter().zip(&opened) {
+            handles.print(&|s| k(label, &format!("PRE_{s}")));
+        }
+        let mut holders: Vec<HANDLE> = Vec::new();
+        for (label, path, how) in items {
+            let set = k(label, "NL");
+            match how {
+                Nameless::Pending => holders.extend(open_marked(&set, path, false, false)),
+                Nameless::Posix => {
+                    // The name goes as the deleting open is closed.
+                    if let Some(h) = open_marked(&set, path, false, true) {
+                        close_all(&[h]);
+                    }
+                }
+                Nameless::Moved => {}
+            }
+        }
+        if items.iter().any(|(_, _, how)| *how == Nameless::Moved) {
+            println!("{key}_NL_MOVED={}", wait_for_host_moves(signal));
+        }
+        for ((label, _, _), handles) in items.iter().zip(&opened) {
+            handles.print(&|s| k(label, s));
+        }
+        for handles in opened {
+            handles.close();
+        }
+        close_all(&holders);
+    }
+
+    /// Make `<signal>\READY` and wait for `<signal>\GO`: `OK`, or
+    /// `ERR:<why>`.
+    fn wait_for_host_moves(signal: Option<&str>) -> String {
+        let Some(dir) = signal else {
+            return "ERR:no signal directory".to_string();
+        };
+        let dir = std::path::Path::new(dir);
+        if let Err(e) = std::fs::write(dir.join("READY"), b"READY") {
+            return format!("ERR:READY:{e}");
+        }
+        let go = dir.join("GO");
+        let deadline = std::time::Instant::now() + NAMELESS_MOVE_WAIT;
+        while !go.exists() {
+            if std::time::Instant::now() >= deadline {
+                return "ERR:timeout".to_string();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        "OK".to_string()
     }
 
     // ─── `meta`: an object's size, allocation size and times, every way a
@@ -7943,8 +8086,10 @@ mod win {
                 })
             })
         };
-        let write_with = |name: &str, access: u32, disposition: u32, data: &[u8]| {
+        // `pause` waits between the open and the write (see `open.txt` below).
+        let write_with = |name: &str, access: u32, disposition: u32, data: &[u8], pause: u64| {
             let h = open_with(&path(name), access, disposition, FILE_ATTRIBUTE_NORMAL)?;
+            std::thread::sleep(std::time::Duration::from_millis(pause));
             let mut written = 0u32;
             // SAFETY: `data` is readable for its length; `h` is open for writing.
             let ok = unsafe {
@@ -7979,17 +8124,38 @@ mod win {
                 FILE_APPEND_DATA,
                 OPEN_EXISTING,
                 b"+app",
+                0,
             )),
         );
         print_result(
             &format!("{key}_DO_OVER"),
-            close(write_with("over.txt", GENERIC_WRITE, CREATE_ALWAYS, b"ov")),
+            close(write_with(
+                "over.txt",
+                GENERIC_WRITE,
+                CREATE_ALWAYS,
+                b"ov",
+                0,
+            )),
         );
         print_result(
             &format!("{key}_DO_CLOSED"),
-            close(write_with("closed.txt", GENERIC_WRITE, CREATE_NEW, b"new!")),
+            close(write_with(
+                "closed.txt",
+                GENERIC_WRITE,
+                CREATE_NEW,
+                b"new!",
+                0,
+            )),
         );
-        let open = write_with("open.txt", GENERIC_WRITE, CREATE_NEW, b"open");
+        // The file kept open is written a clock tick after it is created
+        // (the system time NTFS stamps files with advances in ticks of up to
+        // 15.6 ms), so its times as well as its size show whether a listing
+        // reports its directory entry as last recorded or as an open reports
+        // it. Written in the tick it was created in, the entry's times only
+        // lag where the write happens to cross a tick — on the host rarely,
+        // through the WinFsp transport often — and the comparison of a listing
+        // with the open measured that race instead of the file system.
+        let open = write_with("open.txt", GENERIC_WRITE, CREATE_NEW, b"open", 50);
         print_result(&format!("{key}_DO_OPEN"), open.map(|_| String::new()));
         for pass in [key.to_string(), format!("{key}2")] {
             for (label, name) in META_OBJECTS {

@@ -1732,21 +1732,19 @@ fn query_by_name_via_daemon(
 /// `FileStatBasicInformation` and `FileIdInformation` and answers each
 /// `STATUS_INVALID_PARAMETER`, where the host answers them (agent-harbor-pm
 /// `issues/2026-10-08-a-handle-on-a-carve-out-file-fails-the-stat-information-classes.md`).
-/// The answer is the query **by name** of the handle's object
-/// (`super::by_name::handle_class_by_name`): the daemon, outside the map,
-/// asks the host for it and the overlay's rules go into it, as for
-/// `NtQueryInformationByName` — on the host the two queries answer with the
-/// same bytes.
+/// The answer is the host's to the class that holds it
+/// (`super::by_name::handle_class_by_name`; `FileIdInformation` is read from
+/// `FileStatBasicInformation`), about the object the handle is open on
+/// ([`declined_class_reply`]).
 ///
 /// The I/O manager has already done the call's own checks — the class's
 /// access (`FileStatLxInformation` needs `FILE_READ_EA`) and its minimum
-/// buffer — so only a declining status is answered. Anything the daemon
-/// cannot answer (an object whose name is gone: a delete is pending, it was
-/// renamed on the host) keeps the volume's status.
+/// buffer — so only a declining status is answered. What cannot be answered
+/// keeps the volume's status.
 ///
 /// # Safety
 /// `iosb` and `info` (`length` bytes) are the caller's, as the kernel took them.
-unsafe fn answer_declined_class_by_name(
+unsafe fn answer_declined_class(
     handle: HANDLE,
     iosb: *mut IO_STATUS_BLOCK,
     info: *mut core::ffi::c_void,
@@ -1754,7 +1752,6 @@ unsafe fn answer_declined_class_by_name(
     class: u32,
     status: NTSTATUS,
 ) -> NTSTATUS {
-    const API: &str = "NtQueryInformationFile";
     let Some((by_name_class, size)) = super::by_name::handle_class_by_name(class) else {
         return status;
     };
@@ -1765,23 +1762,15 @@ unsafe fn answer_declined_class_by_name(
     {
         return status;
     }
+    // A handle the AgentHarborFS volume serves, named by the path it was
+    // opened by; the adapter's device control is sent to no other.
     let Some(path) = super::volume_info::branch_view_path_of_handle(handle) else {
         return status;
     };
-    // The workspace's own objects are the overlay's (a handle the volume
-    // serves for one is rare: the shim forwards their opens); every other
-    // path is a host object, named past the links on its way as a query by
-    // name of it is.
-    let Some(abs_path) =
-        super::workspace_absolute(&path).or_else(|| super::canonicalize_for_daemon(&path))
-    else {
+    let Some(answer) = declined_class_reply(handle, &path, by_name_class) else {
         return status;
     };
-    let mut by_name = vec![0u8; super::by_name::reply_size(by_name_class).unwrap_or(size)];
-    if query_by_name_via_daemon(API, &path, &abs_path, by_name_class, &mut by_name) < 0 {
-        return status;
-    }
-    let reply = super::by_name::handle_reply_from_by_name(class, &by_name);
+    let reply = super::by_name::handle_reply_from_by_name(class, &answer);
     let returned = reply.len().min(size);
     // SAFETY: the caller's buffer is `length >= size` bytes and its
     // IO_STATUS_BLOCK the caller's, both as the kernel accepted them.
@@ -1790,6 +1779,65 @@ unsafe fn answer_declined_class_by_name(
         write_iosb(iosb, STATUS_SUCCESS, returned);
     }
     STATUS_SUCCESS
+}
+
+/// The reply of the stat class `class` for the object `handle` is open on —
+/// a handle the AgentHarborFS volume serves, opened by the drive-letter path
+/// `path` — or `None` when neither source below can give it:
+///
+/// 1. the host's reply about that very object, which the WinFsp adapter asks
+///    of the host handle it holds on it (`super::handle_query::query_class`,
+///    sent on `handle` itself), with the attributes and reparse tag the
+///    volume reports for the handle put into it
+///    (`super::by_name::fill_handle_reply`). It answers whatever has become
+///    of the object's name since the open — a delete pending on it, a delete
+///    with POSIX semantics that took the name, a rename on the host past the
+///    volume, another object made at the name — as the host's handle does;
+/// 2. where the adapter holds no host handle on the object
+///    (`STATUS_INVALID_DEVICE_REQUEST`: an object of the branch, whose opens
+///    the shim forwards but for the rare one the volume serves), the query
+///    **by name** of `path` through the daemon, outside the map, with the
+///    overlay's rules, as for `NtQueryInformationByName` (on the host a
+///    handle's reply and the query by name's are the same bytes) — which can
+///    answer only while the object still has that name.
+fn declined_class_reply(handle: HANDLE, path: &str, class: u32) -> Option<Vec<u8>> {
+    const API: &str = "NtQueryInformationFile";
+    let size = super::by_name::reply_size(class)?;
+    let mut out = vec![0u8; size];
+    match super::handle_query::query_class(handle, class, size) {
+        Ok(host_reply) if host_reply.len() == size => {
+            let (attributes, reparse_tag) = super::handle_query::attribute_tag(handle)?;
+            super::by_name::fill_handle_reply(
+                class,
+                &host_reply,
+                attributes,
+                reparse_tag,
+                &mut out,
+            );
+            log_hook_str(API, Some(path), None, "HandleQuery", Outcome::Ok);
+            return Some(out);
+        }
+        Err(status) if status == super::error_map::STATUS_INVALID_DEVICE_REQUEST => {}
+        answer => {
+            // The host could not answer about the object (or answered short).
+            let status = answer.err().unwrap_or(STATUS_INFO_LENGTH_MISMATCH_BY_NAME);
+            log_hook_str(
+                API,
+                Some(path),
+                None,
+                "HandleQuery",
+                Outcome::Error(status as u32),
+            );
+            return None;
+        }
+    }
+    // The workspace's own objects are the overlay's (a handle the volume
+    // serves for one is rare: the shim forwards their opens); every other
+    // path is a host object, named past the links on its way as a query by
+    // name of it is.
+    let abs_path =
+        super::workspace_absolute(path).or_else(|| super::canonicalize_for_daemon(path))?;
+    (query_by_name_via_daemon(API, path, &abs_path, class, &mut out) >= 0).then_some(out)
 }
 
 // `NtQueryInformationByName`: a metadata query of a path, with no handle
@@ -2431,13 +2479,13 @@ stackable_hooks::hook! {
         }
         // A handle the AgentHarborFS volume serves for a redirected drive (a
         // carve-out's object): a stat or 128-bit identity class it declines
-        // is answered by name, as the host answers it.
+        // is answered for its object, as the host answers it.
         let status = if was_daemon_handle {
             status
         } else {
             // SAFETY: the caller's arguments, as the kernel just took them.
             unsafe {
-                answer_declined_class_by_name(
+                answer_declined_class(
                     FileHandle,
                     IoStatusBlock,
                     FileInformation,
@@ -4107,7 +4155,7 @@ unsafe fn create_session_drive_link(
 // `NtQuerySymbolicLinkObject`, and so do MSYS2's and Cygwin's drive mappings
 // and any direct `Nt*` caller — so before this hook a sandboxed process was
 // told the branch's location where the host answers `\Device\HarddiskVolumeN`
-// (`issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`).
+// (issue `2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox`, fixed in `1b5138cd13`).
 // § 1.2: within the boundary "the APIs that report on [operations] answer as
 // they would there".
 //
@@ -4362,7 +4410,7 @@ mod tests {
     /// `FileRenameInfo`, the known `FILE_RENAME_*` flags (a ULONG) for the
     /// `Ex` classes; a buffer too short for it, or none, asks for nothing.
     /// Until 2026-10-07 every handle rename was sent as a replacing one
-    /// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
+    /// (issue `2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object`, fixed in `aab5cb9cc3`).
     #[test]
     fn a_rename_buffer_asks_for_the_replace_its_caller_set() {
         let ask = |bytes: &[u8], ex: bool| {
@@ -4419,7 +4467,7 @@ mod tests {
     /// found and on one it made, as NTFS reports them (measured by
     /// `e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host`).
     /// Until 2026-10-06 every forwarded open reported `FILE_OPENED`
-    /// (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).
+    /// (issue `2026-10-05-replacing-a-workspace-file-reports-a-new-file`, fixed in `ec3e088bb3`).
     #[test]
     fn an_open_reports_what_it_did_in_its_information() {
         for (disposition, found, made) in [

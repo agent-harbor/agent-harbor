@@ -40,6 +40,7 @@ use {
     agentharborfs_proto::{
         BranchInfo, Request, Response, SnapshotInfo,
         dot_entries::{self, DotDotRecord},
+        handle_query,
         reparse::{
             STATUS_IO_REPARSE_TAG_MISMATCH, STATUS_NOT_A_REPARSE_POINT, SetReparseRoute,
             check_delete_reparse, reparse_data_buffer, reparse_substitute_name, reparse_tag_of,
@@ -74,8 +75,9 @@ use windows_sys::Win32::{
     Foundation::{
         ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_DELETE_PENDING,
         STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
-        STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
-        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
+        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_OBJECT_PATH_NOT_FOUND,
     },
     Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
@@ -454,10 +456,12 @@ struct FileContext {
 struct PassthroughContext {
     /// Absolute host path (e.g. `D:\blocksense-dev-deps\…\gcc.exe`).
     host_path: PathBuf,
-    /// `None` for directories; `Some` for files.
+    /// A file's host handle; `None` for a directory, and once closed at the
+    /// object's delete.
     file: Mutex<Option<std::fs::File>>,
-    /// A writable carve-out directory's own host handle ([`open_carveout_handle`];
-    /// a file's is `file`); `None` for a file and in read-only passthrough.
+    /// A directory's own host handle (a writable carve-out's from
+    /// [`open_carveout_handle`], a read-only one's for its attributes; a
+    /// file's is `file`); `None` for a file.
     dir: Mutex<Option<std::fs::File>>,
     /// `true` only when the target classifies as
     /// [`PathCategory::WritableCarveout`] — spec §5.2 row 4, "Persistent
@@ -468,6 +472,10 @@ struct PassthroughContext {
     /// The open was made `FILE_DELETE_ON_CLOSE`: its object is marked for
     /// deletion at its cleanup (`AgentHarborFsWinFsp::cleanup`).
     delete_on_close: bool,
+    /// The access the program's open was granted (`Open` / `Create`'s
+    /// `GrantedAccess`): what a query asked through it may ask of the host
+    /// handle ([`AgentHarborFsWinFsp::query_host_class`]).
+    granted_access: u32,
 }
 
 /// `NtCreateFile`'s `FILE_DELETE_ON_CLOSE` create option (`wdm.h`), as WinFsp
@@ -513,21 +521,45 @@ fn open_carveout_handle(
     flags: u32,
     create: Option<u32>,
 ) -> std::io::Result<std::fs::File> {
+    open_host_handle(host, is_dir, write, true, flags, create)
+}
+
+/// Open the adapter's host handle on the object `host` that a program's
+/// open through the volume holds for as long as that open lasts — a
+/// writable carve-out's ([`open_carveout_handle`], `carry_delete`) or a
+/// read-only object's — sharing everything, so the open keeps its object
+/// whatever becomes of its name, as an open on the host does. A file's is
+/// opened for reading (and writing when `write`); a directory's for what a
+/// handle on it is asked through the volume: its attributes, its entries
+/// (`FILE_LIST_DIRECTORY`: through it a directory another open removed is
+/// still listed, as on the host,
+/// `AgentHarborFsWinFsp::read_passthrough_dir_entries`), and its
+/// extended-attribute information, which `FileStatLxInformation` reads
+/// (`agentharborfs_proto::handle_query`). An access the host refuses (an
+/// ACL) is dropped — `DELETE` first, then all but `FILE_READ_ATTRIBUTES` —
+/// and what needs it is refused as the host refuses it.
+#[cfg(target_os = "windows")]
+fn open_host_handle(
+    host: &Path,
+    is_dir: bool,
+    write: bool,
+    carry_delete: bool,
+    flags: u32,
+    create: Option<u32>,
+) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_EA,
     };
-    // A directory's handle lists it too (`FILE_LIST_DIRECTORY`): through it
-    // a directory another open removed is still listed, as on the host
-    // (`AgentHarborFsWinFsp::read_passthrough_dir_entries`).
     let base = if is_dir {
-        FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+        FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA
     } else if write {
         GENERIC_READ | GENERIC_WRITE
     } else {
         GENERIC_READ
     };
+    let delete = if carry_delete { DELETE_ACCESS } else { 0 };
     let open = |access: u32| {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(write).access_mode(access).custom_flags(if is_dir {
@@ -540,16 +572,15 @@ fn open_carveout_handle(
         }
         options.open(host)
     };
-    match open(base | DELETE_ACCESS) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => match open(base) {
-            // A directory the caller may not list is still opened as before.
-            Err(e) if is_dir && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                open(FILE_READ_ATTRIBUTES)
-            }
-            result => result,
-        },
-        result => result,
+    let denied = |result: &std::io::Result<std::fs::File>| matches!(result, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+    let mut result = open(base | delete);
+    if denied(&result) && delete != 0 {
+        result = open(base);
     }
+    if denied(&result) && is_dir {
+        result = open(FILE_READ_ATTRIBUTES);
+    }
+    result
 }
 
 #[cfg(target_os = "windows")]
@@ -564,16 +595,19 @@ impl PassthroughContext {
             dir: Mutex::new(None),
             writable: false,
             delete_on_close: false,
+            granted_access: 0,
         }
     }
 
     /// The context of a writable carve-out open: `handle` is the file's data
-    /// handle, or the directory's own handle.
+    /// handle, or the directory's own handle; `granted_access` the program's
+    /// open's.
     fn carveout(
         host_path: PathBuf,
         is_dir: bool,
         handle: std::fs::File,
         delete_on_close: bool,
+        granted_access: u32,
     ) -> Self {
         let (file, dir) = if is_dir {
             (None, Some(handle))
@@ -586,12 +620,13 @@ impl PassthroughContext {
             dir: Mutex::new(dir),
             writable: true,
             delete_on_close,
+            granted_access,
         }
     }
 
     /// `op` on the adapter's host handle on the object — the file's or the
-    /// directory's — or `None` when it holds none (read-only passthrough, or
-    /// closed at the object's delete).
+    /// directory's — or `None` when it holds none (closed at the object's
+    /// delete).
     fn with_host_handle<R>(
         &self,
         op: impl FnOnce(std::os::windows::io::BorrowedHandle<'_>) -> R,
@@ -2069,8 +2104,8 @@ impl AgentHarborFsWinFsp {
         )?))
     }
 
-    /// [`Self::read_host_dir_entries`] of the host directory a writable
-    /// carve-out open `pt` holds a handle on — the directory it was opened
+    /// [`Self::read_host_dir_entries`] of the host directory a passthrough
+    /// open `pt` holds a handle on — the directory it was opened
     /// on, listed though another open has removed it, as the host lists it
     /// through an open of it ([`win_host_object::list_dir_handle`]) — and by
     /// its name when the open holds none that may list it.
@@ -2828,6 +2863,57 @@ impl AgentHarborFsWinFsp {
     /// `FileContext.path` is a `String`.  Resolves the virtual path back
     /// to a `ResolvedPath` and delegates to
     /// [`AgentHarborFsWinFsp::deny_if_blacklisted`].
+    /// [`handle_query::HANDLE_QUERY_IOCTL`]: the host's reply to a query of a
+    /// class the WinFsp driver does not implement (`FileStatInformation` and
+    /// the other classes `handle_query::required_access` names), asked
+    /// through the program's open `context` — so about the object that open
+    /// holds — of the adapter's own host handle on it
+    /// (`agentharborfs_proto::handle_query`). That handle was opened with the
+    /// program's open and follows the object, so the host answers for it
+    /// whatever has become of its name since: a delete pending on it, a
+    /// delete with POSIX semantics that took the name, a rename on the host,
+    /// another object made at the name
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2, "The same classes on a
+    /// handle").
+    ///
+    /// Refused as a query through the volume would be: a class not answered
+    /// this way `STATUS_INVALID_PARAMETER`, a class the open was not granted
+    /// the access for (`FileStatLxInformation` without `FILE_READ_EA`)
+    /// `STATUS_ACCESS_DENIED`, an object blacklisted since the open as
+    /// `GetFileInfo` refuses it; an open the adapter holds no host handle for
+    /// — an object of the branch, a virtual directory —
+    /// `STATUS_INVALID_DEVICE_REQUEST`.
+    fn query_host_class(
+        &self,
+        context: &FileContext,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let class = handle_query::parse_request(input)
+            .ok_or(FspError::NTSTATUS(STATUS_INVALID_PARAMETER))?;
+        let required = handle_query::required_access(class)
+            .ok_or(FspError::NTSTATUS(STATUS_INVALID_PARAMETER))?;
+        let passthrough = context
+            .passthrough
+            .as_ref()
+            .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+        if passthrough.granted_access & required != required {
+            return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+        }
+        self.deny_if_blacklisted_by_context_path(&context.path)?;
+        let reply = passthrough
+            .with_host_handle(|handle| {
+                win_host_object::query_handle_class(handle, class, output.len())
+            })
+            .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?
+            .map_err(FspError::NTSTATUS)?;
+        let out = output
+            .get_mut(..reply.len())
+            .ok_or(FspError::NTSTATUS(STATUS_BUFFER_TOO_SMALL))?;
+        out.copy_from_slice(&reply);
+        Ok(reply.len() as u32)
+    }
+
     fn deny_if_blacklisted_by_context_path(&self, context_path: &str) -> WinFspResult<()> {
         let virtual_path = PathBuf::from(if context_path.starts_with('\\') {
             context_path.to_string()
@@ -3322,9 +3408,10 @@ impl AgentHarborFsWinFsp {
                 Ok(self.ghost_file_info(branch_id, depth))
             }
             ResolvedPath::BranchPassthrough(branch_id, rel) => {
-                // A writable carve-out object is read through the adapter's
-                // handle on it, which answers while a delete is pending on
-                // it; the others by name.
+                // A passthrough object is read through the adapter's handle
+                // on it, which answers for the open's object whatever has
+                // become of its name (a delete pending on it, a rename on
+                // the host); an open made without one, by name.
                 let held = context.passthrough.as_ref().and_then(|pt| {
                     pt.with_host_handle(|h| {
                         win_host_object::query_handle(h).map(|object| {
@@ -3988,26 +4075,27 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                         is_dir,
                         handle,
                         create_options & FILE_DELETE_ON_CLOSE != 0,
+                        granted_access,
                     )
                 } else {
-                    let file = if is_dir {
-                        None
+                    // A read-only object is held by a host handle too, so the
+                    // open keeps its object whatever the host does to its
+                    // name meanwhile: a rename, a delete, another object
+                    // made at the name ([`open_host_handle`]).
+                    let handle = open_host_handle(&host, is_dir, false, false, link_flags, None)
+                        .map_err(|e| Self::passthrough_io_error(&e))?;
+                    let (file, dir) = if is_dir {
+                        (None, Some(handle))
                     } else {
-                        use std::os::windows::fs::OpenOptionsExt;
-                        Some(
-                            std::fs::OpenOptions::new()
-                                .read(true)
-                                .custom_flags(link_flags)
-                                .open(&host)
-                                .map_err(|e| Self::passthrough_io_error(&e))?,
-                        )
+                        (Some(handle), None)
                     };
                     PassthroughContext {
                         host_path: host,
                         file: Mutex::new(file),
-                        dir: Mutex::new(None),
+                        dir: Mutex::new(dir),
                         writable,
                         delete_on_close: false,
+                        granted_access,
                     }
                 };
                 Ok(FileContext {
@@ -4229,6 +4317,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                         is_dir_create,
                         handle,
                         create_options & FILE_DELETE_ON_CLOSE != 0,
+                        granted_access,
                     )),
                     index_number: meta.file_index,
                     listing_index_numbers: Default::default(),
@@ -5058,6 +5147,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     ) -> WinFspResult<u32> {
         let _t = op_counters::timed(op_counters::Op::Control);
         op_counters::record(op_counters::Op::Control);
+        // A query of a class WinFsp does not implement, asked through a
+        // program's own open of an object.
+        if control_code == handle_query::HANDLE_QUERY_IOCTL {
+            return self.query_host_class(context, input, output);
+        }
         // Route control requests by handle identity instead of path text.
         // For the control pseudo-file we always create a non-directory context
         // with no backing core handle.
@@ -5326,7 +5420,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 ///
 /// Until 2026-10-05 every store reported the fixed 1 GiB, so a tool that
 /// checked free space before a large build saw a 1 GiB disk
-/// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+/// (issue `2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size`, fixed in `838b6c5efd`).
 #[cfg(target_os = "windows")]
 fn store_volume_space(config: &agentharborfs_core::FsConfig, bytes_held: u64) -> (u64, u64) {
     if let agentharborfs_core::BackstoreMode::HostFs { root, .. }
@@ -8157,6 +8251,7 @@ mod reparse_point_tests {
                     dir: Mutex::new(None),
                     writable,
                     delete_on_close: false,
+                    granted_access: 0,
                 }),
                 index_number: 0,
                 listing_index_numbers: Default::default(),
@@ -8527,7 +8622,7 @@ mod volume_space_tests {
     /// The AgentHarborFS volume reports the space of the host volume its
     /// overlay store is on — not the fixed 1 GiB it reported until
     /// 2026-10-05
-    /// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+    /// (issue `2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size`, fixed in `838b6c5efd`).
     #[test]
     fn a_host_store_reports_the_space_of_its_volume() {
         let store = tempfile::tempdir().expect("tempdir");
@@ -8588,7 +8683,7 @@ mod file_identity_tests {
     //! directory's listing alike; a branch object has the identity the core
     //! gives it, kept through the copy-up an open makes. Until 2026-10-05
     //! every one of them was 0
-    //! (`issues/2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object.md`).
+    //! (issue `2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object`, fixed in `9f1dbaff95`).
     use super::ghost_listing_tests::DIR_INFO_HEADER;
     use super::*;
     use agentharborfs_core::FsConfig;
@@ -9111,7 +9206,7 @@ mod passthrough_attribute_tests {
     //! set on the host object (`Local-Sandboxing-on-Windows.md` § 1.2). Until
     //! 2026-10-06 every such file reported `FILE_ATTRIBUTE_ARCHIVE` whatever
     //! the host's were, and `SetBasicInfo` on one did nothing at all
-    //! (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+    //! (issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`).
     use super::overwrite_tests::{attributes, fixture, set_attributes, with_open_file_info};
     use super::*;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -9306,7 +9401,7 @@ mod overwrite_tests {
     //! its identity, its attributes are replaced or merged, and its § 5.2 class
     //! decides whether it may be. Until 2026-10-05 the adapter had no
     //! `Overwrite` and every such open failed `STATUS_INVALID_DEVICE_REQUEST`
-    //! (`issues/2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function.md`).
+    //! (issue `2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function`, fixed in `73213bebfe`).
     use super::*;
     use agentharborfs_core::FsConfig;
     use agentharborfs_core::config::{CopyUpMode, OverlayConfig};
@@ -9658,7 +9753,7 @@ mod delete_disposition_tests {
     //! and the removal `Cleanup` makes later cannot report a failure. Until
     //! 2026-10-06 `SetDelete` did not look: a non-empty workspace directory's
     //! disposition succeeded, and the close then kept it
-    //! (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`).
+    //! (issue `2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted`, fixed in `63da55ebab`).
     //!
     //! The check answers as the removal `Cleanup` makes would: for a branch
     //! path that is `rmdir_in_branch`, which since 2026-10-09 also removes a
@@ -10034,5 +10129,168 @@ mod delete_disposition_tests {
         assert_eq!(size_through(&f, &replacement), 11);
         release(&f, replacement, 0);
         release(&f, survivor, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod handle_query_tests {
+    //! [`handle_query::HANDLE_QUERY_IOCTL`]: a query of a stat class the
+    //! WinFsp driver does not implement, asked through a program's open, is
+    //! answered for the object that open holds from the adapter's host handle
+    //! on it — whatever has become of its name — and refused as a query
+    //! through the volume would be (`Local-Sandboxing-on-Windows.md` § 1.2,
+    //! "The same classes on a handle"). Until 2026-10-13 nothing answered a
+    //! handle whose object had lost its name: the interpose shim asked the
+    //! daemon by the name, which names nothing then, or another object.
+    use super::overwrite_tests::{Fixture, fixture};
+    use super::*;
+
+    const FILE_READ_ATTRIBUTES_ACCESS: FILE_ACCESS_RIGHTS = 0x0080;
+    const FILE_READ_EA_ACCESS: FILE_ACCESS_RIGHTS = 0x0008;
+    const STAT: u32 = handle_query::FILE_STAT_INFORMATION;
+    const STAT_SIZE: usize = 72;
+
+    /// The device control on `context`: the reply, or the status.
+    fn ask(f: &Fixture, context: &FileContext, input: &[u8], size: usize) -> Result<Vec<u8>, i32> {
+        let mut out = vec![0u8; size];
+        match f.host.control(context, handle_query::HANDLE_QUERY_IOCTL, input, &mut out) {
+            Ok(returned) => Ok(out[..returned as usize].to_vec()),
+            Err(FspError::NTSTATUS(status)) => Err(status),
+            Err(other) => panic!("not an NTSTATUS: {other:?}"),
+        }
+    }
+
+    fn stat(f: &Fixture, context: &FileContext) -> Result<Vec<u8>, i32> {
+        ask(f, context, &handle_query::request(STAT), STAT_SIZE)
+    }
+
+    /// What the host answers for `path` by name.
+    fn by_name(path: &Path) -> Vec<u8> {
+        win_host_object::query_by_name(path, STAT, STAT_SIZE).expect("query by name")
+    }
+
+    fn u64_at(b: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+    }
+
+    fn links(b: &[u8]) -> u32 {
+        u32::from_le_bytes(b[64..68].try_into().expect("4 bytes"))
+    }
+
+    /// A carve-out file's open answers as the host does for the object, by
+    /// name while it has its name, and after a delete with POSIX semantics
+    /// took the name: the same object, with no link left.
+    #[test]
+    fn a_carveout_open_answers_for_its_object_after_its_name_is_deleted() {
+        let f = fixture();
+        let path = f.carveout.join("f.txt");
+        let open = f.open(&path, FILE_READ_ATTRIBUTES_ACCESS).expect("open");
+        let named = stat(&f, &open).expect("query");
+        assert_eq!(named, by_name(&path), "the host's answer");
+        assert_eq!(links(&named), 1);
+        // `DeleteFileW` (which `remove_file` is) takes the name with POSIX
+        // semantics; the adapter's handle shares delete, so it goes now.
+        std::fs::remove_file(&path).expect("delete on the host");
+        assert!(win_host_object::query_by_name(&path, STAT, STAT_SIZE).is_err());
+        let nameless = stat(&f, &open).expect("query once the name is gone");
+        assert_eq!(u64_at(&nameless, 0), u64_at(&named, 0), "the same object");
+        assert_eq!(u64_at(&nameless, 48), u64_at(&named, 48), "its data");
+        assert_eq!(links(&nameless), 0, "no link left, as on the host");
+        f.host.close(open);
+    }
+
+    /// A read-only file's and directory's open answers for its object after
+    /// the host renamed it and made another object at the name — not for the
+    /// other object — and `GetFileInfo` through it reports that object too.
+    #[test]
+    fn a_read_only_open_answers_for_its_object_after_a_rename_on_the_host() {
+        let f = fixture();
+        let dir = f.outside.join("d");
+        std::fs::create_dir(&dir).expect("a read-only directory");
+        for (path, is_dir) in [(f.outside.join("f.txt"), false), (dir, true)] {
+            let open = f.open(&path, FILE_READ_ATTRIBUTES_ACCESS).expect("open");
+            let named = stat(&f, &open).expect("query");
+            assert_eq!(named, by_name(&path), "{}", path.display());
+            let mut moved = path.clone().into_os_string();
+            moved.push(".moved");
+            std::fs::rename(&path, &moved).expect("rename on the host");
+            if is_dir {
+                std::fs::create_dir(&path).expect("another object at the name");
+            } else {
+                std::fs::write(&path, b"ANOTHER OBJECT").expect("another object at the name");
+            }
+            // Every field the object's; only its change time may move (ReFS
+            // moves it at a rename).
+            let after = stat(&f, &open).expect("query");
+            assert_eq!(after[..32], named[..32], "the open's own object");
+            assert_eq!(after[40..], named[40..], "the open's own object");
+            assert_ne!(u64_at(&by_name(&path), 0), u64_at(&named, 0));
+            let mut info = FileInfo::default();
+            f.host.get_file_info(&open, &mut info).expect("GetFileInfo");
+            assert_eq!(
+                info.index_number,
+                u64_at(&named, 0),
+                "GetFileInfo: the open's object"
+            );
+            f.host.close(open);
+        }
+    }
+
+    /// A directory's open — a carve-out's, a read-only one's — answers
+    /// `FileStatLxInformation` when it was granted `FILE_READ_EA`, as the
+    /// host's handle does: the adapter's own handle on a directory may read
+    /// what the class reads.
+    #[test]
+    fn a_directory_open_answers_the_class_that_reads_extended_attributes() {
+        let f = fixture();
+        let lx = handle_query::request(handle_query::FILE_STAT_LX_INFORMATION);
+        for dir in [f.carveout.join("cd"), f.outside.join("rd")] {
+            std::fs::create_dir(&dir).expect("a directory");
+            let open = f
+                .open(&dir, FILE_READ_ATTRIBUTES_ACCESS | FILE_READ_EA_ACCESS)
+                .expect("open for FILE_READ_EA");
+            let reply = ask(&f, &open, &lx, 96).expect("FileStatLxInformation");
+            let host =
+                win_host_object::query_by_name(&dir, handle_query::FILE_STAT_LX_INFORMATION, 96)
+                    .expect("by name");
+            assert_eq!(u64_at(&reply, 0), u64_at(&host, 0), "{}", dir.display());
+            f.host.close(open);
+        }
+    }
+
+    /// Refused as the volume's own query would be: `FileStatLxInformation`
+    /// through an open without `FILE_READ_EA`; a class not answered this way
+    /// and a request of another shape; and where the adapter holds no host
+    /// handle — an object of the branch — the request is not one it takes.
+    #[test]
+    fn a_query_is_refused_as_the_volume_would_refuse_it() {
+        let f = fixture();
+        let path = f.carveout.join("f.txt");
+        let lx = handle_query::request(handle_query::FILE_STAT_LX_INFORMATION);
+        let plain = f.open(&path, FILE_READ_ATTRIBUTES_ACCESS).expect("open");
+        assert_eq!(ask(&f, &plain, &lx, 96), Err(STATUS_ACCESS_DENIED));
+        let with_ea = f
+            .open(&path, FILE_READ_ATTRIBUTES_ACCESS | FILE_READ_EA_ACCESS)
+            .expect("open for FILE_READ_EA");
+        assert_eq!(ask(&f, &with_ea, &lx, 96).map(|r| r.len()), Ok(96));
+        // FileIdInformation, FileBasicInformation: the volume's own.
+        for class in [59u32, 4] {
+            assert_eq!(
+                ask(&f, &plain, &handle_query::request(class), 64),
+                Err(STATUS_INVALID_PARAMETER),
+                "class {class}"
+            );
+        }
+        assert_eq!(
+            ask(&f, &plain, &[68, 0], STAT_SIZE),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+        f.host.close(plain);
+        f.host.close(with_ea);
+
+        let workspace =
+            f.open(&f.workspace.join("w.txt"), FILE_READ_ATTRIBUTES_ACCESS).expect("open");
+        assert_eq!(stat(&f, &workspace), Err(STATUS_INVALID_DEVICE_REQUEST));
+        f.host.close(workspace);
     }
 }

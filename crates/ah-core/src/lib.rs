@@ -40,6 +40,9 @@ pub mod mitmproxy_parser;
 pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod onboard;
+// Path forms of every OS, read lexically on any host: a transcript's working
+// directory is classified by the form it was written in.
+pub mod path_forms;
 pub mod push;
 pub mod recorder_control;
 pub mod remote_branches_enumerator;
@@ -194,8 +197,10 @@ pub use remote_branches_enumerator::RemoteBranchesEnumerator;
 /// This module provides data structures for capturing and recording tool execution
 /// events when Agent Harbor acts as the ACP client (executing tools on behalf of agents).
 pub use observed_events::{
-    AgentType, FileModificationType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
-    SessionMetadata, ToolResult,
+    AgentType, CALL_OUTSIDE_THIS_FILE, FileModificationType, ObservedEvent, ObservedEventKind,
+    ObservedEventTimeline, SESSION_INFO_PR_NUMBER, SESSION_INFO_PR_REPOSITORY, SESSION_INFO_PR_URL,
+    SessionMetadata, TOOL_CALL_LOCATION_ARG, TOOL_CALL_RECORD_ARG, TOOL_EXECUTION_ID_ARG,
+    ToolResult, UNNAMED_TOOL,
 };
 
 /// Expected events infrastructure for capturing tool_use blocks from LLM responses.
@@ -259,9 +264,10 @@ pub use filtered_snapshot_policy::{
 /// restoring filesystem state, generating trimmed session files, injecting user messages,
 /// and preparing launch configurations.
 pub use session_forker::{
-    AgentLaunchConfig, ForkAccountAffinityRequest, ForkChildPolicy, ForkError, ForkedSession,
-    InPlaceForkTarget, ReconstructedFork, SessionForker, in_place_fork_unsupported_reason,
-    prepare_gemini_session_path, resolve_fork_account_affinity,
+    AgentLaunchConfig, AgentRestoreSupport, ForkAccountAffinityRequest, ForkChildPolicy, ForkError,
+    ForkedSession, InPlaceForkTarget, ReconstructedFork, RestoreMethod, SessionForker,
+    agent_restore_support, in_place_fork_unsupported_reason, prepare_gemini_session_path,
+    replay_turns, resolve_fork_account_affinity,
 };
 
 /// Audit management for sandbox filesystem access logging.

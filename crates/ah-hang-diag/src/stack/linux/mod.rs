@@ -368,7 +368,9 @@ impl LinuxStackSampler {
 
     /// Checks if stack sampling is available for a process.
     ///
-    /// This verifies that we can read the process's stack file.
+    /// This verifies that we can actually **read** the process's stack
+    /// file, not merely that it exists: the kernel creates it for every
+    /// process of this user and refuses the read without `CAP_SYS_ADMIN`.
     ///
     /// # Arguments
     ///
@@ -376,7 +378,7 @@ impl LinuxStackSampler {
     ///
     /// # Returns
     ///
-    /// `true` if the stack file exists and appears readable.
+    /// `true` if the stack file can be read.
     ///
     /// # Note
     ///

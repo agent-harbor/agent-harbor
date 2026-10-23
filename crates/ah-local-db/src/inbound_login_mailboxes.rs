@@ -55,6 +55,9 @@ use crate::executor_credential_grants::decode_deployment_key;
 /// by no database.
 pub const INBOUND_LOGIN_MAIL_KEY_ENV: &str = "AH_INBOUND_LOGIN_MAIL_KEY";
 
+/// How long a login mailbox's arrival record keeps a row: 24 hours.
+pub const LOGIN_ARRIVAL_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// The associated-data domain of a sealed login mail.
 const SEAL_DOMAIN: &str = "ah-inbound-login-mail-v1";
 
@@ -233,10 +236,10 @@ pub struct InboundLoginMailboxStore<'a> {
     pool: &'a AnyPool,
 }
 
-const REQUEST_COLUMNS: &str = "nonce, account, allowed_sender_domains, subject_contains, \
+pub(crate) const REQUEST_COLUMNS: &str = "nonce, account, allowed_sender_domains, subject_contains, \
                                issued_at, expires_at, sealed_mail IS NOT NULL AS held";
 
-fn request_row(row: &sqlx::any::AnyRow) -> Result<LoginRequestRow> {
+pub(crate) fn request_row(row: &sqlx::any::AnyRow) -> Result<LoginRequestRow> {
     let domains: String = row.try_get("allowed_sender_domains")?;
     // SQLite reports the boolean expression as an integer, PostgreSQL as a
     // boolean.
@@ -484,6 +487,65 @@ impl<'a> InboundLoginMailboxStore<'a> {
             // again.
         }
         Ok(TakeOutcome::Empty)
+    }
+
+    /// Record that a message was dispatched to the login mailbox `account`
+    /// (its mailbox id): its time, sender domain, whether it authenticated,
+    /// and the dispatch outcome — nothing else (`specs/Email-Login-Link-Forwarding.md`
+    /// § 5, "Arrival record"). Arrivals older than
+    /// [`LOGIN_ARRIVAL_RETENTION_MS`] are deleted first.
+    pub async fn record_arrival(
+        &self,
+        account: &str,
+        arrived_at: i64,
+        sender_domain: &str,
+        authenticated: bool,
+        outcome: &str,
+    ) -> Result<()> {
+        self.prune_arrivals(arrived_at).await?;
+        let sql = portable(
+            self.pool,
+            "INSERT INTO inbound_login_arrivals \
+               (id, mailbox_id, arrived_at, sender_domain, authenticated, outcome) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .await?;
+        // Bounded: the columns' CHECK constraints refuse longer values.
+        let domain: String = sender_domain.to_ascii_lowercase().chars().take(253).collect();
+        let outcome: String = outcome.chars().take(64).collect();
+        sqlx::query(&sql)
+            .bind(uuid::Uuid::now_v7().to_string())
+            .bind(account)
+            .bind(arrived_at)
+            .bind(if domain.is_empty() {
+                "unknown".to_string()
+            } else {
+                domain
+            })
+            .bind(i64::from(authenticated))
+            .bind(if outcome.is_empty() {
+                "unknown".to_string()
+            } else {
+                outcome
+            })
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete the arrivals older than [`LOGIN_ARRIVAL_RETENTION_MS`] before
+    /// `now`; how many were deleted.
+    pub async fn prune_arrivals(&self, now: i64) -> Result<u64> {
+        let sql = portable(
+            self.pool,
+            "DELETE FROM inbound_login_arrivals WHERE arrived_at < ?",
+        )
+        .await?;
+        let deleted = sqlx::query(&sql)
+            .bind(now.saturating_sub(LOGIN_ARRIVAL_RETENTION_MS))
+            .execute(self.pool)
+            .await?;
+        Ok(deleted.rows_affected())
     }
 
     /// How many mails are held, across every account (diagnostics and tests;

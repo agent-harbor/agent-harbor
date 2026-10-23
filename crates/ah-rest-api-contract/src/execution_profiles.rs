@@ -169,6 +169,10 @@ pub enum DiagnosticCode {
     /// set (`specs/Credentials-Management.md` §"Fail-closed on empty
     /// intersection").
     DisjointRepositoryLlmPolicy,
+    /// The binding that starts the launch has spent its budget
+    /// (`specs/Execution-Profiles.md` § "Binding budgets"): its ledger, children
+    /// included, leaves nothing available.
+    BindingBudgetExhausted,
 }
 
 impl DiagnosticCode {
@@ -198,6 +202,7 @@ impl DiagnosticCode {
             Self::GrantRevoked => "grant-revoked",
             Self::NotAuthorized => "not-authorized",
             Self::DisjointRepositoryLlmPolicy => "disjoint-repository-llm-policy",
+            Self::BindingBudgetExhausted => "binding-budget-exhausted",
         }
     }
 }
@@ -586,6 +591,10 @@ pub enum LaunchCallerKind {
     SubSession,
     /// A durable session operation (Graph Workflows GW1).
     Operation,
+    /// An inbound conversation message (chat or email) dispatched onto task
+    /// creation (`specs/External-Conversation-Routing.md` § "Conversation
+    /// dispatch").
+    Conversation,
 }
 
 impl LaunchCallerKind {
@@ -597,6 +606,7 @@ impl LaunchCallerKind {
             Self::DelegatedAgent => "delegated-agent",
             Self::SubSession => "sub-session",
             Self::Operation => "operation",
+            Self::Conversation => "conversation",
         }
     }
 
@@ -608,6 +618,7 @@ impl LaunchCallerKind {
             Self::DelegatedAgent,
             Self::SubSession,
             Self::Operation,
+            Self::Conversation,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == value)
@@ -787,6 +798,12 @@ pub struct ExecutionContractRecord {
     /// The launch's idempotency key, when it sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// The binding that started the launch (`schedule:<id>`,
+    /// `conversation:<channel-id>`), inherited by every
+    /// child launch; its budget ledger counts the launch
+    /// (`specs/Execution-Profiles.md` § "Binding budgets").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
     /// When it was admitted (RFC 3339).
     pub created_at: String,
 }

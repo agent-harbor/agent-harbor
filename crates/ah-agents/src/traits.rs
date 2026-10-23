@@ -143,6 +143,15 @@ pub struct AgentLaunchConfig {
     /// other adapter **ignores this field**.
     pub notification_hook: Option<crate::notification_capability::NotificationHookLaunch>,
 
+    /// Install the TUI-injection turn-boundary hooks (Agent Notification
+    /// Channel M6; [`crate::notification_capability::tui`]): `ah agent start`
+    /// sets this for a session it arms TUI injection for, in the format of
+    /// the agent's verified row. The adapter of that agent installs them into
+    /// its managed home — never into the operator's real HOME — and sets the
+    /// variables they need on the agent command. Every other adapter
+    /// **ignores this field**.
+    pub turn_hooks: Option<crate::notification_capability::TurnHookLaunch>,
+
     /// Launch the agent so the LLM API proxy's first-response `ah agent
     /// monitor` bootstrap works in its harness
     /// (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -156,6 +165,25 @@ pub struct AgentLaunchConfig {
     /// adapter **ignores this field**; only Claude Code has a verified
     /// background stream-watching tool.
     pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,
+
+    /// Arguments the operator passed to the agent CLI after `--`
+    /// (`ah <agent> … -- AGENT_ARGS…`), verbatim and in order.
+    ///
+    /// Every adapter appends them with [`crate::passthrough_args::append`] at
+    /// the point in its argv where they still parse as the agent's own options
+    /// — before a trailing prompt and before any stdin-prompt wrapping — so
+    /// each element reaches the agent as exactly one argv element. See
+    /// [`crate::passthrough_args`] and `specs/CLI/direct-launchers.md`.
+    pub passthrough_args: Vec<String>,
+
+    /// The seeded session a resumed launch continues
+    /// (`ah <agent> --resume-session-file`): the native session file the
+    /// session forker wrote into the fork's workspace. The adapter carries it
+    /// into the home and working directory this launch runs the agent with
+    /// before the agent starts, where the resume arguments in
+    /// [`Self::passthrough_args`] find it ([`crate::resumed_session`]).
+    /// Adapters of agents that cannot resume ignore it.
+    pub resumed_session_file: Option<PathBuf>,
 }
 
 /// A system prompt and the channel it travels on.
@@ -557,8 +585,32 @@ impl AgentLaunchConfig {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
+    }
+
+    /// Carry the seeded session at `path` into this launch's agent home
+    /// before the agent starts (see [`Self::resumed_session_file`]).
+    pub fn resumed_session_file(mut self, path: Option<PathBuf>) -> Self {
+        self.resumed_session_file = path;
+        self
+    }
+
+    /// Forward `args` — the operator's arguments after `--` — to the agent CLI
+    /// verbatim (see [`Self::passthrough_args`]).
+    pub fn passthrough_args(mut self, args: Vec<String>) -> Self {
+        self.passthrough_args = args;
+        self
+    }
+
+    /// Whether the operator's passthrough arguments already choose `agent`'s
+    /// model, so Agent Harbor must not add a `--model` of its own
+    /// ([`crate::passthrough_args::selects_model`]).
+    pub fn passthrough_selects_model(&self, agent: ah_domain_types::AgentSoftware) -> bool {
+        crate::passthrough_args::selects_model(agent, &self.passthrough_args)
     }
 
     /// Observe this session's compactions (and carry launch-time compaction
@@ -576,6 +628,48 @@ impl AgentLaunchConfig {
     ) -> Self {
         self.notification_hook = Some(launch);
         self
+    }
+
+    /// Install the turn-boundary hooks as `launch` says (see
+    /// [`Self::turn_hooks`]).
+    pub fn turn_hooks(mut self, launch: crate::notification_capability::TurnHookLaunch) -> Self {
+        self.turn_hooks = Some(launch);
+        self
+    }
+
+    /// Install `self.turn_hooks` when they are in `format` and the launch has
+    /// an isolated home, and set the variables they need on `cmd`. A launch on
+    /// the operator's real HOME gets none (logged); `ah agent start` declines
+    /// TUI injection for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the hook configuration cannot be written.
+    pub async fn apply_turn_hooks(
+        &self,
+        format: crate::notification_capability::TurnHookFormat,
+        cmd: &mut tokio::process::Command,
+    ) -> AgentResult<()> {
+        let Some(launch) = self.turn_hooks.as_ref().filter(|launch| launch.format() == format)
+        else {
+            return Ok(());
+        };
+        if !self.uses_isolated_home() {
+            tracing::warn!(
+                component = "ah-agents",
+                operation = "tui_inject",
+                ?format,
+                "not installing the turn-boundary hooks: this launch uses the operator's real \
+                 HOME"
+            );
+            return Ok(());
+        }
+        for (key, value) in
+            crate::notification_capability::install_turn_hooks(launch, &self.home_dir).await?
+        {
+            cmd.env(key, value);
+        }
+        Ok(())
     }
 
     /// Launch the agent for the proxy's monitor bootstrap as `launch` says

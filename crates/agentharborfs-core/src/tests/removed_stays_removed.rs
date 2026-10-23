@@ -20,7 +20,7 @@
 //! second `RemoveDirectoryW` / `DeleteFileW` succeeded, and an exclusive
 //! create (`CREATE_NEW`, `FILE_CREATE`) failed `ERROR_FILE_EXISTS` /
 //! `STATUS_OBJECT_NAME_COLLISION`, though stat and listings said the name was
-//! gone (`issues/2026-10-06-opening-a-removed-workspace-directory-brings-it-back.md`).
+//! gone (issue `2026-10-06-opening-a-removed-workspace-directory-brings-it-back`, fixed in `edbb6283a3`).
 //! On the host each of those calls fails with "not found", and the exclusive
 //! create makes a new object.
 

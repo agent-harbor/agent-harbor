@@ -67,16 +67,23 @@ use crate::login_driver::{ChallengeHook, LoginChallenge};
 /// How unattended an account's logins may be — the "autonomy dial" the user (or
 /// org) sets per account or fleet-wide, trading convenience for granted trust
 /// (`specs/Credential-Automation.md` § "the autonomy dial").
+///
+/// Serialized kebab-case; the snake_case spelling of the REST contract's
+/// `LoginAutonomy` (`stored_factors`) is accepted on input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AutonomyLevel {
     /// Satisfy nothing unattended — raise a `LoginRequest` for every factor.
+    #[serde(alias = "human_always")]
     HumanAlways,
     /// AH may use stored factors: a TOTP seed or a WebAuthn soft-passkey.
+    #[serde(alias = "stored_factors")]
     StoredFactors,
     /// Additionally, AH may consume a scoped email OTP / magic link (M4).
+    #[serde(alias = "plus_email")]
     PlusEmail,
     /// Additionally, AH may consume an SMS OTP on an AH-controlled number.
+    #[serde(alias = "plus_sms")]
     PlusSms,
 }
 
@@ -241,6 +248,59 @@ pub struct FactorMetadata {
     /// For a passkey: the origin bound into clientDataJSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Whether the factor stays on this machine: a sync, export or transfer
+    /// of the account's factors must skip it (the IMAP app password of the
+    /// IMAP-read fallback, operator decision 8 of
+    /// `specs/Email-Login-Link-Forwarding.md` § 6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+    /// When the channel the factor serves passed its verification (the
+    /// IMAP-read fallback's positive probe); `None` until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<DateTime<Utc>>,
+}
+
+/// One enrolled factor in the form that crosses a sync: its non-secret
+/// metadata plus the decrypted secret payload (a TOTP seed or a passkey private
+/// key). Only ever held in memory between decryption and sealing; the `Debug`
+/// output omits the secret.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SyncableFactor {
+    /// The sidecar metadata (kind, label, public parts).
+    pub metadata: FactorMetadata,
+    /// The decrypted factor payload (`{"factor": "totp", "seed_base32": ..}` or
+    /// the passkey document).
+    pub secret: Value,
+}
+
+impl std::fmt::Debug for SyncableFactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncableFactor")
+            .field("metadata", &self.metadata)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// An [`AuditSink`] that writes each event to the `ah_audit` tracing target, the
+/// same stream the server's authentication audit uses. The CLI has no database
+/// to append to, so this is its production sink: a 2FA decryption is never
+/// silent.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TracingAuditSink;
+
+impl AuditSink for TracingAuditSink {
+    fn record(&self, event: AuditEvent) {
+        tracing::info!(
+            target: "ah_audit",
+            event = %event.action,
+            provider = %event.provider,
+            kind = ?event.kind,
+            account = %event.account,
+            response_id = %event.response_id,
+            "two-factor secret decrypted"
+        );
+    }
 }
 
 /// A vault-backed store of 2FA factors sealed under `SecretTier::TwoFactor`.
@@ -319,6 +379,8 @@ impl VaultTwoFactorStore {
             public_key_sec1: None,
             rp_id: None,
             origin: None,
+            local_only: false,
+            verified_at: None,
         };
         self.write_metadata(account, label, &meta).await?;
         Ok(path)
@@ -363,6 +425,8 @@ impl VaultTwoFactorStore {
             public_key_sec1: Some(public_b64),
             rp_id: Some(rp_id.to_string()),
             origin: Some(origin.to_string()),
+            local_only: false,
+            verified_at: None,
         };
         self.write_metadata(account, label, &meta).await?;
         Ok(path)
@@ -406,6 +470,8 @@ impl VaultTwoFactorStore {
                         public_key_sec1: None,
                         rp_id: None,
                         origin: None,
+                        local_only: false,
+                        verified_at: None,
                     });
                 }
             }
@@ -435,6 +501,66 @@ impl VaultTwoFactorStore {
         Ok(removed)
     }
 
+    /// Seal `payload` as a **local-only** factor of `account` under `label`
+    /// (kind `kind`): stored like the other factors, under the passphrase,
+    /// with `local_only` set in its metadata so nothing that moves an
+    /// account's factors to another machine carries it. Replaces a factor
+    /// with the same label; a re-enrollment is unverified again.
+    pub async fn enroll_local_secret(
+        &self,
+        account: &str,
+        label: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<PathBuf> {
+        let sealed = encrypt_credential_data(payload, &self.passphrase, None)?;
+        let path = self.sealed_path(account, label)?;
+        Self::write_private(&path, &sealed).await?;
+        let meta = FactorMetadata {
+            kind: kind.to_string(),
+            label: label.to_string(),
+            enrolled_at: Utc::now(),
+            credential_id: None,
+            public_key_sec1: None,
+            rp_id: None,
+            origin: None,
+            local_only: true,
+            verified_at: None,
+        };
+        self.write_metadata(account, label, &meta).await?;
+        Ok(path)
+    }
+
+    /// The metadata of `account`'s factor `label`, or `None` when none is
+    /// enrolled (no secret is decrypted).
+    pub async fn metadata(&self, account: &str, label: &str) -> Result<Option<FactorMetadata>> {
+        let path = self.meta_path(account, label)?;
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    /// Record that the channel `account`'s factor `label` serves passed its
+    /// verification at `at`. Refused when no such factor is enrolled.
+    pub async fn mark_verified(&self, account: &str, label: &str, at: DateTime<Utc>) -> Result<()> {
+        let mut meta = self.metadata(account, label).await?.ok_or_else(|| {
+            Error::AccountNotFound(format!(
+                "no factor {label:?} enrolled for account {account:?}"
+            ))
+        })?;
+        meta.verified_at = Some(at);
+        self.write_metadata(account, label, &meta).await
+    }
+
+    /// Decrypt `account`'s factor `label` for a caller that uses it itself
+    /// (the IMAP-read fallback's app password). The caller audits the use
+    /// and wipes what it keeps.
+    pub async fn open_secret(&self, account: &str, label: &str) -> Result<Value> {
+        self.decrypt_payload(account, label).await
+    }
+
     /// Read + decrypt the sealed factor payload. THE single decryption point for a
     /// stored factor.
     async fn decrypt_payload(&self, account: &str, label: &str) -> Result<Value> {
@@ -449,6 +575,94 @@ impl VaultTwoFactorStore {
             Err(e) => return Err(Error::Io(e)),
         };
         decrypt_credential_data(&bytes, &self.passphrase)
+    }
+
+    /// The accounts that have at least one enrolled factor directory, sorted.
+    ///
+    /// Lets a sync pass discover factors without a registry entry (a factor can
+    /// be enrolled for an account whose credential lives elsewhere). Directory
+    /// names that are not valid account names are ignored, never followed.
+    pub async fn accounts_with_factors(&self) -> Result<Vec<String>> {
+        let keys = self.config.keys_dir()?;
+        let mut rd = match tokio::fs::read_dir(&keys).await {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut accounts = Vec::new();
+        while let Some(entry) = rd.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if crate::validation::validate_account_name(&name).is_ok()
+                && entry.path().join("two-factor").is_dir()
+            {
+                accounts.push(name);
+            }
+        }
+        accounts.sort();
+        Ok(accounts)
+    }
+
+    /// Decrypt every **syncable** factor of `account` for sealing into the
+    /// vault (`ah credentials push`).
+    ///
+    /// A `local_only` factor (the IMAP app password) is never returned, and a
+    /// factor that cannot be read is reported in the second element of the
+    /// result (label plus reason, no secret) instead of being sent. Each
+    /// decryption is audited through [`TracingAuditSink`], the mandatory
+    /// 2FA-secret-decryption audit
+    /// (`specs/Hard-Credential-Enrollment-and-Transfer.md` section 2.6).
+    pub async fn export_for_sync(
+        &self,
+        account: &str,
+    ) -> Result<(Vec<SyncableFactor>, Vec<(String, String)>)> {
+        let mut factors = Vec::new();
+        let mut unreadable = Vec::new();
+        for meta in self.list(account).await? {
+            if meta.local_only {
+                continue;
+            }
+            if meta.kind == "unknown" {
+                unreadable.push((meta.label, "its metadata sidecar is unreadable".to_string()));
+                continue;
+            }
+            let secret = match self.decrypt_payload(account, &meta.label).await {
+                Ok(secret) => secret,
+                Err(e) => {
+                    unreadable.push((meta.label, format!("cannot decrypt it ({e})")));
+                    continue;
+                }
+            };
+            let kind = match meta.kind.as_str() {
+                "passkey" => FactorKind::WebAuthn,
+                _ => FactorKind::Totp,
+            };
+            TracingAuditSink.record(AuditEvent::secret_decrypted(
+                "vault-two-factor-sync",
+                kind,
+                account,
+                Uuid::now_v7(),
+            ));
+            factors.push(SyncableFactor {
+                metadata: meta,
+                secret,
+            });
+        }
+        Ok((factors, unreadable))
+    }
+
+    /// Store a factor that arrived through vault sync as `account`'s factor
+    /// `factor.metadata.label`, re-encrypted under this device's passphrase.
+    ///
+    /// The factor is never `local_only` (such factors are not exported), and an
+    /// existing factor with the same label is replaced.
+    pub async fn import_synced(&self, account: &str, factor: &SyncableFactor) -> Result<()> {
+        let label = &factor.metadata.label;
+        let sealed = encrypt_credential_data(&factor.secret, &self.passphrase, None)?;
+        let path = self.sealed_path(account, label)?;
+        Self::write_private(&path, &sealed).await?;
+        let mut meta = factor.metadata.clone();
+        meta.local_only = false;
+        self.write_metadata(account, label, &meta).await
     }
 
     /// Build a policy-checked, audited authenticator that solves the enrolled
@@ -783,4 +997,50 @@ async fn set_file_permissions(_path: &std::path::Path) -> Result<()> {
 #[cfg(not(unix))]
 async fn set_dir_permissions(_path: &std::path::Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A local-only secret is sealed (not readable in the file), marked
+    /// `local_only`, unverified until marked, opened with the passphrase
+    /// only, and removed with its metadata.
+    #[tokio::test]
+    async fn local_only_secret_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = CredentialsConfig {
+            storage_path: Some(dir.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let store = VaultTwoFactorStore::new(config.clone(), "fixture-passphrase");
+        let payload = json!({ "password": "fixture-secret-9b2" });
+        let path = store
+            .enroll_local_secret("alice", "imap-app-password", "imap-app-password", &payload)
+            .await
+            .expect("enroll");
+        let sealed = std::fs::read(&path).expect("sealed file");
+        assert!(!String::from_utf8_lossy(&sealed).contains("fixture-secret-9b2"));
+        let meta = store.metadata("alice", "imap-app-password").await.expect("meta").expect("some");
+        assert!(meta.local_only);
+        assert!(meta.verified_at.is_none());
+        assert!(store.metadata("alice", "other").await.expect("meta").is_none());
+        let at = Utc::now();
+        store.mark_verified("alice", "imap-app-password", at).await.expect("verified");
+        let meta = store.metadata("alice", "imap-app-password").await.expect("meta").expect("some");
+        assert_eq!(meta.verified_at, Some(at));
+        assert!(store.mark_verified("alice", "missing", at).await.is_err());
+        assert_eq!(
+            store.open_secret("alice", "imap-app-password").await.expect("open"),
+            payload
+        );
+        let wrong = VaultTwoFactorStore::new(config.clone(), "wrong-passphrase");
+        assert!(wrong.open_secret("alice", "imap-app-password").await.is_err());
+        // Listing never decrypts, and shows the flag.
+        let listed = VaultTwoFactorStore::new(config, "").list("alice").await.expect("list");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].local_only);
+        assert!(store.remove("alice", "imap-app-password").await.expect("remove"));
+        assert!(store.metadata("alice", "imap-app-password").await.expect("meta").is_none());
+    }
 }

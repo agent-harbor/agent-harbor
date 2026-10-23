@@ -195,7 +195,9 @@ through inheritance. "gated" means maintenance reads only through
 | `workspace_feed_events`               | `org_id`                                    | L     | yes        | S/I                   | —             | S/I                           | —                     | S (gated)        | workspace event log (Coordinator-Agent, EP17); appended by the session producer inside every `session_events` insert, on the request login in the delivery journal's signed transaction and on the background login across organizations through the `ah_session_delivery_worker` policy (constant `true`), as does the commit sweep; every key leads with `org_id`, so a row another organization writes under the same `workspace_uid` takes none of its positions or dedup keys; nothing updates or deletes it                      |
 | `workspace_feed_refs`                 | `org_id`                                    | L     | yes        | —                     | —             | S/I/U/D                       | —                     | S (gated)        | workspace feed commit producer's branch tips (EP17); the commit sweep runs on the background login through the `ah_session_delivery_worker` policy (constant `true`): it reads the tip it expects, inserts or updates the new one and deletes a deleted branch's; every key leads with `org_id`; no request authority                                                                                                                                                                                                                  |
 | `workspace_feed_repositories`         | `org_id`                                    | L     | yes        | —                     | —             | S/I                           | —                     | S (gated)        | workspace feed commit producer's repository baselines (EP17); written by the commit sweep on the background login through the `ah_session_delivery_worker` policy (constant `true`); every key leads with `org_id`; no request authority                                                                                                                                                                                                                                                                                               |
+| `binding_budgets`                     | `org_id`                                    | R     | yes        | S/I/U/D               | —             | —                             | —                     | S (gated)        | binding spend ceilings (Execution-Profiles "Binding budgets"); only the ceiling is stored, spend is derived; read by admission, set, topped up and removed by `/api/v1/binding-budgets`, all through the request login                                                                                                                                                                                                                                                                                                                 |
 | `cloud_image_intents`                 | `org_id`                                    | R     | yes        | S                     | —             | —                             | —                     | S (gated)        | written only by the local daemon                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `conversation_dispatches`             | `org_id`                                    | R     | yes        | S/I/U                 | —             | —                             | —                     | S (gated)        | inbound conversation messages dispatched onto tasks (External-Conversation-Routing "Conversation dispatch"); unique (org, channel, conversation, message key) and (org, channel, conversation, seq); recorded by the inbound dispatcher, advanced by admission, the reply delivery and the draft-decision routes, all through the request login; never deleted                                                                                                                                                                         |
 | `drafts`                              | `org_id`                                    | R     | yes        | S/I/U/D               | —             | —                             | —                     | S (gated)        |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `events`                              | `org_id`                                    | R     | yes        | S                     | —             | —                             | —                     | S (gated)        | no hosted writer; no grant on its sequence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `execution_contracts`                 | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | admitted execution contracts (Execution-Profiles "Admission"); immutable trigger; unique (org, idempotency key), (org, task) for a task's own contract and (org, session) for a child's; written by task and sub-session creation, read at dispatch by the executor through the request login (never the worker)                                                                                                                                                                                                                       |
@@ -204,6 +206,7 @@ through inheritance. "gated" means maintenance reads only through
 | `execution_profile_revisions`         | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | published execution profile revisions (Execution-Profiles); immutable trigger; content-addressed (org, team, revision) key                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `fs_snapshots`                        | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | request USAGE on `fs_snapshots_id_seq`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `image_gc_reconciliation_runs`        | `org_id`                                    | R     | yes        | S                     | —             | —                             | —                     | S (gated)        | written only by the local daemon                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `inbound_login_mailbox_owners`        | `org_id`                                    | R     | yes        | S/I/U/D               | —             | —                             | —                     | S (gated)        | owners of the inbound email bridge's login mailboxes (Email-Login-Link-Forwarding "Production Login-Mailbox Entry Point"); set up, read, rotated, given their open login's profile and revoked by `/api/v1/login-mailboxes`, all through the request login; the two tenant-less login tables it keys by `mailbox_id` (`inbound_login_addresses`, `inbound_login_requests`) are not tenant relations                                                                                                                                    |
 | `login_requests`                      | `org_id`                                    | R     | yes        | S/I/U                 | —             | —                             | —                     | S (gated)        | request USAGE, SELECT on `login_requests_id_seq`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `org_executor_policies`               | `org_id`                                    | R     | yes        | S                     | —             | —                             | —                     | S (gated)        | an absent row is the default policy, so reads must be signed; no hosted writer                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `policy_decision_log`                 | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | append-only trigger; per-org chain lock                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -459,24 +462,23 @@ These are known and scheduled
   `current_org_id()`, or `ah_tenant_isolation` is scoped `TO` the roles that
   sign.
 
-- **A hosted session has no filesystem snapshots, moments, checkpoints or
-  seek views.** These routes once read the hosted server's own filesystem at
-  the session's tenant-chosen workspace path, and the blob route served the
-  content back. Seek wrote next to that path. This was critical and measured.
-  Since Batch P1 a hosted deployment refuses them with `501`
-  ([Hosted session placement](#hosted-session-placement)); taking them on the
-  session's executor is open. Filed as
-  `issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org`.
-- **A hosted task has no task state (`.ah/`): no SDK loop state, task graph,
-  memory, milestone append, context files or persisted thinking reports.**
-  These routes once read and wrote `.ah/` under the hosted task's
-  tenant-chosen workspace path on the hosted server, a shadow copy no agent
-  writes, and two organizations naming the same path shared it (critical,
-  measured). Since Batch P1 a hosted deployment refuses them with `501` and
-  the task routes' loop-state projections are absent
-  ([The server's own filesystem](#the-servers-own-filesystem)). Serving them
-  from the session's workspace on its executor is the next batch. Filed as
-  `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
+- **What a hosted workspace does not do yet (Batches E1, E2).** Task state,
+  snapshots, seek, branches and the workspace inspections are served by the
+  executor that holds the workspace
+  ([The server's own filesystem](#the-servers-own-filesystem)), and since
+  Batch E2 a task's state is kept in step across its executors
+  ([Task state on more than one executor](#task-state-on-more-than-one-executor)),
+  a hosted branch carries its parent's conversation, the single-task routes
+  read the loop-state projections and the generic snapshot routes serve
+  executor-held snapshots. Still open:
+  - a hosted branch's child is restored by prompt replay, never resumed
+    natively (an executor's `ExecuteAgent` takes no resume arguments):
+    `issues/2026-10-20-a-hosted-branch-child-is-restored-by-prompt-replay-never-resumed-natively.org`;
+  - `GET /api/v1/sessions/{id}/logs` answers `executor_unreachable` for a
+    hosted session whose executor is connected (the route asks the HTTP
+    replica's own presence registry, which never sees the gateway's
+    executors); the session's event stream carries its log:
+    `issues/2026-10-20-the-session-logs-route-answers-executor-unreachable-for-a-hosted-session.org`.
 
 ## Known gaps
 
@@ -591,10 +593,17 @@ accessor can find them.
     personal and organization vaults are the case in point
     ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md#hosted-vault-storage)).
 
-11. **A hosted server never runs a tenant's session.** Every path that
-    creates a session places it on one of the creating organization's own
-    executors, and the server's own executor claims nothing. See
-    [Hosted session placement](#hosted-session-placement).
+11. **A hosted server never runs a tenant's session, and never reads or
+    writes its own disk for one.** Every path that creates a session places it
+    on one of the creating organization's own executors, and the server's own
+    executor claims nothing. Every route that reads or writes a session's or a
+    task's workspace (task state under `.ah/`, snapshots, seek, branches,
+    inspections) sends the operation to the executor that holds the
+    workspace, resolved from the placement in the organization's signed
+    transaction; an executor that is not connected is
+    `503 executor_unavailable`, never a fallback to the server's disk. See
+    [Hosted session placement](#hosted-session-placement) and
+    [The server's own filesystem](#the-servers-own-filesystem).
 
 12. **A content hash is not a capability.** The AgentHarborFS blob store is
     content-addressed and shared by every organization, so naming a hash
@@ -666,8 +675,8 @@ the R1 fix for O18 skipped only sessions with a placement mark or a
 | `POST /api/v1/sessions`                                   | The org's live executors serving the active team                                              | The executor the named task already runs on        | `503`                                                 |
 | `POST /api/v1/tasks/{id}/sub-sessions`                    | The task team's executors, matching `requires` of the task AND the work                       | The executor the task already runs on              | `409 no_matching_executor`                            |
 | `POST /api/v1/tasks/{id}/operations`, `script`/`workflow` | Not offered: `400 unsupported_operation_kind`; an execution sub-session is refused with `501` | —                                                  | — (the executor protocol runs only agents; see below) |
-| Task-graph nodes (`GET`/`PUT .../graph`)                  | Refused with the hosted task graph (`501`)                                                    | —                                                  | —                                                     |
-| `POST /api/v1/sessions/{id}/branch`, `/session-branch`    | The parent's executor only (decided; not yet implemented)                                     | —                                                  | `501` until the executor can fork; see below          |
+| Task-graph nodes (`GET`/`PUT .../graph`)                  | As `POST .../sub-sessions`: a node is admitted as a sub-session                               | The executor the task already runs on              | The node fails, naming `unmet`                        |
+| `POST /api/v1/sessions/{id}/branch`, `/session-branch`    | The parent's executor only, forked from the parent's snapshot there; see below                | —                                                  | `503 executor_unavailable`                            |
 | ACP `session/new`                                         | The org's live executors serving the caller's active team                                     | —                                                  | `503`                                                 |
 
 The candidate set is read in the organization's signed transaction: the
@@ -689,7 +698,9 @@ considered
 The workspace path of a placed session is a path on its executor. The server
 neither validates it against its own allowed prefixes nor reads it. That is
 why a sub-session prefers the executor its task already runs on: the workspace
-it inherits exists only there.
+it inherits exists only there. A sub-session placed on another executor works
+on a copy of the task's `.ah/` state that the server keeps in step with the
+task's ([Task state on more than one executor](#task-state-on-more-than-one-executor)).
 
 ### Placement is atomic with the session
 
@@ -779,33 +790,116 @@ before any side effect, naming the workflow commands that replace it.
 
 ### The server's own filesystem
 
-A hosted server never reads or writes its own filesystem for a tenant. The
-server-side AgentHarborFS routes act on a session's workspace path on THIS
-server: a session's `fs-snapshots`, `moments`, `checkpoint` and `seek`, and
-`POST /api/v1/snapshots`. A hosted session's workspace path names a directory
-on its executor and is never validated against the server. Reading it here
-handed whatever the hosted server held at that path to the tenant through the
-snapshot's manifest and blobs, and a seek materialized files next to it. In a
-hosted deployment these routes refuse with `501` after authorizing the caller
-and before any filesystem access (`refuse_server_filesystem`). In
-`POST /api/v1/snapshots`, the `workspacePath` form still admits the root of a
-repository the organization registered. A hosted session's workspace path
-does not let a tenant snapshot a server path, and no tenant-facing route
-writes a repository root.
+A hosted server never reads or writes its own filesystem for a tenant. A
+hosted session's workspace path, and a hosted task's, name a directory on the
+organization's executor and are never validated against the server. Reading
+them here once handed whatever the hosted server held at that path to the
+tenant (through a snapshot's manifest and blobs; measured at `853221c89`), a
+seek materialized files next to it, and the task-state routes kept a shadow
+`.ah/` there that two organizations naming one path shared (measured at
+`8af42124e`). Batch P1 refused all of them with `501`. Since Batch E1 every
+route that has an executor to ask is served by the executor that holds the
+workspace (`crates/ah-rest-server/src/hosted_workspace.rs`):
 
-The same rule covers every other route that took a hosted task's or session's
-workspace path as a server directory. In a hosted deployment these refuse with
-`501`, after authorization:
+- **Where the workspace is.** A session's workspace is its mount path on the
+  executor it was placed on (`hosted_executor_assignments`, read in the
+  session organization's signed transaction). A task's `.ah/` state is in the
+  task's workspace (`tasks.workspace_path`) on the task's executor: the
+  executor its earliest placed session runs on, the one its sub-sessions
+  prefer because "the workspace it inherits exists only there"
+  ([Paths](#paths)). Every hosted task places its root session atomically with
+  the task, so a hosted task always has one; the state outlives the session,
+  as the workspace directory on the executor host does.
+- **The verb.** The server sends one executor-control request,
+  `PullRpcRequest::Workspace { session_id, root, op }`
+  ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations)),
+  through the durable command queue to that executor. `root` comes from the
+  server's own durable record, never from the request; every path is
+  relative, validated lexically here and again on the executor, which
+  confines it below the root without following a link out of it, and accepts
+  a write only below `.ah/`. A write is a compare-and-set on the executor
+  against what the route read, so a writer on another replica in between is a
+  `412`, never a lost update; writes, snapshots and forks run behind the
+  executor's command journal.
+- **Authorization** is the route's own: the task or session is read in the
+  caller's organization (and team) before anything is resolved, so another
+  organization's resource answers exactly as a missing one, and organization
+  B naming the same workspace path as A reaches B's own executor's workspace.
+- **Availability.** An executor with no live gateway lease for the
+  organization is `503 {"code": "executor_unavailable"}` before anything is
+  enqueued; one that does not answer in time is the same.
+- **The root is the tenant's choice, so the executor bounds it.** The
+  workspace path a member names at task or session creation is checked here
+  lexically only (absolute on some platform, no `..`, no control character):
+  this server does not know which directories an executor serves. The
+  executor serves a root only inside the directories it serves session
+  workspaces from (by default only the session identity's own home and its
+  default agent workspace; its operator names more), never one of its own
+  directories (its enrollment state and SVID key, its database and snapshot
+  stores, its recordings, its configuration) nor a directory containing one,
+  checked canonically, and the same for an `ExecuteAgent` `cwd`. It runs every
+  operation as the identity it runs that session's agent as, so an operation
+  can never read or write what the session's own agent could not, and it
+  refuses a configured session identity equivalent to the daemon itself
+  ([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as));
+  its `git` ignores the repository's configured programs; and a seek or a
+  fork never writes through a link
+  ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations)).
+  Before this, naming the daemon's state directory as a workspace handed its
+  SVID private key to a snapshot's blobs (read from the code at the first E1
+  review, fixed before E1 landed).
 
-- `GET /api/v1/tasks/{id}/diff`, which ran `git diff` and `git add -N` there;
-- `GET /api/v1/tasks/{id}/milestones`, which walked it for milestone files;
-- `POST /api/v1/sessions/{id}/resolve-path`, which indexed it;
-- the git-worktree fallback of the session file and diff routes, reached when
-  a session has no executor route or an external share skips the executor;
-- the `workspacePath` filter of `GET /api/v1/snapshots` and
-  `GET /api/v1/branches`, which probed whether the directory existed;
-- the editor stash, and a sub-session's named worktree
-  (`workspace: { path }`), which ran git there.
+The routes:
+
+- the task state: `GET`/`PUT /api/v1/tasks/{id}/loop-state`,
+  `GET`/`PUT /api/v1/tasks/{id}/graph` (and so graph-node admission),
+  `GET`/`PUT`/`POST /api/v1/tasks/{id}/memory/{file}` and its search,
+  `POST /api/v1/tasks/{id}/milestones/append` (the executor rewrites the
+  milestone file with the server's own code),
+  `/api/v1/tasks/{id}/context-files[/{name}[/append]]` (`taskContextFiles` are
+  checked lexically against the workspace path at task creation), and a
+  thinking assistant's report persisted to the task's context or memory file;
+- the workspace inspections, each the server's own code run by the executor
+  on its disk: `GET /api/v1/tasks/{id}/diff` (git), `GET
+/api/v1/tasks/{id}/milestones`, `POST /api/v1/sessions/{id}/resolve-path`,
+  the editor stash (below `.ah/stash/`) and a sub-session's named worktree
+  (`workspace: { path }`);
+- the snapshots: a session's `fs-snapshots`, `moments` and `checkpoint`, and
+  the `sessionId` form of `POST /api/v1/snapshots`, are taken in the
+  executor's own AgentHarborFS snapshot service, which holds them; the server
+  keeps only the registry entry (`fs_snapshots`, provider
+  `agentharborfs-executor`, organization-scoped), from which the session's
+  timeline is built. `GET /api/v1/agentharborfs/snapshots/{id}/manifest` and a
+  blob read naming the snapshot (`?snapshot={id}`; the executor releases a
+  blob only from a snapshot that contains it, design rule 12) are served by
+  the executor, and `POST /api/v1/sessions/{id}/seek` materializes the view
+  beside the workspace on the executor. Since Batch E2 the generic snapshot
+  routes resolve such a snapshot through the same registry entry:
+  `GET /api/v1/snapshots` lists the organization's executor-held snapshots
+  with its own (filtered by `sessionId` as the server's are), and
+  `GET /api/v1/snapshots/{id}` answers the registry's record, neither asking
+  the executor; `GET /api/v1/snapshots/{id}/diff` is computed by the executor
+  (both snapshots must be the same session's, else `400`);
+  `DELETE /api/v1/snapshots/{id}` and
+  `POST /api/v1/sessions/{id}/fs-snapshots/reclaim` (after the same pinning
+  guard as locally) ask the executor to delete the snapshot and then remove
+  its registry entry, which is why the request role holds `DELETE` on
+  `fs_snapshots` (its forced tenant floor confines that to the
+  organization's own rows). A blob read without `?snapshot` is answered from
+  the server's own store only (an import's blobs, say), which never holds an
+  executor's content: in a hosted deployment a blob it does not hold is `404`,
+  and the answer names the `?snapshot=` form, because a content hash alone is
+  still not a capability (design rule 12);
+- the session branches ([Branches](#branches)).
+
+Still refused with `501`, after authorization, because there is no executor
+to ask: the git-worktree fallback of the session file and diff routes (a
+session with no executor placement, or an external share that skips the
+executor), and the `workspacePath` filters of `GET /api/v1/snapshots` and
+`GET /api/v1/branches`, which would probe this server's own directories
+(`refuse_server_filesystem`). In `POST /api/v1/snapshots`, the
+`workspacePath` form still admits only the root of a repository the
+organization registered; no tenant-facing route writes a repository root.
 
 The session store does not record a hosted session's Git inspection either
 (`session_git`): at every status change it ran Git in the session's
@@ -818,27 +912,143 @@ Semantic search admits only a registered repository root, as
 the server's own per-organization store, never under the task's workspace
 path.
 
-A task's `.ah/` state is workspace files that agents edit inside its sessions
-([Agent-Memory.md](Agent-Memory.md)); in a hosted deployment that workspace is
-on the executor. These task-state routes refuse with `501`, after the caller
-and the task are authorized, until they read the session's workspace on its
-executor:
+The loop-state projections of a single task (Batch E2) are read from the
+task's executor: `GET /api/v1/tasks/{id}` reads `.ah/loop-state/loop-state.json`
+there for `loopState`, `phase`, `executiveSummary`, `iteration` and the
+loop-state session ids; `GET /api/v1/tasks/{id}/sessions` (and the sessions
+`GET /api/v1/tasks/{id}/events` follows) reads the same file and
+`.ah/loop-state/task-config.json` for the loop's own sessions and its startup
+session; `GET /api/v1/tasks/{id}/features` reads
+`.ah/loop-state/feature-catalog.json`. Only those standard files are read (a
+local server's fallback to the newest loop-driver dump directory walks the
+workspace, and is not offered here), each with a bounded wait
+(`HOSTED_PROJECTION_TIMEOUT`, 5 s). A projection is an enrichment of a record
+the server already holds, so an executor that is not connected, does not
+answer in time or fails the read leaves the projection absent and the route
+answers `200` with the task's own record; it never fails the read. The
+listing `GET /api/v1/tasks` keeps them absent: it would fan out one executor
+round trip per task and become unavailable with one executor. Nothing is ever
+read from the server's own disk.
 
-- `GET`/`PUT /api/v1/tasks/{id}/loop-state`, `GET`/`PUT /api/v1/tasks/{id}/graph`,
-  `GET`/`PUT`/`POST /api/v1/tasks/{id}/memory/{file}` (and its search) and
-  `POST /api/v1/tasks/{id}/milestones/append`;
-- `/api/v1/tasks/{id}/context-files[/{name}[/append]]`, and `taskContextFiles`
-  in `POST /api/v1/tasks`, refused before any record exists;
-- a thinking assistant's report persisted to the task's context or memory
-  file.
+### Task state on more than one executor
 
-A hosted task graph is refused with them: graph-node admission reads and
-writes the graph document. A node would be placed exactly like a sub-session.
-The loop-state projections of `GET /api/v1/tasks`, `GET /api/v1/tasks/{id}`,
-`GET /api/v1/tasks/{id}/sessions` and `GET /api/v1/tasks/{id}/features` are
-absent in a hosted deployment, never read from the server's disk, so the
-listings keep working. The forward plan is
-`issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
+A hosted task's `.ah/` state is in its workspace on the task's executor
+(above). A session of the task placed on another executor works in a
+workspace on _its_ executor: a sub-session or graph node whose `requires` only
+another executor of the task's fleet meets ([Paths](#paths)), a task-bound
+`POST /api/v1/sessions` session, or a branch of such a session. Its agent
+reads and writes `.ah/` there ([Agent-Memory.md](Agent-Memory.md): memory is
+edited directly as files), in a different directory on a different machine.
+Since Batch E2 the server keeps the two in step: the task's state is copied
+into the session's workspace when the session starts and merged back when it
+ends (decided by the owner on 2026-10-16, rather than having such a session
+reach the state only through the SDK routes). The implementation is
+`crates/ah-rest-server/src/hosted_task_state_sync.rs`.
+
+- **Who is synced.** A session is synced when it belongs to a task with a
+  workspace path and the executor it was placed on is not the task's executor
+  (the executor of the task's earliest placed session). Its **replica** is its
+  workspace on that executor: the executor and the session's workspace mount
+  path there. Sessions of the task on the same executor and in the same
+  directory share one replica. A session on the task's own executor in
+  another directory (a fork, a linked worktree) is not synced, as locally.
+- **What is synced** is the task state: everything below `.ah/memory/`,
+  `.ah/graph/` and `.ah/loop-state/` (to the listing depth limit of
+  [Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations)),
+  and the regular files directly in `.ah/` (the auto-discovered context files)
+  except `*.toml`, which are the checkout's own recipes and configuration.
+  Nothing else below `.ah/` is: not the editor stash, the AgentHarborFS
+  backstore, session-git refs, nor `.ah/sync/`, where the sync keeps its own
+  records. A file over the 4 MiB transfer limit is not synced; it is reported
+  like a conflict (below), so its absence on the other side is visible.
+- **Copied in at start.** Before the session's `ExecuteAgent` is dispatched,
+  the server reconciles the replica with the task's workspace (below). The
+  first reconcile of a replica is a copy: the replica's synced files become
+  the task's (each task file is written there, each synced file only the
+  replica has is removed, and the session's log names every path that was
+  replaced or removed). A session recovered after a restart whose agent had
+  already started is not copied in again. While either executor is not
+  connected the copy is retried, with backoff, for up to 15 minutes; then the
+  session fails with that reason, and it never starts on state it was not
+  given. An answer retrying cannot change (the executor refused the path, the
+  root does not exist) fails the session at once.
+- **Merged back at the end.** When the agent run ends, whatever its outcome,
+  the server reconciles again before it marks the session's placement
+  finished. The session's status and its task's are recorded first, so a
+  merge that has to wait does not hold the task open. The pending merge is
+  durable: the placement (`hosted_executor_assignments`) stays `merging`
+  until the merge has landed, every replica resumes a `merging` placement
+  after a restart (`hosted_placement::recover_jobs`), and a merge that cannot
+  reach either executor is retried with backoff (1 s, doubling to 5 minutes)
+  for as long as it takes. A merge is never dropped: the first failed attempt,
+  and each later one whose reason differs, is logged on the session, and so
+  is the merge that lands. A merge-back never copies: with no base (below)
+  it removes nothing, a file only one side has is carried to the other, and
+  a file both sides hold differently is a conflict.
+- **The base.** Each replica has a base: the content both sides agreed on at
+  its last reconcile. It is kept on the task's executor, out of the
+  session's reach, below `.ah/sync/replicas/<key>/` (`<key>` is the BLAKE3 of
+  the executor id and the replica's path): `base.json` maps every synced path
+  to its BLAKE3, and `base/<path>` holds the agreed content of each text file.
+  A base copy whose hash is not the one `base.json` records is not trusted:
+  that file is reconciled as if it had no base.
+- **The reconcile.** For every synced path on either side, with `b` the
+  base's hash, `t` the task's and `x` the replica's (each possibly absent):
+
+  | Condition                 | Action                                                                                    |
+  | ------------------------- | ----------------------------------------------------------------------------------------- |
+  | `t = x`                   | nothing; the base becomes `t`                                                             |
+  | `x = b`, `t ≠ b`          | the task changed it: the task's file is written to the replica (or the replica's removed) |
+  | `t = b`, `x ≠ b`          | the session changed it: the replica's file is written to the task (or the task's removed) |
+  | both changed, a text file | a three-way line merge of `b`, `t` and `x`; a clean merge is written to both sides        |
+  | both changed, otherwise   | a conflict                                                                                |
+
+  A text file is a `.md`, `.markdown`, `.txt` or `.org` file whose three
+  versions are UTF-8 and whose base content is known; memory is markdown. The
+  structured files (`loop-state.json`, `graph.json`, every other file) are
+  never merged textually: the side that changed one wins, written with the
+  compare-and-set the loop-state route's `If-Match` performs (the expected
+  content's BLAKE3, which is that route's ETag), and two concurrent changes
+  are a conflict. Every write and removal expects exactly the content the
+  reconcile read. When another writer changed the file in between (an agent,
+  an SDK route, a reconcile on another replica of the server), the reconcile
+  starts over (up to five times in one attempt), so nothing written in
+  between is overwritten. `base.json` is replaced the same way, last.
+
+- **A conflict is recorded, never resolved by losing a version.** The task's
+  version stays in place, and the replica is brought back to it, so the two
+  sides agree again. The session's version is kept beside the task's, on the
+  task's executor, as `<stem>.sync-conflict-<session>[-<n>]<extension>`; when
+  the session removed the file there is no version to keep, and the removal is
+  only recorded. Each conflict is logged on the session (a `warn` log event
+  in its event stream, `GET /api/v1/sessions/{id}/events`, naming the path,
+  what each side did and the copy). The copy is task state like any
+  other file: the memory and context-file routes list it, and it is synced. A
+  file over the size limit keeps each side's version where it is and is
+  logged the same way.
+- **Transfers.** Every transfer is a workspace operation
+  ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations)),
+  addressed through a placement read in the organization's signed
+  transaction (the session's for the replica, the task's earliest session's
+  for the task's workspace) and run on each executor as the identity that
+  placement's agent runs as. Paths are confined below `.ah/` on both sides;
+  files are listed with their BLAKE3, written and removed by compare-and-set
+  behind the executor's command journal. The server holds one file at a time
+  in memory while it moves it, and writes nothing to its own disk.
+- **Known limits.** A replica whose executor never comes back keeps its merge
+  pending, logged on the session, until it does. Two tasks naming the same
+  directory on an executor share its `.ah/`, as they would locally.
+
+The regressions are
+`a_sub_session_on_another_executor_works_on_the_tasks_state_and_merges_it_back`
+(two executors of one organization, the sub-session placed on the second by a
+requirement only it meets: the copy before the agent starts, a clean memory
+merge, a structured file, a removal, a conflict kept as a copy, a file the
+sync never touches, and organization B's executor reached by none of it) and
+`a_merge_that_cannot_reach_the_tasks_executor_waits_and_survives_a_restart`
+(a session that ends while the task's executor is disconnected stays
+`merging`, and its merge lands after a new server instance recovers it and
+the executor reconnects).
 
 ### The server's own credentials
 
@@ -979,7 +1189,7 @@ controls anything. Another organization's session, or a team's session the
 caller has not selected, answers exactly as a session that does not exist.
 Before Batch S1 these methods looked the session up by id alone, and the
 session cache returned any organization's session
-(`issues/2026-10-12-acp-session-methods-are-not-bound-to-the-callers-organization.org`,
+(issue `2026-10-12-acp-session-methods-are-not-bound-to-the-callers-organization`, fixed in `f178026e88`,
 closed by S1). The regression is
 `hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found`.
 
@@ -994,23 +1204,59 @@ the stream within a second. Before Batch S2 a subscription streamed until the
 connection closed
 (`hosted_byo_acp_subscription_stops_when_the_callers_membership_is_revoked`).
 
-### Branches: decided placement, not yet implemented
+### Branches
 
 A hosted branch runs on its parent's executor. Its workspace is the parent's
-snapshot, which lives on that executor (Session-Sharing M15 delegation), and
-the
+snapshot, which lives on that executor, and the
 [TaskOrchestrationSDK `branchSession`](Task-Orchestration-SDK.md#branchsession)
 inherits snapshot, fleet and sandbox from the source session. Locally the
-server materializes the snapshot into a sibling of the parent's workspace.
-Done on a hosted server, that would write a tenant-chosen path there.
+server materializes the snapshot into a sibling of the parent's workspace;
+done on a hosted server, that would write a tenant-chosen path there.
 
-The executor protocol cannot yet ask an executor to fork a workspace at a
-snapshot: `ExecuteAgent` carries no snapshot, and remote `--from-snapshot` is
-not wired. Until it can, both branch routes refuse a hosted branch with `501`.
-The refusal comes after the parent is authorized (another org still gets
-`404`) and before any filesystem, branch-registry or session side effect.
-This is tracked in
-`issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org`.
+Since Batch E1 both branch routes, for a hosted parent:
+
+1. resolve the snapshot against the parent's timeline, the registry of the
+   snapshots its executor holds (a snapshot that is not the parent's is
+   refused, as locally);
+2. ask the parent's executor to fork it (`WorkspaceOp::SnapshotMaterialize`
+   with purpose `fork`): the executor materializes the snapshot into a new
+   workspace beside the parent's
+   (`<parent of the workspace>/.ah-session-branches/<child>`) and registers an
+   AgentHarborFS branch of its own for it;
+3. place the child on that executor, and only there, atomically with its row
+   (`place_session`), with `ExecuteAgent` running in the fork. The child
+   inherits its parent's placement: that executor already passed the owner
+   predicate for the parent's work, and it holds the snapshot.
+
+The response's `workspaceMount` and `branchId` are the executor's. Another
+organization's session is `404`; a parent whose executor is not connected is
+`503 executor_unavailable`, before any session exists. The hosted server
+materializes, writes and runs nothing.
+
+The child carries its parent's agent conversation (Batch E2). Before the fork,
+the parent's executor reads its own recording of the parent's run
+(`WorkspaceOp::SessionConversation`: the AHR the executor's recorder wrote for
+that session, located by the session id, never by a path the request names)
+and answers the user turns it recorded. The child is launched with those
+turns and then its own prompt (the injected message, or the parent's prompt)
+replayed as its prompt, and the branch records
+`contextReconstruction: "replay"` with a warning, exactly as a local branch
+does for an agent launched without native resume arguments
+([Agent-Time-Travel.md](Agent-Time-Travel.md)): an executor's `ExecuteAgent`
+launch takes none, so a hosted child is restored by prompt replay, never
+resumed. A parent with no recording on its executor, or none with a user turn
+in it, leaves the child unseeded (no `contextReconstruction`), as a local
+parent with no observed timeline does.
+
+A fork is the child's alone until the child's session row exists. When a later
+step of the branch fails before that (the fork's own answer lost to a timeout
+or a dropped connection, the placement, or the request being dropped), the
+server asks the executor to discard the fork
+(`WorkspaceOp::ForkDiscard`: the AgentHarborFS branch registered for it, then
+its directory, without following a link), as a local branch removes its
+materialized copy; the parent's snapshot is kept. Once the row exists, the
+fork is the child's workspace and goes with the child. The regression is
+`a_hosted_branch_whose_placement_fails_leaves_no_fork_behind`.
 
 ### Operation executions: not offered
 

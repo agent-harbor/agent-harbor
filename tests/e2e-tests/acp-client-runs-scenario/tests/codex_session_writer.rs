@@ -4,16 +4,24 @@
 //! E2E Tests for CodexSessionWriter (M6) - Structural Match Validation
 //!
 //! This module provides comprehensive structural validation tests that compare
-//! CodexSessionWriter output against the Codex CLI rollout format specification.
+//! CodexSessionWriter output against the rollout format current Codex CLI
+//! (0.162) persists and reads back on `codex resume`.
 //!
 //! # Test Coverage
 //!
-//! 1. **session_meta header format** - Validates meta.id, meta.cwd, meta.originator,
-//!    cli_version, git state structure
-//! 2. **RolloutItem sequence and types** - Verifies session_meta, message,
-//!    local_shell_call, function_call, function_call_output, event_msg type discriminators
-//! 3. **ResponseItem variants** - Tests Message, LocalShellCall, FunctionCall payloads
-//! 4. **Tool calls and outputs** - Validates Bash->LocalShellCall mapping, other tools->FunctionCall
+//! 1. **session_meta header format** - Validates the flat `payload.id` (thread
+//!    UUID), `payload.cwd`, `payload.originator`, `payload.cli_version`,
+//!    `payload.source` and git state structure
+//! 2. **RolloutItem sequence and types** - Verifies the session_meta,
+//!    response_item and event_msg type discriminators (and the `payload.type`
+//!    of each), and that the legacy `message`/`local_shell_call`/top-level
+//!    `function_call` items are never written
+//! 3. **ResponseItem variants** - Tests `message` (user `input_text`,
+//!    assistant `output_text`), `function_call` and `function_call_output`
+//!    payloads
+//! 4. **Tool calls and outputs** - Validates that every tool (Bash included)
+//!    and every terminal command maps to a `function_call` paired by `call_id`
+//!    with a `function_call_output` carrying its output
 //! 5. **Storage path pattern** - Confirms ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
 //! 6. **Trim and inject functionality** - Tests session modification operations
 //!
@@ -24,26 +32,30 @@
 //! ```json
 //! {
 //!   "timestamp": "2025-08-10T03:12:26.519Z",
-//!   "type": "session_meta|message|local_shell_call|function_call|event_msg",
+//!   "type": "session_meta|response_item|event_msg",
 //!   "payload": { ... }
 //! }
 //! ```
 //!
 //! ## Line 1 - session_meta
 //!
+//! The thread fields sit directly under `payload` (a legacy header nesting
+//! them under `payload.meta` is still readable, but is never written). `id`
+//! is the thread UUID `codex resume` takes: the recorded session ID when it
+//! is a UUID, else a fresh UUID, which the writer reports as
+//! `SessionFileContent::native_session_id`.
+//!
 //! ```json
 //! {
 //!   "timestamp": "2025-08-10T03:12:26.519Z",
 //!   "type": "session_meta",
 //!   "payload": {
-//!     "meta": {
-//!       "id": "session-uuid",
-//!       "timestamp": "2025-08-10T03:12:26.519Z",
-//!       "cwd": "/path/to/project",
-//!       "originator": "codex-cli",
-//!       "cli_version": "0.1.0",
-//!       "instructions": null
-//!     },
+//!     "id": "0199f0a0-1111-7222-8333-444455556666",
+//!     "timestamp": "2025-08-10T03:12:26.519Z",
+//!     "cwd": "/path/to/project",
+//!     "originator": "codex-cli",
+//!     "cli_version": "0.162.1",
+//!     "source": "cli",
 //!     "git": {
 //!       "commit_hash": "abc123",
 //!       "branch": "main",
@@ -53,13 +65,23 @@
 //! }
 //! ```
 //!
-//! ## Subsequent lines - RolloutItems
+//! ## Subsequent lines
 //!
-//! - `message`: User or assistant messages with content blocks
-//! - `local_shell_call`: Shell command executions (mapped from Bash tool)
-//! - `function_call`: Generic function/tool calls
-//! - `function_call_output`: Generic function/tool call results paired by call_id
-//! - `event_msg`: Informational events
+//! - User message: `response_item` `{"type":"message","role":"user",
+//!   "content":[{"type":"input_text","text":...}]}` followed by `event_msg`
+//!   `{"type":"user_message","message":...}`
+//! - Assistant message: `response_item` `{"type":"message","role":"assistant",
+//!   "content":[{"type":"output_text","text":...}]}` followed by `event_msg`
+//!   `{"type":"agent_message","message":...}`
+//! - Thinking: only an `event_msg` `{"type":"agent_reasoning","text":...}`
+//! - Tool execution (any tool, Bash included): `response_item`
+//!   `{"type":"function_call","name":...,"arguments":"<JSON>","call_id":...}`
+//!   followed by `response_item` `{"type":"function_call_output",
+//!   "call_id":...,"output":...}`
+//! - Terminal command: a `Bash` `function_call` with arguments
+//!   `{"command":"<cmd args>"}` and a `function_call_output` whose output is
+//!   `exit code N` or `terminated by a signal`
+//! - File modifications and session-level events produce no line
 //!
 //! # References
 //!
@@ -68,18 +90,20 @@
 
 use ah_agents::codex_session::{
     CodexContentBlock, CodexEventMsgPayload, CodexFunctionCallPayload, CodexGitState,
-    CodexLocalShellCallPayload, CodexMessagePayload, CodexMeta, CodexRolloutItem, CodexRolloutLine,
-    CodexSessionMetaPayload, CodexSessionWriter, CodexShellAction,
+    CodexLocalShellCallPayload, CodexMessagePayload, CodexMeta, CodexResponseContent,
+    CodexResponseItem, CodexRolloutItem, CodexRolloutLine, CodexSessionMetaPayload,
+    CodexSessionWriter, CodexShellAction,
 };
-use ah_core::AgentSessionWriter;
 use ah_core::observed_events::{
     AgentType, FileModificationType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
     SessionMetadata, ToolResult,
 };
+use ah_core::{AgentSessionWriter, SessionFileContent};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
+use uuid::Uuid;
 
 /// Initialize tracing for tests.
 fn init_tracing() {
@@ -98,11 +122,15 @@ fn init_tracing() {
 /// Create a comprehensive test timeline with all event types for Codex format testing.
 ///
 /// This timeline simulates a realistic Codex session with:
-/// - Agent messages (thinking and regular)
-/// - Bash tool executions (mapped to LocalShellCall)
-/// - Non-Bash tool executions (mapped to FunctionCall)
-/// - Terminal commands
-/// - File modifications
+/// - Agent messages (regular -> response_item + agent_message event;
+///   thinking -> agent_reasoning event)
+/// - Bash tool executions (mapped to a `Bash` function_call + output)
+/// - Non-Bash tool executions (mapped to a function_call + output)
+/// - Terminal commands (mapped to a `Bash` function_call + exit output)
+/// - File modifications (not written)
+///
+/// The recorded session ID is not a UUID, so the generated header carries a
+/// fresh thread UUID (see [`assert_fresh_thread_id`]).
 fn create_codex_test_timeline() -> ObservedEventTimeline {
     let metadata = SessionMetadata::new(
         "codex-e2e-test-session-001".to_string(),
@@ -125,7 +153,7 @@ fn create_codex_test_timeline() -> ObservedEventTimeline {
         0,
     ));
 
-    // Event 2: Bash tool execution -> should map to local_shell_call
+    // Event 2: Bash tool execution -> `Bash` function_call + function_call_output
     timeline.push_event(ObservedEvent::new(
         "evt-002".to_string(),
         ObservedEventKind::ToolExecution {
@@ -152,7 +180,7 @@ fn create_codex_test_timeline() -> ObservedEventTimeline {
         200,
     ));
 
-    // Event 4: Non-Bash tool (Read) -> should map to function_call
+    // Event 4: Non-Bash tool (Read) -> function_call + function_call_output
     timeline.push_event(ObservedEvent::new(
         "evt-004".to_string(),
         ObservedEventKind::ToolExecution {
@@ -170,7 +198,7 @@ fn create_codex_test_timeline() -> ObservedEventTimeline {
     timeline.push_event(ObservedEvent::new(
         "evt-005".to_string(),
         ObservedEventKind::ToolExecution {
-            tool_name: "bash".to_string(), // lowercase to test case-insensitivity
+            tool_name: "bash".to_string(), // lowercase: the name is written as recorded
             args: serde_json::json!({
                 "command": "cargo build --release"
             }),
@@ -283,17 +311,167 @@ fn create_tool_focused_timeline() -> ObservedEventTimeline {
 }
 
 // ============================================================================
+// Test Helpers - Parsing Generated Rollouts
+// ============================================================================
+
+/// Line indices of the rollout [`create_codex_test_timeline`] generates.
+mod full_timeline_lines {
+    pub const HEADER: usize = 0;
+    pub const FIRST_MESSAGE: usize = 1;
+    pub const FIRST_MESSAGE_EVENT: usize = 2;
+    pub const LS_CALL: usize = 3;
+    pub const LS_OUTPUT: usize = 4;
+    pub const REASONING: usize = 5;
+    pub const READ_CALL: usize = 6;
+    pub const READ_OUTPUT: usize = 7;
+    pub const CARGO_CALL: usize = 8;
+    pub const CARGO_OUTPUT: usize = 9;
+    // The file modification (event 6) writes no line.
+    pub const GIT_CALL: usize = 10;
+    pub const GIT_OUTPUT: usize = 11;
+    pub const FINAL_MESSAGE: usize = 12;
+    pub const FINAL_MESSAGE_EVENT: usize = 13;
+    pub const COUNT: usize = 14;
+}
+
+/// Every line of `content`, parsed as a [`CodexRolloutLine`].
+fn rollout_lines(content: &SessionFileContent) -> Vec<CodexRolloutLine> {
+    content
+        .as_str()
+        .expect("Content should be valid UTF-8")
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("Line {} should be a rollout line: {}: {}", i, e, line))
+        })
+        .collect()
+}
+
+/// Every line of `content`, parsed as raw JSON.
+fn raw_lines(content: &SessionFileContent) -> Vec<serde_json::Value> {
+    content
+        .as_str()
+        .expect("Content should be valid UTF-8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("Each line should be valid JSON"))
+        .collect()
+}
+
+/// The `function_call` response item in `line`: `(name, arguments parsed as
+/// JSON, call_id)`.
+fn expect_function_call(line: &CodexRolloutLine) -> (&str, serde_json::Value, &str) {
+    match &line.item {
+        CodexRolloutItem::ResponseItem {
+            payload:
+                CodexResponseItem::FunctionCall {
+                    name,
+                    arguments,
+                    call_id,
+                },
+        } => {
+            let args: serde_json::Value = serde_json::from_str(arguments)
+                .unwrap_or_else(|e| panic!("arguments should be a JSON string: {e}: {arguments}"));
+            (name.as_str(), args, call_id.as_str())
+        }
+        other => panic!("Expected a function_call response_item, got: {:?}", other),
+    }
+}
+
+/// The `function_call_output` response item in `line`: `(call_id, output)`.
+fn expect_function_call_output(line: &CodexRolloutLine) -> (&str, &str) {
+    match &line.item {
+        CodexRolloutItem::ResponseItem {
+            payload: CodexResponseItem::FunctionCallOutput { call_id, output },
+        } => (call_id.as_str(), output.as_str()),
+        other => panic!(
+            "Expected a function_call_output response_item, got: {:?}",
+            other
+        ),
+    }
+}
+
+/// The `message` response item in `line`: `(role, content)`.
+fn expect_message(line: &CodexRolloutLine) -> (&str, &[CodexResponseContent]) {
+    match &line.item {
+        CodexRolloutItem::ResponseItem {
+            payload: CodexResponseItem::Message { role, content },
+        } => (role.as_str(), content.as_slice()),
+        other => panic!("Expected a message response_item, got: {:?}", other),
+    }
+}
+
+/// The `event_msg` payload in `line`.
+fn expect_event(line: &CodexRolloutLine) -> &CodexEventMsgPayload {
+    match &line.item {
+        CodexRolloutItem::EventMsg { payload } => payload,
+        other => panic!("Expected an event_msg, got: {:?}", other),
+    }
+}
+
+/// Asserts `line` is a tool call paired with its output in `next`: a
+/// `call_`-prefixed call_id shared by both. Returns `(name, arguments,
+/// output)`.
+fn expect_paired_tool_call<'a>(
+    line: &'a CodexRolloutLine,
+    next: &'a CodexRolloutLine,
+) -> (&'a str, serde_json::Value, &'a str) {
+    let (name, args, call_id) = expect_function_call(line);
+    assert!(
+        call_id.starts_with("call_") && call_id.len() > "call_".len(),
+        "call_id should be 'call_' followed by an identifier, got: {}",
+        call_id
+    );
+    let (output_call_id, output) = expect_function_call_output(next);
+    assert_eq!(
+        output_call_id, call_id,
+        "function_call_output must answer the function_call before it"
+    );
+    (name, args, output)
+}
+
+/// Asserts the header of a rollout generated for a non-UUID session ID
+/// records a fresh thread UUID, the one `content` reports as its native
+/// session ID. Returns it.
+fn assert_fresh_thread_id(content: &SessionFileContent, recorded_session_id: &str) -> String {
+    let lines = rollout_lines(content);
+    let id = match &lines[0].item {
+        CodexRolloutItem::SessionMeta { payload } => payload.meta.id.clone(),
+        other => panic!("Expected SessionMeta first, got: {:?}", other),
+    };
+    Uuid::parse_str(&id).unwrap_or_else(|e| panic!("thread id should be a UUID: {e}: {id}"));
+    assert_ne!(id, recorded_session_id, "a non-UUID session ID is replaced");
+    assert_eq!(
+        content.native_session_id.as_deref(),
+        Some(id.as_str()),
+        "the content reports the thread id its header records"
+    );
+    id
+}
+
+/// The legacy item types the writer must never emit.
+const LEGACY_LINE_TYPES: [&str; 4] = [
+    "message",
+    "local_shell_call",
+    "function_call",
+    "function_call_output",
+];
+
+// ============================================================================
 // E2E Test: Session Meta Header Format Validation
 // ============================================================================
 
-/// Validates session_meta header line format matches Codex specification.
+/// Validates session_meta header line format matches what Codex reads.
 ///
 /// Verification requirements:
 /// - First line must have type="session_meta"
-/// - payload.meta.id matches session_id
-/// - payload.meta.cwd matches working directory
-/// - payload.meta.originator is "codex-cli"
-/// - payload.meta.cli_version is present
+/// - The thread fields sit directly under `payload` (no `payload.meta`)
+/// - payload.id is a thread UUID: the recorded session ID is not one, so it
+///   is a fresh UUID, reported as the content's native session ID
+/// - payload.cwd matches working directory
+/// - payload.originator is "codex-cli"
+/// - payload.cli_version is the version the writer was given
+/// - payload.source is "cli"
 /// - payload.git contains branch information when available
 /// - timestamp is ISO 8601 format with milliseconds
 #[test]
@@ -322,6 +500,45 @@ fn e2e_codex_session_meta_header_format() {
     // First line must be session_meta header
     assert!(!lines.is_empty(), "Session file should not be empty");
 
+    // The raw JSON shape: the thread fields are flat under `payload`.
+    let raw: serde_json::Value =
+        serde_json::from_str(lines[0]).expect("First line should be valid JSON");
+    assert_eq!(raw["type"], "session_meta", "First line type");
+    let raw_payload = &raw["payload"];
+    assert!(
+        raw_payload.get("meta").is_none(),
+        "The thread fields must not be nested under payload.meta: {}",
+        raw_payload
+    );
+    for field in [
+        "id",
+        "timestamp",
+        "cwd",
+        "originator",
+        "cli_version",
+        "source",
+    ] {
+        assert!(
+            raw_payload[field].is_string(),
+            "payload.{} should be a string: {}",
+            field,
+            raw_payload
+        );
+    }
+    assert_eq!(
+        raw_payload["source"], "cli",
+        "payload.source should be 'cli'"
+    );
+    assert!(
+        raw_payload.get("instructions").is_none(),
+        "No instructions are written by default: {}",
+        raw_payload
+    );
+    assert_eq!(
+        raw_payload["git"]["branch"], "feature/codex-integration",
+        "payload.git.branch should match"
+    );
+
     let first_line: CodexRolloutLine =
         serde_json::from_str(lines[0]).expect("Failed to parse first line as CodexRolloutLine");
 
@@ -335,14 +552,14 @@ fn e2e_codex_session_meta_header_format() {
         "Timestamp should end with 'Z' for UTC"
     );
 
+    // The thread id is a fresh UUID the content reports.
+    let thread_id = assert_fresh_thread_id(&content, "codex-e2e-test-session-001");
+
     // Validate it's a SessionMeta item
     match &first_line.item {
         CodexRolloutItem::SessionMeta { payload } => {
             // Verify meta fields
-            assert_eq!(
-                payload.meta.id, "codex-e2e-test-session-001",
-                "Session ID should match"
-            );
+            assert_eq!(payload.meta.id, thread_id, "Thread ID should match");
             assert_eq!(
                 payload.meta.cwd, "/home/user/my-project",
                 "CWD should match"
@@ -354,6 +571,11 @@ fn e2e_codex_session_meta_header_format() {
             assert_eq!(
                 payload.meta.cli_version, "0.1.0",
                 "CLI version should match"
+            );
+            assert_eq!(
+                payload.meta.source.as_deref(),
+                Some("cli"),
+                "Source should be 'cli'"
             );
             assert!(
                 payload.meta.instructions.is_none(),
@@ -414,15 +636,20 @@ fn e2e_codex_session_meta_timestamp_matches_session() {
 // E2E Test: RolloutItem Sequence and Types Validation
 // ============================================================================
 
-/// Validates RolloutItem sequence follows Codex format specification.
+/// Validates RolloutItem sequence follows the format Codex reads.
 ///
 /// The sequence should be:
 /// 1. session_meta (always first)
-/// 2. message/local_shell_call/function_call/function_call_output items in order
+/// 2. response_item (message/function_call/function_call_output) and
+///    event_msg (agent_message/agent_reasoning) items in event order
 ///
-/// Note: File modifications are NOT represented in Codex rollout format.
+/// Note: File modifications are NOT represented in Codex rollout format, and
+/// the legacy `message`/`local_shell_call`/top-level `function_call` line
+/// types are never written.
 #[test]
 fn e2e_codex_rollout_item_sequence_and_types() {
+    use full_timeline_lines as idx;
+
     init_tracing();
     tracing::info!("Test: e2e_codex_rollout_item_sequence_and_types");
 
@@ -433,85 +660,101 @@ fn e2e_codex_rollout_item_sequence_and_types() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
-
-    // Parse all lines and extract types
-    let mut types: Vec<String> = Vec::new();
-    for line in &lines {
-        let entry: serde_json::Value =
-            serde_json::from_str(line).expect("Each line should be valid JSON");
-
-        // Extract the "type" field
-        let type_str = entry["type"].as_str().expect("Each line should have 'type' field");
-        types.push(type_str.to_string());
-    }
+    // Extract each line's (type, payload.type) discriminators
+    let types: Vec<(String, Option<String>)> = raw_lines(&content)
+        .iter()
+        .map(|entry| {
+            let type_str = entry["type"].as_str().expect("Each line should have 'type' field");
+            let payload_type = entry["payload"]["type"].as_str().map(str::to_string);
+            (type_str.to_string(), payload_type)
+        })
+        .collect();
 
     // Session meta must be first
-    assert_eq!(types[0], "session_meta", "First line must be session_meta");
+    assert_eq!(
+        types[idx::HEADER].0,
+        "session_meta",
+        "First line must be session_meta"
+    );
 
     // Verify the expected type sequence (excluding file modification)
-    let expected_types = [
-        "session_meta",
-        "message",
-        "local_shell_call",
-        "message",
-        "function_call",
-        "function_call_output",
-        "local_shell_call",
+    let expected_types: [(&str, Option<&str>); idx::COUNT] = [
+        ("session_meta", None),
+        ("response_item", Some("message")), // agent message
+        ("event_msg", Some("agent_message")),
+        ("response_item", Some("function_call")), // Bash tool
+        ("response_item", Some("function_call_output")),
+        ("event_msg", Some("agent_reasoning")),   // thinking
+        ("response_item", Some("function_call")), // Read tool
+        ("response_item", Some("function_call_output")),
+        ("response_item", Some("function_call")), // bash tool with error
+        ("response_item", Some("function_call_output")),
         // FileModification is SKIPPED in Codex format
-        "local_shell_call", // Terminal command
-        "message",
+        ("response_item", Some("function_call")), // Terminal command
+        ("response_item", Some("function_call_output")),
+        ("response_item", Some("message")), // final agent message
+        ("event_msg", Some("agent_message")),
     ];
 
     assert_eq!(
         types.len(),
         expected_types.len(),
-        "Expected {} lines (file modification skipped), got {}",
+        "Expected {} lines (file modification skipped), got {}: {:?}",
         expected_types.len(),
-        types.len()
+        types.len(),
+        types
     );
 
-    for (i, (actual, expected)) in types.iter().zip(expected_types.iter()).enumerate() {
-        assert_eq!(actual, *expected, "Line {} type mismatch", i);
+    for (i, ((actual, actual_payload), (expected, expected_payload))) in
+        types.iter().zip(expected_types.iter()).enumerate()
+    {
+        assert_eq!(actual, expected, "Line {} type mismatch", i);
+        assert_eq!(
+            actual_payload.as_deref(),
+            *expected_payload,
+            "Line {} payload.type mismatch",
+            i
+        );
+        assert!(
+            !LEGACY_LINE_TYPES.contains(&actual.as_str()),
+            "Line {} has the legacy type {}",
+            i,
+            actual
+        );
     }
 
-    // Expected sequence based on our timeline:
-    // 0: session_meta (header)
-    // 1: message (agent message)
-    // 2: local_shell_call (Bash tool)
-    // 3: message (thinking)
-    // 4: function_call (Read tool)
-    // 5: function_call_output (Read tool result)
-    // 6: local_shell_call (bash tool with error)
-    // 7: local_shell_call (terminal command; file modification is skipped)
-    // 8: message (final agent message)
-    let rollout_lines: Vec<CodexRolloutLine> = lines
-        .iter()
-        .map(|line| serde_json::from_str(line).expect("Each line should deserialize"))
-        .collect();
-
-    let read_call = match &rollout_lines[4].item {
-        CodexRolloutItem::FunctionCall { payload } => payload,
-        other => panic!("Line 4 should be Read FunctionCall, got: {:?}", other),
-    };
-    let read_output = match &rollout_lines[5].item {
-        CodexRolloutItem::FunctionCallOutput { payload } => payload,
-        other => panic!("Line 5 should be Read FunctionCallOutput, got: {:?}", other),
-    };
-
+    // Every function_call is answered by the function_call_output after it.
+    let rollout_lines = rollout_lines(&content);
+    let tool_calls: Vec<(&str, serde_json::Value, &str)> =
+        [idx::LS_CALL, idx::READ_CALL, idx::CARGO_CALL, idx::GIT_CALL]
+            .into_iter()
+            .map(|i| expect_paired_tool_call(&rollout_lines[i], &rollout_lines[i + 1]))
+            .collect();
+    let names: Vec<&str> = tool_calls.iter().map(|(name, _, _)| *name).collect();
     assert_eq!(
-        read_call.name, "Read",
-        "Line 4 should be the Read tool call"
+        names,
+        ["Bash", "Read", "bash", "Bash"],
+        "Tool calls keep the recorded tool names, in event order"
+    );
+
+    let (_, read_args, read_output) = &tool_calls[1];
+    assert_eq!(
+        read_args["file_path"], "/home/user/my-project/src/main.rs",
+        "Read function_call should carry the recorded arguments"
     );
     assert_eq!(
-        read_output.call_id, read_call.call_id,
-        "Read function_call_output must be paired with the Read function_call"
-    );
-    assert_eq!(
-        read_output.output, "fn main() {\n    println!(\"Hello, Codex!\");\n}",
+        *read_output, "fn main() {\n    println!(\"Hello, Codex!\");\n}",
         "Read function_call_output should preserve the recorded tool result"
     );
+
+    // All call ids are distinct.
+    let mut call_ids: Vec<&str> = [idx::LS_CALL, idx::READ_CALL, idx::CARGO_CALL, idx::GIT_CALL]
+        .into_iter()
+        .map(|i| expect_function_call(&rollout_lines[i]).2)
+        .collect();
+    call_ids.sort_unstable();
+    call_ids.dedup();
+    assert_eq!(call_ids.len(), 4, "Each tool call has its own call_id");
 
     tracing::info!("RolloutItem sequence validated: {:?}", types);
 }
@@ -558,14 +801,17 @@ fn e2e_codex_rollout_line_common_fields() {
 // E2E Test: ResponseItem Variants Validation
 // ============================================================================
 
-/// Validates Message rollout item structure.
+/// Validates message rollout item structure.
 ///
-/// Message items should have:
-/// - type: "message"
-/// - payload.role: "user" or "assistant"
-/// - payload.content: array of content blocks
+/// An assistant message is written as:
+/// - a `response_item` with payload.type "message", payload.role "assistant"
+///   and payload.content a single `output_text` part carrying the text
+/// - followed by an `event_msg` with payload.type "agent_message" and
+///   payload.message carrying the same text
 #[test]
 fn e2e_codex_message_item_structure() {
+    use full_timeline_lines as idx;
+
     init_tracing();
     tracing::info!("Test: e2e_codex_message_item_structure");
 
@@ -576,45 +822,61 @@ fn e2e_codex_message_item_structure() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
+    let lines = rollout_lines(&content);
+    let raw = raw_lines(&content);
+    let first_text = "I'll help you analyze this codebase. Let me start by listing the files.";
+    let final_text = "I've fixed the compilation error. The build should now succeed.";
 
-    // Second line should be the first agent message
-    let message_line: CodexRolloutLine =
-        serde_json::from_str(lines[1]).expect("Failed to parse message line");
+    for (message_idx, event_idx, expected_text) in [
+        (idx::FIRST_MESSAGE, idx::FIRST_MESSAGE_EVENT, first_text),
+        (idx::FINAL_MESSAGE, idx::FINAL_MESSAGE_EVENT, final_text),
+    ] {
+        // The model-visible message
+        let (role, parts) = expect_message(&lines[message_idx]);
+        assert_eq!(role, "assistant", "Role should be 'assistant'");
+        assert_eq!(
+            parts,
+            [CodexResponseContent::OutputText {
+                text: expected_text.to_string()
+            }],
+            "An assistant message is one output_text part with the text"
+        );
 
-    match &message_line.item {
-        CodexRolloutItem::Message { payload } => {
-            // Agent messages should have role "assistant"
-            assert_eq!(payload.role, "assistant", "Role should be 'assistant'");
-            assert!(!payload.content.is_empty(), "Content should not be empty");
+        // The raw JSON shape Codex reads
+        let raw_message = &raw[message_idx];
+        assert_eq!(raw_message["type"], "response_item");
+        assert_eq!(raw_message["payload"]["type"], "message");
+        assert_eq!(raw_message["payload"]["role"], "assistant");
+        assert_eq!(raw_message["payload"]["content"][0]["type"], "output_text");
+        assert_eq!(raw_message["payload"]["content"][0]["text"], expected_text);
 
-            // First message should be text (not thinking)
-            match &payload.content[0] {
-                CodexContentBlock::Text { text } => {
-                    assert!(
-                        text.contains("analyze this codebase"),
-                        "Text content should match"
-                    );
-                }
-                CodexContentBlock::Thinking { .. } => {
-                    panic!("First message should be text, not thinking");
-                }
-            }
+        // The agent_message event that follows it
+        let event = expect_event(&lines[event_idx]);
+        assert_eq!(event.kind.as_deref(), Some("agent_message"));
+        assert_eq!(event.message.as_deref(), Some(expected_text));
+        assert!(
+            event.text.is_none(),
+            "agent_message carries message, not text"
+        );
+        assert_eq!(
+            lines[event_idx].timestamp, lines[message_idx].timestamp,
+            "The event is recorded at the message's time"
+        );
 
-            tracing::info!(
-                "Message item validated: role={}, content_blocks={}",
-                payload.role,
-                payload.content.len()
-            );
-        }
-        other => panic!("Expected Message item, got: {:?}", other),
+        tracing::info!(
+            "Message item validated: role={}, content_parts={}",
+            role,
+            parts.len()
+        );
     }
 }
 
-/// Validates thinking messages are correctly represented.
+/// Validates thinking messages are written only as an `agent_reasoning`
+/// event: never as a model-visible response item.
 #[test]
 fn e2e_codex_thinking_message_structure() {
+    use full_timeline_lines as idx;
+
     init_tracing();
 
     let writer = CodexSessionWriter::new("0.1.0".to_string());
@@ -624,47 +886,78 @@ fn e2e_codex_thinking_message_structure() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
+    let lines = rollout_lines(&content);
+    let thinking =
+        "I can see main.rs and lib.rs. Let me examine the main file to understand the entry point.";
 
-    // Fourth line (index 3) should be the thinking message
-    let thinking_line: CodexRolloutLine =
-        serde_json::from_str(lines[3]).expect("Failed to parse thinking line");
+    let event = expect_event(&lines[idx::REASONING]);
+    assert_eq!(
+        event.kind.as_deref(),
+        Some("agent_reasoning"),
+        "Thinking is an agent_reasoning event"
+    );
+    assert_eq!(
+        event.text.as_deref(),
+        Some(thinking),
+        "The reasoning text is preserved verbatim"
+    );
+    assert!(
+        event.message.is_none(),
+        "agent_reasoning carries text, not message"
+    );
 
-    match &thinking_line.item {
-        CodexRolloutItem::Message { payload } => {
-            assert_eq!(payload.role, "assistant");
-            assert_eq!(payload.content.len(), 1);
+    let raw = raw_lines(&content);
+    assert_eq!(raw[idx::REASONING]["type"], "event_msg");
+    assert_eq!(raw[idx::REASONING]["payload"]["type"], "agent_reasoning");
+    assert_eq!(raw[idx::REASONING]["payload"]["text"], thinking);
 
-            match &payload.content[0] {
-                CodexContentBlock::Thinking { thinking } => {
-                    assert!(
-                        thinking.contains("main.rs"),
-                        "Thinking content should mention main.rs"
-                    );
-                }
-                CodexContentBlock::Text { .. } => {
-                    panic!("Expected Thinking content block");
-                }
-            }
+    // No response item (and in particular no `reasoning` item) carries the
+    // thinking text.
+    for (i, line) in raw.iter().enumerate() {
+        if line["type"] == "response_item" {
+            assert_ne!(
+                line["payload"]["type"], "reasoning",
+                "Line {} is a reasoning response item",
+                i
+            );
+            assert!(
+                !line.to_string().contains("Let me examine the main file"),
+                "Line {} carries the thinking text in a response item: {}",
+                i,
+                line
+            );
         }
-        other => panic!("Expected Message item, got: {:?}", other),
     }
+    let reasoning_events = lines
+        .iter()
+        .filter(|line| {
+            matches!(&line.item, CodexRolloutItem::EventMsg { payload }
+                if payload.kind.as_deref() == Some("agent_reasoning"))
+        })
+        .count();
+    assert_eq!(
+        reasoning_events, 1,
+        "One thinking message, one reasoning event"
+    );
 }
 
-/// Validates LocalShellCall rollout item structure.
+/// Validates the structure of a Bash tool execution.
 ///
-/// LocalShellCall items should have:
-/// - type: "local_shell_call"
+/// A Bash tool call is written as a `response_item` with:
+/// - payload.type: "function_call"
+/// - payload.name: "Bash"
 /// - payload.call_id: unique identifier starting with "call_"
-/// - payload.status: "in_progress", "completed", or "failed"
-/// - payload.action.command: the shell command
-/// - payload.action.cwd: optional working directory
-/// - payload.output: optional command output
+/// - payload.arguments: the recorded arguments (command and cwd) as a JSON
+///   string
+///
+/// followed by a `response_item` with payload.type "function_call_output",
+/// the same call_id, and the command output.
 #[test]
-fn e2e_codex_local_shell_call_structure() {
+fn e2e_codex_bash_function_call_structure() {
+    use full_timeline_lines as idx;
+
     init_tracing();
-    tracing::info!("Test: e2e_codex_local_shell_call_structure");
+    tracing::info!("Test: e2e_codex_bash_function_call_structure");
 
     let writer = CodexSessionWriter::new("0.1.0".to_string());
     let timeline = create_codex_test_timeline();
@@ -673,65 +966,62 @@ fn e2e_codex_local_shell_call_structure() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
+    let lines = rollout_lines(&content);
 
-    // Third line (index 2) should be local_shell_call for "ls -la src/"
-    let shell_call_line: CodexRolloutLine =
-        serde_json::from_str(lines[2]).expect("Failed to parse shell call line");
+    // The function_call for "ls -la src/" and its output
+    let (name, args, output) =
+        expect_paired_tool_call(&lines[idx::LS_CALL], &lines[idx::LS_OUTPUT]);
+    assert_eq!(name, "Bash", "The tool name is 'Bash'");
+    assert_eq!(
+        args,
+        serde_json::json!({
+            "command": "ls -la src/",
+            "cwd": "/home/user/my-project"
+        }),
+        "The arguments are the recorded ones (command and cwd)"
+    );
+    assert!(
+        output.contains("main.rs") && output.contains("lib.rs"),
+        "Output should contain the file listing, got: {}",
+        output
+    );
+    assert!(
+        output.starts_with("total 24\n"),
+        "The output is the recorded one, verbatim"
+    );
 
-    match &shell_call_line.item {
-        CodexRolloutItem::LocalShellCall { payload } => {
-            // Verify call_id format
-            assert!(
-                payload.call_id.starts_with("call_"),
-                "call_id should start with 'call_', got: {}",
-                payload.call_id
-            );
-            assert!(
-                payload.call_id.len() > 5,
-                "call_id should have content after prefix"
-            );
+    // The raw JSON shape Codex reads: arguments is a JSON-encoded string.
+    let raw = raw_lines(&content);
+    assert_eq!(raw[idx::LS_CALL]["type"], "response_item");
+    assert_eq!(raw[idx::LS_CALL]["payload"]["type"], "function_call");
+    assert!(
+        raw[idx::LS_CALL]["payload"]["arguments"].is_string(),
+        "arguments is a JSON string"
+    );
+    assert_eq!(raw[idx::LS_OUTPUT]["type"], "response_item");
+    assert_eq!(
+        raw[idx::LS_OUTPUT]["payload"]["type"],
+        "function_call_output"
+    );
+    assert_eq!(
+        raw[idx::LS_OUTPUT]["payload"]["call_id"],
+        raw[idx::LS_CALL]["payload"]["call_id"]
+    );
 
-            // Verify status
-            assert_eq!(
-                payload.status, "completed",
-                "Status should be 'completed' for successful command"
-            );
-
-            // Verify action
-            assert_eq!(
-                payload.action.command, "ls -la src/",
-                "Command should match"
-            );
-            assert_eq!(
-                payload.action.cwd,
-                Some("/home/user/my-project".to_string()),
-                "CWD should be preserved"
-            );
-
-            // Verify output is present
-            assert!(payload.output.is_some(), "Output should be present");
-            let output = payload.output.as_ref().unwrap();
-            assert!(
-                output.contains("main.rs"),
-                "Output should contain file listing"
-            );
-
-            tracing::info!(
-                "LocalShellCall validated: call_id={}, status={}, command={}",
-                payload.call_id,
-                payload.status,
-                payload.action.command
-            );
-        }
-        other => panic!("Expected LocalShellCall item, got: {:?}", other),
-    }
+    tracing::info!(
+        "Bash function_call validated: command={}, output_len={}",
+        args["command"],
+        output.len()
+    );
 }
 
-/// Validates LocalShellCall with failed status.
+/// Validates a failed tool execution: the call is written like any other,
+/// and its error output is preserved in the paired function_call_output (a
+/// failure is not encoded as a status).
 #[test]
-fn e2e_codex_local_shell_call_failed_status() {
+fn e2e_codex_failed_tool_output_preserved() {
+    use full_timeline_lines as idx;
+
     init_tracing();
 
     let writer = CodexSessionWriter::new("0.1.0".to_string());
@@ -741,38 +1031,41 @@ fn e2e_codex_local_shell_call_failed_status() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
+    let lines = rollout_lines(&content);
 
-    // Line 6 (index 6) should be the failed cargo build command. The preceding
-    // Read function call is paired with a function_call_output line.
-    let failed_line: CodexRolloutLine =
-        serde_json::from_str(lines[6]).expect("Failed to parse failed shell call line");
+    let (name, args, output) =
+        expect_paired_tool_call(&lines[idx::CARGO_CALL], &lines[idx::CARGO_OUTPUT]);
+    assert_eq!(name, "bash", "The recorded tool name is kept");
+    assert_eq!(
+        args,
+        serde_json::json!({ "command": "cargo build --release" }),
+        "The recorded arguments are kept"
+    );
+    assert_eq!(
+        output, "error[E0425]: cannot find value `x` in this scope",
+        "The error output should be preserved verbatim"
+    );
 
-    match &failed_line.item {
-        CodexRolloutItem::LocalShellCall { payload } => {
-            assert_eq!(
-                payload.status, "failed",
-                "Status should be 'failed' for error result"
-            );
-            assert!(
-                payload.output.as_ref().unwrap().contains("error[E0425]"),
-                "Output should contain error message"
-            );
-        }
-        other => panic!("Expected LocalShellCall item, got: {:?}", other),
-    }
+    // No status field is written for the failure.
+    let raw = raw_lines(&content);
+    assert!(
+        raw[idx::CARGO_CALL]["payload"].get("status").is_none()
+            && raw[idx::CARGO_OUTPUT]["payload"].get("status").is_none(),
+        "A failure is not encoded as a status"
+    );
 }
 
 /// Validates FunctionCall rollout item structure.
 ///
-/// FunctionCall items should have:
-/// - type: "function_call"
+/// A non-Bash tool call is a `response_item` with:
+/// - payload.type: "function_call"
 /// - payload.name: function/tool name
 /// - payload.arguments: JSON-encoded arguments string
 /// - payload.call_id: unique identifier
 #[test]
 fn e2e_codex_function_call_structure() {
+    use full_timeline_lines as idx;
+
     init_tracing();
     tracing::info!("Test: e2e_codex_function_call_structure");
 
@@ -783,56 +1076,66 @@ fn e2e_codex_function_call_structure() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
+    let lines = rollout_lines(&content);
 
-    // Line 4 (index 4) should be function_call for "Read" tool
-    let function_call_line: CodexRolloutLine =
-        serde_json::from_str(lines[4]).expect("Failed to parse function call line");
+    // The function_call for the "Read" tool
+    let (name, args, call_id) = expect_function_call(&lines[idx::READ_CALL]);
 
-    match &function_call_line.item {
-        CodexRolloutItem::FunctionCall { payload } => {
-            // Verify name
-            assert_eq!(payload.name, "Read", "Function name should be 'Read'");
+    // Verify name
+    assert_eq!(name, "Read", "Function name should be 'Read'");
 
-            // Verify call_id format
-            assert!(
-                payload.call_id.starts_with("call_"),
-                "call_id should start with 'call_'"
-            );
+    // Verify call_id format
+    assert!(
+        call_id.starts_with("call_"),
+        "call_id should start with 'call_'"
+    );
 
-            // Verify arguments is valid JSON
-            let args: serde_json::Value =
-                serde_json::from_str(&payload.arguments).expect("Arguments should be valid JSON");
-            assert!(
-                args.get("file_path").is_some(),
-                "Arguments should contain file_path"
-            );
-            assert_eq!(
-                args["file_path"].as_str().unwrap(),
-                "/home/user/my-project/src/main.rs"
-            );
+    // Verify arguments are the recorded ones
+    assert!(
+        args.get("file_path").is_some(),
+        "Arguments should contain file_path"
+    );
+    assert_eq!(
+        args,
+        serde_json::json!({ "file_path": "/home/user/my-project/src/main.rs" })
+    );
 
-            tracing::info!(
-                "FunctionCall validated: name={}, call_id={}, args={}",
-                payload.name,
-                payload.call_id,
-                payload.arguments
-            );
-        }
-        other => panic!("Expected FunctionCall item, got: {:?}", other),
-    }
+    // The raw JSON shape Codex reads
+    let raw = &raw_lines(&content)[idx::READ_CALL];
+    assert_eq!(raw["type"], "response_item");
+    assert_eq!(raw["payload"]["type"], "function_call");
+    assert_eq!(raw["payload"]["name"], "Read");
+    assert_eq!(raw["payload"]["call_id"], call_id);
+    let raw_arguments = raw["payload"]["arguments"].as_str().expect("arguments is a JSON string");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(raw_arguments).expect("JSON"),
+        args
+    );
+
+    // The paired output answers this call with the tool result.
+    let (output_call_id, output) = expect_function_call_output(&lines[idx::READ_OUTPUT]);
+    assert_eq!(output_call_id, call_id, "The output answers the Read call");
+    assert_eq!(output, "fn main() {\n    println!(\"Hello, Codex!\");\n}");
+
+    tracing::info!(
+        "FunctionCall validated: name={}, call_id={}, args={}",
+        name,
+        call_id,
+        args
+    );
 }
 
 // ============================================================================
 // E2E Test: Tool Calls and Outputs Validation
 // ============================================================================
 
-/// Validates Bash tool -> LocalShellCall mapping.
+/// Validates the tool mapping: Bash maps to a function_call named Bash with
+/// the command in its arguments, paired with a function_call_output carrying
+/// the tool output, exactly like every other tool.
 #[test]
-fn e2e_codex_bash_to_local_shell_call_mapping() {
+fn e2e_codex_bash_maps_to_function_call() {
     init_tracing();
-    tracing::info!("Test: e2e_codex_bash_to_local_shell_call_mapping");
+    tracing::info!("Test: e2e_codex_bash_maps_to_function_call");
 
     let writer = CodexSessionWriter::new("0.1.0".to_string());
     let timeline = create_tool_focused_timeline();
@@ -841,63 +1144,55 @@ fn e2e_codex_bash_to_local_shell_call_mapping() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
-
-    // Line 1 should be local_shell_call for Bash tool
-    let bash_line: CodexRolloutLine =
-        serde_json::from_str(lines[1]).expect("Failed to parse Bash tool line");
-
-    assert!(
-        matches!(bash_line.item, CodexRolloutItem::LocalShellCall { .. }),
-        "Bash tool should be mapped to LocalShellCall"
+    let lines = rollout_lines(&content);
+    assert_eq!(
+        lines.len(),
+        1 + 2 * timeline.len(),
+        "header + a function_call and its output per tool"
     );
 
-    // Non-Bash tools should be function_call entries paired with outputs.
-    let edit_line: CodexRolloutLine =
-        serde_json::from_str(lines[2]).expect("Failed to parse Edit tool line");
-    let edit_output_line: CodexRolloutLine =
-        serde_json::from_str(lines[3]).expect("Failed to parse Edit output line");
-    let glob_line: CodexRolloutLine =
-        serde_json::from_str(lines[4]).expect("Failed to parse Glob tool line");
-    let glob_output_line: CodexRolloutLine =
-        serde_json::from_str(lines[5]).expect("Failed to parse Glob output line");
+    // Bash is a function_call named Bash, with the command in its arguments.
+    let (bash_name, bash_args, bash_output) = expect_paired_tool_call(&lines[1], &lines[2]);
+    assert_eq!(
+        bash_name, "Bash",
+        "Bash tool should be a function_call named Bash"
+    );
+    assert_eq!(
+        bash_args["command"], "echo 'Hello World'",
+        "The command is in the arguments"
+    );
+    assert_eq!(
+        bash_output, "Hello World",
+        "Bash output is in the paired output"
+    );
 
-    match &edit_line.item {
-        CodexRolloutItem::FunctionCall { payload } => {
-            assert_eq!(payload.name, "Edit");
-        }
-        other => panic!("Edit should be FunctionCall, got: {:?}", other),
+    // Non-Bash tools are function_call entries paired with outputs too.
+    let (edit_name, edit_args, _) = expect_paired_tool_call(&lines[3], &lines[4]);
+    assert_eq!(edit_name, "Edit");
+    assert_eq!(
+        edit_args,
+        serde_json::json!({
+            "file_path": "test.txt",
+            "old_string": "old",
+            "new_string": "new"
+        })
+    );
+    let (glob_name, glob_args, _) = expect_paired_tool_call(&lines[5], &lines[6]);
+    assert_eq!(glob_name, "Glob");
+    assert_eq!(glob_args, serde_json::json!({ "pattern": "**/*.rs" }));
+
+    // No legacy item type is written for any tool.
+    for (i, raw) in raw_lines(&content).iter().enumerate().skip(1) {
+        assert_eq!(raw["type"], "response_item", "Line {} type", i);
     }
-
-    match &glob_line.item {
-        CodexRolloutItem::FunctionCall { payload } => {
-            assert_eq!(payload.name, "Glob");
-        }
-        other => panic!("Glob should be FunctionCall, got: {:?}", other),
-    }
-
-    assert!(
-        matches!(
-            edit_output_line.item,
-            CodexRolloutItem::FunctionCallOutput { .. }
-        ),
-        "Edit should be followed by FunctionCallOutput"
-    );
-    assert!(
-        matches!(
-            glob_output_line.item,
-            CodexRolloutItem::FunctionCallOutput { .. }
-        ),
-        "Glob should be followed by FunctionCallOutput"
-    );
 
     tracing::info!(
-        "Tool mapping validated: Bash->LocalShellCall, Edit->FunctionCall, Glob->FunctionCall"
+        "Tool mapping validated: Bash, Edit and Glob -> function_call + function_call_output"
     );
 }
 
-/// Validates that tool execution outputs are preserved.
+/// Validates that tool execution outputs are preserved, each in the
+/// function_call_output paired with its function_call.
 #[test]
 fn e2e_codex_tool_output_preservation() {
     init_tracing();
@@ -909,44 +1204,36 @@ fn e2e_codex_tool_output_preservation() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
+    let lines = rollout_lines(&content);
 
-    // Bash tool (LocalShellCall) should have output
-    let bash_line: CodexRolloutLine = serde_json::from_str(lines[1]).unwrap();
-    match &bash_line.item {
-        CodexRolloutItem::LocalShellCall { payload } => {
-            assert_eq!(
-                payload.output,
-                Some("Hello World".to_string()),
-                "Bash output should be preserved"
-            );
-        }
-        _ => panic!("Expected LocalShellCall"),
-    }
-
-    // FunctionCall output is preserved in the paired function_call_output item.
-    let edit_line: CodexRolloutLine = serde_json::from_str(lines[2]).unwrap();
-    let edit_output_line: CodexRolloutLine = serde_json::from_str(lines[3]).unwrap();
-    match &edit_line.item {
-        CodexRolloutItem::FunctionCall { payload } => {
-            assert!(!payload.name.is_empty());
-            assert!(!payload.arguments.is_empty());
-            assert!(!payload.call_id.is_empty());
-        }
-        _ => panic!("Expected FunctionCall"),
-    }
-    match &edit_output_line.item {
-        CodexRolloutItem::FunctionCallOutput { payload } => {
-            assert_eq!(payload.output, "Edit applied");
-        }
-        _ => panic!("Expected FunctionCallOutput"),
+    for (call_idx, expected_name, expected_output) in [
+        (1, "Bash", "Hello World"),
+        (3, "Edit", "Edit applied"),
+        (5, "Glob", "src/main.rs\nsrc/lib.rs"),
+    ] {
+        let (name, args, output) = expect_paired_tool_call(&lines[call_idx], &lines[call_idx + 1]);
+        assert_eq!(name, expected_name);
+        assert!(
+            args.as_object().is_some_and(|args| !args.is_empty()),
+            "{} arguments should be preserved",
+            name
+        );
+        assert_eq!(
+            output, expected_output,
+            "{} output should be preserved",
+            name
+        );
     }
 }
 
-/// Validates TerminalCommand -> LocalShellCall mapping.
+/// Validates the TerminalCommand mapping: a `Bash` function_call whose
+/// arguments carry the command joined with its args, paired with a
+/// function_call_output stating how the command exited (`exit code N`, or
+/// `terminated by a signal` when there is no exit code).
 #[test]
-fn e2e_codex_terminal_command_to_local_shell_call() {
+fn e2e_codex_terminal_command_to_bash_function_call() {
+    use full_timeline_lines as idx;
+
     init_tracing();
 
     let writer = CodexSessionWriter::new("0.1.0".to_string());
@@ -956,30 +1243,60 @@ fn e2e_codex_terminal_command_to_local_shell_call() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Failed to generate session file");
 
-    let content_str = content.as_str().unwrap();
-    let lines: Vec<&str> = content_str.lines().collect();
+    let lines = rollout_lines(&content);
 
-    // Line 7 should be local_shell_call for "git status" terminal command.
-    // The Read function call now includes a paired function_call_output line.
-    let terminal_line: CodexRolloutLine =
-        serde_json::from_str(lines[7]).expect("Failed to parse terminal command line");
+    // The "git status" terminal command
+    let (name, args, output) =
+        expect_paired_tool_call(&lines[idx::GIT_CALL], &lines[idx::GIT_OUTPUT]);
+    assert_eq!(name, "Bash", "A terminal command is a Bash function_call");
+    assert_eq!(
+        args,
+        serde_json::json!({ "command": "git status" }),
+        "Terminal command should be combined with args"
+    );
+    assert_eq!(output, "exit code 0", "The output states the exit code");
 
-    match &terminal_line.item {
-        CodexRolloutItem::LocalShellCall { payload } => {
-            // Terminal command should be combined: "git status"
-            assert_eq!(
-                payload.action.command, "git status",
-                "Terminal command should be combined with args"
-            );
-            assert_eq!(
-                payload.status, "completed",
-                "Status should be 'completed' for exit code 0"
-            );
-            // Terminal commands don't have output in the session writer
-            // (output is captured separately)
-            assert!(payload.output.is_none(), "Terminal command output is None");
-        }
-        other => panic!("Expected LocalShellCall, got: {:?}", other),
+    // A failing command, a command killed by a signal, and one without args
+    let metadata = SessionMetadata::new("terminal-test".to_string(), PathBuf::from("/workspace"));
+    let mut timeline = ObservedEventTimeline::new(AgentType::Codex, metadata);
+    for (i, (command, args, exit_code)) in [
+        ("cargo", vec!["test", "--release"], Some(101)),
+        ("sleep", vec!["100"], None),
+        ("pwd", vec![], Some(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        timeline.push_event(ObservedEvent::new(
+            format!("term-{}", i),
+            ObservedEventKind::TerminalCommand {
+                command: command.to_string(),
+                args: args.into_iter().map(str::to_string).collect(),
+                exit_code,
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+            },
+            i as u64 * 100,
+        ));
+    }
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Failed to generate session file");
+    let lines = rollout_lines(&content);
+    assert_eq!(
+        lines.len(),
+        1 + 2 * 3,
+        "header + a call and output per command"
+    );
+    for (call_idx, expected_command, expected_output) in [
+        (1, "cargo test --release", "exit code 101"),
+        (3, "sleep 100", "terminated by a signal"),
+        (5, "pwd", "exit code 0"),
+    ] {
+        let (name, args, output) = expect_paired_tool_call(&lines[call_idx], &lines[call_idx + 1]);
+        assert_eq!(name, "Bash");
+        assert_eq!(args, serde_json::json!({ "command": expected_command }));
+        assert_eq!(output, expected_output);
     }
 }
 
@@ -1086,8 +1403,8 @@ fn e2e_codex_trim_session_file() {
     let session_file = temp_dir.path().join("codex-session.rollout.jsonl");
     std::fs::write(&session_file, &full_content.bytes).expect("Failed to write temp file");
 
-    // Trim to first 4 events (session_meta + 3 events = 4 lines)
-    let trim_to = 3; // Trim at event index 3 (keeps header + 3 events = 4 lines)
+    // Trim to the header + the first 3 lines after it (kept verbatim)
+    let trim_to = 3;
     let trimmed = writer
         .trim_session_file(&session_file, trim_to, &timeline)
         .expect("Failed to trim session file");
@@ -1096,11 +1413,11 @@ fn e2e_codex_trim_session_file() {
     let trimmed_str = trimmed.as_str().expect("Trimmed should be UTF-8");
     let trimmed_lines: Vec<&str> = trimmed_str.lines().collect();
 
-    // Should have session_meta header + trim_to events
+    // Should have session_meta header + trim_to lines
     assert_eq!(
         trimmed_lines.len(),
         trim_to + 1, // +1 for header
-        "Trimmed session should have {} lines (1 header + {} events), got {}",
+        "Trimmed session should have {} lines (1 header + {} lines), got {}",
         trim_to + 1,
         trim_to,
         trimmed_lines.len()
@@ -1119,6 +1436,12 @@ fn e2e_codex_trim_session_file() {
         "First line should still be session_meta after trim"
     );
 
+    // The trimmed rollout reports the thread its header records.
+    assert_eq!(
+        trimmed.native_session_id, full_content.native_session_id,
+        "Trimmed content should report the header's thread id"
+    );
+
     tracing::info!(
         "trim_session_file validated: {} -> {} lines",
         full_lines_count,
@@ -1126,7 +1449,8 @@ fn e2e_codex_trim_session_file() {
     );
 }
 
-/// Validates inject_message appends user message correctly.
+/// Validates inject_message appends a user turn correctly: the user message
+/// response item the model sees, then the user_message event.
 #[test]
 fn e2e_codex_inject_user_message() {
     init_tracing();
@@ -1141,8 +1465,10 @@ fn e2e_codex_inject_user_message() {
         .expect("Failed to generate session");
 
     let original_len = content.len();
-    let original_lines = content.as_str().unwrap().lines().count();
+    let original_text = content.as_str().unwrap().to_string();
+    let original_lines = original_text.lines().count();
     let original_checksum = content.checksum.clone();
+    let original_thread_id = content.native_session_id.clone();
 
     // Inject a user message
     let user_prompt = "Please continue with the refactoring task.";
@@ -1163,42 +1489,56 @@ fn e2e_codex_inject_user_message() {
     );
     assert!(content.verify_checksum(), "New checksum should be valid");
 
-    // Verify line count increased by 1
-    let new_lines: Vec<&str> = content.as_str().unwrap().lines().collect();
+    // The existing lines are untouched.
+    let new_text = content.as_str().unwrap();
+    assert!(
+        new_text.starts_with(&original_text),
+        "Injection only appends"
+    );
     assert_eq!(
-        new_lines.len(),
-        original_lines + 1,
-        "Should have one more line after injection"
+        content.native_session_id, original_thread_id,
+        "Injection does not change the thread"
     );
 
-    // Verify last line is the injected user message
-    let last_line: CodexRolloutLine =
-        serde_json::from_str(new_lines.last().unwrap()).expect("Failed to parse last line");
+    // Verify line count increased by the two lines of a user turn
+    let lines = rollout_lines(&content);
+    assert_eq!(
+        lines.len(),
+        original_lines + 2,
+        "Should have two more lines after injection"
+    );
 
-    match &last_line.item {
-        CodexRolloutItem::Message { payload } => {
-            assert_eq!(
-                payload.role, "user",
-                "Injected message should have role 'user'"
-            );
-            assert_eq!(payload.content.len(), 1, "Should have one content block");
+    // The user message the model sees
+    let (role, parts) = expect_message(&lines[original_lines]);
+    assert_eq!(role, "user", "Injected message should have role 'user'");
+    assert_eq!(
+        parts,
+        [CodexResponseContent::InputText {
+            text: user_prompt.to_string()
+        }],
+        "Injected message is one input_text part with the prompt"
+    );
 
-            match &payload.content[0] {
-                CodexContentBlock::Text { text } => {
-                    assert_eq!(text, user_prompt, "Injected text should match");
-                }
-                CodexContentBlock::Thinking { .. } => {
-                    panic!("User message should be Text, not Thinking");
-                }
-            }
-        }
-        other => panic!("Expected Message item, got: {:?}", other),
-    }
+    // The user_message event that follows it
+    let event = expect_event(&lines[original_lines + 1]);
+    assert_eq!(event.kind.as_deref(), Some("user_message"));
+    assert_eq!(event.message.as_deref(), Some(user_prompt));
+
+    // The raw JSON shape Codex reads
+    let raw = raw_lines(&content);
+    let raw_message = &raw[original_lines];
+    assert_eq!(raw_message["type"], "response_item");
+    assert_eq!(raw_message["payload"]["type"], "message");
+    assert_eq!(raw_message["payload"]["role"], "user");
+    assert_eq!(raw_message["payload"]["content"][0]["type"], "input_text");
+    assert_eq!(raw_message["payload"]["content"][0]["text"], user_prompt);
+    assert_eq!(raw[original_lines + 1]["type"], "event_msg");
+    assert_eq!(raw[original_lines + 1]["payload"]["type"], "user_message");
 
     tracing::info!(
         "inject_message validated: {} -> {} lines, message='{}'",
         original_lines,
-        new_lines.len(),
+        lines.len(),
         user_prompt
     );
 }
@@ -1229,33 +1569,48 @@ fn e2e_codex_inject_multiple_messages() {
     for msg in &messages {
         writer.inject_message(&mut content, msg).expect("Failed to inject message");
     }
+    assert!(content.verify_checksum(), "Checksum should be valid");
 
-    // Verify line count
-    let lines: Vec<&str> = content.as_str().unwrap().lines().collect();
+    // Verify line count: each user turn is two lines
+    let lines = rollout_lines(&content);
     assert_eq!(
         lines.len(),
-        1 + messages.len(),
-        "Should have header + {} messages",
+        1 + 2 * messages.len(),
+        "Should have header + 2 lines for each of {} messages",
         messages.len()
     );
+    assert!(
+        matches!(lines[0].item, CodexRolloutItem::SessionMeta { .. }),
+        "The header stays first"
+    );
 
-    // Verify each injected message
+    // Verify each injected message, in order
     for (i, expected_msg) in messages.iter().enumerate() {
-        let line_idx = i + 1; // Skip header
-        let line: CodexRolloutLine = serde_json::from_str(lines[line_idx]).unwrap();
+        let line_idx = 1 + 2 * i; // Skip header
+        let (role, parts) = expect_message(&lines[line_idx]);
+        assert_eq!(role, "user", "Line {} role", line_idx);
+        assert_eq!(
+            parts,
+            [CodexResponseContent::InputText {
+                text: expected_msg.to_string()
+            }],
+            "Line {} content",
+            line_idx
+        );
 
-        match &line.item {
-            CodexRolloutItem::Message { payload } => {
-                assert_eq!(payload.role, "user");
-                match &payload.content[0] {
-                    CodexContentBlock::Text { text } => {
-                        assert_eq!(text, *expected_msg);
-                    }
-                    _ => panic!("Expected Text content block"),
-                }
-            }
-            _ => panic!("Expected Message item at line {}", line_idx),
-        }
+        let event = expect_event(&lines[line_idx + 1]);
+        assert_eq!(
+            event.kind.as_deref(),
+            Some("user_message"),
+            "Line {} event type",
+            line_idx + 1
+        );
+        assert_eq!(
+            event.message.as_deref(),
+            Some(*expected_msg),
+            "Line {} event message",
+            line_idx + 1
+        );
     }
 }
 
@@ -1399,6 +1754,17 @@ fn e2e_codex_jsonl_round_trip() {
         let parsed: CodexRolloutLine =
             serde_json::from_str(line).unwrap_or_else(|_| panic!("Failed to parse line {}", i));
 
+        // Only the shapes current Codex reads are written.
+        match &parsed.item {
+            CodexRolloutItem::SessionMeta { .. } => {
+                assert_eq!(i, 0, "Only the first line is session_meta");
+            }
+            CodexRolloutItem::ResponseItem { .. } | CodexRolloutItem::EventMsg { .. } => {
+                assert!(i > 0, "The first line must be session_meta");
+            }
+            other => panic!("Line {} is a legacy item: {:?}", i, other),
+        }
+
         // Re-serialize
         let re_serialized = serde_json::to_string(&parsed)
             .unwrap_or_else(|_| panic!("Failed to re-serialize line {}", i));
@@ -1407,68 +1773,17 @@ fn e2e_codex_jsonl_round_trip() {
         let re_parsed: CodexRolloutLine = serde_json::from_str(&re_serialized)
             .unwrap_or_else(|_| panic!("Failed to re-parse line {}", i));
 
-        // Compare (timestamps and call_ids should match)
+        // The whole line (timestamp, ids, payload) survives the round trip.
+        assert_eq!(parsed, re_parsed, "Round trip mismatch at line {}", i);
+
+        // And the re-serialized JSON is the written JSON.
+        let written: serde_json::Value = serde_json::from_str(line).unwrap();
+        let rewritten: serde_json::Value = serde_json::from_str(&re_serialized).unwrap();
         assert_eq!(
-            parsed.timestamp, re_parsed.timestamp,
-            "Timestamp mismatch at line {}",
+            written, rewritten,
+            "Re-serialized JSON differs from the written JSON at line {}",
             i
         );
-
-        // Compare type discriminators
-        match (&parsed.item, &re_parsed.item) {
-            (
-                CodexRolloutItem::SessionMeta { payload: p1 },
-                CodexRolloutItem::SessionMeta { payload: p2 },
-            ) => {
-                assert_eq!(p1.meta.id, p2.meta.id, "SessionMeta ID mismatch");
-            }
-            (
-                CodexRolloutItem::Message { payload: p1 },
-                CodexRolloutItem::Message { payload: p2 },
-            ) => {
-                assert_eq!(p1.role, p2.role, "Message role mismatch at line {}", i);
-            }
-            (
-                CodexRolloutItem::LocalShellCall { payload: p1 },
-                CodexRolloutItem::LocalShellCall { payload: p2 },
-            ) => {
-                assert_eq!(
-                    p1.action.command, p2.action.command,
-                    "LocalShellCall command mismatch at line {}",
-                    i
-                );
-            }
-            (
-                CodexRolloutItem::FunctionCall { payload: p1 },
-                CodexRolloutItem::FunctionCall { payload: p2 },
-            ) => {
-                assert_eq!(p1.name, p2.name, "FunctionCall name mismatch at line {}", i);
-            }
-            (
-                CodexRolloutItem::FunctionCallOutput { payload: p1 },
-                CodexRolloutItem::FunctionCallOutput { payload: p2 },
-            ) => {
-                assert_eq!(
-                    p1.output, p2.output,
-                    "FunctionCallOutput output mismatch at line {}",
-                    i
-                );
-            }
-            (
-                CodexRolloutItem::EventMsg { payload: p1 },
-                CodexRolloutItem::EventMsg { payload: p2 },
-            ) => {
-                assert_eq!(
-                    p1.message, p2.message,
-                    "EventMsg message mismatch at line {}",
-                    i
-                );
-            }
-            _ => panic!(
-                "Type mismatch at line {}: {:?} vs {:?}",
-                i, parsed.item, re_parsed.item
-            ),
-        }
     }
 
     tracing::info!(
@@ -1491,6 +1806,7 @@ fn e2e_codex_type_serialization() {
                 cwd: "/workspace".to_string(),
                 originator: "codex-cli".to_string(),
                 cli_version: "0.1.0".to_string(),
+                source: Some("cli".to_string()),
                 instructions: Some("Custom instructions".to_string()),
             },
             git: Some(CodexGitState {
@@ -1537,7 +1853,9 @@ fn e2e_codex_type_serialization() {
 
     let event_msg = create_rollout_line(CodexRolloutItem::EventMsg {
         payload: CodexEventMsgPayload {
-            message: "Task completed".to_string(),
+            kind: Some("agent_message".to_string()),
+            message: Some("Task completed".to_string()),
+            text: None,
             level: Some("info".to_string()),
         },
     });
@@ -1559,15 +1877,34 @@ fn e2e_codex_type_serialization() {
 }
 
 // ============================================================================
-// E2E Test: Default and Clone Implementations
+// E2E Test: Fork Constructor and Clone Implementation
 // ============================================================================
 
-/// Validates Default implementation for CodexSessionWriter.
+/// The fork writer has no default version: it stamps the forked session's
+/// recorded `cli_version`, else the installed Codex's, and refuses to write
+/// when neither is known (Native-Session-Migration R5).
 #[test]
-fn e2e_codex_session_writer_default() {
-    let writer: CodexSessionWriter = Default::default();
+fn e2e_codex_session_writer_for_forks_has_no_placeholder_version() {
+    let writer = CodexSessionWriter::for_forks_with_installed_version(|| {
+        Err("`codex` was not found on PATH".to_string())
+    });
     assert_eq!(writer.agent_type(), AgentType::Codex);
     assert_eq!(writer.file_extension(), "rollout.jsonl");
+
+    let mut timeline = create_codex_test_timeline();
+    timeline.session.agent_version = None;
+    assert!(
+        writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .is_err(),
+        "no recorded and no installed version: nothing is stamped"
+    );
+    timeline.session.agent_version = Some("0.128.0".to_string());
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("the recorded version is stamped");
+    let text = content.as_str().expect("UTF-8");
+    assert!(text.lines().next().is_some_and(|header| header.contains("\"0.128.0\"")));
 }
 
 /// Validates Clone implementation for CodexSessionWriter.
@@ -1579,7 +1916,9 @@ fn e2e_codex_session_writer_clone() {
     assert_eq!(writer1.agent_type(), writer2.agent_type());
     assert_eq!(writer1.file_extension(), writer2.file_extension());
 
-    // Both should generate identical output for same input
+    // Both should generate the same header for the same input. The recorded
+    // session ID is not a UUID, so each generated rollout is a new thread
+    // with a fresh UUID; everything else is identical.
     let timeline = create_empty_codex_timeline();
 
     let content1 = writer1
@@ -1589,21 +1928,45 @@ fn e2e_codex_session_writer_clone() {
         .generate_session_file(&timeline, 0, &timeline.session)
         .expect("Writer2 failed");
 
-    // Parse and compare (timestamps will differ)
-    let line1: CodexRolloutLine =
-        serde_json::from_str(content1.as_str().unwrap().lines().next().unwrap()).unwrap();
-    let line2: CodexRolloutLine =
-        serde_json::from_str(content2.as_str().unwrap().lines().next().unwrap()).unwrap();
+    let id1 = assert_fresh_thread_id(&content1, "codex-empty-session");
+    let id2 = assert_fresh_thread_id(&content2, "codex-empty-session");
+    assert_ne!(id1, id2, "Each generated rollout is a new thread");
+
+    let line1 = rollout_lines(&content1).remove(0);
+    let line2 = rollout_lines(&content2).remove(0);
 
     match (&line1.item, &line2.item) {
         (
             CodexRolloutItem::SessionMeta { payload: p1 },
             CodexRolloutItem::SessionMeta { payload: p2 },
         ) => {
-            assert_eq!(p1.meta.id, p2.meta.id);
+            assert_eq!(p1.meta.cli_version, "1.0.0");
             assert_eq!(p1.meta.cli_version, p2.meta.cli_version);
+            assert_eq!(p1.meta.timestamp, p2.meta.timestamp);
+            assert_eq!(p1.meta.cwd, p2.meta.cwd);
+            assert_eq!(p1.meta.originator, p2.meta.originator);
+            assert_eq!(p1.meta.source, p2.meta.source);
+            assert_eq!(p1.git, p2.git);
         }
         _ => panic!("Both should produce SessionMeta"),
+    }
+
+    // A recorded session ID that is a UUID is the thread id of both.
+    let uuid_session = "0199f0a0-1111-7222-8333-444455556666";
+    let timeline = ObservedEventTimeline::new(
+        AgentType::Codex,
+        SessionMetadata::new(uuid_session.to_string(), PathBuf::from("/workspace")),
+    );
+    for writer in [&writer1, &writer2] {
+        let content =
+            writer.generate_session_file(&timeline, 0, &timeline.session).expect("generate");
+        assert_eq!(content.native_session_id.as_deref(), Some(uuid_session));
+        match &rollout_lines(&content)[0].item {
+            CodexRolloutItem::SessionMeta { payload } => {
+                assert_eq!(payload.meta.id, uuid_session);
+            }
+            other => panic!("Expected SessionMeta, got: {:?}", other),
+        }
     }
 }
 

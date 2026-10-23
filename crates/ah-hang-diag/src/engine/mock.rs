@@ -87,6 +87,26 @@ impl MockBackend {
         self
     }
 
+    /// Add a process with its executable and argument vector (what an
+    /// inspection of it reads back).
+    #[must_use]
+    pub fn with_process_command(mut self, pid: u32, ppid: u32, exe: &str, argv: &[&str]) -> Self {
+        let mut info = ProcessInfo::new(pid);
+        info.ppid = ppid;
+        info.exe = std::path::PathBuf::from(exe);
+        info.cmdline = argv.iter().map(|arg| (*arg).to_string()).collect();
+        self.inspector.add_process(info);
+        self
+    }
+
+    /// Give `pid` the open descriptors `fds` (what an enumeration of them
+    /// reads back).
+    #[must_use]
+    pub fn with_fds(mut self, pid: u32, fds: Vec<ah_proc_inspect::FdInfo>) -> Self {
+        self.inspector.set_fds(pid, fds);
+        self
+    }
+
     /// Make every inspection of `pid` fail with `error` (a process the
     /// platform refuses to describe).
     #[must_use]

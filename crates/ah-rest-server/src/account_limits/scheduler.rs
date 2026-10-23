@@ -1,0 +1,1737 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The account limits refresh scheduler (`specs/Account-Limits-Dashboard.md`
+//! § Refresh scheduler; milestone AL10 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! [`AccountLimitsScheduler`] refreshes every account of the device's
+//! registry through its registered collectors, cheapest first. It runs **only
+//! in a device daemon**: the daemon runtime (`ah-cli`'s `daemon/runtime.rs`)
+//! builds it, injects the collectors and spawns it with
+//! [`spawn_account_limits_scheduler`] beside the background credential-sync
+//! driver, and stops it on exit. Nothing in this crate's server
+//! (`crate::server`) spawns it, so `ah server start` and every other server
+//! never poll the accounts a second time.
+//!
+//! **Each tick** ([`AccountLimitsScheduler::tick`]):
+//!
+//! 1. re-reads `[credentials.account-limits]` ([`SettingsSource`]); with
+//!    `refresh-enabled` off (the default) it makes no call;
+//! 2. lists the accounts ([`AccountSource`]), each with the [`AccountRef`]
+//!    `ah_credentials::account_limits::account_ref_for` built (never a refresh
+//!    token) and a fingerprint of its credential files;
+//! 3. for each account, walks the collectors this device may run in rank
+//!    order. The cheapest usable one owns the account; a more expensive one
+//!    runs only when the cheaper one cannot (its credential expired awaiting
+//!    the agent's refresh, it does not support the account, it is stopped or
+//!    backing off);
+//! 4. skips a call when a fresh rank-1 observation of every window the
+//!    collector would produce exists (rule 5), and otherwise calls it, subject
+//!    to the per-host cap: one in-flight call and at most
+//!    [`HOST_CALLS_PER_MINUTE`] per limit-provider host and device;
+//! 5. records the windows in the store and the next due time from the merged
+//!    latest windows (rules 1-4 and 6, `ah_account_limits::next_collection`),
+//!    persisting `next_due_at_ms - last_attempt_at_ms` as the account's
+//!    interval for the freshness budget.
+//!
+//! **Throttling.** `Retry-After` sets `backoff_until`; without one, a 429 or
+//! a transport failure backs off exponentially (5 minutes doubling, capped at
+//! 6 hours, `consecutive_failures` kept in the store). A drifted response
+//! backs off 6 hours with `last_outcome = drift`.
+//!
+//! **Signed out or invalid.** `SignedOut`/`Invalid` records
+//! `signed_in = signed_out/invalid` in this device's credential facts and
+//! stops that collector for that account until its credential changes: the
+//! fingerprint of `accounts.toml` and the account's files under `keys/`
+//! differs from the one seen when it stopped (a vault sync materializes into
+//! those files too). After a daemon restart the stop survives as long as no
+//! credential file was modified after the attempt that stopped it. The
+//! scheduler never polls the provider to find out, never holds a
+//! `RefreshOrchestrator` and never reaches a login driver.
+//!
+//! **Manual refresh** (milestone AL11: [`AccountLimitsScheduler::prepare_refresh`]
+//! then [`AccountLimitsScheduler::run_refresh`], driven by
+//! `super::manual::ManualRefresh` for the REST routes) runs the same path for
+//! one account at once, whether or not `refresh-enabled` is on and whatever
+//! its due time. It skips rule 5 (the operator asked for the provider's own
+//! reading) but still respects `backoff_until`, the stop and the per-host
+//! cap, and says why it refused.
+//!
+//! Time is an injected [`SchedulerClock`] and the jitter an injected
+//! [`JitterSource`], so every rule is tested with a fake clock.
+
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use ah_account_limits::{
+    AccountLimitCollector, AccountRef, CollectContext, CollectError, CollectedLimits,
+    CollectorOutcome, CollectorRank, CredentialFacts, Freshness, IntervalBounds, LimitSource,
+    ObservationId, SignedInState, WindowValues, classify_freshness, exponential_backoff_ms,
+    next_collection,
+    schedule::{DRIFT_BACKOFF_MS, HOST_CALLS_PER_MINUTE, MINUTE_MS},
+};
+use ah_config_types::account_limits::{AccountLimitsCollectorKind, AccountLimitsSettings};
+use ah_local_db::{AccountLimitStore, CollectorStateRow, Database};
+use async_trait::async_trait;
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
+
+pub use super::settings::SettingsSource;
+
+/// How often the daemon's scheduler task looks for due work. Each account's
+/// own due time decides when it is called; this only bounds the lateness.
+pub const DEFAULT_TICK_PERIOD: Duration = Duration::from_secs(30);
+
+/// How many accounts one tick works on at once. Calls to one host are still
+/// serialized by the per-host cap.
+const ACCOUNT_CONCURRENCY: usize = 8;
+
+/// The deepest directory level under `keys/<account>/` whose files are
+/// fingerprinted (`keys/{account}/executors/{executor}/{agent}.json`).
+const MAX_CREDENTIAL_DEPTH: usize = 4;
+/// The most files of one account that are fingerprinted.
+const MAX_CREDENTIAL_FILES: usize = 512;
+
+// ---------------------------------------------------------------------------
+// Injected dependencies
+// ---------------------------------------------------------------------------
+
+/// The scheduler's clock, Unix milliseconds.
+pub trait SchedulerClock: Send + Sync {
+    /// Now.
+    fn now_ms(&self) -> i64;
+}
+
+/// The system clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl SchedulerClock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+}
+
+/// A clock that moves only when told to, for tests.
+#[derive(Debug, Default)]
+pub struct ManualClock(AtomicI64);
+
+impl ManualClock {
+    /// A clock reading `now_ms`.
+    pub fn new(now_ms: i64) -> Self {
+        Self(AtomicI64::new(now_ms))
+    }
+
+    /// Move the clock forward by `by`.
+    pub fn advance(&self, by: Duration) {
+        let by = i64::try_from(by.as_millis()).unwrap_or(i64::MAX);
+        self.0.fetch_add(by, Ordering::SeqCst);
+    }
+
+    /// Set the clock to `now_ms`.
+    pub fn set(&self, now_ms: i64) {
+        self.0.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl SchedulerClock for ManualClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The ±20 % jitter's uniform draw in `[-1, 1]`.
+pub trait JitterSource: Send + Sync {
+    /// One draw.
+    fn draw(&self) -> f64;
+}
+
+/// Uniform draws from the thread RNG.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RandomJitter;
+
+impl JitterSource for RandomJitter {
+    fn draw(&self) -> f64 {
+        use rand::Rng as _;
+        rand::thread_rng().gen_range(-1.0..=1.0)
+    }
+}
+
+/// The same draw every time, for tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FixedJitter(pub f64);
+
+impl JitterSource for FixedJitter {
+    fn draw(&self) -> f64 {
+        self.0
+    }
+}
+
+/// One account the scheduler may collect.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduledAccount {
+    /// What a collector is handed.
+    pub account: AccountRef,
+    /// A fingerprint of the account's credential files; a change lifts a
+    /// signed-out stop.
+    pub credential_generation: u64,
+    /// The newest modification time among those files, Unix milliseconds.
+    pub credential_changed_at_ms: Option<i64>,
+}
+
+/// The accounts to collect.
+#[async_trait]
+pub trait AccountSource: Send + Sync {
+    /// The accounts, each with its [`AccountRef`]. Accounts no reference can
+    /// be built for (an encrypted credential, none stored) are left out.
+    async fn accounts(&self) -> anyhow::Result<Vec<ScheduledAccount>>;
+
+    /// Every account id the source knows, including those
+    /// [`AccountSource::accounts`] leaves out, so that a manual refresh of
+    /// all accounts can say why each of those was not refreshed. The default
+    /// is the ids of [`AccountSource::accounts`].
+    async fn account_ids(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .accounts()
+            .await?
+            .into_iter()
+            .map(|account| account.account.account_id)
+            .collect())
+    }
+
+    /// Why `account_id`, an account the source knows, has no
+    /// [`ScheduledAccount`]: a fixed code ([`CREDENTIAL_SEALED`] and its
+    /// siblings), never the underlying error. `None` when the source does not
+    /// know the account (or cannot tell).
+    async fn unavailable_reason(&self, _account_id: &str) -> Option<&'static str> {
+        None
+    }
+}
+
+/// [`AccountSource::unavailable_reason`]: the stored credential is encrypted
+/// at rest and the daemon holds no passphrase to open it.
+pub const CREDENTIAL_SEALED: &str = "credential_encrypted";
+/// [`AccountSource::unavailable_reason`]: no credential is stored.
+pub const CREDENTIAL_MISSING: &str = "credential_missing";
+/// [`AccountSource::unavailable_reason`]: the stored credential could not be
+/// read or parsed.
+pub const CREDENTIAL_UNREADABLE: &str = "credential_unreadable";
+/// [`AccountSource::unavailable_reason`]: the stored credential holds no
+/// token a collector could present.
+pub const CREDENTIAL_NOT_PRESENTABLE: &str = "credential_not_presentable";
+
+/// The accounts of a credential registry on disk.
+#[derive(Debug, Clone)]
+pub struct RegistryAccountSource {
+    registry: ah_credentials::CredentialsConfig,
+}
+
+impl RegistryAccountSource {
+    /// The accounts of the registry `registry` names.
+    pub fn new(registry: ah_credentials::CredentialsConfig) -> Self {
+        Self { registry }
+    }
+}
+
+#[async_trait]
+impl AccountSource for RegistryAccountSource {
+    async fn accounts(&self) -> anyhow::Result<Vec<ScheduledAccount>> {
+        let registry = ah_credentials::storage::load_registry(&self.registry)
+            .await
+            // Never the registry's own diagnostic: a TOML error can quote a
+            // line of `accounts.toml`, which can hold a secret.
+            .map_err(|_| anyhow::anyhow!("the credential account registry could not be loaded"))?;
+        let mut accounts = Vec::with_capacity(registry.accounts.len());
+        for account in &registry.accounts {
+            match ah_credentials::account_limits::account_ref_for(&self.registry, account).await {
+                Ok(reference) => {
+                    let (generation, changed_at_ms) =
+                        credential_files_fingerprint(&self.registry, &account.name);
+                    accounts.push(ScheduledAccount {
+                        account: reference,
+                        credential_generation: generation,
+                        credential_changed_at_ms: changed_at_ms,
+                    });
+                }
+                Err(reason) => debug!(
+                    account_id = %ah_account_limits::account_id(account.agent, &account.name),
+                    %reason,
+                    "account limits: account not scheduled"
+                ),
+            }
+        }
+        Ok(accounts)
+    }
+
+    async fn account_ids(&self) -> anyhow::Result<Vec<String>> {
+        let registry = ah_credentials::storage::load_registry(&self.registry)
+            .await
+            .map_err(|_| anyhow::anyhow!("the credential account registry could not be loaded"))?;
+        Ok(registry
+            .accounts
+            .iter()
+            .map(|account| ah_account_limits::account_id(account.agent, &account.name))
+            .collect())
+    }
+
+    async fn unavailable_reason(&self, account_id: &str) -> Option<&'static str> {
+        use ah_credentials::account_limits::AccountRefUnavailable;
+        let registry = ah_credentials::storage::load_registry(&self.registry).await.ok()?;
+        let account = registry.accounts.iter().find(|account| {
+            ah_account_limits::account_id(account.agent, &account.name) == account_id
+        })?;
+        match ah_credentials::account_limits::account_ref_for(&self.registry, account).await {
+            Ok(_) => None,
+            Err(AccountRefUnavailable::Sealed) => Some(CREDENTIAL_SEALED),
+            Err(AccountRefUnavailable::Missing) => Some(CREDENTIAL_MISSING),
+            Err(AccountRefUnavailable::Unreadable) => Some(CREDENTIAL_UNREADABLE),
+            Err(AccountRefUnavailable::NoPresentableCredential) => Some(CREDENTIAL_NOT_PRESENTABLE),
+        }
+    }
+}
+
+/// A fingerprint of `accounts.toml` and every regular file under
+/// `keys/<account_name>/` (sizes and modification times, never contents),
+/// and the newest modification time among them, Unix milliseconds. Lock and
+/// temporary files (names starting with `.`) are skipped, symbolic links are
+/// not followed, and the walk is bounded.
+pub fn credential_files_fingerprint(
+    registry: &ah_credentials::CredentialsConfig,
+    account_name: &str,
+) -> (u64, Option<i64>) {
+    let mut paths = Vec::new();
+    if let Ok(accounts) = registry.accounts_file() {
+        paths.push(accounts);
+    }
+    if ah_credentials::validation::validate_account_name(account_name).is_ok() {
+        if let Ok(keys) = registry.keys_dir() {
+            collect_credential_files(&keys.join(account_name), 0, &mut paths);
+        }
+    }
+    paths.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut newest: Option<i64> = None;
+    for path in &paths {
+        path.hash(&mut hasher);
+        match std::fs::metadata(path) {
+            Ok(metadata) => {
+                metadata.len().hash(&mut hasher);
+                let modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .and_then(|since| i64::try_from(since.as_millis()).ok());
+                modified.hash(&mut hasher);
+                if let Some(modified) = modified {
+                    newest = Some(newest.map_or(modified, |newest| newest.max(modified)));
+                }
+            }
+            Err(_) => 0_u8.hash(&mut hasher),
+        }
+    }
+    (hasher.finish(), newest)
+}
+
+fn collect_credential_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_CREDENTIAL_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() > MAX_CREDENTIAL_FILES {
+            return;
+        }
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_credential_files(&entry.path(), depth + 1, out);
+        } else if file_type.is_file() {
+            out.push(entry.path());
+        }
+    }
+}
+
+/// When a session last used an account (rule 4: an account with no session
+/// in 24 hours is idle).
+#[async_trait]
+pub trait SessionActivity: Send + Sync {
+    /// When a session last used `account`, Unix milliseconds: `now_ms` while
+    /// one is live; `None` when none is known.
+    async fn last_session_at_ms(&self, account: &AccountRef, now_ms: i64) -> Option<i64>;
+}
+
+/// Session activity from the daemon database's `sessions` table, by the
+/// sessions' `associated_account` (the registry account name).
+#[derive(Clone)]
+pub struct DatabaseSessionActivity {
+    database: Arc<Database>,
+    org_id: String,
+}
+
+impl DatabaseSessionActivity {
+    /// Activity of organization `org_id`'s sessions in `database`.
+    pub fn new(database: Arc<Database>, org_id: impl Into<String>) -> Self {
+        Self {
+            database,
+            org_id: org_id.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionActivity for DatabaseSessionActivity {
+    async fn last_session_at_ms(&self, account: &AccountRef, now_ms: i64) -> Option<i64> {
+        use sqlx::Row as _;
+        let pool = self.database.pool();
+        let sql = ah_local_db::dialect::portable(
+            pool,
+            "SELECT status, started_at, ended_at FROM sessions \
+             WHERE CAST(org_id AS TEXT) = ? AND associated_account = ? \
+             ORDER BY started_at DESC LIMIT 100",
+        )
+        .await
+        .ok()?;
+        let rows = sqlx::query(&sql)
+            .bind(self.org_id.as_str())
+            .bind(account.account_name.as_str())
+            .fetch_all(pool)
+            .await
+            .map_err(|error| debug!(%error, "account limits: session activity unreadable"))
+            .ok()?;
+        let parse = |text: Option<String>| {
+            text.and_then(|text| chrono::DateTime::parse_from_rfc3339(&text).ok())
+                .map(|at| at.timestamp_millis())
+        };
+        let mut last: Option<i64> = None;
+        for row in rows {
+            let status: String = row.try_get("status").unwrap_or_default();
+            let at = if ah_local_db::LIVE_ACCOUNT_SESSION_STATUSES.contains(&status.as_str()) {
+                Some(now_ms)
+            } else {
+                parse(row.try_get("ended_at").ok().flatten())
+                    .or_else(|| parse(row.try_get("started_at").ok()))
+            };
+            if let Some(at) = at {
+                last = Some(last.map_or(at, |last| last.max(at)));
+            }
+        }
+        last
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+/// What one tick did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TickReport {
+    /// `refresh-enabled` was on.
+    pub enabled: bool,
+    /// The settings could not be read; nothing was done.
+    pub settings_error: Option<String>,
+    /// Accounts considered.
+    pub accounts: usize,
+    /// Collector calls made.
+    pub calls: usize,
+    /// Calls skipped because fresh passive observations covered them (rule 5).
+    pub skipped_fresh: usize,
+    /// Due calls deferred by the per-host cap.
+    pub deferred_by_host_cap: usize,
+}
+
+/// Why a manual refresh made no call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshRefusal {
+    /// The settings could not be read.
+    SettingsInvalid,
+    /// The account source does not know the account (not in the registry).
+    UnknownAccount,
+    /// The account is known but its credential cannot be handed to a
+    /// collector; `reason` is a fixed code ([`CREDENTIAL_SEALED`] and its
+    /// siblings).
+    CredentialUnavailable {
+        /// Why.
+        reason: &'static str,
+    },
+    /// No collector this device may run supports the account: it has no
+    /// refresh source yet (a Claude setup token, a Codex or Gemini account
+    /// until milestone AL12b, an API key).
+    NoCollector,
+    /// The account's access token has expired; the agent refreshes its own
+    /// credential the next time it runs, and no collector ever does.
+    AwaitingAgentRefresh,
+    /// The collector is backing off until `until_ms`.
+    Backoff {
+        /// When the backoff ends, Unix milliseconds.
+        until_ms: i64,
+    },
+    /// The host already had its calls this minute; retry at `retry_at_ms`.
+    HostCap {
+        /// When a call is allowed again, Unix milliseconds.
+        retry_at_ms: i64,
+    },
+    /// The account is signed out or its credential refused, and its
+    /// credential has not changed since.
+    Stopped {
+        /// `signed_out` or `invalid`.
+        outcome: CollectorOutcome,
+    },
+}
+
+/// The result of one manual refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManualRefreshOutcome {
+    /// A collector was called; this is how it went.
+    Called {
+        /// The collector.
+        collector: &'static str,
+        /// Its outcome.
+        outcome: CollectorOutcome,
+        /// Windows recorded.
+        windows: usize,
+    },
+    /// Nothing was called.
+    Refused(RefreshRefusal),
+}
+
+impl RefreshRefusal {
+    /// The refusal's code on the wire (`409 {reason}` and the
+    /// `refresh_finished` outcome of `/api/v1/account-limits/…/refresh`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            RefreshRefusal::SettingsInvalid => "settings_invalid",
+            RefreshRefusal::UnknownAccount => "unknown_account",
+            RefreshRefusal::CredentialUnavailable { .. } => "credential_unavailable",
+            RefreshRefusal::NoCollector => "no_collector",
+            RefreshRefusal::AwaitingAgentRefresh => "awaiting_agent_refresh",
+            RefreshRefusal::Backoff { .. } => "backoff",
+            RefreshRefusal::HostCap { .. } => "host_cap",
+            RefreshRefusal::Stopped { outcome } => outcome.as_str(),
+        }
+    }
+
+    /// When the refusal ends, Unix milliseconds, when it has a known end.
+    pub fn until_ms(&self) -> Option<i64> {
+        match self {
+            RefreshRefusal::Backoff { until_ms } => Some(*until_ms),
+            RefreshRefusal::HostCap { retry_at_ms } => Some(*retry_at_ms),
+            _ => None,
+        }
+    }
+
+    /// A fixed detail code, when the refusal has one.
+    pub fn detail(&self) -> Option<&'static str> {
+        match self {
+            RefreshRefusal::CredentialUnavailable { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// A manual refresh that [`AccountLimitsScheduler::prepare_refresh`] found
+/// possible: [`AccountLimitsScheduler::run_refresh`] makes the call.
+#[derive(Debug, Clone)]
+pub struct PreparedRefresh {
+    account: ScheduledAccount,
+    settings: AccountLimitsSettings,
+    /// Only these collector ids, when the request named some.
+    collectors: Option<Vec<String>>,
+}
+
+impl PreparedRefresh {
+    /// The account to refresh.
+    pub fn account_id(&self) -> &str {
+        &self.account.account.account_id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scheduler
+// ---------------------------------------------------------------------------
+
+/// Everything the scheduler needs, injected by the daemon runtime (or a test).
+pub struct SchedulerDeps {
+    /// The daemon database.
+    pub database: Arc<Database>,
+    /// The organization whose store rows are written.
+    pub org_id: String,
+    /// This device.
+    pub device_id: String,
+    /// The settings, re-read every tick.
+    pub settings: Arc<dyn SettingsSource>,
+    /// The accounts.
+    pub accounts: Arc<dyn AccountSource>,
+    /// Session activity (rule 4).
+    pub sessions: Arc<dyn SessionActivity>,
+    /// The registered collectors, in any order.
+    pub collectors: Vec<Arc<dyn AccountLimitCollector>>,
+    /// The clock.
+    pub clock: Arc<dyn SchedulerClock>,
+    /// The jitter.
+    pub jitter: Arc<dyn JitterSource>,
+}
+
+/// In-memory bookkeeping that is not worth a column.
+#[derive(Default)]
+struct Memory {
+    /// The credential generation seen when a collector stopped on an
+    /// account, by `(account_id, collector)`.
+    stopped_at_generation: HashMap<(String, &'static str), u64>,
+    /// The start times of the calls of the last minute, by host.
+    host_calls: HashMap<String, VecDeque<i64>>,
+}
+
+/// What [`AccountLimitsScheduler::run_collector`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallResult {
+    /// The collector was called.
+    Called(CollectorOutcome, usize, bool),
+    /// Rule 5 skipped it.
+    SkippedFresh,
+    /// The host cap deferred it.
+    Deferred(i64),
+}
+
+/// The refresh scheduler (module docs).
+pub struct AccountLimitsScheduler {
+    deps: SchedulerDeps,
+    memory: Mutex<Memory>,
+    host_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Ticks completed, for observers (tests, diagnostics).
+    completed_ticks: AtomicU64,
+}
+
+/// How a collector stands for an account at a moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Due now.
+    Due,
+    /// Healthy and not yet due: it owns the account and nothing runs.
+    NotDue,
+    /// Backing off until the time given.
+    BackingOff(i64),
+    /// Stopped (signed out or invalid) until the credential changes.
+    Stopped(CollectorOutcome),
+    /// Its last call could not serve the account (an expired credential, or
+    /// unsupported); a more expensive collector may run instead.
+    CannotServe,
+}
+
+impl AccountLimitsScheduler {
+    /// A scheduler over `deps`.
+    pub fn new(deps: SchedulerDeps) -> Self {
+        Self {
+            deps,
+            memory: Mutex::new(Memory::default()),
+            host_locks: Mutex::new(HashMap::new()),
+            completed_ticks: AtomicU64::new(0),
+        }
+    }
+
+    fn store(&self) -> AccountLimitStore<'_> {
+        AccountLimitStore::for_database(&self.deps.database)
+    }
+
+    /// The collectors this device may run under `settings`, cheapest first
+    /// (by rank, then id, so the order is stable).
+    fn allowed_collectors(
+        &self,
+        settings: &AccountLimitsSettings,
+    ) -> Vec<Arc<dyn AccountLimitCollector>> {
+        let mut collectors: Vec<Arc<dyn AccountLimitCollector>> = self
+            .deps
+            .collectors
+            .iter()
+            .filter(|collector| match collector.rank() {
+                CollectorRank::ProviderApi => {
+                    settings.allows(AccountLimitsCollectorKind::ProviderApi)
+                }
+                CollectorRank::BrowserPage => {
+                    settings.allows(AccountLimitsCollectorKind::BrowserPage)
+                }
+                // Passive ranks are never scheduled.
+                CollectorRank::Passive | CollectorRank::AgentOutput => false,
+            })
+            .cloned()
+            .collect();
+        collectors.sort_by_key(|collector| (collector.rank(), collector.id()));
+        collectors
+    }
+
+    /// How many ticks have completed.
+    pub fn completed_ticks(&self) -> u64 {
+        self.completed_ticks.load(Ordering::SeqCst)
+    }
+
+    /// One tick (module docs). Never fails: an unreadable store, registry or
+    /// configuration is logged and the tick does nothing.
+    pub async fn tick(&self) -> TickReport {
+        let report = self.tick_once().await;
+        self.completed_ticks.fetch_add(1, Ordering::SeqCst);
+        report
+    }
+
+    async fn tick_once(&self) -> TickReport {
+        let mut report = TickReport::default();
+        let settings = match self.deps.settings.load() {
+            Ok(settings) => settings,
+            Err(error) => {
+                warn!(%error, "account limits: refresh settings unreadable; no refresh this tick");
+                report.settings_error = Some(error);
+                return report;
+            }
+        };
+        report.enabled = settings.refresh_enabled;
+        if !settings.refresh_enabled {
+            return report;
+        }
+        let accounts = match self.deps.accounts.accounts().await {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "account limits: no accounts this tick");
+                return report;
+            }
+        };
+        report.accounts = accounts.len();
+        let collectors = self.allowed_collectors(&settings);
+        if collectors.is_empty() {
+            return report;
+        }
+
+        // Accounts in batches of `ACCOUNT_CONCURRENCY`; the per-host lock
+        // serializes the calls to one host within a batch.
+        let mut results: Vec<CallResult> = Vec::new();
+        for batch in accounts.chunks(ACCOUNT_CONCURRENCY) {
+            let turns: Vec<_> = batch
+                .iter()
+                .map(|account| self.tick_account(account, &collectors, &settings))
+                .collect();
+            results.extend(futures::future::join_all(turns).await.into_iter().flatten());
+        }
+        for result in results {
+            match result {
+                CallResult::Called(..) => report.calls += 1,
+                CallResult::SkippedFresh => report.skipped_fresh += 1,
+                CallResult::Deferred(_) => report.deferred_by_host_cap += 1,
+            }
+        }
+        if report.calls > 0 || report.deferred_by_host_cap > 0 {
+            debug!(?report, "account limits: refresh tick");
+        }
+        report
+    }
+
+    /// One account's turn in a tick: the cheapest usable collector runs if
+    /// due; a more expensive one only when the cheaper cannot serve.
+    async fn tick_account(
+        &self,
+        account: &ScheduledAccount,
+        collectors: &[Arc<dyn AccountLimitCollector>],
+        settings: &AccountLimitsSettings,
+    ) -> Vec<CallResult> {
+        let mut results = Vec::new();
+        for collector in collectors {
+            if !collector.supports(&account.account) {
+                continue;
+            }
+            let now_ms = self.deps.clock.now_ms();
+            let state = match self.collector_state(account, collector.as_ref()).await {
+                Ok(state) => state,
+                Err(error) => {
+                    warn!(%error, "account limits: collector state unreadable");
+                    return results;
+                }
+            };
+            match self.standing(account, collector.as_ref(), state.as_ref(), now_ms) {
+                Standing::NotDue => return results,
+                Standing::Stopped(_) | Standing::BackingOff(_) | Standing::CannotServe => continue,
+                Standing::Due => {}
+            }
+            let result = self
+                .run_collector(account, collector.as_ref(), state, settings, now_ms, false)
+                .await;
+            results.push(result);
+            match result {
+                CallResult::Called(_, _, can_fall_back) if can_fall_back => continue,
+                _ => return results,
+            }
+        }
+        results
+    }
+
+    async fn collector_state(
+        &self,
+        account: &ScheduledAccount,
+        collector: &dyn AccountLimitCollector,
+    ) -> ah_local_db::Result<Option<CollectorStateRow>> {
+        self.store()
+            .collector_state(
+                &self.deps.org_id,
+                &account.account.account_id,
+                collector.id().as_str(),
+            )
+            .await
+    }
+
+    /// How `collector` stands for `account` at `now_ms`.
+    fn standing(
+        &self,
+        account: &ScheduledAccount,
+        collector: &dyn AccountLimitCollector,
+        state: Option<&CollectorStateRow>,
+        now_ms: i64,
+    ) -> Standing {
+        let Some(state) = state else {
+            return Standing::Due;
+        };
+        if let Some(outcome @ (CollectorOutcome::SignedOut | CollectorOutcome::Invalid)) =
+            state.last_outcome
+        {
+            if !self.credential_changed_since_stop(account, collector, state) {
+                return Standing::Stopped(outcome);
+            }
+            // The credential changed: try again at once.
+            return Standing::Due;
+        }
+        if let Some(until) = state.backoff_until_ms.filter(|until| *until > now_ms) {
+            return Standing::BackingOff(until);
+        }
+        let cannot_serve = matches!(state.last_outcome, Some(CollectorOutcome::Unsupported))
+            || state.last_error_code.as_deref()
+                == Some(CollectError::CredentialExpiredAwaitingAgentRefresh.code());
+        let due = state.next_due_at_ms.is_none_or(|due| due <= now_ms);
+        match (due, cannot_serve) {
+            (true, _) => Standing::Due,
+            (false, true) => Standing::CannotServe,
+            (false, false) => Standing::NotDue,
+        }
+    }
+
+    /// Whether `account`'s credential changed since `collector` stopped on
+    /// it: its fingerprint differs from the one seen then, or, when this
+    /// process did not see the stop (a restart), a credential file was
+    /// modified after the attempt that stopped it.
+    fn credential_changed_since_stop(
+        &self,
+        account: &ScheduledAccount,
+        collector: &dyn AccountLimitCollector,
+        state: &CollectorStateRow,
+    ) -> bool {
+        let key = (account.account.account_id.clone(), collector.id().as_str());
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        match memory.stopped_at_generation.get(&key) {
+            Some(generation) => *generation != account.credential_generation,
+            None => {
+                let changed = match (account.credential_changed_at_ms, state.last_attempt_at_ms) {
+                    (Some(changed_at), Some(attempt_at)) => changed_at > attempt_at,
+                    _ => false,
+                };
+                if !changed {
+                    // Remember the generation so a later change is seen even
+                    // when the file times are older than the attempt.
+                    memory.stopped_at_generation.insert(key, account.credential_generation);
+                }
+                changed
+            }
+        }
+    }
+
+    /// The account's freshness interval from its collector states (spec
+    /// § Staleness: `next_due_at_ms - last_attempt_at_ms`).
+    fn expected_interval_ms(state: Option<&CollectorStateRow>) -> Option<i64> {
+        let state = state?;
+        state
+            .next_due_at_ms?
+            .checked_sub(state.last_attempt_at_ms?)
+            .filter(|interval| *interval > 0)
+    }
+
+    /// Rule 5: whether a fresh rank-1 observation of every window `collector`
+    /// would produce for `account` exists.
+    fn covered_by_passive(
+        windows: &[WindowValues],
+        expected: &[(ah_account_limits::WindowKind, String)],
+        now_ms: i64,
+        expected_interval_ms: Option<i64>,
+    ) -> bool {
+        !expected.is_empty()
+            && expected.iter().all(|(kind, scope)| {
+                windows.iter().any(|window| {
+                    window.window_kind == *kind
+                        && window.scope == *scope
+                        && matches!(
+                            window.source,
+                            LimitSource::ProxyHeader | LimitSource::ProxyBody
+                        )
+                        && matches!(
+                            classify_freshness(window, now_ms, expected_interval_ms),
+                            Freshness::Fresh | Freshness::Held
+                        )
+                })
+            })
+    }
+
+    async fn latest_windows(&self, account_id: &str) -> Vec<WindowValues> {
+        match self.store().latest_windows(&self.deps.org_id, Some(account_id)).await {
+            Ok(rows) => rows.into_iter().map(|row| row.values).collect(),
+            Err(error) => {
+                warn!(%error, "account limits: latest windows unreadable");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The next collection of `account` from its merged latest windows.
+    async fn next_due(
+        &self,
+        account: &ScheduledAccount,
+        settings: &AccountLimitsSettings,
+        now_ms: i64,
+        expected_interval_ms: Option<i64>,
+    ) -> ah_account_limits::NextCollection {
+        let windows = self.latest_windows(&account.account.account_id).await;
+        let last_session = self.deps.sessions.last_session_at_ms(&account.account, now_ms).await;
+        next_collection(
+            &windows,
+            bounds_of(settings),
+            now_ms,
+            last_session,
+            expected_interval_ms,
+            self.deps.jitter.draw(),
+        )
+    }
+
+    fn host_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.host_locks.lock().unwrap_or_else(|poison| poison.into_inner());
+        locks.entry(host.to_string()).or_default().clone()
+    }
+
+    /// Take one of `host`'s calls of this minute, or say when one is free.
+    fn take_host_slot(&self, host: &str, now_ms: i64) -> Result<(), i64> {
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        let calls = memory.host_calls.entry(host.to_string()).or_default();
+        while calls.front().is_some_and(|at| *at <= now_ms - MINUTE_MS) {
+            calls.pop_front();
+        }
+        if calls.len() >= HOST_CALLS_PER_MINUTE {
+            let oldest = calls.front().copied().unwrap_or(now_ms);
+            return Err(oldest + MINUTE_MS);
+        }
+        calls.push_back(now_ms);
+        Ok(())
+    }
+
+    /// When one of `host`'s calls of this minute frees up, when none is free
+    /// at `now_ms`, without taking one ([`Self::take_host_slot`] takes it).
+    fn host_slot_free_at(&self, host: &str, now_ms: i64) -> Option<i64> {
+        let memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        let calls = memory.host_calls.get(host)?;
+        let mut recent = calls.iter().filter(|at| **at > now_ms - MINUTE_MS);
+        let oldest = recent.next().copied()?;
+        (1 + recent.count() >= HOST_CALLS_PER_MINUTE).then_some(oldest + MINUTE_MS)
+    }
+
+    /// Run `collector` for `account` (rule 5 and the host cap first) and
+    /// record the result. `manual` (an operator's refresh) skips rule 5: the
+    /// operator asked for the provider's own reading, and a manual refresh is
+    /// rare, so it costs nothing worth saving.
+    async fn run_collector(
+        &self,
+        account: &ScheduledAccount,
+        collector: &dyn AccountLimitCollector,
+        state: Option<CollectorStateRow>,
+        settings: &AccountLimitsSettings,
+        now_ms: i64,
+        manual: bool,
+    ) -> CallResult {
+        let reference = &account.account;
+        let expected_interval_ms = Self::expected_interval_ms(state.as_ref());
+
+        // Rule 5.
+        let expected = if manual {
+            Vec::new()
+        } else {
+            collector.expected_windows(reference)
+        };
+        if !expected.is_empty() {
+            let windows = self.latest_windows(&reference.account_id).await;
+            if Self::covered_by_passive(&windows, &expected, now_ms, expected_interval_ms) {
+                let next = self.next_due(account, settings, now_ms, expected_interval_ms).await;
+                let mut row = state.unwrap_or_else(|| empty_state(reference, collector));
+                if matches!(
+                    row.last_outcome,
+                    Some(CollectorOutcome::SignedOut | CollectorOutcome::Invalid)
+                ) {
+                    // A stopped collector reaches here only after the
+                    // account's credential changed, and fresh passive
+                    // observations show the account in use again: the stop
+                    // is over. Left in place, the moved `last_attempt_at_ms`
+                    // would post-date the credential change, so the stop
+                    // (and AL6's signed-out verdict) would come back after a
+                    // restart, and every tick would rewrite this row.
+                    row.last_outcome = None;
+                    row.last_error_code = None;
+                    row.consecutive_failures = 0;
+                    self.forget_stop(reference, collector);
+                }
+                row.next_due_at_ms = Some(next.due_at_ms);
+                row.last_attempt_at_ms = Some(now_ms);
+                row.updated_at_ms = now_ms;
+                self.save_state(&row).await;
+                return CallResult::SkippedFresh;
+            }
+        }
+
+        // The per-host cap: one in-flight call, a bounded rate.
+        let host = collector.host(reference);
+        let lock = self.host_lock(&host);
+        let _in_flight = lock.lock().await;
+        let now_ms = self.deps.clock.now_ms();
+        if let Err(retry_at_ms) = self.take_host_slot(&host, now_ms) {
+            return CallResult::Deferred(retry_at_ms);
+        }
+
+        let ctx = CollectContext {
+            device_id: self.deps.device_id.clone(),
+            now_ms,
+        };
+        let result = collector.collect(reference, &ctx).await;
+        let finished_ms = self.deps.clock.now_ms();
+        self.record(
+            account,
+            collector,
+            state,
+            settings,
+            result,
+            now_ms,
+            finished_ms,
+            expected_interval_ms,
+        )
+        .await
+    }
+
+    /// Record one call's `result` and its bookkeeping.
+    #[allow(clippy::too_many_arguments)]
+    async fn record(
+        &self,
+        account: &ScheduledAccount,
+        collector: &dyn AccountLimitCollector,
+        state: Option<CollectorStateRow>,
+        settings: &AccountLimitsSettings,
+        result: Result<CollectedLimits, CollectError>,
+        started_ms: i64,
+        finished_ms: i64,
+        expected_interval_ms: Option<i64>,
+    ) -> CallResult {
+        let reference = &account.account;
+        let mut row = state.unwrap_or_else(|| empty_state(reference, collector));
+        row.last_attempt_at_ms = Some(started_ms);
+        row.updated_at_ms = finished_ms;
+        let failures = |row: &CollectorStateRow| {
+            u32::try_from(row.consecutive_failures.saturating_add(1)).unwrap_or(u32::MAX)
+        };
+        let (outcome, windows, can_fall_back) = match result {
+            Ok(collected) => {
+                let windows = self.record_collected(&collected, finished_ms).await;
+                // The interval from the merged windows, observations of other
+                // devices included.
+                let next = self.next_due(account, settings, started_ms, expected_interval_ms).await;
+                let backoff_until = collected
+                    .retry_after
+                    .map(|after| started_ms.saturating_add(duration_ms(after)));
+                row.next_due_at_ms = Some(next.due_at_ms.max(backoff_until.unwrap_or(i64::MIN)));
+                row.last_success_at_ms = Some(started_ms);
+                row.consecutive_failures = 0;
+                row.backoff_until_ms = backoff_until;
+                row.last_outcome = Some(CollectorOutcome::Ok);
+                row.last_error_code = None;
+                self.forget_stop(reference, collector);
+                (CollectorOutcome::Ok, windows, false)
+            }
+            Err(error) => {
+                row.last_error_code = Some(error.code().to_string());
+                match error {
+                    CollectError::Throttled { retry_after } => {
+                        let failures = failures(&row);
+                        let delay = retry_after
+                            .map(duration_ms)
+                            .unwrap_or_else(|| exponential_backoff_ms(failures));
+                        row.consecutive_failures = i64::from(failures);
+                        self.back_off(&mut row, started_ms, delay);
+                        row.last_outcome = Some(CollectorOutcome::Throttled);
+                        (CollectorOutcome::Throttled, 0, false)
+                    }
+                    CollectError::Transport { .. } => {
+                        let failures = failures(&row);
+                        row.consecutive_failures = i64::from(failures);
+                        self.back_off(&mut row, started_ms, exponential_backoff_ms(failures));
+                        row.last_outcome = Some(CollectorOutcome::Error);
+                        (CollectorOutcome::Error, 0, false)
+                    }
+                    CollectError::Drift { .. } => {
+                        row.consecutive_failures = i64::from(failures(&row));
+                        self.back_off(&mut row, started_ms, DRIFT_BACKOFF_MS);
+                        row.last_outcome = Some(CollectorOutcome::Drift);
+                        (CollectorOutcome::Drift, 0, false)
+                    }
+                    CollectError::SignedOut | CollectError::Invalid => {
+                        let (outcome, signed_in) = if error == CollectError::SignedOut {
+                            (CollectorOutcome::SignedOut, SignedInState::SignedOut)
+                        } else {
+                            (CollectorOutcome::Invalid, SignedInState::Invalid)
+                        };
+                        row.consecutive_failures = i64::from(failures(&row));
+                        row.next_due_at_ms = None;
+                        row.backoff_until_ms = None;
+                        row.last_outcome = Some(outcome);
+                        self.remember_stop(account, collector);
+                        self.record_signed_in(reference, collector, signed_in, finished_ms).await;
+                        info!(
+                            account_id = %reference.account_id,
+                            collector = %collector.id(),
+                            outcome = outcome.as_str(),
+                            "account limits: collector stopped until the credential changes"
+                        );
+                        (outcome, 0, true)
+                    }
+                    // A 403 from a usage endpoint (`NoUsageScope`) says the
+                    // credential may not read it, not that it is invalid: it
+                    // is recorded like `Unsupported` (`last_error_code` keeps
+                    // which), never as a stop or a signed-in verdict, so a
+                    // credential still good for inference keeps its standing.
+                    CollectError::Unsupported | CollectError::NoUsageScope => {
+                        row.next_due_at_ms =
+                            Some(started_ms.saturating_add(duration_ms(settings.max_interval)));
+                        row.backoff_until_ms = None;
+                        row.last_outcome = Some(CollectorOutcome::Unsupported);
+                        (CollectorOutcome::Unsupported, 0, true)
+                    }
+                    CollectError::CredentialExpiredAwaitingAgentRefresh => {
+                        // The agent refreshes its own credential; look again
+                        // after the normal interval. A more expensive
+                        // collector (the browser) may serve meanwhile.
+                        let next = self
+                            .next_due(account, settings, started_ms, expected_interval_ms)
+                            .await;
+                        row.next_due_at_ms = Some(next.due_at_ms);
+                        row.backoff_until_ms = None;
+                        row.last_outcome = Some(CollectorOutcome::Error);
+                        (CollectorOutcome::Error, 0, true)
+                    }
+                }
+            }
+        };
+        self.save_state(&row).await;
+        CallResult::Called(outcome, windows, can_fall_back)
+    }
+
+    fn back_off(&self, row: &mut CollectorStateRow, now_ms: i64, delay_ms: i64) {
+        let until = now_ms.saturating_add(delay_ms.max(0));
+        row.backoff_until_ms = Some(until);
+        row.next_due_at_ms = Some(until);
+    }
+
+    fn remember_stop(&self, account: &ScheduledAccount, collector: &dyn AccountLimitCollector) {
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        memory.stopped_at_generation.insert(
+            (account.account.account_id.clone(), collector.id().as_str()),
+            account.credential_generation,
+        );
+    }
+
+    fn forget_stop(&self, account: &AccountRef, collector: &dyn AccountLimitCollector) {
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        memory
+            .stopped_at_generation
+            .remove(&(account.account_id.clone(), collector.id().as_str()));
+    }
+
+    /// Store the windows and facts of a successful collection; returns how
+    /// many windows were recorded.
+    async fn record_collected(&self, collected: &CollectedLimits, now_ms: i64) -> usize {
+        let store = self.store();
+        let mut recorded = 0;
+        for observation in &collected.windows {
+            match store.record_observation(&self.deps.org_id, observation, None, now_ms).await {
+                Ok(_) => recorded += 1,
+                Err(error) => warn!(%error, "account limits: a collected window was not recorded"),
+            }
+        }
+        if let Some(facts) = &collected.facts {
+            if let Err(error) =
+                store.upsert_credential_facts(&self.deps.org_id, facts, now_ms).await
+            {
+                warn!(%error, "account limits: collected credential facts were not recorded");
+            }
+        }
+        recorded
+    }
+
+    /// Record `signed_in` in this device's credential facts of `account`,
+    /// keeping every other fact of the stored row.
+    async fn record_signed_in(
+        &self,
+        account: &AccountRef,
+        collector: &dyn AccountLimitCollector,
+        signed_in: SignedInState,
+        now_ms: i64,
+    ) {
+        let store = self.store();
+        let stored = store
+            .credential_facts(&self.deps.org_id, Some(&account.account_id))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|facts| facts.device_id == self.deps.device_id);
+        let mut facts = stored.unwrap_or_else(|| CredentialFacts {
+            account_id: account.account_id.clone(),
+            device_id: self.deps.device_id.clone(),
+            signed_in: SignedInState::Unknown,
+            credential_kind: account.credential_kind,
+            access_expires_at_ms: account.access_expires_at_ms,
+            refresh_expires_at_ms: None,
+            issued_token_expires_at_ms: None,
+            session_expires_at_ms: None,
+            plan_tier: None,
+            last_verified_at_ms: None,
+            last_verify_result: None,
+            refresh_urgency: None,
+            factors: Vec::new(),
+            observed_at_ms: now_ms,
+            source: collector.rank().source(),
+            observation_id: ObservationId::generate(now_ms),
+        });
+        facts.signed_in = signed_in;
+        facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
+        facts.source = collector.rank().source();
+        facts.observation_id = ObservationId::generate(facts.observed_at_ms);
+        if let Err(error) = store.upsert_credential_facts(&self.deps.org_id, &facts, now_ms).await {
+            warn!(%error, "account limits: the signed-in state was not recorded");
+        }
+    }
+
+    async fn save_state(&self, row: &CollectorStateRow) {
+        if let Err(error) = self.store().upsert_collector_state(&self.deps.org_id, row).await {
+            warn!(%error, "account limits: collector state not saved");
+        }
+    }
+
+    /// Refresh `account_id` now (milestone AL11's entry point):
+    /// [`Self::prepare_refresh`], then [`Self::run_refresh`].
+    pub async fn refresh_account(&self, account_id: &str) -> ManualRefreshOutcome {
+        match self.prepare_refresh(account_id, None).await {
+            Ok(prepared) => self.run_refresh(prepared).await,
+            Err(refusal) => ManualRefreshOutcome::Refused(refusal),
+        }
+    }
+
+    /// Every account id the account source knows (the registry's accounts,
+    /// including those no collector can be handed), for a refresh of all
+    /// accounts.
+    pub async fn account_ids(&self) -> anyhow::Result<Vec<String>> {
+        self.deps.accounts.account_ids().await
+    }
+
+    /// The collectors that could refresh `account` now, cheapest first, or
+    /// why none can.
+    async fn refresh_collectors(
+        &self,
+        account: &ScheduledAccount,
+        settings: &AccountLimitsSettings,
+        only: Option<&[String]>,
+    ) -> Result<Vec<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)>, RefreshRefusal>
+    {
+        let collectors: Vec<_> = self
+            .allowed_collectors(settings)
+            .into_iter()
+            .filter(|collector| collector.supports(&account.account))
+            .filter(|collector| {
+                only.is_none_or(|only| only.iter().any(|id| id == collector.id().as_str()))
+            })
+            .collect();
+        if collectors.is_empty() {
+            return Err(RefreshRefusal::NoCollector);
+        }
+        let mut usable = Vec::new();
+        let mut refusal = RefreshRefusal::NoCollector;
+        for collector in collectors {
+            let now_ms = self.deps.clock.now_ms();
+            let Ok(state) = self.collector_state(account, collector.as_ref()).await else {
+                continue;
+            };
+            match self.standing(account, collector.as_ref(), state.as_ref(), now_ms) {
+                Standing::Stopped(outcome) => refusal = RefreshRefusal::Stopped { outcome },
+                Standing::BackingOff(until_ms) => refusal = RefreshRefusal::Backoff { until_ms },
+                Standing::Due | Standing::NotDue | Standing::CannotServe => {
+                    // The per-host cap, looked at without taking a slot, so
+                    // that a POST storm is refused with `409 host_cap` before
+                    // anything runs; `run_collector` still takes the slot.
+                    match self.host_slot_free_at(&collector.host(&account.account), now_ms) {
+                        Some(retry_at_ms) => refusal = RefreshRefusal::HostCap { retry_at_ms },
+                        None => usable.push((collector, state)),
+                    }
+                }
+            }
+        }
+        if usable.is_empty() {
+            return Err(refusal);
+        }
+        Ok(usable)
+    }
+
+    /// Decide, without calling anything, whether `account_id` can be
+    /// refreshed now: whether or not `refresh-enabled` is on and whatever the
+    /// due time, but not during `backoff_until`, a signed-out stop, while the
+    /// per-host cap of this minute is spent, or for an account no collector
+    /// supports. `collectors`, when given, restricts the
+    /// refresh to those collector ids. The REST handler answers `409` on a
+    /// refusal and `202` otherwise, before any provider call.
+    pub async fn prepare_refresh(
+        &self,
+        account_id: &str,
+        collectors: Option<Vec<String>>,
+    ) -> Result<PreparedRefresh, RefreshRefusal> {
+        let settings = self.deps.settings.load().map_err(|_| RefreshRefusal::SettingsInvalid)?;
+        let accounts = self
+            .deps
+            .accounts
+            .accounts()
+            .await
+            .map_err(|_| RefreshRefusal::UnknownAccount)?;
+        let Some(account) = accounts
+            .into_iter()
+            .find(|candidate| candidate.account.account_id == account_id)
+        else {
+            return Err(
+                match self.deps.accounts.unavailable_reason(account_id).await {
+                    Some(reason) => RefreshRefusal::CredentialUnavailable { reason },
+                    None => RefreshRefusal::UnknownAccount,
+                },
+            );
+        };
+        self.refresh_collectors(&account, &settings, collectors.as_deref()).await?;
+        Ok(PreparedRefresh {
+            account,
+            settings,
+            collectors,
+        })
+    }
+
+    /// Make the call [`Self::prepare_refresh`] found possible: the cheapest
+    /// usable collector, then a costlier one only when the cheaper could not
+    /// serve. The standing is checked again, and the per-host cap applies, so
+    /// a refresh that waited behind another call can still be refused.
+    pub async fn run_refresh(&self, prepared: PreparedRefresh) -> ManualRefreshOutcome {
+        let PreparedRefresh {
+            account,
+            settings,
+            collectors,
+        } = prepared;
+        let usable = match self.refresh_collectors(&account, &settings, collectors.as_deref()).await
+        {
+            Ok(usable) => usable,
+            Err(refusal) => return ManualRefreshOutcome::Refused(refusal),
+        };
+        let mut refusal = RefreshRefusal::NoCollector;
+        for (collector, state) in usable {
+            let now_ms = self.deps.clock.now_ms();
+            match self
+                .run_collector(&account, collector.as_ref(), state, &settings, now_ms, true)
+                .await
+            {
+                // A manual refresh never applies rule 5 (`run_collector`).
+                CallResult::SkippedFresh => {}
+                CallResult::Deferred(retry_at_ms) => {
+                    refusal = RefreshRefusal::HostCap { retry_at_ms };
+                }
+                CallResult::Called(outcome, windows, can_fall_back) => {
+                    if !can_fall_back {
+                        return ManualRefreshOutcome::Called {
+                            collector: collector.id().as_str(),
+                            outcome,
+                            windows,
+                        };
+                    }
+                    refusal = match outcome {
+                        CollectorOutcome::SignedOut | CollectorOutcome::Invalid => {
+                            RefreshRefusal::Stopped { outcome }
+                        }
+                        // `record` reports an expired access credential as
+                        // an `error` the next collector may cover.
+                        CollectorOutcome::Error => RefreshRefusal::AwaitingAgentRefresh,
+                        _ => RefreshRefusal::NoCollector,
+                    };
+                }
+            }
+        }
+        ManualRefreshOutcome::Refused(refusal)
+    }
+}
+
+fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> CollectorStateRow {
+    CollectorStateRow {
+        account_id: account.account_id.clone(),
+        collector: collector.id().as_str().to_string(),
+        next_due_at_ms: None,
+        last_attempt_at_ms: None,
+        last_success_at_ms: None,
+        consecutive_failures: 0,
+        backoff_until_ms: None,
+        last_outcome: None,
+        last_error_code: None,
+        updated_at_ms: 0,
+    }
+}
+
+fn duration_ms(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The interval bounds of `settings`.
+pub fn bounds_of(settings: &AccountLimitsSettings) -> IntervalBounds {
+    IntervalBounds {
+        base_ms: duration_ms(settings.base_interval),
+        min_ms: duration_ms(settings.min_interval),
+        max_ms: duration_ms(settings.max_interval),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+/// The running scheduler task. [`AccountLimitsSchedulerHandle::shutdown`]
+/// stops it; dropping the handle aborts it.
+pub struct AccountLimitsSchedulerHandle {
+    cancel: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<u64>>,
+    scheduler: Arc<AccountLimitsScheduler>,
+}
+
+impl AccountLimitsSchedulerHandle {
+    /// The scheduler, for manual refresh (milestone AL11).
+    pub fn scheduler(&self) -> &Arc<AccountLimitsScheduler> {
+        &self.scheduler
+    }
+
+    /// Stop the task, abandoning a tick in progress, and return how many
+    /// ticks completed.
+    pub async fn shutdown(mut self) -> u64 {
+        let _ = self.cancel.send(true);
+        match self.task.take() {
+            Some(task) => task.await.unwrap_or(0),
+            None => 0,
+        }
+    }
+}
+
+impl Drop for AccountLimitsSchedulerHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Run `scheduler` on the current runtime: a tick at once, then one every
+/// `period` (the interval driver of `ah_server::vault_sync::spawn_periodic_sync`),
+/// until the handle is shut down or dropped. A tick that is still running
+/// when the next is due delays it; ticks never overlap. A tick that panics is
+/// logged and the next one runs; shutting down abandons a tick in progress.
+pub fn spawn_account_limits_scheduler(
+    scheduler: Arc<AccountLimitsScheduler>,
+    period: Duration,
+) -> AccountLimitsSchedulerHandle {
+    let (cancel, mut cancelled) = watch::channel(false);
+    let running = scheduler.clone();
+    let task = tokio::spawn(async move {
+        info!(
+            period_secs = period.as_secs_f64(),
+            "account limits: refresh scheduler started"
+        );
+        let mut interval = tokio::time::interval(period.max(Duration::from_millis(10)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks = 0_u64;
+        loop {
+            tokio::select! {
+                () = wait_for_cancel(&mut cancelled) => break,
+                _ = interval.tick() => {}
+            }
+            // Shutdown does not wait for a tick in progress: a tick can wait
+            // on several serialized provider calls (each up to its timeout),
+            // and a daemon exit or hot upgrade must not. A call cut short
+            // leaves its collector's state as it was, so it is simply due
+            // again on the next start.
+            let tick = std::panic::AssertUnwindSafe(running.tick());
+            tokio::select! {
+                () = wait_for_cancel(&mut cancelled) => break,
+                outcome = futures::FutureExt::catch_unwind(tick) => {
+                    ticks += 1;
+                    if outcome.is_err() {
+                        // A defect in one tick must not end unattended
+                        // refresh for the daemon's lifetime; the next tick
+                        // starts afresh from the stored state.
+                        warn!("account limits: a refresh tick panicked; continuing");
+                    }
+                }
+            }
+        }
+        info!(ticks, "account limits: refresh scheduler stopped");
+        ticks
+    });
+    AccountLimitsSchedulerHandle {
+        cancel,
+        task: Some(task),
+        scheduler,
+    }
+}
+
+/// Resolves once the handle asks the task to stop, or is gone.
+async fn wait_for_cancel(cancelled: &mut watch::Receiver<bool>) {
+    // `wait_for` returns at once when the value is already `true`, and an
+    // error when the sender (the handle) was dropped: both mean stop.
+    let _ = cancelled.wait_for(|stop| *stop).await;
+}
+
+#[cfg(test)]
+mod tests {
+    //! The adaptive interval through the real scheduler, store and SQLite
+    //! database, with an injected clock and jitter.
+    //!
+    //! # Mocks
+    //!
+    //! `ReadingCollector` stands in for a provider usage API: tests must not
+    //! call a real provider (no real accounts in CI, external determinism),
+    //! and it lets a test choose each account's used share. The account
+    //! source is a fixed list of invented accounts. Everything else (the
+    //! scheduler, the store, the database, the session activity query) is
+    //! the production code.
+
+    use super::*;
+    use ah_account_limits::{
+        AccountHeaders, LimitProvider, ResetBasis, WindowKind, WindowObservation, WindowStatus,
+        freshness_budget_ms, model::CredentialKindFact,
+    };
+    use ah_config_types::account_limits::AccountLimitsSettings;
+
+    const NOW: i64 = 1_800_000_000_000;
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+
+    /// Answers each account with one 5-hour window at the share and reset
+    /// the test chose.
+    struct ReadingCollector {
+        readings: HashMap<String, (f64, Option<i64>)>,
+    }
+
+    #[async_trait]
+    impl AccountLimitCollector for ReadingCollector {
+        fn id(&self) -> ah_account_limits::CollectorId {
+            ah_account_limits::CollectorId("fixture.reading")
+        }
+        fn rank(&self) -> CollectorRank {
+            CollectorRank::ProviderApi
+        }
+        fn supports(&self, _account: &AccountRef) -> bool {
+            true
+        }
+        fn host(&self, account: &AccountRef) -> String {
+            // One host per account, so the per-host cap stays out of the way.
+            format!("{}.example.com", account.account_name)
+        }
+        async fn collect(
+            &self,
+            account: &AccountRef,
+            ctx: &CollectContext,
+        ) -> Result<CollectedLimits, CollectError> {
+            let (used, reset) = self.readings[&account.account_id];
+            let values = WindowValues {
+                account_id: account.account_id.clone(),
+                agent: "claude".into(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(used),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: reset,
+                window_seconds: Some(18_000),
+                observed_at_ms: ctx.now_ms,
+                source: LimitSource::ProviderApi,
+                source_detail: Some("/fixture/usage".into()),
+                device_id: ctx.device_id.clone(),
+                observation_id: ObservationId::generate(ctx.now_ms),
+            };
+            Ok(CollectedLimits {
+                windows: vec![WindowObservation {
+                    values,
+                    observed_at_raw_ms: ctx.now_ms,
+                    reset_basis: ResetBasis::Absolute,
+                }],
+                facts: None,
+                retry_after: None,
+            })
+        }
+    }
+
+    struct FixedAccounts(Vec<ScheduledAccount>);
+
+    #[async_trait]
+    impl AccountSource for FixedAccounts {
+        async fn accounts(&self) -> anyhow::Result<Vec<ScheduledAccount>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn account(name: &str) -> ScheduledAccount {
+        ScheduledAccount {
+            account: AccountRef {
+                account_id: format!("claude:{name}"),
+                agent: ah_domain_types::AgentSoftware::Claude,
+                account_name: name.to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                credential_kind: Some(CredentialKindFact::RotatingToken),
+                headers: AccountHeaders::default(),
+                access_expires_at_ms: None,
+                oauth_scopes: None,
+            },
+            credential_generation: 1,
+            credential_changed_at_ms: None,
+        }
+    }
+
+    async fn scheduler(
+        readings: &[(&str, f64, Option<i64>)],
+        jitter: Arc<dyn JitterSource>,
+    ) -> (AccountLimitsScheduler, Arc<Database>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &Default::default())
+                .await
+                .expect("open the database"),
+        );
+        // A live session on every account but `idle`, so rule 4 applies to
+        // that one only.
+        for (name, _, _) in readings.iter().filter(|(name, _, _)| *name != "idle") {
+            sqlx::query(
+                "INSERT INTO sessions (id, status, started_at, associated_account) \
+                 VALUES (?, 'running', ?, ?)",
+            )
+            .bind(format!("session-{name}"))
+            .bind("2027-01-15T08:00:00Z")
+            .bind(*name)
+            .execute(database.pool())
+            .await
+            .expect("insert a live session");
+        }
+        let settings = AccountLimitsSettings {
+            refresh_enabled: true,
+            ..AccountLimitsSettings::default()
+        };
+        let scheduler = AccountLimitsScheduler::new(SchedulerDeps {
+            database: database.clone(),
+            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            device_id: "dev-al10-unit".into(),
+            settings: Arc::new(move || Ok(settings.clone())),
+            accounts: Arc::new(FixedAccounts(
+                readings.iter().map(|(name, _, _)| account(name)).collect(),
+            )),
+            sessions: Arc::new(DatabaseSessionActivity::new(
+                database.clone(),
+                ah_local_db::DEFAULT_TENANT_ID,
+            )),
+            collectors: vec![Arc::new(ReadingCollector {
+                readings: readings
+                    .iter()
+                    .map(|(name, used, reset)| (format!("claude:{name}"), (*used, *reset)))
+                    .collect(),
+            })],
+            clock: Arc::new(ManualClock::new(NOW)),
+            jitter,
+        });
+        (scheduler, database, dir)
+    }
+
+    async fn interval_of(database: &Database, name: &str) -> (i64, i64) {
+        let row = AccountLimitStore::new(database.pool())
+            .collector_state(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &format!("claude:{name}"),
+                "fixture.reading",
+            )
+            .await
+            .expect("read the state")
+            .expect("a state row");
+        let attempt = row.last_attempt_at_ms.expect("an attempt");
+        (row.next_due_at_ms.expect("a due time") - attempt, attempt)
+    }
+
+    /// Accounts at 50 %, 80 % and 92 % get 30, 10 and 5 minutes (exactly
+    /// with no jitter, within ±20 % with it); a window resetting inside the
+    /// interval schedules reset + 30 s; an idle account below 50 % gets
+    /// 2 hours, and its freshness budget becomes 4 hours.
+    #[tokio::test]
+    async fn test_scheduler_shortens_interval_near_limit_and_targets_reset() {
+        let far = Some(NOW + 3 * 24 * HOUR);
+        let reset = NOW + 20 * MINUTE;
+        let readings = [
+            ("half", 50.0, far),
+            ("eighty", 80.0, far),
+            ("ninety-two", 92.0, far),
+            ("resetting", 50.0, Some(reset)),
+            ("idle", 20.0, far),
+        ];
+
+        let (exact, database, _dir) = scheduler(&readings, Arc::new(FixedJitter(0.0))).await;
+        let report = exact.tick().await;
+        assert_eq!(report.calls, readings.len(), "{report:?}");
+        assert_eq!(interval_of(&database, "half").await.0, 30 * MINUTE);
+        assert_eq!(interval_of(&database, "eighty").await.0, 10 * MINUTE);
+        assert_eq!(interval_of(&database, "ninety-two").await.0, 5 * MINUTE);
+        let (resetting, attempt) = interval_of(&database, "resetting").await;
+        assert_eq!(attempt + resetting, reset + 30_000, "reset + 30 s");
+        let (idle, _) = interval_of(&database, "idle").await;
+        assert_eq!(idle, 2 * HOUR);
+        assert_eq!(freshness_budget_ms(Some(idle)), 4 * HOUR);
+        // A second tick at the same instant makes no call: nothing is due.
+        assert_eq!(exact.tick().await.calls, 0);
+
+        for draw in [-1.0, -0.37, 0.5, 1.0] {
+            let (jittered, database, _dir) =
+                scheduler(&readings[..3], Arc::new(FixedJitter(draw))).await;
+            jittered.tick().await;
+            for (name, base) in [("half", 30), ("eighty", 10), ("ninety-two", 5)] {
+                let (interval, _) = interval_of(&database, name).await;
+                let base = base * MINUTE;
+                let expected = (base as f64 * (1.0 + 0.2 * draw)).round() as i64;
+                assert_eq!(interval, expected, "{name} at draw {draw}");
+                assert!(interval >= base * 8 / 10 && interval <= base * 12 / 10);
+            }
+        }
+        let (random, database, _dir) = scheduler(&readings[..3], Arc::new(RandomJitter)).await;
+        random.tick().await;
+        for (name, base) in [("half", 30), ("eighty", 10), ("ninety-two", 5)] {
+            let (interval, _) = interval_of(&database, name).await;
+            let base = base * MINUTE;
+            assert!(
+                interval >= base * 8 / 10 && interval <= base * 12 / 10,
+                "{name}: {interval}"
+            );
+        }
+    }
+}

@@ -27,7 +27,10 @@
 //!
 //! - [`crate::server::Server`] mounts this route alongside the F.4
 //!   sessions surface.
-//! - [`ah_scheduled_tasks_runtime::RestFireDispatcher::dispatch_delegated_inbound`]
+//! - The scheduled-task runner's in-process dispatcher
+//!   ([`crate::scheduled_launch::AdmittingFireDispatcher`]) calls
+//!   [`synthesize_inbound_for`] directly when the scheduler fires; an
+//!   out-of-process runner's `ah_scheduled_tasks_runtime::RestFireDispatcher`
 //!   POSTs here when the scheduler fires.
 
 use std::sync::Arc;
@@ -154,21 +157,98 @@ pub enum SynthesizeInboundResponse {
 ///
 /// Accepts a synthetic inbound + scope_key and runs it through the
 /// F.7 engagement gateway (and F.13 quota gate when wired).  On
-/// accept, either creates or wakes the matching session.
+/// accept, either creates or wakes the matching session. The body is
+/// [`synthesize_inbound_for`], which the scheduled-task runner's
+/// in-process dispatcher calls directly.
 pub async fn synthesize_inbound(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
     Json(payload): Json<SynthesizeInboundRequest>,
 ) -> impl IntoResponse {
+    match synthesize_inbound_for(&state, &tenant_ctx, &agent_id, &payload).await {
+        Ok(Synthesized { response, created }) => {
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(serde_json::to_value(response).unwrap())).into_response()
+        }
+        Err(SynthesizeInboundError::AgentNotFound) => not_found_for("delegated_agent", &agent_id),
+        Err(SynthesizeInboundError::Store(error)) => db_error(error),
+        Err(SynthesizeInboundError::RuntimeUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "session_runtime_unavailable",
+                "detail": "delegated-agent session runtime is not configured on this host",
+            })),
+        )
+            .into_response(),
+        Err(SynthesizeInboundError::Session(detail)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "session_error",
+                "detail": detail,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// A synthesized inbound's answer: the response body, and whether a
+/// session was created (an accepted inbound that provisioned a fresh
+/// session; `false` for a reused one and for a rejection).
+#[derive(Debug, Clone)]
+pub struct Synthesized {
+    /// The response body.
+    pub response: SynthesizeInboundResponse,
+    /// Whether this inbound created its session.
+    pub created: bool,
+}
+
+/// Why a synthetic inbound could not be handled at all. An engagement
+/// rejection is not one of these: it is an answer
+/// ([`SynthesizeInboundResponse::Rejected`]).
+#[derive(Debug, thiserror::Error)]
+pub enum SynthesizeInboundError {
+    /// The agent does not exist in the tenant.
+    #[error("delegated agent not found")]
+    AgentNotFound,
+    /// The delegated-agent store failed.
+    #[error("delegated-agent store error: {0}")]
+    Store(ah_local_db::Error),
+    /// This host constructs no delegated-agent session runtime.
+    #[error("delegated-agent session runtime is not configured on this host")]
+    RuntimeUnavailable,
+    /// The session could not be resolved or created.
+    #[error("session resolve/create failed: {0}")]
+    Session(String),
+}
+
+/// The body of `POST /api/v1/delegated-agents/{agent_id}/inbound`: run
+/// the synthetic inbound through the engagement gateway and, when it is
+/// accepted, resolve or create the agent's session for `scope_key`.
+///
+/// The scheduled-task runner's in-process dispatcher
+/// (`crate::scheduled_launch::AdmittingFireDispatcher`) calls this
+/// directly for a `delegated_agent_inbound` target, so a scheduled
+/// wake-up reaches the same gateway and session path as the route,
+/// without a loopback request.
+pub async fn synthesize_inbound_for(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    agent_id: &str,
+    payload: &SynthesizeInboundRequest,
+) -> Result<Synthesized, SynthesizeInboundError> {
     // Verify the agent belongs to the requesting tenant.  Use the
     // returned `DelegatedAgent` snapshot for the engagement filter
     // (avoids a second round-trip through the store).
-    let agent = match store(&state).get_agent(&agent_id, tenant_ctx.org_id().as_str()).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return not_found_for("delegated_agent", &agent_id),
-        Err(e) => return db_error(e),
-    };
+    let agent = store(state)
+        .get_agent(agent_id, tenant_ctx.org_id().as_str())
+        .await
+        .map_err(SynthesizeInboundError::Store)?
+        .ok_or(SynthesizeInboundError::AgentNotFound)?;
 
     // Pull the well-known fields out of the synthetic payload so the
     // engagement filter can do its work.  Missing fields fall through
@@ -216,34 +296,26 @@ pub async fn synthesize_inbound(
                 reason = %reason.tag(),
                 "scheduled-task inbound rejected by engagement gateway",
             );
-            let body = SynthesizeInboundResponse::Rejected {
-                reason: reason.tag().to_string(),
-                detail: Some(engagement_reject_detail(&reason)),
-            };
-            return (StatusCode::OK, Json(serde_json::to_value(body).unwrap())).into_response();
+            return Ok(Synthesized {
+                response: SynthesizeInboundResponse::Rejected {
+                    reason: reason.tag().to_string(),
+                    detail: Some(engagement_reject_detail(&reason)),
+                },
+                created: false,
+            });
         }
         EngagementDecision::Accept => {}
     }
 
     // Engagement accepted -- hand the inbound to the session manager
     // to resolve or create the session row.
-    let runtime = match &state.delegated_agent_session_runtime {
-        Some(rt) => rt.clone(),
-        None => {
-            tracing::warn!(
-                target: "ah_rest_server::delegated_agent_inbound",
-                delegated_agent_id = %agent.id,
-                "delegated-agent session runtime unavailable; cannot synthesize inbound",
-            );
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": "session_runtime_unavailable",
-                    "detail": "delegated-agent session runtime is not configured on this host",
-                })),
-            )
-                .into_response();
-        }
+    let Some(runtime) = state.delegated_agent_session_runtime.clone() else {
+        tracing::warn!(
+            target: "ah_rest_server::delegated_agent_inbound",
+            delegated_agent_id = %agent.id,
+            "delegated-agent session runtime unavailable; cannot synthesize inbound",
+        );
+        return Err(SynthesizeInboundError::RuntimeUnavailable);
     };
     let lookup = SessionLookupKey {
         delegated_agent_id: &agent.id,
@@ -253,36 +325,23 @@ pub async fn synthesize_inbound(
         // directly so the manager doesn't need to recompute it.
         provision_inputs: None,
     };
-    let outcome = match runtime.get_or_create_session(&agent, lookup).await {
-        Ok(handle) => handle,
-        Err(err) => {
-            tracing::warn!(
-                target: "ah_rest_server::delegated_agent_inbound",
-                error = %err,
-                delegated_agent_id = %agent.id,
-                "session resolve/create failed for scheduled inbound",
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "error": "session_error",
-                    "detail": err.to_string(),
-                })),
-            )
-                .into_response();
-        }
-    };
+    let outcome = runtime.get_or_create_session(&agent, lookup).await.map_err(|err| {
+        tracing::warn!(
+            target: "ah_rest_server::delegated_agent_inbound",
+            error = %err,
+            delegated_agent_id = %agent.id,
+            "session resolve/create failed for scheduled inbound",
+        );
+        SynthesizeInboundError::Session(err.to_string())
+    })?;
 
-    let body = SynthesizeInboundResponse::Accepted {
-        session_id: outcome.session.id.clone(),
+    Ok(Synthesized {
+        response: SynthesizeInboundResponse::Accepted {
+            session_id: outcome.session.id.clone(),
+            created: outcome.created,
+        },
         created: outcome.created,
-    };
-    let status = if outcome.created {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    (status, Json(serde_json::to_value(body).unwrap())).into_response()
+    })
 }
 
 /// Render a structured detail blob for an engagement-reject reason.

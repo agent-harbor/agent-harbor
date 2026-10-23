@@ -210,8 +210,15 @@ function copyDirectoryIfExists(sourceDir: string, destDir: string): number {
  * The Manager in program mode is handed a full copy of ah-lib because it may
  * modify workflows (as the high-level interface to Agent Harbor) or adapt
  * agent roles, reviewers, skills, or loop templates for this campaign.
+ * `extensions` holds the built-in Extensions (`ah-lib://extensions/<name>`,
+ * resolved by `crates/ah-extensions/src/builtin.rs`); it was `extras` before
+ * the Extensions rename.
+ *
+ * {@link checkOutAhLibAssets} skips a source directory that does not exist (a
+ * packaged ah-lib may omit some), so a stale name here fails nowhere at run
+ * time; the authoring tests assert every entry exists in the shipped tree.
  */
-const ASSET_DIRECTORIES = [
+export const ASSET_DIRECTORIES = [
   'workflows',
   'review-agents',
   'agents',
@@ -220,7 +227,7 @@ const ASSET_DIRECTORIES = [
   'specs',
   'guides',
   'templates',
-  'extras',
+  'extensions',
 ] as const;
 
 const ROOT_ASSETS = [

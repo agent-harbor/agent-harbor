@@ -1,0 +1,109 @@
+#+TITLE: Grok and Gemini backfill list only the newest chunk of conversations, so older conversations are never copied
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress -- fixed by HBR6; the workstation import of the recovered Grok conversations remains (milestones/2026-10-18-History-Backfill-Robustness.milestones.org, HBR6 "Grok re-sweep of P1")
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ 219545cc63 (code reading; not yet reproduced on a live account)
+  :area: electron-app/src/main/automation-rpc.ts (=handleBackfillThreads=, =maxThreads=), electron-app/src/main/browser-automation/chat-history/backfill.ts (=listGrokConversations=, =backfillThroughPage=), electron-app/src/main/browser-automation/adapters/gemini/index.ts (=listThreads=), electron-app/src/main/browser-automation/adapters/gemini/history-rpc.ts (=listGeminiConversationsWithStatus=), crates/ah-cli/src/chat_history_cmd.rs (chunk loop)
+  :END:
+
+* Observed
+
+  From the code, not from a run. =ah chat-history backfill= requests a sweep in
+  chunks of at most 50 (=BACKFILL_CHUNK_SIZE=, =next_chunk_size=) and passes the
+  chunk size as the request's =limit=. The host turns it into
+  =ctx.maxThreads= (=automation-rpc.ts=, =handleBackfillThreads=:
+  =req.limit > 0 ? req.limit : 2000=), and two listings stop at that number
+  before the skip set is applied:
+
+  - Grok: =listGrokConversations(queue, ctx.maxThreads)= pages while
+    =discovered.length < maxItems=, so with =maxItems= 50 it reads one page of
+    100 and stops.
+  - Gemini: =backfillThroughPage= calls =adapter.listThreads(frame, { limit:
+    ctx.maxThreads })=. =listThreads= stops scrolling the sidebar at the limit,
+    calls =listGeminiConversationsWithStatus(frame, targetLimit)=, which pages
+    =MaZiqc= only while it holds fewer than the limit (so one page of 100
+    rows) and returns the first 50 of them; the merged list is then sliced to
+    the limit.
+
+  Only then are already-captured ids skipped (=targets = discovered.filter(t =>
+  !ctx.skip.has(t.id))=). Once the newest 100 (Grok) or 50 (Gemini)
+  conversations are captured, every chunk lists the same newest ones, reads
+  nothing, and the CLI ends the sweep (=resp.threads.is_empty()=). Older
+  conversations are never listed, and the sweep is reported =ok=.
+
+  ChatGPT and Claude are not affected: their listings do not take =maxThreads=.
+  The HBR5 run's Grok and Gemini accounts all held fewer conversations than the
+  cut (at most 60 and 33), so the run neither shows nor rules out the defect.
+  (Corrected 2026-10-22: 60 was the cut itself, because Grok pages hold at
+  most 60; see "Live evidence" below.)
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= §6.4: "The CLI requests a sweep in
+  chunks of 50 conversations, storing each chunk before requesting the next (and
+  skipping what earlier chunks returned)", and §6.5: =ok= means "every listed
+  conversation that was not skipped was read". A chunk limit bounds how many
+  conversations a chunk *reads*, not how many the account lists; a sweep must
+  reach conversations older than the first chunk.
+  =specs/Chat-History-Sync-State.md= (HBR6) §5.6 and §5.7 list without regard to
+  the read limit.
+
+* Evidence
+
+  Code reading at 219545cc63: the symbols cited under "Observed".
+
+  Live evidence (2026-10-22). The read-only HBR6 live check
+  (specs/Chat-History-Sync-State.md §5.6 "Live checks") confirms the defect
+  on a real account and corrects one number above. Grok answers at most 60
+  conversations a page even when =pageSize=100= is asked for, so the cut is
+  one page of 60, not 100. Managed profile P1 lists 399 Grok conversations
+  (7 pages), and HBR5 captured 60 of them ("ok 60/60" in the HBR5 outcome
+  matrix): the HBR5 bundles (=hbr5-history-2026-10-21.ahh= and
+  =hbr5-history-2026-10-21-p1-complete.ahh=) lack about 339 of P1's Grok
+  conversations, and so does the workstation store they were imported into.
+  The other Grok accounts of the HBR5 run (5 conversations each) were below
+  the cut. Recovering the missing ones needs a Grok re-sweep of P1 with the
+  HBR6 code, then a new export and import.
+
+  Follow-up done (2026-10-22): P1's Grok account was re-swept with the HBR6
+  code on nixos-ci-bare-001: 399 listed (a complete listing of 7 pages), 399
+  captured, 0 failed or unreadable. A new bundle of every provider (1846
+  sessions) was exported for the workstation
+  (milestones/2026-10-18-History-Backfill-Robustness.milestones.org, HBR6
+  "Grok re-sweep of P1"). Importing it on the workstation is the operator's
+  next step.
+
+* Suggested direction
+
+  - Apply =maxThreads= to the read targets only (after the skip set), never to
+    the Grok and Gemini listings; keep their page caps (25 pages, 50 =MaZiqc=
+    pages) as runaway guards.
+  - Regression test: a local Grok server and a Gemini =MaZiqc= fixture with more
+    than 100 conversations, the first 100 already in the skip set; the sweep
+    must read the older ones.
+  - HBR6 replaces the chunked listing altogether; until it lands, this is a
+    one-line fix per provider.
+
+* Related
+
+  - specs/Encrypted-Chat-History-Database.md §6.4, §6.5 (chunked sweep, =ok=)
+  - specs/Chat-History-Sync-State.md §5.6, §5.7 (HBR6 listing)
+  - milestones/2026-10-18-History-Backfill-Robustness.milestones.org: HBR5
+    "Grok listing cut", HBR6 "Grok re-sweep of P1"
+
+* Resolution
+
+  Resolved by HBR6 (specs/Chat-History-Sync-State.md §5.6, §5.7). The CLI no
+  longer requests chunks: it lists through =listConversationEnvelopes=, one
+  page per request, and the host lists without regard to how many
+  conversations will be read (Grok pages by =nextPageToken= up to its 25-page
+  cap; Gemini answers the whole merged sidebar and =MaZiqc= listing). Reads
+  are chosen from the store afterwards, so the read limit never shortens the
+  listing. Regression test: =grok and gemini listings are not cut at the
+  read limit= (150 Grok and 80 Gemini conversations with a read limit of 50,
+  all listed) in
+  electron-app/src/main/browser-automation/adapters/__tests__/chat-history-sync-listing.test.ts;
+  it fails when the Gemini cut is restored.
+

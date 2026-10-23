@@ -44,17 +44,23 @@
 //! ```
 
 mod artifacts;
+mod behaviour;
 mod bundle;
 mod ladder;
 mod redaction;
 
 pub use artifacts::ArtifactStore;
+pub use behaviour::{BehaviourConclusion, BehaviourEvent, BehaviourPattern};
 pub use bundle::{
     DiagnosticLevel, HangEvidenceBundle, LevelRecord, OutputSample, ProgressEvidence,
     StackEvidence, ThreadStackSummary,
 };
-pub use ladder::{EscalationStep, LadderEvent, StallConclusion, StallDelivery, StallSubject};
+pub use ladder::{
+    EscalationStep, LadderEvent, StallConclusion, StallDelivery, StallReminder, StallSubject,
+};
 pub use redaction::{
-    SENSITIVE_PATH_REDACTED, looks_like_secret_path, redact_args, redact_evidence_bundle,
-    redact_evidence_bundle_copy, redact_string,
+    CustomRedactionPattern, PRIVATE_IP_REDACTED, RedactionPolicy, SENSITIVE_PATH_REDACTED,
+    is_private_ip, looks_like_secret_path, looks_like_secret_path_with, redact_args,
+    redact_args_with, redact_evidence_bundle, redact_evidence_bundle_copy,
+    redact_evidence_bundle_with, redact_socket_endpoint, redact_string, redact_text,
 };

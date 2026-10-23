@@ -20,15 +20,29 @@
 //!
 //! # Tier 2 — gated live accounts
 //!
-//! [`registry`] is the embedded `test-accounts.toml` registry, and
-//! [`live_secret`] resolves the age-decrypted secret directory + evaluates the
-//! `AH_LIVE_CRED_TESTS` gate so the live suite self-skips cleanly when secrets
-//! are absent. No secret material is ever written by this crate.
+//! [`registry`] is the embedded `test-accounts.toml` registry, split into
+//! `soft_secret_refs` (cached soft credentials) and `hard_secret_refs`
+//! (account-takeover factors), and [`live_secret`] resolves the age-decrypted
+//! secret directory + evaluates the tiered gates — `AH_LIVE_SOFT_CRED_TESTS` /
+//! `AH_LIVE_CRED_TESTS` for the soft Tier 2a, `AH_LIVE_CRED_TESTS` for the hard
+//! Tier 2b — so each live suite self-skips cleanly when its secrets are absent.
+//! [`soft_probe`] is the hermetic stand-in for an already-logged-in provider
+//! (authenticated probe + login-ceremony witness) that Tier 2a's hermetic
+//! counterpart verifies against. No secret material is ever written by this
+//! crate.
 
+pub mod claude_login;
+pub mod consent;
+pub mod enrollment;
+pub mod inference;
 pub mod live_secret;
 pub mod quarantine;
 pub mod registry;
+pub mod soft_probe;
+pub mod usage;
+pub mod vendor;
 pub mod webauthn_rp;
+pub mod webmail;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -42,12 +56,16 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use live_secret::{LiveGateDecision, SkipReason, evaluate_live_gate, live_gate_from_env};
+pub use live_secret::{
+    LiveGateDecision, LiveTier, SkipReason, SoftLiveGate, SoftSecretRef, SoftSecrets,
+    evaluate_hard_live_gate, evaluate_live_gate, evaluate_soft_live_gate, hard_live_gate_from_env,
+    live_gate_from_env, soft_live_gate_from_env,
+};
 pub use quarantine::{
     FlakeClassifier, ProviderError, QuarantineLedger, RetryOutcome, RetryPolicy,
     run_with_retry_and_quarantine,
 };
-pub use registry::{TestAccount, TestAccountsRegistry};
+pub use registry::{SecretTier, SoftSecretKind, TestAccount, TestAccountsRegistry};
 
 /// The provider-class login shapes the mock can serve.
 pub const PROVIDER_CLASSES: &[&str] = &["password", "totp", "webauthn", "oauth", "email"];
@@ -108,25 +126,67 @@ struct Inner {
     /// The relying-party state (registered passkeys, pending challenges) for the
     /// genuine WebAuthn ceremony (M3).
     webauthn: crate::webauthn_rp::WebAuthnRp,
+    /// The inference fixture's script and call counts (Account Limits
+    /// Dashboard AL2; [`crate::inference`]).
+    inference: crate::inference::InferenceState,
+    /// The soft-credential acceptance set, probe counts and login-ceremony
+    /// witness (Credential-Automation M15 Tier 2a; [`crate::soft_probe`]).
+    soft_probe: crate::soft_probe::SoftProbeState,
+    /// The usage-endpoint fixtures' script and call counts (Account Limits
+    /// Dashboard AL8; [`crate::usage`]).
+    usage: crate::usage::UsageState,
+    /// The hard-credential enrollment pages' sessions and pending setups
+    /// (Credential-Automation M17; [`crate::enrollment`]).
+    enrollment: crate::enrollment::EnrollmentState,
 }
 
 /// Shared, cheaply-cloneable server state.
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<Mutex<Inner>>,
+    /// The CLI-token consent fixture (kept apart from `Inner` so its state is
+    /// independent of the login-page toggles).
+    consent: Arc<Mutex<crate::consent::ConsentState>>,
+    /// The per-provider vendor login fixtures (Credential-Automation M2;
+    /// [`crate::vendor`]).
+    vendor: Arc<Mutex<crate::vendor::VendorState>>,
 }
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         Self {
+            consent: Arc::new(Mutex::new(crate::consent::ConsentState::default())),
+            vendor: crate::vendor::new_state(),
             inner: Arc::new(Mutex::new(Inner {
                 config,
                 mint_count: 0,
                 reset_count: 0,
                 totp_secret: None,
                 webauthn: crate::webauthn_rp::WebAuthnRp::default(),
+                inference: crate::inference::InferenceState::default(),
+                soft_probe: crate::soft_probe::SoftProbeState::default(),
+                usage: crate::usage::UsageState::default(),
+                enrollment: crate::enrollment::EnrollmentState::default(),
             })),
         }
+    }
+
+    pub(crate) fn with_consent<R>(
+        &self,
+        f: impl FnOnce(&mut crate::consent::ConsentState) -> R,
+    ) -> R {
+        f(&mut self.consent.lock().expect("consent lock"))
+    }
+
+    /// Declare the consent fixture's organizations and page variant (in
+    /// process; the HTTP form is `POST /api/consent/script`).
+    pub fn set_consent_script(&self, script: crate::consent::ConsentScript) {
+        self.with_consent(|consent| consent.set_script(script));
+    }
+
+    /// What the consent fixture served, approved, issued and probed.
+    pub fn consent_report(&self) -> crate::consent::ConsentReport {
+        self.with_consent(|consent| consent.report_snapshot())
     }
 
     fn config(&self) -> ServerConfig {
@@ -149,6 +209,93 @@ impl AppState {
     fn with_webauthn<R>(&self, f: impl FnOnce(&mut crate::webauthn_rp::WebAuthnRp) -> R) -> R {
         let mut inner = self.inner.lock().expect("state lock");
         f(&mut inner.webauthn)
+    }
+
+    /// Run a closure with mutable access to the inference fixture state.
+    fn with_inference<R>(&self, f: impl FnOnce(&mut crate::inference::InferenceState) -> R) -> R {
+        let mut inner = self.inner.lock().expect("state lock");
+        f(&mut inner.inference)
+    }
+
+    /// Script the inference endpoints (`POST /v1/messages`,
+    /// `POST /v1/chat/completions`) and reset their call counts.
+    pub fn set_inference_script(&self, script: crate::inference::InferenceScript) {
+        self.with_inference(|inference| {
+            inference.script = script;
+            inference.calls.clear();
+        });
+    }
+
+    /// How many inference requests each scripted account made.
+    pub fn inference_calls(&self) -> std::collections::BTreeMap<String, u64> {
+        self.with_inference(|inference| inference.calls.clone())
+    }
+
+    /// Run a closure with mutable access to the usage fixture state.
+    pub(crate) fn with_usage<R>(&self, f: impl FnOnce(&mut crate::usage::UsageState) -> R) -> R {
+        let mut inner = self.inner.lock().expect("state lock");
+        f(&mut inner.usage)
+    }
+
+    /// Script the usage endpoints (`GET /api/oauth/usage`,
+    /// `GET /backend-api/wham/usage`, `POST /v1internal:retrieveUserQuota`)
+    /// and reset their call counts.
+    pub fn set_usage_script(&self, script: crate::usage::UsageScript) {
+        self.with_usage(|usage| {
+            usage.script = script;
+            usage.calls.clear();
+            usage.last_headers.clear();
+        });
+    }
+
+    /// The headers of the last request `fixture` received (names, and values
+    /// only of the non-secret client headers,
+    /// [`crate::usage::RECORDED_HEADER_VALUES`]); `None` before its first.
+    pub fn usage_request_headers(
+        &self,
+        fixture: crate::usage::UsageFixture,
+    ) -> Option<Vec<crate::usage::RecordedHeader>> {
+        self.with_usage(|usage| usage.last_headers.get(fixture.as_str()).cloned())
+    }
+
+    /// How many requests each usage endpoint received, by
+    /// [`crate::usage::UsageFixture::as_str`].
+    pub fn usage_calls(&self) -> std::collections::BTreeMap<String, u64> {
+        self.with_usage(|usage| usage.calls.clone())
+    }
+
+    /// Run a closure with mutable access to the soft-probe state.
+    pub(crate) fn with_soft_probe<R>(
+        &self,
+        f: impl FnOnce(&mut crate::soft_probe::SoftProbeState) -> R,
+    ) -> R {
+        let mut inner = self.inner.lock().expect("state lock");
+        f(&mut inner.soft_probe)
+    }
+
+    /// Declare the soft credentials `GET /api/whoami` accepts (replacing the
+    /// previous declaration) and reset the per-account probe counts.
+    pub fn set_soft_credentials(&self, acceptance: crate::soft_probe::SoftCredentialAcceptance) {
+        self.with_soft_probe(|probe| {
+            probe.acceptance = acceptance;
+            probe.probe_hits.clear();
+            probe.probe_rejections = 0;
+        });
+    }
+
+    /// Successful `GET /api/whoami` probes per invented account.
+    pub fn soft_probe_hits(&self) -> std::collections::BTreeMap<String, u64> {
+        self.with_soft_probe(|probe| probe.probe_hits.clone())
+    }
+
+    /// How many login ceremonies were reached and tokens minted so far.
+    pub fn ceremony_report(&self) -> crate::soft_probe::CeremonyReport {
+        let inner = self.inner.lock().expect("state lock");
+        crate::soft_probe::CeremonyReport {
+            login_ceremonies: inner.soft_probe.login_ceremonies,
+            mint_count: inner.mint_count,
+            probe_rejections: inner.soft_probe.probe_rejections,
+        }
     }
 
     /// Mint a token for `class`, honoring the current toggles.
@@ -220,6 +367,48 @@ pub fn build_router(state: AppState) -> Router {
             "/api/webauthn/mint-managed-passkey",
             post(api_mint_managed_passkey),
         )
+        // Inference fixtures returning provider limit headers (Account Limits
+        // Dashboard AL2): scripted per presented credential.
+        .route("/v1/messages", post(inference::anthropic_messages))
+        .route(
+            "/v1/chat/completions",
+            post(inference::openai_chat_completions),
+        )
+        .route("/api/inference/script", post(inference::set_script))
+        .route("/api/inference/calls", get(inference::calls))
+        // CLI-token consent page + organization-identifying probe (M20 CM3).
+        .route(
+            "/consent/token",
+            get(consent::consent_get).post(consent::consent_post),
+        )
+        .route("/api/consent/script", post(consent::set_script))
+        .route("/api/consent/state", get(consent::report))
+        // Provider usage endpoints with invented bodies in the real shapes
+        // (Account Limits Dashboard AL8).
+        .route("/api/oauth/usage", get(usage::anthropic_usage))
+        .route("/backend-api/wham/usage", get(usage::chatgpt_usage))
+        .route("/v1internal:retrieveUserQuota", post(usage::gemini_quota))
+        .route("/api/usage/script", post(usage::set_script))
+        .route("/api/usage/calls", get(usage::calls))
+        // The Anthropic OAuth token endpoint, which only counts its calls:
+        // collectors must never refresh (Account Limits Dashboard AL12).
+        .route("/v1/oauth/token", post(usage::anthropic_oauth_token))
+        // Soft-credential warm-start probe + login-ceremony witness
+        // (Credential-Automation M15 Tier 2a hermetic counterpart).
+        .route(
+            "/api/soft-credentials",
+            post(soft_probe::set_soft_credentials),
+        )
+        .route("/api/whoami", get(soft_probe::whoami))
+        .route("/api/ceremonies", get(soft_probe::ceremonies))
+        // Hard-credential enrollment pages (Credential-Automation M17).
+        .merge(enrollment::routes())
+        // Per-provider vendor login fixtures (Credential-Automation M2).
+        .merge(vendor::routes())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            soft_probe::count_login_ceremonies,
+        ))
         .with_state(state)
 }
 

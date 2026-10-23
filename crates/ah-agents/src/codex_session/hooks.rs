@@ -65,7 +65,8 @@ use thiserror::Error;
 // Re-use types from session_writer to avoid duplication
 use super::{
     CodexContentBlock, CodexFunctionCallPayload, CodexLocalShellCallPayload, CodexMessagePayload,
-    CodexRolloutItem, CodexRolloutLine, CodexSessionMetaPayload,
+    CodexResponseContent, CodexResponseItem, CodexRolloutItem, CodexRolloutLine,
+    CodexSessionMetaPayload,
 };
 
 /// Errors that can occur during Codex hook handling.
@@ -219,6 +220,41 @@ impl CodexRolloutHookHandler {
             CodexRolloutItem::SessionMeta { payload } => {
                 self.handle_session_meta(payload);
             }
+            CodexRolloutItem::ResponseItem { payload } => match payload {
+                // The current shape of the items handled below: an assistant
+                // message and a function call become observed events.
+                CodexResponseItem::Message { role, content } if role == "assistant" => {
+                    let payload = CodexMessagePayload {
+                        role,
+                        content: content
+                            .into_iter()
+                            .map(|part| match part {
+                                CodexResponseContent::InputText { text }
+                                | CodexResponseContent::OutputText { text } => {
+                                    CodexContentBlock::Text { text }
+                                }
+                            })
+                            .collect(),
+                    };
+                    let event = message_to_observed_event(&payload, self.event_index);
+                    self.push_event(event)?;
+                }
+                CodexResponseItem::FunctionCall {
+                    name,
+                    arguments,
+                    call_id,
+                } => {
+                    let payload = CodexFunctionCallPayload {
+                        name,
+                        arguments,
+                        call_id,
+                    };
+                    let event = function_call_to_observed_event(&payload, self.event_index);
+                    self.push_event(event)?;
+                }
+                CodexResponseItem::Message { .. }
+                | CodexResponseItem::FunctionCallOutput { .. } => {}
+            },
             CodexRolloutItem::Message { payload } => {
                 // Only process assistant messages for the observed timeline
                 if payload.role == "assistant" {

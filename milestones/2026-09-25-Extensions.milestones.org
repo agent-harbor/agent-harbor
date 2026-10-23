@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Teach the payload loader extension.toml, then finish the type, CLI-module, REST-route and org-store path renames (M2-M5, M7).
-  :last_updated: 2026-10-09
-  :current_milestone: M2
-  :executive_summary: Comprehensive rebranding of Extras to Extensions across Agent Harbor (clean transition without backwards-compatibility requirements for extras).
+  :next_steps: Rename the internal Extra types (M3), then the CLI module (M4), the REST routes and org-store path (M5) and the shipped manifests (M7); the payload loader now reads extension.toml.
+  :last_updated: 2026-10-17
+  :current_milestone: M3
+  :executive_summary: Comprehensive rebranding of Extras to Extensions across Agent Harbor (clean transition without backwards-compatibility requirements for extras). M1 and M2 are done: config reads only [extensions] and Extension loaders read extension.toml.
   :status: active
   :END:
 
@@ -49,26 +49,31 @@
 
 ** M2: Configuration & Manifest Types (`ah-config-types`)
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M1
    :complexity: small
    :END:
 
 *** Deliverables
     - [x] Rename `crates/ah-config-types/src/extras.rs` -> `src/extensions.rs` and update module exports in `mod.rs` / `lib.rs`.
-    - [ ] Update config structs to `ExtensionsConfig` for `[extensions]` section without legacy aliases.
-    - [ ] Support manifest discovery for `extension.toml`. Config types and the store accept it (`ah-config-types/src/extensions.rs`, `ah-extensions/src/store.rs`), but the payload loader still reads only `extra.toml` (`crates/ah-extensions/src/payload.rs`), so an `extension.toml`-only Extension cannot be loaded.
-    - [ ] Update config precedence tests and fixtures to test `[extensions]`.
+    - [x] Update config structs to `ExtensionsConfig` for `[extensions]` section without legacy aliases. `ah-cli` reads `Config.extensions`; the `ExtrasConfig`/`ExtrasTrustConfig` aliases, the `ah_config_types::extras` module alias, the floor's `extras.default` fallback and the `extras.*` security-critical key spellings are gone. A config layer that still sets `extras.default`, `extras.trust.unsigned` or `extras.trust.require-signature` is reported as not loaded, naming the replacement key (config-core `a_retired_extras_key_is_reported_with_its_replacement`), so a legacy trust restriction never silently stops applying. The per-Extension `extras.<name>.*` keys and the `extras` fragment are EP1's (Enabled-Practices).
+    - [x] Support manifest discovery for `extension.toml`. The payload loader, store and Marketplace registry share `select_manifest_filename`: `extension.toml`, else a legacy `extra.toml`; a directory with both is refused. Materialization keeps the source's filename. The shipped built-ins keep `extra.toml` until M7.
+    - [x] Update config precedence tests and fixtures to test `[extensions]`.
 
 *** Verification
     - test_name: cargo nextest run -p ah-config-types
       description: Runs all configuration parsing, serde serialization, and precedence tests.
-      status: pending
+      status: passing
+    - test_name: verify_payload_loader_reads_extension_toml
+      description: Integration (crates/ah-extensions/tests/extension_manifest_discovery.rs), real files on disk. An extension.toml-only Extension loads; an extra.toml-only tree loads to the same identity. Siblings in the same file cover refusal of both manifests, symlinked manifests, reserved manifest names, store lookup and the Marketplace publish/verify/fetch round trip.
+      status: passing
 
 *** Key Source Files
     - crates/ah-config-types/src/extensions.rs
     - crates/ah-config-types/src/lib.rs
-    - crates/ah-config-types/tests/extras_config_precedence.rs
+    - crates/ah-config-types/tests/extensions_config_precedence.rs
+    - crates/ah-extensions/src/payload.rs
+    - crates/ah-extensions/tests/extension_manifest_discovery.rs
 
 ** M3: Core Engine & Crate Migration (`crates/ah-extras` -> `crates/ah-extensions`)
    :PROPERTIES:
@@ -82,6 +87,8 @@
     - [x] Update crate `name = "ah-extensions"` in `crates/ah-extensions/Cargo.toml` and root `Cargo.toml` workspace members and dependencies.
     - [ ] Rename internal types (`ExtraManifest` -> `ExtensionManifest`, `ExtraId` -> `ExtensionId`, `RoleExtras` -> `RoleExtensions`, etc.). `ExtensionManifest` is currently a type alias of `ExtraManifest`.
     - [ ] Rename `extras_*` source and test files across `ah-agents`, `ah-cli`, `ah-extensions`, `ah-rest-server`, `ah-tui`, `js-libs/rest-client`, `webui` and `tests/e2e-tests/acp-client-runs-scenario`, and the `bin/install-extras` and `common-materialize-extras` helpers.
+    - [ ] Rename the `[[review_agents]]` `extras` field (`RoleExtras.extras`) to `extensions`, as `specs/Extensions.md` §"Per-Role & Sub-Agent Extensions" specifies; `.agents/config.toml` still spells it `extras`.
+    - [ ] Rename the session provenance file `<home>/.ah/extras/effective-set.json` (written in `crates/ah-cli/src/agent/start.rs`) to `.ah/extensions/`, together with the `ExtrasProvenance` type and the `ah::agent::extras` log target.
     - [ ] Fix stale `crates/ah-extras/...` file citations in `milestones/Active-Proxy-Campaign.plan.org`.
     - [ ] Update consuming crates (`ah-cli`, `ah-agents`, `ah-rest-server`, and integration tests).
     - [ ] Verify crate compilation and all unit/integration tests pass.

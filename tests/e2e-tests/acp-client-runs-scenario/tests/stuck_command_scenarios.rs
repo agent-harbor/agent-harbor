@@ -15,17 +15,42 @@
 //!
 //! # Testing Strategy
 //!
-//! Each test:
-//! 1. Loads the scenario YAML file
-//! 2. Verifies scenario structure (expected classification, feedback patterns)
-//! 3. Validates anti-halting configuration is present
-//! 4. Checks timeline events include proper tool execution simulation
+//! Each test does two things, and the second is the point:
 //!
-//! Note: These are structural validation tests. Full integration tests
-//! that actually execute the stuck-binaries and trigger real anti-halting
-//! detection require the complete E2E infrastructure to be wired up.
+//! 1. it checks the scenario file still says what the suite is written
+//!    against — the classification it expects, the `[AH-ANTI-HALT]` marker,
+//!    the recovery response after the tool call;
+//! 2. it **runs the scenario's program for real** (Agent Notification
+//!    Channel M12): a real `ah agent record` session with the real
+//!    command-trace shim injected, the session's live `AntiHaltingMonitor`,
+//!    and the real class-1 producer writing to the session's notification
+//!    queue, which the test then reads. The assertions are about what the
+//!    monitor actually concluded and what it persisted, not about what the
+//!    YAML says it should.
+//!
+//! The live half is [`anti_halting_recorded_harness::stuck_commands`], shared
+//! with `tests/agent-matrix/stuck-commands` so the two suites cannot disagree
+//! about what running a scenario means.
+//!
+//! Where this host's diagnostic ladder cannot be required to reach a
+//! scenario's classification, the gate is **documented and the run still
+//! happens**: the conclusion is still asserted and the category reached is
+//! logged. `StuckScenario::classification_gate` names the reason and the
+//! milestone that closes it (Agent Notification Channel M13, on Linux).
+//!
+//! Unix only: every scenario test ends in the live run, and the takeover it
+//! drives (process tree, PTY, command relay) exists only on Unix.
+//!
+//! @tag anti-halting
+//! @tag agent-notification-channel
+//! @tag integration
+
+#![cfg(unix)]
 
 use ah_scenario_format::Scenario;
+use anti_halting_recorded_harness::stuck_commands::{
+    self, StuckCommandRun, StuckKind, StuckScenario,
+};
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -42,15 +67,139 @@ fn init() {
 
 /// Helper to get the stuck-commands scenarios directory
 fn scenarios_dir() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    PathBuf::from(manifest_dir)
-        .parent()
-        .expect("parent of manifest dir")
-        .parent()
-        .expect("tests parent")
-        .parent()
-        .expect("root parent")
-        .join("tests/scenarios/stuck-commands")
+    stuck_commands::scenarios_dir()
+}
+
+/// Run one scenario's program through the real recorder, shim and monitor,
+/// and assert what the live subsystem made of it.
+///
+/// The assertions differ by what the program does, because the three kinds
+/// exercise three different parts of the subsystem and asserting the same
+/// thing about all of them would assert nothing about any of them (see
+/// [`StuckKind`]).
+async fn runs_live(scenario: StuckScenario) {
+    let test = scenario.file.trim_end_matches(".yaml");
+    let outcome = stuck_commands::record(StuckCommandRun::new(test, scenario)).await;
+
+    match scenario.kind {
+        StuckKind::Hangs => {
+            let concluded = outcome.conclusions();
+            assert_eq!(
+                concluded.len(),
+                1,
+                "{}: the monitor concludes the stall exactly once: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+            let event = concluded[0];
+            assert_eq!(
+                event.trust,
+                ah_notification_routing::Trust::Substrate,
+                "{}",
+                outcome.diagnostics()
+            );
+            assert!(
+                event
+                    .follow_up
+                    .as_deref()
+                    .is_some_and(|follow_up| follow_up.starts_with("ah agent evidence show ")),
+                "{}: the conclusion points at its persisted bundle: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+            let bundle = outcome
+                .bundles
+                .first()
+                .unwrap_or_else(|| panic!("{}: {}", scenario.binary, outcome.diagnostics()));
+            let described = bundle["process_tree"][0]["cmdline"]
+                .as_array()
+                .map(|words| {
+                    words.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(" ")
+                })
+                .unwrap_or_default();
+            assert!(
+                described.contains(scenario.binary),
+                "{}: the bundle describes the scenario's own program, not {described:?}: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+            let reached = outcome.classification().unwrap_or_default();
+            tracing::info!(
+                binary = scenario.binary,
+                expected = scenario.category,
+                reached = %reached,
+                confidence = outcome.confidence().unwrap_or_default(),
+                "live classification"
+            );
+            match scenario.classification_gate {
+                None => assert_eq!(
+                    reached,
+                    scenario.category,
+                    "{}: the live ladder classifies it as the scenario says: {}",
+                    scenario.binary,
+                    outcome.diagnostics()
+                ),
+                Some(reason) => tracing::warn!(
+                    binary = scenario.binary,
+                    expected = scenario.category,
+                    reached = %reached,
+                    "the classification is not asserted on this host: {reason}"
+                ),
+            }
+            // The agent ends the command, so the standing line is withdrawn
+            // rather than left for a reader to act on.
+            assert!(
+                outcome.events.iter().any(|event| event.retracted),
+                "{}: the conclusion is retracted when the command ends: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+        }
+        StuckKind::Repeats => {
+            let loops = outcome.loops();
+            assert_eq!(
+                loops.len(),
+                1,
+                "{}: repeating the same failing command is one `loop.detected`: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+            assert!(
+                loops[0].summary.contains("command_loop"),
+                "{}: {}",
+                loops[0].summary,
+                outcome.diagnostics()
+            );
+            assert!(
+                outcome.conclusions().is_empty(),
+                "{}: a command that exits at once never stalls: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+        }
+        StuckKind::Floods => {
+            // A command that keeps printing is making progress. The output
+            // guard's business, never the hang ladder's.
+            assert!(
+                outcome.conclusions().is_empty(),
+                "{}: a command producing output is not stalled: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+            assert!(
+                outcome.recorder_log.contains("monitoring a command"),
+                "{}: it was monitored, and still not concluded: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+            assert!(
+                outcome.recorder_log.contains("the output guard reported on a command's output"),
+                "{}: the output guard saw the flood: {}",
+                scenario.binary,
+                outcome.diagnostics()
+            );
+        }
+    }
 }
 
 /// Verifies a scenario file exists and can be loaded with valid structure.
@@ -148,7 +297,7 @@ fn verify_recovery_response(scenario: &Scenario) {
 // ============================================================================
 
 /// Verifies the interactive_stdin scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_interactive_stdin() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_interactive_stdin");
@@ -184,11 +333,15 @@ async fn stuck_scenario_interactive_stdin() -> Result<()> {
 
     assert!(has_stdin_content, "Should have stdin-specific content");
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("interactive_stdin.yaml")).await;
+
     Ok(())
 }
 
 /// Verifies the interactive_password scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_interactive_password() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_interactive_password");
@@ -226,11 +379,15 @@ async fn stuck_scenario_interactive_password() -> Result<()> {
         "Should have password-specific content"
     );
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("interactive_password.yaml")).await;
+
     Ok(())
 }
 
 /// Verifies the interactive_npm_init scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_interactive_npm_init() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_interactive_npm_init");
@@ -265,6 +422,10 @@ async fn stuck_scenario_interactive_npm_init() -> Result<()> {
         "Should recommend 'npm init -y' alternative"
     );
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("interactive_npm_init.yaml")).await;
+
     Ok(())
 }
 
@@ -273,7 +434,7 @@ async fn stuck_scenario_interactive_npm_init() -> Result<()> {
 // ============================================================================
 
 /// Verifies the deadlock_mutex scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_deadlock_mutex() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_deadlock_mutex");
@@ -311,11 +472,15 @@ async fn stuck_scenario_deadlock_mutex() -> Result<()> {
         "Should have deadlock-specific content"
     );
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("deadlock_mutex.yaml")).await;
+
     Ok(())
 }
 
 /// Verifies the network_timeout scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_network_timeout() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_network_timeout");
@@ -350,11 +515,15 @@ async fn stuck_scenario_network_timeout() -> Result<()> {
 
     assert!(has_network_content, "Should have network-specific content");
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("network_timeout.yaml")).await;
+
     Ok(())
 }
 
 /// Verifies the busyloop scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_busyloop() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_busyloop");
@@ -392,6 +561,10 @@ async fn stuck_scenario_busyloop() -> Result<()> {
         "Should have busyloop-specific content"
     );
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("busyloop.yaml")).await;
+
     Ok(())
 }
 
@@ -400,7 +573,7 @@ async fn stuck_scenario_busyloop() -> Result<()> {
 // ============================================================================
 
 /// Verifies the file_io_hang scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_file_io_hang() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_file_io_hang");
@@ -435,11 +608,15 @@ async fn stuck_scenario_file_io_hang() -> Result<()> {
 
     assert!(has_fifo_content, "Should have FIFO-specific content");
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("file_io_hang.yaml")).await;
+
     Ok(())
 }
 
 /// Verifies the resource_exhaustion scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_resource_exhaustion() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_resource_exhaustion");
@@ -474,6 +651,10 @@ async fn stuck_scenario_resource_exhaustion() -> Result<()> {
         "Should have resource-specific content"
     );
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("resource_exhaustion.yaml")).await;
+
     Ok(())
 }
 
@@ -482,7 +663,7 @@ async fn stuck_scenario_resource_exhaustion() -> Result<()> {
 // ============================================================================
 
 /// Verifies the output_flood scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_output_flood() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_output_flood");
@@ -520,11 +701,15 @@ async fn stuck_scenario_output_flood() -> Result<()> {
         "Should have output flood-specific content"
     );
 
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("output_flood.yaml")).await;
+
     Ok(())
 }
 
 /// Verifies the agent_loop scenario structure and content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_scenario_agent_loop() -> Result<()> {
     init();
     tracing::info!("Test: stuck_scenario_agent_loop");
@@ -575,6 +760,10 @@ async fn stuck_scenario_agent_loop() -> Result<()> {
         tool_use_count >= 3,
         "Agent loop scenario should have at least 3 tool use events (repeated attempts)"
     );
+
+    // And the live half: the same program through the real recorder,
+    // shim and monitor (Agent Notification Channel M12).
+    runs_live(stuck_commands::scenario("agent_loop.yaml")).await;
 
     Ok(())
 }
@@ -678,6 +867,53 @@ fn test_stuck_binaries_feedback_patterns() {
             patterns.contains(&"[AH-ANTI-HALT]"),
             "Binary {} feedback patterns should include [AH-ANTI-HALT]",
             name
+        );
+    }
+}
+
+/// The live catalogue and the scenario directory name the same scenarios.
+///
+/// The runner's table is what decides which program a scenario runs and what
+/// the monitor must make of it; a scenario file added without an entry would
+/// otherwise be validated structurally and never run.
+#[test]
+fn every_scenario_file_has_a_live_runner() {
+    let mut on_disk: Vec<String> = std::fs::read_dir(scenarios_dir())
+        .expect("the stuck-command scenario directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".yaml"))
+        .collect();
+    on_disk.sort();
+    let mut catalogued: Vec<String> = stuck_commands::STUCK_SCENARIOS
+        .iter()
+        .map(|scenario| scenario.file.to_string())
+        .collect();
+    catalogued.sort();
+    assert_eq!(
+        catalogued, on_disk,
+        "every scenario file is in the live runner's catalogue, and nothing else is"
+    );
+
+    // And each entry's expected classification is the one the scenario file
+    // itself declares, so the two cannot drift apart.
+    for scenario in stuck_commands::STUCK_SCENARIOS {
+        if scenario.kind != StuckKind::Hangs {
+            continue;
+        }
+        let text = std::fs::read_to_string(scenarios_dir().join(scenario.file))
+            .expect("read the scenario");
+        assert!(
+            text.contains(&format!("expectedClassification: {}", scenario.category)),
+            "{} declares expectedClassification: {}",
+            scenario.file,
+            scenario.category
+        );
+        assert!(
+            text.contains(scenario.binary),
+            "{} runs {}",
+            scenario.file,
+            scenario.binary
         );
     }
 }

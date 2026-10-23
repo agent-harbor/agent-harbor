@@ -3,7 +3,8 @@
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
 //! `ah servers add|list|remove` — the connected-servers catalog CLI
-//! (Remote-Mode M3).
+//! (Remote-Mode M3). `ah servers proxy ...` (the remote LLM proxy's
+//! authority on a server) lives in [`crate::servers_proxy`].
 //!
 //! These commands manage the `[servers.<name>]` section of the workstation's
 //! user config (`~/.config/agent-harbor/config.toml`). The local resident
@@ -85,6 +86,9 @@ pub enum ServersCommand {
         /// Short name of the server to drop.
         name: String,
     },
+    /// The remote LLM proxy's authority on a server: device tokens, device
+    /// revocation, the proxy service token and the CA fingerprint report.
+    Proxy(crate::servers_proxy::ServersProxyArgs),
 }
 
 impl ServersArgs {
@@ -140,6 +144,7 @@ impl ServersArgs {
                 println!("Removed server '{name}' from {}", config_path.display());
                 Ok(())
             }
+            ServersCommand::Proxy(args) => args.run(config, json).await,
         }
     }
 }

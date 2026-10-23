@@ -1911,6 +1911,16 @@ impl SandboxRunArgs {
                 env_vars.push((key.to_string(), val));
             }
         }
+        // The branch view of a store-backed session; a session without one
+        // must not inherit a stale value. On Linux the sandbox binds the
+        // branch view over the workspace, so inside it the workspace path is
+        // the branch view (the view's own mount point is not visible there).
+        env_vars.retain(|(k, _)| k != "AGENTHARBORFS_INTERPOSE_BRANCH_VIEW");
+        if let Ok(view) = std::env::var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW") {
+            #[cfg(target_os = "linux")]
+            let view = std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT").unwrap_or(view);
+            env_vars.push(("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW".to_string(), view));
+        }
 
         #[cfg(target_os = "linux")]
         let result: Result<()> = {
@@ -2122,6 +2132,7 @@ impl SandboxRunArgs {
                 key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET
+                    && key != crate::notification_drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID
                     && key != crate::notification_drain::ENV_SANDBOX_SESSION_ID
             });
@@ -2761,10 +2772,39 @@ impl SandboxRunArgs {
                     launcher_config = launcher_config
                         .deny_read(home_path.join(".docker").to_string_lossy().to_string());
                 }
+                // Agent Harbor's own state: daemon and CLI databases, key
+                // files, recordings, the vault (`Sensitive-Data-Sources.md`
+                // § "Session availability"). Seatbelt denies by rule, so paths
+                // created after launch (a new `-wal` file, a new recording)
+                // are covered too. The session's own read-write artifact
+                // directory inside `recordings/` is re-allowed by the profile
+                // builder (`ah_sandbox_macos::write_subpaths_reopened_after_denies`).
+                for path in ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths()
+                {
+                    launcher_config =
+                        launcher_config.deny_read(path.to_string_lossy().into_owned());
+                }
                 // System-level sensitive paths
                 launcher_config = launcher_config.deny_read("/private/var/db/dslocal");
                 launcher_config = launcher_config.deny_read("/etc/sudoers");
                 launcher_config = launcher_config.deny_read("/etc/sudoers.d");
+                // SDS5: with the network allowed, Seatbelt would let the
+                // sandbox reach every loopback port, including the daemon's
+                // main REST port, whose routes other than the data endpoints
+                // are unauthenticated. Deny that port; the token-only session
+                // listener stays reachable (`specs/Sensitive-Data-Sources.md`
+                // § "Daemon authentication as implemented").
+                if allow_network {
+                    match running_daemon_rest_port() {
+                        Some(port) => {
+                            tracing::info!(port, "denying the daemon's main REST port");
+                            launcher_config = launcher_config.deny_loopback_tcp_port(port);
+                        }
+                        None => tracing::debug!(
+                            "no running daemon advertises a REST port; nothing to deny"
+                        ),
+                    }
+                }
             }
 
             // Fallback configuration must not attempt a chroot when the CLI is
@@ -4820,6 +4860,7 @@ fn bind_sandbox_drain_endpoints(
         DrainReader::Hook,
         DrainReader::ProxyInject,
         DrainReader::Monitor,
+        DrainReader::TuiInject,
     ] {
         let scope = scope.with_reader(reader);
         let session_id = scope.session_id.clone();
@@ -5171,6 +5212,16 @@ pub fn create_sandbox_from_args(
         mount_rw,
         working_dir,
     })
+}
+
+/// SDS5: the main REST port of this user's running daemon, from its PID file,
+/// for the macOS Seatbelt carve-out that keeps a network-enabled sandbox off
+/// it. `None` when no daemon advertises a REST endpoint.
+#[cfg(target_os = "macos")]
+fn running_daemon_rest_port() -> Option<u16> {
+    let pid_file = crate::daemon::resolve_active_pid_file_path();
+    let pid = ah_server::pidfile::read_pid_file(&pid_file).ok()?;
+    pid.rest.map(|rest| rest.port).filter(|port| *port != 0)
 }
 
 /// Configure a macOS launcher with standard sandbox rules.
@@ -5901,6 +5952,10 @@ fn external_pty_relay_recorder_config(
         command: String::new(), // Not used for external PTY mode
         args: Vec::new(),
         env_vars: Vec::new(),
+        // External-PTY mode spawns no child, so there is no launch to apply
+        // the non-interactive defaults to: the snapshots daemon created the
+        // agent process and owns its environment.
+        non_interactive: false,
         // External-PTY mode does not spawn a child, so there is no cwd to
         // set; the externally-managed PTY owns the agent process.
         cwd: None,
@@ -8263,6 +8318,11 @@ mod tests {
             config.cwd.is_none(),
             "the externally-managed PTY owns the agent's cwd"
         );
+        assert!(
+            !config.non_interactive,
+            "the relay spawns nothing, so there is no launch to apply the non-interactive \
+             defaults to"
+        );
         assert_eq!(
             config.spawn_identity,
             ah_core::session_identity::SpawnIdentity::InheritCallerToken,
@@ -9455,7 +9515,7 @@ mod tests {
     async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {
         use crate::notification_drain::{
             DrainReader, ENV_NOTIFICATION_DRAIN_SOCKET, ENV_NOTIFICATION_MONITOR_SOCKET,
-            ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+            ENV_NOTIFICATION_PROXY_DRAIN_SOCKET, ENV_NOTIFICATION_TUI_DRAIN_SOCKET,
         };
         let scratch = tempfile::tempdir().expect("tempdir");
         let database = scratch.path().join("daemon.sqlite");
@@ -9467,7 +9527,8 @@ mod tests {
             [
                 DrainReader::Hook,
                 DrainReader::ProxyInject,
-                DrainReader::Monitor
+                DrainReader::Monitor,
+                DrainReader::TuiInject
             ]
         );
         let variables: Vec<_> =
@@ -9477,12 +9538,13 @@ mod tests {
             [
                 ENV_NOTIFICATION_DRAIN_SOCKET,
                 ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
-                ENV_NOTIFICATION_MONITOR_SOCKET
+                ENV_NOTIFICATION_MONITOR_SOCKET,
+                ENV_NOTIFICATION_TUI_DRAIN_SOCKET
             ]
         );
         let sockets: std::collections::BTreeSet<_> =
             endpoints.iter().map(|endpoint| endpoint.socket_path().to_path_buf()).collect();
-        assert_eq!(sockets.len(), 3, "each reader has its own socket");
+        assert_eq!(sockets.len(), 4, "each reader has its own socket");
         assert!(
             bind_sandbox_drain_endpoints(None, Some("org_a"), Some(&database)).is_empty(),
             "no declared session, no endpoint"

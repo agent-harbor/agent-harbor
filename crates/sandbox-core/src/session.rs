@@ -276,6 +276,9 @@ pub struct SessionSandbox {
     config: SessionSandboxConfig,
     /// One per writable path, in the same order.
     pinned: Vec<PinnedDirectory>,
+    /// Host directories holding endpoints (Unix sockets) the workload
+    /// connects to; see [`SessionSandbox::with_endpoint_dirs`].
+    endpoint_dirs: Vec<PathBuf>,
 }
 
 impl SessionSandbox {
@@ -369,7 +372,33 @@ impl SessionSandbox {
             hosts_only::render_hosts_file(resolvable_hosts)
                 .map_err(|e| Error::Config(format!("invalid resolvable host: {e}")))?;
         }
-        Ok(Self { config, pinned })
+        Ok(Self {
+            config,
+            pinned,
+            endpoint_dirs: Vec::new(),
+        })
+    }
+
+    /// Make `dirs` — host directories holding Unix sockets the workload
+    /// connects to, such as a credential broker's — reachable in the
+    /// sandbox. They are carried across the private `/tmp` and the hidden
+    /// paths and sealed read-only, like the sandbox's Agent Harbor endpoint
+    /// directories: the workload can `connect(2)` to a socket in them but
+    /// cannot bind, replace or unlink one. A directory inside a hidden path
+    /// is not carried (`sandbox_fs::policy::plan_write_policy`), so it must
+    /// not lie below a path the readable-path filtering hides (`/tmp` and
+    /// readable paths are fine). Each must be absolute and normalized.
+    pub fn with_endpoint_dirs(mut self, dirs: Vec<PathBuf>) -> Result<Self> {
+        for dir in &dirs {
+            if !sandbox_fs::policy::is_normalized_absolute(dir) {
+                return Err(Error::Config(format!(
+                    "endpoint directory {} must be absolute and normalized",
+                    dir.display()
+                )));
+            }
+        }
+        self.endpoint_dirs = dirs;
+        Ok(self)
     }
 
     /// The validated configuration (writable paths canonicalized).
@@ -450,7 +479,12 @@ impl SessionSandbox {
                 .collect::<Result<Vec<_>>>()?,
             session_state_dir: None,
             static_mode: true,
-            ipc_endpoint_dirs: Vec::new(),
+            ipc_endpoint_dirs: self
+                .endpoint_dirs
+                .iter()
+                .map(|p| path_to_string(p))
+                .collect::<Result<Vec<_>>>()?,
+            readonly_bind_mounts: Vec::new(),
         };
 
         // Identity map written directly by the parent: no setuid helper.

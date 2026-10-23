@@ -21,14 +21,23 @@
 
 use crate::category::BlockedCategory;
 use crate::classification::{BlockedInfo, Classification};
-use crate::stack::macos::{MacosStackObservation, SampledThread, thread_window};
-use crate::stack::{StackClassification, classify_from_window};
+use crate::stack::macos::{MacosStackObservation, SampledThread, loop_window, thread_window};
+use crate::stack::{StackClassification, classify_from_window_with};
 
 use super::l1_fd::{ActivityKind, activity_kind};
 use super::snapshot::{ActivityDelta, ProcessSnapshot};
 
 /// How many samples per thread feed the similarity window.
 pub const STACK_WINDOW_SAMPLES: usize = 10;
+
+/// The least share of a CPU a thread must have used, without a system call
+/// in its process, to be taken as runnable throughout (held back by a loaded
+/// host): below it the reading is too small to say anything.
+pub const MIN_STARVED_CPU_FRACTION: f64 = 0.1;
+
+/// From this share of a CPU on, a thread got what it wanted: no demand is
+/// read into it.
+const FULL_CPU_FRACTION: f64 = 0.9;
 
 /// What a thread's dominant stack says it is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +211,7 @@ pub fn classify_stacks(
     snapshot: &ProcessSnapshot,
     delta: Option<&ActivityDelta>,
     observation: &MacosStackObservation,
+    stable_samples: usize,
 ) -> StackVerdict {
     let threads: Vec<(&SampledThread, ThreadActivity)> = observation
         .report
@@ -231,19 +241,57 @@ pub fn classify_stacks(
         };
 
     // A running thread: stuck in one place, or moving?
-    if let Some((hot_id, fraction)) = delta.and_then(ActivityDelta::hottest_thread_fraction) {
+    if let Some((hot_id, used)) = delta.and_then(ActivityDelta::hottest_thread_fraction) {
+        // What the thread wanted, not what it got: a thread that used CPU
+        // over the interval without the process making a single system call
+        // never blocked — blocking takes one — so it was runnable the whole
+        // time, and any share below a full CPU is the scheduler's (a loaded
+        // host), not the thread's.
+        let starved = delta.is_some_and(|delta| delta.syscalls == 0)
+            && (MIN_STARVED_CPU_FRACTION..FULL_CPU_FRACTION).contains(&used)
+            && snapshot
+                .threads
+                .iter()
+                .find(|thread| thread.thread_id == hot_id)
+                .is_none_or(|thread| !thread.run_state.is_blocked());
+        let fraction = if starved { 1.0 } else { used };
         if fraction >= 0.5 {
             if let Some((thread, _)) = threads.iter().find(|(t, _)| t.thread_id == hot_id) {
-                let window = thread_window(thread, STACK_WINDOW_SAMPLES);
-                let (class, confidence) =
-                    classify_from_window(&window, (fraction * 100.0) as f32, false);
-                let similarity = window.average_similarity();
-                let observed = format!(
-                    "thread {hot_id} used {:.0}% of a CPU; its {} sampled stacks are {:.0}% similar",
-                    fraction * 100.0,
-                    thread.samples,
-                    similarity * 100.0
+                // The loop the samples spin in, if they do (its body's
+                // innermost frames vary from sample to sample, the loop does
+                // not); otherwise the samples as they are.
+                let (window, looping) = match loop_window(thread, STACK_WINDOW_SAMPLES) {
+                    Some((window, varying)) => (window, Some(varying)),
+                    None => (thread_window(thread, STACK_WINDOW_SAMPLES), None),
+                };
+                let (class, confidence) = classify_from_window_with(
+                    &window,
+                    (fraction * 100.0) as f32,
+                    false,
+                    stable_samples,
                 );
+                let similarity = window.average_similarity();
+                let cpu = if starved {
+                    format!(
+                        "thread {hot_id} used {:.0}% of a CPU without a single system call — \
+                         runnable throughout, held back only by other work on the host",
+                        used * 100.0
+                    )
+                } else {
+                    format!("thread {hot_id} used {:.0}% of a CPU", used * 100.0)
+                };
+                let observed = match looping {
+                    Some(varying) => format!(
+                        "{cpu}; its {} sampled stacks all stay in one loop (the same callers in \
+                         every sample, at most {varying} frame(s) of the loop's body below them)",
+                        thread.samples
+                    ),
+                    None => format!(
+                        "{cpu}; its {} sampled stacks are {:.0}% similar",
+                        thread.samples,
+                        similarity * 100.0
+                    ),
+                };
                 match class {
                     StackClassification::BusyLoop => {
                         return verdict(
@@ -593,6 +641,113 @@ mod tests {
         assert_eq!(
             thread_activity(&thread(&["compute", "main"])),
             ThreadActivity::Executing
+        );
+    }
+}
+
+/// The busy loop of the run that failed under host load: one thread at 100%
+/// of a CPU whose 20 samples split 16/4 between the loop's callee
+/// (`black_box`) and the loop's own function — 96% "similar" as raw stacks,
+/// which concluded the spin at 0.84. Judged as the loop it is, the verdict is
+/// a busy loop above the documented 0.9.
+#[cfg(test)]
+mod loaded_host {
+    use super::*;
+    use crate::stack::macos::{SampleReport, SampledFrame, SampledPath};
+
+    fn frames(symbols: &[&str]) -> Vec<SampledFrame> {
+        symbols
+            .iter()
+            .map(|symbol| SampledFrame {
+                symbol: (*symbol).to_string(),
+                module: Some("hang_busyloop_cpu".to_string()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_a_busy_loop_split_between_its_frames_is_concluded_above_0_9() {
+        // Any real snapshot will do: the busy-loop rule decides first.
+        let snapshot = ProcessSnapshot::capture(std::process::id()).expect("snapshot this process");
+        let entry = ["main", "call_once", "lang_start", "start"];
+        let spin: Vec<&str> = ["black_box", "spin"].iter().chain(entry.iter()).copied().collect();
+        let body: Vec<&str> = ["spin"].iter().chain(entry.iter()).copied().collect();
+        let observation = MacosStackObservation {
+            report: SampleReport {
+                threads: vec![SampledThread {
+                    thread_id: 41,
+                    label: None,
+                    samples: 20,
+                    paths: vec![
+                        SampledPath {
+                            frames: frames(&spin),
+                            samples: 16,
+                        },
+                        SampledPath {
+                            frames: frames(&body),
+                            samples: 4,
+                        },
+                    ],
+                }],
+            },
+            entitled: false,
+            degraded_reason: "sample(1)".to_string(),
+        };
+        let delta = |cpu_share: f64, syscalls: u64| {
+            let cpu_ns = (400_000_000.0 * cpu_share) as u64;
+            ActivityDelta {
+                interval: std::time::Duration::from_millis(400),
+                cpu_ns,
+                syscalls,
+                context_switches: 3,
+                per_thread_cpu_ns: vec![(41, cpu_ns)],
+            }
+        };
+        let classify = |delta: &ActivityDelta| {
+            classify_stacks(&snapshot, Some(delta), &observation, 3).classification
+        };
+
+        let classification = classify(&delta(1.0, 0)).expect("classified");
+        assert_eq!(classification.category, BlockedCategory::BusyLoop);
+        assert!(
+            classification.confidence >= 0.9,
+            "{} below the documented 0.9: {:?}",
+            classification.confidence,
+            classification.evidence
+        );
+
+        // The same spin given a quarter of a CPU on an oversubscribed host
+        // (40 burners on 16 cores gave a spinner 26%): it never made a
+        // system call, so it was runnable throughout — still a busy loop.
+        let starved = classify(&delta(0.26, 0)).expect("classified");
+        assert_eq!(
+            starved.category,
+            BlockedCategory::BusyLoop,
+            "{:?}",
+            starved.evidence
+        );
+        assert!(
+            starved.confidence >= 0.9,
+            "{}: {:?}",
+            starved.confidence,
+            starved.evidence
+        );
+        assert!(
+            starved
+                .evidence
+                .iter()
+                .any(|line| line.contains("without a single system call")),
+            "{:?}",
+            starved.evidence
+        );
+        // A thread that made system calls was not necessarily runnable: its
+        // quarter of a CPU is what it used.
+        let polling = classify(&delta(0.26, 500));
+        assert!(
+            polling.as_ref().is_none_or(|found| {
+                !found.evidence.iter().any(|line| line.contains("in one loop"))
+            }),
+            "{polling:?}"
         );
     }
 }

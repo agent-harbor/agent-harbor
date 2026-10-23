@@ -38,6 +38,11 @@ const AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 pub struct AgentHarborFsBlobQuery {
     #[serde(default)]
     token: Option<String>,
+    /// The snapshot the blob is read from. A hosted session's snapshot is held
+    /// by its executor, which releases a blob only from a snapshot that
+    /// contains it; the hosted server holds no content to read by hash alone.
+    #[serde(default)]
+    snapshot: Option<String>,
 }
 
 pub async fn read_blob(
@@ -53,12 +58,45 @@ pub async fn read_blob(
         allow_unscoped_agentharborfs(&state),
     )? {
         state.agentharborfs_snapshots.authorize_share_blob(&token, &algorithm, &hash)?;
+    } else if let Some(located) = match query.snapshot.as_deref() {
+        Some(snapshot_id) if crate::hosted_workspace::served_by_executors(&state) => {
+            crate::handlers::sessions::locate_executor_snapshot(&state, &tenant_ctx, snapshot_id)
+                .await?
+                .map(|located| (snapshot_id.to_string(), located))
+        }
+        _ => None,
+    } {
+        let (snapshot_id, located) = located;
+        let bytes = located.workspace.snapshot_blob(&snapshot_id, &algorithm, &hash).await?;
+        return blob_response(bytes, &algorithm, &hash);
     } else {
-        require_agentharborfs_blob_access(&state, &tenant_ctx, &algorithm, &hash)?;
+        require_agentharborfs_blob_access(&state, &tenant_ctx, &algorithm, &hash).map_err(
+            |err| match err {
+                // A hosted session's snapshot content is held by its executor,
+                // never by this server: such a blob is read with the snapshot
+                // that contains it, because its hash alone is not a capability
+                // (`specs/Hosted-Tenant-Isolation.md` design rule 12).
+                ServerError::NotFound(detail)
+                    if crate::hosted_workspace::served_by_executors(&state) =>
+                {
+                    ServerError::NotFound(format!(
+                        "{detail}; a blob of a hosted session's snapshot is held by its \
+                         executor and is read with that snapshot (?snapshot={{id}})"
+                    ))
+                }
+                other => other,
+            },
+        )?;
     }
     let blob = state.agentharborfs_snapshots.read_blob(&algorithm, &hash)?;
-    let content_length = blob.bytes.len();
-    let mut response = Body::from(blob.bytes).into_response();
+    blob_response(blob.bytes, &blob.algorithm, &blob.hash)
+}
+
+/// The response of a blob read: its bytes, and the algorithm and hash that
+/// name it.
+fn blob_response(bytes: Vec<u8>, algorithm: &str, hash: &str) -> ServerResult<Response> {
+    let content_length = bytes.len();
+    let mut response = Body::from(bytes).into_response();
     let headers = response.headers_mut();
     headers.insert(
         CONTENT_TYPE,
@@ -72,7 +110,7 @@ pub async fn read_blob(
     );
     headers.insert(
         HeaderName::from_static("x-ah-agentharborfs-algorithm"),
-        HeaderValue::from_str(&blob.algorithm).map_err(|err| {
+        HeaderValue::from_str(algorithm).map_err(|err| {
             ServerError::Internal(format!(
                 "invalid AgentHarborFS blob algorithm header: {err}"
             ))
@@ -80,7 +118,7 @@ pub async fn read_blob(
     );
     headers.insert(
         HeaderName::from_static("x-ah-agentharborfs-hash"),
-        HeaderValue::from_str(&blob.hash).map_err(|err| {
+        HeaderValue::from_str(hash).map_err(|err| {
             ServerError::Internal(format!("invalid AgentHarborFS blob hash header: {err}"))
         })?,
     );
@@ -122,6 +160,29 @@ pub async fn snapshot_manifest(
             .agentharborfs_snapshots
             .authorize_share_manifest(&token, "snapshot", &id)?;
     } else {
+        if crate::hosted_workspace::served_by_executors(&state) {
+            // A hosted session's snapshot is held by its executor.
+            if let Some(located) =
+                crate::handlers::sessions::locate_executor_snapshot(&state, &tenant_ctx, &id)
+                    .await?
+            {
+                let query_json = serde_json::to_string(&AgentHarborFsManifestQuery {
+                    token: None,
+                    ..query
+                })
+                .map_err(|err| {
+                    ServerError::Internal(format!("failed to encode a manifest query: {err}"))
+                })?;
+                let manifest: AgentHarborFsManifestResponse = located
+                    .workspace
+                    .call_json(ah_executor_control_proto::WorkspaceOp::SnapshotManifest {
+                        snapshot_id: id,
+                        query_json,
+                    })
+                    .await?;
+                return manifest_response(manifest);
+            }
+        }
         require_agentharborfs_snapshot_access(&state, &tenant_ctx, &id)?;
     }
     manifest_response(state.agentharborfs_snapshots.snapshot_manifest(&id, &query)?)

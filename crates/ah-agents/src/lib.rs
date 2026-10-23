@@ -108,6 +108,9 @@
 // Backwards-compatible alias for consuming modules expecting `ah_extras`
 pub use ah_extensions as ah_extras;
 
+// `<agent> --version` probing for version-stamped session formats
+pub mod installed_version;
+
 // Claude Code session writer
 pub mod claude_code;
 
@@ -141,6 +144,7 @@ pub mod acp_session;
 pub mod agent_compaction;
 pub mod agent_fork;
 pub mod agent_init;
+pub mod agent_process_group;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
@@ -161,11 +165,20 @@ pub mod message_router;
 pub mod native_tui_question;
 pub mod notification_capability;
 pub mod oauth_key_exchange;
+pub mod os_keyring;
+pub mod passthrough_args;
 pub(crate) mod paths;
 pub mod pending_request;
 pub mod process_pool;
 pub mod prompt_stdin;
 pub mod pty_running_agent;
+pub mod request_capture;
+pub mod resumed_session;
+// The headless half of the safety-prompt gate: the MCP permission-prompt tool
+// Claude Code consults in `-p`, where there is no confirmation screen for a
+// keystroke driver to read (`specs/Agent-Safety-Prompts.md` § "Auto-accepting
+// safety prompts", the Headless sessions bullet).
+pub mod safety_permission_prompt;
 pub mod session;
 pub mod session_entry;
 pub mod shared_process;
@@ -202,6 +215,14 @@ pub mod session_watchers;
 // (specs/Native-Session-Migration.md R3, R4, R8)
 pub mod session_identity;
 
+// Live scheduled and background work of migrated sessions
+// (specs/Native-Session-Migration.md R6, R7)
+pub mod session_live_state;
+
+// Agent Harbor's own test sessions in real native stores
+// (specs/Fleet-Session-Archive.md §6, §7)
+pub mod session_pollution;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;
@@ -214,6 +235,25 @@ pub mod codex;
 
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
+
+/// Cursor's native session stores (CLI `store.db`, agent transcripts, the IDE's
+/// `state.vscdb`), read as session records.
+pub mod cursor_session;
+
+/// GitHub Copilot Chat's sessions in VS Code (`chatSessions/<id>.json[l]`),
+/// read as session records.
+pub mod copilot_chat_session;
+
+/// Where VS Code and its forks keep their per-user state.
+pub mod vscode_user_dirs;
+
+/// Windsurf's Cascade conversations (`~/.codeium/windsurf/cascade/<id>.pb`),
+/// read as AntiGravity trajectories.
+pub mod windsurf_session;
+
+/// Zed's agent threads (`threads/threads.db`, the legacy LMDB store) and
+/// text threads, read as session records.
+pub mod zed_session;
 
 #[cfg(feature = "copilot-cli")]
 pub mod copilot;
@@ -334,9 +374,14 @@ pub use terminal_interceptor::{
 
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
-    CommandTraceBridge, CommandTraceBridgeConfig, convert_command_end,
-    convert_request_to_session_event, shim_environment_vars,
+    AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
+    CommandTakeover, CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch,
+    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility,
+    convert_command_end, convert_request_to_session_event, env_script_launch,
+    recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
 };
+#[cfg(unix)]
+pub use command_trace_bridge::{RelayTakeover, find_relay_binary};
 
 // Re-export message detector types
 pub use message_detector::{AgentMessageDetector, DetectedAgentMessage};
@@ -464,8 +509,10 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         #[cfg(feature = "cursor-cli")]
         "cursor-gui" => Some(Box::new(cursor::CursorGuiAgent::new())),
 
+        // `copilot` is the REST/launcher spelling (`AgentSoftware::Copilot`'s
+        // `cli_arg`); `copilot-cli` is the adapter's own name.
         #[cfg(feature = "copilot-cli")]
-        "copilot-cli" => Some(Box::new(copilot::CopilotAgent::new())),
+        "copilot" | "copilot-cli" => Some(Box::new(copilot::CopilotAgent::new())),
 
         #[cfg(feature = "gemini")]
         "gemini" => Some(Box::new(gemini::GeminiAgent::new())),
@@ -621,7 +668,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 
@@ -643,6 +693,7 @@ mod tests {
     /// set `current_dir` and never touched `PWD`, so `child_pwd_override` returned
     /// `None`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pwd_sensitive_agents_pin_the_workspace_through_cwd_and_pwd() {
         let mut checked: Vec<&str> = Vec::new();
         let mut unavailable: Vec<(&str, String)> = Vec::new();
@@ -690,6 +741,92 @@ mod tests {
             "opencode is the agent this invariant was proven on and its \
              prepare_launch needs no installed binary, so it must always be \
              covered; it reported: {unavailable:?}"
+        );
+    }
+
+    /// Every CLI agent adapter puts the operator's arguments after `--` on the
+    /// agent's argv verbatim, contiguous and in order
+    /// (`specs/CLI/direct-launchers.md`; Host-Home Launch Composition HL2).
+    ///
+    /// Asserted on the prepared `Command`: with a non-interactive prompt, the
+    /// Unix adapters that feed the prompt on stdin wrap the agent in
+    /// `sh -c '… "$@" < file'`, and the arguments must survive that wrapper as
+    /// separate elements, which a contiguous window over the outer argv proves.
+    /// The ACP bridge and the GUI-class agents have no agent command line for
+    /// these arguments and are refused upstream, so they are not listed.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn every_cli_adapter_forwards_passthrough_args_verbatim() {
+        const CLI_AGENTS: &[&str] = &[
+            #[cfg(feature = "claude")]
+            "claude",
+            #[cfg(feature = "codex")]
+            "codex",
+            #[cfg(feature = "gemini")]
+            "gemini",
+            "agy",
+            #[cfg(feature = "grok-build")]
+            "grok",
+            #[cfg(feature = "opencode")]
+            "opencode",
+            #[cfg(feature = "amp")]
+            "amp",
+            #[cfg(feature = "copilot-cli")]
+            "copilot-cli",
+            #[cfg(feature = "cursor-cli")]
+            "cursor",
+            #[cfg(feature = "qwen")]
+            "qwen",
+            #[cfg(feature = "goose")]
+            "goose",
+        ];
+        let passthrough: Vec<String> = [
+            "--permission-mode",
+            "plan",
+            "--flag=value",
+            "KEY=VALUE",
+            "two words",
+            "quote\"d 'arg'",
+            "--",
+            "after-inner-separator",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+
+        let mut checked: Vec<&str> = Vec::new();
+        let mut unavailable: Vec<(&str, String)> = Vec::new();
+        for name in CLI_AGENTS {
+            let home = tempfile::TempDir::new().expect("create isolated agent home");
+            let work = tempfile::TempDir::new().expect("create isolated workspace");
+            let agent = agent_by_name(name).unwrap_or_else(|| {
+                panic!("agent_by_name({name:?}) must resolve a compiled-in agent")
+            });
+            let config = pinned_launch_config(home.path(), work.path())
+                .passthrough_args(passthrough.clone());
+            let cmd = match agent.prepare_launch(config).await {
+                Ok(cmd) => cmd,
+                // Same environment-gap allowance as the PWD test above, and the
+                // same guard below against it hollowing the test out.
+                Err(error) => {
+                    unavailable.push((name, error.to_string()));
+                    continue;
+                }
+            };
+            let argv: Vec<String> =
+                cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert!(
+                argv.windows(passthrough.len()).any(|window| window == passthrough.as_slice()),
+                "{name}: passthrough arguments must reach the argv verbatim, contiguous and \
+                 in order; argv: {argv:?}"
+            );
+            checked.push(name);
+        }
+
+        assert!(
+            checked.contains(&"opencode"),
+            "opencode's prepare_launch needs no installed binary, so it must always be \
+             covered; skipped as unavailable: {unavailable:?}"
         );
     }
 
@@ -911,6 +1048,52 @@ mod tests {
         let agent = agent_by_name("grok");
         assert!(agent.is_some());
         assert_eq!(agent.unwrap().name(), "grok");
+    }
+
+    /// The adapter a session of `software` is driven by, named as the adapter
+    /// names itself, when this build compiles one in. Exhaustive on purpose:
+    /// a new `AgentSoftware` variant does not compile until it is decided
+    /// here.
+    fn compiled_adapter_for(software: ah_domain_types::AgentSoftware) -> Option<&'static str> {
+        use ah_domain_types::AgentSoftware;
+        match software {
+            AgentSoftware::Claude => cfg!(feature = "claude").then_some("claude"),
+            AgentSoftware::Codex => cfg!(feature = "codex").then_some("codex"),
+            AgentSoftware::Copilot => cfg!(feature = "copilot-cli").then_some("copilot-cli"),
+            AgentSoftware::Gemini => cfg!(feature = "gemini").then_some("gemini"),
+            AgentSoftware::Opencode => cfg!(feature = "opencode").then_some("opencode"),
+            AgentSoftware::Qwen => cfg!(feature = "qwen").then_some("qwen"),
+            AgentSoftware::CursorCli => cfg!(feature = "cursor-cli").then_some("cursor-cli"),
+            AgentSoftware::Cursor => cfg!(feature = "cursor-cli").then_some("cursor-gui"),
+            AgentSoftware::Goose => cfg!(feature = "goose").then_some("goose"),
+            AgentSoftware::Grok => cfg!(feature = "grok-build").then_some("grok"),
+            AgentSoftware::Amp => cfg!(feature = "amp").then_some("amp"),
+            AgentSoftware::AntiGravity => Some("agy"),
+            AgentSoftware::Antigravity => Some("antigravity"),
+            AgentSoftware::Acp => cfg!(feature = "acp").then_some("acp"),
+            // Browser-automation agents: no CLI adapter drives them.
+            AgentSoftware::CloudCodex
+            | AgentSoftware::CloudCopilot
+            | AgentSoftware::CloudCursor
+            | AgentSoftware::CloudJules => None,
+        }
+    }
+
+    /// Every name a REST session carries (`AgentSoftware::cli_arg`) resolves
+    /// to that agent's adapter. Callers such as the REST executor's recording
+    /// version probe look the adapter up by that spelling, and a spelling the
+    /// registry does not know made them silently find none: `copilot` was
+    /// registered only as `copilot-cli`.
+    #[test]
+    fn every_rest_agent_name_resolves_to_its_adapter() {
+        for &software in ah_domain_types::AgentSoftware::all() {
+            assert_eq!(
+                agent_by_name(software.cli_arg()).map(|adapter| adapter.name()),
+                compiled_adapter_for(software),
+                "agent_by_name({:?}) for {software:?}",
+                software.cli_arg()
+            );
+        }
     }
 }
 

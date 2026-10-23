@@ -1065,6 +1065,29 @@ impl AgentHarborFsSnapshotService {
         })
     }
 
+    /// The directory holding snapshot `id`'s persisted content, for a caller
+    /// that copies it itself: a hosted executor materializes a seek view or a
+    /// fork through a capability handle that never follows a link at the
+    /// target (`ah_cli::server::executor_workspace`), which
+    /// [`AgentHarborFsSnapshotManager::materialize_snapshot`]'s `std::fs`
+    /// copy does not guarantee. The directory is this service's own store;
+    /// it must only be read.
+    pub fn snapshot_content_dir(&self, id: &str) -> ServerResult<PathBuf> {
+        let record = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            let local_id = Self::resolve_local_id_locked(&state, id)?;
+            let record = Self::refresh_record_locked(&self.storage_root, &mut state, &local_id)?;
+            self.persist_record(&record)?;
+            record
+        };
+        let source = self.content_path(&record.local_id);
+        ensure_snapshot_content_exists(&source, &record.local_id)?;
+        Ok(source)
+    }
+
     fn storage_root_for_config(config: &ServerConfig) -> ServerResult<PathBuf> {
         if let Some(recordings_dir) = &config.recordings_dir {
             return Ok(recordings_dir.join("agentharborfs-snapshots"));
@@ -5927,7 +5950,9 @@ mod tests {
             backstore: BackstoreMode::Persistent { root: store },
             overlay: OverlayConfig {
                 enabled: true,
-                lower_root: Some(fs::canonicalize(workspace.path()).unwrap()),
+                // The service's own spelling of the workspace (no verbatim-path
+                // prefix on Windows), which the store's fingerprint records.
+                lower_root: Some(dunce::canonicalize(workspace.path()).unwrap()),
                 materialization: MaterializationMode::Eager,
                 ..OverlayConfig::default()
             },

@@ -1,0 +1,98 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Starts the account limits refresh scheduler in a **device daemon**
+//! (`specs/Account-Limits-Dashboard.md` § Refresh scheduler; milestone AL10).
+//!
+//! [`crate::daemon::runtime::run_unified_server`] calls [`start`] only when
+//! its `UnifiedServerConfig::account_limits_scheduler` is set: by
+//! `ah daemon serve` and by the auto-daemonization spawn target
+//! (`ah server start --no-access-point-loop`), never by `ah server start`
+//! itself nor by the server roles that reuse daemon mode (the fleet hub and
+//! the executor gateway; `AccessPointArgs::is_device_daemon`): a server must
+//! not poll the accounts a second time.
+//! The runtime stops the scheduler on exit with
+//! `AccountLimitsSchedulerHandle::shutdown`, beside the background
+//! credential-sync driver.
+//!
+//! The scheduler is always spawned in a daemon, and it does nothing until
+//! `credentials.account-limits.refresh-enabled` is true: it re-reads the
+//! configuration on every tick, so enabling refresh needs no restart. This
+//! module injects:
+//!
+//! * the configuration, resolved afresh each tick through
+//!   [`crate::config::load_config`];
+//! * the accounts of the registry this daemon's configuration names, each
+//!   with the `AccountRef` `ah_credentials::account_limits::account_ref_for`
+//!   builds (never a refresh token);
+//! * the collectors: `anthropic.oauth_usage` today (milestone AL12 adds the
+//!   others; AL13 the browser collector);
+//! * the daemon database, this host's device id, the system clock and a
+//!   random jitter.
+//!
+//! A daemon with no resolvable registry, device id or database runs no
+//! scheduler and serves on; the reason is logged.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use ah_rest_server::account_limits::scheduler::{
+    AccountLimitsScheduler, AccountLimitsSchedulerHandle, DEFAULT_TICK_PERIOD,
+    DatabaseSessionActivity, RandomJitter, RegistryAccountSource, SchedulerDeps, SystemClock,
+    spawn_account_limits_scheduler,
+};
+use ah_rest_server::account_limits::settings::settings_from_resolved_json;
+use anyhow::{Context as _, Result};
+use tracing::warn;
+
+/// Start the scheduler against the daemon database at `database_path`.
+/// `None` (logged) when it cannot be set up; the daemon serves on.
+pub async fn start(database_path: &Path) -> Option<AccountLimitsSchedulerHandle> {
+    match build(database_path).await {
+        Ok(scheduler) => Some(spawn_account_limits_scheduler(
+            Arc::new(scheduler),
+            DEFAULT_TICK_PERIOD,
+        )),
+        Err(error) => {
+            warn!(
+                error = %format!("{error:#}"),
+                "account limits: the refresh scheduler is not running"
+            );
+            None
+        }
+    }
+}
+
+async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
+    let registry = crate::daemon::account_limits_import::daemon_credentials_config()?;
+    let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
+    if let Some(parent) = database_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("create the daemon database directory {}", parent.display())
+        })?;
+    }
+    let database = Arc::new(
+        ah_local_db::Database::open_sqlite_path(database_path, &Default::default())
+            .await
+            .with_context(|| format!("open the daemon database {}", database_path.display()))?,
+    );
+    let org_id = ah_local_db::DEFAULT_TENANT_ID.to_string();
+    Ok(AccountLimitsScheduler::new(SchedulerDeps {
+        database: database.clone(),
+        org_id: org_id.clone(),
+        device_id,
+        settings: Arc::new(|| {
+            let config = crate::config::load_config(None, None, None)
+                // The loader's error can quote a configuration line.
+                .map_err(|_| "the configuration could not be loaded".to_string())?;
+            settings_from_resolved_json(&config.resolved_json)
+        }),
+        accounts: Arc::new(RegistryAccountSource::new(registry)),
+        sessions: Arc::new(DatabaseSessionActivity::new(database, org_id)),
+        collectors: vec![Arc::new(
+            ah_account_limits::AnthropicOauthUsageCollector::for_daemon(),
+        )],
+        clock: Arc::new(SystemClock),
+        jitter: Arc::new(RandomJitter),
+    }))
+}

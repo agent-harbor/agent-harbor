@@ -104,6 +104,27 @@ pub struct AskConfig {
     /// during a single background backfill sweep. Defaults to 50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_batch_limit: Option<usize>,
+
+    /// Least time in milliseconds between the starts of two requests a chat
+    /// history backfill sends to a provider (`ah chat-history backfill
+    /// --request-spacing-ms` overrides it). `0` turns the spacing off; values
+    /// above 600000 are rejected. Defaults to 2000
+    /// (`specs/Encrypted-Chat-History-Database.md` §6.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_request_spacing_ms: Option<u64>,
+
+    /// Days after which a backfill lists an account context to the end
+    /// again instead of stopping early at its watermark (`ah chat-history
+    /// backfill --full-listing` forces one). Defaults to 7
+    /// (`specs/Chat-History-Sync-State.md` §5.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_full_listing_interval_days: Option<u64>,
+
+    /// Days after which a conversation the provider lists without an update
+    /// time is read again (its body replaced only when its content changed).
+    /// Defaults to 30 (`specs/Chat-History-Sync-State.md` §5.6.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_unversioned_refresh_days: Option<u64>,
 }
 
 impl AskConfig {
@@ -115,6 +136,18 @@ impl AskConfig {
 
     /// Default maximum number of conversations fetched per background backfill batch.
     pub const DEFAULT_BACKFILL_BATCH_LIMIT: usize = 50;
+
+    /// Default least time between two backfill requests to a provider (2 s).
+    pub const DEFAULT_BACKFILL_REQUEST_SPACING_MS: u64 = 2000;
+
+    /// Default days between complete listings of an account context (7).
+    pub const DEFAULT_BACKFILL_FULL_LISTING_INTERVAL_DAYS: u64 = 7;
+
+    /// Default days before an unversioned conversation is read again (30).
+    pub const DEFAULT_BACKFILL_UNVERSIONED_REFRESH_DAYS: u64 = 30;
+
+    /// Largest accepted backfill request spacing (10 minutes).
+    pub const MAX_BACKFILL_REQUEST_SPACING_MS: u64 = 600_000;
 
     /// Default service preference order.
     pub const DEFAULT_SERVICE_PREFERENCE: &'static [ResearchService] = &[
@@ -165,6 +198,41 @@ impl AskConfig {
         self.backfill_batch_limit.unwrap_or(Self::DEFAULT_BACKFILL_BATCH_LIMIT).max(1)
     }
 
+    /// The backfill request spacing: `flag` (the CLI's `--request-spacing-ms`)
+    /// over the configured value over the default.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the source when the value exceeds
+    /// [`Self::MAX_BACKFILL_REQUEST_SPACING_MS`].
+    pub fn backfill_request_spacing_ms_or_default(&self, flag: Option<u64>) -> Result<u64, String> {
+        let (value, source) = match (flag, self.backfill_request_spacing_ms) {
+            (Some(v), _) => (v, "--request-spacing-ms"),
+            (None, Some(v)) => (v, "[ask] backfill-request-spacing-ms"),
+            (None, None) => return Ok(Self::DEFAULT_BACKFILL_REQUEST_SPACING_MS),
+        };
+        if value > Self::MAX_BACKFILL_REQUEST_SPACING_MS {
+            return Err(format!(
+                "{source} is {value}; it must be at most {} (milliseconds)",
+                Self::MAX_BACKFILL_REQUEST_SPACING_MS
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Days between complete listings (`[ask] backfill-full-listing-interval-days`, default 7).
+    pub fn backfill_full_listing_interval_days_or_default(&self) -> u64 {
+        self.backfill_full_listing_interval_days
+            .unwrap_or(Self::DEFAULT_BACKFILL_FULL_LISTING_INTERVAL_DAYS)
+    }
+
+    /// Days before an unversioned conversation is read again
+    /// (`[ask] backfill-unversioned-refresh-days`, default 30).
+    pub fn backfill_unversioned_refresh_days_or_default(&self) -> u64 {
+        self.backfill_unversioned_refresh_days
+            .unwrap_or(Self::DEFAULT_BACKFILL_UNVERSIONED_REFRESH_DAYS)
+    }
+
     /// Get the service preference list or the default order.
     pub fn service_preference_or_default(&self) -> Vec<ResearchService> {
         self.service_preference
@@ -194,6 +262,12 @@ mod tests {
         assert!(!config.backfill_history_enabled());
         assert_eq!(config.backfill_interval_secs_or_default(), 900);
         assert_eq!(config.backfill_batch_limit_or_default(), 50);
+        assert_eq!(
+            config.backfill_request_spacing_ms_or_default(None),
+            Ok(2000)
+        );
+        assert_eq!(config.backfill_full_listing_interval_days_or_default(), 7);
+        assert_eq!(config.backfill_unversioned_refresh_days_or_default(), 30);
     }
 
     #[test]
@@ -210,6 +284,9 @@ mod tests {
             backfill_history: Some(true),
             backfill_interval_secs: Some(300),
             backfill_batch_limit: Some(25),
+            backfill_request_spacing_ms: Some(500),
+            backfill_full_listing_interval_days: Some(3),
+            backfill_unversioned_refresh_days: Some(10),
         };
         assert_eq!(config.timeout_or_default(), 60);
         assert_eq!(config.thinking_level_or_default(), ThinkingLevel::Think);
@@ -218,6 +295,14 @@ mod tests {
         assert!(config.backfill_history_enabled());
         assert_eq!(config.backfill_interval_secs_or_default(), 300);
         assert_eq!(config.backfill_batch_limit_or_default(), 25);
+        assert_eq!(config.backfill_request_spacing_ms_or_default(None), Ok(500));
+        assert_eq!(config.backfill_full_listing_interval_days_or_default(), 3);
+        assert_eq!(config.backfill_unversioned_refresh_days_or_default(), 10);
+        // The flag overrides the key, and 0 turns the spacing off.
+        assert_eq!(
+            config.backfill_request_spacing_ms_or_default(Some(0)),
+            Ok(0)
+        );
     }
 
     #[test]
@@ -242,6 +327,9 @@ mod tests {
             backfill_history: Some(false),
             backfill_interval_secs: None,
             backfill_batch_limit: None,
+            backfill_request_spacing_ms: None,
+            backfill_full_listing_interval_days: None,
+            backfill_unversioned_refresh_days: None,
         };
 
         let json = serde_json::to_value(&config).unwrap();
@@ -262,7 +350,8 @@ mod tests {
             "allow-login": true,
             "backfill-history": true,
             "backfill-interval-secs": 600,
-            "backfill-batch-limit": 100
+            "backfill-batch-limit": 100,
+            "backfill-request-spacing-ms": 600001
         });
 
         let config: AskConfig = serde_json::from_value(json).unwrap();
@@ -277,6 +366,18 @@ mod tests {
         assert!(config.backfill_history_enabled());
         assert_eq!(config.backfill_interval_secs_or_default(), 600);
         assert_eq!(config.backfill_batch_limit_or_default(), 100);
+        assert_eq!(config.backfill_request_spacing_ms, Some(600_001));
+        assert_eq!(
+            config.backfill_request_spacing_ms_or_default(None),
+            Err(
+                "[ask] backfill-request-spacing-ms is 600001; it must be at most 600000 (milliseconds)"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            config.backfill_request_spacing_ms_or_default(Some(600_000)),
+            Ok(600_000)
+        );
     }
 
     #[test]

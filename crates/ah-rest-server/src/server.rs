@@ -125,6 +125,12 @@ pub struct Server {
 /// ```
 pub struct BoundServer {
     listener: TcpListener,
+    /// SDS5: the token-only session listener, when the embedding daemon
+    /// attached one ([`BoundServer::with_session_listener`]).
+    session_listener: Option<TcpListener>,
+    /// The deployment's token issuer, with which the session listener's gate
+    /// verifies every token it admits.
+    session_tokens: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
     app: Router,
     acp_gateway: Option<AcpGateway>,
     /// Supervisor handle started right before `serve()` begins so its
@@ -151,9 +157,26 @@ pub struct BoundServer {
     product_worker_pool: sqlx::AnyPool,
 }
 
+/// A [`Server`] construction or bind step, on the heap.
+///
+/// Building a server is deep in an unoptimized build: the boot `async fn`,
+/// `build_app` and the axum/tower layering under it take close to a megabyte
+/// of stack (measured October 2026). On top of that, every caller's poll
+/// frame keeps stack slots for each future it awaits, a few hundred kilobytes
+/// per test helper or test body that awaits these steps inline. Tests that
+/// start servers from their body on a 2 MiB test thread overflowed it. These
+/// steps therefore hand their callers a pointer instead of a state machine to
+/// embed, like [`DefaultServerDependencies::new`].
+pub type ServerFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ServerResult<T>> + Send>>;
+
 impl Server {
     /// Create a new server instance
-    pub async fn new(config: ServerConfig) -> ServerResult<Self> {
+    pub fn new(config: ServerConfig) -> ServerFuture<Self> {
+        Box::pin(Self::new_unboxed(config))
+    }
+
+    async fn new_unboxed(config: ServerConfig) -> ServerResult<Self> {
         // Real-hosted credential/config rejection must happen before dependency
         // construction opens the product database. `with_state` repeats the
         // check for callers that inject their own state.
@@ -164,8 +187,12 @@ impl Server {
     }
 
     /// Construct a server from an already-built app state (used for custom dependencies)
-    pub async fn with_state(config: ServerConfig, state: AppState) -> ServerResult<Self> {
-        Self::with_state_and_dependency_tasks(config, state, Vec::new()).await
+    pub fn with_state(config: ServerConfig, state: AppState) -> ServerFuture<Self> {
+        Box::pin(Self::with_state_and_dependency_tasks(
+            config,
+            state,
+            Vec::new(),
+        ))
     }
 
     async fn with_state_and_dependency_tasks(
@@ -180,7 +207,7 @@ impl Server {
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
         // EX11: register the database so the LIVE per-tenant plugin enable/disable
-        // handlers persist enablement to the durable `extras` config fragment and
+        // handlers persist enablement to the durable `extensions` config fragment and
         // regenerate the host-file projection FROM configuration (survives restart),
         // rather than only mutating the ephemeral in-memory enablement registry.
         crate::plugin_tenancy::register_plugin_db(&state.db);
@@ -508,24 +535,20 @@ impl Server {
             let pool = state.background_db.pool().clone();
             // Phase F.13: attach the system-task handler so the
             // dispatcher routes audit-log-reap sentinel payloads to the
-            // in-process reaper instead of POSTing to /api/v1/tasks.
+            // in-process reaper.
             let system_task_handler: std::sync::Arc<
                 dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
             > = std::sync::Arc::new(
                 crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
             );
-            let rest_dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
-                format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0)),
-                None,
-            )
-            .with_system_task_handler(system_task_handler);
-            // WA5: a `Task` target is created through admission in process,
-            // with the occurrence as its caller and idempotency key and the
-            // schedule's `timeout_secs` as its `max-runtime`.
-            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(
-                state.clone(),
-                rest_dispatcher,
-            );
+            // WA5: every target is dispatched in process — a `Task` target
+            // through admission (the occurrence as its caller and
+            // idempotency key, `timeout_secs` as its `max-runtime`), a
+            // delegated-agent inbound through the inbound route's body, a
+            // cancel through the task-cancel route's body. The runner is
+            // spawned before the server binds, so it has no port to call.
+            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
+                .with_system_task_handler(system_task_handler);
             let clock = ah_scheduled_tasks_runtime::SystemClock::new();
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),
@@ -553,6 +576,23 @@ impl Server {
                 state.task_controller.clone(),
             );
             dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
+        }
+        // Account limits (AL6): keep this device's credential expiry facts
+        // current from the registry's local metadata. Only the open server
+        // serves the account limits tables (see `account_limits_routes`).
+        if !is_real_hosted(&config) {
+            if let (Some(registry), Some(device_id)) = (
+                config.credential_registry.clone(),
+                config.account_limits_device_id.clone(),
+            ) {
+                let deriver = crate::account_limits_facts::spawn_credential_facts_deriver(
+                    std::sync::Arc::clone(&state.db),
+                    registry,
+                    device_id,
+                    ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                );
+                dependency_tasks.push(deriver.abort_handle());
+            }
         }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
@@ -623,9 +663,9 @@ impl Server {
     }
 
     /// Replace the per-bot worker [`MessageHandler`] with a custom one
-    /// (production deployments use [`crate::channel_inbound::AckHandler`]
-    /// or [`crate::channel_inbound::RealAgentHandler`]; integration tests
-    /// inject a scripted handler).
+    /// (production deployments use [`crate::channel_inbound::AckHandler`] or
+    /// conversation dispatch, `crate::conversation_dispatch`; integration
+    /// tests inject a scripted handler).
     ///
     /// The handler is stored on the server and applied to every per-bot
     /// worker spawned by [`ah_bot_manager::BotSupervisor`] when
@@ -661,12 +701,20 @@ impl Server {
         auth_config.log_startup_summary();
 
         // Build tenant middleware config
+        // Self-Hosted-Fleet M5: the signer the embedding process shares with
+        // its fleet gateway, else the one derived from the session secret.
+        let recording_upload_tokens =
+            crate::recording_upload_auth::RecordingUploadTokens::for_server(
+                config.recording_upload_tokens.as_ref(),
+                auth_config.jwt_secret.as_deref(),
+            );
         let tenant_config = TenantMiddlewareConfig {
             deployment_mode: config.deployment_mode,
             auth_config,
             hosted_platform: Some(state.hosted_platform.clone()),
             hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
+            recording_upload_tokens,
         };
         let novnc_tenant_config = tenant_config.clone();
 
@@ -675,11 +723,23 @@ impl Server {
         // multi-tenant requests are bucketed by TenantContext instead of by a
         // shared proxy/client IP. CORS remains before tenant resolution so
         // browser preflights are handled before auth requirements.
-        // The order is: request ID -> tracing -> compression -> CORS -> tenant -> rate limiting -> SDK auth.
+        // The order is: request ID -> tracing -> compression -> CORS -> data-endpoint auth -> tenant -> rate limiting -> SDK auth.
         let middleware_stack = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
-            .layer(TraceLayer::new_for_http())
+            // The request span records the method and the path only, never
+            // the query: a query can carry a single-use secret (the WebUI's
+            // login code, SDS5) and must not reach the log.
+            .layer(TraceLayer::new_for_http().make_span_with(
+                |request: &axum::http::Request<axum::body::Body>| {
+                    tracing::debug_span!(
+                        "request",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                        version = ?request.version(),
+                    )
+                },
+            ))
             .layer(CompressionLayer::new())
             .layer({
                 if config.enable_cors {
@@ -703,6 +763,17 @@ impl Server {
                         ])
                 }
             })
+            // SDS5: data endpoints (`/api/v1/chat-history/*`) never take the
+            // tenant middleware's unauthenticated tenant-zero path. This layer
+            // authenticates their callers (session capability token, UI
+            // credential) and injects the tenant context itself, or leaves a
+            // REST credential to the tenant middleware to validate; it also
+            // refuses a session capability token on every other route. See
+            // `crate::data_auth`.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::data_auth::data_endpoint_auth_middleware,
+            ))
             // Tenant middleware resolves TenantContext/TeamContext for every
             // downstream authorization layer. Keep this before session scope:
             // the real hosted PostgreSQL regression asserts an owning-team
@@ -917,6 +988,12 @@ impl Server {
                 "/credentials/:id/reset",
                 post(handlers::credentials::reset_credential),
             )
+            // Production login-mailbox entry point (Inbound Email M3B, the
+            // CM5 broker wiring): owner-scoped login mailboxes — set up,
+            // rotate, revoke, open/take/close a pending login. Every route
+            // answers 404 inbound-mailboxes-not-configured on a server
+            // without [inbound-email]. See handlers/login_mailboxes.rs.
+            .merge(handlers::login_mailboxes::routes())
             // General admin-gated config reload (EX15) — reload server
             // configuration without a restart, reporting per-subsystem effects.
             // The `marketplace` subsystem re-scans the signed registry + offered
@@ -1124,6 +1201,12 @@ impl Server {
             .route(
                 "/login-requests/:id",
                 get(handlers::login::get_login_request),
+            )
+            // GET /login-requests/{id}/enrollment - hard-credential enrollment step
+            // status (metadata only; the ceremonies run on the profile's host).
+            .route(
+                "/login-requests/:id/enrollment",
+                get(handlers::login::get_login_enrollment),
             )
             // GET /login-requests/{id}/surface - viewer-centric surface selection
             .route(
@@ -1795,6 +1878,25 @@ impl Server {
                 "/sessions/:id/execution-contract",
                 get(handlers::execution_profiles::get_session_execution_contract),
             )
+            // Binding budgets and conversation dispatch (WA5)
+            .route(
+                "/binding-budgets/:binding",
+                get(handlers::bindings::get_binding_budget)
+                    .put(handlers::bindings::put_binding_budget)
+                    .delete(handlers::bindings::delete_binding_budget),
+            )
+            .route(
+                "/conversation-dispatches",
+                get(handlers::bindings::list_conversation_dispatches),
+            )
+            .route(
+                "/conversation-dispatches/:id/approve",
+                post(handlers::bindings::approve_conversation_dispatch),
+            )
+            .route(
+                "/conversation-dispatches/:id/reject",
+                post(handlers::bindings::reject_conversation_dispatch),
+            )
             // Drafts
             .route("/drafts", get(handlers::drafts::list_drafts))
             .route("/drafts", post(handlers::drafts::create_draft))
@@ -2012,6 +2114,10 @@ impl Server {
             .route(
                 "/chat-history/sessions/:id",
                 get(handlers::chat_history::get_session_detail),
+            )
+            .route(
+                "/chat-history/facets",
+                get(handlers::chat_history::get_facets),
             )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
@@ -2405,6 +2511,27 @@ impl Server {
                     put(handlers::vault_objects::put_object)
                         .get(handlers::vault_objects::get_object),
                 )
+                // Blind device-enrollment relay (Self-Hosted-Fleet M7, G2): the
+                // joiner's request and the approver's grant, both opaque.
+                .route(
+                    "/vault/enrollments",
+                    post(handlers::vault_enrollments::post_request)
+                        .get(handlers::vault_enrollments::list_requests),
+                )
+                .route(
+                    "/vault/enrollments/:id",
+                    get(handlers::vault_enrollments::get_request)
+                        .delete(handlers::vault_enrollments::delete_request),
+                )
+                .route(
+                    "/vault/enrollments/:id/grant",
+                    put(handlers::vault_enrollments::put_grant),
+                )
+                // Remote LLM proxy: open server only (`llm_proxy_routes`).
+                .merge(llm_proxy_routes())
+                // Account limits dashboard: open server only, like the proxy's
+                // tables (`account_limits_routes`).
+                .merge(account_limits_routes())
         } else {
             api_routes
         };
@@ -2428,6 +2555,36 @@ impl Server {
                     post(handlers::api_key_session::api_key_session),
                 )
                 .route("/auth/token", post(handlers::api_key_session::token_grant))
+                // SDS5: the WebUI's one-time login exchange. Only redeems a
+                // code minted over the control socket (`ah webui --open`);
+                // nothing on HTTP mints one.
+                .route("/auth/ui-login", get(crate::data_auth::ui_login))
+                // SDS6: step-up and the data-source audit view. Human-UI-only
+                // (`crate::data_auth::is_human_ui_route`): the data-auth layer
+                // admits a GUI token or the WebUI cookie and nothing else.
+                .route(
+                    "/auth/step-up",
+                    get(crate::data_access::handlers::step_up_status)
+                        .post(crate::data_access::handlers::step_up)
+                        .delete(crate::data_access::handlers::end_step_up),
+                )
+                .route(
+                    "/auth/step-up/passphrase",
+                    put(crate::data_access::handlers::set_passphrase)
+                        .delete(crate::data_access::handlers::clear_passphrase),
+                )
+                .route(
+                    "/auth/step-up/passkey/challenge",
+                    post(crate::data_access::handlers::passkey_challenge),
+                )
+                .route(
+                    "/auth/step-up/passkey",
+                    post(crate::data_access::handlers::register_passkey),
+                )
+                .route(
+                    "/audit/data-sources",
+                    get(crate::data_access::handlers::list_audit),
+                )
         } else {
             api_routes
         };
@@ -2522,6 +2679,10 @@ impl Server {
         if let Some(mock_state) = &state.mock_control_state {
             let mock_router = crate::mock_control::mock_control_router();
             router = router.merge(mock_router.with_state(mock_state.clone()));
+            // The account limits seeding and WebUI sign-in routes need the
+            // application state (the real store and UI auth), so they stay
+            // `Router<AppState>` and take it below (AL5).
+            router = router.merge(crate::mock_account_limits::mock_account_limits_router());
             router = router.layer(axum::middleware::from_fn_with_state(
                 mock_state.clone(),
                 crate::mock_control::mock_expectation_middleware,
@@ -2801,7 +2962,11 @@ impl Server {
     ///
     /// bound.serve().await?;
     /// ```
-    pub async fn bind(mut self) -> ServerResult<BoundServer> {
+    pub fn bind(self) -> ServerFuture<BoundServer> {
+        Box::pin(self.bind_unboxed())
+    }
+
+    async fn bind_unboxed(mut self) -> ServerResult<BoundServer> {
         let addr = self.config.bind_addr;
         info!("Binding server to {}", addr);
 
@@ -2850,7 +3015,14 @@ impl Server {
     /// must discover the concrete address before constructing the server. The
     /// configured address must exactly match the listener so security and URL
     /// derivation never describe a different interface than the one served.
-    pub async fn bind_with_listener(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
+    pub fn bind_with_listener(self, listener: TcpListener) -> ServerFuture<BoundServer> {
+        Box::pin(self.bind_with_listener_unboxed(listener))
+    }
+
+    async fn bind_with_listener_unboxed(
+        mut self,
+        listener: TcpListener,
+    ) -> ServerResult<BoundServer> {
         let configured_addr = self.config.bind_addr;
         let actual_addr = match listener.local_addr() {
             Ok(actual_addr) => actual_addr,
@@ -2952,6 +3124,8 @@ impl Server {
         let product_worker_pool = self.pending_state.background_db.pool().clone();
         Ok(BoundServer {
             listener,
+            session_listener: None,
+            session_tokens: std::sync::Arc::clone(&self.pending_state.sdk_tokens),
             app: self.app,
             acp_gateway: self.acp_gateway,
             bot_supervisor,
@@ -3627,6 +3801,90 @@ fn start_imap_inbound_source(
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
 }
 
+/// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
+/// milestone M3): device tokens, device revocation, the proxy service token,
+/// introspection and the CA fingerprint report. Mounted on the open server
+/// only: a remote proxy serves one user's or one team's devices; hosted
+/// multi-tenant proxying is a non-goal. `tokens/introspect` (POST) and
+/// `registration` (PUT) authenticate a proxy service token themselves and are
+/// tenant-exempt (`middleware::tenant::is_llm_proxy_service_request`). Built in
+/// a function of its own, like [`inbound_email_routes`], so its router
+/// temporaries do not enlarge `build_app`'s frame, which debug builds keep
+/// close to a test thread's stack size.
+#[inline(never)]
+fn llm_proxy_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/llm-proxy/device-tokens",
+            post(handlers::llm_proxy::issue_device_token),
+        )
+        .route(
+            "/llm-proxy/service-tokens",
+            post(handlers::llm_proxy::issue_service_token),
+        )
+        .route("/llm-proxy/tokens", get(handlers::llm_proxy::list_tokens))
+        .route(
+            "/llm-proxy/tokens/introspect",
+            post(handlers::llm_proxy::introspect),
+        )
+        .route(
+            "/llm-proxy/tokens/:token_id",
+            axum::routing::delete(handlers::llm_proxy::revoke_token),
+        )
+        .route(
+            "/llm-proxy/devices/:device_id/revoke",
+            post(handlers::llm_proxy::revoke_device),
+        )
+        .route(
+            "/llm-proxy/devices/:device_id/allow",
+            post(handlers::llm_proxy::allow_device),
+        )
+        .route(
+            "/llm-proxy/registration",
+            get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
+        )
+}
+
+/// The account limits dashboard's routes, relative to `/api/v1`
+/// (`specs/Account-Limits-Dashboard.md` § REST API: the reads of milestone
+/// AL3, the ingest of AL15 and the manual refresh of AL11). An SDS5 data
+/// endpoint of the `account-limits` source (`crate::data_auth`). Open server
+/// only: its tables are among the real-hosted posture's unserved tenant
+/// tables (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`). Built in a
+/// function of its own, like [`llm_proxy_routes`], to keep its router
+/// temporaries out of `build_app`'s frame.
+#[inline(never)]
+fn account_limits_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/account-limits",
+            get(handlers::account_limits::list_account_limits),
+        )
+        .route(
+            "/account-limits/events",
+            get(handlers::account_limits::account_limits_events),
+        )
+        // `POST /account-limits/observations:batch` (AL15) shares the
+        // `{account_id}` pattern: an account id always holds `:`, so the
+        // ingest's segment names no account (see the handler).
+        .route(
+            "/account-limits/:account_id",
+            get(handlers::account_limits::get_account_limits)
+                .post(handlers::account_limits::post_account_limits_item),
+        )
+        // Manual refresh (AL11). `refresh` names no account (an account id
+        // always holds `:`), so the static route and the `{account_id}`
+        // pattern never overlap.
+        .route(
+            "/account-limits/refresh",
+            post(handlers::account_limits::refresh_all_account_limits),
+        )
+        .route(
+            "/account-limits/:account_id/refresh",
+            post(handlers::account_limits::refresh_account_limits),
+        )
+}
+
 /// The inbound-email routes, relative to `/api/v1`. Built in a function of
 /// their own so their router temporaries do not enlarge `build_app`'s frame,
 /// which debug builds already keep close to a test thread's stack size.
@@ -3665,6 +3923,18 @@ fn should_start_unported_global_supervisors(config: &ServerConfig) -> bool {
 }
 
 impl BoundServer {
+    /// Also serve the application on `listener` as the daemon's **session
+    /// listener** (SDS5): every request there must carry a session capability
+    /// token (on a data endpoint) or an SDK token, and is refused with `401`
+    /// otherwise ([`crate::data_auth::session_listener_gate`]). It is the only
+    /// daemon port a sandbox is allowed to reach (the Linux per-port exception,
+    /// the macOS Seatbelt carve-out), because the main port's other routes
+    /// take the unauthenticated tenant-zero path.
+    pub fn with_session_listener(mut self, listener: TcpListener) -> Self {
+        self.session_listener = Some(listener);
+        self
+    }
+
     /// Get the actual local address the server is bound to.
     ///
     /// This is particularly useful when the server was configured to bind to port 0,
@@ -3758,6 +4028,8 @@ impl BoundServer {
 
         let BoundServer {
             listener,
+            session_listener,
+            session_tokens,
             app,
             acp_gateway,
             bot_supervisor,
@@ -3770,7 +4042,37 @@ impl BoundServer {
             product_worker_pool,
         } = self;
 
-        let rest_server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+        // SDS5: the session listener serves the same application behind the
+        // token-only gate. It lives exactly as long as the main listener: the
+        // guard aborts it when `serve` returns.
+        let _session_listener_guard = session_listener.map(|session_listener| {
+            if let Ok(addr) = session_listener.local_addr() {
+                info!("Serving the token-only session listener on {addr}");
+            }
+            let gated = app.clone().layer(axum::middleware::from_fn_with_state(
+                session_tokens,
+                crate::data_auth::session_listener_gate,
+            ));
+            crate::channel_inbound::AbortOnDrop(tokio::spawn(async move {
+                if let Err(error) = axum::serve(
+                    session_listener,
+                    gated.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                {
+                    warn!(%error, "the session listener stopped");
+                }
+            }))
+        });
+
+        // The peer address reaches handlers as `ConnectInfo`: the remote LLM
+        // proxy routes refuse to issue a token over plain HTTP to a
+        // non-loopback peer (`handlers::llm_proxy`, decision Q29).
+        let rest_server = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown);
 
         // M3: the supervisor's per-bot workers run as a detached task
         // tree owned by the BotSupervisorHandle.  We park the handle on
@@ -3928,19 +4230,11 @@ async fn start_bot_supervisor_from_state(
         DefaultHandlerFactory, DispatcherBotFactory, HandlerFactory, StaticHandlerFactory,
     };
     use crate::channel_inbound::PlatformBotHooks;
-    use std::path::PathBuf;
     use std::sync::Arc;
-
-    let workspace_root = config
-        .workspace_root
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let handler_factory: Arc<dyn HandlerFactory> = match pending_handler {
         Some(handler) => Arc::new(StaticHandlerFactory(handler)),
-        None => Arc::new(DefaultHandlerFactory {
-            workspace_root: workspace_root.clone(),
-        }),
+        None => Arc::new(DefaultHandlerFactory),
     };
 
     // M2 + M5: build the deep-link onboarding hooks unconditionally so
@@ -4005,7 +4299,9 @@ async fn start_bot_supervisor_from_state(
         handler_factory,
         telegram_api_override: state.platform_telegram_client.clone(),
         telegram_api_per_row: supervisor_per_row,
-        workspace_root,
+        // WA5: a row that names an agent or an execution profile dispatches
+        // its messages onto tasks through this server's admission.
+        conversation_state: Some(state.clone()),
         webhook_inboxes: state.webhook_inboxes.clone(),
     };
 
@@ -4050,10 +4346,9 @@ async fn build_default_chat_dispatcher(
     state: &AppState,
 ) -> Option<crate::channel_inbound::ChannelInboundDispatcher> {
     use crate::channel_inbound::{
-        AckHandler, MessageHandler, PlatformBotHooks, RealAgentHandler, dispatcher_from_state,
+        AckHandler, MessageHandler, PlatformBotHooks, dispatcher_from_state,
     };
     use ah_local_db::{TenantContext, TenantId};
-    use std::path::PathBuf;
 
     // Build a transient ChannelRegistry snapshot from the DB.  This is
     // the same snapshot that built the shared channel_router at startup;
@@ -4124,32 +4419,17 @@ async fn build_default_chat_dispatcher(
         Err(_) => TenantContext::default(),
     };
 
-    // Pick the handler based on the first registration's `agent` field.
-    // Today: one registration → one handler.  Multi-channel-with-different-
-    // agents wiring lands in M3.
-    let workspace_root = config
-        .workspace_root
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let handler: std::sync::Arc<dyn MessageHandler> = registry
-        .channels
-        .values()
-        .find_map(|reg| reg.agent().map(str::to_string))
-        .map(|agent_name| {
-            let agent_workspace = registry
-                .channels
-                .values()
-                .find_map(|reg| reg.workspace().map(PathBuf::from))
-                .unwrap_or_else(|| workspace_root.clone());
-            info!(
-                agent = %agent_name,
-                workspace = %agent_workspace.display(),
-                "chat dispatcher will invoke real agent per message"
-            );
-            std::sync::Arc::new(RealAgentHandler::for_agent(&agent_name, agent_workspace))
-                as std::sync::Arc<dyn MessageHandler>
-        })
-        .unwrap_or_else(|| std::sync::Arc::new(AckHandler) as std::sync::Arc<dyn MessageHandler>);
+    // A registration that names an agent or an execution profile dispatches
+    // its messages onto tasks through admission (WA5 conversation dispatch);
+    // otherwise the bundled acknowledgement handler answers.
+    let conversation_dispatch = registry.channels.values().any(|reg| {
+        reg.agent().is_some()
+            || reg
+                .config
+                .get(crate::conversation_dispatch::EXECUTION_PROFILE_KEY)
+                .is_some_and(|value| !value.trim().is_empty())
+    });
+    let handler: std::sync::Arc<dyn MessageHandler> = std::sync::Arc::new(AckHandler);
 
     // Determine which channel types carry the M2 `purpose = "platform"`
     // marker so the dispatcher knows to route those by binding lookup.
@@ -4172,6 +4452,11 @@ async fn build_default_chat_dispatcher(
         dispatcher_tenant,
         handler,
     )?;
+    let dispatcher = if conversation_dispatch {
+        dispatcher.with_conversation_dispatch(state.clone())
+    } else {
+        dispatcher
+    };
 
     let dispatcher = platform_channel_types
         .iter()

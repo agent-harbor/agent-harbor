@@ -1,6 +1,7 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
 <!-- cspell:words unenroll -->
+<!-- cspell:ignore Awork -->
 
 ### Purpose
 
@@ -1125,6 +1126,16 @@ Optional fields (present only when available):
 - `executive_summary`: Human-readable summary of task progress from the loop driver. Absent when not written by the loop driver.
 - `elapsed_ms`: Milliseconds elapsed since `created_at`. Server-computed.
 
+In a hosted deployment the loop-driver fields (`loop_state`, `iteration`,
+`phase`, `executive_summary` and the loop-state session ids) are read from
+`.ah/loop-state/loop-state.json` in the task's workspace on the task's
+executor, with a bounded wait (5 s), and so are `GET /api/v1/tasks/{id}/sessions`
+(with `task-config.json`) and `GET /api/v1/tasks/{id}/features`
+(`feature-catalog.json`). An executor that is not connected or does not answer
+leaves them absent and the route still answers `200`. `GET /api/v1/tasks` never
+reads them in a hosted deployment
+([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+
 Response `404 Not Found` when the task does not exist.
 
 #### Stream Task Events
@@ -1420,6 +1431,10 @@ Task-level lifecycle control fans out to every active session belonging to the t
 - `POST /api/v1/tasks/{id}/resume` → `POST /api/v1/sessions/{sessionId}/resume` for every paused/pausing session.
 - `POST /api/v1/tasks/{id}/stop` → `POST /api/v1/sessions/{sessionId}/stop` (graceful) for every active session.
 - `DELETE /api/v1/tasks/{id}` → `DELETE /api/v1/sessions/{sessionId}` (immediate cancel) for every active session.
+
+A stop or cancel is honoured at every point of a session's launch, not only once its agent runs. A session stopped or cancelled while `queued` is never claimed; one stopped or cancelled after the executor claimed it — while it is `provisioning`, or once it reads `running` but before its agent process is started — ends `stopped` or `cancelled`, its provisioned workspace is released, and its agent is never started. A stop or cancel that arrives while the executor is spawning the agent waits for the spawn and then stops the started agent.
+
+Stopping or cancelling a running session ends every process of its launch, the agent included, whether or not the agent is responsive. An ACP agent leads a process group of its own (its ACP client starts it so, because agent wrappers reparent their payloads), which the signals that end its launch do not reach: the executor's retirement of the launch's process group, the recorder's termination of its terminal's process group and the terminal's hang-up all stop at the ACP client. So an ACP client told to terminate (`SIGTERM`, `SIGHUP` or `SIGINT`) first retires its agent's process group, `SIGTERM` to the group, up to one second for the agent to exit and then `SIGKILL` to the group, and only then exits by that signal. An agent that is busy in a tool call or a streaming response, never reads its closed input, or ignores `SIGTERM`, therefore stops with its session. A process that leaves the agent's group (`setsid`, `setpgid`) is outside this guarantee. On Windows the launch runs in a Job object, which the agent inherits, and retiring the launch retires the Job.
 
 Request body (pause):
 
@@ -2610,6 +2625,8 @@ Implemented M7 snapshot endpoints:
 - `GET /api/v1/snapshots/{a}/diff?against={b}` — diff two AgentHarborFS snapshots by local id or `ah1s:` content id. This is the fundamental primitive every other snapshot-derived diff endpoint reduces to.
 - `PUT /api/v1/snapshots/{id}/files/{path}`, `DELETE /api/v1/snapshots/{id}/files/{path}`, and `POST /api/v1/snapshots/{id}/directories/{path}` — registered mutation guards that return `403 Forbidden` because snapshots are immutable/read-only resources.
 
+**Hosted deployments.** A hosted session's snapshots are held by its executor, and the server keeps their registry entries. `GET /api/v1/snapshots` lists the organization's executor-held snapshots (of the sessions the caller may address) with its own, filtered by `sessionId` and `branchId`; `GET /api/v1/snapshots/{id}` answers the registry's record; `GET /api/v1/snapshots/{a}/diff?against={b}` is computed by the executor, and both must be snapshots of the same session (`400` otherwise); `DELETE /api/v1/snapshots/{id}` and `POST /api/v1/sessions/{id}/fs-snapshots/reclaim` delete the snapshot on its executor, then its registry entry. Another organization's snapshot answers as a missing one; an executor that is not connected is `503 {"code": "executor_unavailable"}` and the entry is kept ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+
 Implemented M8 AgentHarborFS branch endpoints:
 
 - `GET /api/v1/branches` — list AgentHarborFS task-management branches, optionally filtered by `workspacePath` or `sessionId`.
@@ -2637,7 +2654,7 @@ implementations.
 
 Implemented Editor-Support M29 AgentHarborFS sync endpoints:
 
-- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)).
+- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)). In a hosted deployment the blob of a hosted session's snapshot is read from the session's executor, which holds the content: the request names the snapshot (`?snapshot={id}`), and the executor releases the blob only if that snapshot contains it; without `?snapshot` a blob the server does not hold itself is `404`, and the answer names that form. `GET /api/v1/agentharborfs/snapshots/{id}/manifest` likewise serves such a snapshot's manifest from its executor.
 - `GET /api/v1/agentharborfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
 - `GET /api/v1/agentharborfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
 - `GET /api/v1/agentharborfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
@@ -2658,7 +2675,7 @@ Implemented M10 session branching endpoint:
 
 - `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentHarborFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
 
-  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The server never materializes a snapshot or runs a branch itself. The executor protocol cannot yet fork a workspace at a snapshot, so until it can, both branch routes answer `501 Not Implemented` for a hosted session. The refusal comes after the parent is authorized (another organization's session is still `404`) and before any side effect ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches-decided-placement-not-yet-implemented)).
+  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The snapshot is resolved against the parent's timeline (the server's registry of the snapshots that executor holds); the executor then forks it into a new workspace beside the parent's (`<parent of the workspace>/.ah-session-branches/<child>`) with an AgentHarborFS branch of its own, and the child is placed on that executor, and only there, atomically with its row. `workspaceMount` and `branchId` are the executor's. The server never materializes a snapshot or runs a branch itself. Another organization's session is `404`; a parent whose executor is not connected is `503 {"code": "executor_unavailable"}`, before any session exists. The child carries its parent's conversation by prompt replay: the parent's executor answers the user turns its own recording of the parent holds, the child is launched with them and then the injected message, and the response carries `"contextReconstruction": "replay"` with a warning (an executor's launch cannot resume a native session); a parent its executor recorded nothing for leaves both absent. A branch that fails after the fork (its placement, or a dropped request) has its fork discarded on the executor ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches)).
 
   Request:
 
@@ -2692,6 +2709,8 @@ Implemented M10 session branching endpoint:
 
   The child workspace is materialized from the requested snapshot, not from the parent's current head. Parent/child DAG metadata is exposed through `parentSessionIds`, `forkedFrom`, `agentharborfsBranchId`, `baseSnapshot`, and `headSnapshot` on session and task-session responses.
 
+  When the child's agent cannot resume the parent's session (`agy`; see [Agent-Time-Travel.md](../Agent-Time-Travel.md)), the child is launched fresh with the parent's user turns, then the injected message, replayed as its prompt. The response then also carries `"contextReconstruction": "replay"` and `contextReconstructionWarning`, and the child session reports the same two fields, as does a dormant session resumed by replay. Both are absent otherwise.
+
 Snapshot diff returns:
 
 ```json
@@ -2724,6 +2743,8 @@ Task-associated context files are files in (or near) a task's workspace that the
 The append endpoint backs the WebUI's [Manager-message popup](../WebUI-PRD.md#active-agents-row--manager-popup): the popup writes user follow-up to the task's `instructions` context file, which the Manager Agent reads on its next iteration.
 
 The API is **deliberately generic and abstract**. The daemon lists files by short stable names without hardcoding what each name means. Interpretation of edits is the manager agent's job; the daemon never parses file contents.
+
+**Hosted deployments.** A hosted task's context files are in its workspace on its executor, and every route below reads, writes and stats them there, with the same listing, ETags and preconditions. A registered path (`taskContextFiles`) is checked lexically at task creation against the task's `workspace_path` (absolute, below `<workspace>/.ah/`, no `.` or `..` component), never resolved on the server; the executor confines it below the workspace again. An executor that is not connected answers `503 {"code": "executor_unavailable"}`.
 
 - `GET /api/v1/tasks/{id}/context-files` → list registered + auto-discovered entries with filesystem metadata populated.
 
@@ -3367,10 +3388,13 @@ Every replica of a deployment signs them with the deployment's
   already runs on. Nothing qualifying is `409 no_matching_executor`, before any
   session exists. A fleet with nothing connected reports `executor.connected`
   in `unmet`. The sub-session's outcome never finalizes its task; the task is
-  final once all of its sessions are. The hosted task graph (and so
-  graph-node admission), loop state, memory and context files answer `501`:
-  they are task state the server kept at the task's workspace path, and a
-  hosted task's workspace is on its executor.
+  final once all of its sessions are. A hosted task's graph (and so
+  graph-node admission), loop state, memory, milestone append and context
+  files are task state in the task's workspace on its executor, and are read
+  and written there; a graph node is placed exactly like a sub-session. When
+  that executor is not connected they answer
+  `503 {"code": "executor_unavailable"}`, never the server's own disk
+  ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 - `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
   includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
 - `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires
@@ -3694,7 +3718,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
   }
   ```
 
-- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and `POST /api/v1/snapshots` answer `501 Not Implemented` (after authorization): a hosted session's workspace is on its executor, and the hosted server never reads or writes it. The same holds for the task diff, task milestones, `resolve-path`, the session file and diff routes' local git fallback, the `workspacePath` list filters, the editor stash and a sub-session's named worktree ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and the `sessionId` form of `POST /api/v1/snapshots` act on the session's executor: the snapshot is taken in the executor's own AgentHarborFS snapshot service, which holds it, the server records only its registry entry (`fs_snapshots`, provider `agentharborfs-executor`), and a seek view is materialized beside the workspace on the executor (`mountPath` is the executor's). The task diff, task milestones, `resolve-path`, the editor stash and a sub-session's named worktree run on the task's or session's executor the same way. Each answers `503 {"code": "executor_unavailable"}` when that executor is not connected, never the server's own disk, and `400` ("the executor refused the workspace path") when the workspace is not one the executor serves: outside the directories it serves session workspaces from, or one of the executor daemon's own directories, a directory inside one, or one containing one ([Executor-Enrollment.md §6.9](../Executor-Enrollment.md#69-hosted-workspace-operations)); and `400` ("the executor refused the session identity …") when the workspace's configuration names an `agent-session-user` equivalent to the executor daemon itself ([Executor-Enrollment.md §2.3.3](../Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)). A hosted task's or session's `workspace_path` is checked only lexically at creation (absolute as `/…` or `C:\…`, no `..` component, no control character; otherwise `400`), since the server does not know which directories the executor serves. The session file and diff routes' local git fallback (a session with no executor placement) and the `workspacePath` list filters still answer `501` ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
   Request:
 
@@ -4996,7 +5020,34 @@ idempotencyKey?, createdAt }`, where `contract` is the content-addressed
   the task; `404` for a task admitted before contracts existed.
 - ✓ `GET /api/v1/sessions/{id}/execution-contract` → the contract the session
   launches under: its own (an SDK sub-session's, an operation's), else its
-  task's. The same visibility as the session.
+  task's. The same visibility as the session. A record carries `binding`
+  when a binding started the launch (`schedule:<id>`,
+  `conversation:<channel-id>`; a child's is its parent's), and
+  `caller.kind` is `conversation` for an inbound conversation message.
+- ✓ `GET /api/v1/binding-budgets/{binding}` → the binding's `BindingLedger`
+  (WA5, [Execution Profiles](../Execution-Profiles.md#binding-budgets)):
+  `{ binding, unit, total?, spent, childSpent, remaining?, exhausted,
+unpricedSessions, tasks: [{ taskId, contractId, spent, childSpent, sessions:
+[{ sessionId, status, child, spent, terminal }] }], unfinishedObligations:
+[{ taskId, sessionId, status, child }] }`. `PUT` with
+  `PutBindingBudgetRequest { unit?, total }` sets the lifetime ceiling
+  (raising it is the top-up) and answers the ledger; `DELETE` removes it
+  (`204`; `404` without one). `binding` is `schedule:<id>` or
+  `conversation:<channel-id>` (`400` otherwise). Organization owner or operator
+  (`403` otherwise). An exhausted binding's next launch is refused with `422`
+  `admission_refused`, diagnostic `binding-budget-exhausted`.
+- ✓ `GET /api/v1/conversation-dispatches?state=&limit=` →
+  `ConversationDispatchList { items }`, oldest first: each inbound
+  conversation message dispatched onto a task (WA5,
+  [External Conversation Routing](../External-Conversation-Routing.md#conversation-dispatch)),
+  `{ id, channelId, channelType, conversationId, seq, approval, state, taskId?, reply?,
+refusal?, decidedBy?, outboundMessageId?, deliveredAt?, createdAt }` with
+  `state` one of `launching`, `running`, `refused`, `ready`, `draft`,
+  `approved`, `rejected`, `delivered`. `POST
+/api/v1/conversation-dispatches/{id}/approve` and `…/reject` decide a
+  draft reply (`409` when it is not a draft); an approved reply is delivered
+  once every earlier reply of its conversation is. Organization owner or
+  operator.
 
 #### Marketplace
 
@@ -5070,10 +5121,245 @@ not a marketplace-specific RPC.
   authoritative contract — headers, canonical signing string with a test
   vector, retry deduplication, sender verification — is
   [Communication-Channels.md §"The inbound message API"](../Communication-Channels.md#inbound-email-agent-mailboxes).
-- ☐ `/api/v1/login-mailboxes` (planned, Inbound Email M3B, draft awaiting review) → owner-scoped
-  login mailboxes: mint / list / rotate / revoke an account's inbound login address, open a pending
-  login by sender profile, take its link or code once, close it. User sessions only. Contract:
-  [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point).
+- `/api/v1/login-mailboxes` (Inbound Email M3B) → owner-scoped login mailboxes: the forwarding
+  address of one credential account of the caller, and the pending logins a login driver opens on
+  it. User sessions only (an `ah login` JWT, a user API key, a hosted browser session); a
+  task-scoped SDK token or an executor credential is `403`, no authenticated user is `401`, and
+  another user's or organization's mailbox is `404` (an organization `owner` or `operator` role
+  grants nothing). Every response carries `Cache-Control: no-store`; refusals are Problem+JSON
+  whose `type` ends in the code below. A server without `[inbound-email]` (`mail-domain` or
+  `address-template`) answers every route `404 inbound-mailboxes-not-configured`. Store failures
+  are `503 login-mailbox-unavailable` with `Retry-After`.
+
+  | Method and path                                               | Body                     | Success                                                                            | Refusals                                                                                                                     |
+  | ------------------------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+  | `POST /login-mailboxes`                                       | `{account, slug?}`       | `201 {account, slug, address, registeredAt}`                                       | `400 invalid-account`, `invalid-slug`, `slug-too-long`, `invalid-request`; `409 login-mailbox-exists`, `login-mailbox-limit` |
+  | `GET /login-mailboxes`                                        | —                        | `200 [{account, slug, registeredAt, rotatedAt, pendingLogin}]`                     |                                                                                                                              |
+  | `GET /login-mailboxes/{account}`                              | —                        | `200` (one item)                                                                   | `404 login-mailbox-not-found`                                                                                                |
+  | `POST /login-mailboxes/{account}/rotate`                      | —                        | `200 {account, slug, address, registeredAt}`                                       | `404`                                                                                                                        |
+  | `DELETE /login-mailboxes/{account}`                           | —                        | `204`                                                                              | `404`                                                                                                                        |
+  | `POST /login-mailboxes/{account}/pending-logins`              | `{profile, ttlSeconds?}` | `201 {nonce, profile, senderDomains, expiresAt}`                                   | `400 unknown-sender-profile`, `invalid-ttl` (60-900, default 300), `invalid-request`; `404`                                  |
+  | `POST /login-mailboxes/{account}/pending-logins/{nonce}/take` | —                        | `200 {nonce, senderDomain, link?, code?, consumedAt}`; `204` while nothing is held | `410 pending-login-gone`; `503 login-mail-key-mismatch`; `404`                                                               |
+  | `DELETE /login-mailboxes/{account}/pending-logins/{nonce}`    | —                        | `204`                                                                              | `410 pending-login-gone`; `404`                                                                                              |
+  | `GET /login-mailboxes/{account}/arrivals?since=`              | —                        | `200 [{arrivedAt, senderDomain, authenticated, outcome}]` (metadata only)          | `400 invalid-request` (`since` not RFC 3339); `404`                                                                          |
+  | `POST /login-mailboxes/{account}/activate`                    | the verification record  | `200` (the mailbox, `channelState: active`)                                        | `400 verification-incomplete`, `confirmation-domain-refused`; `409 verification-failed`, `login-mailbox-active`; `404`       |
+
+  The address appears only in the setup and rotate answers (the server keeps only its token's
+  SHA-256); the link or code only in the take answer, which consumes the login. Setup is capped
+  per user (`inbound-email.max-login-mailboxes-per-user`, default 50). A pending login names a
+  sender profile — built-in `claude`, `openai`, `cursor`, `google-forwarding-confirmation`,
+  `yahoo-forwarding-confirmation` (M23 part B), `proton-forwarding-confirmation` (M23 part C), or a
+  deployment-defined `[[inbound-email.login-sender-profiles]]` entry — never raw sender domains;
+  opening one supersedes the mailbox's previous login. Rotate and revoke close the open login and
+  delete its held mail in the same transaction. M23 Tier 2 part T2A adds the channel state: setup
+  takes an optional `channelState` (`active`, the default, or `pending-verification`); the views
+  carry `channelState` and `activatedAt`; on a `pending-verification` mailbox a `purpose: login`
+  open with a login sender profile is `409 channel-not-active`, while an open with `purpose: probe`
+  (the take wipes the link or code) or a forwarding-confirmation profile — including
+  `custom-forwarding-confirmation` with its `confirmationSenderDomain` — is allowed; `arrivals`
+  reads the mailbox's metadata-only arrival record (24-hour retention) and `activate` moves it to
+  `active` after the scope and delivery gate, checking the record against the probe the server saw
+  taken and the arrival record. Contract:
+  [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point);
+  the OpenAPI document lists the routes under the `login-mailboxes` tag.
+
+#### Remote LLM Proxy
+
+The server is the authority a remote `llm-api-proxy serve-remote` defers to
+([Remote-LLM-Proxy-Trust.md](../Remote-LLM-Proxy-Trust.md) § Device authentication,
+§ Certificate distribution). Routes live under `/api/v1/llm-proxy`, on the
+open server only (a remote proxy serves one user's or one team's devices;
+hosted multi-tenant proxying is a non-goal). User routes need REST
+authentication configured on the server: a server that authenticates nobody
+answers `403` `llm_proxy_requires_authentication`, because anyone reaching it
+could mint tokens for a proxy that injects real credentials. Every row is
+scoped to the caller's organization. Contract types:
+`ah_rest_api_contract::llm_proxy`; schemas in `public-repo/api/openapi.json`.
+
+Tokens are 256 random bits, base64url, with a kind prefix: `ahpx_` (device
+proxy token) and `ahps_` (proxy service token). The server stores only the
+SHA-256 of a token; its value appears once, in the issue response.
+
+- `POST /api/v1/llm-proxy/device-tokens` (user session) → `201`
+  `IssuedLlmProxyToken`. Body `{ "device_id": "<32 lowercase hex>", "label"?:
+"...", "expires_in_seconds"?: 3600..31536000 }` (default 90 days). A revoked
+  device is refused with `403` `llm_proxy_device_revoked` until it is allowed
+  again.
+- **Plain HTTP.** Both issuing routes (`device-tokens`, `service-tokens`)
+  answer `403` `llm_proxy_plain_http_refused` to a request that reached the
+  server over plain HTTP from another host: the peer address is not a
+  loopback address, or the peer is a loopback front end whose
+  `X-Forwarded-Proto` has an `http` entry and whose `X-Forwarded-For` is
+  missing or has an entry that is not a loopback address (a front end appends
+  the real client to whatever the client sent). Forwarding headers are consulted only from a loopback
+  peer, and only to refuse. The server has no TLS listener
+  of its own, so a TLS deployment terminates TLS in a front end on the same
+  host. The server TOML key `llm-proxy.allow-plain-http = true` lifts the
+  refusal for a network the operator trusts
+  ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication),
+  decision Q29).
+- `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user
+  session) → `{ "tokens": [LlmProxyTokenSummary] }`, newest first: id, kind,
+  device, label, issuing user, times, `device_revoked` and `active`; never a
+  value or digest. An organization owner or operator sees every token, a
+  member the device tokens they issued.
+- `DELETE /api/v1/llm-proxy/tokens/{token_id}` (user session) → `200` the
+  summary, revoked. A token the caller may not manage answers `404` like a
+  missing one.
+- `POST /api/v1/llm-proxy/devices/{device_id}/revoke` (owner/operator; optional
+  body `{ "reason": "..." }`) → `200` `{ "device_id", "revoked": true,
+"revoked_at", "tokens_revoked" }`. Revokes every token of the device and
+  refuses it new ones. The device id is the one the issuing session reports,
+  so a device revocation stops that id only; cutting off a person also needs
+  their session or API key revoked.
+- `POST /api/v1/llm-proxy/devices/{device_id}/allow` (owner/operator) → `200`
+  `{ "device_id", "revoked": false, ... }`. The device may be issued tokens
+  again; its revoked tokens stay revoked.
+- `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
+  `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ...,
+"scopes"?: ["account-limits:write"] }` (no expiry and no scope by default;
+  an unknown scope is `400`). `account-limits:write` lets the proxy post its
+  limit observations to `POST /api/v1/account-limits/observations:batch`
+  (Account Limits Dashboard AL15; used from AL17). Token listings carry the
+  `scopes`. The proxy reads it from a file only it can read
+  (`--server-service-token-file`, mode `0600`).
+- `POST /api/v1/llm-proxy/tokens/introspect` (**proxy service token only**:
+  `Authorization: Bearer ahps_...`; tenant-exempt, the handler authenticates)
+  → `200`. Body `{ "token": "ahpx_..." }`. After
+  [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662): an active token answers
+  `{ "active": true, "token_id", "device_id", "user_id"?, "org_id",
+"expires_at" }`; anything else answers `{ "active": false, "reason":
+"unknown" | "revoked" | "expired" }` — an answer, never an error a client
+  could take for a transient failure. A token of another organization is
+  `unknown`. Every other credential (no header, a user session, an API key,
+  a device token, a revoked or expired service token) gets `401`
+  `llm_proxy_service_token_required`.
+- `PUT /api/v1/llm-proxy/registration` (**proxy service token only**) → `200`
+  `LlmProxyRegistration`. Body `{ "url": "https://...", "sha256": "<CA DER
+SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
+"permitted_dns": [...], "permitted_ip": [...], "excluded_dns": [...],
+"excluded_ip": [...] } }` (unknown fields refused, so no key can be sent).
+  The proxy pushes it at start and after every CA rotation; one report per
+  organization, replaced by each push. Optional, when the proxy serves a
+  credential store of an enrolled vault device: `vault_device` (that
+  device's vault id, 32 lowercase hex), `vault_fingerprint` (lowercase hex
+  SHA-256 of the vault's identity Ed25519 public key, which every device of
+  the vault shares) and `held_accounts`, `[{ "agent", "account",
+  "holder_device", "since", "state", "state_changed_at" }]` (at most 512)
+  with `state` one of `ok`, `refreshing`, `refresh_unavailable`,
+  `needs_login`, `reuse_detected`: the rotating logins the proxy host
+  holds, names and states only (never a token or a token hash), pushed
+  again whenever the set or a state changes. `held_accounts` without
+  `vault_device` and `vault_fingerprint` is refused. A device hands its
+  rotating logins to `vault_device` and compares `held_accounts` names with
+  its own accounts only when `vault_fingerprint` is its own vault's
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](../Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)).
+- `GET /api/v1/llm-proxy/registration` (user session) → `200`
+  `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
+  proxy registered. This is the authenticated fingerprint report a device
+  verifies the CA the proxy serves against.
+
+#### Account Limits
+
+The account limits dashboard's routes
+([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § REST API,
+milestone AL3) live under `/api/v1/account-limits`, on the daemon and the open
+server (not the real-hosted branch, whose posture classifies the tables as
+unserved). They are an SDS5 **data endpoint** of the `account-limits` source
+([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon
+authentication as implemented (SDS5)): a single-user daemon accepts the GUI
+token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`; the refresh `POST`s below under their rule), a validated
+REST credential, or a session capability token whose grant lists
+`account-limits` (no grant does by default); anything else is `401`
+`data-auth-required`, and a session token without the grant `403`
+`data-source-not-granted`. Every query is scoped to the caller's
+organization. No response field can carry a token, cookie or seed. Contract
+types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
+`listAccountLimits` / `subscribeAccountLimits` in `js-libs/rest-client`.
+
+- `GET /api/v1/account-limits[?provider=…][&agent=…][&sort=availability|provider][&changed_since=<ms>]`
+  → `200` `{ "now_ms", "accounts": [AccountLimits] }`. The accounts are the
+  daemon's credential registry (only names and agents are read) joined with
+  every account that has a stored window, credential fact or collector row; a
+  registry account with nothing stored is listed with no windows and
+  availability `unknown`/`no_source`. Each account carries `account_id`
+  (`<agent>:<name>`), `agent`, `name`, `limit_provider`, `plan_tier`,
+  `signed_in`, `availability {state, available_at_ms, reason, stale}`,
+  `windows [...]`, `credentials [...]` (one per device), `collectors [...]` and
+  `no_limit_source` (the provider exposes no limits, for example a Gemini API
+  key). Freshness (`held`, `rolled_over`, `fresh`, `stale`) and availability
+  are computed at `now_ms`; a `rolled_over` window is served as surfaces show
+  it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
+  (the default) is the spec's four-group order. `changed_since` keeps the
+  accounts with a row written after it. An unknown `sort` is `400`; other
+  query fields are ignored. An unreadable registry is `503`.
+- `GET /api/v1/account-limits/{account_id}` → `200` one `AccountLimits`;
+  `account_id` is percent-encoded (`claude%3Awork-a`). `404` when neither the
+  registry nor the store knows it.
+- `GET /api/v1/account-limits/events[?provider=…][&agent=…][&sort=…]` → SSE. The
+  first event is `snapshot` (the list), then `window_updated`
+  (`{account_id, availability, window, now_ms}`) for each window that changed or
+  appeared, and `credentials_updated`
+  (`{account_id, signed_in, plan_tier, availability, credentials, now_ms}`) for
+  each account whose facts changed; a `: keep-alive` comment every 15 s. The
+  proxy writes from its own process, so the stream learns of changes from an
+  in-process broadcast and from a watcher of SQLite's `PRAGMA data_version`
+  (PostgreSQL: a digest of the tables' row versions), polled once a
+  second while anyone subscribes; a write appears within about a second.
+- `POST /api/v1/account-limits/observations:batch` (milestone AL15) → `200`
+  `{ "acked_through_seq", "clock_skew_ms" }`, sent only after the whole batch
+  is committed in one transaction. Body `AccountLimitObservationsBatch`
+  `{ "sent_at_ms", "observations": [...] }`, at most 500, in strictly
+  increasing `local_seq` order (else `400`); each element is a window
+  observation (`observation_id`, `local_seq`, `account_id`, `agent`,
+  `limit_provider`, `window_kind`, `scope`, `label`?, `used_percent`?,
+  `used`?, `limit_value`?, `unit`?, `status`, `reset_at_ms`?,
+  `window_seconds`?, `observed_at_raw_ms`, `reset_basis`, `source`,
+  `source_detail`?) and carries no `device_id`: the device comes from the
+  credential. A replayed `observation_id` is stored once and acknowledged
+  alike. It is a write, so its admission differs from the reads': a session
+  capability token (on the daemon, also through the token-only session
+  listener) needs no grant but may write only the accounts its session's
+  ledger shows (the row's `associated_account` and lineage and its
+  `SessionAccountSwitched` events) and the accounts its `limit_accounts`
+  claim names (the limit-ingest token of a sandboxed capture wrapper, whose
+  session the daemon may hold no row for; it is `401` once its launch has
+  ended); its observations are the daemon's own device's, with no skew
+  correction. A proxy service token
+  (`Bearer ahps_…`) needs the `account-limits:write` scope and writes as
+  device `proxy:<token id>`, its clock skew estimated per batch
+  (`received_at - sent_at_ms`, smoothed) and applied when above 2 s. A GUI
+  token, the WebUI cookie or an SDK token is `403`; another REST credential
+  is `403` `device_identity_required` until a REST credential names an
+  enrolled device (AL16); a write for an account outside the ledger is `403`
+  and stores nothing of the batch.
+- `POST /api/v1/account-limits/{account_id}/refresh` (milestone AL11) → a
+  manual refresh of one account on the daemon's account limits refresh
+  scheduler, whether or not `credentials.account-limits.refresh-enabled` is
+  on. Optional body `AccountLimitsRefreshRequest` `{ "collectors"?: [id],
+"allow_browser"?: bool }` (empty is `{}`; `allow_browser` is reserved until
+  AL13). `202` `{ "refresh_id", "accounts": [account_id] }`: the provider
+  call runs in the background, and the event stream carries
+  `refresh_started` (`{refresh_id, account_id, now_ms}`) and
+  `refresh_finished` (`{refresh_id, account_id, outcome, collector?,
+windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
+  was made). A POST for an account whose refresh is still running answers
+  that refresh's id. `409` `{ "reason", "until_ms", "detail"? }` when
+  nothing is called: `backoff` and `host_cap` (with `until_ms`),
+  `signed_out`/`invalid` (stopped until the credential changes),
+  `no_collector` (no collector supports the account), `credential_unavailable`
+  (`detail` `credential_encrypted`, `credential_missing`, …). `404` for an
+  account not in the registry; `503` on a server, which runs no scheduler.
+- `POST /api/v1/account-limits/refresh` (AL11) → the same for every registry
+  account, under the same pacing: always `202` `{ "refresh_id", "accounts",
+"skipped": [{account_id, reason, until_ms?, detail?}] }`.
+
+  Both refresh routes are data endpoints of the `account-limits` source. The
+  WebUI cookie is accepted on them only with `Sec-Fetch-Site: same-origin`
+  and `X-AH-Requested-With: webui` (Account-Limits-Dashboard.md § Open
+  Questions 1, Option A, behind `OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`);
+  the GUI token needs neither. `refreshAccountLimits` in `js-libs/rest-client`
+  sends the header.
 
 ### Authentication Examples
 
@@ -5512,7 +5798,8 @@ Response `200 OK`:
       { "name": "mac-01", "os": "macos", "health": "ok" }
     ]
   },
-  "endpoints": { "events": "/api/v1/sessions/01HV.../events" }
+  "endpoints": { "events": "/api/v1/sessions/01HV.../events" },
+  "executorId": "exec-linux-01"
 }
 ```
 
@@ -5520,6 +5807,10 @@ Notes:
 
 - Health reflects the server’s current view and recent QUIC/SSH checks.
 - This is a read‑only summary used by UIs to render session topology.
+- `executorId` (optional) names the enrolled executor the server routes the
+  session to, by the same routing decision the terminal attach makes; it is
+  absent for a server-resident session. `ah session attach --running
+--executor <ID>` selects sessions by it ([CLI → session](../CLI/session.md#ah-session-attach)).
 
 ## Planned Changes: Workflow Operations, Revisions, and Triggers
 

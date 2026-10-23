@@ -59,6 +59,7 @@ ah-ampa-placement = { workspace = true }
 ah-bot-manager = { workspace = true }
 
 # Core functionality
+ah-account-limits = { workspace = true }
 ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.
@@ -101,6 +102,7 @@ ah-project-materializer = { workspace = true }
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
 ah-sudo-broker = { workspace = true }
+ah-user-presence = { workspace = true }
 config-core = { workspace = true }
 
 # Database
@@ -172,6 +174,7 @@ axum-extra = { version = "0.9", features = ["typed-header"] }
 argon2 = { version = "0.5", features = ["std", "password-hash"] }
 base64 = { workspace = true }
 blake3 = "1.8"
+similar = "2.5"
 
 # Time handling
 chrono = { workspace = true }
@@ -362,6 +365,9 @@ ah-core = { workspace = true, features = ["test-support"] }
 # the M0 hermetic mock credential-provider (login pages + token mint), no browser
 # and no live secrets.
 ah-cred-test-server = { path = "../ah-cred-test-server" }
+# Credential-Automation M23 (CM5): the forwarding-playbook tests drive the
+# hermetic `FormBrowser`, which is test support only.
+ah-credentials = { workspace = true, features = ["test-support"] }
 ah-domain-types = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }

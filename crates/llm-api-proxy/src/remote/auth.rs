@@ -7,7 +7,7 @@
 //! proxy would be an open relay for the user's accounts. Every proxied
 //! request carries a **device proxy token** in `Proxy-Authorization`, and the
 //! proxy checks it before it looks up a route or dials anything
-//! (`specs/Remote-LLM-Proxy.md` § Device authentication).
+//! (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication).
 //!
 //! The check is behind [`DeviceTokenVerifier`], so where the truth lives can
 //! change without touching the listener:

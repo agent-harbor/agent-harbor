@@ -292,6 +292,28 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
   async verifyLogin(frame: Frame): Promise<LoginStatus> {
+    // Logged-out indicators FIRST, as for the other providers: a login wall is
+    // the stronger signal, and checking it first keeps a signed-out page that
+    // happens to carry an avatar-like element from passing as signed in
+    // (specs/Encrypted-Chat-History-Database.md §6.5).
+    for (const selector of claudeAuthSelectors.loggedOut) {
+      try {
+        const element = await frame.$(selector);
+        if (element) {
+          return { status: 'not_authenticated' };
+        }
+      } catch {
+        // Selector might fail, continue checking
+        continue;
+      }
+    }
+
+    // A signed-out visit to claude.ai lands on its login route.
+    const landedUrl = typeof frame.url === 'function' ? frame.url() : '';
+    if (/^https:\/\/claude\.ai\/login(?:[/?#]|$)/.test(landedUrl)) {
+      return { status: 'not_authenticated' };
+    }
+
     // Check for logged-in indicators
     for (const selector of claudeAuthSelectors.loggedIn) {
       try {
@@ -300,19 +322,6 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
           // Try to extract username from profile area
           const username = await this.extractUsername(frame);
           return { status: 'authenticated', username };
-        }
-      } catch {
-        // Selector might fail, continue checking
-        continue;
-      }
-    }
-
-    // Check for logged-out indicators
-    for (const selector of claudeAuthSelectors.loggedOut) {
-      try {
-        const element = await frame.$(selector);
-        if (element) {
-          return { status: 'not_authenticated' };
         }
       } catch {
         // Selector might fail, continue checking

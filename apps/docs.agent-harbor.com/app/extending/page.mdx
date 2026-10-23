@@ -1,0 +1,82 @@
+---
+title: Extending Agent Harbor
+description: Overview of Agent Harbor's four extension tiers for human developers and AI agents—portable extension.toml bundles, WebUI/TUI plugins, orchestration SDKs, and custom adapters.
+---
+
+import { Callout } from 'nextra/components';
+
+# Extending Agent Harbor
+
+Agent Harbor is designed from the ground up to be extended by **both human developers and AI agents**. Every extension mechanism—from capability bundles and UI surfaces to fleet orchestration and protocol adapters—is driven by declarative manifests (`extension.toml`, `ah-plugin.json`), versioned JSON-RPC wire protocols, and strongly typed SDKs.
+
+Because these contracts are file-backed and inspectable from the CLI, an agent working inside a sandboxed session can author a project skill, wire an MCP server with vault-backed credentials, or register a custom workspace UI panel on the fly without modifying core Agent Harbor code.
+
+---
+
+## Choosing the Right Extension Tier
+
+Use this decision matrix to pick the right extension surface for your task:
+
+| Extension Tier                     | Manifest / Package                                                                      | Primary Use Case                                                                                                                                                                                                                                                                 | Target Audience                                                            | Guide                                                           |
+| :--------------------------------- | :-------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------- | :-------------------------------------------------------------- |
+| **1. Portable Extensions**         | `extension.toml` & `--with` / `--without`                                               | Bundle skill files (`[[skills]]`), MCP servers (`[[mcp_servers]]`), vault credentials (`[[credentials]]`), UI plugins (`[[ui_plugins]]`), and Active Proxy rules (`[[active_proxy_plugins]]`) once; translate automatically into each coding agent's native format at launch.    | Developers, team leads, and agents bundling repeatable project tooling     | [Portable Extensions (`extension.toml`)](/extending/extensions) |
+| **2. Workspace & Task UI Plugins** | `ah-plugin.json` (bundled via `[[ui_plugins]]` in `extension.toml`)                     | Contribute live-updating **HTML fragments** on the WebUI and **ANSI terminal frames** on the TUI (`panel`, `inbox-item`, `activity-feed`, `slot`) and compose typed service interfaces (`forge.provider`, `ci.provider`). _(Experimental, gated behind `experimental.plugins`.)_ | Plugin authors and agents building custom dashboards or verification views | [Workspace & Task UI Plugins](/extending/ui-plugins)            |
+| **3. Orchestration & Embed SDKs**  | `@agent-harbor/sdk`, `agent_harbor`, `@agent-harbor/rest-client`, `@agent-harbor/embed` | Drive multi-agent task graphs (`TaskOrchestrationSDK`), spawn sub-sessions with hardware/OS capability requirements, request human feedback, query Agent Memory, automate the full REST API, or embed SRI-pinned web sessions.                                                   | Manager Agents, CI/CD integrators, and web platform engineers              | [Orchestration & Embed SDKs](/extending/sdks)                   |
+| **4. Custom Adapters**             | `crates/ah-agents`, `ChatServiceAdapter`, AMPA v1.1, Cloud-VM Protocol v1               | Add support for a new CLI/IDE coding agent (`AgentExecutor`), automate a new web LLM chat interface (`ah ask`), bridge an external messaging network over AMPA, or connect a cloud VM provisioner (`ah-cloud-adapter-*`).                                                        | Contributors and infrastructure engineers integrating external systems     | [Custom Adapters](/extending/adapters)                          |
+
+---
+
+## Why Dual Human + Agent Extensibility Matters
+
+In traditional developer tools, extensions are static plugins installed once by a human operator. In Agent Harbor, **extensions are part of the workspace and task lifecycle**:
+
+- **Zero-Secret Repo Configuration**: Repository maintainers commit `.agents/config.toml` enabling required extensions (such as `figma-wireframing` or `repo-stats`) while keeping tokens sealed inside the encrypted vault (`ah credentials add`).
+- **Cross-Agent Portability**: Instead of maintaining separate `.claude/skills/`, `.cursor/mcp.json`, and Codex `config.toml` files by hand, you declare one `extension.toml` and Agent Harbor materializes the native configuration for whichever agent (`claude`, `codex`, `cursor`, `goose`) runs the task.
+- **Strict Isolation Boundaries**: UI plugins and Active Proxy plugins run in supervised out-of-process workers (`crates/ah-plugin-host`), never inside the Rust daemon process or the browser's JavaScript execution context.
+
+<Callout type="info">
+  **Quick Reference for Agents**: When running inside an Agent Harbor task, you can inspect and test local extensions directly from your shell before committing them to the repository:
+
+```bash
+# List currently installed and enabled extensions in the active scope
+ah extensions list
+
+# Inspect the resolved manifest, capabilities, and part grants of an extension
+ah extensions info figma-wireframing
+
+# Register and test a local extension directory you just authored in the workspace
+ah extensions add my-project-tools --from ./extensions/my-project-tools
+
+# Launch a sub-agent or verification run with a per-task extension override
+ah claude --with my-project-tools:window=30d "Run the verification suite"
+```
+
+</Callout>
+
+---
+
+## Architecture Overview
+
+```
+┌────────────────────────────────────────────────────────────────────────────┐
+│                        Extension Package (extension.toml)                  │
+│  [[skills]]  [[mcp_servers]]  [[credentials]]  [[ui_plugins]]  [[options]] │
+└───────────────┬─────────────────────────────────────────┬──────────────────┘
+                │                                         │
+                ▼ Per-Agent Translation                   ▼ Out-of-Process Supervision
+┌───────────────────────────────────────┐ ┌──────────────────────────────────┐
+│       Agent Launch Sandbox            │ │   Rust Plugin Host               │
+│  • Claude: .claude/skills + .mcp.json │ │   (crates/ah-plugin-host)        │
+│  • Cursor: .cursor/mcp.json           │ │  • WebUI: panel/web/frame (HTML) │
+│  • Goose:  --with-remote-extension    │ │  • TUI:   panel/tui/frame (ANSI) │
+│  • Codex:  config.toml                │ │  • Services: forge / ci.provider │
+│  • Vault secrets injected via env/key │ └──────────────────────────────────┘
+└───────────────────────────────────────┘
+```
+
+Explore the four guides in this section for complete schemas, wire protocol definitions, and copy-pasteable examples:
+
+1. **[Portable Extensions (`extension.toml` & `--with`)](/extending/extensions)**
+2. **[Workspace & Task UI Plugins (`ah-plugin.json`)](/extending/ui-plugins)**
+3. **[Orchestration & Embed SDKs (`@agent-harbor/sdk` & `@agent-harbor/embed`)](/extending/sdks)**
+4. **[Custom Adapters (Agents, Web LLMs, AMPA Chat & Cloud VMs)](/extending/adapters)**

@@ -1,58 +1,15 @@
 /**
- * Copyright 2025 Schelling Point Labs Inc
+ * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  */
 
 export default {
-  'agent-start': {
-    title: 'agent start',
-  },
-  'agent-record': {
-    title: 'agent record',
-  },
-  'agent-replay': {
-    title: 'agent replay',
-  },
-  'agent-models': {
-    title: 'agent models',
-  },
-  'agent-branch-points': {
-    title: 'agent branch-points',
-  },
-  tui: {
-    title: 'tui',
-  },
-  'task-create': {
-    title: 'task create',
-  },
-  'task-get': {
-    title: 'task get',
-  },
-  config: {
-    title: 'config',
-  },
-  health: {
-    title: 'health',
-  },
-  credentials: {
-    title: 'credentials',
-  },
-  'desktop-login-session': {
-    title: 'desktop login-session',
-  },
-  codex: {
-    title: 'codex',
-  },
-  claude: {
-    title: 'claude',
-  },
-  code: {
-    title: 'code',
-  },
-  review: {
-    title: 'review',
-  },
-  milestone: {
-    title: 'milestone',
-  },
+  claude: 'ah claude / Direct Launchers',
+  codex: 'ah codex',
+  'agent-start': 'ah agent',
+  branch: 'ah branch & ah snapshot',
+  session: 'ah session & session migrate',
+  'spec-and-implement': 'ah ask / research / spec / plan / implement',
+  review: 'ah review',
+  'enroll-and-servers': 'ah login / executors / server',
 };

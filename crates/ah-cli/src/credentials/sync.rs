@@ -28,6 +28,10 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use crate::config::ConfigResult;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::credentials::custody;
+use crate::credentials::sync_policy;
 use crate::credentials::vault_bridge;
 use crate::credentials::vault_unlock;
 use crate::login::session::SessionStore;
@@ -84,27 +88,7 @@ pub async fn run_sync_command(
         );
     }
 
-    // Resolve the sync target. A `[servers.<name>]` catalog entry wins: an OSS
-    // `api_key` entry authenticates with `Authorization: ApiKey <key>` (no
-    // `ah login` session needed); otherwise fall back to the platform JWT that
-    // `ah login` stored in the SessionStore.
-    let (server, api_key) = resolve_sync_target(args.server.as_deref(), config)?;
-    let transport = match &api_key {
-        Some(key) => VaultSyncTransport::from_url_api_key(&server, key.clone())
-            .with_context(|| format!("invalid server url: {server}"))?,
-        None => {
-            let session_path = SessionStore::path_in(&credentials_dir);
-            let store = SessionStore::load(&session_path)?;
-            let entry = store.get(&server).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no session for {server}; run `ah login --server {server}` first, or \
-                     register an OSS server with `ah servers add <name> <url> --api-key <key>`"
-                )
-            })?;
-            VaultSyncTransport::from_url(&server, entry.access_token.clone())
-                .with_context(|| format!("invalid platform server url: {server}"))?
-        }
-    };
+    let (server, transport) = sync_transport(args.server.as_deref(), config, &credentials_dir)?;
     let client = VaultSyncClient::new(transport);
 
     // --status: read-only report against the current local/remote versions.
@@ -148,21 +132,65 @@ pub async fn run_sync_command(
     let passphrase = unlocked.as_ref().and_then(|how| how.passphrase().map(str::to_string));
 
     let mut bridge = vault_bridge::BridgeReport::default();
+    // Managed browser profiles this push could not seal. They are reported with
+    // the rest of the bridge report, and make the command fail once the objects
+    // that could be sealed have been uploaded.
+    let mut skipped_profiles: Vec<String> = Vec::new();
+    // Same for the enrolled hard factors the factor store could not be read for.
+    let mut skipped_factors: Vec<String> = Vec::new();
     if pushes {
         if vault.is_unlocked() {
-            bridge = vault_bridge::reconcile_registry_into_vault(
+            let (skip, handed_over) = hand_over_held_logins(
+                config,
+                credentials_config,
+                &mut vault,
+                &args,
+                passphrase.as_deref(),
+            )
+            .await?;
+            bridge = vault_bridge::reconcile_registry_into_vault_except(
                 &mut vault,
                 credentials_config,
                 passphrase.as_deref(),
                 args.include_rotating,
+                &skip,
             )
             .await
             .context("seal registry credentials into the vault before pushing")?;
-            if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
-                if let Ok(bp_report) =
+            bridge.sealed.extend(handed_over);
+            let bp_report = agent_browser_profiles::resolve_base_dir()
+                .map_err(|e| {
+                    format!("browser profiles: cannot resolve the profiles directory: {e}")
+                })
+                .and_then(|profiles_dir| {
                     vault_bridge::reconcile_browser_profiles_into_vault(&mut vault, &profiles_dir)
-                {
+                        .map_err(|e| format!("browser profiles: {e:#}"))
+                });
+            match bp_report {
+                Ok(bp_report) => {
+                    skipped_profiles.extend(bp_report.skipped.iter().cloned());
                     bridge.merge(bp_report);
+                }
+                Err(reason) => {
+                    skipped_profiles.push(reason.clone());
+                    bridge.skipped.push(reason);
+                }
+            }
+            // Enrolled hard factors sync by default (they are what lets another
+            // executor renew the soft credential unattended). A factor-store
+            // failure is unexpected, so it fails the push like a skipped profile.
+            match sync_policy::reconcile_factors_into_vault(
+                &mut vault,
+                credentials_config,
+                passphrase.as_deref(),
+            )
+            .await
+            {
+                Ok(factor_report) => bridge.merge(factor_report),
+                Err(e) => {
+                    let reason = format!("hard factors: {e:#}");
+                    skipped_factors.push(reason.clone());
+                    bridge.skipped.push(reason);
                 }
             }
         } else {
@@ -185,37 +213,445 @@ pub async fn run_sync_command(
 
     let report = client.sync_once(&mut vault, direction).await?;
 
+    // Service credentials (static keys) are sealed when they are added and are
+    // read from the vault at launch, so the registry bridge never sees them;
+    // record what the pass did with each so the report accounts for them too.
+    for id in report.pushed.iter().filter(|id| id.starts_with("svc_")) {
+        bridge.note(
+            id.clone(),
+            "static-key",
+            sync_policy::OutcomeStatus::Synced,
+            None,
+        );
+    }
+    for id in report.pulled.iter().filter(|id| id.starts_with("svc_")) {
+        bridge.note(
+            id.clone(),
+            "static-key",
+            sync_policy::OutcomeStatus::Materialized,
+            Some("held in the vault; read at launch".to_string()),
+        );
+    }
+
     if pulls && vault.is_unlocked() {
-        let mut to_materialize = report.pulled.clone();
-        if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
-            for id in &report.unchanged {
-                if let Some(rest) = id.strip_prefix("acct_") {
-                    if let Some(profile_name) = rest.strip_suffix("_browser-profile") {
-                        if !profiles_dir.join(profile_name).join("metadata.json").exists() {
-                            to_materialize.push(id.clone());
-                        }
-                    }
-                }
-            }
-        }
-        let materialized = vault_bridge::materialize_into_registry(
-            &mut vault,
+        let applied = apply_pulled_objects(
+            &client,
             credentials_config,
-            &to_materialize,
+            &mut vault,
+            &report,
             &previous,
             passphrase.as_deref(),
         )
-        .await
-        .context("materialize pulled credentials into the registry")?;
-        bridge.materialized = materialized.materialized;
-        bridge.kept_local = materialized.kept_local;
-        bridge.skipped.extend(materialized.skipped);
-        bridge.warnings.extend(materialized.warnings);
-        bridge.unchanged.extend(materialized.unchanged);
+        .await?;
+        bridge.merge(applied.bridge);
+        if let Some(error) = applied.failure {
+            vault.lock();
+            print_report(&report, Some(&bridge), &server, args.json, "sync")?;
+            return Err(error);
+        }
     }
     vault.lock();
 
-    print_report(&report, Some(&bridge), &server, args.json, "sync")
+    print_report(&report, Some(&bridge), &server, args.json, "sync")?;
+    ensure_no_skipped_profiles(&skipped_profiles)?;
+    if !skipped_factors.is_empty() {
+        anyhow::bail!(
+            "hard factors were not pushed:\n  {}",
+            skipped_factors.join("\n  ")
+        );
+    }
+    Ok(())
+}
+
+/// The push side of single-holder custody (`specs/Remote-LLM-Proxy-Held-Login-Custody.md`
+/// § How a login reaches the proxy host, § Sync of held logins), run before
+/// the registry is sealed:
+///
+/// - only when this device has a Codex or Grok login that could be sealed is
+///   the server's proxy registration read;
+/// - a live copy of an account the proxy holds (within this vault) fails the
+///   push with `credential_held_by_llm_proxy` before anything changes;
+/// - when the registration names a proxy store of this vault on another
+///   device, each Codex ChatGPT / Grok OIDC login that would be sealed is
+///   handed over to it instead (sealed to that device, tombstone, copies
+///   retired);
+/// - when the registration cannot be read, those logins are not sealed.
+///
+/// Returns the accounts the reconcile must skip (with the reason) and the
+/// labels handed over.
+async fn hand_over_held_logins(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    args: &SyncArgs,
+    passphrase: Option<&str>,
+) -> Result<(BTreeMap<(String, String), String>, Vec<String>)> {
+    let mut skip = BTreeMap::new();
+    let registry = ah_credentials::storage::load_registry(credentials_config)
+        .await
+        .context("load the credential registry")?;
+    let this_device = ah_credentials::held::this_host_device_id(credentials_config);
+    let mut candidates = Vec::new();
+    for account in &registry.accounts {
+        if !custody::holdable_agent(account.agent)
+            || account.status == ah_credentials::AccountStatus::Retired
+            || (account.holder.is_some()
+                && !ah_credentials::held::is_held_by(account, this_device.as_deref()))
+        {
+            continue;
+        }
+        let holdable = ah_credentials::storage::read_account_credentials(
+            credentials_config,
+            account,
+            passphrase,
+        )
+        .await
+        .is_ok_and(|payload| custody::holdable_login(account.agent, &payload));
+        if holdable {
+            candidates.push(account.clone());
+        }
+    }
+    if candidates.is_empty() {
+        return Ok((skip, Vec::new()));
+    }
+    let registration = match custody::read_registration(args.server.as_deref(), config).await {
+        Ok(Some(registration)) => registration,
+        Ok(None) => return Ok((skip, Vec::new())),
+        Err(error) => {
+            for account in &candidates {
+                if account.holder.is_none() {
+                    skip.insert(
+                        custody::key_of(account),
+                        format!(
+                            "rotating login not sealed: cannot read the LLM proxy registration \
+                             to check who holds it ({error:#})"
+                        ),
+                    );
+                }
+            }
+            return Ok((skip, Vec::new()));
+        }
+    };
+    let roster = vault.read_devices().context("read the vault device roster")?;
+    let view = custody::ProxyCustody::from_registration(
+        &registration,
+        ah_credentials::proxy_store::vault_fingerprint(credentials_config).as_deref(),
+        this_device.as_deref(),
+        |device| roster.contains(device),
+    );
+    custody::refuse_held_copies(&registry.accounts, &view)?;
+    let Some(target) = view.handover_target.clone() else {
+        return Ok((skip, Vec::new()));
+    };
+    let opted_in: BTreeSet<(String, String)> = candidates
+        .iter()
+        .filter(|account| vault_bridge::has_sealed_copy(vault, &account.name, &account.agent))
+        .map(custody::key_of)
+        .collect();
+    let (plan, skipped) = custody::plan_handovers(
+        credentials_config,
+        &candidates,
+        this_device.as_deref(),
+        args.include_rotating,
+        |account| opted_in.contains(&custody::key_of(account)),
+        passphrase,
+    )
+    .await?;
+    skip.extend(skipped);
+    for item in &plan {
+        skip.insert(
+            item.key(),
+            format!("handed over to the LLM proxy host (device {target})"),
+        );
+    }
+    let handed_over = custody::execute_handovers(vault, credentials_config, plan, &target).await?;
+    let handed_over = handed_over
+        .into_iter()
+        .map(|label| format!("{label} (handover to device {target})"))
+        .collect();
+    Ok((skip, handed_over))
+}
+
+/// What the pull side of custody did.
+#[derive(Default)]
+struct HandoverReport {
+    taken: Vec<String>,
+    skipped: Vec<String>,
+    warnings: Vec<String>,
+    failure: Option<anyhow::Error>,
+}
+
+/// What one [`run_background_pass`] did.
+pub struct BackgroundPassReport {
+    /// The object-level sync outcome (pushed / pulled / conflicts).
+    pub sync: SyncReport,
+    /// What materializing the pulled objects did, when the vault was unlocked.
+    pub bridge: vault_bridge::BridgeReport,
+}
+
+/// One pass of the daemon's background credential sync (Self-Hosted-Fleet G9a):
+/// seal the removals recorded while the vault was locked, sync both ways, and
+/// materialize what was pulled into the registry, exactly as `ah credentials
+/// pull` does ([`apply_pulled_objects`]), including the deletion tombstones
+/// other devices uploaded.
+///
+/// With the vault unlocked, a pass leaves a pulled account launchable with
+/// `ah agent start --account` without anyone running `ah credentials pull`.
+/// With it locked (no passphrase, keystore or passphrase file the daemon can
+/// use without a prompt) the pass only pulls: it installs the opaque ciphertext,
+/// and materialization waits for a pass that can open it.
+///
+/// The registry → vault reconcile of a `push` is deliberately NOT run here:
+/// sealing registry entries is the operator's explicit act (`push`, or the seal
+/// `mint`/`add`/`import` do), and the daemon must not start fanning a login out
+/// that the sync policy or a proxy's custody keeps local.
+pub async fn run_background_pass(
+    client: &VaultSyncClient,
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    passphrase: Option<&str>,
+) -> Result<BackgroundPassReport> {
+    let unlocked = vault.is_unlocked();
+    if unlocked {
+        vault_bridge::apply_pending_removals(vault, credentials_config).await?;
+    }
+    let previous = if unlocked {
+        vault_bridge::snapshot_registry_objects(vault)?
+    } else {
+        Default::default()
+    };
+    // A locked vault only pulls: a push that meets a version conflict has to open
+    // the local object to resolve it, which a locked vault cannot do (the pass
+    // would fail before it pulled anything).
+    let direction = if unlocked {
+        SyncDirection::Both
+    } else {
+        SyncDirection::Pull
+    };
+    let sync = client.sync_once(vault, direction).await?;
+    let mut bridge = vault_bridge::BridgeReport::default();
+    if unlocked {
+        // Re-apply EVERY registry envelope the vault holds, not only the objects
+        // this pass pulled: the sync ledger advances when an object is installed,
+        // before it is materialized, so an object whose materialization failed
+        // once would otherwise never be tried again
+        // (issues/2026-10-20-a-pull-that-fails-to-materialize-...). Materializing
+        // an envelope that already matches the registry is a no-op.
+        let mut to_apply = sync.clone();
+        for id in previous.keys() {
+            if !to_apply.pulled.contains(id) {
+                to_apply.pulled.push(id.clone());
+            }
+        }
+        let applied = apply_pulled_objects(
+            client,
+            credentials_config,
+            vault,
+            &to_apply,
+            &previous,
+            passphrase,
+        )
+        .await?;
+        bridge.merge(applied.bridge);
+        if let Some(error) = applied.failure {
+            return Err(error);
+        }
+    }
+    Ok(BackgroundPassReport { sync, bridge })
+}
+
+/// What [`apply_pulled_objects`] did with the objects a pull installed.
+pub(crate) struct PullApplication {
+    /// The registry / profile / factor outcomes, and the handovers taken.
+    pub bridge: vault_bridge::BridgeReport,
+    /// A failure of the custody step that must end the pass in an error after
+    /// the report is printed; the outcomes above still stand.
+    pub failure: Option<anyhow::Error>,
+}
+
+/// Apply the objects a pull installed to this device: materialize account
+/// logins, managed browser profiles and hard factors, apply deletion
+/// tombstones, and take custody of handover objects addressed here.
+///
+/// The one implementation behind `ah credentials sync|pull` and the daemon's
+/// background sync (Self-Hosted-Fleet G9a), so both leave the registry in the
+/// same state. `vault` must be unlocked (the objects are opened under the UMK)
+/// and `previous` is the pre-pull snapshot of
+/// [`vault_bridge::snapshot_registry_objects`], which tells a local entry that
+/// is unchanged since the last sync from one edited here.
+pub(crate) async fn apply_pulled_objects(
+    client: &VaultSyncClient,
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    report: &SyncReport,
+    previous: &BTreeMap<String, ah_credentials::RegistryVaultPayload>,
+    passphrase: Option<&str>,
+) -> Result<PullApplication> {
+    let mut to_materialize = report.pulled.clone();
+    // An unchanged browser-profile object is materialized again only when its
+    // profile is missing on this device; an existing local profile may hold
+    // newer cookies than the vault copy.
+    if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
+        for id in &report.unchanged {
+            if vault_bridge::browser_profile_missing_locally(vault, &profiles_dir, id) {
+                to_materialize.push(id.clone());
+            }
+        }
+    }
+    let mut bridge = vault_bridge::materialize_into_registry(
+        vault,
+        credentials_config,
+        &to_materialize,
+        previous,
+        passphrase,
+    )
+    .await
+    .context("materialize pulled credentials into the registry")?;
+
+    let handovers = take_handovers(client, credentials_config, vault, &report.pulled).await?;
+    bridge.materialized.extend(handovers.taken);
+    bridge.skipped.extend(handovers.skipped);
+    bridge.warnings.extend(handovers.warnings);
+    Ok(PullApplication {
+        bridge,
+        failure: handovers.failure,
+    })
+}
+
+/// Take custody of every handover object addressed to this device that is
+/// not a tombstone yet, upload the tombstones that replace it at once, and
+/// report pulled handovers addressed to other devices (never opened).
+async fn take_handovers(
+    client: &VaultSyncClient,
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    pulled: &[String],
+) -> Result<HandoverReport> {
+    let mut report = HandoverReport::default();
+    let this_device = ah_credentials::held::this_host_device_id(credentials_config);
+    for id in pulled {
+        if let Some(target) = ah_vault::handover_target(id) {
+            if Some(target) != this_device.as_deref() {
+                report.skipped.push(format!(
+                    "{id}: handover addressed to another device; not opened"
+                ));
+            }
+        }
+    }
+    let Some(device) = this_device else {
+        return Ok(report);
+    };
+    let ids: Vec<String> = vault
+        .read_sync_state()?
+        .objects
+        .keys()
+        .filter(|id| ah_vault::handover_target(id) == Some(device.as_str()))
+        .cloned()
+        .collect();
+    let mut upload = Vec::new();
+    for id in ids {
+        if vault_bridge::is_tombstone_object(vault, &id) {
+            continue;
+        }
+        match custody::take_handover(vault, credentials_config, &id, &device).await {
+            Ok(custody::HandoverOutcome::Discarded {
+                warning,
+                upload: ids,
+            }) => {
+                upload.extend(ids);
+                report.warnings.push(warning);
+            }
+            Ok(custody::HandoverOutcome::Taken {
+                account,
+                upload: ids,
+                report: custody_report,
+            }) => {
+                upload.extend(ids);
+                let label = vault_bridge::account_label(&account.name, &account.agent);
+                for (from, to) in &custody_report.retired {
+                    report.skipped.push(format!(
+                        "{label}: retired {} -> {}",
+                        from.display(),
+                        to.display()
+                    ));
+                }
+                report.taken.push(format!("{label} (taken into custody by the LLM proxy)"));
+                if let Some(failure) = custody_report.refresh_failure {
+                    if failure.is_permanent() {
+                        report.failure = Some(anyhow::anyhow!(
+                            "{}: {}",
+                            failure.code(),
+                            failure.message(account.agent, &account.name)
+                        ));
+                    } else {
+                        report.warnings.push(format!(
+                            "{label}: the verification refresh did not complete ({}); the proxy \
+                             retries it on the next request",
+                            failure.code()
+                        ));
+                    }
+                }
+            }
+            Err(error) => report.failure = Some(error.context(format!("take the handover {id}"))),
+        }
+    }
+    if !upload.is_empty() {
+        let mut uploaded = SyncReport::default();
+        client
+            .push_objects(vault, &upload, &mut uploaded)
+            .await
+            .context("upload the tombstones that replace the handover")?;
+    }
+    Ok(report)
+}
+
+/// Fail a push that left managed browser profiles behind, naming each one and
+/// its reason. The report has already been printed, and the profiles that could
+/// be sealed were uploaded; the non-zero exit tells scripts that the vault does
+/// not hold every profile on this device.
+fn ensure_no_skipped_profiles(skipped_profiles: &[String]) -> Result<()> {
+    if skipped_profiles.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{} browser profile(s) were not pushed:\n  {}",
+        skipped_profiles.len(),
+        skipped_profiles.join("\n  ")
+    )
+}
+
+/// Resolve the vault relay to talk to and authenticate a transport for it,
+/// returning `(base_url, transport)`.
+///
+/// A `[servers.<name>]` catalog entry wins: an OSS `api_key` entry
+/// authenticates with `Authorization: ApiKey <key>` (no `ah login` session
+/// needed); otherwise fall back to the platform JWT that `ah login` stored in
+/// the SessionStore under `credentials_dir`. Shared by `ah credentials sync`
+/// and the backfill's stale-session check
+/// ([`crate::chat_history_staleness`]).
+pub(crate) fn sync_transport(
+    server_arg: Option<&str>,
+    config: &ConfigResult,
+    credentials_dir: &std::path::Path,
+) -> Result<(String, VaultSyncTransport)> {
+    let (server, api_key) = resolve_sync_target(server_arg, config)?;
+    let transport = match &api_key {
+        Some(key) => VaultSyncTransport::from_url_api_key(&server, key.clone())
+            .with_context(|| format!("invalid server url: {server}"))?,
+        None => {
+            let session_path = SessionStore::path_in(credentials_dir);
+            let store = SessionStore::load(&session_path)?;
+            let entry = store.get(&server).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no session for {server}; run `ah login --server {server}` first, or \
+                     register an OSS server with `ah servers add <name> <url> --api-key <key>`"
+                )
+            })?;
+            VaultSyncTransport::from_url(&server, entry.access_token.clone())
+                .with_context(|| format!("invalid platform server url: {server}"))?
+        }
+    };
+    Ok((server, transport))
 }
 
 /// Resolve the sync target to `(base_url, api_key)`.
@@ -226,7 +662,7 @@ pub async fn run_sync_command(
 /// `Authorization: ApiKey <key>` scheme; an `oauth2`/`header` entry returns its
 /// URL with no key (the SessionStore JWT path). A raw URL or an unknown name
 /// falls through to [`crate::login::resolve_server`].
-fn resolve_sync_target(
+pub(crate) fn resolve_sync_target(
     server_arg: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, Option<String>)> {
@@ -310,6 +746,27 @@ fn print_report(
                     println!("  {label}: {}", items.join(", "));
                 }
             }
+            if !bridge.outcomes.is_empty() {
+                println!("  per-credential outcomes:");
+                for outcome in &bridge.outcomes {
+                    print!(
+                        "    {:<12} {} [{}]",
+                        status_word(outcome.status),
+                        outcome.label,
+                        outcome.tier
+                    );
+                    if let Some(reason) = &outcome.reason {
+                        print!(" - {reason}");
+                    }
+                    println!();
+                    for dropped in &outcome.dropped {
+                        println!(
+                            "                 dropped {} {}: {}",
+                            dropped.kind, dropped.what, dropped.reason
+                        );
+                    }
+                }
+            }
             for skipped in &bridge.skipped {
                 eprintln!("  skipped {skipped}");
             }
@@ -319,4 +776,19 @@ fn print_report(
         }
     }
     Ok(())
+}
+
+/// The word the text report prints for an outcome (the JSON uses the
+/// kebab-case serde name of the same status).
+fn status_word(status: sync_policy::OutcomeStatus) -> &'static str {
+    use sync_policy::OutcomeStatus::*;
+    match status {
+        Synced => "synced",
+        Unchanged => "unchanged",
+        Materialized => "materialized",
+        KeptLocal => "kept-local",
+        Removed => "removed",
+        Skipped => "skipped",
+        Refused => "REFUSED",
+    }
 }

@@ -74,6 +74,11 @@ import type {
   ExecutionProfilePreviewRequest,
   ExecutionProfileRevision,
   ExecutionContractRecord,
+  PutBindingBudgetRequest,
+  BindingLedger,
+  ConversationDispatch,
+  ConversationDispatchList,
+  ConversationDispatchState,
   PublishExecutionProfileRequest,
   DeleteOrgConfirmation,
   DeleteSnapshotResponse,
@@ -179,6 +184,7 @@ import type {
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
+  LoginEnrollmentStatusResponse,
   LoginCapabilitiesResponse,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
@@ -303,6 +309,14 @@ import type {
   LeaderboardFilters,
   LeaderboardResponse,
   UserPreferences,
+  AccountLimits,
+  AccountLimitsEvent,
+  AccountLimitsList,
+  AccountLimitsQuery,
+  AccountLimitsRefreshAccepted,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshRequest,
+  AccountLimitsRefreshResult,
 } from './types.js';
 
 /**
@@ -570,6 +584,12 @@ function normalizeSession(value: unknown): Session {
   session.awaiting_input_source = raw['awaiting_input_source'] as string | undefined;
   session.failure_reason = raw['failure_reason'] as string | undefined;
   session.reported_outcome = raw['reported_outcome'] as string | undefined;
+  if (typeof raw['contextReconstruction'] === 'string') {
+    session.contextReconstruction = raw['contextReconstruction'];
+  }
+  if (typeof raw['contextReconstructionWarning'] === 'string') {
+    session.contextReconstructionWarning = raw['contextReconstructionWarning'];
+  }
   if (raw['recent_events'] !== undefined) {
     session.recent_events = raw['recent_events'] as NonNullable<Session['recent_events']>;
   }
@@ -1181,7 +1201,15 @@ export class ApiClient {
       return undefined as T;
     }
 
-    return JSON.parse(text) as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      // A 2xx body that is not JSON means something other than the API answered
+      // (an SPA fallback route, a CDN error page, a sign-in redirect). Report
+      // that instead of letting a bare `SyntaxError: Unexpected token '<'`
+      // escape, which gives the caller nothing to act on.
+      throw ApiClientError.fromNonJsonBody(response, text);
+    }
   }
 
   /**
@@ -1666,6 +1694,133 @@ export class ApiClient {
     };
 
     return eventSource;
+  }
+
+  // ===========================================================================
+  // Account Limits (specs/Account-Limits-Dashboard.md § REST API)
+  // ===========================================================================
+
+  /** `?provider=…&agent=…&sort=…&changed_since=…`, or `''` for no filter. */
+  private static accountLimitsQueryString(
+    query?: AccountLimitsQuery,
+    includeChangedSince = true,
+  ): string {
+    const params = new URLSearchParams();
+    if (query?.provider) params.set('provider', query.provider);
+    if (query?.agent) params.set('agent', query.agent);
+    if (query?.sort) params.set('sort', query.sort);
+    if (includeChangedSince && query?.changed_since !== undefined) {
+      params.set('changed_since', String(query.changed_since));
+    }
+    const text = params.toString();
+    return text ? `?${text}` : '';
+  }
+
+  /**
+   * Lists every account's usage-limit windows, credential expiry and
+   * availability (`GET /api/v1/account-limits`). A data endpoint: the caller
+   * needs a UI credential, a REST credential or an `account-limits` grant.
+   */
+  async listAccountLimits(query?: AccountLimitsQuery): Promise<AccountLimitsList> {
+    return this.request(`/account-limits${ApiClient.accountLimitsQueryString(query)}`);
+  }
+
+  /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
+  async getAccountLimits(accountId: string): Promise<AccountLimits> {
+    return this.request(`/account-limits/${encodeURIComponent(accountId)}`);
+  }
+
+  /**
+   * URL of the account limits event stream, for the
+   * `@agent-harbor/sse-client` package outside the browser. `changed_since`
+   * is not sent: it narrows the list only.
+   */
+  getAccountLimitsEventsUrl(query?: Omit<AccountLimitsQuery, 'changed_since'>): string {
+    return this.activeTeamUrl(
+      `${this.baseUrl}/account-limits/events${ApiClient.accountLimitsQueryString(query, false)}`,
+    );
+  }
+
+  /**
+   * Subscribes to the account limits stream with the browser's EventSource
+   * (`GET /api/v1/account-limits/events`): first a `snapshot` (the list), then
+   * `window_updated` and `credentials_updated`. The WebUI authenticates with
+   * its session cookie, which EventSource sends.
+   *
+   * @returns EventSource instance (call .close() to unsubscribe)
+   */
+  subscribeAccountLimits(
+    onEvent: (event: AccountLimitsEvent) => void,
+    query?: Omit<AccountLimitsQuery, 'changed_since'>,
+  ): EventSource {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client with getAccountLimitsEventsUrl() outside the browser.',
+      );
+    }
+    const eventSource = new EventSource(this.getAccountLimitsEventsUrl(query), {
+      withCredentials: true,
+    });
+    const listen = (type: AccountLimitsEvent['type']) => {
+      eventSource.addEventListener(type, (event: MessageEvent<string>) => {
+        try {
+          onEvent({ type, data: JSON.parse(event.data) } as AccountLimitsEvent);
+        } catch (error) {
+          console.error(`Failed to parse the account limits ${type} event:`, error);
+        }
+      });
+    };
+    listen('snapshot');
+    listen('window_updated');
+    listen('credentials_updated');
+    listen('refresh_started');
+    listen('refresh_finished');
+    eventSource.onerror = () => {
+      if (eventSource.readyState === EventSource.CLOSED) {
+        console.error('Account limits stream closed');
+      }
+    };
+    return eventSource;
+  }
+
+  /**
+   * Asks the daemon for a manual refresh (AL11): of one account
+   * (`POST /api/v1/account-limits/{account_id}/refresh`), or of every account
+   * (`POST /api/v1/account-limits/refresh`) when `accountId` is omitted. It
+   * resolves when the refresh is accepted (`202`, its progress arrives as
+   * `refresh_started` and `refresh_finished` events) or refused (`409`, with
+   * the reason and when it ends); other failures throw `ApiClientError`.
+   *
+   * It sends `X-AH-Requested-With: webui`, which the daemon requires before
+   * the WebUI's session cookie may authenticate a refresh
+   * (`specs/Account-Limits-Dashboard.md` § Open Questions 1, Option A).
+   */
+  async refreshAccountLimits(
+    accountId?: string,
+    request: AccountLimitsRefreshRequest = {},
+  ): Promise<AccountLimitsRefreshResult> {
+    const endpoint =
+      accountId === undefined
+        ? '/account-limits/refresh'
+        : `/account-limits/${encodeURIComponent(accountId)}/refresh`;
+    const response = await this.fetchResponse(
+      endpoint,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+        headers: { 'X-AH-Requested-With': 'webui' },
+      },
+      true,
+    );
+    if (response.status === 409) {
+      const refused = JSON.parse(await response.text()) as AccountLimitsRefreshRefused;
+      return { status: 'refused', refused };
+    }
+    if (!response.ok) {
+      throw await ApiClientError.fromResponse(response);
+    }
+    const accepted = JSON.parse(await response.text()) as AccountLimitsRefreshAccepted;
+    return { status: 'accepted', accepted };
   }
 
   // ===========================================================================
@@ -3226,6 +3381,73 @@ export class ApiClient {
    */
   async getSessionExecutionContract(sessionId: string): Promise<ExecutionContractRecord> {
     return this.request(`/sessions/${encodeURIComponent(sessionId)}/execution-contract`);
+  }
+
+  /**
+   * Reads a binding's budget ledger (`GET /api/v1/binding-budgets/{binding}`):
+   * its ceiling, what its tasks spent (child sessions included) and its
+   * unfinished obligations.
+   *
+   * @param binding - `schedule:<id>` or `conversation:<channel-id>`
+   */
+  async getBindingBudget(binding: string): Promise<BindingLedger> {
+    return this.request(`/binding-budgets/${encodeURIComponent(binding)}`);
+  }
+
+  /**
+   * Sets (or tops up) a binding's lifetime spend ceiling
+   * (`PUT /api/v1/binding-budgets/{binding}`).
+   *
+   * @param binding - `schedule:<id>` or `conversation:<channel-id>`
+   * @param budget - The ceiling
+   * @returns The ledger under the new ceiling
+   */
+  async putBindingBudget(binding: string, budget: PutBindingBudgetRequest): Promise<BindingLedger> {
+    return this.request(`/binding-budgets/${encodeURIComponent(binding)}`, {
+      method: 'PUT',
+      body: JSON.stringify(budget),
+    });
+  }
+
+  /**
+   * Removes a binding's spend ceiling (`DELETE /api/v1/binding-budgets/{binding}`).
+   *
+   * @param binding - `schedule:<id>` or `conversation:<channel-id>`
+   */
+  async deleteBindingBudget(binding: string): Promise<void> {
+    await this.request(`/binding-budgets/${encodeURIComponent(binding)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Lists the organization's conversation dispatches
+   * (`GET /api/v1/conversation-dispatches`), oldest first.
+   *
+   * @param state - Only dispatches in this state
+   */
+  async listConversationDispatches(
+    state?: ConversationDispatchState,
+  ): Promise<ConversationDispatchList> {
+    const query = state ? `?state=${encodeURIComponent(state)}` : '';
+    return this.request(`/conversation-dispatches${query}`);
+  }
+
+  /**
+   * Approves or rejects a draft conversation reply
+   * (`POST /api/v1/conversation-dispatches/{id}/approve|reject`).
+   *
+   * @param id - The dispatch (`cdp_…`)
+   * @param decision - `approve` or `reject`
+   */
+  async decideConversationDispatch(
+    id: string,
+    decision: 'approve' | 'reject',
+  ): Promise<ConversationDispatch> {
+    return this.request(`/conversation-dispatches/${encodeURIComponent(id)}/${decision}`, {
+      method: 'POST',
+      body: '{}',
+    });
   }
 
   /**
@@ -5220,7 +5442,7 @@ export class ApiClient {
   }
 
   /**
-   * Adds an Extra to the `[extras] default` set at the chosen scope.
+   * Adds an Extra to the `[extensions] default` set at the chosen scope.
    *
    * Backed by `POST /api/v1/extras`. The scope defaults to `user` server-side.
    *
@@ -5235,7 +5457,7 @@ export class ApiClient {
   }
 
   /**
-   * Removes an Extra from the `[extras] default` set at the chosen scope.
+   * Removes an Extra from the `[extensions] default` set at the chosen scope.
    *
    * Backed by `DELETE /api/v1/extras/{name}`. Pass `purge` to also delete the
    * Extra's files from the local store.
@@ -5272,7 +5494,7 @@ export class ApiClient {
 
   /**
    * Persists an Extra's option map at the chosen scope (EX13): writes
-   * `extras.{name}.options.{key}` into the `extras` fragment at
+   * `extensions.{name}.options.{key}` into the `extensions` fragment at
    * `org`/`team`/`workspace`/`repo`. For a `secret-ref` option the value is the
    * vault credential reference — never a plaintext secret.
    *
@@ -5321,8 +5543,8 @@ export class ApiClient {
   /**
    * Edits a scope's enabled Extra set (EX17): `add` structured
    * `{ name, version?, options? }` entries and/or `remove` names (removals win),
-   * writing the `extras.<name>.enabled` (and any `extras.<name>.options.<key>`
-   * overrides) keys of the `extras` config fragment at the chosen scope.
+   * writing the `extensions.<name>.enabled` (and any `extensions.<name>.options.<key>`
+   * overrides) keys of the `extensions` config fragment at the chosen scope.
    *
    * Backed by `PUT /api/v1/extras/defaults`.
    *
@@ -5634,6 +5856,23 @@ export class ApiClient {
    */
   async getLoginCapabilities(provider: string): Promise<LoginCapabilitiesResponse> {
     return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
+  }
+
+  /**
+   * Reads the enrollment step of a login request: which requested hard
+   * credentials (passkey / TOTP / email channel / setup-token) are pending,
+   * established or failed, and the command that runs them.
+   *
+   * Backed by `GET /api/v1/login-requests/{id}/enrollment`. Metadata only. The
+   * ceremonies are not started from the server: they run on the host that holds
+   * the account's browser profile and vault, in a window the developer sees, so
+   * the WebUI shows the returned `command` and polls this for progress. See
+   * `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.5.2.
+   *
+   * @param requestId - Login request id
+   */
+  async getLoginEnrollment(requestId: string): Promise<LoginEnrollmentStatusResponse> {
+    return this.request(`/login-requests/${requestId}/enrollment`);
   }
 
   /**

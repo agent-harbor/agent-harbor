@@ -173,7 +173,7 @@ impl AgentTestConfig {
 /// ```
 fn get_session_writer_for_agent(agent_type: &CoreAgentType) -> Result<Box<dyn AgentSessionWriter>> {
     match agent_type {
-        CoreAgentType::ClaudeCode => Ok(Box::new(ClaudeCodeSessionWriter::default())),
+        CoreAgentType::ClaudeCode => Ok(Box::new(ClaudeCodeSessionWriter::for_forks())),
         CoreAgentType::Codex => Ok(Box::new(CodexSessionWriter::new("0.1.0".to_string()))),
         CoreAgentType::Goose => Ok(Box::new(GooseSessionWriter::new())),
         CoreAgentType::OpenCode => Ok(Box::new(OpenCodeSessionWriter::new())),

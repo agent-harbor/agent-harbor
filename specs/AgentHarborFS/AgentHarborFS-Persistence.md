@@ -141,6 +141,22 @@ can reach it. `branch.delete` and `snapshot.delete` remove the root
 reference and reclaim what became unreachable; `snapshot.delete` of a
 snapshot that a live branch was created from is refused, as today.
 
+- The store indexes which blobs each stored object version names, so a
+  deletion finds the blobs nothing else references without reading other
+  branches and snapshots. The deletion commits first; the blobs are
+  removed after its transaction (a crash in between leaves them to the
+  sweep on the next open).
+- Deleting a branch reclaims everything the branch alone wrote, including
+  content it later replaced or unlinked. Deleting a snapshot reclaims the
+  content every branch built on it had replaced.
+- Content a live branch replaced or unlinked is not removed at once,
+  because the branch may still have it open. It is recorded against the
+  branch and removed when the branch is deleted, or by the sweep on the
+  next open, whichever comes first.
+- A blob that cannot be removed when it is reclaimed (open elsewhere on a
+  platform that refuses removing open files) is left to the sweep on the
+  next open.
+
 ## Transports
 
 Every transport reaches the same core and the same store; none changes how
@@ -150,6 +166,100 @@ directory (today's `interpose_upper_path` layout, keyed by path and not by
 branch, is replaced). A transport that hands the kernel or a process a
 descriptor onto content (FUSE passthrough, WinFsp, interposed `open`) gets
 a descriptor onto the stream's blob, after the copy-on-write clone above.
+
+### The interpose transport
+
+Interpose carries a process's file operations to the core; it is a
+transport like FUSE, and every rule of this document and of
+[AgentHarborFS.md](AgentHarborFS.md) applies to it unchanged (operator
+ruling, 2026-10-14). The path-mirrored upper directory that interpose
+sessions write today is a defect against those rules:
+
+- the backstore path is never visible to applications
+  ([AgentHarborFS.md § Overlay Mode](AgentHarborFS.md#key-capabilities),
+  "Integrity");
+- every path-based operation is routed through AgentHarborFS, and the only
+  operations that bypass it are data I/O on descriptors obtained from it
+  ([AgentHarborFS.md § Interpose Mode: Critical Requirements](AgentHarborFS.md#interpose-mode-critical-requirements),
+  items 2 and 3);
+- content lives in the store's blobs for every transport
+  ([§ Transports](#transports)).
+
+Today an interposed file's only copy is `<backstore root>/<path>`, its node
+has no stream, all branches of a daemon share that directory, and on Linux
+the sandbox bind-mounts it over the workspace, so static binaries, raw
+syscalls, `exec` and the kernel's own lookups read and write it without
+the core. The required behaviour, from the specifications that already
+govern each case:
+
+1. **Opens.** An interposed open is served as a FUSE passthrough open is:
+   the core resolves the node in the session's branch, copies it up
+   (Eager Upperization, [AgentHarborFS.md § Overlay Mode](AgentHarborFS.md#key-capabilities)),
+   clones a blob shared with another table
+   ([§ Copy-on-write model](#copy-on-write-model)), and forwards a
+   descriptor onto the stream's blob. Files the process creates get a
+   stream like any other. When forwarding is declined for one open (the
+   bounded-copy case of [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md)
+   T8), the shim falls back to the mounted AgentHarborFS volume for that
+   file only (same sections).
+2. **What the sandbox mounts over the workspace.** The AgentHarborFS
+   branch view, never the backstore
+   ([Local-Sandboxing-on-Linux.md § 5.1](../Sandboxing/Local-Sandboxing-on-Linux.md#51-baseline)):
+   the session's branch directory on the volume mounted by the store's
+   owner, which serves both transports from one core
+   ([§ Ownership](#ownership)). Whatever the shim does not reach (a static
+   binary without the in-process injector, a raw syscall, the kernel's
+   path resolution in `execve`) reaches the core through that mount.
+3. **`exec`.** Resolved through the branch view; no staging copies in the
+   backstore.
+4. **Static binaries.** Their file syscalls are forwarded to the
+   interpose socket in process
+   ([Static-Binary-Command-Interception.md § Hybrid mode](../Static-Binary-Command-Interception.md#hybrid-mode-adopted-direction-body-patch-primary--kernel-boundary-backstop),
+   SBI-H5); what remains unhooked goes through the branch view (item 2).
+5. **Names of forwarded descriptors.** Name queries on a forwarded
+   descriptor return the overlay path: `F_GETPATH` and `realpath` on
+   macOS, `GetFinalPathNameByHandleW` on Windows
+   ([macOS-FS-Hooks.md](macOS-FS-Hooks.md), [Windows-FS-Hooks.md](Windows-FS-Hooks.md),
+   "No path leaks").
+6. **Branches.** An interpose session's branch is a branch of the store;
+   creating, snapshotting and deleting it follows this document, with no
+   per-path cleanup on disk.
+
+**Not yet covered by a specification (proposed text, flagged for
+review):**
+
+- _Linux name queries._ "On Linux, `readlink` of `/proc/self/fd/<n>` and
+  `realpath` for a forwarded descriptor return the overlay path, as
+  `F_GETPATH` does on macOS." No Linux hook specification states this
+  today.
+- _Watching by path._ [Windows-FS-Hooks.md § 4](Windows-FS-Hooks.md)
+  translates a path watch to backstore paths at registration, which has
+  no meaning once content is in blobs. Proposed: "A watch by path is
+  registered with the core, which reports changes made through every
+  transport of the branch."
+- _A snapshot while a forwarded descriptor is open for writing._ The
+  open question of [§ Copy-on-write model](#copy-on-write-model) applies
+  to interpose as to FUSE passthrough.
+
+**Order of work.** Each step is gated by tests on real processes, with no
+mocks:
+
+1. **Core, with the Linux sandbox.** Interposed opens are served from
+   blobs, and the sandbox binds the branch view. These two land together,
+   because blob content is not visible at a path until the branch view is
+   bound. Gates:
+   - `agentharborfs-e2e-tests` `interpose_end_to_end_*` on a persistent
+     store;
+   - the § Testing cases over interpose;
+   - the `ah-cli` `sandbox_workspace_agentharborfs_linux` tests, including
+     a static binary and `exec` of a file the sandbox created.
+2. **Windows.** Handles onto blobs, with handle-to-overlay name mapping,
+   verified on a Windows host (AH9.5).
+3. **macOS.** Blob descriptors, `F_GETPATH` mapping, and `exec` through
+   the branch view, verified on a macOS host.
+4. **Removal.** The upper directory, its reconciliation, and the
+   per-path branch cleanup are removed. `open_persistent` stops refusing
+   interpose cores once step 1 lands.
 
 ## Transactions and durability
 
@@ -161,7 +271,11 @@ a descriptor onto the stream's blob, after the copy-on-write clone above.
 - Ordering: blob data written in a transaction is made durable (`fsync` of
   the blobs, or one sync of the whole filesystem the store is on) before the metadata
   transaction commits. A committed transaction therefore never references
-  content that is not on disk.
+  content that is not on disk. On Windows a blob is flushed through a handle
+  opened for writing: `FlushFileBuffers` refuses a read-only handle with
+  `ERROR_ACCESS_DENIED`, which once failed every commit of a persistent store
+  there, and so every snapshot of the REST snapshot service. The store's
+  persistence tests run on Windows as well.
 - After a crash the store reopens at the last committed transaction.
   Changes after it are lost; nothing before it is. A snapshot or branch
   whose creation returned to the caller exists after the crash.

@@ -377,7 +377,7 @@ export interface CreateTaskRequest {
    * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
    * `without` removals the launch dialog assembles from its per-task Extras
-   * toggles. Omitted (default) falls through to the layered `[extras] default`
+   * toggles. Omitted (default) falls through to the layered `[extensions] default`
    * set, exactly like the Rust `CreateTaskRequest.extras` field.
    */
   extras?: ExtrasRequest;
@@ -921,6 +921,15 @@ export interface Session {
    * The agent's claim; `ah session report <id>` has Agent Harbor's checks.
    */
   reported_outcome?: string | undefined;
+  /**
+   * How the agent's conversation context was reconstructed when the session
+   * was restored or branched: `replay` when the agent could not resume and was
+   * launched fresh with its prior user turns replayed, which restores the
+   * context only approximately (specs/Agent-Time-Travel.md). Shown as a hint.
+   */
+  contextReconstruction?: string | undefined;
+  /** The warning raised with `contextReconstruction`. */
+  contextReconstructionWarning?: string | undefined;
 }
 
 /**
@@ -2104,7 +2113,7 @@ export interface ExtrasMutationResponse {
   scope: string;
   /** The Extra reference that was added/removed. */
   reference: string;
-  /** The resulting `[extras] default` list at the edited scope. */
+  /** The resulting `[extensions] default` list at the edited scope. */
   default: string[];
   /** An honest warning when a privileged Extra is added at an untrusted scope. */
   floorWarning?: string;
@@ -2116,17 +2125,19 @@ export interface ExtrasMutationResponse {
 
 /**
  * The declared type of an Extra `[[options]]` field (EX10), mirroring the Rust
- * `OptionType`: `string | bool | int | enum | secret-ref`. A `secret-ref`
- * option names a vault credential and is NEVER carried as a plaintext secret.
+ * `OptionType`: `string | bool | int | enum | secret-ref | duration`. A
+ * `secret-ref` option names a vault credential and is NEVER carried as a
+ * plaintext secret. A `duration` value is a string in the configuration
+ * duration syntax (`45s`, `30m`, `2h`, `1d`; a bare number is seconds).
  */
-export type ExtraOptionType = 'string' | 'bool' | 'int' | 'enum' | 'secret-ref';
+export type ExtraOptionType = 'string' | 'bool' | 'int' | 'enum' | 'secret-ref' | 'duration';
 
 /**
  * One `[[options]]` field of an Extra's typed options schema — the shape `info`
  * returns and the schema-driven form renders one control per entry.
  */
 export interface ExtraOptionSchema {
-  /** The option key (`extras.<name>.options.<key>`). */
+  /** The option key (`extensions.<name>.options.<key>`). */
   key: string;
   /** The declared type. */
   type: ExtraOptionType;
@@ -2147,7 +2158,7 @@ export type ExtraOptionsScope = 'org' | 'team' | 'workspace' | 'repo';
 
 /**
  * Request body for `PUT /api/v1/extras/{name}/options` — persist the option map
- * at the chosen scope (writes `extras.<name>.options.<key>` into the `extras`
+ * at the chosen scope (writes `extensions.<name>.options.<key>` into the `extensions`
  * fragment). For a `secret-ref` option the value is the vault credential
  * reference (never a plaintext secret).
  */
@@ -2178,7 +2189,7 @@ export interface ExtraOptionsResponse {
 // =============================================================================
 // The `GET /api/v1/extras` enablement entry carries `state` plus, when disabled,
 // the remediation the WebUI/TUI render as a disabled card. Mirrors the merged
-// `extras.<name>.disabled` / `disabled-reason` / `remediation` /
+// `extensions.<name>.disabled` / `disabled-reason` / `remediation` /
 // `remediation-file` fragment keys (camelCase serde).
 
 /** An Extra's enablement state on the enablement list surface. */
@@ -2200,17 +2211,17 @@ export interface ExtraEnablementEntry {
   affectsSessions?: boolean;
   /** `enabled` or `disabled`. */
   state: ExtraEnablementState;
-  /** Why the Extra was disabled (`extras.<name>.disabled-reason`), when disabled. */
+  /** Why the Extra was disabled (`extensions.<name>.disabled-reason`), when disabled. */
   disabledReason?: string;
-  /** The inline remediation message string (`extras.<name>.remediation`). */
+  /** The inline remediation message string (`extensions.<name>.remediation`). */
   remediation?: string;
-  /** The remediation file reference (`extras.<name>.remediation-file`). */
+  /** The remediation file reference (`extensions.<name>.remediation-file`). */
   remediationFile?: string;
   /** The pre-rendered remediation markdown, when the server resolved the
    *  `remediationFile` through the `ah-file-ref` resolver (CFG7). */
   remediationMarkdown?: string;
   /** The Extra's stored option overrides at the scope this entry belongs to
-   *  (`extras.<name>.options.<key>`), surfaced by the default editors. */
+   *  (`extensions.<name>.options.<key>`), surfaced by the default editors. */
   options?: Record<string, string>;
 }
 
@@ -2232,7 +2243,7 @@ export interface ExtrasWithEntry {
  * Per-task Extra overrides carried on {@link CreateTaskRequest.extras} — the REST
  * surface of the `--with` / `--without` launch flags, mirroring the Rust
  * `ExtrasRequest` (`crates/ah-rest-api-contract/src/types.rs`). Resolved on the
- * executor AFTER the layered `[extras] default` merges:
+ * executor AFTER the layered `[extensions] default` merges:
  * `effective = (layered_default ∪ with) \ without`. Only `affects_sessions = true`
  * Extras are eligible here — a `[[ui_plugins]]`-only Extra is a workspace surface,
  * not a per-task session toggle. Each `with` entry is a structured
@@ -2307,8 +2318,8 @@ export interface MarketplaceBrowseResponse {
 // =============================================================================
 // The per-scope enabled-set surface: read a scope's enabled Extras (with their
 // state + option overrides) and the computed effective UNION, and edit the set
-// (add/remove) writing the `extras.<name>.enabled` (+ `extras.<name>.options.*`)
-// keys of the `extras` config fragment at that scope. Mirrors API.md §Extras.
+// (add/remove) writing the `extensions.<name>.enabled` (+ `extensions.<name>.options.*`)
+// keys of the `extensions` config fragment at that scope. Mirrors API.md §Extras.
 
 /**
  * Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set
@@ -2333,7 +2344,7 @@ export interface ExtraDefaultsResponse {
  * Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
  * scope's enabled set (removals win). Each `add` entry is the structured
  * {@link ExtrasWithEntry} (`{ name, version?, options? }`), so an add can carry
- * the per-scope `extras.<name>.options.<key>` overrides in one write.
+ * the per-scope `extensions.<name>.options.<key>` overrides in one write.
  */
 export interface SetExtraDefaultsRequest {
   /** The scope the edit lands in. */
@@ -2862,7 +2873,7 @@ export interface EnrollWorkspaceRequest {
  * (`ConfigurationFragment` in the REST contract).
  */
 export interface ConfigurationFragment {
-  /** The owning subsystem's fragment name (e.g. `extras`) */
+  /** The owning subsystem's fragment name (e.g. `extensions`) */
   fragmentName: string;
   /** The fragment's configuration document */
   document: Record<string, unknown>;
@@ -2940,7 +2951,8 @@ export type DiagnosticCode =
   | 'credential-not-released'
   | 'grant-revoked'
   | 'not-authorized'
-  | 'disjoint-repository-llm-policy';
+  | 'disjoint-repository-llm-policy'
+  | 'binding-budget-exhausted';
 
 /** One field-level diagnostic of an execution profile resolution. */
 export interface FieldDiagnostic {
@@ -3075,7 +3087,8 @@ export type LaunchCallerKind =
   | 'schedule'
   | 'delegated-agent'
   | 'sub-session'
-  | 'operation';
+  | 'operation'
+  | 'conversation';
 
 /** One repository of an admitted contract's closure, pinned. */
 export interface ContractRepository {
@@ -3137,7 +3150,101 @@ export interface ExecutionContractRecord {
   sessionId?: string;
   parentContractId?: string;
   idempotencyKey?: string;
+  /** The binding that started the launch (`schedule:<id>`, `conversation:<channel-id>`); a child's is its parent's */
+  binding?: string;
   createdAt: string;
+}
+
+/** `PUT /api/v1/binding-budgets/{binding}`: a binding's lifetime spend ceiling. */
+export interface PutBindingBudgetRequest {
+  unit?: 'tokens' | 'usd';
+  /** Positive; raising it is the top-up */
+  total: number;
+}
+
+/** One session of a binding's task, as the ledger counts it. */
+export interface BindingLedgerSession {
+  sessionId: string;
+  status: string;
+  /** A child session (SDK sub-session, operation session) */
+  child: boolean;
+  spent: number;
+  terminal: boolean;
+}
+
+/** One task a binding admitted. */
+export interface BindingLedgerTask {
+  taskId: string;
+  contractId: string;
+  spent: number;
+  childSpent: number;
+  sessions: BindingLedgerSession[];
+}
+
+/** A session of a binding's task that has not finished. */
+export interface UnfinishedObligation {
+  taskId: string;
+  sessionId: string;
+  status: string;
+  child: boolean;
+}
+
+/** `GET /api/v1/binding-budgets/{binding}`: the binding's ledger. */
+export interface BindingLedger {
+  binding: string;
+  unit: 'tokens' | 'usd';
+  total?: number;
+  spent: number;
+  childSpent: number;
+  remaining?: number;
+  /** Further launches are refused (`binding-budget-exhausted`) */
+  exhausted: boolean;
+  unpricedSessions: number;
+  tasks: BindingLedgerTask[];
+  unfinishedObligations: UnfinishedObligation[];
+}
+
+/** Where a conversation dispatch is. */
+export type ConversationDispatchState =
+  | 'launching'
+  | 'running'
+  | 'refused'
+  | 'ready'
+  | 'draft'
+  | 'approved'
+  | 'rejected'
+  | 'delivered';
+
+/** An inbound conversation message dispatched onto a task. */
+export interface ConversationDispatch {
+  /** `cdp_…` */
+  id: string;
+  /**
+   * The channel that received the message and posts its reply (its
+   * `channels` row, or the channel type of a registration without one); its
+   * binding is `conversation:<channelId>`
+   */
+  channelId: string;
+  channelType: string;
+  conversationId: string;
+  /** Its position in the conversation: replies are delivered in this order */
+  seq: number;
+  /** `autonomous` or `draft` */
+  approval: string;
+  state: ConversationDispatchState;
+  taskId?: string;
+  reply?: string;
+  refusal?: string;
+  decidedBy?: string;
+  /** The delivery receipt: the outbound `channel_messages` row */
+  outboundMessageId?: number;
+  deliveredAt?: string;
+  createdAt: string;
+}
+
+/** `GET /api/v1/conversation-dispatches`. */
+export interface ConversationDispatchList {
+  items: ConversationDispatch[];
 }
 // =============================================================================
 // Auth Types
@@ -4353,6 +4460,31 @@ export interface CredentialHealthView {
   shared: boolean;
   /** Per-executor lineage health (one entry for a shared kind). */
   executors: ExecutorHealthEntry[];
+  /**
+   * The account's usage-limit state, as the account limits dashboard shows it
+   * (Account-Limits-Dashboard AL7). Served for registry accounts; absent from
+   * a provider that does not know the dashboard's accounts.
+   */
+  limits_summary?: CredentialLimitsSummary;
+}
+
+/**
+ * An account's usage-limit state in one line: its availability and the window
+ * that constrains it most. Its full state is the dashboard card
+ * `/portal/account-limits#<account_id>`.
+ */
+export interface CredentialLimitsSummary {
+  /** The dashboard's account id, `<agent>:<name>`. */
+  account_id: string;
+  /** Whether the account can be used now, and if not, when. */
+  availability: AccountAvailability;
+  /**
+   * The most constraining window: a limited one (latest reset), else the one
+   * with the highest used share. `null` when there is none.
+   */
+  worst_window: AccountLimitWindow | null;
+  /** The provider exposes no usage limits to read. */
+  no_limit_source: boolean;
 }
 
 /**
@@ -6149,6 +6281,40 @@ export interface LoginSurfaceResponse {
   handle?: string;
 }
 
+/** A hard credential a login request's enrollment can establish. */
+export type LoginEnrollmentFactor = 'passkey' | 'totp' | 'email_channel' | 'setup_token';
+
+/** Where one requested credential stands. */
+export type LoginEnrollmentFactorState = 'pending' | 'established' | 'failed';
+
+/** One credential's state in a login request's enrollment (metadata only). */
+export interface LoginEnrollmentFactorStatus {
+  /** Which credential. */
+  factor: LoginEnrollmentFactor;
+  /** Where it stands. */
+  status: LoginEnrollmentFactorState;
+}
+
+/**
+ * The enrollment step of a login request.
+ * `GET /api/v1/login-requests/{id}/enrollment`. Metadata only: never a seed,
+ * code, key, token, credential id or mailbox address. The ceremonies run on the
+ * host that holds the account's browser profile and vault (never in the
+ * server); `command` is what to run there.
+ */
+export interface LoginEnrollmentStatusResponse {
+  /** The login request id. */
+  requestId: string;
+  /** `none` (nothing recorded), `pending` (something is not established) or `complete`. */
+  state: 'none' | 'pending' | 'complete';
+  /** The provider the account is for (empty when `state` is `none`). */
+  provider: string;
+  /** The command to run on the profile's host; absent when nothing is pending. */
+  command?: string;
+  /** One entry per requested credential, in the order they run. */
+  factors: LoginEnrollmentFactorStatus[];
+}
+
 // ===========================================================================
 // Session-Sharing M9 — Moderated Driving (Suggest-and-Approve)
 // ===========================================================================
@@ -6725,6 +6891,14 @@ export interface SessionBranchResponse {
   workspaceMount: string;
   status: SessionStatus;
   injectedMessageId?: string;
+  /**
+   * `replay` when the child's agent cannot resume the parent's session, so it
+   * is launched fresh with the parent's user turns and the injected message
+   * replayed as its prompt (specs/Agent-Time-Travel.md).
+   */
+  contextReconstruction?: string;
+  /** The warning raised with `contextReconstruction`. */
+  contextReconstructionWarning?: string;
 }
 
 export interface SessionTimelineRecording {
@@ -7669,4 +7843,271 @@ export interface SessionParticipantsResponse {
 export interface DowngradeParticipantRequest {
   /** The mode the participant is downgraded to (`view` | `suggest`). */
   toMode?: ShareMode;
+}
+
+// =============================================================================
+// Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
+// Mirrors crates/ah-rest-api-contract/src/account_limits.rs (snake_case wire
+// form). The enumerated values are strings in the store's spellings, so a
+// client accepts the values later milestones add.
+// =============================================================================
+
+/** Order of `GET /api/v1/account-limits`. */
+export type AccountLimitsSort = 'availability' | 'provider';
+
+/** Query of `GET /api/v1/account-limits` and its event stream. */
+export interface AccountLimitsQuery {
+  /** Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …). */
+  provider?: string;
+  /** Only accounts of this agent (`claude`, `codex`, …). */
+  agent?: string;
+  /** `availability` (default) or `provider`. */
+  sort?: AccountLimitsSort;
+  /** Only accounts with rows written after this time (Unix ms); list only. */
+  changed_since?: number;
+}
+
+/** Whether an account can be used now (spec § Availability). */
+export interface AccountAvailability {
+  /** `now`, `at` (see `available_at_ms`) or `unknown` (see `reason`). */
+  state: 'now' | 'at' | 'unknown' | (string & {});
+  available_at_ms: number | null;
+  /** `signed_out`, `invalid`, `no_source`, `limited_reset_unknown` or `stale`. */
+  reason: string | null;
+  stale: boolean;
+}
+
+/** One limit window, as shown (a `rolled_over` window reads 0 % and `unknown`). */
+export interface AccountLimitWindow {
+  window_kind: string;
+  /** `""` for the account-wide window. */
+  scope: string;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  /** `ok`, `warning`, `limited` or `unknown`. */
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  observed_at_ms: number;
+  /** `held`, `rolled_over`, `fresh` or `stale`. */
+  freshness: 'held' | 'rolled_over' | 'fresh' | 'stale' | (string & {});
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+}
+
+/** One enrolled factor: never a seed, code or secret. */
+export interface AccountCredentialFactor {
+  kind: string;
+  label: string;
+  enrolled_at: number;
+}
+
+/** Credential expiry and health of an account on one device. */
+export interface AccountCredentialFacts {
+  device_id: string;
+  signed_in: string;
+  credential_kind: string | null;
+  access_expires_at_ms: number | null;
+  /** `null` reads as "not stated". */
+  refresh_expires_at_ms: number | null;
+  issued_token_expires_at_ms: number | null;
+  session_expires_at_ms: number | null;
+  plan_tier: string | null;
+  last_verified_at_ms: number | null;
+  last_verify_result: string | null;
+  refresh_urgency: string | null;
+  factors: AccountCredentialFactor[];
+  observed_at_ms: number;
+  source: string;
+}
+
+/** One collector's bookkeeping for an account. */
+export interface AccountLimitCollector {
+  collector: string;
+  last_outcome: string | null;
+  last_success_at_ms: number | null;
+  next_due_at_ms: number | null;
+  backoff_until_ms: number | null;
+}
+
+/** One account's limits. */
+export interface AccountLimits {
+  /** `<agent>:<name>`. */
+  account_id: string;
+  agent: string;
+  name: string;
+  limit_provider: string;
+  plan_tier: string | null;
+  signed_in: string;
+  availability: AccountAvailability;
+  windows: AccountLimitWindow[];
+  credentials: AccountCredentialFacts[];
+  collectors: AccountLimitCollector[];
+  /** The provider exposes no limits ("no limit source"); not an error. */
+  no_limit_source: boolean;
+  /** AL4b; absent from servers that predate it. */
+  credential_summary?: AccountCredentialSummary;
+}
+
+/**
+ * An account's credentials at a glance (AL4b; spec § "Credential summary"):
+ * the coding agent's credential, the soft browser session and the hard
+ * factors. Optional: a server that predates it omits the field.
+ */
+export interface AccountCredentialSummary {
+  agent_credential: {
+    /** `api_key`, `setup_token`, `issued_token`, `oauth`, `oauth_reusable`, `browser_session`. */
+    kind:
+      | 'api_key'
+      | 'setup_token'
+      | 'issued_token'
+      | 'oauth'
+      | 'oauth_reusable'
+      | 'browser_session'
+      | (string & {})
+      | null;
+    /** `API key`, `setup token`, `issued token`, `OAuth`, `browser session`. */
+    label: string | null;
+    device_id: string | null;
+  };
+  soft: { present: boolean; expires_at_ms: number | null; device_id: string | null };
+  /** `factor_kinds`: `totp`, `passkey`, `email`, then any other kind. */
+  hard: { factor_kinds: string[]; factor_count: number };
+  /** The `source` of the facts that supplied `plan_tier`. */
+  plan_tier_source: string | null;
+}
+
+/** `GET /api/v1/account-limits` and the SSE `snapshot` event. */
+export interface AccountLimitsList {
+  /** The server time freshness and availability were computed at (Unix ms). */
+  now_ms: number;
+  accounts: AccountLimits[];
+}
+
+/** SSE `window_updated`. */
+export interface AccountLimitWindowUpdated {
+  account_id: string;
+  availability: AccountAvailability;
+  window: AccountLimitWindow;
+  now_ms: number;
+}
+
+/** SSE `credentials_updated`. */
+export interface AccountCredentialsUpdated {
+  account_id: string;
+  signed_in: string;
+  plan_tier: string | null;
+  availability: AccountAvailability;
+  credentials: AccountCredentialFacts[];
+  /** AL4b; absent from servers that predate it. */
+  credential_summary?: AccountCredentialSummary;
+  now_ms: number;
+}
+
+/**
+ * Body of the manual-refresh POSTs (AL11). Every field is optional.
+ * `allow_browser` is reserved until the browser collectors (AL13).
+ */
+export interface AccountLimitsRefreshRequest {
+  collectors?: string[];
+  allow_browser?: boolean;
+}
+
+/** An account a refresh of all accounts did not start, and why. */
+export interface AccountLimitsRefreshSkipped {
+  account_id: string;
+  /** `backoff`, `host_cap`, `no_collector`, `credential_unavailable`, … */
+  reason: string;
+  until_ms?: number;
+  detail?: string;
+}
+
+/** `202` reply to a refresh POST. */
+export interface AccountLimitsRefreshAccepted {
+  refresh_id: string;
+  accounts: string[];
+  skipped?: AccountLimitsRefreshSkipped[];
+}
+
+/** `409` reply to `POST /account-limits/{account_id}/refresh`. */
+export interface AccountLimitsRefreshRefused {
+  reason: string;
+  until_ms: number | null;
+  detail?: string;
+}
+
+/** What `refreshAccountLimits` resolves to: accepted (`202`) or refused (`409`). */
+export type AccountLimitsRefreshResult =
+  | { status: 'accepted'; accepted: AccountLimitsRefreshAccepted }
+  | { status: 'refused'; refused: AccountLimitsRefreshRefused };
+
+/** SSE `refresh_started` (AL11). */
+export interface AccountLimitsRefreshStarted {
+  refresh_id: string;
+  account_id: string;
+  now_ms: number;
+}
+
+/** SSE `refresh_finished` (AL11). */
+export interface AccountLimitsRefreshFinished {
+  refresh_id: string;
+  account_id: string;
+  /** `ok`, or why no reading was made (the refusal reasons, `throttled`, `drift`, …). */
+  outcome: string;
+  collector?: string;
+  windows: number;
+  until_ms?: number;
+  detail?: string;
+  now_ms: number;
+}
+
+/** One event of `GET /api/v1/account-limits/events`. */
+export type AccountLimitsEvent =
+  | { type: 'snapshot'; data: AccountLimitsList }
+  | { type: 'window_updated'; data: AccountLimitWindowUpdated }
+  | { type: 'credentials_updated'; data: AccountCredentialsUpdated }
+  | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
+  | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished };
+
+/**
+ * One window observation of `POST /api/v1/account-limits/observations:batch`
+ * (AL15). It carries no `device_id`: the server takes the device from the
+ * credential. Devices and proxies post it; no UI calls the route.
+ */
+export interface AccountLimitObservationUpload {
+  observation_id: string;
+  local_seq: number;
+  account_id: string;
+  agent: string;
+  limit_provider: string;
+  window_kind: string;
+  scope?: string;
+  label?: string;
+  used_percent?: number;
+  used?: number;
+  limit_value?: number;
+  unit?: string;
+  status: string;
+  reset_at_ms?: number;
+  window_seconds?: number;
+  observed_at_raw_ms: number;
+  reset_basis: 'absolute' | 'relative' | (string & {});
+  source: string;
+  source_detail?: string;
+}
+
+/** `POST /api/v1/account-limits/observations:batch`: at most 500, in `local_seq` order. */
+export interface AccountLimitObservationsBatch {
+  sent_at_ms: number;
+  observations: AccountLimitObservationUpload[];
+}
+
+/** The acknowledgement, sent after the whole batch is committed. */
+export interface AccountLimitObservationsAck {
+  acked_through_seq: number;
+  clock_skew_ms: number;
 }

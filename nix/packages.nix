@@ -88,12 +88,46 @@
       workspaceRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs) rustPlatform fetchurl;
+        inherit (pkgs.buildPackages) perl;
+      };
+
+      # LC_RPATH to the Nix ONNX Runtime for every darwin binary that links it.
+      #
+      # With ORT_PREFER_DYNAMIC_LINK=1 the `ort` crate links against
+      # `@rpath/libonnxruntime.<ver>.dylib` (that is the dylib's install name)
+      # but emits no rpath, so on macOS `@rpath` resolves to nothing and the
+      # binary aborts at load with `Library not loaded: @rpath/...`. Linux is
+      # unaffected: the ELF NEEDED entry is a bare soname and nixpkgs' fixup
+      # (patchelf --shrink-rpath) keeps the onnxruntime lib dir in RUNPATH.
+      #
+      # The flag goes to the linker through rustc, in
+      # `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` rather than `RUSTFLAGS`. Cargo uses
+      # the first of `RUSTFLAGS`, `[target.<triple>].rustflags`,
+      # `[build].rustflags` (https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags),
+      # and nixpkgs' cargoSetupHook already writes a
+      # `[target.<host triple>].rustflags` (`-Cforce-frame-pointers=yes`) into
+      # the build's .cargo/config.toml. `RUSTFLAGS` would silently drop it;
+      # the environment variable is appended to that config list instead.
+      # buildRustPackage passes `--target`, so the flag reaches only target
+      # artifacts (the final binaries), not build scripts or proc macros.
+      # nix/devshell.nix bakes the same rpath into dev builds.
+      #
+      # An attribute set merged into a `buildRustPackage` derivation's `env`;
+      # empty off darwin so the Linux derivations are unchanged. Consumers:
+      # `ah-binary`, `ah-binary-unwrapped` (and through it the macOS app's CLI
+      # payload, nix/macos-app.nix). The other onnxruntime-linking packages are
+      # Linux-only. The `macos-app-darwin-eval` check asserts the wiring.
+      onnxruntimeLibDir = "${pkgs.onnxruntime}/lib";
+      onnxruntimeDarwinRpathEnv = lib.optionalAttrs isDarwin {
+        "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
+          "-C link-arg=-Wl,-rpath,${onnxruntimeLibDir}";
       };
 
       workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs.pkgsStatic) rustPlatform;
         inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
+        inherit (pkgs.pkgsStatic.buildPackages) perl;
       };
 
       # nixpkgs renamed this package from `claude-code-acp` to
@@ -117,6 +151,14 @@
       webuiCsrExists = builtins.pathExists ../webui/app/dist/client;
 
       cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
+
+      # The Agent Harbor release version: the Cargo workspace version, which
+      # the release bump ("chore(release): Bump version to X") moves together
+      # with electron-app/package.json, and which `ah --version` reports
+      # (CARGO_PKG_VERSION). The CLI derivations and the macOS app are named
+      # from this one value; nix/macos-app.nix fails evaluation if
+      # electron-app/package.json ever disagrees with it.
+      agentHarborVersion = cargoToml.workspace.package.version;
 
       # Convert member paths (e.g., "crates/ah-cli") to fileset paths
       memberToPath = member: ../. + "/${member}";
@@ -480,12 +522,46 @@
             echo "onnxruntime closure is portable (no /nix/store references)"
           '';
 
+      # The command-trace shim (`ah-command-trace-shim`, a cdylib). Transparent
+      # request capture injects it into the agent to redirect provider
+      # connects, so it ships beside `llm-api-proxy` in `ah-binary`.
+      ah-command-trace-shim-binary = workspaceRustPlatform.buildRustPackage rec {
+        pname = "ah-command-trace-shim";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--package"
+          "ah-command-trace-shim"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        postInstall = ''
+          mkdir -p "$out/lib"
+          shim="$(find target -type f \( -name 'libah_command_trace_shim.so' -o -name 'libah_command_trace_shim.dylib' \) | head -n1)"
+          if [ -z "$shim" ]; then
+            echo "ah-command-trace-shim shared library not found after cargo build" >&2
+            exit 1
+          fi
+          install -m 0644 "$shim" "$out/lib/$(basename "$shim")"
+        '';
+        meta = with pkgs.lib; {
+          description = "Agent Harbor command-trace and connect-redirect preload shim";
+          license = licenses.agpl3Only;
+        };
+      };
+
       # Build the ah binary from the workspace (unwrapped version for portable builds)
       # This version does not include the wrapper script, making it suitable for
       # portable distributions where the sandbox-tools path is not known at build time.
       ah-binary-unwrapped = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
-        version = "0.1.0";
+        version = agentHarborVersion;
         src = rustWorkspaceSource;
         cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
@@ -507,10 +583,25 @@
         env = {
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
-        };
+        }
+        // onnxruntimeDarwinRpathEnv;
         cargoBuildFlags = [
+          # `--bin` alone resolves only within the workspace's default members
+          # (`default-members = ["crates/ah-cli"]`), so each binary names its
+          # own package the way every other derivation here does.
+          "--package"
+          "ah-cli"
           "--bin"
           "ah"
+          # The `auto_background` takeover transport (Agent Notification
+          # Channel M11 phase 2b). The recorder runs an agent's commands under
+          # this binary and looks for it beside its own executable, so it has
+          # to land in the same `bin/`; without it a session degrades to
+          # delivering hung-command stalls on its notification queue.
+          "--package"
+          "ah-command-relay"
+          "--bin"
+          "ah-command-relay"
         ];
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
@@ -525,7 +616,7 @@
       # for the default Nix-based installation.
       ah-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
-        version = "0.1.0";
+        version = agentHarborVersion;
         src = rustWorkspaceSource;
         cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
@@ -546,8 +637,32 @@
           pkgs.alsa-lib
         ];
         cargoBuildFlags = [
+          # `--bin` alone resolves only within the workspace's default members
+          # (`default-members = ["crates/ah-cli"]`), so each binary names its
+          # own package the way every other derivation here does.
+          "--package"
+          "ah-cli"
           "--bin"
           "ah"
+          # The `auto_background` takeover transport (Agent Notification
+          # Channel M11 phase 2b). The recorder runs an agent's commands under
+          # this binary and looks for it beside its own executable, so it has
+          # to land in the same `bin/`; without it a session degrades to
+          # delivering hung-command stalls on its notification queue.
+          "--package"
+          "ah-command-relay"
+          "--bin"
+          "ah-command-relay"
+          # Transparent request capture is on by default
+          # (specs/LLM-Request-Capture.md § "When capture runs"). `ah agent
+          # start` looks for the capture proxy beside its own executable, and
+          # for the command-trace shim beside the proxy and in `../lib`, so
+          # both ship in this derivation's `bin/` and `lib/`. Without them an
+          # installed `ah` launches every agent uncaptured.
+          "--package"
+          "llm-api-proxy"
+          "--bin"
+          "llm-api-proxy"
         ];
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
@@ -555,7 +670,8 @@
           AH_SANDBOX_TOOLS_DIR_DEFAULT = "${sandbox-tools}";
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
-        };
+        }
+        // onnxruntimeDarwinRpathEnv;
         # Wrap for sandbox-tool discovery, and bundle the portable static-musl
         # remote-session daemon into a discoverable libexec location so
         # `ah ssh <user@host>` can provision a daemon that actually execs on a
@@ -568,6 +684,13 @@
         # on a stock remote, which is exactly the gap this closes.
         postInstall = ''
           wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
+
+          # The command-trace shim, beside the capture proxy's `../lib`,
+          # where `ah` and the proxy look for it. It is built on its own
+          # because cargo's `--bin` selectors above would skip its cdylib.
+          mkdir -p "$out/lib"
+          install -m 0644 ${ah-command-trace-shim-binary}/lib/libah_command_trace_shim.* "$out/lib/"
+          test -x "$out/bin/llm-api-proxy"
         ''
         # Linux packages ship the static-musl daemon built for their own host
         # architecture. The derivation below supports both x86_64 and aarch64,
@@ -816,6 +939,7 @@
               binaries = [
                 "ah"
                 "ah-fs-snapshots-daemon"
+                "llm-api-proxy"
               ];
             };
             meta = with pkgs.lib; {
@@ -836,6 +960,16 @@
 
             # ah-fs-snapshots-daemon - snapshot management daemon
             ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+
+            # Transparent request capture helpers (on by default): the
+            # capture proxy and the command-trace shim it injects. `ah` finds
+            # them beside its own executable inside ah-binary; these links
+            # expose them from the installed package as well.
+            ln -s ${agent-harbor-cli-internal}/bin/llm-api-proxy $out/bin/llm-api-proxy
+            mkdir -p $out/lib
+            for shim in ${agent-harbor-cli-internal}/lib/libah_command_trace_shim.*; do
+              ln -s "$shim" "$out/lib/$(basename "$shim")"
+            done
 
             # M20: AI tools moved to agent-harbor-ai-tools package
           '';
@@ -930,6 +1064,19 @@
           # ("slirp4netns, needed for the requested internet access not found
           # on PATH"), so a stock host cannot run a sandboxed session at all.
           sandboxHardDeps = pkgs.lib.optionals isLinux [ pkgs.slirp4netns ];
+
+          # GuiAssert — the desktop substrate `ah desktop --substrate
+          # guiassert` drives through `crates/ah-desktop-guiassert`
+          # (specs/Computer-Use/GuiAssert-Substrate.md § Packaging). Linking
+          # it into `$out/bin` puts the pinned `guiassert` on the `ah`
+          # wrapper's PATH, so the bare name the binding resolves by default
+          # (`ah_desktop_guiassert::config::DEFAULT_BINARY`) needs no host
+          # install. Additive only: the native substrate stays the default,
+          # and `AH_GUIASSERT_BIN` still overrides. GuiAssert builds for every
+          # system this flake declares, so unlike `vmSessionHardDeps` this is
+          # not Linux-gated. The fixture build is a test tool and stays in the
+          # dev shell only.
+          guiassertHardDeps = [ inputs'.guiassert.packages.guiassert ];
         in
         pkgs.runCommand "agent-harbor"
           {
@@ -945,7 +1092,8 @@
                 agent-harbor-fs.passthru.runtimeDependencies
                 ++ computerUseHardDeps
                 ++ vmSessionHardDeps
-                ++ sandboxHardDeps;
+                ++ sandboxHardDeps
+                ++ guiassertHardDeps;
             };
             meta = with pkgs.lib; {
               description = "Agent Harbor - Unified AI agent runtime suite (CLI + Electron + FUSE + daemon)";
@@ -992,7 +1140,7 @@
                   [ ! -e "$out/bin/$local_name" ] && ln -sf "$bin" "$out/bin/$local_name" || true
                 done
               fi
-            '') (computerUseHardDeps ++ vmSessionHardDeps ++ sandboxHardDeps)}
+            '') (computerUseHardDeps ++ vmSessionHardDeps ++ sandboxHardDeps ++ guiassertHardDeps)}
 
             # M2: Install ah-lib standard library
             cp -r ${ah-lib-path} $out/share/agent-harbor/ah-lib
@@ -1890,8 +2038,19 @@
           nativeBuildInputs = with staticPkgs; [
             pkg-config
           ];
+          buildInputs = with staticPkgs; [
+            libseccomp.dev
+            libseccomp.lib
+          ];
 
           PKG_CONFIG_ALL_STATIC = "1";
+          # ah-core reaches sandbox-core's default `seccomp` feature (through
+          # ah-execution-profiles -> ah-project-materializer), so libseccomp-sys
+          # emits `-lseccomp` and a static link needs libseccomp.a. The crate
+          # reads only these two variables (libseccomp-sys 0.2 build.rs); the
+          # buildInputs entry puts the same library on the cc-wrapper's path.
+          LIBSECCOMP_LINK_TYPE = "static";
+          LIBSECCOMP_LIB_PATH = "${staticPkgs.libseccomp.lib}/lib";
 
           meta = with pkgs.lib; {
             description = "Agent Harbor remote-session daemon (musl static build)";
@@ -1930,11 +2089,20 @@
           buildInputs = with staticPkgs; [
             openssl.dev
             openssl.out
+            libseccomp.dev
+            libseccomp.lib
           ];
 
           PKG_CONFIG_ALL_STATIC = "1";
           OPENSSL_STATIC = "1";
           OPENSSL_NO_VENDOR = "1";
+          # ah-core reaches sandbox-core's default `seccomp` feature (through
+          # ah-execution-profiles -> ah-project-materializer), so libseccomp-sys
+          # emits `-lseccomp` and a static link needs libseccomp.a. The crate
+          # reads only these two variables (libseccomp-sys 0.2 build.rs); the
+          # buildInputs entry puts the same library on the cc-wrapper's path.
+          LIBSECCOMP_LINK_TYPE = "static";
+          LIBSECCOMP_LIB_PATH = "${staticPkgs.libseccomp.lib}/lib";
 
           meta = with pkgs.lib; {
             description = "LLM API proxy (musl static build)";
@@ -2054,6 +2222,25 @@
           ];
         };
       };
+
+      # `Agent Harbor.app` built from this flake (aarch64-darwin only), so a
+      # host that pins the flake by revision gets the GUI from the same pin as
+      # `ah`. See nix/macos-app.nix and specs/Packaging.md § "Nix-Built macOS
+      # App". Lazily evaluated: only the aarch64-darwin outputs below force it.
+      macosApp = import ./macos-app.nix {
+        inherit
+          pkgs
+          lib
+          inputs
+          webuiCsr
+          agentHarborVersion
+          ah-binary
+          ah-binary-unwrapped
+          ah-command-trace-shim-binary
+          sandbox-tools-portable
+          ;
+      };
+      isAarch64Darwin = pkgs.stdenv.hostPlatform.system == "aarch64-darwin";
 
     in
     {
@@ -2282,6 +2469,103 @@
           touch "$out"
         '';
         ahpr-m01-legacy-signed-context-bridge = ahpr-m01-legacy-signed-context-bridge.check;
+
+        # The macOS app cannot be built on Linux, but its two Linux-testable
+        # halves are checked here: the bundle assembly and dylib-closure
+        # scripts (unit tests against synthetic bundles and stub Mach-O
+        # tools), and evaluation of the aarch64-darwin derivation, which
+        # catches a stale Electron hash or electron-builder.yml drift.
+        macos-app-scripts =
+          pkgs.runCommand "macos-app-scripts-check"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.bash
+                # Cross-checks the same-build CLI cdhash parser against an
+                # independent code-signing implementation.
+                pkgs.rcodesign
+              ];
+              AH_REQUIRE_RCODESIGN = "1";
+            }
+            ''
+              mkdir -p scripts/lib
+              cp ${../scripts/assemble-macos-app.py} scripts/assemble-macos-app.py
+              cp ${../scripts/bundle-macos-dylib-closure.sh} scripts/bundle-macos-dylib-closure.sh
+              cp ${../scripts/lib/macos-binary-utils.sh} scripts/lib/macos-binary-utils.sh
+              cp ${../scripts/test_assemble_macos_app.py} scripts/test_assemble_macos_app.py
+              export TMPDIR="$PWD/tmp"
+              mkdir -p "$TMPDIR"
+              python3 -I -m unittest discover -s scripts -p test_assemble_macos_app.py
+              touch "$out"
+            '';
+        #
+        # The eval check also asserts, without building anything, that the
+        # darwin `ah` and the app's CLI payload link with an LC_RPATH to the
+        # ONNX Runtime the `ort` crate links against (ORT_LIB_LOCATION). Without
+        # it `@rpath/libonnxruntime.<ver>.dylib` is unresolvable: the standalone
+        # `ah` aborts at load and the bundle's dylib-closure step fails.
+        #
+        # It also asserts that the app records the standalone `ah` of the same
+        # revision as its same-build CLI (the exact `.ah-wrapped` store path of
+        # `packages.aarch64-darwin.ah`, passed to assemble-macos-app.py), and
+        # that the app and both CLI derivations carry the one release version.
+        macos-app-darwin-eval =
+          let
+            darwinPackages = inputs.self.packages.aarch64-darwin;
+            darwinApp = darwinPackages.agent-harbor-macos-app;
+            # builtins.match (under lib.hasInfix) rejects strings that carry
+            # store-path context; only the text is compared with it.
+            text = builtins.unsafeDiscardStringContext;
+            expectedSameBuildCli = "${text darwinPackages.ah.outPath}/bin/.ah-wrapped";
+            recordsSameBuildCli =
+              text darwinApp.sameBuildCliExecutable == expectedSameBuildCli
+              && lib.hasInfix "--same-build-cli ${expectedSameBuildCli} " (text darwinApp.drvAttrs.buildPhase)
+              # The app build depends on that very derivation, so the cdhash
+              # is computed from the file that is installed.
+              && builtins.hasContext darwinApp.sameBuildCliExecutable
+              && builtins.hasAttr (text darwinPackages.ah.drvPath) (
+                builtins.getContext darwinApp.sameBuildCliExecutable
+              );
+            versions = map (drv: drv.version) [
+              darwinApp
+              darwinPackages.ah
+              darwinApp.cliBinaries
+              inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.ah
+            ];
+            onnxruntimeRpathMissing =
+              builtins.filter
+                (
+                  drv:
+                  let
+                    attrs = drv.drvAttrs;
+                  in
+                  # A `RUSTFLAGS` would make cargo ignore the target flags.
+                  attrs ? RUSTFLAGS
+                  || !(lib.hasInfix "link-arg=-Wl,-rpath,${
+                    text (attrs.ORT_LIB_LOCATION or "<no ORT_LIB_LOCATION>")
+                  }" (text (attrs."CARGO_TARGET_${drv.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" or "")))
+                )
+                [
+                  darwinPackages.ah
+                  darwinApp.cliBinaries
+                ];
+          in
+          assert lib.assertMsg recordsSameBuildCli
+            "the aarch64-darwin app does not record ${expectedSameBuildCli} (packages.aarch64-darwin.ah of this revision) as its same-build CLI (--same-build-cli in nix/macos-app.nix)";
+          assert lib.assertMsg (lib.unique versions == [ agentHarborVersion ])
+            "the macOS app and the CLI derivations must all carry the workspace version ${agentHarborVersion}; found ${builtins.concatStringsSep ", " versions}";
+          assert lib.assertMsg (onnxruntimeRpathMissing == [ ])
+            "aarch64-darwin ${
+              lib.concatMapStringsSep ", " (drv: drv.name) onnxruntimeRpathMissing
+            } link ONNX Runtime without an LC_RPATH to ORT_LIB_LOCATION, or set a RUSTFLAGS that cargo would use instead (see onnxruntimeDarwinRpathEnv in nix/packages.nix)";
+          pkgs.writeText "agent-harbor-macos-app-darwin-drv-path" (
+            builtins.unsafeDiscardStringContext (
+              lib.concatMapStringsSep "\n" (drv: drv.drvPath) [
+                darwinApp
+                darwinPackages.ah
+              ]
+            )
+          );
       };
 
       packages = {
@@ -2384,6 +2668,11 @@
         # Full relocatable ONNX Runtime dylib closure embedded next to `ah` in the
         # macOS app bundle (Contents/Resources/cli/lib). See build-onnxruntime-portable-darwin.
         onnxruntime-portable = onnxruntime-portable;
+      }
+      # The Electron app bundle, `$out/Applications/Agent Harbor.app`. Apple
+      # Silicon only, like the DMG (scripts/build-macos-electron-app.sh).
+      // lib.optionalAttrs isAarch64Darwin {
+        inherit (macosApp) agent-harbor-macos-app;
       };
 
     };

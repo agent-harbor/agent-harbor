@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Agent Notification Channel M1 — properties of the per-session queue
-//! under arbitrary append / read / coalesce / retract sequences.
+//! under arbitrary append / read / coalesce / retract / replace sequences.
 //!
 //! The example-based tests pin the cases we thought of. This pins the one
 //! we did not: the queue's contract is that **read-from-K is always a
@@ -13,6 +13,17 @@
 //! "clever" behaviour that can silently break resumption, so it is worth a
 //! property rather than a handful of examples.
 //!
+//! M11 added the third kind of change, a **replacement**
+//! (`AgentEventQueue::supersede`): a fresh entry at the tail that stands in for
+//! a standing correlated one, which is then never handed to a reader again.
+//! The suffix property must hold with replaced rows in the table too — for a
+//! reader holding a replaced entry's id as well — and a coalescing append, a
+//! retraction of the replacement and a retraction of the replaced entry must
+//! each keep the queue what the model says. Every entry carrying `supersedes`
+//! says which change it was (`supersession`): a retraction says `retraction`
+//! and a replacement `replacement`, also once a coalescing append refreshed it
+//! and in what `append` returns for that refresh.
+//!
 //! @tag notifications
 //! @tag integration
 //! @spec specs/Agent-Notification-Channel.md
@@ -22,6 +33,7 @@ mod support;
 
 use ah_notification_routing::{
     AdmissionAllowlist, AdmissionClass, AgentEventQueue, EventId, NO_EVENT_SEEN, NotificationEvent,
+    QueueError, SupersessionKind,
 };
 use proptest::prelude::*;
 use support::{QueueHarness, event, kind};
@@ -50,6 +62,13 @@ enum Op {
     /// Retract the entry currently at position `nth % len`.  A no-op on an
     /// empty queue, which is itself worth exercising.
     Retract { nth: usize },
+    /// Replace the `nth % len`-th standing correlated entry with a fresh one
+    /// for the same condition (M11). With none standing, ask to replace the
+    /// entry at `nth % len` anyway and expect a refusal that changes nothing.
+    Supersede { nth: usize },
+    /// Retract the `nth % len`-th entry that was replaced: it stays replaced,
+    /// and no line is added.
+    RetractReplaced { nth: usize },
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
@@ -57,6 +76,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         4 => (0usize..KINDS.len(), proptest::option::of(0u8..3))
             .prop_map(|(kind, correlation)| Op::Append { kind, correlation }),
         1 => (0usize..8).prop_map(|nth| Op::Retract { nth }),
+        1 => (0usize..8).prop_map(|nth| Op::Supersede { nth }),
+        1 => (0usize..8).prop_map(|nth| Op::RetractReplaced { nth }),
     ]
 }
 
@@ -67,8 +88,11 @@ struct ModelEntry {
     correlation: Option<u8>,
     summary: String,
     retracted: bool,
-    /// `Some(k)` on a retraction event, naming the id it supersedes.
+    /// `Some(k)` on a retraction event, naming the id it supersedes, and on a
+    /// replacement, naming the entry it replaced.
     supersedes: Option<EventId>,
+    /// Which of the two an entry carrying `supersedes` is.
+    supersession: Option<SupersessionKind>,
 }
 
 /// Apply an append to the model, mirroring the documented semantics: a
@@ -79,7 +103,10 @@ struct ModelEntry {
 /// The model used to move a refreshed entry to the tail, mirroring an
 /// implementation that re-keyed it. That cost an attached reader one delivery
 /// per refresh — seventeen for one condition in a real review — so refreshes
-/// now stay put and only a retraction appends.
+/// now stay put and only a retraction or a replacement appends.
+///
+/// A refresh keeps the entry's `supersedes`: on a replacement it is what tells
+/// a reader of the replaced line that it no longer stands.
 fn model_append(model: &mut Vec<ModelEntry>, kind: usize, correlation: Option<u8>, step: usize) {
     let summary = format!("step-{step}");
     if let Some(correlation) = correlation {
@@ -89,7 +116,6 @@ fn model_append(model: &mut Vec<ModelEntry>, kind: usize, correlation: Option<u8
         {
             existing.summary = summary;
             existing.retracted = false;
-            existing.supersedes = None;
             return;
         }
     }
@@ -99,6 +125,7 @@ fn model_append(model: &mut Vec<ModelEntry>, kind: usize, correlation: Option<u8
         summary,
         retracted: false,
         supersedes: None,
+        supersession: None,
     });
 }
 
@@ -121,6 +148,22 @@ fn model_retract(model: &mut Vec<ModelEntry>, position: usize, target_id: EventI
         ),
         retracted: false,
         supersedes: Some(target_id),
+        supersession: Some(SupersessionKind::Retraction),
+    });
+}
+
+/// Apply a replacement to the model: the entry at `position` (id `prior_id`)
+/// is never handed to a reader again, and a fresh entry for the same
+/// condition, naming it, joins the tail.
+fn model_supersede(model: &mut Vec<ModelEntry>, position: usize, prior_id: EventId, step: usize) {
+    let replaced = model.remove(position);
+    model.push(ModelEntry {
+        kind: replaced.kind,
+        correlation: replaced.correlation,
+        summary: format!("step-{step}"),
+        retracted: false,
+        supersedes: Some(prior_id),
+        supersession: Some(SupersessionKind::Replacement),
     });
 }
 
@@ -137,6 +180,7 @@ fn to_model(stored: &NotificationEvent) -> ModelEntry {
         summary: stored.summary.clone(),
         retracted: stored.retracted,
         supersedes: stored.supersedes,
+        supersession: stored.supersession,
     }
 }
 
@@ -150,6 +194,8 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
     let mut observed_ids: Vec<EventId> = vec![NO_EVENT_SEEN];
     let mut appended = 0usize;
     let mut retractions = 0usize;
+    // The ids of the entries a replacement took out of the reader's view.
+    let mut replaced_ids: Vec<EventId> = Vec::new();
 
     for (step, op) in ops.iter().enumerate() {
         match op {
@@ -168,6 +214,18 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 observed_ids.push(stored.id);
                 appended += 1;
                 model_append(&mut model, *k, *correlation, step);
+                // What `append` returns is the stored entry, a refreshed
+                // replacement's `supersedes` and `supersession` included.
+                let summary = format!("step-{step}");
+                let modelled = model
+                    .iter()
+                    .find(|entry| entry.summary == summary)
+                    .expect("the model holds the append");
+                prop_assert_eq!(
+                    (stored.supersedes, stored.supersession),
+                    (modelled.supersedes, modelled.supersession),
+                    "append returned a different entry than it stored"
+                );
             }
             Op::Retract { nth } => {
                 let entries = queue
@@ -186,6 +244,60 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
                     observed_ids.push(retraction.retraction.id);
                     retractions += 1;
                     model_retract(&mut model, position, target);
+                }
+            }
+            Op::Supersede { nth } => {
+                let entries = queue
+                    .read_from(ORG, SESSION, NO_EVENT_SEEN)
+                    .await
+                    .map_err(|error| TestCaseError::fail(format!("read failed: {error}")))?;
+                let standing: Vec<usize> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, stored)| !stored.retracted && stored.correlation_id.is_some())
+                    .map(|(position, _)| position)
+                    .collect();
+                if let Some(&position) = standing.get(nth % standing.len().max(1)) {
+                    let prior = &entries[position];
+                    let correlation = prior.correlation_id.clone().unwrap_or_default();
+                    let replacement = event(prior.kind.as_str(), &format!("step-{step}"))
+                        .with_correlation_id(correlation);
+                    let done = queue
+                        .supersede(ORG, SESSION, prior.id, replacement)
+                        .await
+                        .map_err(|error| TestCaseError::fail(format!("supersede: {error}")))?;
+                    prop_assert_eq!(done.replaced.id, prior.id);
+                    prop_assert_eq!(
+                        done.replacement.superseded(),
+                        Some((prior.id, SupersessionKind::Replacement))
+                    );
+                    observed_ids.push(done.replacement.id);
+                    replaced_ids.push(prior.id);
+                    model_supersede(&mut model, position, prior.id, step);
+                } else if !entries.is_empty() {
+                    // Nothing stands that could be replaced: a retracted entry
+                    // or one without a correlation is refused, changing nothing.
+                    let target = &entries[nth % entries.len()];
+                    let replacement = event(target.kind.as_str(), &format!("step-{step}"))
+                        .with_correlation_id(target.correlation_id.clone().unwrap_or_default());
+                    let refused = queue.supersede(ORG, SESSION, target.id, replacement).await;
+                    prop_assert!(
+                        matches!(refused, Err(QueueError::CannotSupersede { .. })),
+                        "replacing a non-standing entry was not refused: {:?}",
+                        refused
+                    );
+                }
+            }
+            Op::RetractReplaced { nth } => {
+                if !replaced_ids.is_empty() {
+                    let target = replaced_ids[nth % replaced_ids.len()];
+                    let again = queue
+                        .retract(ORG, SESSION, target)
+                        .await
+                        .map_err(|error| TestCaseError::fail(format!("retract: {error}")))?;
+                    // No new line: the replacement already told every reader.
+                    prop_assert_eq!(again.retraction.supersedes, Some(target));
+                    prop_assert!(again.superseded.retracted);
                 }
             }
         }
@@ -283,7 +395,9 @@ proptest! {
     #![proptest_config(proptest_config())]
 
     /// For every id K ever observed, read-from-K returns a contiguous suffix
-    /// of the appended order, and no admitted event is ever lost.
+    /// of the appended order, and no admitted event is ever lost — but for
+    /// the entries a replacement stands in for, which no reader is handed
+    /// again.
     ///
     /// @tag notifications
     /// @spec specs/Agent-Notification-Channel.md

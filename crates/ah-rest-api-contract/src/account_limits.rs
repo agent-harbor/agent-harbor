@@ -1,0 +1,925 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Wire contracts of the account limits dashboard's read-only REST API
+//! (`specs/Account-Limits-Dashboard.md` § REST API;
+//! `specs/REST-Service/API.md` § "Account Limits"; milestone AL3 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! Every route lives under `/api/v1/account-limits` and is an SDS5 data
+//! endpoint of the `account-limits` source:
+//!
+//! - `GET /account-limits` ([`AccountLimitsQuery`] → [`AccountLimitsList`]):
+//!   every account of the credential registry and every account with stored
+//!   observations, with its windows, credential facts, collectors and
+//!   availability.
+//! - `GET /account-limits/{account_id}` ([`AccountLimits`]): one account;
+//!   `account_id` (`<agent>:<name>`) is percent-encoded in the path.
+//! - `GET /account-limits/events` (SSE): a `snapshot` event
+//!   ([`AccountLimitsList`]), then `window_updated`
+//!   ([`AccountLimitWindowUpdated`]) and `credentials_updated`
+//!   ([`AccountCredentialsUpdated`]) events, with a keep-alive comment every
+//!   15 s.
+//!
+//! **No secret has a field here.** Account names, aliases and plan tiers are
+//! private but not secret; tokens, cookies, seeds and codes have nowhere to
+//! go. `source_detail` comes from a fixed vocabulary (header families,
+//! endpoint paths without query strings), and collector errors are typed
+//! codes.
+//!
+//! The enumerated values (`limit_provider`, `window_kind`, `status`,
+//! `source`, `signed_in`, …) are strings in the spellings the store keeps
+//! (`ah_account_limits`), so a client written today accepts the values later
+//! milestones add.
+
+use serde::{Deserialize, Serialize};
+
+/// SSE event name of the first event: the whole list.
+pub const ACCOUNT_LIMITS_SNAPSHOT_EVENT: &str = "snapshot";
+/// SSE event name of a changed or new window.
+pub const ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT: &str = "window_updated";
+/// SSE event name of an account's changed credential facts.
+pub const ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT: &str = "credentials_updated";
+/// SSE event name of a manual refresh that is about to call a collector
+/// ([`AccountLimitsRefreshStarted`], milestone AL11).
+pub const ACCOUNT_LIMITS_REFRESH_STARTED_EVENT: &str = "refresh_started";
+/// SSE event name of a manual refresh that has ended
+/// ([`AccountLimitsRefreshFinished`], milestone AL11).
+pub const ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT: &str = "refresh_finished";
+
+/// How the list is ordered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AccountLimitsSort {
+    /// Soonest availability first (spec § Availability): available now and
+    /// fresh, lowest peak usage first; available now but stale; available
+    /// at a known time, earliest first; unknown last.
+    #[default]
+    Availability,
+    /// By limit provider, then account id.
+    Provider,
+}
+
+/// Query of `GET /account-limits` and `GET /account-limits/events`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+// Unknown fields are ignored, not refused: clients append routing hints such
+// as the selected-team query parameter to every URL, the event stream's too.
+pub struct AccountLimitsQuery {
+    /// Only accounts of this limit provider (`anthropic`, `openai-chatgpt`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Only accounts of this agent (`claude`, `codex`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The order; `availability` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<AccountLimitsSort>,
+    /// Only accounts with a window, credential fact or collector row written
+    /// after this time (Unix milliseconds). Accounts with no stored row are
+    /// left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_since: Option<i64>,
+}
+
+/// Whether an account can be used now (spec § Availability).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountAvailability {
+    /// `now`, `at` (see `available_at_ms`) or `unknown` (see `reason`).
+    pub state: String,
+    /// For `at`: when the account becomes available (Unix milliseconds).
+    pub available_at_ms: Option<i64>,
+    /// Why the state is `unknown` (`signed_out`, `invalid`, `no_source`,
+    /// `limited_reset_unknown`), or `stale` for a stale `now`.
+    pub reason: Option<String>,
+    /// Whether the state rests on stale readings only.
+    pub stale: bool,
+}
+
+/// One limit window as of the response (spec § `account_limit_windows`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitWindow {
+    /// `rolling_5h`, `weekly`, `daily`, `monthly`, `per_minute`, `credits`,
+    /// `overage` or `other`.
+    pub window_kind: String,
+    /// `""` for the account-wide window, else a model family, feature,
+    /// provider limit id or bucket.
+    pub scope: String,
+    /// The provider's name for the window.
+    pub label: Option<String>,
+    /// Used share, 0-100, as shown: the presumed 0 for a `rolled_over`
+    /// window.
+    pub used_percent: Option<f64>,
+    /// Used amount in `unit`.
+    pub used: Option<f64>,
+    /// The limit (or balance) in `unit`.
+    pub limit_value: Option<f64>,
+    /// `messages`, `requests`, `tokens`, `credits`, `usd`, …
+    pub unit: Option<String>,
+    /// `ok`, `warning`, `limited` or `unknown`, as shown: `unknown` for a
+    /// `rolled_over` window.
+    pub status: String,
+    /// Absolute reset time (Unix milliseconds).
+    pub reset_at_ms: Option<i64>,
+    /// Window length in seconds, when known.
+    pub window_seconds: Option<i64>,
+    /// When it was last observed (Unix milliseconds, skew-corrected).
+    pub observed_at_ms: i64,
+    /// `held`, `rolled_over`, `fresh` or `stale` (spec § Staleness and
+    /// presumed resets).
+    pub freshness: String,
+    /// `proxy_header`, `proxy_body`, `provider_api`, `browser_page`,
+    /// `agent_output` or `legacy_accounts_toml`.
+    pub source: String,
+    /// Header family, endpoint path or page; never a query string or an
+    /// identifier.
+    pub source_detail: Option<String>,
+    /// The device that observed it.
+    pub device_id: String,
+}
+
+/// One enrolled factor: never a seed, code or secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountCredentialFactor {
+    /// `totp` or `passkey`.
+    pub kind: String,
+    /// The enrollment label.
+    pub label: String,
+    /// When it was enrolled (Unix milliseconds).
+    pub enrolled_at: i64,
+}
+
+/// Credential expiry and health of an account on one device (spec
+/// § `account_credential_facts`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountCredentialFacts {
+    /// The device whose credential lineage these facts describe.
+    pub device_id: String,
+    /// `signed_in`, `signed_out`, `invalid` or `unknown`.
+    pub signed_in: String,
+    /// `static-key`, `long-lived-issued-token`, `rotating-token` or
+    /// `browser-session`.
+    pub credential_kind: Option<String>,
+    /// OAuth access-token expiry (Unix milliseconds).
+    pub access_expires_at_ms: Option<i64>,
+    /// Refresh-token expiry, when the provider states one; `null` reads as
+    /// "not stated".
+    pub refresh_expires_at_ms: Option<i64>,
+    /// Long-lived issued token expiry.
+    pub issued_token_expires_at_ms: Option<i64>,
+    /// Earliest relevant cookie expiry of the browser session.
+    pub session_expires_at_ms: Option<i64>,
+    /// The provider plan (`max`, `pro`, …).
+    pub plan_tier: Option<String>,
+    /// Last verification time.
+    pub last_verified_at_ms: Option<i64>,
+    /// `success`, `expired`, `invalid`, `error` or `skipped`.
+    pub last_verify_result: Option<String>,
+    /// `none`, `rotation-due`, `expiry-re-login` or `reactive-invalidation`.
+    pub refresh_urgency: Option<String>,
+    /// Enrolled factors.
+    pub factors: Vec<AccountCredentialFactor>,
+    /// When these facts were observed (Unix milliseconds).
+    pub observed_at_ms: i64,
+    /// Where they came from: `credential_metadata` (derived on the device
+    /// from its registry and stored credential), `legacy_accounts_toml`, or a
+    /// collector's source (`provider_api`, `browser_page`, …).
+    pub source: String,
+}
+
+/// One collector's bookkeeping for an account (spec
+/// § `account_limit_collector_state`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitCollector {
+    /// The collector's name.
+    pub collector: String,
+    /// `ok`, `signed_out`, `invalid`, `throttled`, `drift`, `unsupported` or
+    /// `error`.
+    pub last_outcome: Option<String>,
+    /// Last successful run (Unix milliseconds).
+    pub last_success_at_ms: Option<i64>,
+    /// Next scheduled run.
+    pub next_due_at_ms: Option<i64>,
+    /// No run before this time.
+    pub backoff_until_ms: Option<i64>,
+}
+
+/// One account's limits, as of the response.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimits {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The agent's canonical spelling (`claude`, `codex`, …).
+    pub agent: String,
+    /// The registry name.
+    pub name: String,
+    /// Who enforces the account's limits (`anthropic`, `openai-chatgpt`, …).
+    pub limit_provider: String,
+    /// The provider plan, from the newest credential facts that state one.
+    pub plan_tier: Option<String>,
+    /// `signed_in`, `signed_out`, `invalid` or `unknown`, from the newest
+    /// credential facts of any device.
+    pub signed_in: String,
+    /// Whether the account can be used now.
+    pub availability: AccountAvailability,
+    /// The latest state of each window, by kind and scope.
+    pub windows: Vec<AccountLimitWindow>,
+    /// Credential facts, one entry per device.
+    pub credentials: Vec<AccountCredentialFacts>,
+    /// Collector bookkeeping (empty until the refresh scheduler runs).
+    pub collectors: Vec<AccountLimitCollector>,
+    /// The provider exposes no limits at all (for example a Gemini API key);
+    /// shown as "no limit source", which is not an error.
+    pub no_limit_source: bool,
+    /// What kind of credential the account holds, soft and hard
+    /// ([`AccountCredentialSummary::of`]; milestone AL4b). Optional: a server
+    /// that predates it omits the field, and a client then reads `credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_summary: Option<AccountCredentialSummary>,
+}
+
+/// One account's credentials at a glance (milestone AL4b;
+/// `specs/Account-Limits-Dashboard.md` § "Credential summary"): the coding
+/// agent's credential, the soft browser session and the hard factors, in the
+/// terms of `specs/Credential-Automation.md` § "The Soft and Hard Credential
+/// Model". Computed by [`AccountCredentialSummary::of`] from the account's
+/// [`AccountCredentialFacts`], so the CLI, the WebUI and any REST client name
+/// a credential the same way. Holds kinds, labels, device ids and
+/// timestamps only: never a token, cookie or seed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountCredentialSummary {
+    /// The credential the coding agent uses.
+    pub agent_credential: AgentCredentialSummary,
+    /// The soft browser session, if any device holds one.
+    pub soft: SoftCredentialSummary,
+    /// The hard credentials (second factors) enrolled for the account.
+    pub hard: HardCredentialSummary,
+    /// The `source` of the credential facts that supplied `plan_tier`
+    /// (`credential_metadata`, `legacy_accounts_toml`, a collector's source
+    /// such as `provider_api`); `null` when no facts state a plan.
+    pub plan_tier_source: Option<String>,
+}
+
+/// The coding agent's credential, from the newest device's facts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AgentCredentialSummary {
+    /// `api_key`, `setup_token`, `issued_token`, `oauth`, `oauth_reusable`
+    /// or `browser_session`; `null` when the facts state no kind.
+    pub kind: Option<String>,
+    /// The plain name of `kind`: `API key`, `setup token`, `issued token`,
+    /// `OAuth` (both OAuth kinds) or `browser session`.
+    pub label: Option<String>,
+    /// The device whose facts these are; `null` when there are none.
+    pub device_id: Option<String>,
+}
+
+/// The soft browser session (cookies) of the account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SoftCredentialSummary {
+    /// Whether any device holds a browser session for the account.
+    pub present: bool,
+    /// The session's earliest relevant cookie expiry (Unix milliseconds);
+    /// `null` when absent or not stated.
+    pub expires_at_ms: Option<i64>,
+    /// The device whose session this is (the newest that holds one).
+    pub device_id: Option<String>,
+}
+
+/// The hard credentials (second factors) enrolled for the account, on any
+/// device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct HardCredentialSummary {
+    /// The distinct factor kinds, in the order `totp`, `passkey`, `email`,
+    /// then any other kind alphabetically. An IMAP app password (the email
+    /// login channel's fallback) counts as `email`.
+    pub factor_kinds: Vec<String>,
+    /// The number of distinct factors (by kind and label).
+    pub factor_count: u32,
+}
+
+/// The `kind` of an [`AgentCredentialSummary`].
+pub mod agent_credential_kind {
+    /// A static API key (`static-key`).
+    pub const API_KEY: &str = "api_key";
+    /// A Claude `setup-token` (a `long-lived-issued-token` of `claude`).
+    pub const SETUP_TOKEN: &str = "setup_token";
+    /// Any other agent's long-lived issued token (a Cursor key, a Copilot
+    /// PAT, a Codex `CODEX_ACCESS_TOKEN`).
+    pub const ISSUED_TOKEN: &str = "issued_token";
+    /// An OAuth login whose refresh token rotates (`rotating-token`).
+    pub const OAUTH: &str = "oauth";
+    /// An OAuth login whose refresh token is reused unchanged (Google's agy
+    /// and Gemini CLI logins): a `long-lived-issued-token` that states an
+    /// access-token expiry and no issued-token expiry.
+    pub const OAUTH_REUSABLE: &str = "oauth_reusable";
+    /// A browser cookie session (`browser-session`).
+    pub const BROWSER_SESSION: &str = "browser_session";
+}
+
+impl AccountCredentialSummary {
+    /// The summary of an account of `agent` with these per-device `facts`.
+    ///
+    /// - The agent credential is the newest device's (`observed_at_ms`),
+    ///   as the CLI's CREDENTIAL column has always shown it.
+    /// - The soft session is the newest device's that states a session
+    ///   expiry or holds a `browser-session` credential, as `plan_tier` is
+    ///   the newest that states a plan.
+    /// - The hard factors are the union over every device: factors are
+    ///   synced fleet-wide, and a device that has not materialized them
+    ///   must not hide them.
+    pub fn of(agent: &str, facts: &[AccountCredentialFacts]) -> Self {
+        let newest = facts.iter().max_by_key(|facts| facts.observed_at_ms);
+        let kind = newest.and_then(|facts| agent_credential_kind_of(agent, facts));
+        let soft = facts
+            .iter()
+            .filter(|facts| {
+                facts.session_expires_at_ms.is_some()
+                    || facts.credential_kind.as_deref() == Some("browser-session")
+            })
+            .max_by_key(|facts| facts.observed_at_ms);
+        let mut factors: Vec<(String, &str)> = facts
+            .iter()
+            .flat_map(|facts| facts.factors.iter())
+            .map(|factor| (normalized_factor_kind(&factor.kind), factor.label.as_str()))
+            .collect();
+        factors.sort();
+        factors.dedup();
+        let mut factor_kinds: Vec<String> = factors.iter().map(|(kind, _)| kind.clone()).collect();
+        factor_kinds.sort_by_key(|kind| (factor_kind_rank(kind), kind.clone()));
+        factor_kinds.dedup();
+        let plan_source = facts
+            .iter()
+            .filter(|facts| facts.plan_tier.is_some())
+            .max_by_key(|facts| facts.observed_at_ms)
+            .map(|facts| facts.source.clone());
+        Self {
+            agent_credential: AgentCredentialSummary {
+                label: kind.map(|kind| agent_credential_label(kind).to_string()),
+                kind: kind.map(str::to_string),
+                device_id: newest.map(|facts| facts.device_id.clone()),
+            },
+            soft: SoftCredentialSummary {
+                present: soft.is_some(),
+                expires_at_ms: soft.and_then(|facts| facts.session_expires_at_ms),
+                device_id: soft.map(|facts| facts.device_id.clone()),
+            },
+            hard: HardCredentialSummary {
+                factor_kinds,
+                factor_count: u32::try_from(factors.len()).unwrap_or(u32::MAX),
+            },
+            plan_tier_source: plan_source,
+        }
+    }
+}
+
+/// The [`AgentCredentialSummary::kind`] of `facts` for `agent`: the registry's
+/// `credential_kind`, refined by the agent and the expiries the facts state
+/// (`specs/Credential-Automation.md` § "Credential Kinds and Multi-Executor
+/// Sync Strategy"). `None` for no kind or a kind this version does not know.
+pub fn agent_credential_kind_of(
+    agent: &str,
+    facts: &AccountCredentialFacts,
+) -> Option<&'static str> {
+    use agent_credential_kind as kind;
+    Some(match facts.credential_kind.as_deref()? {
+        "static-key" => kind::API_KEY,
+        "rotating-token" => kind::OAUTH,
+        "browser-session" => kind::BROWSER_SESSION,
+        "long-lived-issued-token" if agent == "claude" => kind::SETUP_TOKEN,
+        // A Google OAuth login (agy, Gemini CLI) is classified long-lived
+        // because its refresh token is reusable; what it states is the
+        // hour-long access token's expiry, never an issued-token expiry
+        // (`ah_credentials::account_limits::facts`, `place_telemetry_expiry`).
+        "long-lived-issued-token"
+            if facts.issued_token_expires_at_ms.is_none()
+                && facts.access_expires_at_ms.is_some() =>
+        {
+            kind::OAUTH_REUSABLE
+        }
+        "long-lived-issued-token" => kind::ISSUED_TOKEN,
+        _ => return None,
+    })
+}
+
+/// The plain name of an [`AgentCredentialSummary::kind`].
+pub fn agent_credential_label(kind: &str) -> &'static str {
+    use agent_credential_kind as k;
+    match kind {
+        k::API_KEY => "API key",
+        k::SETUP_TOKEN => "setup token",
+        k::ISSUED_TOKEN => "issued token",
+        k::OAUTH | k::OAUTH_REUSABLE => "OAuth",
+        k::BROWSER_SESSION => "browser session",
+        _ => "credential",
+    }
+}
+
+/// A factor's kind as the summary names it: `totp`, `passkey`, `email` (an
+/// email login channel, including the IMAP app password of its fallback),
+/// or the stored kind, lowercased.
+fn normalized_factor_kind(kind: &str) -> String {
+    let kind = kind.trim().to_ascii_lowercase();
+    if kind.contains("email") || kind.contains("imap") {
+        "email".to_string()
+    } else {
+        kind
+    }
+}
+
+fn factor_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "totp" => 0,
+        "passkey" => 1,
+        "email" => 2,
+        _ => 3,
+    }
+}
+
+/// `GET /account-limits` and the SSE `snapshot` event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsList {
+    /// The server time freshness and availability were computed at (Unix
+    /// milliseconds).
+    pub now_ms: i64,
+    /// The accounts, in the requested order.
+    pub accounts: Vec<AccountLimits>,
+}
+
+/// SSE `window_updated`: a window changed or appeared.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitWindowUpdated {
+    /// The account.
+    pub account_id: String,
+    /// The account's availability after the change.
+    pub availability: AccountAvailability,
+    /// The window as now stored.
+    pub window: AccountLimitWindow,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+}
+
+/// SSE `credentials_updated`: an account's credential facts changed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountCredentialsUpdated {
+    /// The account.
+    pub account_id: String,
+    /// The account's signed-in state after the change.
+    pub signed_in: String,
+    /// The account's plan tier after the change.
+    pub plan_tier: Option<String>,
+    /// The account's availability after the change.
+    pub availability: AccountAvailability,
+    /// Every device's facts, as now stored.
+    pub credentials: Vec<AccountCredentialFacts>,
+    /// The account's credential summary after the change (AL4b); omitted by
+    /// a server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_summary: Option<AccountCredentialSummary>,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// The reasons and outcomes of a manual refresh, as `409 {reason}`, a
+/// skipped account's `reason` and a `refresh_finished` `outcome` spell them.
+/// Clients accept values not listed here (a later collector may add some).
+pub mod refresh_reason {
+    /// A collector was called and its reading recorded.
+    pub const OK: &str = "ok";
+    /// The collector is backing off (a provider `Retry-After`, a 429, a
+    /// transport failure, a changed response shape) until `until_ms`.
+    pub const BACKOFF: &str = "backoff";
+    /// This device already made its calls to the provider host this minute;
+    /// retry at `until_ms`.
+    pub const HOST_CAP: &str = "host_cap";
+    /// No collector supports the account yet: a Claude setup token, a Codex
+    /// or Gemini account until their collectors land, an API key.
+    pub const NO_COLLECTOR: &str = "no_collector";
+    /// The account's access token has expired; the agent refreshes it the
+    /// next time it runs (collectors never refresh a credential).
+    pub const AWAITING_AGENT_REFRESH: &str = "awaiting_agent_refresh";
+    /// The account's credential cannot be handed to a collector; `detail`
+    /// says why (`credential_encrypted`, `credential_missing`, …).
+    pub const CREDENTIAL_UNAVAILABLE: &str = "credential_unavailable";
+    /// The provider refused the credential as signed out; refresh stops
+    /// until the credential changes.
+    pub const SIGNED_OUT: &str = "signed_out";
+    /// The provider refused the credential (401/403); refresh stops until
+    /// the credential changes.
+    pub const INVALID: &str = "invalid";
+    /// The provider asked the collector to wait (429, `Retry-After`).
+    pub const THROTTLED: &str = "throttled";
+    /// The provider's answer changed shape; the collector needs an update.
+    pub const DRIFT: &str = "drift";
+    /// The call failed (a transport failure or an unexpected status).
+    pub const ERROR: &str = "error";
+    /// The configuration could not be read.
+    pub const SETTINGS_INVALID: &str = "settings_invalid";
+    /// A refresh of the account is already running (a refresh of all
+    /// accounts skips it).
+    pub const IN_PROGRESS: &str = "in_progress";
+}
+
+/// Body of `POST /account-limits/{account_id}/refresh` and
+/// `POST /account-limits/refresh`. Every field is optional, and an empty body
+/// is the same as `{}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshRequest {
+    /// Only these collector ids (`anthropic.oauth_usage`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collectors: Option<Vec<String>>,
+    /// Allow the browser collectors. Reserved: no browser collector exists
+    /// before milestone AL13, so it changes nothing yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_browser: Option<bool>,
+}
+
+/// An account a refresh of all accounts did not start, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshSkipped {
+    /// The account.
+    pub account_id: String,
+    /// Why ([`refresh_reason`]).
+    pub reason: String,
+    /// When the reason ends (Unix milliseconds), when it has a known end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the reason has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `202` reply to a refresh POST: the refresh runs in the background, and
+/// each account's `refresh_started` and `refresh_finished` events carry
+/// `refresh_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshAccepted {
+    /// The refresh's id. A POST for an account whose refresh is still running
+    /// answers that refresh's id rather than starting another.
+    pub refresh_id: String,
+    /// The accounts being refreshed.
+    pub accounts: Vec<String>,
+    /// The accounts not refreshed, and why (a refresh of all accounts only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<AccountLimitsRefreshSkipped>,
+}
+
+/// `409` reply to `POST /account-limits/{account_id}/refresh`: nothing was
+/// called.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshRefused {
+    /// Why ([`refresh_reason`]).
+    pub reason: String,
+    /// When the reason ends (Unix milliseconds), when it has a known end.
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the reason has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// SSE `refresh_started`: a manual refresh of `account_id` is starting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshStarted {
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]).
+    pub refresh_id: String,
+    /// The account.
+    pub account_id: String,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+}
+
+/// SSE `refresh_finished`: a manual refresh of `account_id` has ended. Its
+/// windows reach subscribers as `window_updated` events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshFinished {
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]).
+    pub refresh_id: String,
+    /// The account.
+    pub account_id: String,
+    /// How it ended ([`refresh_reason`]: `ok`, or why it made no reading).
+    pub outcome: String,
+    /// The collector called, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<String>,
+    /// Windows recorded.
+    pub windows: u32,
+    /// When a refusal ends (Unix milliseconds), when it has a known end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the outcome has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(device: &str, kind: Option<&str>, observed_at_ms: i64) -> AccountCredentialFacts {
+        AccountCredentialFacts {
+            device_id: device.into(),
+            signed_in: "signed_in".into(),
+            credential_kind: kind.map(str::to_string),
+            access_expires_at_ms: None,
+            refresh_expires_at_ms: None,
+            issued_token_expires_at_ms: None,
+            session_expires_at_ms: None,
+            plan_tier: None,
+            last_verified_at_ms: None,
+            last_verify_result: None,
+            refresh_urgency: None,
+            factors: Vec::new(),
+            observed_at_ms,
+            source: "credential_metadata".into(),
+        }
+    }
+
+    fn factor(kind: &str, label: &str) -> AccountCredentialFactor {
+        AccountCredentialFactor {
+            kind: kind.into(),
+            label: label.into(),
+            enrolled_at: 1,
+        }
+    }
+
+    /// Each registry kind maps to one plain kind and label; a Claude
+    /// long-lived token is a setup token, and a long-lived token that states
+    /// only an access expiry is a Google OAuth login.
+    #[test]
+    fn agent_credential_kinds_follow_the_registry_kind_the_agent_and_the_expiries() {
+        let kind = |agent: &str, facts: &AccountCredentialFacts| {
+            let summary = AccountCredentialSummary::of(agent, std::slice::from_ref(facts));
+            (
+                summary.agent_credential.kind,
+                summary.agent_credential.label,
+            )
+        };
+        let some = |kind: &str, label: &str| (Some(kind.to_string()), Some(label.to_string()));
+        assert_eq!(
+            kind("claude", &facts("d", Some("static-key"), 1)),
+            some("api_key", "API key")
+        );
+        assert_eq!(
+            kind("claude", &facts("d", Some("long-lived-issued-token"), 1)),
+            some("setup_token", "setup token")
+        );
+        assert_eq!(
+            kind("cursor", &facts("d", Some("long-lived-issued-token"), 1)),
+            some("issued_token", "issued token")
+        );
+        let mut google = facts("d", Some("long-lived-issued-token"), 1);
+        google.access_expires_at_ms = Some(5);
+        assert_eq!(kind("agy", &google), some("oauth_reusable", "OAuth"));
+        google.issued_token_expires_at_ms = Some(9);
+        assert_eq!(kind("agy", &google), some("issued_token", "issued token"));
+        assert_eq!(
+            kind("codex", &facts("d", Some("rotating-token"), 1)),
+            some("oauth", "OAuth")
+        );
+        assert_eq!(
+            kind("grok", &facts("d", Some("browser-session"), 1)),
+            some("browser_session", "browser session")
+        );
+        assert_eq!(kind("claude", &facts("d", None, 1)), (None, None));
+        assert_eq!(
+            kind("claude", &facts("d", Some("future-kind"), 1)),
+            (None, None)
+        );
+        let empty = AccountCredentialSummary::of("claude", &[]);
+        assert_eq!(empty.agent_credential.device_id, None);
+        assert!(!empty.soft.present);
+        assert!(empty.hard.factor_kinds.is_empty());
+        assert_eq!(empty.plan_tier_source, None);
+    }
+
+    /// The agent credential is the newest device's; the soft session is the
+    /// newest that holds one; the hard factors are the union of every
+    /// device's, deduplicated and in a fixed order; the plan's source is the
+    /// newest facts that state a plan.
+    #[test]
+    fn the_summary_picks_newest_credential_newest_session_and_every_factor() {
+        let mut laptop = facts("dev-laptop", Some("long-lived-issued-token"), 10);
+        laptop.session_expires_at_ms = Some(900);
+        laptop.plan_tier = Some("max".into());
+        laptop.source = "legacy_accounts_toml".into();
+        laptop.factors = vec![
+            factor("passkey", "desk"),
+            factor("totp", "phone"),
+            factor("imap-app-password", "imap-app-password"),
+        ];
+        let mut server = facts("dev-server", Some("rotating-token"), 20);
+        server.factors = vec![factor("totp", "phone"), factor("hardware-key", "hk")];
+        let summary = AccountCredentialSummary::of("claude", &[laptop.clone(), server]);
+        assert_eq!(summary.agent_credential.kind.as_deref(), Some("oauth"));
+        assert_eq!(
+            summary.agent_credential.device_id.as_deref(),
+            Some("dev-server")
+        );
+        assert_eq!(
+            summary.soft,
+            SoftCredentialSummary {
+                present: true,
+                expires_at_ms: Some(900),
+                device_id: Some("dev-laptop".into()),
+            }
+        );
+        assert_eq!(
+            summary.hard.factor_kinds,
+            ["totp", "passkey", "email", "hardware-key"]
+        );
+        assert_eq!(summary.hard.factor_count, 4, "the shared TOTP counts once");
+        assert_eq!(
+            summary.plan_tier_source.as_deref(),
+            Some("legacy_accounts_toml")
+        );
+
+        // A browser-session credential is a soft session even without a
+        // stated expiry.
+        let browser = facts("dev-b", Some("browser-session"), 1);
+        let summary = AccountCredentialSummary::of("grok", &[browser]);
+        assert!(summary.soft.present);
+        assert_eq!(summary.soft.expires_at_ms, None);
+        assert_eq!(summary.hard.factor_count, 0);
+    }
+
+    /// The summary is an optional addition: a list from a server that
+    /// predates it still parses, and an account without one serializes
+    /// exactly as before (no `credential_summary` key).
+    #[test]
+    fn the_credential_summary_is_optional_on_the_wire() {
+        let account = serde_json::json!({
+            "account_id": "claude:work-a", "agent": "claude", "name": "work-a",
+            "limit_provider": "anthropic", "plan_tier": null, "signed_in": "unknown",
+            "availability": {"state": "unknown", "available_at_ms": null,
+                             "reason": "no_source", "stale": false},
+            "windows": [], "credentials": [], "collectors": [],
+            "no_limit_source": false
+        });
+        let parsed: AccountLimits = serde_json::from_value(account.clone()).expect("old shape");
+        assert_eq!(parsed.credential_summary, None);
+        assert_eq!(serde_json::to_value(&parsed).expect("serialize"), account);
+        let update: AccountCredentialsUpdated = serde_json::from_value(serde_json::json!({
+            "account_id": "claude:work-a", "signed_in": "unknown", "plan_tier": null,
+            "availability": {"state": "unknown", "available_at_ms": null,
+                             "reason": null, "stale": false},
+            "credentials": [], "now_ms": 1
+        }))
+        .expect("old event shape");
+        assert_eq!(update.credential_summary, None);
+    }
+
+    #[test]
+    fn the_query_parses_its_documented_spellings_and_ignores_routing_hints() {
+        let query: AccountLimitsQuery = serde_json::from_value(serde_json::json!({
+            "provider": "anthropic",
+            "agent": "claude",
+            "sort": "provider",
+            "changed_since": 5
+        }))
+        .expect("query");
+        assert_eq!(query.sort, Some(AccountLimitsSort::Provider));
+        assert_eq!(query.changed_since, Some(5));
+        assert!(
+            serde_json::from_value::<AccountLimitsQuery>(serde_json::json!({"sort": "name"}))
+                .is_err()
+        );
+        // A routing hint the client appends is not a filter.
+        assert_eq!(
+            serde_json::from_value::<AccountLimitsQuery>(
+                serde_json::json!({"__ah_selected_team": "t-1"})
+            )
+            .expect("query"),
+            AccountLimitsQuery::default()
+        );
+    }
+}
+
+/// The most observations one `POST /account-limits/observations:batch` may
+/// carry (spec § Multi-device synchronization, "Batch payload").
+pub const ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH: usize = 500;
+
+/// Path of the ingest route, under `/api/v1` (milestone AL15).
+pub const ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH: &str = "/account-limits/observations:batch";
+
+/// `POST /account-limits/observations:batch`: window observations from a
+/// device or a proxy, in its `local_seq` order (milestone AL15).
+///
+/// The device that observed them is taken from the request's credential,
+/// never from the payload, so an element has no `device_id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitObservationsBatch {
+    /// The sender's clock when it sent the batch (Unix milliseconds); the
+    /// server estimates the sender's clock skew from it.
+    pub sent_at_ms: i64,
+    /// At most [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`] observations.
+    pub observations: Vec<AccountLimitObservationUpload>,
+}
+
+/// One window observation of a batch: the window fields of
+/// [`AccountLimitWindow`] as the observer recorded them, with its
+/// `observation_id`, `local_seq`, raw observation time and reset basis. It
+/// holds no token, cookie or response body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitObservationUpload {
+    /// The observation's ULID (26 Crockford base-32 characters); a replayed
+    /// id is stored once.
+    pub observation_id: String,
+    /// The sender's sequence number, strictly increasing per sender.
+    pub local_seq: i64,
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The agent's canonical spelling (`claude`, `codex`, …).
+    pub agent: String,
+    /// Who enforces the limit (`anthropic`, `openai-chatgpt`, …).
+    pub limit_provider: String,
+    /// `rolling_5h`, `weekly`, `daily`, `monthly`, `per_minute`, `credits`,
+    /// `overage` or `other`.
+    pub window_kind: String,
+    /// `""` for the account-wide window.
+    #[serde(default)]
+    pub scope: String,
+    /// The provider's name for the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Used share, 0-100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    /// Used amount in `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    /// The limit in `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_value: Option<f64>,
+    /// `messages`, `requests`, `tokens`, `credits`, `usd`, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// `ok`, `warning`, `limited` or `unknown`.
+    pub status: String,
+    /// Absolute reset time (Unix milliseconds) on the sender's clock when
+    /// `reset_basis` is `relative`, on the provider's otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+    /// Window length in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_seconds: Option<i64>,
+    /// When the sender observed it, on its own clock (Unix milliseconds).
+    pub observed_at_raw_ms: i64,
+    /// `absolute` or `relative`.
+    pub reset_basis: String,
+    /// `proxy_header`, `proxy_body`, `provider_api`, …
+    pub source: String,
+    /// Header family or endpoint path, never a query string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_detail: Option<String>,
+}
+
+/// Reply to `POST /account-limits/observations:batch`, sent only after the
+/// whole batch is committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitObservationsAck {
+    /// The highest `local_seq` of the batch; every observation at or below
+    /// it is stored (or was already). The sender drops them from its buffer.
+    pub acked_through_seq: i64,
+    /// The sender's current clock skew as the server estimates it (server
+    /// clock minus sender clock, smoothed, in milliseconds).
+    pub clock_skew_ms: i64,
+}
+
+/// Environment variable carrying the session listener's `…/api/v1` base URL
+/// to a sandboxed capture wrapper's limit recorder (sink (b), milestone
+/// AL2c). The wrapper removes it from its agent's environment.
+pub const ACCOUNT_LIMITS_INGEST_URL_ENV: &str = "AH_ACCOUNT_LIMITS_INGEST_URL";
+
+/// Environment variable carrying the session capability token a sandboxed
+/// capture wrapper posts its limit observations with (sink (b), milestone
+/// AL2c). Never on a command line; the wrapper removes it from its agent's
+/// environment.
+pub const ACCOUNT_LIMITS_INGEST_TOKEN_ENV: &str = "AH_ACCOUNT_LIMITS_INGEST_TOKEN";

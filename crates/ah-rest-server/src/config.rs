@@ -400,6 +400,11 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
+    /// SDS5: the address of the daemon's token-only session listener, when
+    /// the embedding daemon binds one (`BoundServer::with_session_listener`).
+    /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
+    pub session_listener_addr: Option<SocketAddr>,
+
     /// Path to SQLite database
     pub database_path: String,
 
@@ -485,6 +490,22 @@ pub struct ServerConfig {
     ///   OSS-enforced baseline — see `platform/specs/Platform-Commercial.md`.
     pub sharing: SharingConfig,
 
+    /// `[history] key-storage`: where the chat history master key may be kept
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Key storage"). The
+    /// production dependencies build the history key source from it.
+    pub chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage,
+
+    /// SDS6: the human data-access policy: `[data-sources.<kind>]`
+    /// `human-access`, `masking`, `read-budget`, and `[step-up]`, resolved by
+    /// the embedding daemon with untrusted layers only narrowing
+    /// (`ah_config_types::data_sources::DataAccessPolicy::from_layers`).
+    pub data_access_policy: ah_config_types::data_sources::DataAccessPolicy,
+
+    /// SDS6: the owner-only file that keeps the enrolled step-up factors (the
+    /// history passphrase verifier, step-up passkeys); `None` keeps them in
+    /// memory only (`crate::data_access::step_up::StepUpFactorStore`).
+    pub step_up_factors_path: Option<PathBuf>,
+
     /// Event storage policy controlling how session events are persisted.
     ///
     /// - `AhrOnly`: Events in AHR files only (minimal storage)
@@ -498,6 +519,30 @@ pub struct ServerConfig {
     /// containing `recording.ahr` (PTY output) and `events.ahr` (session events).
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
+
+    /// The credential registry whose accounts `/api/v1/account-limits` lists
+    /// (`specs/Account-Limits-Dashboard.md` § REST API). Only its account
+    /// names and agents are read, never a stored credential. The daemon sets it
+    /// to its own registry; `None` (a server holding no registry) lists the
+    /// accounts that have stored observations only.
+    pub credential_registry: Option<ah_credentials::CredentialsConfig>,
+
+    /// This device's id (`ah_device_id`), under which the credential expiry
+    /// facts of [`ServerConfig::credential_registry`] are derived and stored
+    /// (milestone AL6, [`crate::account_limits_facts`]). With both set, the
+    /// open server keeps `account_credential_facts` current from the
+    /// registry's local metadata; `None` derives nothing.
+    pub account_limits_device_id: Option<String>,
+
+    /// Manual refresh of the account limits (milestone AL11): the routes
+    /// `POST /api/v1/account-limits/{account_id}/refresh` and
+    /// `POST /api/v1/account-limits/refresh` run on the refresh scheduler the
+    /// daemon runtime installs here once it has started it
+    /// ([`crate::account_limits::manual::ManualRefresh::install`]). It is a
+    /// shared handle, so the daemon keeps a clone and installs into the same
+    /// one the REST state carries. Empty by default: a server runs no
+    /// scheduler, and its refresh routes answer `503`.
+    pub account_limits_manual_refresh: crate::account_limits::manual::ManualRefresh,
 
     /// AH rendezvous directory URL used to resolve cross-machine AgentHarborFS host IDs.
     pub rendezvous_url: Option<String>,
@@ -854,6 +899,14 @@ pub struct ServerConfig {
     /// server does not vet its operator's repositories, so it ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
+    /// `[llm-proxy] allow-plain-http`: issue device and service proxy tokens
+    /// to requests that reached the server over plain HTTP from another host
+    /// (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication, decision Q29).
+    /// `false` by default: such a request is refused with `403`
+    /// `llm_proxy_plain_http_refused`, because the issue response carries
+    /// the token.
+    pub llm_proxy_allow_plain_http: bool,
+
     /// How often each replica's operation progress driver advances every
     /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
     /// API", GW2).
@@ -886,6 +939,13 @@ pub struct ServerConfig {
     /// and the wait-event buffer's limits (`[operations]`; see
     /// [`crate::operation_registry`]).
     pub operations: crate::operation_registry::OperationsConfig,
+
+    /// The signer of enrolled executors' recording-upload tokens when the
+    /// process that embeds this server also runs the fleet gateway that
+    /// issues them (Self-Hosted-Fleet.md §3.5). `None`: derived from
+    /// [`Self::jwt_secret`] when one is configured, else no token is
+    /// accepted.
+    pub recording_upload_tokens: Option<crate::recording_upload_auth::RecordingUploadTokens>,
 
     /// Test-support seam into the operation dispatch's in-doubt windows
     /// ([`crate::task_operations::OperationDispatchProbe`]). `None` outside
@@ -1051,6 +1111,7 @@ impl Default for ServerConfig {
             DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
+            session_listener_addr: None,
             database_path,
             enable_cors: false,
             jwt_secret: None,
@@ -1068,8 +1129,14 @@ impl Default for ServerConfig {
             deployment_mode,
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
+            chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
+            data_access_policy: Default::default(),
+            step_up_factors_path: None,
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            credential_registry: None,
+            account_limits_device_id: None,
+            account_limits_manual_refresh: Default::default(),
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,
@@ -1139,9 +1206,11 @@ impl Default for ServerConfig {
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
+            llm_proxy_allow_plain_http: false,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
             operations: crate::operation_registry::OperationsConfig::default(),
+            recording_upload_tokens: None,
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
             #[cfg(feature = "test-support")]
@@ -1322,16 +1391,16 @@ pub struct DbLayerSelectors<'a> {
 
 impl<'a> DbLayerSelectors<'a> {
     /// The layers session `scope` resolves: its organization's, its team's
-    /// (when it ran under one) and its workspace's (when it names one, by the
+    /// (when it ran under one), its workspace's (when it names one, by the
     /// workspace's `ws_<ULID>` identity — never the catalog's integer id or a
-    /// path). Repository layers are not selected: a session does not record a
-    /// repository key yet.
+    /// path) and its repository's (when its task ran in a catalog repository,
+    /// by the repository id; Enabled-Practices EP1).
     pub fn for_session(scope: &'a ah_local_db::SessionConfigScope) -> Self {
         Self {
             org_id: &scope.org_id,
             team_key: scope.team_id.as_deref(),
             workspace_key: scope.workspace_uid.as_deref(),
-            repo_key: None,
+            repo_key: scope.repo_key.as_deref(),
         }
     }
 }
@@ -1359,6 +1428,18 @@ pub async fn resolve_database_configuration(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
 ) -> anyhow::Result<config_core::Resolved> {
+    resolve_database_configuration_with(db, selectors, Vec::new()).await
+}
+
+/// [`resolve_database_configuration`] with `extra` caller-built layers merged
+/// at their own scopes — the built-in Extensions' default-enablement layer
+/// ([`config_core::Scope::BuiltIn`]) for the Extensions a session consumes
+/// (Enabled-Practices EP1).
+pub async fn resolve_database_configuration_with(
+    db: &Database,
+    selectors: &DbLayerSelectors<'_>,
+    extra: Vec<InjectedLayer>,
+) -> anyhow::Result<config_core::Resolved> {
     let paths = config_core::paths::Paths {
         system: std::path::PathBuf::from("/nonexistent/ah-server-db-only-system.toml"),
         user: std::path::PathBuf::from("/nonexistent/ah-server-db-only-user.toml"),
@@ -1366,7 +1447,11 @@ pub async fn resolve_database_configuration(
         repo_user: None,
         cli_config: None,
     };
-    resolve_session_config(db, selectors, &paths, None).await
+    let mut injected = assemble_db_injected_layers(db, selectors)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
+    injected.extend(extra);
+    config_core::load_all_with_injected(&paths, None, &injected)
 }
 
 /// The part of `resolved` the database layers set: every leaf value whose
@@ -1585,10 +1670,10 @@ mod tests {
     fn database_values_keeps_only_database_layers() {
         let mut provenance = config_core::provenance::Provenance::default();
         for (key, scope) in [
-            ("extras", Scope::DbWorkspace),
-            ("extras.probe", Scope::DbWorkspace),
-            ("extras.probe.enabled", Scope::DbWorkspace),
-            ("extras.probe.label", Scope::DbOrg),
+            ("extensions", Scope::DbWorkspace),
+            ("extensions.probe", Scope::DbWorkspace),
+            ("extensions.probe.enabled", Scope::DbWorkspace),
+            ("extensions.probe.label", Scope::DbOrg),
             ("daemon-pid-file", Scope::Env),
             ("ui", Scope::User),
         ] {
@@ -1596,7 +1681,7 @@ mod tests {
         }
         let resolved = config_core::Resolved {
             json: serde_json::json!({
-                "extras": {"probe": {"enabled": true, "label": "org"}},
+                "extensions": {"probe": {"enabled": true, "label": "org"}},
                 "daemon-pid-file": "/run/ah/server.pid",
                 "ui": "tui",
             }),
@@ -1607,7 +1692,7 @@ mod tests {
         };
         assert_eq!(
             database_values(&resolved),
-            serde_json::json!({"extras": {"probe": {"enabled": true, "label": "org"}}})
+            serde_json::json!({"extensions": {"probe": {"enabled": true, "label": "org"}}})
         );
     }
 
@@ -1696,10 +1781,24 @@ pub struct TomlConfig {
     #[serde(default, rename = "workspace-feed")]
     pub workspace_feed: TomlWorkspaceFeedConfig,
 
+    /// `[llm-proxy]`: the remote LLM proxy rules of this server.
+    #[serde(default, rename = "llm-proxy")]
+    pub llm_proxy: TomlLlmProxyConfig,
+
     /// `[operations]`: registered workflow commands and integration actions,
     /// and the operation execution and wait-event limits.
     #[serde(default)]
     pub operations: Option<crate::operation_registry::TomlOperationsConfig>,
+}
+
+/// `[llm-proxy]` section of the server's TOML config
+/// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlLlmProxyConfig {
+    /// `allow-plain-http` ([`ServerConfig::llm_proxy_allow_plain_http`]).
+    #[serde(rename = "allow-plain-http")]
+    pub allow_plain_http: Option<bool>,
 }
 
 /// `[workspace-feed]` section of the TOML config.
@@ -2117,6 +2216,10 @@ impl ServerConfig {
             config.enable_cors = cors;
         }
 
+        if let Some(allow) = toml.llm_proxy.allow_plain_http {
+            config.llm_proxy_allow_plain_http = allow;
+        }
+
         // Merge deployment mode (explicit config overrides auto-detection)
         if let Some(mode) = &toml.server.deployment_mode {
             config.deployment_mode = match mode.as_str() {
@@ -2492,6 +2595,27 @@ mod toml_tests {
         std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert!(loaded.workspace_feed_fetch_allow.is_empty());
+    }
+
+    /// Decision Q29: `[llm-proxy] allow-plain-http` is off by default, read
+    /// from the server's TOML file, and an unknown key in the section fails
+    /// the load.
+    #[test]
+    fn test_load_toml_llm_proxy_allow_plain_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        assert!(!ServerConfig::default().llm_proxy_allow_plain_http);
+        std::fs::write(&path, "[llm-proxy]\nallow-plain-http = true\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert!(loaded.llm_proxy_allow_plain_http);
+        std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert!(!loaded.llm_proxy_allow_plain_http, "absent means off");
+        std::fs::write(&path, "[llm-proxy]\nallow-plain = true\n").unwrap();
+        assert!(
+            ServerConfig::default().load_toml_file(path.to_str().unwrap()).is_err(),
+            "a misspelled key fails the load"
+        );
     }
 
     #[test]

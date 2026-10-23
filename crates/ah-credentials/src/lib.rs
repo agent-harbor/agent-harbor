@@ -10,28 +10,47 @@
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
+pub mod account_limits;
+pub mod cdp_enrollment;
+pub mod cdp_login;
+pub mod cdp_mint;
 pub mod claude;
+pub mod claude_email_login;
 pub mod config;
 pub mod crypto;
+pub mod custody;
 pub mod email_imap_source;
 pub mod email_link;
 pub mod enrollment;
+pub mod enrollment_progress;
 pub mod error;
+pub mod forwarding_setup;
+pub mod google_login;
 pub mod health;
+pub mod held;
+pub mod held_placeholder;
 pub mod inbound_address;
 pub mod kind;
 pub mod limit_reset;
 pub mod lineage;
 pub mod login_driver;
+pub mod login_mail_channel;
 pub mod login_mailboxes;
+pub mod login_posture;
+pub mod login_sender_profiles;
 pub mod profile_safe;
+pub mod projection;
 pub mod provider_headers;
+pub mod provider_login;
+pub mod proxy_store;
 pub mod references;
 pub mod refresh;
 pub mod registry;
+pub mod remote_policy;
 pub mod reset;
 pub mod rotation;
 pub mod routing;
+pub mod secret_patterns;
 pub mod selection;
 pub mod storage;
 pub mod two_factor;
@@ -40,6 +59,9 @@ pub mod validation;
 pub mod vault_payload;
 
 /// Re-export key types for convenience
+pub use account_limits::{
+    AccountLimits, InMemoryLimitSnapshots, LimitSnapshotSource, StoreLimitSnapshots,
+};
 pub use config::{CredentialsConfig, SelectionStrategy, UsageRefreshConfig};
 pub use crypto::{
     KdfParams, KeyCache, decrypt_credential_data, derive_key_from_passphrase,
@@ -59,9 +81,11 @@ pub use email_link::{
     InboundEmailSource, PendingLinkStore, PolledLinkInbox, RecordingInboundSource,
 };
 pub use enrollment::{
-    EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs, EnrollmentIntent,
-    EnrollmentOutcome, LoginDriverMinter, PasskeyInputs, PasskeyRegistrar, PasskeyRegistration,
-    SetupTokenMinter, perform_enrollment,
+    CreatedPasskey, EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs,
+    EnrollmentIntent, EnrollmentOutcome, LoginDriverMinter, LoginMailboxRegistrar, MintAndRegister,
+    PasskeyCeremony, PasskeyCeremonyRequest, PasskeyInputs, PasskeyRegistrar, PasskeyRegistration,
+    RegisteredLoginMailbox, SetupTokenMinter, TotpSetupCeremony, complete_login_enrollment,
+    perform_enrollment,
 };
 pub use error::{Error, Result};
 pub use health::{
@@ -72,7 +96,7 @@ pub use health::{
 pub use inbound_address::{
     AddressTemplate, InboundAddressError, LoginToken, ParsedInboundAddress, Purpose, UserSlug,
 };
-pub use kind::{CredentialKind, CredentialScope, ExecutorId};
+pub use kind::{CredentialKind, CredentialScope, ExecutorId, RefreshTokenSemantics};
 pub use limit_reset::{
     ExhaustedWindow, LimitReset, LimitWindow, ResetSource, UpstreamFault, classify_upstream_fault,
 };
@@ -80,12 +104,29 @@ pub use lineage::{HomeStrategy, LineageKey, managed_agent_home, resolve_agent_ho
 pub use login_driver::{
     CapturedCredential, ChallengeHook, ClaudeSetupTokenAdapter, DeferredChallengeHook,
     HttpLoginTransport, LoginAdapter, LoginChallenge, LoginPageContract, LoginTransport,
-    PageDocument, capture_setup_token, login_and_store, read_shared_setup_token, relogin_recover,
-    setup_token_credential_json, setup_token_projection, shared_setup_token_path,
+    PageDocument, SessionCookie, capture_setup_token, login_and_store, read_shared_setup_token,
+    relogin_recover, setup_token_credential_json, setup_token_projection, shared_setup_token_path,
     store_shared_setup_token,
 };
+pub use login_mail_channel::{
+    ChannelState, EmailLoginRequest, LoginMailChannel, LoginMailChannelError, MailArrival,
+    NegativeProbeRecord, OpenRequest, PendingLogin, PendingLoginPurpose, ProbeRecord,
+    VerificationRecord, drive_email_login,
+};
 pub use login_mailboxes::{HeldLogin, LoginDeliveryError, LoginMailboxError, LoginMailboxes};
+pub use login_posture::LoginBrowserPosture;
+pub use login_sender_profiles::{
+    DeploymentProfileDefinition, LoginSenderProfile, LoginSenderProfiles, SenderProfileError,
+};
 pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
+pub use provider_login::{
+    CodexLoginAdapter, ConsentPolicy, CopilotPatAdapter, CursorApiKeyAdapter,
+    CursorNativeLoginAdapter, EscalationReason, EscalationRequest, GeminiLoginAdapter,
+    GrokLoginAdapter, Identity, OAuthClient, OperatorEscalation, Pkce, ProviderCapture,
+    ProviderLoginAdapter, ProviderLoginRunner, ProviderPageContract, RefuseEscalation,
+    StoredCapture, VaultTarget, login_and_store_provider, read_provider_credential,
+    relogin_recover_provider, store_provider_capture,
+};
 pub use references::{AccountCredentialReference, CredentialReferenceError};
 pub use refresh::{
     AlternatePool, BackoffPolicy, CredentialSwitchStrategy, CredentialSwitchingCapability,
@@ -103,7 +144,7 @@ pub use selection::{
     ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
     plan_concentrate_to_unlock, plan_reset_spend, reset_spend_priority, score_account,
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
-    select_permitted_fallback,
+    select_assignments_with_tiers, select_permitted_fallback,
 };
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,
@@ -111,8 +152,8 @@ pub use two_factor::{
     registry_with_vault_factor,
 };
 pub use types::{
-    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, UsageModelBreakdown,
-    UsageRecord, VerifyResult, supports_usage_reset,
+    Account, AccountStatus, AgentSoftware, HealthTelemetry, HolderRecord, RateLimitInfo,
+    UsageModelBreakdown, UsageRecord, UsageWindow, VerifyResult, supports_usage_reset,
 };
 pub use vault_payload::{REGISTRY_VAULT_PAYLOAD_FORMAT, RegistryAccountMeta, RegistryVaultPayload};
 

@@ -1,0 +1,47 @@
+---
+title: Active Proxy & LLM Traffic Inspection
+description: Automatically correct mistyped commands, auto-fix lint issues in flight, prevent agent halts, and inspect every detail of LLM API traffic and costs.
+---
+
+import { Callout } from 'nextra/components';
+
+# Active Proxy, Continuous Execution & LLM Traffic Inspection
+
+Agent Harbor sits between hosted agents, their tools, and LLM provider APIs. Through the **Active Proxy** and **LLM Request Capture** subsystems, Agent Harbor both **improves execution in flight** (correcting malformed commands and auto-fixing lint/formatting issues before they waste an LLM turn) and gives you **complete observability under the hood** into every prompt, tool schema, cache hit, and token cost.
+
+---
+
+## Deterministic In-Flight Command Correction & Auto-Linting
+
+When an agent emits a slightly mistyped CLI flag, forgets to wrap a command in the project's environment runner, or writes a file with formatting issues, standard agent harnesses let the tool fail or trigger a linter error—forcing the LLM to spend an entire extra turn, latency cycle, and context window block just to fix a mechanical mistake.
+
+The **Active Proxy** intercepts tool invocations in flight and applies deterministic, policy-approved corrections:
+
+- **Command Grammar & Schema Canonicalization**: Validates tool arguments and shell commands against declared JSON schemas and versioned command grammars, correcting unambiguous flag/argument mistakes before execution.
+- **Automatic Environment Wrapping**: Transparently wraps executed commands in your project's required environment (such as `direnv exec` or `repro exec`) when configured.
+- **Automatic Lint & Format Fixing on Produced Files**: Runs project formatters and auto-fix linters on files carried by file-write/edit tools before the write completes.
+- **Worldview & Prompt-Cache Preservation**: Records the corrected action in the agent's transcript so the execution, the agent-visible history, and the next provider request agree—preserving the longest reusable provider prompt-cache prefix while keeping the original provider bytes in the audit log.
+
+---
+
+## Continuous Multi-Day Execution (Anti-Halting)
+
+The Active Proxy is one layer of Agent Harbor's broader **continuous execution and anti-halting architecture**. We systematically address all the reasons agents stop, combining technical runtime measures and prompt engineering so agents can run productively for days:
+
+1. **Dynamic and Static Binary Command Interception**: Rewrites interactive CLI invocations in flight to disable pagers, inject non-interactive flags, and prevent REPL or editor traps before they ever block a PTY.
+2. **Automated Stack-Trace & Process-Tree Inspection**: Diagnoses deadlocks, hung network waits, and infinite loops in stuck child processes and test suites, feeding actionable root-cause diagnostics directly into the agent's next turn.
+3. **Output & Tool-Trajectory Repetition-Loop Detection**: Detects when an agent is repeating identical failing tool calls or output patterns and intervenes with corrective steering.
+4. **Active Proxy Command Correction & Auto-Linting**: Eliminates low-level syntax and formatting repair cycles in flight.
+5. **Asynchronous User Feedback via the Smart Inbox**: Routes and prioritizes only the questions and approvals that genuinely require human judgment, while oracle agents (`@coordinator`, `@spec-index`) answer routine architectural questions automatically.
+6. **Automatic Multi-Account Credential Rotation**: Pools credentials across accounts and seamlessly fails over when an account hits a rate limit or token quota.
+
+---
+
+## Peeking Under the Hood: Inspecting All Aspects of LLM Traffic
+
+Because Agent Harbor captures LLM request/response streams across HTTP JSON, SSE, and WebSockets and fuses them with `.ahr` terminal and command timelines, you can inspect the exact mechanics of every agent turn:
+
+- **Exact Prompts & System Instructions**: View the complete assembled system prompt, injected `AGENTS.md` / `CLAUDE.md` rules, role instructions, and conversation history sent on every turn.
+- **Tool Schemas & Call Payloads**: Inspect the exact JSON Schemas advertised by built-in tools and MCP servers alongside raw and Active-Proxy-corrected tool calls.
+- **Context Window Growth & Cache Efficiency**: Track turn-by-turn context window growth, prompt-cache reads vs. cache writes, and see exactly which tool outputs or file reads expanded the context.
+- **Per-Turn Token & Cost Breakdowns**: Analyze input, cached-input, reasoning, and output token counts and costs across models, tasks, and multi-milestone campaigns in the WebUI Analytics view and CLI (`ah session status <id> --json`).

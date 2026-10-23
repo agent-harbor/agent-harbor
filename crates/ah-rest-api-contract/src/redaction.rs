@@ -150,14 +150,10 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
     // GitHub personal access tokens (classic + fine-grained).
     (r"ghp_[A-Za-z0-9]{36}", "[GITHUB_TOKEN_REDACTED]"),
     (r"github_pat_[A-Za-z0-9_]{22,}", "[GITHUB_PAT_REDACTED]"),
-    // Anthropic keys — matched before the generic OpenAI `sk-` shape.
-    (r"sk-ant-[A-Za-z0-9\-_]{90,}", "[ANTHROPIC_KEY_REDACTED]"),
-    // OpenAI project keys (newer `sk-proj-` prefix) then classic `sk-` keys.
-    (
-        r"sk-proj-[A-Za-z0-9\-_]{50,}",
-        "[OPENAI_PROJECT_KEY_REDACTED]",
-    ),
-    (r"sk-[A-Za-z0-9]{48}", "[OPENAI_KEY_REDACTED]"),
+    // Anthropic (`sk-ant-…`), OpenAI (`sk-…`), xAI (`xai-…`) keys, JWTs and
+    // PEM blocks are matched first by the shared detectors in
+    // `ah_domain_types::secret_patterns` (see `redact_secrets`), which the
+    // chat-history tokenizer uses too.
     // AWS access key IDs and secret access keys.
     (r"AKIA[A-Z0-9]{16}", "[AWS_KEY_REDACTED]"),
     (
@@ -170,11 +166,6 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
     (
         r"(?i)(DefaultEndpointsProtocol|AccountKey|SharedAccessSignature)\s*=\s*[^;]+",
         "$1=[AZURE_REDACTED]",
-    ),
-    // SSH / PEM private key headers.
-    (
-        r"-----BEGIN\s+(RSA|DSA|EC|OPENSSH)\s+PRIVATE\s+KEY-----",
-        "[PRIVATE_KEY_REDACTED]",
     ),
     // Hex-shaped secrets in common auth headers.
     (
@@ -211,7 +202,11 @@ static COMPILED: LazyLock<Vec<CompiledPattern>> = LazyLock::new(|| {
 /// new string with matches replaced by descriptive placeholders. Non-sensitive
 /// text is returned unchanged.
 pub fn redact_secrets(input: &str) -> String {
-    let mut result = std::borrow::Cow::Borrowed(input);
+    // The shared detectors first: they match whole PEM blocks (body included)
+    // and the key shapes the history tokenizer also refuses to index.
+    let mut result = ah_domain_types::secret_patterns::replace_secrets(input, |kind| {
+        std::borrow::Cow::Borrowed(shared_placeholder(kind))
+    });
     for pattern in COMPILED.iter() {
         if pattern.re.is_match(&result) {
             result = std::borrow::Cow::Owned(
@@ -225,7 +220,20 @@ pub fn redact_secrets(input: &str) -> String {
 /// Returns `true` when `input` matches at least one known secret pattern.
 /// Useful for assertions and pre-mint visibility previews.
 pub fn contains_known_secret(input: &str) -> bool {
-    COMPILED.iter().any(|pattern| pattern.re.is_match(input))
+    ah_domain_types::secret_patterns::contains_secret(input)
+        || COMPILED.iter().any(|pattern| pattern.re.is_match(input))
+}
+
+/// The placeholder for a secret found by the shared detectors.
+fn shared_placeholder(kind: ah_domain_types::secret_patterns::SecretKind) -> &'static str {
+    use ah_domain_types::secret_patterns::SecretKind;
+    match kind {
+        SecretKind::AnthropicKey => "[ANTHROPIC_KEY_REDACTED]",
+        SecretKind::OpenAiKey => "[OPENAI_KEY_REDACTED]",
+        SecretKind::XaiKey => "[XAI_KEY_REDACTED]",
+        SecretKind::Jwt => "[JWT_REDACTED]",
+        SecretKind::PemBlock => "[PEM_BLOCK_REDACTED]",
+    }
 }
 
 /// Recursively redact every string value inside a JSON document in place.
@@ -435,6 +443,47 @@ mod tests {
             assert!(!out.contains("EXAMPLE") || !raw.contains("EXAMPLE"));
             assert_ne!(out, raw, "should have redacted: {raw}");
         }
+    }
+
+    #[test]
+    fn masks_sds1_shapes_completely() {
+        // Invented fixtures in the documented shapes.
+        let cases = [
+            (
+                "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx0123",
+                "[ANTHROPIC_KEY_REDACTED]",
+            ),
+            (
+                "sk-proj-Ab3dEf6hIj9kLmN0pQrStUvWxYz_0123456789",
+                "[OPENAI_KEY_REDACTED]",
+            ),
+            (
+                "xai-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+                "[XAI_KEY_REDACTED]",
+            ),
+            (
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.c2lnbmF0dXJlLWZpeHR1cmU",
+                "[JWT_REDACTED]",
+            ),
+            (
+                "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIFixtureFixtureFixture\nZmFrZQ==\n-----END EC PRIVATE KEY-----",
+                "[PEM_BLOCK_REDACTED]",
+            ),
+        ];
+        for (secret, placeholder) in cases {
+            let text = format!("value: {secret} end");
+            assert!(contains_known_secret(&text), "{secret}");
+            let out = redact_secrets(&text);
+            assert_eq!(out, format!("value: {placeholder} end"));
+        }
+        // The PEM body never survives, not even line by line.
+        let out = redact_secrets(
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\nQUJD\n-----END PRIVATE KEY-----",
+        );
+        assert!(
+            !out.contains("MIIEvQIBADAN") && !out.contains("QUJD"),
+            "{out}"
+        );
     }
 
     #[test]

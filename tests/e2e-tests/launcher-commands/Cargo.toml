@@ -71,6 +71,11 @@ name = "launcher_session_priority"
 path = "tests/launcher_session_priority.rs"
 harness = true
 
+[[test]]
+name = "launcher_resume_carry"
+path = "tests/launcher_resume_carry.rs"
+harness = true
+
 [dependencies]
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
@@ -84,6 +89,13 @@ tokio = { version = "1", features = ["full"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# `launcher_basic.rs` installs `ah-agents`' cross-platform `fake_agent_cli` stand-in
+# under each agent's name to record the argv a launch hands the agent.
+ah-agents = { workspace = true }
+# `launcher_resume_carry.rs` seeds a resumed fork with the production session
+# forker and writers.
+ah-core = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 # `launcher_session_priority.rs` reads a launch's session row straight from the
 # daemon database, where a row nobody settled still reads `running`.
 ah-local-db = { workspace = true }

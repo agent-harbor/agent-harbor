@@ -1,0 +1,143 @@
+#+TITLE: A removed account keeps its vault object, the next =push= re-uploads it, and nothing can withdraw a synced object from a server
+
+* Issue
+  :PROPERTIES:
+  :status: open (the tombstone half is planned; see Related)
+  :recorded: 2026-10-18
+  :observed_in: agent-harbor @ 0c7b0623de (code reading); the installed fleet =ah= CLI on a development host (the observation below)
+  :area: crates/ah-cli/src/credentials/commands.rs (=remove_account=), crates/ah-vault/src/vault.rs (=remove_service_credential=), crates/ah-vault-sync-client/src/client.rs (=VaultSyncClient::push=, =resolve_conflict=), crates/ah-vault-sync-client/src/conflict.rs (=resolve=), crates/ah-rest-server/src/handlers/vault_objects.rs, crates/ah-rest-server/src/server.rs (=/vault/objects/:id= route)
+  :END:
+
+* Observed
+
+  An account that had been sealed and pushed to a self-hosted server was removed with
+  =ah credentials remove <account>=. The registry entry and key file went away, but:
+
+  - the sealed object stayed in the local vault (=vault/objects/<id>.json= and its
+    sync-state entry);
+  - the next =ah credentials push= uploaded it again;
+  - there is no command and no server endpoint that deletes the object from the
+    server, so the credential stays on the server, and on every device that pulls
+    from it, for as long as the server keeps its files.
+
+  The case that matters is a credential that should never have been synced, such as
+  a rotating OAuth login pushed by mistake (see Related). Today the only remedies
+  are revoking the credential at its provider, or deleting the object file by hand
+  in the server's storage directory.
+
+  What the code does:
+
+  1. *Local removal does not touch the vault.* =remove_account= deletes the
+     registry entry (=remove_account_by_name_and_agent=) and both
+     =keys/<account>/<agent>.{json,enc}= files. It never opens the =Vault=. The
+     =acct_…= object and its =sync-state= entry remain. =Vault= has a delete for
+     named service credentials (=remove_service_credential=, used by
+     =ah credentials remove --service=) but none for agent-login objects.
+  2. *Push re-uploads it.* =VaultSyncClient::push= iterates every id in the
+     sync-state ledger. It does not iterate the registry, so a removed account's
+     object is still a candidate. =reconcile_registry_into_vault= cannot skip it,
+     because it only walks registry accounts. For each object, =push= PUTs at
+     =local_version= with =baseVersion = local_version - 1=. After an earlier
+     successful push, the local and server versions are equal, so the open
+     server's =check_version= rejects the write ("version must advance to N+1")
+     with 409. =resolve_conflict= then GETs the server copy and decrypts both.
+     Because their =last_refresh= and expiry are equal, =conflict::resolve= falls
+     through to mtime. The local candidate has the object file's mtime, while the
+     remote candidate's mtime is =None= (=i64::MIN=), so =Winner::Local= wins and
+     the object is PUT again at version N+1. The report counts it as both a
+     conflict and =pushed=. This conflict-and-re-PUT happens on every push for
+     every unchanged object, not only for orphaned ones.
+  3. *A server cannot delete.* The open server mounts only
+     =GET /vault/objects=, and =PUT= / =GET /vault/objects/:id=
+     (=crates/ah-rest-server/src/server.rs=; the module header of
+     =handlers/vault_objects.rs= lists the same three endpoints).
+     =VaultSyncTransport= has no delete call either. The hosted store grants no
+     principal DELETE on vault relations
+     ([[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]]
+     §"Hosted vault storage").
+  4. *Removing the local object is not enough.* If a user deletes the local object
+     and its sync-state entry, the next pull sees a server version greater than the
+     local version (0). It pulls the object and =materialize_into_registry= recreates
+     the account. The same holds for a service credential removed with
+     =--service=: its local delete does not reach the server.
+
+* Expected
+
+  - [[file:../specs/CLI/credentials.md][CLI/credentials.md]] §"ah credentials remove /
+    delete": "Remove an account or vault credential and delete both plaintext and
+    encrypted files." The spec does not say whether the sealed vault object, or the
+    server copy, is removed.
+  - [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]] §3.6 "Credentials on
+    every executor": "deleted accounts propagate as tombstones". Its gap list (item 7)
+    records the tombstones as missing. This is planned as milestone M7 of
+    [[file:../milestones/2026-10-13-Self-Hosted-Fleet.milestones.org][2026-10-13-Self-Hosted-Fleet.milestones.org]]
+    (deliverable G9c, verification =test_tombstone_prevents_resurrection=: "An account
+    removed on one device is not re-materialized by another device's pull"), and as
+    "AH-M14 ... deletion tombstones" in
+    [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+    §"Planned Changes".
+  - [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+    §"Open-Server Blind Relay" specifies only PUT, GET and list. No spec specifies a
+    delete or tombstone endpoint for the relay. The planned tombstone needs one,
+    because a blind relay can only learn about a deletion through the wire protocol.
+
+  Not specified, so proposed: removing an account also withdraws its sealed object,
+  locally and, on the next push, from every server it was pushed to. That
+  withdrawal propagates to other devices as a tombstone, so their next pull deletes
+  the object and the registry entry instead of resurrecting them. The planned work
+  should also pin down two points this issue raises: re-pushing an unchanged object
+  must not bump its version, and removal must cover the object and not only the
+  registry.
+
+* Evidence
+
+  Code reading at =0c7b0623de=, following =remove_account= → (no vault call);
+  =VaultSyncClient::push= → =put_object= → open-server =check_version= → 409 →
+  =resolve_conflict= → =conflict::resolve= (mtime tie-break) → second =put_object=.
+  The re-upload was observed on a development host. The step-by-step mechanism in
+  Observed (2) was traced in the code and was not instrumented; in particular, that
+  every unchanged object takes the 409 path on every push is inferred from
+  =check_version= and the PUT arguments, not measured.
+
+* Suggested direction
+
+  - *Client.* =ah credentials remove= deletes the =acct_…= object and records a
+    tombstone in the sync state: id, the version it replaces, and a deletion time.
+    =push= sends the tombstone; =pull= applies a tombstone by deleting the local
+    object and the registry entry. A tombstone could be an ordinary sealed object
+    whose plaintext is ={"format": "ah-registry-tombstone/v1", ...}=. That needs no
+    server change: the relay stays blind, and the version ordering already decides
+    between a re-seal and a deletion. The ciphertext the server held before is
+    overwritten, but only once the tombstone is pushed.
+  - *Server.* Alternatively, add =DELETE /vault/objects/{id}= with a
+    =baseVersion= compare-and-set, for the case where the bytes must actually leave
+    the server (a leaked or mistakenly pushed credential). The hosted store would
+    need a matching policy decision, since today no principal holds DELETE. A real
+    DELETE alone does not stop resurrection: an offline device that still holds
+    the object pushes it back. So the tombstone is needed either way, and DELETE
+    only adds erasure.
+  - *Push.* Skip objects whose local version already equals the listed server
+    version, as =dry_run= already does. Then an unchanged object is not re-PUT, and
+    a tombstone version is not raced by needless conflict re-pushes.
+  - *Tests.* Use =ah-cred-test-server= with two in-process devices: push → remove on
+    device A → push → pull on device B gives no account and no object on B, and a
+    third push from A does not bring it back. This is
+    =test_tombstone_prevents_resurrection= in the Self-Hosted-Fleet milestone.
+
+* Related
+
+  - [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+    §"Sync Policy by Credential Tier": how a rotating credential gets pushed in the
+    first place. =import= keeps a rotating login local until
+    =push --include-rotating=; =mint= and =add= on a vault-enrolled device opt it in,
+    and print =rotating_credential_warning= when they do. (The issue that tracked the
+    missing warning on =import= and =add= is resolved and removed.)
+  - [[file:2026-10-04-vault-rows-outlive-the-deletion-of-their-user-or-organization.org]]:
+    the hosted store keeps vault rows after the owner is deleted. It is the same "no
+    DELETE on vault relations" property, at the user and organization level.
+  - milestones/2026-10-13-Self-Hosted-Fleet.milestones.org M7 (G9c) and
+    milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org HL10 (the
+    AH-M14 materialization placeholder).
+  - Archive search: =git log -i -S'tombstone' -- issues/= finds only unrelated
+    branch and worktree issues; =git log -i -S'credentials remove' -- issues/= finds
+    nothing.

@@ -37,6 +37,9 @@ pub struct RestHarness {
     /// The presence registry, exposed so a test can register an executor and
     /// bind a real `quinn::Connection` to it.
     pub executor_presence: Arc<crate::executor_presence::ExecutorPresenceRegistry>,
+    /// The server's UI credential store (SDS5), so a test can sign in as the
+    /// Electron GUI or the WebUI would ([`Self::gui_authorization`]).
+    pub ui_auth: Arc<crate::data_auth::UiAuth>,
     server_handle: JoinHandle<()>,
 }
 
@@ -85,14 +88,26 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, Some(backend), None, None).await
+        Self::start_inner(controller, config, Some(backend), None, None, None).await
     }
 
     pub async fn start_with_config(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
     ) -> Self {
-        Self::start_inner(controller, config, None, None, None).await
+        Self::start_inner(controller, config, None, None, None, None).await
+    }
+
+    /// [`Self::start_with_config`] over a caller-supplied database instead of
+    /// a fresh in-memory one, so a test can stop a server and start another
+    /// over the same durable state — a server restart that keeps its sessions
+    /// (Self-Hosted-Fleet M6: an attach reconnects across it).
+    pub async fn start_with_config_and_database(
+        controller: Arc<dyn TaskController>,
+        config: ServerConfig,
+        database: Arc<ah_local_db::Database>,
+    ) -> Self {
+        Self::start_inner(controller, config, None, None, None, Some(database)).await
     }
 
     /// Start a server whose local credentials REST API (Credential-Automation
@@ -114,7 +129,7 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, None, Some(credentials), None).await
+        Self::start_inner(controller, config, None, Some(credentials), None, None).await
     }
 
     /// Start a server whose session-leadership-migration route
@@ -141,7 +156,7 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, None, None, Some(switch_os)).await
+        Self::start_inner(controller, config, None, None, Some(switch_os), None).await
     }
 
     /// Every `start_*` constructor funnels through here.
@@ -160,6 +175,7 @@ impl RestHarness {
         onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
         credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
         switch_os: Option<Arc<crate::switch_os_wiring::SwitchOsWiring>>,
+        database: Option<Arc<ah_local_db::Database>>,
     ) -> Self {
         Box::pin(Self::start_inner_unboxed(
             controller,
@@ -167,6 +183,7 @@ impl RestHarness {
             onboarding,
             credentials,
             switch_os,
+            database,
         ))
         .await
     }
@@ -177,13 +194,18 @@ impl RestHarness {
         onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
         credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
         switch_os: Option<Arc<crate::switch_os_wiring::SwitchOsWiring>>,
+        database: Option<Arc<ah_local_db::Database>>,
     ) -> Self {
         let executor_presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
         ));
         let executor_router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let ui_auth: Arc<crate::data_auth::UiAuth> = Arc::default();
 
-        let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
+        let db = match database {
+            Some(database) => database,
+            None => Arc::new(ah_local_db::Database::open_in_memory().await.expect("db")),
+        };
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
         let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
@@ -204,6 +226,7 @@ impl RestHarness {
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),
             config: config.clone(),
+            chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_store: session_store.clone(),
             background_session_store: session_store.clone(),
             agentharborfs_snapshots: Arc::new(
@@ -229,6 +252,8 @@ impl RestHarness {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            ui_auth: Arc::clone(&ui_auth),
+            data_access: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
@@ -388,13 +413,36 @@ impl RestHarness {
             session_store,
             executor_router,
             executor_presence,
+            ui_auth,
             server_handle,
         }
     }
 
+    /// An `Authorization` value with a fresh Electron GUI token, a data
+    /// credential for the SDS5 data endpoints (`crate::data_auth`).
+    pub fn gui_authorization(&self) -> String {
+        let token = self
+            .ui_auth
+            .mint(crate::data_auth::UiCredentialKind::GuiToken)
+            .expect("mint a GUI token");
+        format!("{} {token}", crate::data_auth::UI_TOKEN_SCHEME)
+    }
+
     /// Create a session and return its id.
     pub async fn create_session(&self) -> String {
-        let request = CreateTaskRequest {
+        self.session_store
+            .create_session(&Self::sample_task_request())
+            .await
+            .expect("create session")
+            .into_iter()
+            .next()
+            .expect("at least one session")
+    }
+
+    /// A minimal local task request, for a test that needs a live session
+    /// (one a session capability token can name) without running an agent.
+    pub fn sample_task_request() -> CreateTaskRequest {
+        CreateTaskRequest {
             execution_profile: None,
             budget: None,
             prompt: "terminal ws harness".to_string(),
@@ -453,14 +501,7 @@ impl RestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
-        };
-        self.session_store
-            .create_session(&request)
-            .await
-            .expect("create session")
-            .into_iter()
-            .next()
-            .expect("at least one session")
+        }
     }
 
     /// Move a session to `status`, so a test can exercise the paths that only

@@ -1,0 +1,53 @@
+#+TITLE: =ah chat-history search= prints a conversation's whole first prompt as its title when the provider gives no title
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ 428470974 (HBR5 history database, a Gemini session)
+  :area: electron-app/src/main/browser-automation/chat-history/backfill.ts (listing titles, =title || target.id= fallbacks), the Gemini adapter's =listThreads= (sidebar plus =MaZiqc= merge), crates/ah-cli/src/chat_history_cmd.rs (search, list and show output)
+  :END:
+
+* Observed
+
+  For a Gemini session whose provider listing carries no conversation title,
+  =ah chat-history search= printed the conversation's entire first prompt, a
+  multi-page text with embedded newlines, in the title column. The hit line is
+  printed as =[score] id\t(provider/profile)\ttitle\n  snippet=; the snippet is
+  flattened with =replace('\n', " ")=, but the title is printed as stored, so a
+  long multi-line title breaks the one-hit-per-entry layout and floods the
+  terminal.
+
+  Titles are taken from the listing as given (=item.title?.trim()=,
+  =(c.title || '').trim()=, the page title after removing the provider suffix)
+  and stored unbounded in the sealed summary. Nothing bounds or flattens them on
+  ingest or on display, so whatever text the listing or page offers in place of
+  a title (here, apparently, the first prompt) becomes the title verbatim.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= treats the title as a summary
+  field ("sealed =ChatSessionSummary= (title, snippet, model)", the 3.0× title
+  boost in ranking, the title shown in the Conversation History view), distinct
+  from the turns that hold prompts. A title is a single line of bounded length.
+  Proposed contract, to be added to the spec next to the summary fields:
+
+  - A stored title is one line: whitespace runs, including newlines, collapse to
+    a single space.
+  - It is at most a fixed length (for example 120 characters, cut at a grapheme
+    boundary), with an ellipsis when cut.
+  - When the provider gives no title, the title is derived from the first line
+    of the first user prompt under the same bound, and the full prompt stays in
+    the turns only.
+  - Every CLI output path (=search=, =list=, =show=) and the REST and GUI views
+    apply the same bound to titles already stored unbounded, so existing
+    databases display correctly without a re-backfill.
+
+* Suggested direction
+
+  - One shared title normaliser in =ah-local-db= used on ingest (the backfill
+    upsert and the bundle import) and on read for display.
+  - A test with a multi-line, multi-kilobyte untitled conversation through the
+    fixture provider, checking the stored title and the =search= output line.
+  - The ranking's title boost should apply to the bounded title, so an untitled
+    conversation's whole prompt is not boosted 3× as if it were a title.

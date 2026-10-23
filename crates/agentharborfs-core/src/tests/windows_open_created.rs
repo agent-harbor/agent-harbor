@@ -15,7 +15,7 @@
 //! The daemon opens a workspace object's copy in the backstore, which the
 //! resolver has made by then, so only the overlay knows; until 2026-10-06 it
 //! did not say, and every forwarded open reported a found file
-//! (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).
+//! (issue `2026-10-05-replacing-a-workspace-file-reports-a-new-file`, fixed in `ec3e088bb3`).
 
 use super::windows_links::Session;
 use crate::error::FsError;

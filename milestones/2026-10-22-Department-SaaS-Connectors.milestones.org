@@ -1,0 +1,277 @@
+#+TITLE: Department SaaS Connectors Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Add saas-connector and department-preset categories, [connector_policy], and [[trigger_adapters]] to crates/ah-extensions/src/schema.rs and wire --with <connector> CLI flag
+  :last_updated: 2026-10-22
+  :current_milestone: M1
+  :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Deliver 11 pre-built non-engineering SaaS connector Extensions and 3 department preset suites in ah-lib, support --with <connector> across CLI launchers and workspace templates, enforce a structural read-only vs write-gated tool consent boundary integrated with [org.escalation] and [org.spend], broker OAuth2 and API credentials out-of-process with destination-locked egress and PII/financial secret shielding, and wire HMAC webhook and polling trigger adapters.
+  :related_specs: [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Workspace-Templates.md][Workspace-Templates.md]], [[file:../specs/Organizational-Context.md][Organizational-Context.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:../specs/Trigger-Bindings.md][Trigger-Bindings.md]]
+  :END:
+
+  Implementation tracker for the Pre-Built Department SaaS Connectors and
+  Extension Presets initiative (`specs/Department-SaaS-Connectors.md`). Enables
+  one human to safely operate entire Finance, Marketing, and Legal departments
+  against live SaaS systems of record with read-only ingestion by default and
+  human-approved (or multi-vendor consensus) execution gates on all external
+  mutations.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Authoritative specification landed in specs/Department-SaaS-Connectors.md covering `--with <connector>`, vault OAuth2/credential brokering, outbound secret shielding, read-only vs write-gated tool policies, and the 11 Finance, Marketing, and Legal connectors.
+    - [x] Milestone plan landed in milestones/2026-10-22-Department-SaaS-Connectors.milestones.org and verified with ah lint.
+
+*** Verification
+    - test_name: git status
+      description: Verifies specification and milestone plan files are cleanly tracked and pass milestone linting
+      status: passing
+
+*** Implementation Details
+    Defined the `[connector_policy]` and `[[trigger_adapters]]` extension manifest
+    schemas, the three-tier tool gateway (`read_only_tools`, `write_gated_tools`,
+    `forbidden_tools`), destination-locked credential brokering, and the 11
+    built-in SaaS connectors across Finance, Marketing, and Legal.
+
+*** Key Source Files
+    - specs/Department-SaaS-Connectors.md - Authoritative specification for Department SaaS Connectors
+    - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org - Milestone implementation plan
+
+** M1: Connector Policy Manifest Schema and CLI --with <connector> Resolution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add `"saas-connector"` and `"department-preset"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
+    - [ ] Define `ConnectorPolicy`, `WriteGatedToolRule`, and `TriggerAdapterSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`, validating that `read_only_tools`, `write_gated_tools`, and `forbidden_tools` are pairwise disjoint and that `allowed_egress_hosts` are valid hostnames.
+    - [ ] Add `--with <CONNECTOR>` (repeatable, alias for per-session/per-task extension enablement with `depends_on` expansion for `finance-suite`, `marketing-suite`, `legal-suite`) to `CommonAgentFlags` in `crates/ah-cli/src/common_agent_flags.rs` and `TaskCreateArgs` in `crates/ah-cli/src/task.rs`.
+
+*** Verification
+    - test_name: test_connector_policy_manifest_parses_and_rejects_overlapping_tool_tiers
+      file: crates/ah-extensions/src/schema.rs
+      description: Verifies that [connector_policy] and [[trigger_adapters]] parse cleanly and that a tool listed in both read_only_tools and write_gated_tools (or forbidden_tools) is rejected at validation time
+      status: pending
+
+    - test_name: test_cli_with_flag_expands_connector_and_department_preset_suites
+      file: crates/ah-cli/src/common_agent_flags.rs
+      description: Verifies that passing --with stripe-finance or --with finance-suite resolves the connector extension and its transitive depends_on set into the session's effective extension layer
+      status: pending
+
+*** Implementation Details
+    Extend `ExtraManifest` in `crates/ah-extensions/src/schema.rs` with
+    `pub connector_policy: Option<ConnectorPolicy>` and
+    `pub trigger_adapters: Vec<TriggerAdapterSpec>`. Wire `--with` in
+    `crates/ah-cli/src/common_agent_flags.rs` and `crates/ah-cli/src/extras_resolve.rs`
+    so `ah claude --with ...`, `ah codex --with ...`, and `ah agent start --with ...`
+    materialize the connector's skills, MCP servers, credentials, and policy.
+
+*** Key Source Files
+    - crates/ah-extensions/src/schema.rs - ConnectorPolicy and TriggerAdapterSpec manifest types
+    - crates/ah-cli/src/common_agent_flags.rs - `--with <connector>` flag on agent launchers
+    - crates/ah-cli/src/extras_resolve.rs - Session extension and preset resolution
+
+** M2: OAuth2 & Service Credential Vault Acquisition and Outbound Secret Shielding
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Extend `crates/ah-cli/src/credentials/service_credentials.rs` to support OAuth2 PKCE / device-code token bundles (`access_token`, `refresh_token`, `expires_at`, `allowed_egress_hosts`) for `quickbooks`, `xero`, `hubspot`, `salesforce`, `google-workspace`, `google-analytics`, and `docusign`.
+    - [ ] Enforce destination-locked credential injection in `crates/ah-credential-broker/src/destination.rs` and `crates/ah-credential-broker/src/relay.rs`: substitute `ah_broker_ref:<svc>:<cred>` placeholders only when the TLS SNI and HTTP `Host` match the connector's `allowed_egress_hosts`, refreshing expired OAuth2 tokens out-of-process.
+    - [ ] Register department `shield_patterns` (`iban`, `routing_number`, `tax_id_ein_ssn`, `stripe_live_key`, `crm_contact_pii`, `contract_signatory_pii`) in `crates/ah-active-proxy/` so financial and CRM PII are tokenized before reaching third-party LLM providers.
+
+*** Verification
+    - test_name: test_service_credential_oauth_bundle_seals_and_refreshes_in_broker
+      file: crates/ah-cli/src/credentials/service_credentials.rs
+      description: Verifies that an oauth_subscription service credential seals into ah-vault, refreshes an expired access_token via the mock OAuth token endpoint, and never exposes the refresh_token to the sandbox
+      status: pending
+
+    - test_name: test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host
+      file: crates/ah-credential-broker/src/destination.rs
+      description: Verifies that astripe-restricted-key bound to api.stripe.com is substituted on requests to api.stripe.com and refused fail-closed when a sandboxed process sends the placeholder to evil.example.com
+      status: pending
+
+    - test_name: test_department_shield_patterns_tokenize_iban_ein_and_crm_pii
+      file: crates/ah-credential-broker/src/escape.rs
+      description: Verifies that IBANs, US routing/EIN numbers, and CRM contact emails in tool outputs are reversibly tokenized before outbound LLM requests and blocked from cleartext rehydration in third_party_no_store sessions
+      status: pending
+
+*** Implementation Details
+    Build on the EX1 service-credential path in
+    `crates/ah-cli/src/credentials/service_credentials.rs` and the destination
+    verifier in `crates/ah-credential-broker/src/destination.rs`. Ensure that
+    when `tmux` is active (`$TMUX` set), interactive OAuth2 browser/device-code
+    prompts follow the operator credential split discipline rather than blocking
+    headlessly.
+
+*** Key Source Files
+    - crates/ah-cli/src/credentials/service_credentials.rs - Service credential & OAuth2 vault CLI
+    - crates/ah-credential-broker/src/destination.rs - Host allowlist enforcement for SaaS tokens
+    - crates/ah-credential-broker/src/relay.rs - Out-of-process token substitution and refresh
+    - crates/ah-active-proxy/src/ - Department PII and financial secret shielding patterns
+
+** M3: Read-Only vs Write-Gated Tool Gateway and Approval Proposals
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement the Connector Tool Gateway interceptor in `crates/ah-rest-server/` and `crates/ah-cli/` enforcing `[connector_policy]`: allow `read_only_tools` immediately, reject `forbidden_tools` fail-closed, and intercept `write_gated_tools`.
+    - [ ] On a `write_gated_tools` invocation, write a structured Markdown proposal artifact to `<artifact_dir>/prop_<ULID>.md`, evaluate `OrgContext::escalation_chain(approval_category)` (`spend.approve`, `publication.approve`, `legal.approve`) and `OrgContext::spend_envelope` (extracting `amount_field` when configured), and enqueue a `DraftApproval` notification.
+    - [ ] Add `ah proposals list|show|approve|reject` in `crates/ah-cli/` and `POST /api/v1/proposals/{id}/{approve,reject}` in `crates/ah-rest-server/` to execute approved proposals idempotently via the shared operation executor and append the execution receipt to the proposal artifact.
+
+*** Verification
+    - test_name: test_connector_gateway_allows_read_only_and_rejects_forbidden_tools
+      file: crates/ah-extensions/src/capability.rs
+      description: Verifies that read_only_tools execute directly while forbidden_tools (such as mercury wire transfers or stripe account deletion) are refused before reaching the MCP server
+      status: pending
+
+    - test_name: test_write_gated_tool_creates_proposal_artifact_and_routes_to_escalation_chain
+      file: crates/ah-org-context/src/lib.rs
+      description: Verifies that invoking stripe.refunds.create or cms.publish_post does not call the external API, writes a Markdown proposal in departments/<dept>/outbox/, checks the role spend envelope, and routes DraftApproval to the escalation chain
+      status: pending
+
+    - test_name: test_approving_proposal_executes_effect_once_with_idempotency_receipt
+      file: crates/ah-cli/src/workspace_cmd.rs
+      description: Verifies that ah proposals approve executes the held tool call once against the target MCP connector, records the receipt in the proposal artifact, and refuses duplicate replay
+      status: pending
+
+*** Implementation Details
+    Integrate the write-gated proposal queue with the existing `OrgContext`
+    authority and spend-envelope resolver (`crates/ah-org-context/src/lib.rs`)
+    and the durable operation effect log (`crates/ah-local-db/`).
+
+*** Key Source Files
+    - crates/ah-extensions/src/capability.rs - Tool policy evaluation (`read_only`, `write_gated`, `forbidden`)
+    - crates/ah-org-context/src/lib.rs - Escalation chain and spend-envelope verification for proposals
+    - crates/ah-rest-server/src/handlers/ - Proposal approval/rejection endpoints and effect dispatch
+    - crates/ah-cli/src/ - `ah proposals list|show|approve|reject` CLI commands
+
+** M4: Built-In Finance & Billing Connectors (Stripe, QuickBooks, Xero, Mercury/Brex)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Package `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `mercury-brex-treasury`, and the `finance-suite` preset under `ah-lib/extensions/`.
+    - [ ] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`) normalizing balance sheets, general ledger entries, invoices, bank statements, and SaaS subscription metrics into `departments/finance/inbox/` and `departments/finance/ledgers/`.
+    - [ ] Wire HMAC webhook verification adapters (`Stripe-Signature`, Intuit HMAC, `x-xero-signature`) and scheduled statement polling triggers for `[triggers]`.
+
+*** Verification
+    - test_name: test_finance_connectors_ingest_ledgers_and_gate_refunds_and_journal_entries
+      file: crates/ah-extensions/src/builtin.rs
+      description: Verifies against a local mock SaaS server that stripe-finance, quickbooks-accounting, xero-accounting, and mercury-brex-treasury ingest statements into departments/finance/inbox/, enforce read-only floor on mercury-brex, and gate Stripe refunds and QBO journal entries on spend.approve
+      status: pending
+
+    - test_name: test_stripe_and_xero_webhook_adapters_verify_hmac_and_reject_tampered_payloads
+      file: crates/ah-extensions/src/builtin.rs
+      description: Verifies that valid Stripe-Signature and x-xero-signature webhook deliveries persist accepted trigger events while invalid or replayed signatures are rejected with 401
+      status: pending
+
+*** Implementation Details
+    Align all Finance connector skills with `ah-lib/skills/Accounting-Operations.md`
+    so every ingested transaction traces to a source artifact and every outward
+    filing or refund goes through `spend.approve`.
+
+*** Key Source Files
+    - ah-lib/extensions/stripe-finance/extension.toml - Stripe Finance connector manifest and skill
+    - ah-lib/extensions/quickbooks-accounting/extension.toml - QuickBooks Online connector manifest and skill
+    - ah-lib/extensions/xero-accounting/extension.toml - Xero Accounting connector manifest and skill
+    - ah-lib/extensions/mercury-brex-treasury/extension.toml - Mercury & Brex read-only treasury manifest
+    - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle
+    - ah-lib/skills/Accounting-Operations.md - Accounting operating loop skill
+
+** M5: Built-In Marketing & CRM Connectors (HubSpot, Salesforce, GA4/GSC, CMS/Social)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Package `hubspot-crm`, `salesforce-crm`, `google-analytics-search-console`, `cms-social-publisher`, and the `marketing-suite` preset under `ah-lib/extensions/`.
+    - [ ] Implement the Marketing & CRM MCP connector handlers supporting HubSpot/Salesforce pipeline queries, GA4/Search Console CTR and funnel anomaly detection into `specs/Marketing/`, and Ghost/WordPress/Webflow/X/LinkedIn/Bluesky staging drafts vs `publication.approve`-gated live publishing.
+    - [ ] Wire `X-HubSpot-Signature-v3` webhook verification, Salesforce CDC polling, and Search Console CTR regression triggers.
+
+*** Verification
+    - test_name: test_marketing_connectors_allow_staging_drafts_and_gate_live_publication
+      file: crates/ah-extensions/src/builtin.rs
+      description: Verifies that cms-social-publisher and hubspot-crm allow reading pipelines and creating local/staging previews while intercepting live publish and sequence-enrollment calls into publication.approve proposals
+      status: pending
+
+    - test_name: test_search_console_anomaly_poll_and_hubspot_webhook_trigger_workflows
+      file: crates/ah-extensions/src/builtin.rs
+      description: Verifies that X-HubSpot-Signature-v3 webhooks and GA4/GSC CTR anomaly polls emit typed trigger events for the marketing-ops-cycle workflow
+      status: pending
+
+*** Implementation Details
+    Integrate the Marketing connectors with `ah-lib/skills/Marketing-Operations.md`
+    and `ah-lib/workflows/marketing-ops-cycle.md` so every outward claim cites
+    the workspace's evidence-tagged knowledge base.
+
+*** Key Source Files
+    - ah-lib/extensions/hubspot-crm/extension.toml - HubSpot CRM connector manifest and skill
+    - ah-lib/extensions/salesforce-crm/extension.toml - Salesforce CRM connector manifest and skill
+    - ah-lib/extensions/google-analytics-search-console/extension.toml - GA4 & GSC telemetry connector
+    - ah-lib/extensions/cms-social-publisher/extension.toml - CMS & social publishing connector
+    - ah-lib/extensions/marketing-suite/extension.toml - Marketing department preset bundle
+    - ah-lib/skills/Marketing-Operations.md - Marketing operating loop skill
+
+** M6: Built-In Legal & Knowledge Connectors (Google Workspace, Notion, DocuSign/PandaDoc) and WebUI Connector Hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Package `google-workspace-docs`, `notion-knowledge`, `docusign-pandadoc-legal`, and the `legal-suite` preset under `ah-lib/extensions/`.
+    - [ ] Implement Legal & Knowledge MCP handlers for Google Docs/Drive/Sheets Markdown & comment ingestion, Notion database bi-directional mirroring, and DocuSign/PandaDoc MSA/DPA intake, playbook clause diffing, and `legal.approve`-gated redline/envelope proposals.
+    - [ ] Add the **Department Connectors** view and **Proposal Diff & Approval** cards to the WebUI (`webui/app/src/routes/(app)/marketplace.tsx` and `webui/app/src/components/portal/CredentialsManager.tsx`).
+
+*** Verification
+    - test_name: test_legal_connectors_ingest_msas_and_gate_docusign_envelopes_on_legal_approve
+      file: crates/ah-extensions/src/builtin.rs
+      description: Verifies that docusign-pandadoc-legal and google-workspace-docs ingest counterparty MSAs into departments/legal/msas/, generate clause redline diffs against playbook templates, and gate envelope sending on legal.approve
+      status: pending
+
+    - test_name: renders department connectors catalog and write-gated proposal approval cards
+      file: webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
+      description: Verifies that the WebUI Marketplace filters Finance, Marketing, and Legal connectors with vault health badges and renders Approve/Reject diff cards for held write-gated tool proposals
+      status: pending
+
+*** Implementation Details
+    Connect `docusign-pandadoc-legal` clause analysis to
+    `ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` and wire the WebUI
+    connector cards to the service-credential status API so operators can see
+    vault readiness and approve pending department proposals in one click.
+
+*** Key Source Files
+    - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
+    - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
+    - ah-lib/extensions/docusign-pandadoc-legal/extension.toml - DocuSign & PandaDoc legal connector
+    - ah-lib/extensions/legal-suite/extension.toml - Legal & Knowledge department preset bundle
+    - webui/app/src/routes/(app)/marketplace.tsx - WebUI Department Connectors catalog tab
+    - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard

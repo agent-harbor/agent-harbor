@@ -17,9 +17,14 @@
 //!
 //! ## Configuration
 //!
-//! OpenCode follows XDG Base Directory Specification:
+//! OpenCode follows the XDG Base Directory Specification on every platform,
+//! Windows and macOS included (`ah_core::agent_paths` has the source):
 //! - Data: `$XDG_DATA_HOME/opencode/` (defaults to `~/.local/share/opencode/`)
 //! - Config: `$XDG_CONFIG_HOME/opencode/` (defaults to `~/.config/opencode/`)
+//!
+//! Launches into an isolated home set `XDG_DATA_HOME` to `<home>/.local/share`
+//! explicitly, so the home-relative paths below are the ones that OpenCode
+//! uses there whatever the developer's own `XDG_DATA_HOME` is.
 //!
 //! Configuration precedence (later overrides earlier):
 //! 1. Remote well-known configs (lowest priority)
@@ -54,7 +59,7 @@ use tracing::{debug, info};
 pub fn credential_paths() -> Vec<PathBuf> {
     vec![
         // Authentication file containing API keys and OAuth tokens
-        PathBuf::from(".local/share/opencode/auth.json"),
+        ah_core::agent_paths::opencode_data_dir_relative().join("auth.json"),
     ]
 }
 
@@ -136,7 +141,7 @@ pub async fn prepare_session_opencode_home(
     session_home: &Path,
     copy_credentials: bool,
 ) -> AgentResult<()> {
-    let opencode_data_dir = session_home.join(".local/share/opencode");
+    let opencode_data_dir = session_home.join(ah_core::agent_paths::opencode_data_dir_relative());
 
     // Create the data directory if it doesn't exist
     if !opencode_data_dir.exists() {
@@ -349,11 +354,73 @@ export default plugin
         Ok(())
     }
 
+    /// Import the seeded session in `source` (a fork's `opencode.db`) with
+    /// `opencode import`, run as `agent_cmd` would run opencode — the same
+    /// binary, environment and working directory — so it lands in the store,
+    /// project and directory the agent resumes it from, through opencode's own
+    /// schema, migrations and locking. Returns the session's ID.
+    async fn import_resumed_session(
+        &self,
+        agent_cmd: &tokio::process::Command,
+        source: &Path,
+    ) -> AgentResult<String> {
+        const IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+        let failed = |message: String| {
+            AgentError::SessionImportFailed(format!(
+                "cannot resume the seeded session: opencode import {message}"
+            ))
+        };
+        let (session_id, document) = crate::resumed_session::opencode_import_document(source)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("ah-opencode-resume-")
+            .suffix(".json")
+            .tempfile()
+            .map_err(|error| failed(format!("could not stage its input: {error}")))?;
+        serde_json::to_writer(&mut file, &document)
+            .map_err(|error| failed(format!("could not stage its input: {error}")))?;
+
+        let mut import = crate::binary_resolver::agent_command(&self.binary_path);
+        let agent_std = agent_cmd.as_std();
+        for (key, value) in agent_std.get_envs() {
+            match value {
+                Some(value) => import.env(key, value),
+                None => import.env_remove(key),
+            };
+        }
+        if let Some(dir) = agent_std.get_current_dir() {
+            import.current_dir(dir);
+        }
+        import
+            .arg("import")
+            .arg(file.path())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(IMPORT_TIMEOUT, import.output())
+            .await
+            .map_err(|_| failed(format!("did not finish within {IMPORT_TIMEOUT:?}")))?
+            .map_err(|error| failed(format!("could not run: {error}")))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // `opencode import` reports a file it cannot read on stdout with a
+        // zero exit status, so success is its confirmation line.
+        if !output.status.success() || !stdout.contains(&format!("Imported session: {session_id}"))
+        {
+            return Err(failed(format!(
+                "failed ({}): {} {}",
+                output.status,
+                stdout.trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(session_id)
+    }
+
     /// Read auth.json from the specified home directory.
     ///
     /// OpenCode stores credentials at `~/.local/share/opencode/auth.json`.
     async fn read_auth_from_home(home_dir: &Path) -> AgentResult<String> {
-        let auth_path = home_dir.join(".local/share/opencode/auth.json");
+        let auth_path = home_dir
+            .join(ah_core::agent_paths::opencode_data_dir_relative())
+            .join("auth.json");
         tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
             AgentError::CredentialCopyFailed(format!(
                 "Failed to read OpenCode auth file {}: {}",
@@ -408,6 +475,7 @@ impl AgentExecutor for OpenCode {
 
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {
@@ -607,15 +675,34 @@ impl AgentExecutor for OpenCode {
             (_, model) => model.clone(),
         };
 
-        // Add model specification if provided
+        // Add model specification if provided — unless the operator's
+        // arguments after `--` already choose one. `ah agent start` clears
+        // `config.model` in that case, but the custom-endpoint branch above
+        // synthesizes `local/local-default` even without one, and a second
+        // `--model` would displace the operator's choice
+        // (`specs/Configuration.md` §"Quality-first model defaults").
         if let Some(model) = &effective_model {
-            cmd.arg("--model");
-            cmd.arg(model);
+            if !config.passthrough_selects_model(ah_domain_types::AgentSoftware::Opencode) {
+                cmd.arg("--model");
+                cmd.arg(model);
+            }
         }
 
         // Add additional environment variables
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
+        }
+
+        // A resumed launch continues the session its fork seeded: import it
+        // into the store of the home and project this launch runs opencode
+        // with, where `--session <id>` finds it (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let session_id = self.import_resumed_session(&cmd, source).await?;
+            info!(
+                session_id,
+                "Imported the resumed opencode session into its store"
+            );
         }
 
         // Configure stdio - inherit from parent for interactive mode (PTY),
@@ -631,6 +718,11 @@ impl AgentExecutor for OpenCode {
             cmd.stderr(Stdio::piped());
         }
 
+        // The operator's arguments after `--`, verbatim. They must precede the
+        // `-- <prompt>` of `opencode run` and the TUI's positional project
+        // directory below.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         // Add the prompt if provided. Non-interactive `opencode run` takes it
         // as the message after `--`; the top-level TUI uses `--prompt`.
         if let Some(prompt) = &config.prompt {
@@ -645,11 +737,28 @@ impl AgentExecutor for OpenCode {
             }
         }
 
-        if !non_interactive {
+        // The TUI's positional project directory. It is left out when the
+        // operator's arguments after `--` already hold a positional, such as a
+        // subcommand (`ah opencode -- run hi`, which the dotfiles `ai --ah-lite`
+        // wrapper passes for a one-shot prompt) or their own project path:
+        // appended after `run hi` it would become part of the message. The
+        // child's working directory and `$PWD` are the working copy either way
+        // (set above), which is where OpenCode starts without one.
+        let passthrough_has_positional =
+            config.passthrough_args.iter().any(|arg| !arg.starts_with('-'));
+        if !non_interactive && !passthrough_has_positional {
             cmd.arg(&config.working_dir);
         }
 
         debug!("OpenCode command prepared successfully");
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::OpenCode,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -758,9 +867,10 @@ impl AgentExecutor for OpenCode {
     }
 
     fn state_dir(&self, home: &Path) -> PathBuf {
-        // OpenCode data/state directory follows XDG specification
-        // This is where sessions and auth are stored
-        home.join(".local/share/opencode")
+        // OpenCode's data directory, where sessions and auth are stored. A
+        // launch into `home` pins `XDG_DATA_HOME` to `<home>/.local/share`, so
+        // this is the default, home-relative one (`ah_core::agent_paths`).
+        home.join(ah_core::agent_paths::opencode_data_dir_relative())
     }
 }
 
@@ -799,7 +909,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 
@@ -852,6 +965,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_prepare_launch_noninteractive_uses_run_subcommand() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -871,11 +985,53 @@ mod tests {
         assert!(!args.contains(&"--prompt".to_string()));
     }
 
+    /// HL9: an interactive launch whose arguments after `--` are a one-shot
+    /// subcommand (`ah opencode -- run hi`, the dotfiles `ai --ah-lite`
+    /// form) ends with those arguments: the TUI's positional project
+    /// directory is not appended, where it would join the `run` message.
+    /// Without passthrough positionals the TUI still gets it.
+    ///
+    /// Fails with the project directory appended unconditionally.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn one_shot_passthrough_subcommand_ends_the_interactive_argv() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        let interactive = |passthrough: &[&str]| {
+            let mut config = test_config(home.path(), work.path());
+            config.prompt = None;
+            config.interactive = true;
+            config.output_config.non_interactive = false;
+            config.passthrough_args = passthrough.iter().map(|arg| (*arg).to_string()).collect();
+            config
+        };
+
+        let args = command_args(&agent.prepare_launch(interactive(&["run", "hi"])).await.unwrap());
+        assert!(
+            args.ends_with(&["run".to_string(), "hi".to_string()]),
+            "the one-shot arguments end the argv: {args:?}"
+        );
+        let work_dir = work.path().to_string_lossy().into_owned();
+        assert!(!args.contains(&work_dir), "no project directory: {args:?}");
+
+        let args =
+            command_args(&agent.prepare_launch(interactive(&["--print-logs"])).await.unwrap());
+        assert_eq!(
+            args.last(),
+            Some(&work_dir),
+            "the TUI keeps its project directory: {args:?}"
+        );
+    }
+
     /// A custom `--llm-api` endpoint serving a bare model name (no `provider/`
     /// prefix) must be turned into a synthesized OpenAI-compatible `local`
     /// provider so OpenCode accepts the model instead of raising
     /// `ProviderModelNotFoundError`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_synthesizes_local_provider_for_bare_model() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -914,6 +1070,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_inherited_operator_key_in_inline_provider() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -957,6 +1114,7 @@ mod tests {
     /// 1.17.9 ignores OPENAI_BASE_URL, selects its built-in catalog default
     /// (`qwen3.7-plus`) and hits that provider's real endpoint (`Invalid API key`).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_synthesizes_local_provider_when_no_model() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -993,6 +1151,7 @@ mod tests {
     /// custom endpoint) must be passed through untouched — no synthesized
     /// provider block.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_prefixed_model_passes_through_unchanged() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1014,6 +1173,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_prepare_launch_interactive_uses_regular_tui_prompt() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

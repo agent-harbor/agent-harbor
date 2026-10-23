@@ -250,6 +250,7 @@ pub struct AgyConversationSpec {
     with_cli_symlink: bool,
     first_user_marker: String,
     stale_transcript_statuses: bool,
+    with_live_state: bool,
 }
 
 impl Default for AgyConversationSpec {
@@ -265,6 +266,7 @@ impl Default for AgyConversationSpec {
             with_cli_symlink: true,
             first_user_marker: format!("AGY-FIXTURE-FIRST-USER-{}", conversation_id.simple()),
             stale_transcript_statuses: false,
+            with_live_state: true,
         }
     }
 }
@@ -345,6 +347,15 @@ impl AgyConversationSpec {
         self
     }
 
+    /// Leave out every schedule and background command (steps 4-15 of the
+    /// default script), so the conversation has no live state at all. The
+    /// [`AgyConversation::live_state`] values then describe tasks that are
+    /// not in the transcript.
+    pub fn without_live_state(mut self) -> Self {
+        self.with_live_state = false;
+        self
+    }
+
     fn build(self, home: &AgyHome) -> Result<AgyConversation> {
         let id = self.conversation_id;
         let id_str = id.to_string();
@@ -387,6 +398,7 @@ impl AgyConversationSpec {
             &self.first_user_marker,
             workspaces.first().map(PathBuf::as_path),
             self.stale_transcript_statuses,
+            self.with_live_state,
         );
 
         let transcript_path = logs_dir.join("transcript.jsonl");
@@ -567,7 +579,12 @@ fn status_name(status: i64) -> &'static str {
 }
 
 impl FixtureScript {
-    fn new(first_user_marker: &str, workspace: Option<&Path>, stale_transcript: bool) -> Self {
+    fn new(
+        first_user_marker: &str,
+        workspace: Option<&Path>,
+        stale_transcript: bool,
+        with_live_state: bool,
+    ) -> Self {
         let ws = workspace
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "/nonexistent/agy-fixture-workspace".to_string());
@@ -714,183 +731,186 @@ impl FixtureScript {
             done,
             json!({ "content": long_body }),
         );
-        // 4-5: recurring cron, still running.
-        push(
-            "MODEL",
-            "PLANNER_RESPONSE",
-            step_type::PLANNER_RESPONSE,
-            done,
-            done,
-            planner(
-                "Setting up the progress cron.",
-                "schedule",
-                &[
-                    (
-                        "CronExpression",
-                        json!(ls.running_cron.cron_expression.clone().unwrap()),
-                    ),
-                    ("Prompt", json!(ls.running_cron.prompt_or_command)),
-                    ("IsDaemon", json!(false)),
-                ],
-            ),
-        );
-        push(
-            "MODEL",
-            "GENERIC",
-            step_type::GENERIC,
-            running,
-            running,
-            announce(&ls.running_cron.task_id),
-        );
-        // 6-9: recurring cron, later killed. Its announcing step keeps saying
-        // RUNNING in both stores; only the later kill ends it.
-        push(
-            "MODEL",
-            "PLANNER_RESPONSE",
-            step_type::PLANNER_RESPONSE,
-            done,
-            done,
-            planner(
-                "Setting up the dashboard poll.",
-                "schedule",
-                &[
-                    (
-                        "CronExpression",
-                        json!(ls.killed_cron.cron_expression.clone().unwrap()),
-                    ),
-                    ("Prompt", json!(ls.killed_cron.prompt_or_command)),
-                ],
-            ),
-        );
-        push(
-            "MODEL",
-            "GENERIC",
-            step_type::GENERIC,
-            running,
-            running,
-            announce(&ls.killed_cron.task_id),
-        );
-        push(
-            "MODEL",
-            "PLANNER_RESPONSE",
-            step_type::PLANNER_RESPONSE,
-            done,
-            done,
-            planner(
-                "The dashboard is retired; stopping its poll.",
-                "manage_task",
-                &[
-                    ("Action", json!("kill")),
-                    ("TaskId", json!(ls.killed_cron.task_id)),
-                ],
-            ),
-        );
-        push(
-            "MODEL",
-            "GENERIC",
-            step_type::GENERIC,
-            done,
-            done,
-            json!({
-                "content": format!("Killed task {}", ls.killed_cron.task_id)
-            }),
-        );
-        // 10-11: one-shot that already fired.
-        push(
-            "MODEL",
-            "PLANNER_RESPONSE",
-            step_type::PLANNER_RESPONSE,
-            done,
-            done,
-            planner(
-                "A short reminder.",
-                "schedule",
-                &[
-                    (
-                        "DurationSeconds",
-                        json!(ls.finished_one_shot.duration_seconds.unwrap().to_string()),
-                    ),
-                    ("Prompt", json!(ls.finished_one_shot.prompt_or_command)),
-                    (
-                        "TimerCondition",
-                        json!(ls.finished_one_shot.timer_condition.clone().unwrap()),
-                    ),
-                ],
-            ),
-        );
-        let finished_transcript_status = if stale_transcript { running } else { done };
-        push(
-            "MODEL",
-            "GENERIC",
-            step_type::GENERIC,
-            done,
-            finished_transcript_status,
-            announce(&ls.finished_one_shot.task_id),
-        );
-        // 12-13: background command, still running (no `Completed At`).
-        push(
-            "MODEL",
-            "PLANNER_RESPONSE",
-            step_type::PLANNER_RESPONSE,
-            done,
-            done,
-            planner(
-                "Starting the release build in the background.",
-                "run_command",
-                &[
-                    (
-                        "CommandLine",
-                        json!(ls.background_command.prompt_or_command),
-                    ),
-                    ("Cwd", json!(ws)),
-                    ("WaitMsBeforeAsync", json!("500")),
-                ],
-            ),
-        );
-        push(
-            "MODEL",
-            "RUN_COMMAND",
-            step_type::RUN_COMMAND,
-            running,
-            running,
-            json!({
-                "content": format!(
-                    "Created At: 2026-10-16T12:00:12+03:00\nCompleted At: unspecified\n\n\tThe command is running in the background with task id: {}",
-                    ls.background_command.task_id
-                )
-            }),
-        );
-        // 14-15: one-shot TimerCondition wait on the background command.
-        push(
-            "MODEL",
-            "PLANNER_RESPONSE",
-            step_type::PLANNER_RESPONSE,
-            done,
-            done,
-            planner(
-                "I will check on the build when it finishes.",
-                "schedule",
-                &[
-                    (
-                        "DurationSeconds",
-                        json!(ls.running_one_shot.duration_seconds.unwrap().to_string()),
-                    ),
-                    ("Prompt", json!(ls.running_one_shot.prompt_or_command)),
-                    (
-                        "TimerCondition",
-                        json!(ls.running_one_shot.timer_condition.clone().unwrap()),
-                    ),
-                ],
-            ),
-        );
-        push(
-            "MODEL",
-            "GENERIC",
-            step_type::GENERIC,
-            running,
-            running,
-            announce(&ls.running_one_shot.task_id),
-        );
+        // 4-15: the five liveness states (left out by `without_live_state`).
+        if with_live_state {
+            // 4-5: recurring cron, still running.
+            push(
+                "MODEL",
+                "PLANNER_RESPONSE",
+                step_type::PLANNER_RESPONSE,
+                done,
+                done,
+                planner(
+                    "Setting up the progress cron.",
+                    "schedule",
+                    &[
+                        (
+                            "CronExpression",
+                            json!(ls.running_cron.cron_expression.clone().unwrap()),
+                        ),
+                        ("Prompt", json!(ls.running_cron.prompt_or_command)),
+                        ("IsDaemon", json!(false)),
+                    ],
+                ),
+            );
+            push(
+                "MODEL",
+                "GENERIC",
+                step_type::GENERIC,
+                running,
+                running,
+                announce(&ls.running_cron.task_id),
+            );
+            // 6-9: recurring cron, later killed. Its announcing step keeps saying
+            // RUNNING in both stores; only the later kill ends it.
+            push(
+                "MODEL",
+                "PLANNER_RESPONSE",
+                step_type::PLANNER_RESPONSE,
+                done,
+                done,
+                planner(
+                    "Setting up the dashboard poll.",
+                    "schedule",
+                    &[
+                        (
+                            "CronExpression",
+                            json!(ls.killed_cron.cron_expression.clone().unwrap()),
+                        ),
+                        ("Prompt", json!(ls.killed_cron.prompt_or_command)),
+                    ],
+                ),
+            );
+            push(
+                "MODEL",
+                "GENERIC",
+                step_type::GENERIC,
+                running,
+                running,
+                announce(&ls.killed_cron.task_id),
+            );
+            push(
+                "MODEL",
+                "PLANNER_RESPONSE",
+                step_type::PLANNER_RESPONSE,
+                done,
+                done,
+                planner(
+                    "The dashboard is retired; stopping its poll.",
+                    "manage_task",
+                    &[
+                        ("Action", json!("kill")),
+                        ("TaskId", json!(ls.killed_cron.task_id)),
+                    ],
+                ),
+            );
+            push(
+                "MODEL",
+                "GENERIC",
+                step_type::GENERIC,
+                done,
+                done,
+                json!({
+                    "content": format!("Killed task {}", ls.killed_cron.task_id)
+                }),
+            );
+            // 10-11: one-shot that already fired.
+            push(
+                "MODEL",
+                "PLANNER_RESPONSE",
+                step_type::PLANNER_RESPONSE,
+                done,
+                done,
+                planner(
+                    "A short reminder.",
+                    "schedule",
+                    &[
+                        (
+                            "DurationSeconds",
+                            json!(ls.finished_one_shot.duration_seconds.unwrap().to_string()),
+                        ),
+                        ("Prompt", json!(ls.finished_one_shot.prompt_or_command)),
+                        (
+                            "TimerCondition",
+                            json!(ls.finished_one_shot.timer_condition.clone().unwrap()),
+                        ),
+                    ],
+                ),
+            );
+            let finished_transcript_status = if stale_transcript { running } else { done };
+            push(
+                "MODEL",
+                "GENERIC",
+                step_type::GENERIC,
+                done,
+                finished_transcript_status,
+                announce(&ls.finished_one_shot.task_id),
+            );
+            // 12-13: background command, still running (no `Completed At`).
+            push(
+                "MODEL",
+                "PLANNER_RESPONSE",
+                step_type::PLANNER_RESPONSE,
+                done,
+                done,
+                planner(
+                    "Starting the release build in the background.",
+                    "run_command",
+                    &[
+                        (
+                            "CommandLine",
+                            json!(ls.background_command.prompt_or_command),
+                        ),
+                        ("Cwd", json!(ws)),
+                        ("WaitMsBeforeAsync", json!("500")),
+                    ],
+                ),
+            );
+            push(
+                "MODEL",
+                "RUN_COMMAND",
+                step_type::RUN_COMMAND,
+                running,
+                running,
+                json!({
+                    "content": format!(
+                        "Created At: 2026-10-16T12:00:12+03:00\nCompleted At: unspecified\n\n\tThe command is running in the background with task id: {}",
+                        ls.background_command.task_id
+                    )
+                }),
+            );
+            // 14-15: one-shot TimerCondition wait on the background command.
+            push(
+                "MODEL",
+                "PLANNER_RESPONSE",
+                step_type::PLANNER_RESPONSE,
+                done,
+                done,
+                planner(
+                    "I will check on the build when it finishes.",
+                    "schedule",
+                    &[
+                        (
+                            "DurationSeconds",
+                            json!(ls.running_one_shot.duration_seconds.unwrap().to_string()),
+                        ),
+                        ("Prompt", json!(ls.running_one_shot.prompt_or_command)),
+                        (
+                            "TimerCondition",
+                            json!(ls.running_one_shot.timer_condition.clone().unwrap()),
+                        ),
+                    ],
+                ),
+            );
+            push(
+                "MODEL",
+                "GENERIC",
+                step_type::GENERIC,
+                running,
+                running,
+                announce(&ls.running_one_shot.task_id),
+            );
+        }
         // 16: closing assistant prose.
         push(
             "MODEL",

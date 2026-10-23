@@ -476,12 +476,16 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
     let ca_pem = setup.ca_pem();
     log.check(ALPHA_KEY != BETA_KEY, "the two fake keys differ");
 
+    // Each capture session belongs to its own AH session: a capture session
+    // of the same AH session would keep that session's account (Q34).
+    let next_session = AtomicUsize::new(0);
     let session = |account: Option<&str>| {
+        let ah_session_id = format!("s-{}", next_session.fetch_add(1, Ordering::SeqCst));
         let body = match account {
-            Some(account) => {
-                serde_json::json!({"ah_session_id": "s", "agent": "claude", "account": account})
-            }
-            None => serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
+            Some(account) => serde_json::json!({
+                "ah_session_id": ah_session_id, "agent": "claude", "account": account
+            }),
+            None => serde_json::json!({"ah_session_id": ah_session_id, "agent": "claude"}),
         };
         let addr = proxy.addr();
         let ca_pem = ca_pem.clone();
@@ -548,14 +552,15 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
         "the alpha session still injects alpha's key",
     );
 
-    // Phase 3: no account named -> the host's default, re-read when it
-    // changes.
+    // Phase 3: no account named -> the proxy host selects; its configured
+    // default is the preferred account while it has room (decision Q33,
+    // `remote_account_selection.rs` covers the cap), re-read when it changes.
     let default = session(None).await;
     base_url_key(default.clone()).await;
     let seen = provider.next_request(&mut log).await;
     log.check(
         seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
-        "an unnamed account is the host's default",
+        "an unnamed session prefers the host's default",
     );
     setup.set_default_account("claude", "beta");
     let switched = session(None).await;
@@ -569,7 +574,7 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
     log.check(accepted == 5, "five requests reached the provider");
 
     // Negative control: a device with no permitted account is refused before
-    // any upstream connection — no account and no host default, or a named
+    // any upstream connection — an agent without any account, or a named
     // account the host does not have.
     for (body, code) in [
         (
@@ -1001,7 +1006,7 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for file in ["session.json", "requests.jsonl"] {
+            for file in ["session.json", "requests.jsonl", "events.jsonl"] {
                 let mode =
                     std::fs::metadata(root.join(id).join(file)).expect("stat").permissions().mode();
                 log.check(mode & 0o077 == 0, format!("{file} is private"));
@@ -1011,7 +1016,8 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
 
     // Negative control: no credential or token is in any log.
     let tree = read_tree(&root);
-    log.check(tree.len() == 4, "two sessions, two files each");
+    // session.json, requests.jsonl and events.jsonl (the account events).
+    log.check(tree.len() == 6, "two sessions, three files each");
     for (path, text) in &tree {
         assert_absent(
             &mut log,
@@ -1027,11 +1033,13 @@ const OPENAI_HOST: &str = "api.openai.com";
 const CLOUD_CODE_HOST: &str = "cloudcode-pa.googleapis.com";
 
 /// An intercepted host no stored credential belongs to — OpenCode's gateway
-/// (the registry holds no OpenCode accounts) and Gemini's Cloud Code host —
-/// is refused with `remote_proxy_no_injection_rule` before any upstream
-/// connection, whichever session asks, instead of forwarding the agent's own
-/// credential; and a credential is never presented to another provider's
-/// host (`remote_proxy_host_not_served_by_account`).
+/// (the registry holds no OpenCode accounts) — is refused with
+/// `remote_proxy_no_injection_rule` before any upstream connection,
+/// whichever session asks, instead of forwarding the agent's own credential;
+/// and a credential is never presented to another provider's host
+/// (`remote_proxy_host_not_served_by_account`). The Cloud Code host has a
+/// rule for agy's Google login only (decision Q32), so a Gemini API key is
+/// not presented there either.
 #[tokio::test]
 async fn remote_injection_refuses_hosts_without_injection_rule() {
     let mut log = TestLog::new("remote_injection_refuses_hosts_without_injection_rule");
@@ -1097,7 +1105,7 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
             &gemini,
             "gemini",
             CLOUD_CODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &claude,
@@ -1180,63 +1188,13 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
     );
 }
 
-/// An HTTP/2 connection inside an authenticated tunnel to `host`.
-async fn h2_tunnel(
-    proxy: &ProxyProcess,
-    ca_pem: &str,
-    host: &str,
-    auth: &str,
-) -> h2::client::SendRequest<bytes::Bytes> {
-    let (status, head, tunnel) =
-        connect_tunnel(proxy.addr(), ca_pem, &format!("{host}:443"), Some(auth)).await;
-    assert_eq!(status, 200, "CONNECT {host}: {head:?}");
-    let tls = TlsConnector::from(client_config_with_alpn(ca_pem, b"h2"))
-        .connect(
-            ServerName::try_from(host.to_string()).expect("server name"),
-            tunnel.expect("tunnel"),
-        )
-        .await
-        .expect("h2 TLS inside the tunnel");
-    let (client, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    client
-}
-
-/// One POST stream on an open HTTP/2 connection; status and body.
+/// One POST stream on an open HTTP/2 connection presenting the placeholder
+/// key; status and body (`support::h2_post`).
 async fn h2_stream(
     client: &mut h2::client::SendRequest<bytes::Bytes>,
     host: &str,
 ) -> (u16, String) {
-    let request = http::Request::builder()
-        .method("POST")
-        .uri(format!("https://{host}/v1/messages"))
-        .header("content-type", "application/json")
-        .header("x-api-key", PLACEHOLDER)
-        .body(())
-        .expect("h2 request");
-    let ready = timeout(STEP_TIMEOUT, client.clone().ready())
-        .await
-        .expect("h2 ready timed out")
-        .expect("h2 ready");
-    *client = ready;
-    let (response, mut send) = client.send_request(request, false).expect("send h2 request");
-    send.send_data(bytes::Bytes::from_static(REQUEST_BODY.as_bytes()), true)
-        .expect("send h2 body");
-    let response = timeout(STEP_TIMEOUT, response)
-        .await
-        .expect("h2 response timed out")
-        .expect("h2 response");
-    let status = response.status().as_u16();
-    let mut body = response.into_body();
-    let mut text = Vec::new();
-    while let Some(chunk) = timeout(STEP_TIMEOUT, body.data()).await.expect("h2 body timed out") {
-        let chunk = chunk.expect("h2 body chunk");
-        let _ = body.flow_control().release_capacity(chunk.len());
-        text.extend_from_slice(&chunk);
-    }
-    (status, String::from_utf8_lossy(&text).into_owned())
+    h2_post(client, host, PLACEHOLDER, REQUEST_BODY).await
 }
 
 /// The capture-session table is bounded: a device holds at most

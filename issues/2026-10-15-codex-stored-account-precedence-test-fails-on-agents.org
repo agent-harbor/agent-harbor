@@ -5,7 +5,7 @@
   :status: open
   :recorded: 2026-10-15
   :observed_in: agent-harbor origin/agents ac0872c9d (and every branch on it); reported failing at earlier bases too
-  :area: crates/ah-cli/src/agent/start.rs tests (~line 20436)
+  :area: crates/ah-cli/src/agent/start_tests.rs (=test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence=); crates/ah-cli/src/agent/start.rs (=build_agent_config=); crates/ah-agents/src/native_model_policy.rs (=native_policy_model=)
   :END:
 
 * Observed
@@ -21,3 +21,67 @@
   Determine whether credential propagation really chooses a model (a product defect against the
   model-precedence rules of specs/Configuration.md) or the test reads ambient configuration
   (isolate it), and fix accordingly.
+
+* Update 2026-10-20: still failing; cause found by code reading
+
+  Still failing at =f6ee493a67= and on the =fleet-creds-agy= branch built on it (agent-harbor),
+  with the same panic. The test moved with the test split; it is now in
+  =crates/ah-cli/src/agent/start_tests.rs=.
+
+  The failure is deterministic, not host-dependent. The test calls
+  =AgentStartArgs::build_agent_config= for Codex with no model flag, an isolated managed
+  home that has no =.codex/config.toml=, =CODEX_HOME= removed and =copy_credentials= false.
+  =build_agent_config= then falls back to
+  =ah_agents::native_policy_model(agent_software, &config)=, which returns
+  =ah_domain_types::model_defaults::agent_model(Codex)= (the OpenAI quality-first default)
+  whenever neither AH nor native configuration picks a model, and sets it with
+  =config.model(model)=. So =config.model= is =Some(..)= and
+  =assert!(config.model.is_none(), "credential propagation must not choose a model")= fails.
+  The only host input that would make it pass is a non-empty =CODEX_MODEL= in the test's
+  environment, which =native_policy_model= treats as a native choice.
+
+  The test was written (=f15afdec1a=, 2026-09-22) before the quality-first policy was wired
+  into =build_agent_config= (=2013cea4d5= and =4be77410ce=, 2026-10-12/14), so its assertion
+  predates the behaviour it now contradicts. That behaviour is what
+  [[file:../specs/Configuration.md][Configuration.md]] §"Quality-first model defaults"
+  requires: "When both AH and native agent configuration omit a model/provider choice, Agent
+  Harbor selects the quality-first model". This points to a stale test rather than a product
+  defect.
+
+  Suggested direction: keep the intent of the assertion (that projecting a stored account does
+  not change the model choice) by comparing against the model the same launch gets without an
+  account, or against =model_defaults::agent_model(AgentSoftware::Codex)=, instead of asserting
+  =None=. Whether a custom endpoint (=--llm-api=, the =custom_endpoint= case) should suppress
+  the policy default is a separate question the spec does not decide.
+
+* Resolved 2026-10-20
+
+  Fixed in the direction this issue suggested, and the diagnosis above held exactly: the
+  assertion predated the behaviour, so it asserted the absence of something
+  [[file:../specs/Configuration.md][Configuration.md]] §"Quality-first model defaults"
+  requires.
+
+  Two changes:
+
+  - =assert!(config.model.is_none())= becomes a comparison against
+    =model_defaults::agent_model(AgentSoftware::Codex)=. That keeps the property the
+    assertion was for -- a model arriving *from the stored account* would not be that value
+    -- without pinning a literal, since =default_model_ids_have_one_source_of_truth= is what
+    keeps the constant central.
+  - =EnvVarGuard::remove("CODEX_MODEL")= in the test's isolation setup.
+    =native_policy_model= reads =CODEX_MODEL= from the process environment as a NATIVE model
+    choice, so without clearing it the new assertion would depend on the developer's shell.
+    That is also why the original failure was first read as host-dependent when it was
+    deterministic.
+
+  One thing deliberately NOT decided: this issue notes that whether a custom endpoint
+  (=--llm-api=) should suppress the policy default is a question the spec does not answer.
+  The loop varies =custom_endpoint= over both values, so a single assertion had to be correct
+  for both. Reading =build_agent_config=, the fallback is
+  =explicit_model.or_else(native_policy_model(..))= gated only on
+  =passthrough_selects_model=; =custom_endpoint= is not an input to it. So one assertion is
+  right for both, and the open question stays open rather than being settled by a test.
+
+  Verified: =just test-rust-package-focused ah-cli --lib -E
+  "test(test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence)"= ->
+  1 test run: 1 passed.

@@ -294,6 +294,21 @@ pub struct CommonAgentFlags {
     #[arg(long = "executor", value_name = "ID")]
     pub executor: Option<String>,
 
+    /// Run this session on an executor that advertises this feature, e.g.
+    /// `os.linux` or `gpu.cuda@>=12`. Repeatable; every one must be met.
+    ///
+    /// The name is an executor-feature catalog name
+    /// (`specs/Executor-Enrollment.md` §6.8), optionally followed by `@` and a
+    /// semver requirement on the advertised feature version. Sent as the
+    /// task's `requires`, which the server matches against the features its
+    /// connected executors advertised at enrollment: the session lands on a
+    /// matching executor, or the launch is refused naming what is unmet and
+    /// which executors are connected (`specs/Self-Hosted-Fleet.md` §3.4).
+    /// Needs a server (`--api-base-url`); combined with `--executor`, the
+    /// named executor must meet them.
+    #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
+    pub requires: Vec<String>,
+
     /// Select this role's system prompt from the registry
     /// (`ah-lib/roles/<role>/`, overridable under `[prompts.roles.<role>]`).
     ///
@@ -311,6 +326,15 @@ pub struct CommonAgentFlags {
     /// the agent exits. Internal coordinator surface used by `ah review`.
     #[arg(long = "collect-output-file", value_name = "REL_PATH", hide = true)]
     pub collect_output_files: Vec<PathBuf>,
+
+    /// The seeded native session a resumed launch continues: the session file
+    /// the session forker wrote into the fork's workspace. The launcher
+    /// carries it into the home and working directory it runs the agent with
+    /// before the agent starts, where the agent's resume arguments (after
+    /// `--`) find it. Internal surface of the REST server's resumed launches
+    /// (a dormant session's relaunch, a session branch's child).
+    #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
+    pub resume_session_file: Option<PathBuf>,
 
     /// Enable web search capabilities
     #[arg(long)]
@@ -368,14 +392,14 @@ pub struct CommonAgentFlags {
 
     /// Working copy mode for filesystem isolation.
     ///
-    /// Defaults to `auto`, which per
-    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration"
-    /// means "guarantee source isolation via CoW overlay when available, fall
-    /// back to a worktree with a diagnostic otherwise" (i.e. never `in-place`).
-    /// Accepted values: `auto|cow-overlay|worktree|in-place`. The legacy alias
+    /// Defaults to `in-place` for direct agent launchers (`ah <agent>`, `ah code`,
+    /// `ah session new`) so prepending `ah` to an existing command runs directly in
+    /// the current working copy with minimal impact. Pass `--working-copy auto`
+    /// (or `cow-overlay` / `worktree`) to provision an isolated working copy.
+    /// Accepted values: `in-place|auto|cow-overlay|worktree`. The legacy alias
     /// `isolated` is still accepted for backward compatibility and decodes to
     /// `auto`.
-    #[arg(long, value_enum, default_value = "auto")]
+    #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
     /// Filesystem snapshot provider.
@@ -413,7 +437,8 @@ pub struct CommonAgentFlags {
 
     /// Categories Agent Harbor may answer automatically (via the Manager)
     /// instead of asking a human. Comma-separated set of
-    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`),
+    /// plus `safety-prompts`, which `all` does not cover and so must be named.
     /// Precedence-participating (`Option<Vec<_>>`, no clap default); the default
     /// is engine-derived and applied after config merge. For the direct agent
     /// launchers the engine stays `native`, so the default is `none`.
@@ -438,7 +463,7 @@ pub struct CommonAgentFlags {
     /// layers merge by the EX12 enablement resolver
     /// ([`crate::extras_resolve::resolve_enablement`], LIVE at launch via
     /// [`crate::agent::extras_launch::resolve_launch_enablement`]): the effective
-    /// session-affecting set = merged `extras.<name>.enabled` union + `--with` /
+    /// session-affecting set = merged `extensions.<name>.enabled` union + `--with` /
     /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
     /// `specs/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]
@@ -527,6 +552,57 @@ pub struct CommonAgentFlags {
     /// MCP convenience flags (--puppeteer, --github, --context7, etc.)
     #[command(flatten)]
     pub mcp: McpConvenienceFlags,
+
+    // Native agent sandbox/permission-bypass flags accepted directly on
+    // `ah <agent>` so prepending `ah` to an existing command (e.g.
+    // `ah claude --dangerously-skip-permissions ...`) works without `--` and
+    // automatically disables Agent Harbor's sandbox (`--no-sandbox`).
+    #[command(flatten)]
+    pub native_bypass: NativeSandboxBypassFlags,
+}
+
+// Note: Intentionally uses `//` rather than `///` on the struct so Clap does
+// not inherit this docstring as `long_about` on commands that flatten
+// `CommonAgentFlags`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct NativeSandboxBypassFlags {
+    #[arg(long = "dangerously-skip-permissions", hide = true)]
+    pub dangerously_skip_permissions: bool,
+
+    #[arg(long = "dangerously-bypass-approvals-and-sandbox", hide = true)]
+    pub dangerously_bypass_approvals_and_sandbox: bool,
+
+    #[arg(long = "dangerously-allow-all", hide = true)]
+    pub dangerously_allow_all: bool,
+
+    #[arg(long = "allow-all-tools", hide = true)]
+    pub allow_all_tools: bool,
+
+    #[arg(long = "allow-all-paths", hide = true)]
+    pub allow_all_paths: bool,
+
+    #[arg(long = "allow-all", hide = true)]
+    pub allow_all: bool,
+
+    #[arg(long = "always-approve", hide = true)]
+    pub always_approve: bool,
+
+    #[arg(long = "yolo", hide = true)]
+    pub yolo: bool,
+}
+
+impl NativeSandboxBypassFlags {
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.dangerously_skip_permissions
+            || self.dangerously_bypass_approvals_and_sandbox
+            || self.dangerously_allow_all
+            || self.allow_all_tools
+            || self.allow_all_paths
+            || self.allow_all
+            || self.always_approve
+            || self.yolo
+    }
 }
 
 /// Whether this process has a terminal the session viewer could draw on.
@@ -674,6 +750,29 @@ impl CommonAgentFlags {
         );
     }
 
+    /// How a launch with these flags would reach its agent, for
+    /// [`passthrough_args_refusal`]. Read after any empty-start ACP selection,
+    /// since that changes the answer.
+    #[must_use]
+    pub fn passthrough_route(&self) -> PassthroughRoute {
+        PassthroughRoute {
+            acp: self.acp,
+            cloud: self.cloud,
+            remote: rest_base_url_is_configured(),
+        }
+    }
+
+    /// Whether the caller disabled the third-party agent's native sandbox /
+    /// permission prompts on the `ah <agent>` command line (either as a
+    /// top-level flag like `ah claude --dangerously-skip-permissions` or after
+    /// `--` in `extra_args`). When true, Agent Harbor disables its own sandbox
+    /// (`--no-sandbox`) for this invocation as well.
+    #[must_use]
+    pub fn disables_native_sandbox(&self, agent: AgentSoftware, extra_args: &[String]) -> bool {
+        self.native_bypass.any()
+            || ah_agents::passthrough_args::disables_native_sandbox(agent, extra_args)
+    }
+
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
         // 1. Resolve --cloud first: map to cloud variant of the agent
         let agent_after_cloud = if self.cloud {
@@ -711,8 +810,21 @@ impl CommonAgentFlags {
         // Collect MCP servers from convenience flags
         let mcp_servers = self.mcp.to_mcp_servers();
 
-        // Sandbox is ON by default for launcher commands
-        let sandbox_enabled = !self.no_sandbox;
+        // Sandbox is ON by default for launcher commands, unless --no-sandbox
+        // or a native sandbox-bypass flag (e.g. --dangerously-skip-permissions)
+        // was passed on the command line.
+        let sandbox_enabled = !self.no_sandbox && !self.native_bypass.any();
+
+        // Direct launchers default to in-place working copy for minimal impact,
+        // except when restoring from a snapshot / starting point (which requires
+        // an isolated workspace to materialize into).
+        let working_copy = if self.working_copy == ah_fs_snapshots::WorkingCopyMode::InPlace
+            && (self.from_snapshot.is_some() || self.starting_point.is_some())
+        {
+            ah_fs_snapshots::WorkingCopyMode::Isolated
+        } else {
+            self.working_copy
+        };
 
         Ok(AgentStartArgs {
             agent: effective_agent,
@@ -722,6 +834,10 @@ impl CommonAgentFlags {
             non_interactive: self.non_interactive,
             branch: self.branch,
             executor: self.executor,
+            requires: self.requires,
+            server: None,
+            attach: false,
+            attach_split: None,
             role: self.role,
             agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,
@@ -729,11 +845,12 @@ impl CommonAgentFlags {
             llm_api_key: self.llm_api_key,
             llm_api_proxy_url: self.llm_api_proxy_url,
             wait_out_session_limit_up_to: self.wait_out_session_limit_up_to,
-            working_copy: self.working_copy,
+            working_copy,
             fs_snapshots: self.fs_snapshots,
             home_isolation: self.home_isolation,
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
+            resume_session_file: self.resume_session_file,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,
@@ -788,6 +905,9 @@ impl CommonAgentFlags {
             proxy_note: None,
             adopted_session_row: None,
             launch_stop_signals: None,
+            remote_llm_proxy: None,
+            // The launcher sets these from its own arguments after `--`.
+            passthrough_args: Vec::new(),
             no_record: self.no_record,
             no_monitoring: self.no_monitoring,
             no_viewer: self.no_viewer,
@@ -1090,6 +1210,56 @@ pub fn empty_start_refusal(start: EmptyStart) -> Option<String> {
         );
     }
     None
+}
+
+/// How a launch that was given arguments after `--` would reach its agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PassthroughRoute {
+    /// The launch runs the agent's ACP flavour — asked for with `--acp`, or
+    /// selected because this is an empty start.
+    pub acp: bool,
+    /// `--cloud`: the vendor's hosted agent, driven through browser automation.
+    pub cloud: bool,
+    /// A REST base URL is in effect, so the launch creates a task on a server.
+    pub remote: bool,
+}
+
+/// Why a launch cannot forward its arguments after `--` to the agent CLI, or
+/// `None` if it can (or was given none).
+///
+/// `specs/CLI/direct-launchers.md` promises those arguments reach "the
+/// underlying agent CLI" verbatim. Three routes have no such argv: an ACP
+/// launch runs a bridge that Agent Harbor drives over the protocol, `--cloud`
+/// drives a hosted product through a browser, and a Direct API launch hands a
+/// task request to a server whose contract has no field for them. Each is
+/// refused rather than run without the arguments, because silently dropping
+/// them is the defect this rule exists to end: the operator would get a
+/// session that ignored flags they explicitly gave.
+#[must_use]
+pub fn passthrough_args_refusal(passthrough: &[String], route: PassthroughRoute) -> Option<String> {
+    if passthrough.is_empty() {
+        return None;
+    }
+    let reason = if route.cloud {
+        "--cloud runs the vendor's hosted agent through browser automation, where there is no \
+         agent command line to receive them"
+    } else if route.remote {
+        "a REST base URL makes this a remote task creation, and the task request has no field \
+         that carries agent arguments"
+    } else if route.acp {
+        "this launch runs the agent's ACP flavour (requested with --acp, or selected because \
+         --non-interactive was given no prompt), which Agent Harbor drives over the protocol \
+         rather than through the agent's command line"
+    } else {
+        return None;
+    };
+    // The arguments themselves are not echoed: an operator may pass a
+    // credential after `--`, and this message reaches terminals and logs.
+    Some(format!(
+        "the {} argument(s) after `--` are passed to the agent's command line, but {reason}. \
+         Drop them, or launch the agent's native CLI.",
+        passthrough.len()
+    ))
 }
 
 /// Why an **empty start**'s `auto` is the agent shell even though a prompted
@@ -1410,6 +1580,60 @@ fn follow_up_commands(session_id: &str) -> [(&'static str, String); 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // Arguments after `--` (Host-Home Launch Composition HL2)
+    // -----------------------------------------------------------------------
+
+    /// Arguments after `--` are refused, by name of the route, exactly where
+    /// the launch has no agent command line to put them on, and the refusal
+    /// never echoes them (they may hold a credential).
+    #[test]
+    fn passthrough_args_are_refused_only_without_an_agent_command_line() {
+        let args = vec!["--api-key".to_string(), "test-secret-value".to_string()];
+        let local = PassthroughRoute::default();
+
+        assert_eq!(passthrough_args_refusal(&args, local), None);
+        assert_eq!(
+            passthrough_args_refusal(
+                &[],
+                PassthroughRoute {
+                    acp: true,
+                    cloud: true,
+                    remote: true
+                }
+            ),
+            None,
+            "a launch given no arguments after `--` has nothing to refuse"
+        );
+
+        for (route, names) in [
+            (PassthroughRoute { acp: true, ..local }, "ACP"),
+            (
+                PassthroughRoute {
+                    cloud: true,
+                    ..local
+                },
+                "--cloud",
+            ),
+            (
+                PassthroughRoute {
+                    remote: true,
+                    ..local
+                },
+                "REST base URL",
+            ),
+        ] {
+            let refusal = passthrough_args_refusal(&args, route)
+                .unwrap_or_else(|| panic!("{route:?} must be refused"));
+            assert!(refusal.contains(names), "{route:?}: {refusal}");
+            assert!(refusal.contains("2 argument(s)"), "{route:?}: {refusal}");
+            assert!(
+                !refusal.contains("test-secret-value"),
+                "the refusal must not echo the arguments: {refusal}"
+            );
+        }
+    }
 
     // -----------------------------------------------------------------------
     // The one detach decision (`specs/Auto-Daemonization.md` item 3)
@@ -2035,6 +2259,7 @@ mod tests {
             model: None,
             grok_model: None,
             executor: None,
+            requires: Vec::new(),
             cloud: false,
             acp: false,
             no_sandbox: false,
@@ -2053,6 +2278,7 @@ mod tests {
             role: None,
             cwd: None,
             collect_output_files: Vec::new(),
+            resume_session_file: None,
             web: false,
             desktop: None,
             browser: None,
@@ -2065,7 +2291,7 @@ mod tests {
             vm_name: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
-            working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
             fs_snapshots: FsSnapshotsType::Auto,
             home_isolation: HomeIsolationMode::Isolated,
             from_snapshot: None,
@@ -2090,6 +2316,7 @@ mod tests {
             allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
             priority: None,
+            native_bypass: NativeSandboxBypassFlags::default(),
         }
     }
 
@@ -2407,6 +2634,67 @@ mod tests {
         assert!(
             !args.sandbox,
             "Sandbox should be disabled when --no-sandbox is set"
+        );
+    }
+
+    #[test]
+    fn sandbox_disabled_when_native_sandbox_bypass_flag_is_passed() {
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct Wrapper {
+            #[command(flatten)]
+            common: CommonAgentFlags,
+            #[arg(last = true)]
+            extra_args: Vec<String>,
+        }
+
+        // 1. Direct top-level native flag (e.g. `ah claude --dangerously-skip-permissions`)
+        let parsed = Wrapper::parse_from(["ah-claude", "--dangerously-skip-permissions"]);
+        assert!(parsed.common.disables_native_sandbox(AgentSoftware::Claude, &parsed.extra_args));
+        let args = parsed.common.into_agent_start_args(AgentSoftware::Claude).unwrap();
+        assert!(
+            !args.sandbox,
+            "Agent Harbor sandbox must be disabled when --dangerously-skip-permissions is passed"
+        );
+
+        // 2. Native flag after `--` (e.g. `ah claude -- --dangerously-skip-permissions`)
+        let parsed_after_dash =
+            Wrapper::parse_from(["ah-claude", "--", "--dangerously-skip-permissions"]);
+        assert!(
+            parsed_after_dash
+                .common
+                .disables_native_sandbox(AgentSoftware::Claude, &parsed_after_dash.extra_args),
+            "disables_native_sandbox should detect native bypass flags after `--`"
+        );
+
+        // 3. Codex `--yolo` after `--`
+        let parsed_codex = Wrapper::parse_from(["ah-codex", "--", "--yolo"]);
+        assert!(
+            parsed_codex
+                .common
+                .disables_native_sandbox(AgentSoftware::Codex, &parsed_codex.extra_args),
+            "disables_native_sandbox should detect --yolo for Codex"
+        );
+    }
+
+    #[test]
+    fn working_copy_defaults_to_in_place_and_upgrades_on_from_snapshot() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Claude).unwrap();
+        assert_eq!(
+            args.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::InPlace,
+            "direct launchers should default to in-place working copy for minimal impact"
+        );
+
+        let mut snap_flags = default_flags();
+        snap_flags.from_snapshot = Some("snap-123".to_string());
+        let snap_args = snap_flags.into_agent_start_args(AgentSoftware::Claude).unwrap();
+        assert_eq!(
+            snap_args.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::Isolated,
+            "--from-snapshot should automatically upgrade InPlace working copy to Isolated"
         );
     }
 

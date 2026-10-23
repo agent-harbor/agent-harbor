@@ -175,15 +175,30 @@ fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     std::env::temp_dir().join(format!("ah-rest-{}-{suffix}", std::process::id()))
 }
 
-fn rest_session_socket_path(session_id: &str) -> PathBuf {
+/// The follower socket a REST-launched session's recorder listens on, under
+/// `socket_dir` when the executor was given one ([`TaskExecutor::with_socket_dir`])
+/// and under the process-configured socket directory otherwise.
+fn rest_session_socket_path(socket_dir: Option<&Path>, session_id: &str) -> PathBuf {
     let short = session_id.chars().take(20).collect::<String>();
     #[cfg(unix)]
     {
-        portable_socket_path(&format!("sess-{short}.sock"))
+        executor_socket_path(socket_dir, &format!("sess-{short}.sock"))
     }
     #[cfg(windows)]
     {
+        // A named pipe has no directory to place it under.
+        let _ = socket_dir;
         std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"))
+    }
+}
+
+/// A portable IPC socket path for `file_name`: under `socket_dir` when the
+/// executor was given one, under the process-configured socket directory
+/// (`AH_SOCKET_DIR`, the platform runtime directory) otherwise.
+fn executor_socket_path(socket_dir: Option<&Path>, file_name: &str) -> PathBuf {
+    match socket_dir {
+        Some(dir) => ah_core::task_manager_wire::portable_socket_path_in(dir, file_name),
+        None => portable_socket_path(file_name),
     }
 }
 
@@ -1050,6 +1065,10 @@ fn envelope_launch(
 #[derive(Debug)]
 struct ResumedLaunchInputs {
     agent_type: String,
+    /// The launch prompt: the turn a resumed agent takes, or the replayed
+    /// turns of a replay restore (`AgentLaunchConfig::launch_prompt`); empty
+    /// when there is nothing to deliver.
+    prompt: String,
     env_vars: Vec<(String, String)>,
     env_remove: Vec<String>,
     extra_cli_args: Vec<String>,
@@ -1225,11 +1244,28 @@ fn resolve_shared_fskit_mount() -> Option<PathBuf> {
     )
 }
 
-fn append_direct_launcher_agent_flag(extra_cli_args: &mut Vec<String>, flag: String) {
-    if !extra_cli_args.iter().any(|arg| arg == "--") {
-        extra_cli_args.push("--".to_string());
-    }
-    extra_cli_args.push(flag);
+/// The environment variable the Grok adapter reads its non-interactive turn
+/// limit from (`ah-agents` `grok.rs`).
+const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
+
+/// Hand a Grok session's `max_turns` agent setting to the launched agent as
+/// [`GROK_MAX_TURNS_ENV`] in its environment, replacing any inherited value.
+/// Returns the applied value, or `None` when the session sets none.
+///
+/// The value travels in the environment, which the `ah grok` launcher carries
+/// to the adapter (Grok's forwarded variables in `ah-cli`'s
+/// `agent_launchers.rs`). It must not be a `KEY=VALUE` argument after `--`:
+/// those arguments are handed to the Grok CLI verbatim
+/// (`specs/CLI/direct-launchers.md` §"Arguments after `--`"), so the setting
+/// would become a stray Grok argument and never reach the adapter.
+fn apply_grok_max_turns_env(
+    session: &Session,
+    env_vars: &mut Vec<(String, String)>,
+) -> Option<u64> {
+    let max_turns = grok_max_turns_setting(session)?;
+    env_vars.retain(|(key, _)| key != GROK_MAX_TURNS_ENV);
+    env_vars.push((GROK_MAX_TURNS_ENV.to_string(), max_turns.to_string()));
+    Some(max_turns)
 }
 
 fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
@@ -1244,6 +1280,18 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
         AgentType::Copilot => {
             anyhow::bail!("Copilot session writing/resume is not supported")
         }
+        AgentType::Cursor => {
+            anyhow::bail!("Cursor session writing/resume is not supported")
+        }
+        AgentType::CopilotChat => {
+            anyhow::bail!("VS Code Copilot Chat session writing/resume is not supported")
+        }
+        AgentType::Windsurf => {
+            anyhow::bail!("Windsurf Cascade session writing/resume is not supported")
+        }
+        AgentType::Zed => {
+            anyhow::bail!("Zed agent thread writing/resume is not supported")
+        }
         AgentType::AntiGravity => Ok("agy"),
         AgentType::MockAgent => anyhow::bail!("mock agent has no production resume executable"),
         AgentType::Unknown(name) => {
@@ -1252,19 +1300,59 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
     }
 }
 
+/// The environment of a resumed launch: the agent's own resume environment
+/// (`AgentLaunchConfig::env_vars`) applied over `env_vars`.
+///
+/// `HOME` is left as it is. The launcher runs the agent in its own home (the
+/// AH-managed agent home, or the caller's with `--home-isolation host`), where
+/// its configuration and credentials are, and carries the seeded session
+/// there (`--resume-session-file`, [`resumed_agent_cli_args`]); a `HOME`
+/// pointed at the workspace would cost the agent its authentication.
+fn apply_resume_launch_env(
+    env_vars: &mut Vec<(String, String)>,
+    config: &ah_core::AgentLaunchConfig,
+) {
+    env_vars.retain(|(key, _)| !config.env_vars.iter().any(|(k, _)| k == key));
+    env_vars.extend(config.env_vars.iter().cloned());
+}
+
+/// Turn a session branch child's first launch into a resumed one
+/// (`crate::branch_resume`): the resume environment, the seeded session the
+/// launcher carries, and the agent-native resume arguments after a `--` that
+/// must end the launcher's options, so it is appended last.
+fn append_branch_resume_launch(
+    env_vars: &mut Vec<(String, String)>,
+    extra_cli_args: &mut Vec<String>,
+    resume: &ah_core::AgentLaunchConfig,
+) {
+    apply_resume_launch_env(env_vars, resume);
+    extra_cli_args.extend(resumed_agent_cli_args(resume));
+}
+
+/// The launcher arguments that resume `config`'s session: the seeded session
+/// file (`--resume-session-file`), which the launcher carries into the home and
+/// working directory it runs the agent with before the agent starts, then a
+/// `--` and the agent-native resume arguments (without `--cwd`: the launch's
+/// own working directory is the fork's).
 fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
     let args = config.to_cli_args();
-    let mut native = Vec::with_capacity(args.len() + 1);
-    native.push("--".to_string());
+    let mut launcher = Vec::with_capacity(args.len() + 3);
+    if config.resume_mode {
+        if let Some(session_file) = &config.session_file_path {
+            launcher.push("--resume-session-file".to_string());
+            launcher.push(session_file.to_string_lossy().into_owned());
+        }
+    }
+    launcher.push("--".to_string());
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--cwd" {
             let _ = args.next();
             continue;
         }
-        native.push(arg);
+        launcher.push(arg);
     }
-    native
+    launcher
 }
 
 fn grok_max_turns_setting(session: &Session) -> Option<u64> {
@@ -1759,6 +1847,13 @@ pub struct TaskExecutor {
     session_store: Arc<DatabaseSessionStore>,
     running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
     resuming_tasks: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The launches in progress, which a stop or cancel that arrives before
+    /// the agent process is registered in [`Self::running_tasks`] records
+    /// itself on (`crate::launch_fence`).
+    launch_fences: Arc<crate::launch_fence::LaunchFences>,
+    /// Test-support seam into each launch (`crate::launch_fence::LaunchProbe`).
+    #[cfg(feature = "test-support")]
+    launch_probe: Option<Arc<dyn crate::launch_fence::LaunchProbe>>,
     /// Cleanup ownership returned by local workspace provisioning, retained
     /// until an explicit stop/cancel releases the task's isolated workspace.
     provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
@@ -1809,6 +1904,12 @@ pub struct TaskExecutor {
     accept_loop_running: Arc<Mutex<bool>>,
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
+    /// The directory the executor allocates its own IPC endpoints under (the
+    /// task-manager socket, each session's follower socket, the command-trace
+    /// sockets), when it was given one ([`Self::with_socket_dir`]). `None`: the
+    /// process-configured socket directory (`AH_SOCKET_DIR`, the platform
+    /// runtime directory), read when each endpoint is allocated.
+    socket_dir: Option<PathBuf>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -1828,6 +1929,12 @@ pub struct TaskExecutor {
     /// into ObservedEvents for the ObservedEventTimeline. This timeline is used for
     /// session forking support.
     shim_event_adapters: Arc<Mutex<HashMap<String, ShimEventAdapter>>>,
+    /// The `--version` probe of each recording session's agent
+    /// ([`recorded_agent_version`]), which records the version in that
+    /// session's [`ShimEventAdapter`]. It runs beside the launch rather than
+    /// delaying it, and [`Self::cleanup_command_trace_bridge`] waits for it
+    /// before persisting the final timeline.
+    recording_version_probes: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     /// Whether filtered snapshot policy is enabled.
     ///
     /// When enabled, snapshots are only taken for observed events that match expected
@@ -1849,6 +1956,10 @@ pub struct TaskExecutor {
     /// Workspace provisioning and the launched recorder/agent process receive
     /// the same task-scoped overrides.
     agent_env_overrides: Vec<(String, String)>,
+    /// SDS5: mints the session capability token (and names the daemon's
+    /// session listener) for every session this executor launches locally.
+    /// `None` for executors built without a token issuer (tests, embedders).
+    session_capabilities: Option<crate::data_auth::SessionCapabilities>,
     /// Whether the proxy -> AHR tool-event bridge is enabled
     /// (Agent-Test-Matrix-Completion M4).
     ///
@@ -1882,9 +1993,83 @@ pub struct TaskExecutor {
     /// the command registry, the execution lease and this executor's identity
     /// in the leases it renews.
     execution_settings: crate::operation_execution::ExecutionSettings,
+    /// The SQLite file this server keeps its sessions (and their agent
+    /// notification queues) in, when it is one. Handed to each session's
+    /// `ah agent record` as `AH_DAEMON_DB_PATH`, beside the session's
+    /// organization as `AH_TENANT_ID`: the recorder runs the session's live
+    /// Anti-Halting Monitor and publishes its conclusions to the session's
+    /// queue, resolving it exactly as `ah agent monitor` does — so the two
+    /// have to name this file, not whatever the recorder's environment would
+    /// otherwise default to.
+    session_database_path: Option<PathBuf>,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
+}
+
+// Set on a session's recorder when this server's database is not a SQLite
+// file, so the recorder's live Anti-Halting Monitor publishes nowhere rather
+// than into a default database the session's readers do not open.
+use ah_notification_routing::agent_session_anti_halting::NOTIFICATION_QUEUE_UNAVAILABLE_ENV;
+
+/// The environment that lets a session's recorder publish its live
+/// Anti-Halting Monitor's conclusions to the session's notification queue:
+/// the organization, and the server's session database when it is a file —
+/// or, when it is not, the statement that there is no queue.
+fn anti_halting_recorder_env(
+    session_database: Option<&std::path::Path>,
+    org_id: &str,
+) -> Vec<(String, String)> {
+    let mut env = vec![("AH_TENANT_ID".to_string(), org_id.to_string())];
+    match session_database {
+        Some(database) => env.push((
+            "AH_DAEMON_DB_PATH".to_string(),
+            database.to_string_lossy().into_owned(),
+        )),
+        None => env.push((
+            NOTIFICATION_QUEUE_UNAVAILABLE_ENV.to_string(),
+            "the server's database is not a SQLite file (PostgreSQL or in memory), and agent \
+             notification queues are kept only in SQLite"
+                .to_string(),
+        )),
+    }
+    env
+}
+
+/// Put [`anti_halting_recorder_env`] into a session's recorder environment,
+/// replacing what an operator's `agent_env_overrides` set for the same
+/// names: the session's organization and database are the session's, and an
+/// override naming another is ignored, with a warning.
+fn apply_anti_halting_recorder_env(
+    env_vars: &mut Vec<(String, String)>,
+    session_database: Option<&std::path::Path>,
+    org_id: &str,
+) {
+    for (key, value) in anti_halting_recorder_env(session_database, org_id) {
+        env_vars.retain(|(existing, existing_value)| {
+            if *existing != key {
+                return true;
+            }
+            if *existing_value != value {
+                warn!(
+                    key = %key,
+                    overridden = %existing_value,
+                    used = %value,
+                    "An agent environment override names another value for a session-scoped \
+                     variable; the session's own is used"
+                );
+            }
+            false
+        });
+        env_vars.push((key, value));
+    }
+    // A database override is meaningless once the server states there is no
+    // queue, and a "no queue" statement once there is one.
+    if session_database.is_some() {
+        env_vars.retain(|(key, _)| key != NOTIFICATION_QUEUE_UNAVAILABLE_ENV);
+    } else {
+        env_vars.retain(|(key, _)| key != "AH_DAEMON_DB_PATH");
+    }
 }
 
 /// A single tool call the LLM proxy observed in a model response, captured for
@@ -1921,6 +2106,38 @@ impl TaskExecutor {
         let mut executor = Self::new(db, session_store, config_file);
         executor.agent_env_overrides = agent_env_overrides;
         executor
+    }
+
+    /// SDS5: give every session this executor launches locally its session
+    /// capability token (`AH_SESSION_TOKEN`) and the daemon's session listener
+    /// (`AH_DAEMON_SESSION_URL`). See `crate::data_auth::SessionCapabilities`.
+    pub fn with_session_capabilities(
+        mut self,
+        capabilities: crate::data_auth::SessionCapabilities,
+    ) -> Self {
+        self.session_capabilities = Some(capabilities);
+        self
+    }
+
+    /// The session capability environment for `session_id`, appended after
+    /// the operator's overrides so an override can never substitute another
+    /// session's token.
+    fn push_session_capability_env(
+        &self,
+        env_vars: &mut Vec<(String, String)>,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        let Some(capabilities) = self.session_capabilities.as_ref() else {
+            return Ok(());
+        };
+        let entries = capabilities
+            .environment(session_id)
+            .map_err(|error| anyhow::anyhow!("mint the session capability token: {error}"))?;
+        env_vars.retain(|(key, _)| {
+            key != crate::data_auth::SESSION_TOKEN_ENV && key != crate::data_auth::SESSION_URL_ENV
+        });
+        env_vars.extend(entries);
+        Ok(())
     }
 
     /// Create a new task executor with command tracing option.
@@ -1960,17 +2177,12 @@ impl TaskExecutor {
         };
 
         let agent_executor = Arc::new(AgentExecutor::new(config));
-        // Keep UDS path short to satisfy SUN_LEN (104 on macOS).
-        let short_uuid = uuid::Uuid::new_v4().as_simple().to_string();
-        let short_uuid = &short_uuid[..8];
-        let task_manager_socket_path =
-            portable_socket_path(&format!("tm-{}-{}.sock", std::process::id(), short_uuid));
+        let task_manager_socket_path = Self::task_manager_socket_path_under(None);
 
         // Debug: trace socket path creation to diagnose potential executor reuse issues
         debug!(
             socket_path = %task_manager_socket_path.display(),
             process_id = std::process::id(),
-            uuid_prefix = short_uuid,
             "TaskExecutor::with_options: created new task manager socket path"
         );
 
@@ -1979,6 +2191,9 @@ impl TaskExecutor {
             session_store,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             resuming_tasks: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            launch_fences: Arc::default(),
+            #[cfg(feature = "test-support")]
+            launch_probe: None,
             provisioned_workspace_cleanups: Arc::new(Mutex::new(HashMap::new())),
             handed_over_workspaces: Arc::new(Mutex::new(HashSet::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
@@ -2002,15 +2217,18 @@ impl TaskExecutor {
             accept_loop_running: Arc::new(Mutex::new(false)),
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
+            socket_dir: None,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             enable_command_tracing,
             command_trace_bridges: Arc::new(Mutex::new(HashMap::new())),
             shim_event_adapters: Arc::new(Mutex::new(HashMap::new())),
+            recording_version_probes: Arc::new(Mutex::new(HashMap::new())),
             enable_filtered_snapshot_policy,
             filtered_snapshot_policies: Arc::new(Mutex::new(HashMap::new())),
             expected_events_socket_path,
             agent_env_overrides: Vec::new(),
+            session_capabilities: None,
             enable_proxy_ahr_tool_bridge: false,
             proxy_tool_event_buffers: Arc::new(Mutex::new(HashMap::new())),
             // Fail-closed default: an empty in-memory source refuses every paid
@@ -2022,9 +2240,145 @@ impl TaskExecutor {
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
                 crate::config::DEFAULT_OPERATION_EXECUTION_LEASE,
             ),
+            session_database_path: None,
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
+    }
+
+    /// A fresh task-manager socket path under `socket_dir` (or the
+    /// process-configured socket directory). Kept short to satisfy SUN_LEN
+    /// (104 on macOS).
+    fn task_manager_socket_path_under(socket_dir: Option<&Path>) -> PathBuf {
+        let short_uuid = uuid::Uuid::new_v4().as_simple().to_string();
+        let short_uuid = &short_uuid[..8];
+        executor_socket_path(
+            socket_dir,
+            &format!("tm-{}-{}.sock", std::process::id(), short_uuid),
+        )
+    }
+
+    /// Allocate this executor's IPC endpoints under `socket_dir` instead of
+    /// the process-configured socket directory (`AH_SOCKET_DIR`, the platform
+    /// runtime directory).
+    ///
+    /// The executor otherwise reads that process-wide setting whenever it
+    /// allocates an endpoint, so what it binds can change under it when
+    /// anything else in the process changes the environment. Call this before
+    /// the task-manager listener is started; the listener's path is chosen
+    /// again here.
+    pub fn with_socket_dir(mut self, socket_dir: impl Into<PathBuf>) -> Self {
+        let socket_dir = socket_dir.into();
+        self.task_manager_socket_path = Self::task_manager_socket_path_under(Some(&socket_dir));
+        self.socket_dir = Some(socket_dir);
+        self
+    }
+
+    /// The directory this executor allocates IPC endpoints directly under:
+    /// the one it was given ([`Self::with_socket_dir`]), created if missing, or
+    /// the process-configured socket directory.
+    fn socket_dir(&self) -> PathBuf {
+        match &self.socket_dir {
+            Some(dir) => {
+                if let Err(error) = std::fs::create_dir_all(dir) {
+                    warn!(socket_dir = %dir.display(), %error, "could not create the executor socket directory");
+                }
+                dir.clone()
+            }
+            None => socket_dir(),
+        }
+    }
+
+    /// Install a [`crate::launch_fence::LaunchProbe`] (tests that stop or
+    /// cancel a session at a chosen point of its launch only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_launch_probe(mut self, probe: Arc<dyn crate::launch_fence::LaunchProbe>) -> Self {
+        self.launch_probe = Some(probe);
+        self
+    }
+
+    /// Tell the launch probe, if one is installed, that `session_id`'s launch
+    /// reached `stage`.
+    async fn launch_reached(&self, session_id: &str, stage: crate::launch_fence::LaunchStage) {
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.launch_probe {
+            probe.reached(session_id, stage).await;
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = (session_id, stage);
+    }
+
+    /// End a launch that a stop or cancel reached before its agent process
+    /// was started (`crate::launch_fence`): release what the launch acquired
+    /// so far and leave the session in `status`.
+    ///
+    /// `status` is `None` when the launch only saw the session moved to
+    /// `stopping` by a stop or cancel still in progress: that caller writes
+    /// the terminal status itself. Otherwise the status is written here even
+    /// when the canceller already wrote it, because the launch's own earlier
+    /// writes (made from its copy of the session) may have replaced it.
+    async fn abandon_withdrawn_launch(
+        &self,
+        session_id: &str,
+        status: Option<SessionStatus>,
+    ) -> Result<()> {
+        info!(
+            %session_id,
+            ?status,
+            "stopped or cancelled before its agent started; abandoning the launch"
+        );
+        self.cleanup_session_socket(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
+        if let Some(session) = self.session_store.get_session(session_id).await? {
+            self.cleanup_session_snapshots(&session.session).await?;
+        }
+        self.cleanup_provisioned_workspace(session_id).await?;
+        self.cleanup_provider_native_image_launch(session_id).await?;
+        if let Some(status) = status {
+            self.transition_session_status(session_id, status, Some(chrono::Utc::now()))
+                .await?;
+        }
+        let _ = self
+            .session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "the session was stopped or cancelled before its agent started; it was not \
+                     started"
+                        .to_string(),
+                    None,
+                    chrono::Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// [`Self::abandon_withdrawn_launch`] for an operation's execution
+    /// session: its operation learns the program did not start
+    /// (`ExecutionOutcome::NotStarted`), and its prepared run directory is
+    /// removed.
+    async fn abandon_withdrawn_execution(
+        &self,
+        session_id: &str,
+        target: &crate::operation_execution::ExecutionTarget,
+        run_dir: &Path,
+        withdrawal: crate::launch_fence::Withdrawal,
+    ) -> Result<()> {
+        let _ = std::fs::remove_dir_all(run_dir);
+        crate::operation_execution::record_report(
+            self.db.as_ref(),
+            target,
+            crate::task_operations::ExecutionOutcome::NotStarted {
+                detail: "the session was stopped or cancelled before its program started"
+                    .to_string(),
+            },
+        )
+        .await?;
+        self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await
     }
 
     /// Configure how this executor runs operation execution sessions: the
@@ -2061,6 +2415,13 @@ impl TaskExecutor {
     /// path failed to place is never run on the hosted server.
     pub fn with_local_execution_allowed(mut self, allowed: bool) -> Self {
         self.local_execution_allowed = allowed;
+        self
+    }
+
+    /// The SQLite file this server keeps its sessions in, when it is one —
+    /// see the `session_database_path` field.
+    pub fn with_session_database(mut self, path: Option<PathBuf>) -> Self {
+        self.session_database_path = path;
         self
     }
 
@@ -2221,6 +2582,9 @@ impl TaskExecutor {
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
             resuming_tasks: Arc::clone(&self.resuming_tasks),
+            launch_fences: Arc::clone(&self.launch_fences),
+            #[cfg(feature = "test-support")]
+            launch_probe: self.launch_probe.clone(),
             provisioned_workspace_cleanups: Arc::clone(&self.provisioned_workspace_cleanups),
             handed_over_workspaces: Arc::clone(&self.handed_over_workspaces),
             max_concurrent_tasks: self.max_concurrent_tasks,
@@ -2244,20 +2608,24 @@ impl TaskExecutor {
             accept_loop_running: Arc::clone(&self.accept_loop_running),
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
+            socket_dir: self.socket_dir.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             enable_command_tracing: self.enable_command_tracing,
             command_trace_bridges: Arc::clone(&self.command_trace_bridges),
             shim_event_adapters: Arc::clone(&self.shim_event_adapters),
+            recording_version_probes: Arc::clone(&self.recording_version_probes),
             enable_filtered_snapshot_policy: self.enable_filtered_snapshot_policy,
             filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
             expected_events_socket_path: self.expected_events_socket_path.clone(),
             agent_env_overrides: self.agent_env_overrides.clone(),
+            session_capabilities: self.session_capabilities.clone(),
             enable_proxy_ahr_tool_bridge: self.enable_proxy_ahr_tool_bridge,
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
             entitlement_source: Arc::clone(&self.entitlement_source),
             local_execution_allowed: self.local_execution_allowed,
             execution_settings: self.execution_settings.clone(),
+            session_database_path: self.session_database_path.clone(),
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -3199,19 +3567,38 @@ impl TaskExecutor {
             })?;
 
         let mut env_vars = self.agent_env_overrides.clone();
-        env_vars.retain(|(key, _)| key != "HOME");
-        env_vars.extend(launch_config.env_vars.clone());
-        env_vars.retain(|(key, _)| key != "HOME");
-        env_vars.push((
-            "HOME".to_string(),
-            launch_config.workspace_path.to_string_lossy().into_owned(),
-        ));
+        apply_resume_launch_env(&mut env_vars, launch_config);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
         let mut extra_cli_args = envelope.args;
+        // SDS5: a relaunched session gets a fresh capability token.
+        self.push_session_capability_env(&mut env_vars, session_id)?;
+        // The relaunch runs in the session's own output mode: a session first
+        // launched `--non-interactive` takes the pending turn and exits, as its
+        // first launch did. A relaunch with no turn to deliver has nothing to
+        // run non-interactively (`codex exec resume`, `claude -p --resume` and
+        // `opencode run --session` refuse to start without a prompt), so it
+        // opens the session interactively and waits for input, which later
+        // deliveries reach over its terminal.
+        let mut prompt = launch_config.launch_prompt();
+        if session.non_interactive() && prompt.is_some() {
+            extra_cli_args.push("--non-interactive".to_string());
+        }
+        // A prompt too large to be one argv element travels as a file, as on a
+        // first launch (`start_task_inner`).
+        if let Some(prompt_file) = large_prompt_file(
+            session.session.agent.agent.software.has_direct_launcher(),
+            &rest_child_socket_dir(session_id),
+            prompt.as_deref().unwrap_or_default(),
+        )? {
+            extra_cli_args.push("--prompt-file".to_string());
+            extra_cli_args.push(prompt_file.to_string_lossy().into_owned());
+            prompt = None;
+        }
         extra_cli_args.extend(resumed_agent_cli_args(launch_config));
         Ok(ResumedLaunchInputs {
+            prompt: prompt.unwrap_or_default(),
             agent_type,
             env_vars,
             env_remove: envelope.env_remove,
@@ -3234,6 +3621,7 @@ impl TaskExecutor {
         // nothing.
         let ResumedLaunchInputs {
             agent_type,
+            prompt,
             env_vars,
             env_remove,
             extra_cli_args,
@@ -3244,7 +3632,7 @@ impl TaskExecutor {
         // separate runtimes, and let the later insertion orphan the first one.
         let mut running_tasks = self.acquire_resumed_launch_slot(session_id).await?;
 
-        let session_socket_path = rest_session_socket_path(session_id);
+        let session_socket_path = rest_session_socket_path(self.socket_dir.as_deref(), session_id);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&session_socket_path);
         self.session_socket_paths
@@ -3252,13 +3640,18 @@ impl TaskExecutor {
             .await
             .insert(session_id.to_string(), session_socket_path.clone());
 
+        // A resumed agent continues its restored session and takes the pending
+        // queued turn as its initial prompt (the earlier queued turns are in
+        // the restored session). An agent that cannot resume is restored by
+        // prompt replay (`ah_core::agent_restore_support`): it starts fresh
+        // with the replayed turns as its initial prompt.
         let handle = match self
             .agent_executor
             .spawn_agent_process_with_env_scrubbed(
                 session_id,
                 &agent_type,
                 "",
-                "",
+                &prompt,
                 WorkingCopyMode::InPlace,
                 Some(&launch_config.workspace_path),
                 None,
@@ -3654,6 +4047,11 @@ impl TaskExecutor {
     pub async fn start_task(&self, session_id: &str) -> Result<()> {
         self.ensure_local_execution_allowed(session_id)?;
         let result = self.start_task_inner(session_id).await;
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.launch_probe {
+            let agent_started = self.running_tasks.read().await.contains_key(session_id);
+            probe.ended(session_id, agent_started).await;
+        }
         if result.is_err() {
             self.cleanup_provisioned_workspace(session_id).await.with_context(|| {
                 format!(
@@ -3672,15 +4070,20 @@ impl TaskExecutor {
 
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
-    /// ([`crate::extras_consume::consume_task_extras`]). Best-effort — a failure
-    /// is logged and never fails the task (no credentials are injected here).
+    /// ([`crate::extras_consume::consume_task_extras`]). Best-effort — a
+    /// materialization failure is logged and never fails the task (no
+    /// credentials are injected here) — with one exception: an Extension set
+    /// that fails the **final enablement-resolution step** is a configuration
+    /// error that refuses the session's launch (`specs/Extensions.md`
+    /// §"Slots"; Enabled-Practices EP1), returned as `Err` with the explained
+    /// failure.
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
         request: &ah_rest_api_contract::ExtrasRequest,
-    ) {
+    ) -> Result<()> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&internal_session.session.workspace.mount_path));
@@ -3699,6 +4102,7 @@ impl TaskExecutor {
                 org_id: org_id.clone(),
                 team_id: None,
                 workspace_uid: None,
+                repo_key: None,
             },
             Err(error) => {
                 warn!(
@@ -3711,12 +4115,19 @@ impl TaskExecutor {
                     org_id: org_id.clone(),
                     team_id: None,
                     workspace_uid: None,
+                    repo_key: None,
                 }
             }
         };
         let agent = internal_session.session.agent.agent.software;
         let version = agent.extra_translation_capability().verified_version.to_string();
-        let store = ah_extras::store::DirExtraStore::new(ah_extras::store::extras_store_roots());
+        // The installed Extensions with the built-ins of the server's ah-lib
+        // (packaged or embedded) beneath them: built-ins are installed by
+        // default and contribute their default enablement (Enabled-Practices
+        // EP1).
+        let store = ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extras::store::extras_store_roots(),
+        );
         // EX9: consult the INJECTED entitlement source. Production wires the real
         // platform HTTP client (`with_entitlement_source`); a paid Extra is
         // materialized only when the org positively holds the SKU and refused
@@ -3727,7 +4138,7 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extras_consume::consume_task_extras(
+        match crate::extras_consume::consume_task_extras_with_builtins(
             &self.db,
             &scope,
             request,
@@ -3757,14 +4168,18 @@ impl TaskExecutor {
                 );
             }
             Ok(None) => {}
+            Err(err) if crate::extras_consume::is_enablement_refusal(&err) => {
+                return Err(err.context(format!("refusing to launch session {session_id}")));
+            }
             Err(err) => {
                 warn!(
                     session_id = %session_id,
-                    error = %err,
+                    error = %format!("{err:#}"),
                     "Failed to consume structured ExtrasRequest for task; continuing without Extras"
                 );
             }
         }
+        Ok(())
     }
 
     /// Read what `session`'s task contributes to its launch: the plan its
@@ -3929,6 +4344,7 @@ impl TaskExecutor {
         &self,
         session_id: &str,
         mut internal_session: InternalSession,
+        fence: crate::launch_fence::LaunchFence,
     ) -> Result<()> {
         use crate::operation_execution::{
             ExecutionTarget, LeaseState, Planned, build_command, outcome_of, plan,
@@ -4039,6 +4455,14 @@ impl TaskExecutor {
             sandbox.as_ref(),
         );
 
+        // Stopped or cancelled before its program started: the operation
+        // learns it did not start, and nothing runs (`crate::launch_fence`).
+        if let Some(withdrawal) = fence.withdrawn().await {
+            return self
+                .abandon_withdrawn_execution(session_id, &target, &files.dir, withdrawal)
+                .await;
+        }
+
         internal_session.session.status = SessionStatus::Running;
         internal_session.session.started_at = Some(chrono::Utc::now());
         self.session_store.update_session(session_id, &internal_session).await?;
@@ -4074,6 +4498,17 @@ impl TaskExecutor {
                 ),
             )
             .await;
+
+        // Held across the spawn and the registration, as in an agent launch
+        // (`start_task_inner`): a stop or cancel either reaches the launch
+        // here and the program never runs, or retires the registered process.
+        let held = fence.hold().await;
+        if let Some(withdrawal) = *held {
+            drop(held);
+            return self
+                .abandon_withdrawn_execution(session_id, &target, &files.dir, withdrawal)
+                .await;
+        }
 
         let finish_store = Arc::clone(&self.session_store);
         let finish_db = Arc::clone(&self.db);
@@ -4143,6 +4578,8 @@ impl TaskExecutor {
             }
         });
         self.running_tasks.write().await.insert(session_id.to_string(), handle.clone());
+        drop(held);
+        drop(fence);
 
         // Renew the lease while the program runs; a lost lease fences the run
         // out — its operation settled or moved on — and stops it.
@@ -4191,15 +4628,40 @@ impl TaskExecutor {
 
         // EXCLUSIVE: of two executors over one database, exactly one claims
         // the queued session (a compare-and-swap of its durable status) and
-        // starts it — whichever way it runs.
+        // starts it — whichever way it runs. A session stopped or cancelled
+        // while queued is no longer `queued`, so it is never claimed.
+        self.launch_reached(session_id, crate::launch_fence::LaunchStage::Queued).await;
         if !self.session_store.claim_queued_session(session_id).await? {
             debug!(%session_id, "queued session already claimed by another executor");
             return Ok(());
         }
+        // From the claim until the agent process is registered, a stop or
+        // cancel records itself on the launch's fence (`crate::launch_fence`).
+        let fence = self.launch_fences.open(session_id);
+        self.launch_reached(session_id, crate::launch_fence::LaunchStage::Claimed).await;
 
         let Some(mut internal_session) = self.session_store.get_session(session_id).await? else {
             return Ok(()); // Session not found
         };
+        // A stop or cancel that landed between the claim and the fence moved
+        // the session on (to `stopping` or a terminal status); the copy read
+        // here is the last one this launch writes from without checking, so
+        // the check is here.
+        match &internal_session.session.status {
+            SessionStatus::Queued | SessionStatus::Provisioning => {}
+            status if status.is_terminal() => {
+                let status = status.clone();
+                return self.abandon_withdrawn_launch(session_id, Some(status)).await;
+            }
+            SessionStatus::Stopping => {
+                let status = fence.withdrawn().await.map(|withdrawal| withdrawal.status());
+                return self.abandon_withdrawn_launch(session_id, status).await;
+            }
+            _ => {}
+        }
+        if let Some(withdrawal) = fence.withdrawn().await {
+            return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
+        }
         // The durable launch labels are the authority on how the session runs.
         // A view of the session that lacks one (read before its parameters were
         // visible) takes it from them, so the decision below never rests on a
@@ -4216,7 +4678,7 @@ impl TaskExecutor {
             .labels
             .contains_key(crate::task_operations::EXECUTION_LABEL)
         {
-            return self.start_execution_session(session_id, internal_session).await;
+            return self.start_execution_session(session_id, internal_session, fence).await;
         }
 
         // Defence in depth: whatever its labels say, a session the database
@@ -4393,21 +4855,48 @@ impl TaskExecutor {
 
         // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
         // stashed for this session — resolve the effective session-affecting set
-        // via the SHARED EX12 resolver over the org's merged `extras` fragment +
+        // via the SHARED EX12 resolver over the org's merged `extensions` fragment +
         // the request's `with`/`without`, thread the per-task `options` into
         // materialization, and materialize the per-role sets — into the provisioned
         // workspace. Best-effort: a resolution/materialization hiccup is logged, not
         // fatal (no credentials are injected on this path, so a failure only omits
-        // skill/MCP artifacts). A disabled `affects_sessions = true` Extra is
+        // skill/MCP artifacts), except a set the final enablement step refuses,
+        // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
         if let Some(extras_request) = crate::extras_consume::take_task_extras(session_id) {
-            self.consume_task_extras(
-                session_id,
-                &internal_session,
-                provisioned_workspace.as_deref(),
-                &extras_request,
-            )
-            .await;
+            if let Err(error) = self
+                .consume_task_extras(
+                    session_id,
+                    &internal_session,
+                    provisioned_workspace.as_deref(),
+                    &extras_request,
+                )
+                .await
+            {
+                // The final enablement step refused the task's Extensions: the
+                // agent does not start, and the session's own record says why.
+                // `start_task` releases the workspace provisioned above.
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
         }
 
         // Emit workspace ready event after successful provisioning.
@@ -4464,6 +4953,35 @@ impl TaskExecutor {
             return Err(error);
         }
 
+        // A session branch's child resumes the native session its branch
+        // seeded in its workspace (`crate::branch_resume`). A record that
+        // cannot be honoured fails the launch: launching the child fresh would
+        // silently drop the history it was branched to continue.
+        let branch_resume = match crate::branch_resume::resume_launch_for(&internal_session.session)
+        {
+            Ok(resume) => resume,
+            Err(reason) => {
+                let error = anyhow::anyhow!("refusing to launch session {session_id}: {reason}");
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+
+        // Stopped or cancelled while it was provisioning: the workspace is
+        // released (its cleanup is registered above) and nothing starts.
+        self.launch_reached(session_id, crate::launch_fence::LaunchStage::Provisioned)
+            .await;
+        if let Some(withdrawal) = fence.withdrawn().await {
+            return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
+        }
+
         // Transition to running and start the process
         internal_session.session.status = SessionStatus::Running;
         internal_session.session.started_at = Some(chrono::Utc::now());
@@ -4478,7 +4996,7 @@ impl TaskExecutor {
         // Allocate a follower session socket path for this task. Keep the name short
         // to satisfy platform sockaddr length limits.
         let session_socket_path = {
-            let path = rest_session_socket_path(session_id);
+            let path = rest_session_socket_path(self.socket_dir.as_deref(), session_id);
             #[cfg(unix)]
             let _ = std::fs::remove_file(&path);
             {
@@ -4514,6 +5032,9 @@ impl TaskExecutor {
             &mut env_vars,
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
+        // SDS5: the session's capability token, after the envelope so no
+        // plan or override can replace it.
+        self.push_session_capability_env(&mut env_vars, session_id)?;
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -4561,6 +5082,26 @@ impl TaskExecutor {
             child_socket_dir.to_string_lossy().to_string(),
         ));
 
+        // M10: the session's `ah agent record` runs its live Anti-Halting
+        // Monitor (on the bridge the shim in the agent's commands reports to;
+        // see `CommandTraceBridgeConfig::anti_halting`) and publishes each
+        // concluded stall to this session's notification queue. It resolves
+        // that queue the way `ah agent monitor` does — the daemon database
+        // `AH_DAEMON_DB_PATH` names, in the organization `AH_TENANT_ID`
+        // names — so it is told this server's database and the session's
+        // organization. The evidence directory follows `--repo` (the
+        // session's workspace) and `[anti_halting]` comes with `--config`.
+        let session_org = internal_session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        apply_anti_halting_recorder_env(
+            &mut env_vars,
+            self.session_database_path.as_deref(),
+            &session_org,
+        );
+
         // Add ACP launch command if specified in the agent configuration.
         // This allows REST API clients to specify a custom ACP agent command like:
         //   --acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"
@@ -4587,7 +5128,10 @@ impl TaskExecutor {
         // from the shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES) and forwards them as
         // SessionEvents to SSE clients.
         if self.enable_command_tracing {
-            match self.start_command_trace_bridge(session_id).await {
+            match self
+                .start_command_trace_bridge(session_id, &env_vars, launch_context.plan.as_ref())
+                .await
+            {
                 Ok(socket_path) => {
                     info!(
                         session_id = %session_id,
@@ -4623,12 +5167,13 @@ impl TaskExecutor {
         // mock and cursor-agent fails its native auth / hosted validation (exit 1)
         // — see specs/3rd-Party-Agents/Cursor-Recording-Notes.md and
         // crates/ah-cli/tests/remote_agent_matrix.rs.
+        // Only a task that *requires* capture keeps cursor off the override:
+        // by default a launch with its own endpoint is not wrapped
+        // (specs/LLM-Request-Capture.md § "When capture runs").
         let request_capture_active = env_vars.iter().any(|(key, value)| {
-            key == "AH_REQUEST_CAPTURE"
-                && matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on" | "required"
-                )
+            key == ah_agents::request_capture::REQUEST_CAPTURE_ENV
+                && ah_agents::request_capture::RequestCaptureSetting::from_value(Some(value))
+                    == ah_agents::request_capture::RequestCaptureSetting::Required
         });
         let skip_llm_api_base_url_override = request_capture_active
             && internal_session.session.agent.agent.software == AgentSoftware::CursorCli;
@@ -4817,11 +5362,8 @@ impl TaskExecutor {
         // execution significantly, but clap rejects duplicate --fs-snapshots flags.
         ensure_fs_snapshots_arg(&mut extra_cli_args, "disable");
 
-        if let Some(max_turns) = grok_max_turns_setting(&internal_session.session) {
-            append_direct_launcher_agent_flag(
-                &mut extra_cli_args,
-                format!("AH_GROK_MAX_TURNS={max_turns}"),
-            );
+        if let Some(max_turns) = apply_grok_max_turns_env(&internal_session.session, &mut env_vars)
+        {
             info!(
                 session_id = %session_id,
                 max_turns,
@@ -4882,9 +5424,38 @@ impl TaskExecutor {
                 None => task_prompt.clone(),
             };
 
+        // The resumed branch child runs exactly as a resumed dormant session
+        // does (`resumed_launch_inputs`): in its own agent home, into which
+        // the launcher carries the session the forker wrote in its workspace
+        // (`--resume-session-file`), with the agent-native resume arguments
+        // after the `--` that ends the launcher's options. Its task prompt — the injected message
+        // — is the turn it takes after resuming.
+        if let Some(resume) = branch_resume.as_ref() {
+            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, resume);
+            info!(
+                session_id = %session_id,
+                session_file = %resume.session_file_path.as_deref().unwrap_or(Path::new("")).display(),
+                "Launching session branch child in resume mode over its seeded native session"
+            );
+        }
+
         // A session launched under its task's launch envelope gets its OWN
         // agent's credentials and no others (`envelope_launch`).
         let env_remove = envelope.env_remove;
+
+        // The last check, held across the spawn and the registration: a stop
+        // or cancel either reached the launch before this point, and the agent
+        // is never started, or waits here until the process is registered in
+        // `running_tasks`, where it retires it. Any status this launch wrote
+        // above from its own copy of the session (`running`) is replaced by
+        // the withdrawal's.
+        self.launch_reached(session_id, crate::launch_fence::LaunchStage::Starting)
+            .await;
+        let held = fence.hold().await;
+        if let Some(withdrawal) = *held {
+            drop(held);
+            return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
+        }
 
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
         let handle = self
@@ -4910,6 +5481,8 @@ impl TaskExecutor {
 
         // Store the running task handle
         self.running_tasks.write().await.insert(session_id.to_string(), handle);
+        drop(held);
+        drop(fence);
 
         // Native discovery is owned exclusively by the recorder process. It
         // forwards the same ownership-proven event to AHR fusion and this
@@ -5317,22 +5890,34 @@ impl TaskExecutor {
     ///
     /// Returns the socket path that should be passed to the agent via the
     /// `AH_CMDTRACE_SOCKET` environment variable.
-    async fn start_command_trace_bridge(&self, session_id: &str) -> Result<PathBuf> {
+    ///
+    /// `child_env` is the environment the launch hands the agent's process on
+    /// top of this server's, and `plan` the launch envelope it runs under: the
+    /// recording's agent version is probed only when neither moves the agent
+    /// binary away from the one this server resolves (see
+    /// [`recorded_agent_version`]).
+    async fn start_command_trace_bridge(
+        &self,
+        session_id: &str,
+        child_env: &[(String, String)],
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
+    ) -> Result<PathBuf> {
         // Create a unique socket path for this session's command trace.
         // Keep the path short to satisfy Unix socket path length limits (108 bytes on Linux).
         let short = session_id.chars().take(12).collect::<String>();
-        let socket_path = socket_dir().join(format!("ct-{short}.sock"));
+        let socket_path = self.socket_dir().join(format!("ct-{short}.sock"));
 
         // Remove any stale socket file
         let _ = std::fs::remove_file(&socket_path);
 
-        // Get the workspace path from the session for the ShimEventAdapter
-        let workspace_path =
-            if let Some(internal_session) = self.session_store.get_session(session_id).await? {
-                PathBuf::from(&internal_session.session.workspace.mount_path)
-            } else {
-                PathBuf::from("/tmp/workspace") // Fallback if session not found
-            };
+        // Get the workspace path and the agent from the session for the
+        // ShimEventAdapter
+        let session = self.session_store.get_session(session_id).await?;
+        let workspace_path = match session.as_ref() {
+            Some(internal_session) => PathBuf::from(&internal_session.session.workspace.mount_path),
+            None => PathBuf::from("/tmp/workspace"), // Fallback if session not found
+        };
+        let agent = session.map(|internal_session| internal_session.session.agent);
 
         // Keep a copy of the workspace root for the M4 link resolver (the
         // adapter consumes `workspace_path` below).
@@ -5341,13 +5926,61 @@ impl TaskExecutor {
         // Create a ShimEventAdapter for converting events to ObservedEventTimeline
         // The adapter accumulates events for session forking support
         let session_metadata = SessionMetadata::new(session_id.to_string(), workspace_path.clone());
-        let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, session_metadata);
+        // The recording is labelled with the agent the session runs, and its
+        // version is that of the binary this launch runs (see
+        // `recorded_agent_version`), so a fork of it can be stamped with that
+        // version without the agent installed (`specs/Native-Session-Migration.md` R5).
+        let agent_type = agent
+            .as_ref()
+            .map(recorded_agent_type)
+            .unwrap_or_else(|| AgentType::Unknown("unknown".to_string()));
+        let mut adapter = ShimEventAdapter::new(agent_type, session_metadata);
         adapter.set_workspace_root(workspace_path);
 
         // Store the adapter - it will be accessed by the event forwarding task
         {
             let mut adapters = self.shim_event_adapters.lock().await;
             adapters.insert(session_id.to_string(), adapter);
+        }
+        if let Some(agent) = agent {
+            let adapters = Arc::clone(&self.shim_event_adapters);
+            let session_store = Arc::clone(&self.session_store);
+            let probe_session_id = session_id.to_string();
+            let launch = RecordedAgentLaunch {
+                child_env: child_env.to_vec(),
+                runs_on_this_host: plan.is_none_or(|plan| plan.agent_runs_on_this_host),
+            };
+            let probe = tokio::spawn(async move {
+                let Some(version) = recorded_agent_version(&agent, &launch).await else {
+                    return;
+                };
+                let mut adapters = adapters.lock().await;
+                let Some(adapter) = adapters.get_mut(&probe_session_id) else {
+                    return;
+                };
+                adapter.set_agent_version(version);
+                // What the event forwarder already persisted lacks the
+                // version; persisting again (under the adapters lock, as the
+                // forwarder does) keeps a recording the server never got to
+                // finalise — it crashed, say — branchable.
+                if !adapter.get_timeline().is_empty() {
+                    let timeline = adapter.get_timeline().clone();
+                    if let Err(e) =
+                        session_store.set_observed_timeline(&probe_session_id, timeline).await
+                    {
+                        debug!(
+                            session_id = %probe_session_id,
+                            error = %e,
+                            "Failed to persist the observed timeline with the agent version"
+                        );
+                    }
+                }
+            });
+            if let Some(stale) =
+                self.recording_version_probes.lock().await.insert(session_id.to_string(), probe)
+            {
+                stale.abort();
+            }
         }
 
         // Create a FilteredSnapshotPolicy if enabled
@@ -5625,9 +6258,11 @@ impl TaskExecutor {
         });
 
         // Create and start the bridge
-        let config = CommandTraceBridgeConfig {
-            socket_path: socket_path.clone(),
-        };
+        // No Anti-Halting Monitor here: the executor launches every session
+        // through `ah agent record`, whose recorder runs the session's live
+        // monitor on the bridge its shim reports to (this bridge only sees
+        // commands when the recorder does not inject the shim itself).
+        let config = CommandTraceBridgeConfig::new(socket_path.clone());
         let bridge = CommandTraceBridge::start(config, event_tx).await?;
 
         // Store the bridge so it stays alive and can be cleaned up later
@@ -6398,7 +7033,8 @@ impl TaskExecutor {
             self.cleanup_session_socket(&session_id).await;
 
             // Clean up command trace bridge if it exists
-            self.cleanup_command_trace_bridge(&session_id).await;
+            self.cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+                .await;
 
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
                 let already_terminal = internal_session.session.status.is_terminal();
@@ -6623,6 +7259,13 @@ impl TaskExecutor {
             self.transition_session_status(session_id, SessionStatus::Stopping, None)
                 .await?;
         }
+        // A launch still in progress has no process to retire yet: it learns
+        // of the stop from its fence and never starts the agent
+        // (`crate::launch_fence`). Waits while the launch is spawning, after
+        // which the process is registered and retired below.
+        self.launch_fences
+            .withdraw(session_id, crate::launch_fence::Withdrawal::Stopped)
+            .await;
 
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;
@@ -6632,7 +7275,8 @@ impl TaskExecutor {
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
-            self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+                .await;
             self.cleanup_session_snapshots(&session.session).await?;
             self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
@@ -6650,7 +7294,8 @@ impl TaskExecutor {
         self.cleanup_session_socket(session_id).await;
 
         // Clean up command trace bridge if it exists
-        self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
         self.cleanup_session_snapshots(&session.session).await?;
         self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
@@ -6666,7 +7311,7 @@ impl TaskExecutor {
     /// daemon's recording aggregator — where its recorder connects — keeps no
     /// control channel back to it. So `stop` and `cancel` marked the row and
     /// left every process running
-    /// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+    /// (issue `2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running`, fixed in `2466217bd8`).
     ///
     /// The launcher records that child's pid as the session's `pid_agent`, and
     /// the child is a `setsid` session leader, so its process **group** is the
@@ -6764,6 +7409,11 @@ impl TaskExecutor {
             self.transition_session_status(session_id, SessionStatus::Stopping, None)
                 .await?;
         }
+        // As in `stop_task`: a launch in progress learns of the cancel from
+        // its fence and never starts the agent.
+        self.launch_fences
+            .withdraw(session_id, crate::launch_fence::Withdrawal::Cancelled)
+            .await;
 
         #[cfg(unix)]
         let _runtime_signalled = if terminal {
@@ -6780,7 +7430,8 @@ impl TaskExecutor {
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
-            self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+                .await;
             self.cleanup_session_snapshots(&session.session).await?;
             self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
@@ -6796,7 +7447,8 @@ impl TaskExecutor {
         .await?;
 
         self.cleanup_session_socket(session_id).await;
-        self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
+            .await;
         self.cleanup_session_snapshots(&session.session).await?;
         self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
@@ -6809,7 +7461,16 @@ impl TaskExecutor {
     /// This gracefully shuts down the bridge, removes the socket file, and cleans
     /// up the ShimEventAdapter. The final ObservedEventTimeline is persisted to
     /// the session store before cleanup.
-    async fn cleanup_command_trace_bridge(&self, session_id: &str) {
+    ///
+    /// The final timeline carries the agent version, so the probe that records
+    /// it is settled first — how, `teardown` decides
+    /// ([`settle_recording_version_probe`]).
+    async fn cleanup_command_trace_bridge(&self, session_id: &str, teardown: TraceBridgeTeardown) {
+        let version_probe = self.recording_version_probes.lock().await.remove(session_id);
+        if let Some(version_probe) = version_probe {
+            settle_recording_version_probe(session_id, version_probe, teardown).await;
+        }
+
         // Clean up the ShimEventAdapter and persist final timeline
         {
             let mut adapters = self.shim_event_adapters.lock().await;
@@ -7909,7 +8570,7 @@ async fn build_session_link_resolver(
 /// ([`TaskExecutor::serve_prompt_subscriber`]). Before, that socket refused the
 /// frame ("expected RegisterSession"), so no session launched from the CLI
 /// could ever be driven by `ah session prompt`
-/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+/// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
 async fn serve_registered_prompt_subscriber(
     mut stream: BoxedIpcStream,
     session_id: String,
@@ -9200,6 +9861,162 @@ fn task_prompt_to_user_input_event(prompt: &str) -> SessionEvent {
     )
 }
 
+/// How long the executor waits for an agent's `--version` while recording
+/// its session — the bound `ah agent start` gives its own probe of the same
+/// binary. Past it the recording records no version.
+const RECORDED_AGENT_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How much longer a session whose agent exited on its own waits for a version
+/// probe still running. A `--version` answers in well under a second; one
+/// that has not answered by the time the agent is done and this has passed is
+/// not going to, and every other finished session's cleanup is queued behind
+/// this one.
+const RECORDED_AGENT_VERSION_COMPLETION_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a session's command trace bridge is being torn down, which decides how
+/// long its recording waits for the agent's version
+/// ([`settle_recording_version_probe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceBridgeTeardown {
+    /// The agent exited on its own. The version is still worth a short wait.
+    Finished,
+    /// A stop, a cancel, or a launch withdrawn before its agent started. The
+    /// caller is waiting for the session to be torn down, and bookkeeping for
+    /// its recording must not hold that up.
+    Interrupted,
+}
+
+/// Settle `session_id`'s recording version probe before its final timeline is
+/// persisted.
+///
+/// A [`TraceBridgeTeardown::Finished`] session waits for it, at most
+/// [`RECORDED_AGENT_VERSION_COMPLETION_WAIT`]; an
+/// [`TraceBridgeTeardown::Interrupted`] one does not wait. A probe still
+/// running then is aborted, and the recording records no version. Every
+/// adapter a recording probes (the forkable agents, see
+/// [`recorded_agent_version`]) spawns its `--version` with `kill_on_drop`, so
+/// aborting the probe kills the agent binary it is waiting on; the aborted task is awaited so
+/// that has happened by the time this returns.
+async fn settle_recording_version_probe(
+    session_id: &str,
+    mut probe: tokio::task::JoinHandle<()>,
+    teardown: TraceBridgeTeardown,
+) {
+    let wait = match teardown {
+        TraceBridgeTeardown::Finished => RECORDED_AGENT_VERSION_COMPLETION_WAIT,
+        TraceBridgeTeardown::Interrupted => Duration::ZERO,
+    };
+    if !wait.is_zero() && tokio::time::timeout(wait, &mut probe).await.is_ok() {
+        // Joined: it answered (or gave up) in time.
+        return;
+    }
+    if !probe.is_finished() {
+        debug!(
+            session_id = %session_id,
+            ?teardown,
+            "the agent's --version probe had not answered; its recording records no version"
+        );
+        probe.abort();
+    }
+    let _ = probe.await;
+}
+
+/// Where a recorded launch runs its agent's binary, as far as the executor
+/// knows it when the launch starts ([`recorded_agent_version`]).
+#[derive(Clone, Debug)]
+struct RecordedAgentLaunch {
+    /// What the launch adds to this server's environment for the agent's
+    /// process.
+    child_env: Vec<(String, String)>,
+    /// Whether the agent runs on this host at all, from the launch plan
+    /// ([`crate::sub_session_workspace::SubSessionLaunchPlan::agent_runs_on_this_host`]);
+    /// `true` for a launch without one.
+    runs_on_this_host: bool,
+}
+
+/// The agent type an executor recording of a session running `agent` is
+/// labelled with: the session's own agent (the spelling `ah agent start`
+/// launches it by, mapped as a dormant resume maps it).
+fn recorded_agent_type(agent: &ah_domain_types::AgentChoice) -> AgentType {
+    crate::resume_machinery::agent_type_for_name(agent.agent.software.cli_arg())
+}
+
+/// The version an executor recording of a session running `agent` records:
+/// the version the agent binary this launch runs reports.
+///
+/// The executor launches the agent through `ah agent start`, which resolves
+/// the binary with the agent's own adapter (`AH_<AGENT>_BINARY`, a user-local
+/// install, then `PATH`); the same adapter is asked here, as `ah agent start`
+/// asks it for its own version probe. The recording is then branchable on a
+/// server that no longer has the agent, since a fork stamps the version its
+/// source recorded (`specs/Native-Session-Migration.md` R5).
+///
+/// `None` — never a placeholder — when the agent is launched through an ACP
+/// command (the binary that runs is that command, not the agent's), when the
+/// launch runs the agent somewhere other than this host (a container or VM
+/// sandbox, a cloud variant: `launch.runs_on_this_host`), when the launch's
+/// environment (`launch.child_env`) redirects the agent binary, so the binary
+/// resolved here would not be the one that runs, when no branch can fork into
+/// the agent (its version is never stamped, and some such adapters report a
+/// fallback rather than a probed version), or when the agent does not report
+/// a version in time.
+async fn recorded_agent_version(
+    agent: &ah_domain_types::AgentChoice,
+    launch: &RecordedAgentLaunch,
+) -> Option<String> {
+    if agent.acp_stdio_launch_command.is_some() {
+        return None;
+    }
+    crate::handlers::sessions::native_fork_agent_type(agent)?;
+    if !launch.runs_on_this_host {
+        debug!("the launch runs its agent off this host; its recording records no version");
+        return None;
+    }
+    if let Some((name, _)) = child_env_redirecting_agent_binary(&launch.child_env) {
+        debug!(
+            variable = %name,
+            "the agent's environment redirects its binary; its recording records no version"
+        );
+        return None;
+    }
+    let adapter = ah_agents::agent_by_name(agent.agent.software.cli_arg())?;
+    match tokio::time::timeout(
+        RECORDED_AGENT_VERSION_PROBE_TIMEOUT,
+        adapter.detect_version(),
+    )
+    .await
+    {
+        Ok(Ok(version)) => Some(version.version),
+        Ok(Err(error)) => {
+            warn!(
+                agent = adapter.name(),
+                error = %error,
+                "could not detect the agent's version; its recording records none"
+            );
+            None
+        }
+        Err(_) => {
+            warn!(
+                agent = adapter.name(),
+                timeout_secs = RECORDED_AGENT_VERSION_PROBE_TIMEOUT.as_secs_f64(),
+                "the agent's --version probe did not answer in time; its recording records none"
+            );
+            None
+        }
+    }
+}
+
+/// The first variable of `child_env` that changes how the agent's binary is
+/// resolved (`AH_<AGENT>_BINARY`, or `PATH`) from what this server's own
+/// environment says.
+fn child_env_redirecting_agent_binary(child_env: &[(String, String)]) -> Option<&(String, String)> {
+    child_env.iter().find(|(name, value)| {
+        let resolves_binary =
+            name == "PATH" || (name.starts_with("AH_") && name.ends_with("_BINARY"));
+        resolves_binary && std::env::var_os(name).as_deref() != Some(std::ffi::OsStr::new(value))
+    })
+}
+
 /// Feed a core SessionEvent to the ShimEventAdapter.
 ///
 /// This converts the ah_core::task_manager::SessionEvent variants to the
@@ -9907,6 +10724,75 @@ mod tests {
     use super::*;
     use ah_core::agent_executor::AgentProcessOutcome;
 
+    /// M10: the executor hands a session's recorder the organization and the
+    /// session database its live Anti-Halting Monitor publishes to — the
+    /// pair `ah agent monitor` resolves the session's queue from — and only
+    /// the organization when the server's database is not a file another
+    /// process could open.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn anti_halting_recorder_env_names_the_session_queue() {
+        let env = anti_halting_recorder_env(Some(Path::new("/srv/ah/daemon.sqlite")), "org-7");
+        assert_eq!(
+            env,
+            vec![
+                ("AH_TENANT_ID".to_string(), "org-7".to_string()),
+                (
+                    "AH_DAEMON_DB_PATH".to_string(),
+                    "/srv/ah/daemon.sqlite".to_string()
+                ),
+            ]
+        );
+        let without = anti_halting_recorder_env(None, "org-7");
+        assert_eq!(
+            without[0],
+            ("AH_TENANT_ID".to_string(), "org-7".to_string())
+        );
+        assert_eq!(without.len(), 2);
+        assert_eq!(
+            without[1].0, NOTIFICATION_QUEUE_UNAVAILABLE_ENV,
+            "a server without a SQLite database says there is no queue"
+        );
+
+        // The session's organization and database win over an operator's
+        // overrides, and a stale database override goes with a missing one.
+        let mut env_vars = vec![
+            ("AH_TENANT_ID".to_string(), "org-operator".to_string()),
+            (
+                "AH_DAEMON_DB_PATH".to_string(),
+                "/elsewhere.sqlite".to_string(),
+            ),
+            ("HOME".to_string(), "/home/agent".to_string()),
+        ];
+        apply_anti_halting_recorder_env(
+            &mut env_vars,
+            Some(Path::new("/srv/ah/daemon.sqlite")),
+            "org-7",
+        );
+        let value = |env: &[(String, String)], key: &str| {
+            env.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(value(&env_vars, "AH_TENANT_ID"), ["org-7"]);
+        assert_eq!(
+            value(&env_vars, "AH_DAEMON_DB_PATH"),
+            ["/srv/ah/daemon.sqlite"]
+        );
+        assert_eq!(value(&env_vars, "HOME"), ["/home/agent"]);
+        let mut postgres_env = vec![(
+            "AH_DAEMON_DB_PATH".to_string(),
+            "/home/op/.ah/daemon.sqlite".to_string(),
+        )];
+        apply_anti_halting_recorder_env(&mut postgres_env, None, "org-7");
+        assert!(
+            value(&postgres_env, "AH_DAEMON_DB_PATH").is_empty(),
+            "never another database than the server's"
+        );
+        assert_eq!(
+            value(&postgres_env, NOTIFICATION_QUEUE_UNAVAILABLE_ENV).len(),
+            1
+        );
+    }
+
     /// Existing bookkeeping fixtures own no OS workload. Keep their original
     /// abort-and-join/Drop assertions while adapting to the cooperative handle:
     /// a cancellation request drops the wrapped future (running its `Drop`
@@ -9959,6 +10845,13 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     /// Restore process-global environment state even when a test panics.
+    ///
+    /// Only a `#[serial_test::serial(env)]` test may take one, and every other
+    /// test in this module is `#[serial_test::parallel(env)]`: under a plain
+    /// `cargo test` all of them share one process, and a `setenv` racing a
+    /// `getenv` on another thread — Rust's own lock covers only `std::env`,
+    /// not the C library's readers (SQLite's temp-dir lookup, the resolver,
+    /// `localtime`) — can crash it on macOS.
     struct EnvVarGuard {
         name: &'static str,
         original: Option<std::ffi::OsString>,
@@ -10106,6 +10999,7 @@ mod tests {
     /// per round died between round 1 and round 2 with "SDK token expired because
     /// task is terminal".
     #[test]
+    #[serial_test::parallel(env)]
     fn a_task_whose_sessions_are_all_sdk_sub_sessions_is_not_closed_by_them() {
         let sub_sessions = vec![
             session_record_with("completed", Some("implementation")),
@@ -10117,6 +11011,7 @@ mod tests {
     /// A task that launched a session of its own still reconciles from it, and
     /// still counts the sub-sessions beside it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_task_with_a_session_of_its_own_still_reconciles_from_all_of_them() {
         let own_only = vec![session_record_with("completed", None)];
         assert_eq!(
@@ -10142,6 +11037,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_task_owned_by_a_cli_run_counts_its_role_without_closing_sdk_tasks() {
         use std::io::Write as _;
         let mut log = ExecutorFailureLog::new("cli-parent-task-outcomes");
@@ -10254,6 +11150,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creation() {
         let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
             "resumed-runtime-native-args-{}-{}.log",
@@ -10262,25 +11159,42 @@ mod tests {
         ));
         std::fs::create_dir_all(log.parent().expect("log parent")).expect("create log directory");
         let _failure_log = M19FailureLog(log.clone());
+        let thread_id = "0199f0a0-1111-7222-8333-444455556666";
         let config = ah_core::AgentLaunchConfig::new_for_fork(
             AgentType::Codex,
             "/workspace/exact-resume".into(),
-            "/workspace/exact-resume/.codex/session.jsonl".into(),
+            format!(
+                "/workspace/exact-resume/.codex/sessions/2026/10/18/\
+                 rollout-2026-10-18T07-05-09-{thread_id}.jsonl"
+            )
+            .into(),
         )
+        .with_resume_identifier(thread_id)
         .with_extra_args(["--model", "gpt-test"]);
 
         let args = resumed_agent_cli_args(&config);
         std::fs::write(&log, format!("agent=codex args={args:?}\n")).expect("write test log");
         assert_eq!(resumed_agent_cli_name(&config.agent_type).unwrap(), "codex");
-        assert_eq!(args.first().map(String::as_str), Some("--"));
+        // The seeded rollout, for the launcher to carry into the CODEX_HOME
+        // Codex runs with, then `codex resume <uuid>` after the `--` that
+        // hands the rest of the command line to the native agent: the exact
+        // regenerated thread.
         assert_eq!(
-            args.iter().filter(|arg| arg.as_str() == "--session").count(),
-            1
+            args[..5],
+            [
+                "--resume-session-file".to_string(),
+                config
+                    .session_file_path
+                    .as_ref()
+                    .expect("session file")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--".to_string(),
+                "resume".to_string(),
+                thread_id.to_string()
+            ]
         );
-        assert!(
-            args.iter().any(|arg| arg == "/workspace/exact-resume/.codex/session.jsonl"),
-            "exact regenerated native session must reach the launched process"
-        );
+        assert!(!args.iter().any(|arg| arg == "--session"), "{args:?}");
         assert!(
             !args.iter().any(|arg| arg == "--cwd"),
             "executor supplies the restored workspace as cwd; native args must not request a second workspace"
@@ -10291,6 +11205,24 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A dormant session resumes under the agent CLI it was launched with:
+    /// the resume machinery's name-to-type mapping and the relaunch's
+    /// type-to-name mapping agree for every agent with a session writer.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
+        for name in [
+            "claude", "codex", "goose", "opencode", "gemini", "qwen", "grok", "agy",
+        ] {
+            let agent_type = crate::resume_machinery::agent_type_for_name(name);
+            assert_eq!(
+                resumed_agent_cli_name(&agent_type).unwrap(),
+                name,
+                "{agent_type:?}"
+            );
+        }
     }
 
     /// A provisioned workspace is handed over to exactly one continuation.
@@ -10308,6 +11240,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_provisioned_workspace_is_handed_over_to_one_continuation() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -10369,7 +11302,54 @@ mod tests {
         Ok(())
     }
 
+    /// SDS5: a launched session's environment carries its own capability
+    /// token and the session listener, appended after the operator's
+    /// overrides so an override naming the same variables cannot substitute
+    /// another token; an executor built without capabilities adds nothing.
     #[tokio::test]
+    async fn the_launch_environment_carries_the_sessions_own_capability_token() -> anyhow::Result<()>
+    {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let issuer = Arc::new(crate::sdk_auth::SdkTokenIssuer::with_secret(
+            b"k".repeat(32),
+        ));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+            .with_session_capabilities(crate::data_auth::SessionCapabilities::new(
+                Arc::clone(&issuer),
+                Some("127.0.0.1:41733".parse()?),
+            ));
+        let mut env = vec![
+            (
+                crate::data_auth::SESSION_TOKEN_ENV.to_string(),
+                "invented-override".to_string(),
+            ),
+            ("OTHER".to_string(), "kept".to_string()),
+        ];
+        executor.push_session_capability_env(&mut env, "ses-launch-1")?;
+        let tokens: Vec<&str> = env
+            .iter()
+            .filter(|(key, _)| key == crate::data_auth::SESSION_TOKEN_ENV)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(tokens.len(), 1, "exactly one token");
+        let claims = issuer.validate_session_capability(tokens[0])?;
+        assert_eq!(claims.sid, "ses-launch-1");
+        assert!(env.contains(&(
+            crate::data_auth::SESSION_URL_ENV.to_string(),
+            "http://127.0.0.1:41733/api/v1".to_string()
+        )));
+        assert!(env.contains(&("OTHER".to_string(), "kept".to_string())));
+
+        let bare = TaskExecutor::new(db, store, None);
+        let mut env = Vec::new();
+        bare.push_session_capability_env(&mut env, "ses-launch-1")?;
+        assert!(env.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn concurrent_resumed_launch_admission_cannot_orphan_a_runtime() -> anyhow::Result<()> {
         let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
             "resumed-runtime-atomic-admission-{}-{}.log",
@@ -10427,6 +11407,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn duplicate_resume_recipe_is_rejected_before_workspace_allocation() -> anyhow::Result<()>
     {
         let log = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
@@ -10503,6 +11484,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_working_copy_names_map_to_canonical_branch_cli_values() {
         let log_path =
             m64_log_path("rest-working-copy-cli-mapping").expect("create unique mapping log path");
@@ -10544,6 +11526,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn agent_process_cancellation_joins_before_returning() {
         struct DropProbe(Option<oneshot::Sender<()>>);
 
@@ -10657,6 +11640,7 @@ mod tests {
     /// multi-threaded to match production (`#[tokio::main]` in `main.rs`),
     /// though the awaited path no longer requires it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn agent_process_cancellation_joins_process_tree_retirement_before_returning() {
         let log_path = m64_log_path("agent-process-retirement-barrier")
             .expect("create unique retirement barrier log path");
@@ -10782,6 +11766,7 @@ mod tests {
     /// test above pins production's flavor and cannot observe a
     /// current-thread-only regression, so this pins the other one.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn agent_process_cancellation_joins_retirement_on_current_thread_runtime() {
         let log_path = m64_log_path("agent-process-retirement-current-thread")
             .expect("create unique current-thread retirement log path");
@@ -10893,6 +11878,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_stop_retains_process_owner_until_retry_joins() -> anyhow::Result<()> {
         let mut test_log = RetirementTestLog::new("cancelled-stop-retirement-owner")?;
         let log = &test_log.path;
@@ -10962,6 +11948,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_panicked_process_owner_cannot_authorize_rest_cleanup() -> anyhow::Result<()> {
         let mut test_log = RetirementTestLog::new("panicked-process-retirement-owner")?;
         let log = &test_log.path;
@@ -11135,27 +12122,32 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_stop_finished_owner_survives_completion_sweep() -> anyhow::Result<()> {
         cancelled_stop_completion_sweep_case(false, false).await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_cancel_finished_owner_survives_completion_sweep() -> anyhow::Result<()>
     {
         cancelled_stop_completion_sweep_case(true, false).await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_stop_after_completion_snapshot_retains_owner() -> anyhow::Result<()> {
         cancelled_stop_completion_sweep_case(false, true).await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cancelled_cancel_after_completion_snapshot_retains_owner() -> anyhow::Result<()> {
         cancelled_stop_completion_sweep_case(true, true).await
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_event_kind_summarizes_large_tool_payload() {
         let event = SessionEvent::tool_use(
             "writeFile".to_string(),
@@ -11169,6 +12161,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_provisioning_inherits_execution_environment() -> anyhow::Result<()> {
         use std::ffi::OsStr;
 
@@ -11223,6 +12216,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_workspace_provisioning_uses_visible_cache_root() -> anyhow::Result<()> {
         let log_path = m64_log_path("antigravity_workspace_provisioning_uses_visible_cache_root")?;
         #[cfg(windows)]
@@ -11260,6 +12254,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_workspace_cache_rejects_hidden_root() -> anyhow::Result<()> {
         let log_path = m64_log_path("antigravity_workspace_cache_rejects_hidden_root")?;
         #[cfg(windows)]
@@ -11284,6 +12279,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_workspace_cache_rejects_hidden_managed_suffix() -> anyhow::Result<()> {
         let log_path = m64_log_path("antigravity_workspace_cache_rejects_hidden_managed_suffix")?;
         #[cfg(windows)]
@@ -11325,6 +12321,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         let log_path = m64_log_path("workspace_provisioning_retains_cleanup_ownership")?;
         let output = ah_domain_types::WorkspacePrepareOutput {
@@ -11357,6 +12354,7 @@ mod tests {
     /// or following whatever is there.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_prompt_too_large_for_argv_travels_as_a_private_file() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().expect("tempdir");
@@ -11395,6 +12393,7 @@ mod tests {
     /// readable or writable beyond its owner — is refused, never used.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_planted_socket_directory_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().expect("tempdir");
@@ -11443,6 +12442,7 @@ mod tests {
     /// daemon launches them. Checked on a real child process.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_envelope_launch_scrubs_credentials_unrelated_to_its_agent() {
         let mut log =
             crate::sub_session_workspace::tests::TestLog::new("envelope-credential-scrub");
@@ -11450,6 +12450,7 @@ mod tests {
         let plan = crate::sub_session_workspace::SubSessionLaunchPlan {
             args: vec!["__enable_sandbox".to_string()],
             env: Vec::new(),
+            agent_runs_on_this_host: true,
         };
         assert_eq!(
             envelope_launch(None, AgentSoftware::Gemini.cli_arg(), &mut configured),
@@ -11504,13 +12505,8 @@ mod tests {
         let socket_dir = temp.path().join(long_component).join("sockets");
         std::fs::create_dir_all(&socket_dir).expect("create long socket dir");
 
-        let prior_socket_dir = std::env::var_os("AH_SOCKET_DIR");
-        std::env::set_var("AH_SOCKET_DIR", &socket_dir);
-        let path = rest_session_socket_path("e74e41ff-0ac6-4d70-ba30-2d446e4228ea");
-        match prior_socket_dir {
-            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
-            None => std::env::remove_var("AH_SOCKET_DIR"),
-        }
+        let path =
+            rest_session_socket_path(Some(&socket_dir), "e74e41ff-0ac6-4d70-ba30-2d446e4228ea");
 
         assert!(
             !path.starts_with(&socket_dir),
@@ -11529,6 +12525,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_llm_provider_env_includes_inline_hermetic_config() {
         let provider = test_llm_provider(Some("test-model"));
         let env_vars = opencode_llm_provider_env_vars(&provider, "test-key");
@@ -11566,6 +12563,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_llm_provider_env_includes_openai_and_codex_aliases() {
         let provider = test_llm_provider(Some("test-model"));
         let mut env_vars = Vec::new();
@@ -11612,6 +12610,7 @@ mod tests {
     /// is handed a fake one and bring-your-own-key through the deployment's own
     /// proxy is impossible by construction.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_default_provider_placeholder_does_not_displace_an_exported_credential() {
         let provider = test_placeholder_provider(None);
 
@@ -11641,6 +12640,7 @@ mod tests {
     /// A credential the deployment actually configured still wins, because that
     /// is a deliberate choice by whoever configured the deployment.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_configured_provider_key_still_displaces_an_exported_credential() {
         let provider = test_llm_provider(None); // api_key: "test-key" — a real one here
         let mut env_vars = vec![(
@@ -11663,6 +12663,7 @@ mod tests {
     /// placeholder into whichever alias happened to be empty would make the
     /// outcome a coin toss.
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_key_aliases_are_decided_as_one_credential() {
         let provider = test_placeholder_provider(None);
 
@@ -11689,6 +12690,7 @@ mod tests {
     /// a `GH_TOKEN` the operator supplied satisfies the first and none of the
     /// second, and Copilot refuses to start without the second.
     #[test]
+    #[serial_test::parallel(env)]
     fn copilot_github_identity_and_byok_key_stay_separate() {
         let provider = test_placeholder_provider(Some("test-model"));
 
@@ -11713,6 +12715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn configured_copilot_provider_pins_native_byok_contract_and_wins_precedence() {
         let provider = test_llm_provider(Some("gpt-5.4-production"));
         let mut env_vars = vec![
@@ -11756,6 +12759,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn copilot_provider_without_explicit_model_fails_before_environment_mutation() {
         for model in [None, Some("   ")] {
             let provider = test_llm_provider(model);
@@ -11776,6 +12780,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn amp_provider_uses_native_root_and_preserves_operator_key_for_placeholder() {
         let mut provider = test_placeholder_provider(Some("ignored-by-amp"));
         provider.base_url = Url::parse("https://provider.example.test/v1/").unwrap();
@@ -11798,6 +12803,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_placeholder_uses_operator_alias_in_inline_provider_config() {
         let provider = test_placeholder_provider(Some("opencode-production"));
         let mut env_vars = vec![(
@@ -11824,6 +12830,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_agent_software_has_an_explicit_credential_transport_category() {
         let complete: HashSet<_> = AgentSoftware::all()
             .iter()
@@ -11915,6 +12922,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_llm_provider_env_uses_grok_proxy_vars() {
         let provider = test_llm_provider(Some("grok-composer-2.5-fast"));
         let mut env_vars = Vec::new();
@@ -11946,6 +12954,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_rest_model_is_normalized_only_for_custom_llm_provider() {
         let provider = test_llm_provider(Some("test-model"));
 
@@ -11964,6 +12973,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_authorized_model_wins_over_webui_catalog_default_at_launch() {
         let provider = test_llm_provider(Some("gpt-5.4-production"));
         assert_eq!(
@@ -11989,6 +12999,7 @@ mod tests {
 
     /// Verifies recorder session events are persisted to store and broadcast.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
@@ -12111,6 +13122,7 @@ mod tests {
     /// and its char offsets correlate to the path substring within the actual
     /// thought text delivered to the client (the thought card's rendered text).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Result<()> {
         // A real workspace on disk with a real file the thought will cite.
         let workspace = tempfile::tempdir().expect("workspace tempdir");
@@ -12303,6 +13315,7 @@ mod tests {
     /// column range map to the right grid location (the path's cell on the second
     /// terminal line), and that the target resolves to the workspace file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<()> {
         // A real workspace on disk with a real file the terminal output cites.
         let workspace = tempfile::tempdir().expect("workspace tempdir");
@@ -12510,6 +13523,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
@@ -12621,6 +13635,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -12721,6 +13736,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_task_aborts_lingering_handle_for_terminal_session() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Completed).await?;
@@ -12758,6 +13774,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_cleans_provider_native_launch() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
@@ -12788,6 +13805,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_marks_nonzero_agent_outcome_failed() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
@@ -12832,6 +13850,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_persists_failed_agent_output_tail() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
@@ -12871,6 +13890,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_marks_parent_task_failed_after_last_session_fails()
     -> anyhow::Result<()> {
         let (executor, _store, session_id, task_id) =
@@ -12902,6 +13922,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_completed_tasks_preserves_existing_terminal_status() -> anyhow::Result<()> {
         let mut log =
             ExecutorFailureLog::new("cleanup-completed-tasks-preserves-existing-terminal-status");
@@ -12973,6 +13994,7 @@ mod tests {
     /// A plain local `queued` session is the control: it stays claimable, and
     /// placed sessions do not use up the claim limit ahead of it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_executor_never_claims_a_session_placed_on_a_hosted_executor()
     -> anyhow::Result<()> {
         let log = m64_log_path("o18-local-executor-skips-hosted-placements")?;
@@ -13138,6 +14160,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_executor_pause_resume_send_runtime_signals_and_update_state() -> anyhow::Result<()>
     {
         let (executor, store, session_id) =
@@ -13177,6 +14200,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_executor_cancel_sends_runtime_signal_aborts_handle_and_updates_state()
     -> anyhow::Result<()> {
         let (executor, store, session_id) =
@@ -13231,6 +14255,7 @@ mod tests {
     /// session of the task, slot or not. A session whose slot its task cannot
     /// honour is refused rather than launched with defaults.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_tasks_stored_launch_envelope_governs_every_session_across_a_restart()
     -> anyhow::Result<()> {
         let mut log =
@@ -13341,6 +14366,7 @@ mod tests {
     /// ended (failed) before its workspace was ready"), and a session naming no
     /// slot would have launched with the launcher defaults.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_session_claimed_before_its_row_is_written_launches_under_its_tasks_envelope()
     -> anyhow::Result<()> {
         let mut log =
@@ -13469,6 +14495,7 @@ mod tests {
                 request_digest: None,
                 principal: None,
                 scope_workspace: None,
+                binding: None,
             },
         )
         .await?;
@@ -13490,6 +14517,7 @@ mod tests {
     /// Falsifying mutation: reading the task only off the durable session row
     /// leaves the session without a contract, which turns this test red.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_claimed_before_its_row_launches_under_persisted_contract()
     -> anyhow::Result<()> {
         let mut log = crate::sub_session_workspace::tests::TestLog::new("contract-create-window");
@@ -13603,6 +14631,7 @@ mod tests {
     /// reads its own database and launches the session without the contract
     /// — the routing, not the fixture, finds it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_executor_reads_contracts_through_its_admission_database() -> anyhow::Result<()> {
         let admission = Arc::new(Database::open_in_memory().await?);
         let own = Arc::new(Database::open_in_memory().await?);
@@ -13662,6 +14691,7 @@ mod tests {
     /// persisted contract does not revive it. Negative control: before the
     /// unenrollment the same session launches.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_contract_whose_workspace_was_unenrolled_is_refused_at_dispatch() -> anyhow::Result<()>
     {
         let db = Arc::new(Database::open_in_memory().await?);
@@ -13748,10 +14778,11 @@ mod tests {
 
     #[async_trait]
     impl crate::models::SessionInsertProbe for HeldSessionInsert {
-        async fn row_written(&self, session_id: &str) {
+        async fn row_written(&self, session_id: &str) -> anyhow::Result<()> {
             self.held.lock().expect("held sessions").push(session_id.to_string());
             self.reached.notify_one();
             self.release.notified().await;
+            Ok(())
         }
     }
 
@@ -13807,6 +14838,7 @@ mod tests {
     /// replica exactly between writing the row and writing the parameters
     /// (no sleep can land there); the other replica looks at that moment.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_execution_session_is_never_visible_to_another_replica_without_its_labels()
     -> anyhow::Result<()> {
         let mut log =
@@ -13929,12 +14961,80 @@ mod tests {
         Ok(())
     }
 
+    /// A session insert whose request is cancelled before its row commits —
+    /// the insert future is dropped while its row is written but uncommitted
+    /// — leaves no session behind in the cache it published to first, and the
+    /// rolled-back row is not in the database either.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_cancelled_session_insert_leaves_no_cached_session() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("state.sqlite"), &PoolConfig::default())
+                .await?,
+        );
+        let probe = Arc::new(HeldSessionInsert::default());
+        let creator =
+            Arc::new(
+                DatabaseSessionStore::new(Arc::clone(&db)).with_insert_probe(
+                    Arc::clone(&probe) as Arc<dyn crate::models::SessionInsertProbe>
+                ),
+            );
+        let other_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let task = TaskId("cancelled-insert-task".to_string());
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        let template = other_store.create_session(&make_request()).await?.pop().expect("template");
+        let mut session = other_store.get_session(&template).await?.expect("template session");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        session.session.id = session_id.clone();
+        session.session.status = SessionStatus::Queued;
+        let params = launch_params_for(&session_id, "cancelled", &HashMap::new());
+
+        let insert = {
+            let creator = Arc::clone(&creator);
+            let task = task.0.clone();
+            tokio::spawn(async move {
+                creator.insert_session_for_team(session, Some(task), Some(params), None).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), probe.reached.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("the insert never reached the probe"))?;
+        assert!(
+            creator.get_session(&session_id).await?.is_some(),
+            "the insert published the session to its cache before the commit"
+        );
+
+        insert.abort();
+        assert!(insert.await.is_err_and(|error| error.is_cancelled()));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while creator.get_session(&session_id).await?.is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the cancelled insert's session is still cached"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(other_store.get_session(&session_id).await?.is_none());
+        Ok(())
+    }
+
     /// A queued session whose launch parameters are not durable yet (the
     /// task-creation path writes them after the row) is not runnable: no
     /// executor claims or starts it, and reading it does not pin its empty
     /// task in the reader's cache — once the parameters land, the same
     /// replica sees their labels and routes the session by them.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_queued_session_runs_only_once_its_launch_parameters_are_durable()
     -> anyhow::Result<()> {
         let mut log =
@@ -14031,6 +15131,7 @@ mod tests {
     /// binds as a script/workflow operation's execution whatever its labels
     /// say (defence in depth behind the atomic insert above).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_agent_path_claims_exclusively_and_refuses_an_operations_execution_session()
     -> anyhow::Result<()> {
         let mut log = crate::sub_session_workspace::tests::TestLog::new("agent-path-claim");
@@ -14126,6 +15227,7 @@ mod tests {
     /// launch — and an envelope the task no longer has, or a slot it does not
     /// declare, refuses the relaunch instead of falling back to the defaults.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope()
     -> anyhow::Result<()> {
         let mut log = crate::sub_session_workspace::tests::TestLog::new("resumed-launch-envelope");
@@ -14227,6 +15329,279 @@ mod tests {
         Ok(())
     }
 
+    /// Parse `argv` with the real `ah` CLI on the stack `ah` itself parses
+    /// on. `ah`'s `main` runs everything, Clap included, on
+    /// [`ah_core::async_entrypoint::run_on_entrypoint_stack`]'s enlarged
+    /// stack; building and matching the whole `ah` command tree in a debug
+    /// build needs more than a test thread's 2 MiB, under a test's own async
+    /// frames.
+    fn parse_ah_cli(argv: Vec<String>) -> Result<ah_cli::Cli, clap::Error> {
+        ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-parse", move || {
+            ah_cli::Cli::try_parse_from(argv)
+        })
+        .expect("spawn the ah CLI parse thread")
+    }
+
+    /// What [`parse_codex_launch`] reads back from a launch command line.
+    struct ParsedCodexLaunch {
+        prompt: Option<String>,
+        prompt_file: Option<PathBuf>,
+        non_interactive: bool,
+        resume_session_file: Option<PathBuf>,
+        native: Vec<String>,
+    }
+
+    /// The direct-launcher command line the executor runs a relaunch with
+    /// (`AgentExecutor::get_agent_command` for an in-place launch: the
+    /// launcher, its baseline flags, the positional prompt, the workspace),
+    /// followed by `extra_cli_args`, parsed by the real `ah` CLI. Returns the
+    /// launcher's prompt, its `--prompt-file`, whether it is non-interactive,
+    /// and the arguments it hands the native agent.
+    fn parse_codex_launch(
+        prompt: &str,
+        extra_cli_args: &[String],
+    ) -> anyhow::Result<ParsedCodexLaunch> {
+        let mut argv = vec![
+            "ah".to_string(),
+            "codex".to_string(),
+            "--no-record".to_string(),
+            "--no-sandbox".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+        ];
+        // An empty prompt is left out (`AgentExecutor::get_agent_command`).
+        if !prompt.is_empty() {
+            argv.push(prompt.to_string());
+        }
+        argv.extend(["--cwd".to_string(), "/workspace/resumed".to_string()]);
+        argv.extend(extra_cli_args.iter().cloned());
+        let parsed = parse_ah_cli(argv.clone())
+            .map_err(|error| anyhow::anyhow!("{argv:?} is refused: {error}"))?;
+        let Some(ah_cli::Commands::Codex(args)) = parsed.command else {
+            anyhow::bail!("{argv:?} is not a codex launch");
+        };
+        Ok(ParsedCodexLaunch {
+            prompt: args.prompt,
+            prompt_file: args.prompt_file,
+            non_interactive: args.common.non_interactive,
+            resume_session_file: args.common.resume_session_file,
+            native: args.extra_args,
+        })
+    }
+
+    /// A relaunch delivers the pending queued turn as its prompt, in the
+    /// session's own output mode: a non-interactive session takes the turn
+    /// and exits as its first launch did (`codex exec resume <uuid> -` with
+    /// the prompt on stdin), an interactive one opens the session with the
+    /// turn submitted. A relaunch with no turn opens the session
+    /// interactively (a non-interactive resume without a prompt refuses to
+    /// start). A turn too large for one argv element travels as a file.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode() -> anyhow::Result<()>
+    {
+        let mut log = crate::sub_session_workspace::tests::TestLog::new("relaunch-pending-turn");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut sessions = Vec::new();
+        for non_interactive in [true, false] {
+            let id = store.create_session(&make_request()).await?.pop().expect("session");
+            let mut internal = store.get_session(&id).await?.expect("session");
+            internal.output = Some(ah_rest_api_contract::OutputConfig {
+                non_interactive,
+                ..ah_rest_api_contract::OutputConfig::default()
+            });
+            store.update_session(&id, &internal).await?;
+            assert_eq!(
+                store.get_session(&id).await?.expect("session").non_interactive(),
+                non_interactive
+            );
+            sessions.push((id, non_interactive));
+        }
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let resumed = |pending_turn: Option<&str>| {
+            let mut config = ah_core::AgentLaunchConfig::for_resumed_fork(
+                AgentType::Codex,
+                "/workspace/resumed".into(),
+                "/workspace/resumed/.codex/sessions/rollout-thread.jsonl".into(),
+                Some("0199f1c2-0000-7000-8000-000000000001".to_string()),
+            );
+            config.pending_turn = pending_turn.map(str::to_string);
+            config
+        };
+        let native = vec![
+            "resume".to_string(),
+            "0199f1c2-0000-7000-8000-000000000001".to_string(),
+        ];
+        let seeded = PathBuf::from("/workspace/resumed/.codex/sessions/rollout-thread.jsonl");
+
+        for (session_id, non_interactive) in &sessions {
+            let config = resumed(Some("the queued turn"));
+            let inputs = executor.resumed_launch_inputs(session_id, &config).await?;
+            log.record(format!("non_interactive={non_interactive}: {inputs:?}"));
+            assert_eq!(inputs.prompt, "the queued turn");
+            let parsed = parse_codex_launch(&inputs.prompt, &inputs.extra_cli_args)?;
+            assert_eq!(parsed.prompt.as_deref(), Some("the queued turn"));
+            assert_eq!(parsed.prompt_file, None);
+            assert_eq!(parsed.non_interactive, *non_interactive);
+            assert_eq!(parsed.resume_session_file, Some(seeded.clone()));
+            assert_eq!(parsed.native, native);
+
+            let inputs = executor.resumed_launch_inputs(session_id, &resumed(None)).await?;
+            log.record(format!(
+                "no turn, non_interactive={non_interactive}: {inputs:?}"
+            ));
+            assert_eq!(inputs.prompt, "");
+            assert!(
+                !inputs.extra_cli_args.iter().any(|arg| arg == "--non-interactive"),
+                "a relaunch with nothing to deliver opens the session: {inputs:?}"
+            );
+            assert_eq!(
+                inputs.extra_cli_args,
+                resumed_agent_cli_args(&resumed(None))
+            );
+        }
+
+        let (session_id, _) = &sessions[0];
+        let large = "x".repeat(PROMPT_ARGV_LIMIT_BYTES + 1);
+        let inputs = executor.resumed_launch_inputs(session_id, &resumed(Some(&large))).await?;
+        assert_eq!(inputs.prompt, "");
+        let parsed = parse_codex_launch(&inputs.prompt, &inputs.extra_cli_args)?;
+        assert_eq!(parsed.prompt, None);
+        let prompt_file = parsed.prompt_file.expect("a large turn travels as a file");
+        assert_eq!(std::fs::read_to_string(&prompt_file)?, large);
+        assert!(parsed.non_interactive);
+        assert_eq!(parsed.native, native);
+        let _ = std::fs::remove_file(&prompt_file);
+        Ok(())
+    }
+
+    /// A session branch's child is launched in resume mode over the session
+    /// its branch seeded: its first launch names the seeded session for the
+    /// launcher to carry (`--resume-session-file`) and gains the native resume
+    /// arguments after the `--` that ends the launcher's options, appended
+    /// after every launcher flag the launch built, and its task prompt (the
+    /// injected message) stays the launch prompt. Its environment is the
+    /// launch's own: `HOME` and the agent's home variables are not pointed at
+    /// the workspace, so the launcher runs the agent where its credentials
+    /// are.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_branch_child_launch_resumes_its_seeded_session() -> anyhow::Result<()> {
+        let rollout = "/workspace/branch/.codex/sessions/rollout-thread.jsonl";
+        let resume = ah_core::AgentLaunchConfig::for_resumed_fork(
+            AgentType::Codex,
+            "/workspace/branch".into(),
+            rollout.into(),
+            Some("0199f1c2-0000-7000-8000-000000000002".to_string()),
+        );
+        let operator_env = vec![
+            ("HOME".to_string(), "/home/operator".to_string()),
+            (
+                "CODEX_HOME".to_string(),
+                "/home/operator/.codex".to_string(),
+            ),
+            ("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()),
+        ];
+        let mut env_vars = operator_env.clone();
+        let mut extra_cli_args = vec![
+            "--non-interactive".to_string(),
+            "--fs-snapshots".to_string(),
+            "disable".to_string(),
+        ];
+
+        append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+
+        assert_eq!(
+            env_vars, operator_env,
+            "the launch environment is unchanged"
+        );
+        let parsed = parse_codex_launch("continue from the branch", &extra_cli_args)?;
+        assert_eq!(parsed.prompt.as_deref(), Some("continue from the branch"));
+        assert!(parsed.non_interactive);
+        assert_eq!(parsed.resume_session_file, Some(PathBuf::from(rollout)));
+        assert_eq!(
+            parsed.native,
+            ["resume", "0199f1c2-0000-7000-8000-000000000002"].map(str::to_string)
+        );
+        Ok(())
+    }
+
+    /// Every resumable agent's resumed launch keeps `HOME` and names its
+    /// seeded session for the launcher; none of them points an agent home
+    /// variable (`HOME`, `USERPROFILE`, `CODEX_HOME`, `GROK_HOME`,
+    /// `CLAUDE_CONFIG_DIR`, the XDG directories) at the workspace.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn resumed_launches_keep_home_and_name_the_seeded_session() {
+        for (agent, session_file, id) in [
+            (
+                AgentType::ClaudeCode,
+                "/ws/.claude/projects/-ws/0b5c3f2e-6a1d-4c2b-9f8e-3d7a1e5b9c40.jsonl",
+                Some("0b5c3f2e-6a1d-4c2b-9f8e-3d7a1e5b9c40"),
+            ),
+            (
+                AgentType::Codex,
+                "/ws/.codex/sessions/2026/10/18/rollout-x-0199f1c2-0000-7000-8000-000000000002.jsonl",
+                Some("0199f1c2-0000-7000-8000-000000000002"),
+            ),
+            (
+                AgentType::Gemini,
+                "/ws/.gemini/tmp/ws/chats/session-2026-10-18T10-00-abcdef12.jsonl",
+                Some("abcdef12-0000-4000-8000-000000000000"),
+            ),
+            (
+                AgentType::Qwen,
+                "/ws/.qwen/projects/-ws/chats/abc.jsonl",
+                Some("abc"),
+            ),
+            (
+                AgentType::Grok,
+                "/ws/.grok/sessions/%2Fws/0199f1c2/chat_history.jsonl",
+                Some("0199f1c2"),
+            ),
+            (
+                AgentType::OpenCode,
+                "/ws/.local/share/opencode/opencode.db",
+                Some("ses_abc"),
+            ),
+            (
+                AgentType::Goose,
+                "/ws/.local/share/goose/sessions/sessions.db",
+                Some("20261018_1000000001"),
+            ),
+        ] {
+            let resume = ah_core::AgentLaunchConfig::for_resumed_fork(
+                agent.clone(),
+                "/ws".into(),
+                session_file.into(),
+                id.map(str::to_string),
+            );
+            let mut env_vars = vec![("HOME".to_string(), "/home/operator".to_string())];
+            let mut extra_cli_args = Vec::new();
+            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+            assert_eq!(
+                env_vars,
+                [("HOME".to_string(), "/home/operator".to_string())],
+                "{agent:?}"
+            );
+            let separator = extra_cli_args.iter().position(|arg| arg == "--").expect("--");
+            assert_eq!(
+                extra_cli_args[..separator],
+                [
+                    "--resume-session-file".to_string(),
+                    session_file.to_string()
+                ],
+                "{agent:?}"
+            );
+            assert_eq!(
+                extra_cli_args[separator + 1..],
+                resume.to_cli_args()[..extra_cli_args.len() - separator - 1],
+                "{agent:?}: the native resume arguments follow"
+            );
+        }
+    }
+
     fn make_request() -> CreateTaskRequest {
         CreateTaskRequest {
             execution_profile: None,
@@ -14287,6 +15662,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_launch_agent_agy() -> anyhow::Result<()> {
         let request_json = serde_json::json!({
             "prompt": "launch AntiGravity through REST",
@@ -14340,6 +15716,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_launch_agent_grok() -> anyhow::Result<()> {
         let request_json = serde_json::json!({
             "prompt": "launch Grok through REST",
@@ -14390,6 +15767,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_starting_point_selector_uses_rest_from_snapshot_only() -> anyhow::Result<()> {
         let store = InMemorySessionStore::new();
         let mut request = make_request();
@@ -14419,7 +15797,60 @@ mod tests {
         Ok(())
     }
 
+    /// A Grok session's `max_turns` reaches the agent through its environment.
+    ///
+    /// It used to ride after the launcher's `--` as `AH_GROK_MAX_TURNS=<n>`,
+    /// which only worked while the launcher re-read `KEY=VALUE` tokens there
+    /// as environment variables. Since arguments after `--` reach the Grok CLI
+    /// verbatim (Host-Home Launch Composition HL2), that token would be a
+    /// stray Grok argument and the limit would be lost.
     #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn grok_max_turns_setting_is_passed_in_the_agent_environment() -> anyhow::Result<()> {
+        let store = InMemorySessionStore::new();
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Grok;
+        request.agents[0]
+            .settings
+            .insert("max_turns".to_string(), serde_json::json!(12));
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        let grok = store.get_session(&session_id).await?.expect("cached session");
+
+        // An inherited value is replaced, not duplicated.
+        let mut env_vars = vec![
+            ("OTHER".to_string(), "kept".to_string()),
+            (GROK_MAX_TURNS_ENV.to_string(), "3".to_string()),
+        ];
+        assert_eq!(
+            apply_grok_max_turns_env(&grok.session, &mut env_vars),
+            Some(12)
+        );
+        assert_eq!(
+            env_vars,
+            vec![
+                ("OTHER".to_string(), "kept".to_string()),
+                (GROK_MAX_TURNS_ENV.to_string(), "12".to_string()),
+            ]
+        );
+
+        // The setting means nothing to any other agent: its environment is untouched.
+        let mut other_request = make_request();
+        other_request.agents[0]
+            .settings
+            .insert("max_turns".to_string(), serde_json::json!(12));
+        let other_id = store.create_session(&other_request).await?.pop().expect("session id");
+        let other = store.get_session(&other_id).await?.expect("cached session");
+        let mut env_vars = Vec::new();
+        assert_eq!(
+            apply_grok_max_turns_env(&other.session, &mut env_vars),
+            None
+        );
+        assert!(env_vars.is_empty(), "{env_vars:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -14488,7 +15919,7 @@ mod tests {
             "disable".to_string(),
         ]);
 
-        let parsed = ah_cli::Cli::try_parse_from(cli_args)?;
+        let parsed = parse_ah_cli(cli_args)?;
         let Some(ah_cli::Commands::Acp(acp_args)) = parsed.command else {
             panic!("expected ACP command");
         };
@@ -14503,6 +15934,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn grok_rest_sandbox_uses_launcher_semantics() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -14539,6 +15971,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fs_snapshots_launch_arg_is_not_duplicated() {
         let mut args = vec![
             "--fs-snapshots".to_string(),
@@ -14557,6 +15990,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cow_overlay_provider_selection_preserves_transport_and_native_preferences() {
         let zfs = vec!["zfs".to_string()];
         let btrfs = vec!["btrfs".to_string()];
@@ -14583,9 +16017,8 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_socket_dir(socket_dir.path());
 
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
@@ -14624,12 +16057,6 @@ mod tests {
             other => panic!("Unexpected message {:?}", other),
         }
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
@@ -14648,14 +16075,12 @@ mod tests {
         let mut log =
             ExecutorFailureLog::new("direct-noninteractive-delivery-reaches-recorder-terminal");
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
         let mut session = session_store.get_session(&session_id).await?.unwrap();
         session.session.status = SessionStatus::Running;
@@ -14759,14 +16184,12 @@ mod tests {
             "direct-noninteractive-feedback-answer-consumed-by-pending-request",
         );
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
         let mut session = session_store.get_session(&session_id).await?.unwrap();
         session.session.status = SessionStatus::Running;
@@ -14908,18 +16331,16 @@ mod tests {
         let mut log =
             ExecutorFailureLog::new("terminal-delivery-reaches-passthrough-session-socket");
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
 
         // Stand in for the passthrough recorder's follower socket.
-        let socket_path = rest_session_socket_path(&session_id);
+        let socket_path = rest_session_socket_path(Some(socket_dir.path()), &session_id);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&socket_path);
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)?;
@@ -14959,6 +16380,7 @@ mod tests {
     /// ordinary session id happens to begin with the prefix used by the
     /// pre-hardening ad-hoc prompt handshake.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_prompt_prefixed_session_id_is_not_a_prompt_subscriber() -> anyhow::Result<()> {
         let mut log =
             ExecutorFailureLog::new("legacy-prompt-prefix-is-neither-prompt-nor-recorder");
@@ -15003,6 +16425,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_rejects_empty_typed_prompt_registration() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("rest-executor-empty-prompt-registration");
         let db = Arc::new(Database::open_in_memory().await?);
@@ -15040,6 +16463,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_rejects_oversized_registration_before_payload() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("rest-executor-oversized-registration");
         let db = Arc::new(Database::open_in_memory().await?);
@@ -15074,6 +16498,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_stalled_registration_is_bounded() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("rest-executor-stalled-registration");
         // SQLx establishes its migration pool on background tasks guarded by
@@ -15114,6 +16539,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_rejects_oversized_recorder_frame_before_payload() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("rest-executor-oversized-recorder-frame");
         let db = Arc::new(Database::open_in_memory().await?);
@@ -15149,6 +16575,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_executor_stalled_prompt_writer_is_bounded_and_unregistered() -> anyhow::Result<()>
     {
         let mut log = ExecutorFailureLog::new("rest-executor-stalled-prompt-writer");
@@ -15216,14 +16643,12 @@ mod tests {
             "rest-executor-prompt-subscriber-delivers-structured-turn-once",
         );
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
         let mut session = session_store.get_session(&session_id).await?.unwrap();
         session.session.status = SessionStatus::Running;
@@ -15350,7 +16775,6 @@ mod tests {
         );
         let mut result_log = ExecutorResultLog::new(&log);
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let database_dir = tempfile::tempdir()?;
         let database_url = format!(
             "sqlite:{}?mode=rwc",
@@ -15358,11 +16782,10 @@ mod tests {
         );
         let db = Arc::new(Database::open(&database_url, &PoolConfig::default()).await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            None,
-        ));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_socket_dir(socket_dir.path()),
+        );
         let mut request = make_request();
         request.org_id = Some(uuid::Uuid::new_v4().to_string());
         let session_id = session_store.create_session(&request).await?.pop().unwrap();
@@ -15517,6 +16940,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_sender_cleanup_preserves_replacement_connection() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("recorder-sender-cleanup-preserves-replacement");
         let mut result_log = ExecutorResultLog::new(&log);
@@ -15580,6 +17004,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn typed_event_runner_does_not_replace_recorder_control_connection() -> anyhow::Result<()>
     {
         let mut log =
@@ -15696,6 +17121,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn truncated_recorder_stream_does_not_publish_terminal_status() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("truncated-recorder-no-terminal-publication");
         let mut result_log = ExecutorResultLog::new(&log);
@@ -15778,6 +17204,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_status_persistence_failure_is_not_acknowledged() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("terminal-status-persistence-failure-no-ack");
         let mut result_log = ExecutorResultLog::new(&log);
@@ -15879,6 +17306,7 @@ mod tests {
     /// Real SQLite trigger places a concurrent field change at the UPDATE
     /// boundary. A whole-record write overwrites it; a status-only write cannot.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_terminal_publication_preserves_intervening_fields() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("recorder-status-only-update");
         let mut result_log = ExecutorResultLog::new(&log);
@@ -15914,6 +17342,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_terminal_event_publishes_status_without_ack_or_duplicate_event()
     -> anyhow::Result<()> {
         use ssz::Encode as _;
@@ -15965,8 +17394,12 @@ mod tests {
         client.write_all(&payload).await?;
         client.shutdown().await?;
 
+        // A bound against a handler that never closes the connection, not a
+        // latency requirement: before it closes, the handler records the
+        // terminal status and captures the workspace (a `git` run), which took
+        // over a second in a full-suite run on a loaded host.
         let reverse_result = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             TaskManagerMessage::read_from(&mut client),
         )
         .await
@@ -16019,15 +17452,15 @@ mod tests {
 
     /// Verifies PTY backlog and live updates are recorded and broadcast to subscribers.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn pty_stream_backlog_and_live_updates_are_recorded() -> anyhow::Result<()> {
         use tokio::time::Duration;
 
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_socket_dir(socket_dir.path());
 
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
@@ -16071,12 +17504,6 @@ mod tests {
             live,
             TaskManagerMessage::PtyData(ref bytes) if bytes == b"tail"
         ));
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
 
         Ok(())
     }
@@ -16160,10 +17587,10 @@ mod tests {
     async fn the_executor_socket_cannot_take_a_sessions_recorder_route() -> anyhow::Result<()> {
         let mut log = ExecutorFailureLog::new("executor-socket-recorder-route");
         let socket_dir = tempfile::tempdir()?;
-        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_socket_dir(socket_dir.path());
         executor.ensure_task_manager_listener().await?;
         let socket = executor.task_manager_socket_path.clone();
         let _ = writeln!(log.file, "executor socket: {}", socket.display());
@@ -16285,6 +17712,7 @@ mod tests {
     /// at all is an error rather than a silent `Ok(())` (`inject_bytes` and
     /// `inject_resize` used to drop the input and report success).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn aggregator_attached_recorder_takes_terminal_input_and_missing_route_errors()
     -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
@@ -16411,6 +17839,7 @@ mod tests {
     /// Terminal frames an aggregator publishes reach `subscribe_pty`'s
     /// backlog — the source `/pty` and `/terminal` stream.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn published_terminal_frames_reach_the_pty_backlog() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -16425,13 +17854,13 @@ mod tests {
 
     /// Verifies inject_bytes writes raw bytes without appending newline.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn inject_bytes_writes_raw_without_newline() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_socket_dir(socket_dir.path());
 
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
@@ -16457,23 +17886,16 @@ mod tests {
             other => panic!("Unexpected message {:?}", other),
         }
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
     /// Verifies CommandTraceBridge is instantiated when command tracing is enabled.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn command_trace_bridge_starts_when_enabled() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
         let executor = TaskExecutor::with_options(
@@ -16483,7 +17905,8 @@ mod tests {
             true,
             false,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         assert!(
             executor.is_command_tracing_enabled(),
@@ -16495,7 +17918,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge manually (simulating what start_task would do)
-        let socket_path = executor.start_command_trace_bridge(&session_id).await?;
+        let socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // On Unix the IPC endpoint is a filesystem socket; on Windows it is
         // a named pipe that does not appear on the filesystem, so we only
@@ -16521,7 +17944,9 @@ mod tests {
         }
 
         // Clean up the bridge
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify cleanup removed the bridge
         {
@@ -16544,17 +17969,12 @@ mod tests {
             );
         }
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
     /// Verifies CommandTraceBridge is NOT instantiated when command tracing is disabled.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_trace_bridge_disabled_by_default() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -16572,6 +17992,7 @@ mod tests {
 
     /// Verifies the core event to API event conversion works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_start_event() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -16609,6 +18030,7 @@ mod tests {
 
     /// Verifies command chunk events are converted correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_chunk_event() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -16660,6 +18082,7 @@ mod tests {
 
     /// Verifies command end events are converted correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_end_event() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -16701,12 +18124,11 @@ mod tests {
 
     /// Verifies ShimEventAdapter is created when command trace bridge starts.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn shim_event_adapter_is_created_with_bridge() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
         let executor = TaskExecutor::with_options(
@@ -16716,14 +18138,15 @@ mod tests {
             true,
             false,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify both the bridge and adapter were created
         {
@@ -16742,7 +18165,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify both were cleaned up
         {
@@ -16760,17 +18185,12 @@ mod tests {
             );
         }
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
     /// Verifies feed_event_to_adapter correctly converts events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_feed_event_to_adapter_command_events() {
         use ah_core::observed_events::{AgentType, ObservedEventKind, SessionMetadata};
         use ah_core::task_manager::SessionEvent as CoreEvent;
@@ -16834,6 +18254,7 @@ mod tests {
 
     /// Verifies feed_event_to_adapter correctly handles FileWrite events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_feed_event_to_adapter_file_write() {
         use ah_core::observed_events::{
             AgentType, FileModificationType, ObservedEventKind, SessionMetadata,
@@ -16878,6 +18299,7 @@ mod tests {
 
     /// Verifies should_update_timeline returns correct values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_should_update_timeline() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -16938,12 +18360,11 @@ mod tests {
 
     /// Verifies timeline is persisted to session store on cleanup.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn timeline_persisted_on_cleanup() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled
         let executor = TaskExecutor::with_options(
@@ -16953,14 +18374,15 @@ mod tests {
             true,
             false,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Manually add an event to the adapter's timeline
         {
@@ -16988,7 +18410,9 @@ mod tests {
         }
 
         // Clean up - this should persist the timeline
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify timeline was persisted to session store
         let stored_timeline = session_store.get_observed_timeline(&session_id).await?;
@@ -17000,24 +18424,503 @@ mod tests {
         let timeline = stored_timeline.unwrap();
         assert_eq!(timeline.len(), 1, "Timeline should have one event");
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
+        Ok(())
+    }
 
+    /// Record a session running `software` through the executor's command
+    /// trace bridge, with `binary_env` (the agent's `AH_<AGENT>_BINARY`)
+    /// naming a stand-in agent whose `--version` prints `version_output`,
+    /// and return the timeline the executor persisted for it.
+    ///
+    /// The stand-in keeps the real agent off the test: only its `--version`
+    /// is asked, and that is all the recording needs from it.
+    #[cfg(unix)]
+    async fn record_with_stand_in_agent(
+        socket_dir: &Path,
+        software: AgentSoftware,
+        binary_env: &'static str,
+        version_output: &str,
+        bin_dir: &Path,
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
+    ) -> anyhow::Result<(
+        ah_core::observed_events::ObservedEventTimeline,
+        InternalSession,
+    )> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let stand_in = bin_dir.join(format!("stand-in-{}", software.cli_arg()));
+        // The stand-in leaves a marker once it has answered, so the session
+        // below finishes only after the probe could have heard it: a
+        // finished session waits for its probe only a few seconds, and under
+        // a loaded test run starting `/bin/sh` alone can take longer.
+        let answered = bin_dir.join(format!("stand-in-{}.answered", software.cli_arg()));
+        std::fs::write(
+            &stand_in,
+            format!(
+                "#!/bin/sh\necho '{version_output}'\n: > '{}'\n",
+                answered.display()
+            ),
+        )?;
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))?;
+        let _binary = EnvVarGuard::set(binary_env, &stand_in);
+
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            false,
+            None,
+        )
+        .with_socket_dir(socket_dir);
+        let mut request = make_request();
+        request.agents[0].agent.software = software;
+        let ids = session_store.create_session(&request).await?;
+        let session_id = ids.first().cloned().expect("session id");
+
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], plan).await?;
+        // A launch whose agent runs on this host probes its version; wait
+        // (bounded, as a hang guard: the assertions decide) until the
+        // stand-in has answered.
+        if plan.is_none_or(|plan| plan.agent_runs_on_this_host) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !answered.exists() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        {
+            let mut adapters = executor.shim_event_adapters.lock().await;
+            let adapter = adapters.get_mut(&session_id).expect("the session's adapter");
+            // One command the agent ran: a tool call every fork writer
+            // carries into the session it writes.
+            let ts = chrono::Utc::now();
+            feed_event_to_adapter(
+                adapter,
+                &ah_core::task_manager::SessionEvent::CommandStart {
+                    execution_id: "1".to_string(),
+                    executable: "/bin/bash".to_string(),
+                    args: vec!["-c".to_string(), "echo base > story.txt".to_string()],
+                    pid: 4242,
+                    parent_pid: Some(4241),
+                    cwd: Some("/workspace".to_string()),
+                    ts,
+                },
+            );
+            feed_event_to_adapter(
+                adapter,
+                &ah_core::task_manager::SessionEvent::CommandEnd {
+                    execution_id: "1".to_string(),
+                    exit_code: Some(0),
+                    signal: None,
+                    ts: ts + chrono::Duration::milliseconds(5),
+                },
+            );
+        }
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
+
+        let timeline = session_store
+            .get_observed_timeline(&session_id)
+            .await?
+            .expect("the executor persists the recording");
+        let session = session_store.get_session(&session_id).await?.expect("the session");
+        Ok((timeline, session))
+    }
+
+    /// An executor recording is labelled with the session's agent and
+    /// records the version the agent binary the launch runs reports
+    /// (`specs/Native-Session-Migration.md` R5), and a branch of it is then
+    /// seeded on a server that no longer has that agent: the fork is stamped
+    /// with the recorded version.
+    #[cfg(unix)]
+    async fn executor_recording_is_branchable_without_the_agent(
+        software: AgentSoftware,
+        binary_env: &'static str,
+        version_output: &str,
+        expected_type: AgentType,
+        expected_version: &str,
+        stamped: &str,
+    ) -> anyhow::Result<()> {
+        let socket_dir = tempfile::tempdir()?;
+        let bin_dir = tempfile::tempdir()?;
+
+        let (timeline, mut parent) = record_with_stand_in_agent(
+            socket_dir.path(),
+            software,
+            binary_env,
+            version_output,
+            bin_dir.path(),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            timeline.agent_type, expected_type,
+            "the recording names its agent"
+        );
+        assert_eq!(
+            timeline.session.agent_version.as_deref(),
+            Some(expected_version),
+            "the recording carries the version the launched agent reports"
+        );
+        assert_eq!(timeline.len(), 1, "the recorded event is kept");
+
+        // The agent is gone from the server.
+        let missing = bin_dir.path().join("no-such-agent");
+        let _missing = EnvVarGuard::set(binary_env, &missing);
+
+        let workspace = tempfile::tempdir()?;
+        let workspace_path = workspace.path().join("branch");
+        std::fs::create_dir_all(&workspace_path)?;
+        parent.session.workspace.mount_path = workspace_path.to_string_lossy().to_string();
+        parent.observed_timeline = Some(timeline);
+        let snapshot = ah_rest_api_contract::SnapshotMetadata {
+            id: "snapshot-recorded".to_string(),
+            content_id: "ah1s:recorded".to_string(),
+            algorithm: "b3".to_string(),
+            root_hash: "recorded".to_string(),
+            size_bytes: 0,
+            workspace_path: workspace_path.to_string_lossy().to_string(),
+            session_id: Some(parent.session.id.clone()),
+            branch_id: None,
+            name: Some("fork point".to_string()),
+            created_at: chrono::Utc::now(),
+        };
+        let seeded = crate::handlers::sessions::seed_native_session_for_branch(
+            &parent,
+            &parent.session.agent,
+            &snapshot,
+            &workspace_path,
+            "continue from the branch",
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("the branch is seeded without the agent: {err:?}"))?
+        .expect("the agent has a fork writer");
+        let written = std::fs::read_to_string(&seeded.session_file_path)?;
+        assert!(
+            written.contains(stamped),
+            "the fork is stamped with the recorded version ({stamped}): {written}"
+        );
+        assert!(
+            !written.contains(&missing.display().to_string()),
+            "the missing agent is never asked"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_codex_executor_recording_carries_codex_and_its_version() -> anyhow::Result<()> {
+        executor_recording_is_branchable_without_the_agent(
+            AgentSoftware::Codex,
+            "AH_CODEX_BINARY",
+            "codex-cli 0.128.7",
+            AgentType::Codex,
+            "0.128.7",
+            r#""cli_version":"0.128.7""#,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_claude_executor_recording_carries_claude_code_and_its_version() -> anyhow::Result<()>
+    {
+        executor_recording_is_branchable_without_the_agent(
+            AgentSoftware::Claude,
+            "AH_CLAUDE_BINARY",
+            "2.1.77 (Claude Code)",
+            AgentType::ClaudeCode,
+            "2.1.77",
+            r#""version":"2.1.77""#,
+        )
+        .await
+    }
+
+    /// A session launched through an ACP command runs that command, not the
+    /// agent's binary, so its recording names the agent and records no
+    /// version rather than one the session never ran.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_acp_launched_recording_records_no_version() -> anyhow::Result<()> {
+        let mut agent = make_request().agents.remove(0);
+        agent.agent.software = AgentSoftware::Codex;
+        agent.acp_stdio_launch_command = Some(
+            AcpLaunchCommand::from_command_string("mock-agent --acp")
+                .map_err(anyhow::Error::msg)?,
+        );
+        assert_eq!(recorded_agent_type(&agent), AgentType::Codex);
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&[])).await,
+            None
+        );
+        Ok(())
+    }
+
+    /// A launch whose environment points the agent at another binary than
+    /// the one this server resolves runs that other binary, so the recording
+    /// records no version rather than the version of a binary that never ran.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_launch_that_redirects_the_agent_binary_records_no_version() {
+        let mut agent = make_request().agents.remove(0);
+        agent.agent.software = AgentSoftware::Codex;
+        let elsewhere = "/nonexistent/ah-test/redirected-codex";
+        let child_env = vec![("AH_CODEX_BINARY".to_string(), elsewhere.to_string())];
+        assert_eq!(
+            child_env_redirecting_agent_binary(&child_env).map(|(name, _)| name.as_str()),
+            Some("AH_CODEX_BINARY")
+        );
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&child_env)).await,
+            None
+        );
+        // Variables that do not resolve the binary redirect nothing.
+        let unrelated = vec![("AH_SOCKET_DIR".to_string(), "/tmp/elsewhere".to_string())];
+        assert_eq!(child_env_redirecting_agent_binary(&unrelated), None);
+    }
+
+    /// A launch on this host whose environment adds `child_env`.
+    fn on_this_host(child_env: &[(String, String)]) -> RecordedAgentLaunch {
+        RecordedAgentLaunch {
+            child_env: child_env.to_vec(),
+            runs_on_this_host: true,
+        }
+    }
+
+    /// The launch plan a task envelope with `sandbox_type` renders.
+    #[cfg(unix)]
+    fn sandboxed_launch_plan(
+        sandbox_type: &str,
+    ) -> crate::sub_session_workspace::SubSessionLaunchPlan {
+        let envelope = ah_rest_api_contract::SubSessionLaunchEnvelope {
+            sandbox: true,
+            sandbox_type: Some(sandbox_type.to_string()),
+            ..Default::default()
+        };
+        crate::sub_session_workspace::launch_plan(Some(&envelope), &HashMap::new())
+            .expect("a valid envelope")
+            .expect("an envelope yields a plan")
+    }
+
+    /// A launch whose envelope runs the agent in a container or a VM runs the
+    /// binary inside that image, not the one this server resolves, so its
+    /// recording records no version — even though this host has an agent
+    /// that answers `--version`. The host-local sandbox runs this host's
+    /// binary, and its recording carries that binary's version.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_launch_that_runs_its_agent_in_a_container_or_vm_records_no_version()
+    -> anyhow::Result<()> {
+        let socket_dir = tempfile::tempdir()?;
+        for (sandbox_type, expected) in [
+            ("vm", None),
+            ("devcontainer", None),
+            ("local", Some("0.128.7")),
+        ] {
+            let plan = sandboxed_launch_plan(sandbox_type);
+            assert_eq!(plan.agent_runs_on_this_host, expected.is_some());
+            let bin_dir = tempfile::tempdir()?;
+            let (timeline, _) = record_with_stand_in_agent(
+                socket_dir.path(),
+                AgentSoftware::Codex,
+                "AH_CODEX_BINARY",
+                "codex-cli 0.128.7",
+                bin_dir.path(),
+                Some(&plan),
+            )
+            .await?;
+            assert_eq!(timeline.agent_type, AgentType::Codex);
+            assert_eq!(
+                timeline.session.agent_version.as_deref(),
+                expected,
+                "--sandbox-type {sandbox_type}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Copilot has no fork writer, so no branch stamps its version, and its
+    /// recording records none — by design, not because its adapter cannot be
+    /// found: `agent_by_name` resolves the REST spelling `copilot`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_copilot_recording_records_no_version_because_copilot_cannot_be_forked() {
+        let mut agent = make_request().agents.remove(0);
+        agent.agent.software = AgentSoftware::Copilot;
+        assert_eq!(
+            crate::handlers::sessions::native_fork_agent_type(&agent),
+            None
+        );
+        assert!(ah_agents::agent_by_name(AgentSoftware::Copilot.cli_arg()).is_some());
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&[])).await,
+            None
+        );
+    }
+
+    /// Whether `pid` is gone: no such process, or a zombie no one has reaped
+    /// yet (it has exited; only its exit status is left).
+    #[cfg(unix)]
+    fn process_is_gone(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'))
+            .unwrap_or(false)
+    }
+
+    /// Stop (or cancel) a recorded session right after it started, while its
+    /// agent's `--version` hangs: the call returns promptly instead of waiting
+    /// out the probe, the hung binary is killed, and the final timeline is
+    /// persisted without a version.
+    #[cfg(unix)]
+    async fn tearing_down_a_session_does_not_wait_for_its_version_probe(
+        cancel: bool,
+    ) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let socket_dir = tempfile::tempdir()?;
+        let bin_dir = tempfile::tempdir()?;
+        let pid_file = bin_dir.path().join("version-probe.pid");
+        let hanging = bin_dir.path().join("hanging-codex");
+        // `exec`, so the pid it records is the process the probe waits on.
+        std::fs::write(
+            &hanging,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 120\n",
+                pid_file.display()
+            ),
+        )?;
+        std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755))?;
+        let _binary = EnvVarGuard::set("AH_CODEX_BINARY", &hanging);
+
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::with_options(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+            true,
+            false,
+            None,
+        )
+        .with_socket_dir(socket_dir.path());
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Codex;
+        let session_id = session_store.create_session(&request).await?.pop().expect("session id");
+        executor.start_command_trace_bridge(&session_id, &[], None).await?;
+
+        // The probe is running the hung binary.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the version probe never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!process_is_gone(pid), "the probed binary is hanging");
+
+        let started = std::time::Instant::now();
+        if cancel {
+            executor.cancel_task(&session_id).await?;
+        } else {
+            executor.stop_task(&session_id).await?;
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(3),
+            "the {} returns without waiting for the version probe ({took:?})",
+            if cancel { "cancel" } else { "stop" }
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !process_is_gone(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hung --version binary (pid {pid}) is killed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            executor.recording_version_probes.lock().await.is_empty(),
+            "no probe is left behind"
+        );
+        let timeline = session_store
+            .get_observed_timeline(&session_id)
+            .await?
+            .expect("the final timeline is persisted");
+        assert_eq!(timeline.agent_type, AgentType::Codex);
+        assert_eq!(timeline.session.agent_version, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn stopping_a_session_does_not_wait_for_its_version_probe() -> anyhow::Result<()> {
+        tearing_down_a_session_does_not_wait_for_its_version_probe(false).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn cancelling_a_session_does_not_wait_for_its_version_probe() -> anyhow::Result<()> {
+        tearing_down_a_session_does_not_wait_for_its_version_probe(true).await
+    }
+
+    /// A session whose agent exited on its own waits a bounded time for a
+    /// version probe still running, then persists its timeline without one
+    /// and kills the hung binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_finished_session_waits_a_bounded_time_for_its_version_probe() -> anyhow::Result<()> {
+        let hung = tokio::spawn(std::future::pending::<()>());
+        let started = std::time::Instant::now();
+        settle_recording_version_probe("finished", hung, TraceBridgeTeardown::Finished).await;
+        let took = started.elapsed();
+        assert!(
+            took >= RECORDED_AGENT_VERSION_COMPLETION_WAIT
+                && took < RECORDED_AGENT_VERSION_COMPLETION_WAIT + Duration::from_secs(3),
+            "waited {took:?}"
+        );
+        // A probe that answers in time is waited for, not aborted.
+        let (done_tx, done_rx) = oneshot::channel();
+        let answering = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = done_tx.send(());
+        });
+        settle_recording_version_probe("finished", answering, TraceBridgeTeardown::Finished).await;
+        assert!(done_rx.await.is_ok(), "the probe ran to completion");
         Ok(())
     }
 
     /// Verifies FilteredSnapshotPolicy is instantiated when both command tracing
     /// and filtered snapshot policy are enabled.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn filtered_snapshot_policy_instantiated_when_enabled() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing AND filtered snapshot policy enabled
         let executor = TaskExecutor::with_options(
@@ -17027,7 +18930,8 @@ mod tests {
             true, // enable_command_tracing
             true, // enable_filtered_snapshot_policy
             None, // expected_events_socket_path - none for this test
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         assert!(
             executor.is_command_tracing_enabled(),
@@ -17043,7 +18947,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge - this should also create the policy
-        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify the policy was created for this session
         {
@@ -17055,7 +18959,9 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         // Verify policy was removed during cleanup
         {
@@ -17066,23 +18972,16 @@ mod tests {
             );
         }
 
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
-
         Ok(())
     }
 
     /// Verifies FilteredSnapshotPolicy is NOT instantiated when disabled.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn filtered_snapshot_policy_not_instantiated_when_disabled() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with command tracing enabled but filtered policy disabled
         let executor = TaskExecutor::with_options(
@@ -17092,7 +18991,8 @@ mod tests {
             true,  // enable_command_tracing
             false, // enable_filtered_snapshot_policy - disabled
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         assert!(
             executor.is_command_tracing_enabled(),
@@ -17108,7 +19008,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify NO policy was created for this session
         {
@@ -17120,25 +19020,20 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         Ok(())
     }
 
     /// Verifies that adding expected events to the policy works correctly.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn add_expected_event_to_policy() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with filtered snapshot policy enabled
         let executor = TaskExecutor::with_options(
@@ -17148,14 +19043,15 @@ mod tests {
             true, // enable_command_tracing
             true, // enable_filtered_snapshot_policy
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge - this creates the policy
-        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
@@ -17182,25 +19078,20 @@ mod tests {
         }
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         Ok(())
     }
 
     /// Verifies that check_filtered_snapshot returns correct decisions.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn check_filtered_snapshot_decision() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with filtered snapshot policy enabled
         let executor = TaskExecutor::with_options(
@@ -17210,14 +19101,15 @@ mod tests {
             true,
             true,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event for write_file
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
@@ -17268,25 +19160,20 @@ mod tests {
         );
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         Ok(())
     }
 
     /// Verifies that observed events NOT in expected timeline don't trigger snapshots.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn spurious_events_filtered_out() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
-        let prior_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
-        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
 
         // Create executor with filtered snapshot policy enabled
         let executor = TaskExecutor::with_options(
@@ -17296,14 +19183,15 @@ mod tests {
             true,
             true,
             None,
-        );
+        )
+        .with_socket_dir(socket_dir.path());
 
         // Create a session
         let ids = session_store.create_session(&make_request()).await?;
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event for a specific file
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
@@ -17342,13 +19230,9 @@ mod tests {
         );
 
         // Clean up
-        executor.cleanup_command_trace_bridge(&session_id).await;
-
-        if let Some(prev) = prior_socket_dir {
-            std::env::set_var("AH_SOCKET_DIR", prev);
-        } else {
-            std::env::remove_var("AH_SOCKET_DIR");
-        }
+        executor
+            .cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
+            .await;
 
         Ok(())
     }
@@ -17365,6 +19249,7 @@ mod tests {
     /// - Sets input_type to "text" (core doesn't support audio distinction)
     /// - Maps author to user_name
     #[test]
+    #[serial_test::parallel(env)]
     fn test_user_input_forwarded_with_type() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -17409,6 +19294,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_prompt_to_user_input_event_preserves_prompt() {
         let api_event = task_prompt_to_user_input_event("Create a utils module");
 
@@ -17438,6 +19324,7 @@ mod tests {
     /// that conversion preserves the file path. Note that line ranges (start_line,
     /// end_line) are not available in core events and will be None.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_read_range_mapping() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -17480,6 +19367,7 @@ mod tests {
     /// The core TurnComplete event carries stop_reason and token usage from the
     /// LLM API response. This test verifies the conversion preserves all fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_turn_complete_forwarded() {
         use ah_core::task_manager::SessionEvent as CoreEvent;
 
@@ -17531,6 +19419,7 @@ mod tests {
     /// - PlanEntryStatus::Completed -> "completed"
     /// - Numeric priority to "high"/"medium"/"low" strings
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_forwarded_with_status() {
         use ah_core::task_manager::{PlanEntry, PlanEntryStatus, SessionEvent as CoreEvent};
 
@@ -17599,6 +19488,7 @@ mod tests {
     /// returns None for events that don't have a direct core->API mapping, and that
     /// Diff generation happens through a different path (auto_snapshot::create_snapshot).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_diff_forwarded() {
         // Diff events are NOT created via convert_core_event_to_api_event.
         // They are created by auto_snapshot::create_snapshot when a FileEdit
@@ -17642,6 +19532,7 @@ mod tests {
     /// TaskExecutor holds a StartingPointProvider that can be used for workspace provisioning.
     /// This test verifies the default stub provider is wired correctly and returns empty stats.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_executor_provision_via_provider() {
         let db = Arc::new(Database::open_in_memory().await.expect("db"));
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -17683,6 +19574,7 @@ mod tests {
     /// The search needle is constructed at runtime so that this test's own source
     /// code does not contain the literal and trigger a false positive.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rest_no_snapshot_cache_references() {
         // Build the search needle at runtime to avoid a self-referential match.
         let needle = format!("{}Cache", "Snapshot");
@@ -17770,6 +19662,7 @@ mod tests {
     /// correctly with the executor lifecycle. This exercises the full path that
     /// the REST handler would take without needing a running HTTP server.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn e2e_rest_task_creation_with_starting_point() {
         let db = Arc::new(Database::open_in_memory().await.expect("db"));
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -18882,6 +20775,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_auto_selects_tracked_branch_image() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_launch_auto_selects_tracked_branch_image")?;
         std::fs::write(&log_path, b"starting M64 auto image launch test\n")?;
@@ -18958,6 +20852,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -19096,6 +20991,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome()
     -> anyhow::Result<()> {
         let log_path =
@@ -19205,6 +21101,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest()
     -> anyhow::Result<()> {
         let log_path =
@@ -19437,6 +21334,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_task_launch_delegates_remote_rest_and_cleans_retained_mock_vm()
     -> anyhow::Result<()> {
         let log_path =
@@ -19681,6 +21579,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_monitor_retains_until_remote_terminal()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -19729,6 +21628,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_monitor_cleans_already_terminal_remote()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -19773,6 +21673,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_monitor_retries_status_read_errors()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -19827,6 +21728,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_cold_executor_cleans_after_terminal()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -19895,6 +21797,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_retains_running_remote()
     -> anyhow::Result<()> {
         let log_path =
@@ -19955,6 +21858,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_ignores_malformed_payloads()
     -> anyhow::Result<()> {
         let log_path =
@@ -20003,6 +21907,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_is_idempotent() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_reconcile_remote_rest_handoff_cleanup_is_idempotent")?;
         std::fs::write(
@@ -20073,6 +21978,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_no_launcher_remains_pending()
     -> anyhow::Result<()> {
         let log_path =
@@ -20135,6 +22041,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_false_cleanup_remains_pending()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -20219,6 +22126,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_reconcile_remote_rest_handoff_cleanup_empty_terminal_false_cleanup_retries()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -20294,6 +22202,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_terminal_stop_defers_cleanup_until_remote_terminal()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -20349,6 +22258,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_terminal_cancel_defers_cleanup_until_remote_terminal()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -20404,6 +22314,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -20523,6 +22434,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -20654,6 +22566,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_builds_layer4_on_miss_and_fails_closed() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_launch_clean_builds_layer4_on_miss_and_fails_closed")?;
         std::fs::write(&log_path, b"starting M64 clean build-on-miss test\n")?;
@@ -20749,6 +22662,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_same_key_build_requests_share_layer4_artifact() -> anyhow::Result<()>
     {
         let log_path =
@@ -20914,6 +22828,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21003,6 +22918,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_clean_sets_fallback_reason_when_image_artifact_missing()
     -> anyhow::Result<()> {
         let log_path =
@@ -21066,6 +22982,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_specific_image_backed_starting_point() -> anyhow::Result<()> {
         let log_path = m64_log_path("test_launch_specific_image_backed_starting_point")?;
         std::fs::write(&log_path, b"starting M64 specific image launch test\n")?;
@@ -21141,6 +23058,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_specific_image_backed_starting_point_rejects_runtime_mismatch()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21240,6 +23158,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_specific_image_backed_starting_point_with_injected_launcher()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21364,6 +23283,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -21536,6 +23456,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_source_only_delta_applier_requires_target_rest_url() -> anyhow::Result<()> {
         let log_path =
             m64_log_path("test_rest_source_only_delta_applier_requires_target_rest_url")?;
@@ -21578,6 +23499,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rest_source_only_delta_applier_fails_closed_on_remote_conflict()
     -> anyhow::Result<()> {
         let log_path =
@@ -21647,6 +23569,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_success() -> anyhow::Result<()> {
         let log_path =
             m64_log_path("test_launch_dirty_cross_environment_source_only_delta_success")?;
@@ -21869,6 +23792,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_applier()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22037,6 +23961,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22270,6 +24195,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed()
     -> anyhow::Result<()> {
         let log_path =
@@ -22341,6 +24267,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_without_dirty_image_fails_closed()
     -> anyhow::Result<()> {
         let log_path =
@@ -22412,6 +24339,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_launcher()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(
@@ -22501,6 +24429,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_applier()
     -> anyhow::Result<()> {
         let log_path = m64_log_path(

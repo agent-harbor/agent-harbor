@@ -23,6 +23,9 @@ paste = "1.0"
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+exec-image-compat = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 detours-rs = "0.2.0"
 windows-sys = { version = "0.60", features = [

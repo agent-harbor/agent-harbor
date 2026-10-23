@@ -70,7 +70,9 @@ pub enum AgyMetadataError {
     #[error("cannot open AntiGravity conversation database {}: {source}", .path.display())]
     Open {
         path: PathBuf,
-        source: rusqlite::Error,
+        // Boxed: the hardened-open error carries its own path and SQLite
+        // error, and would make every `Result` of this module large.
+        source: Box<ah_foreign_sqlite::ForeignSqliteError>,
     },
     #[error("cannot read {table} from AntiGravity conversation database {}: {source}", .path.display())]
     Query {
@@ -87,16 +89,29 @@ pub enum AgyMetadataError {
         path: PathBuf,
         source: prost::DecodeError,
     },
+    #[error("cannot read AntiGravity trajectory {}: {source}", .path.display())]
+    Store {
+        path: PathBuf,
+        source: Box<super::trajectory::AgyStoreError>,
+    },
 }
 
-/// Read the conversation ID and workspaces from `conversations/<id>.db`.
+/// Read the conversation ID and workspaces from `conversations/<id>.db`, or
+/// from the IDE's sealed `conversations/<id>.pb` (its `cascade_id` and its
+/// `CortexTrajectoryMetadata`, [`super::trajectory`]).
 ///
-/// The database is opened read-only. `agy` keeps it in WAL mode while it
-/// runs; when a read-only open fails (for example because the `-shm` file
-/// cannot be created), it is retried as an immutable snapshot.
+/// The database is opened read-only, creating and writing no file beside
+/// it. `agy` keeps it in WAL mode while it runs: its WAL is read through the
+/// existing `-shm`, and a store with no usable `-shm` is read as an
+/// immutable snapshot (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
 pub fn read_conversation_metadata(
     database: &Path,
 ) -> Result<AgyConversationMetadata, AgyMetadataError> {
+    if super::trajectory::AgyStoreKind::of_path(database)
+        == Some(super::trajectory::AgyStoreKind::Protobuf)
+    {
+        return read_protobuf_metadata(database);
+    }
     let conn = open_read_only(database)?;
 
     let mut stmt = conn
@@ -130,27 +145,53 @@ pub fn read_conversation_metadata(
             source,
         })?,
         None => Vec::new(),
-    }
-    .into_iter()
-    .map(|uri| AgyWorkspace {
-        path: file_uri_to_path(&uri),
-        uri,
-    })
-    .fold(Vec::<AgyWorkspace>::new(), |mut unique, workspace| {
-        let duplicate = unique.iter().any(|seen| match (&seen.path, &workspace.path) {
-            (Some(a), Some(b)) => a == b,
-            _ => seen.uri == workspace.uri,
-        });
-        if !duplicate {
-            unique.push(workspace);
-        }
-        unique
-    });
+    };
 
     Ok(AgyConversationMetadata {
         conversation_id,
-        workspaces,
+        workspaces: unique_workspaces(workspaces),
     })
+}
+
+/// The metadata of a sealed `.pb` trajectory: its conversation ID and the
+/// workspaces of its `CortexTrajectoryMetadata`.
+fn read_protobuf_metadata(path: &Path) -> Result<AgyConversationMetadata, AgyMetadataError> {
+    let read =
+        super::trajectory::read_protobuf(path).map_err(|source| AgyMetadataError::Store {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+    let workspaces = match read.trajectory_metadata.as_deref() {
+        Some(blob) => decode_workspace_uris(blob).map_err(|source| AgyMetadataError::Decode {
+            path: path.to_path_buf(),
+            source,
+        })?,
+        None => Vec::new(),
+    };
+    Ok(AgyConversationMetadata {
+        conversation_id: read.conversation_id,
+        workspaces: unique_workspaces(workspaces),
+    })
+}
+
+/// Workspaces of `uris`, de-duplicated by decoded path (by URI when it
+/// names no local path), in recorded order.
+fn unique_workspaces(uris: Vec<String>) -> Vec<AgyWorkspace> {
+    uris.into_iter()
+        .map(|uri| AgyWorkspace {
+            path: ah_core::path_forms::file_uri_to_path_any_form(&uri),
+            uri,
+        })
+        .fold(Vec::<AgyWorkspace>::new(), |mut unique, workspace| {
+            let duplicate = unique.iter().any(|seen| match (&seen.path, &workspace.path) {
+                (Some(a), Some(b)) => ah_core::path_forms::same_cwd(a, b),
+                _ => seen.uri == workspace.uri,
+            });
+            if !duplicate {
+                unique.push(workspace);
+            }
+            unique
+        })
 }
 
 /// Decode the workspace URIs from a `CortexTrajectoryMetadata` message:
@@ -169,41 +210,50 @@ pub fn decode_workspace_uris(blob: &[u8]) -> Result<Vec<String>, prost::DecodeEr
         .collect())
 }
 
-/// The local directory a `file://` URI names, percent-decoded (RFC 8089,
-/// RFC 3986 §2.1), or `None` for another scheme or a remote host. A trailing
-/// separator is dropped, so `file:///a/b/` and `file:///a/b` name the same
-/// directory.
-pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let url = url::Url::parse(uri.trim()).ok()?;
-    if url.scheme() != "file" {
-        return None;
-    }
-    let path = url.to_file_path().ok()?;
-    Some(path.components().collect())
+/// Open agy's store, a foreign file, with the untrusted-database hardening
+/// (`ah-foreign-sqlite`, `quick_check` included), creating and writing no
+/// file beside it: the WAL is honoured through an existing `-shm`, and a
+/// store without a usable one is read as an immutable snapshot
+/// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+fn open_read_only(database: &Path) -> Result<rusqlite::Connection, AgyMetadataError> {
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    open_foreign_sqlite(database, ForeignOpenOptions::new().without_side_files()).map_err(
+        |source| AgyMetadataError::Open {
+            path: database.to_path_buf(),
+            source: Box::new(source),
+        },
+    )
 }
 
-fn open_read_only(database: &Path) -> Result<rusqlite::Connection, AgyMetadataError> {
-    use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    match rusqlite::Connection::open_with_flags(database, flags) {
-        Ok(conn) => Ok(conn),
-        Err(first) => {
-            // `immutable=1` reads the file as a snapshot without the WAL
-            // shared-memory file (https://www.sqlite.org/uri.html).
-            let Ok(mut uri) = url::Url::from_file_path(database) else {
-                return Err(AgyMetadataError::Open {
-                    path: database.to_path_buf(),
-                    source: first,
-                });
-            };
-            uri.set_query(Some("mode=ro&immutable=1"));
-            rusqlite::Connection::open_with_flags(uri.as_str(), flags | OpenFlags::SQLITE_OPEN_URI)
-                .map_err(|_| AgyMetadataError::Open {
-                    path: database.to_path_buf(),
-                    source: first,
-                })
-        }
-    }
+/// `CortexStepStatus` values stored in the `steps.status` column, from the
+/// descriptor embedded in the `agy` 1.3.6 binary.
+pub mod step_status {
+    pub const PENDING: i64 = 1;
+    pub const RUNNING: i64 = 2;
+    pub const DONE: i64 = 3;
+    pub const CANCELED: i64 = 6;
+    pub const ERROR: i64 = 7;
+}
+
+/// The authoritative status of every step: `steps.idx` to `steps.status`
+/// (a [`step_status`] value). The transcripts mirror these statuses as
+/// `"RUNNING"`/`"DONE"` strings, but the mirror can lag the database, so
+/// R7's liveness rules read them from here when the database is available.
+pub fn read_step_statuses(
+    database: &Path,
+) -> Result<std::collections::BTreeMap<u64, i64>, AgyMetadataError> {
+    let conn = open_read_only(database)?;
+    let mut stmt = conn
+        .prepare("SELECT idx, status FROM steps WHERE idx IS NOT NULL")
+        .map_err(|source| query_error(database, "steps", source))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|source| query_error(database, "steps", source))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(idx, status)| Some((u64::try_from(idx).ok()?, status)))
+        .collect())
 }
 
 fn query_error(path: &Path, table: &'static str, source: rusqlite::Error) -> AgyMetadataError {
@@ -286,28 +336,34 @@ mod tests {
         assert!(decode_workspace_uris(&[0x0a, 0x10, b'x']).is_err());
     }
 
-    #[cfg(unix)]
+    /// A conversation store is read wherever it is imported, so a workspace
+    /// URI names the directory in the form of the OS that wrote it, whatever
+    /// the host (`ah_core::path_forms::file_uri_to_path_any_form`, whose own
+    /// tests cover the URI forms): `url::Url::to_file_path` would give
+    /// `/c:/w/p` for a Windows URI on a POSIX host and nothing for a POSIX URI
+    /// on Windows.
     #[test]
-    fn file_uris_are_percent_decoded_to_paths() {
+    fn workspace_uris_keep_the_path_form_they_were_written_in() {
+        let workspaces = unique_workspaces(vec![
+            "file:///c:/w/My%20Project".to_string(),
+            "file:///home/u/caf%C3%A9".to_string(),
+            "file://server/share/p".to_string(),
+        ]);
+        let paths: Vec<_> = workspaces.iter().map(|workspace| workspace.path.clone()).collect();
         assert_eq!(
-            file_uri_to_path("file:///Users/me/My%20Project"),
-            Some(PathBuf::from("/Users/me/My Project"))
+            paths,
+            vec![
+                Some(PathBuf::from(r"c:\w\My Project")),
+                Some(PathBuf::from("/home/u/café")),
+                Some(PathBuf::from(r"\\server\share\p")),
+            ]
         );
-        assert_eq!(
-            file_uri_to_path("file:///srv/caf%C3%A9/100%25/a%2Bb"),
-            Some(PathBuf::from("/srv/café/100%/a+b"))
-        );
-        assert_eq!(
-            file_uri_to_path("file:///a/b/"),
-            Some(PathBuf::from("/a/b"))
-        );
-        assert_eq!(
-            file_uri_to_path("file://localhost/a/b"),
-            Some(PathBuf::from("/a/b"))
-        );
-        assert_eq!(file_uri_to_path("file://remote-host/a/b"), None);
-        assert_eq!(file_uri_to_path("vscode-remote://ssh/a/b"), None);
-        assert_eq!(file_uri_to_path("/not/a/uri"), None);
+        // One directory under two spellings is one workspace.
+        let workspaces = unique_workspaces(vec![
+            "file:///c:/w/p".to_string(),
+            "file:///C:/w/p/".to_string(),
+        ]);
+        assert_eq!(workspaces.len(), 1, "{workspaces:?}");
     }
 
     fn write_db(path: &Path, cascade_ids: &[&str], blob: Option<Vec<u8>>) {

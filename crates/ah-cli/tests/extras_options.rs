@@ -7,7 +7,7 @@
 //! options` binary end-to-end against an isolated `AH_HOME` + a test vault:
 //!
 //! - `--set key=value --scope org` writes the stored option into the EX11
-//!   `extras` fragment at the chosen scope, validated against the Extra's
+//!   `extensions` fragment at the chosen scope, validated against the Extra's
 //!   `[[options]]` schema (an out-of-enum value is rejected);
 //! - the resolve view fills declared defaults and reports the winning scope;
 //! - `--with <name>:key=value` overrides the stored scope option for that one

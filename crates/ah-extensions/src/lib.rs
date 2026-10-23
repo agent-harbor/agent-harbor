@@ -10,8 +10,8 @@
 //! require. This crate implements the foundation that EX2 (per-agent
 //! translation) and EX3 (layered config) build on:
 //!
-//! - [`schema`] mirrors the `extra.toml` manifest format defined in
-//!   [`specs/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extras.md)
+//! - [`schema`] mirrors the `extension.toml` manifest format defined in
+//!   [`specs/Extensions.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extensions.md)
 //!   (`name`, `version`, `description`, `[[skills]]`, `[[mcp_servers]]`,
 //!   `[[credentials]]`, `[[plugins]]`, `[requires]`). All structs use
 //!   `#[serde(deny_unknown_fields)]` so typos surface as errors, and the
@@ -20,7 +20,8 @@
 //! - [`Extra`] is the parsed, validated model plus a blake3 content address
 //!   and a [`VersionIdentity`] combining `name` + `version` + content hash.
 //! - [`load_extra`] is the first-class **add-from-file** primitive: it reads
-//!   an `extra.toml` *plus its payload* (the referenced skill files) from a
+//!   an `extension.toml` (or a legacy `extra.toml`) *plus its payload* (the
+//!   referenced skill files) from a
 //!   local directory, validating that referenced payload paths exist. EX5
 //!   `--from` and the EX6 Marketplace download both reduce to this.
 //! - [`resolve`] turns a list of Extras into a deduplicated, ordered
@@ -32,6 +33,7 @@
 
 pub mod active_proxy;
 pub mod audit;
+pub mod builtin;
 pub mod capability;
 pub mod enablement;
 pub mod entitlement;
@@ -52,6 +54,7 @@ pub mod revocation;
 pub mod role;
 pub mod runtime_grant_projection;
 pub mod schema;
+pub mod slots;
 pub mod store;
 pub mod update;
 pub mod update_policy;

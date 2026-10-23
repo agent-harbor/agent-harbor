@@ -151,17 +151,16 @@ pub fn enabled_extension_materializers(
 ) -> Vec<ExtensionMaterializer> {
     let store = ah_extensions::DirExtensionStore::new(store_roots.to_vec());
     let mut names = std::collections::BTreeSet::new();
-    for table in ["extras", "extensions"] {
-        let Some(entries) = config.resolved_json.get(table).and_then(Value::as_object) else {
-            continue;
-        };
-        for (name, entry) in entries {
+    // The per-Extension keys (`extensions.<name>.*`), skipping the section's
+    // own reserved keys (`default`, `trust`).
+    if let Some(entries) = config.resolved_json.get("extensions").and_then(Value::as_object) {
+        for (name, entry) in ah_extensions::fragment::per_extension_entries(entries) {
             let enabled = entry.get("enabled").and_then(Value::as_bool) == Some(true);
             let disabled = entry.get("disabled").and_then(Value::as_bool) == Some(true);
             if !enabled || disabled {
                 continue;
             }
-            let key = format!("{table}.{name}.enabled");
+            let key = format!("extensions.{name}.enabled");
             let trusted = config.provenance.changes.get(&key).is_some_and(|history| {
                 history.iter().all(|(scope, _)| {
                     config.provenance.trust_tier(*scope) == ConfigScopeTier::Configured
@@ -277,12 +276,14 @@ fn print_plan(
     descriptor: &ProjectMaterializerDescriptor,
     plan: &Plan,
     isolation: &str,
+    fetch_isolation: &str,
     source: &str,
 ) {
     println!("Materializer: {} ({})", descriptor.id, descriptor.origin);
     println!("Source: {source}");
     println!("Snapshot: {}", plan.snapshot_id);
     println!("Plan isolation: {isolation}");
+    println!("Fetch isolation: {fetch_isolation}");
     println!("Projects: {}", plan.projects.join(", "));
     println!("Closure:");
     for repo in &plan.repositories {
@@ -381,9 +382,17 @@ pub async fn run(args: &MaterializeArgs, cwd: &Path, config: &ConfigResult) -> a
         dirs,
         PreparerOptions {
             fall_back_to_unconfined: true,
+            // This command acts for the user who runs it, on the user's own
+            // repositories: `resolve` and `materialize` fetch with the user's
+            // network, Git configuration and credentials (SSH keys, agent,
+            // credential helpers), which a confined fetch cannot see. It is
+            // the one caller that may choose this, and it reports it
+            // (`fetch_isolation`). Unattended preparation confines them.
+            fetch_isolation: ah_project_materializer::Isolation::Unconfined,
             ..PreparerOptions::default()
         },
     );
+    let fetch_isolation = preparer.fetch_isolation().as_str();
 
     preparer.describe().await?;
     let snapshot = preparer.resolve(&source).await?;
@@ -420,6 +429,7 @@ pub async fn run(args: &MaterializeArgs, cwd: &Path, config: &ConfigResult) -> a
                     "source": snapshot.source,
                     "snapshot_id": snapshot.id,
                     "plan_isolation": planned.isolation.as_str(),
+                    "fetch_isolation": fetch_isolation,
                     "plan": planned.plan,
                     "required_grants": required_grants(&planned.plan),
                     "dry_run": true,
@@ -430,6 +440,7 @@ pub async fn run(args: &MaterializeArgs, cwd: &Path, config: &ConfigResult) -> a
                     &descriptor,
                     &planned.plan,
                     planned.isolation.as_str(),
+                    fetch_isolation,
                     &source_text,
                 );
                 println!("Dry run: nothing was materialized.");
@@ -451,6 +462,7 @@ pub async fn run(args: &MaterializeArgs, cwd: &Path, config: &ConfigResult) -> a
                 "source": snapshot.source,
                 "snapshot_id": snapshot.id,
                 "plan_isolation": planned.isolation.as_str(),
+                "fetch_isolation": fetch_isolation,
                 "plan": planned.plan,
                 "destination": done.destination,
                 "invocation_key": done.key.as_str(),
@@ -463,6 +475,7 @@ pub async fn run(args: &MaterializeArgs, cwd: &Path, config: &ConfigResult) -> a
                 &descriptor,
                 &planned.plan,
                 planned.isolation.as_str(),
+                fetch_isolation,
                 &source_text,
             );
             if done.invoked {

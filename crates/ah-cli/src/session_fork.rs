@@ -137,6 +137,18 @@ pub const MAX_MESSAGE_CHARS: usize = 4096;
 /// is the untrusted agent.
 pub const REQUEST_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a fork request to a [`ForkServer::PidFile`] scope waits for the
+/// launch's daemon to come up and know the session before it is refused.
+///
+/// The daemon is the one the launch's own recorder is starting, so its absence
+/// in the launch's first seconds is a matter of time, not a defect; measured,
+/// it is ready about a second after the agent starts. Past this bound it is not
+/// coming, and the refusal says so.
+pub const SESSION_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a request waiting for its daemon looks again.
+const SESSION_READY_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// How many forks one launch may take through its endpoint.
 ///
 /// Not a round number for its own sake: a fork materialises a snapshot into a
@@ -253,8 +265,17 @@ pub fn check_message(message: &str) -> Result<(), String> {
 /// substrate's coordinates — and at that moment, on a cold home, the monitoring
 /// daemon may not have written its pid file yet, so an eager read answers "no
 /// daemon" and the launch ends with no fork capability at all. The *path* is
-/// fixed by the launch; only its contents arrive late. By the time an agent
-/// asks, they are there.
+/// fixed by the launch; only its contents arrive late.
+///
+/// They can also arrive after the agent asks. The launch starts its agent
+/// without waiting for the daemon its recorder auto-starts, and that daemon
+/// writes its pid file, and learns the session from the recorder, about a
+/// second later. Measured on macOS: an agent that forked as its first action
+/// asked at 20.3 s, the daemon's REST server listened at 20.3 s and its pid
+/// file was written at 21.1 s, and the fork was refused with "record the defect
+/// rather than retrying". So a request to a pid-file scope waits, up to
+/// [`SESSION_READY_WAIT`], for its daemon to be up and to know the session
+/// ([`SessionForkScope::answer`]).
 ///
 /// Reading it later is still not something the agent can influence: the path is
 /// captured before `agent::start::scrub_internal_env_vars` removes the
@@ -282,6 +303,9 @@ pub struct SessionForkScope {
     /// Forks taken so far through this endpoint, against
     /// [`MAX_FORKS_PER_LAUNCH`].
     taken: AtomicUsize,
+    /// How long a request to a [`ForkServer::PidFile`] scope waits for its
+    /// daemon ([`SESSION_READY_WAIT`]).
+    ready_wait: std::time::Duration,
 }
 
 impl SessionForkScope {
@@ -293,6 +317,7 @@ impl SessionForkScope {
             server: ForkServer::BaseUrl(base_url),
             auth,
             taken: AtomicUsize::new(0),
+            ready_wait: SESSION_READY_WAIT,
         }
     }
 
@@ -309,7 +334,16 @@ impl SessionForkScope {
             server: ForkServer::PidFile(pid_file),
             auth,
             taken: AtomicUsize::new(0),
+            ready_wait: SESSION_READY_WAIT,
         }
+    }
+
+    /// This scope, waiting `ready_wait` rather than [`SESSION_READY_WAIT`] for
+    /// its daemon (tests that measure the bound).
+    #[must_use]
+    pub fn with_ready_wait(mut self, ready_wait: std::time::Duration) -> Self {
+        self.ready_wait = ready_wait;
+        self
     }
 
     /// How the scope names its server, for diagnostics.
@@ -318,6 +352,39 @@ impl SessionForkScope {
         match &self.server {
             ForkServer::BaseUrl(base_url) => base_url.clone(),
             ForkServer::PidFile(path) => format!("the daemon named by {}", path.display()),
+        }
+    }
+
+    /// The server to fork against, once it holds the session.
+    ///
+    /// A [`ForkServer::BaseUrl`] is used as given. A [`ForkServer::PidFile`]
+    /// names the daemon this launch's recorder is starting, which may not be up
+    /// yet, or not yet know the session, when a fast agent asks
+    /// ([`ForkServer`]): it is waited for, up to `ready_wait`, and the last
+    /// reason it was not ready is the refusal.
+    async fn server_holding_the_session(&self) -> Result<String, String> {
+        if matches!(self.server, ForkServer::BaseUrl(_)) {
+            return self.base_url();
+        }
+        let deadline = tokio::time::Instant::now() + self.ready_wait;
+        loop {
+            let not_ready = match self.base_url() {
+                Ok(base_url) => {
+                    match session_readiness(&base_url, &self.auth, &self.session_id).await {
+                        // Not a reason to wait: the fork itself reports the error.
+                        SessionReadiness::Ready | SessionReadiness::Unknown => return Ok(base_url),
+                        SessionReadiness::NotYet(reason) => reason,
+                    }
+                }
+                Err(reason) => reason,
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "{not_ready} (waited {:?} for this launch's daemon to hold the session)",
+                    self.ready_wait
+                ));
+            }
+            tokio::time::sleep(SESSION_READY_POLL).await;
         }
     }
 
@@ -392,7 +459,7 @@ impl SessionForkScope {
             ));
         }
 
-        let base_url = match self.base_url() {
+        let base_url = match self.server_holding_the_session().await {
             Ok(base_url) => base_url,
             Err(reason) => {
                 self.taken.fetch_sub(1, Ordering::SeqCst);
@@ -414,6 +481,59 @@ impl SessionForkScope {
                 refuse(format!("{error:#}"))
             }
         }
+    }
+}
+
+/// Whether the server at `base_url` holds `session_id` yet.
+enum SessionReadiness {
+    /// It serves the session.
+    Ready,
+    /// Not yet: the server is not listening, or does not know the session.
+    /// Carries why.
+    NotYet(String),
+    /// Some other answer, which waiting would not change.
+    Unknown,
+}
+
+/// Ask the server at `base_url` for `session_id`, the way `ah session show`
+/// does, to learn whether a fork of it can be taken there yet.
+async fn session_readiness(
+    base_url: &str,
+    auth: &ah_rest_client::AuthConfig,
+    session_id: &str,
+) -> SessionReadiness {
+    let url = format!(
+        "{}/api/v1/sessions/{session_id}",
+        base_url.trim_end_matches('/')
+    );
+    let Ok(headers) = auth.headers() else {
+        return SessionReadiness::Unknown;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return SessionReadiness::Unknown;
+    };
+    match client.get(&url).headers(headers).send().await {
+        Ok(response) if response.status().is_success() => SessionReadiness::Ready,
+        Ok(response)
+            if matches!(
+                response.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            ) =>
+        {
+            SessionReadiness::NotYet(format!(
+                "the local daemon at {base_url} does not hold session {session_id} yet ({})",
+                response.status()
+            ))
+        }
+        Ok(_) => SessionReadiness::Unknown,
+        Err(error) if error.is_connect() || error.is_timeout() => SessionReadiness::NotYet(
+            format!("the local daemon at {base_url} is not answering yet: {error}"),
+        ),
+        Err(_) => SessionReadiness::Unknown,
     }
 }
 
@@ -803,44 +923,17 @@ mod tests {
         );
     }
 
-    /// The per-launch fork budget actually bounds forks, and the server sees
-    /// exactly [`MAX_FORKS_PER_LAUNCH`] branch requests however many times the
-    /// holder asks.
-    ///
-    /// **Added by M10's verification pass, because the budget was the
-    /// endpoint's one unmeasured bound.** The existing cell proves a *failed*
-    /// fork is not charged, which is the refund direction; nothing proved the
-    /// bound itself. Measured: deleting the `taken >= MAX_FORKS_PER_LAUNCH`
-    /// check left every other cell in this file green, so an agent in a loop
-    /// could have turned "forking is cheap" into an unbounded fan-out of
-    /// workspaces with no cell to notice.
-    ///
-    /// It needs a server that *succeeds*, which is why this one is a real HTTP
-    /// mock rather than the dead loopback port the sibling cells use: the
-    /// budget only moves on a fork that happened, so a cell without a working
-    /// server measures the refund and nothing else. What is mocked is only the
-    /// two REST calls a fork is; the endpoint, the scope, the counter and the
-    /// request path are production.
-    ///
-    /// The server's own count is asserted as well as the refusals, because
-    /// "the ninth was refused" and "the ninth never reached the server" are
-    /// different claims and only the second one is a bound.
-    ///
-    /// @tag ah-cli
-    /// @tag cli
-    /// @tag security
-    /// @tag unit
+    /// A mock of the daemon's two fork routes (moment, then branch) that
+    /// counts the branches it was asked for in `branches`.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_the_fork_budget_bounds_the_branches_one_launch_can_take() {
+    fn mock_fork_routes(branches: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> axum::Router {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use axum::Json;
         use axum::extract::{Path, State};
         use axum::routing::post;
 
-        let branches = std::sync::Arc::new(AtomicUsize::new(0));
-        let app = axum::Router::new()
+        axum::Router::new()
             .route(
                 "/api/v1/sessions/:id/moments",
                 post(
@@ -885,11 +978,49 @@ mod tests {
                             workspace_mount: format!("/tmp/fork-{taken}"),
                             status: ah_rest_api_contract::SessionStatus::Running,
                             injected_message_id: None,
+                            context_reconstruction: None,
+                            context_reconstruction_warning: None,
                         })
                     },
                 ),
             )
-            .with_state(std::sync::Arc::clone(&branches));
+            .with_state(branches)
+    }
+
+    /// The per-launch fork budget actually bounds forks, and the server sees
+    /// exactly [`MAX_FORKS_PER_LAUNCH`] branch requests however many times the
+    /// holder asks.
+    ///
+    /// **Added by M10's verification pass, because the budget was the
+    /// endpoint's one unmeasured bound.** The existing cell proves a *failed*
+    /// fork is not charged, which is the refund direction; nothing proved the
+    /// bound itself. Measured: deleting the `taken >= MAX_FORKS_PER_LAUNCH`
+    /// check left every other cell in this file green, so an agent in a loop
+    /// could have turned "forking is cheap" into an unbounded fan-out of
+    /// workspaces with no cell to notice.
+    ///
+    /// It needs a server that *succeeds*, which is why this one is a real HTTP
+    /// mock rather than the dead loopback port the sibling cells use: the
+    /// budget only moves on a fork that happened, so a cell without a working
+    /// server measures the refund and nothing else. What is mocked is only the
+    /// two REST calls a fork is; the endpoint, the scope, the counter and the
+    /// request path are production.
+    ///
+    /// The server's own count is asserted as well as the refusals, because
+    /// "the ninth was refused" and "the ninth never reached the server" are
+    /// different claims and only the second one is a bound.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag security
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_the_fork_budget_bounds_the_branches_one_launch_can_take() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let branches = std::sync::Arc::new(AtomicUsize::new(0));
+        let app = mock_fork_routes(std::sync::Arc::clone(&branches));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the mock");
         let base_url = format!("http://{}", listener.local_addr().expect("mock address"));
         let serving = tokio::spawn(async move {
@@ -932,6 +1063,132 @@ mod tests {
         );
 
         serving.abort();
+    }
+
+    /// A fork asked for before the launch's daemon is up — the stand-in agent
+    /// of `tests/session_forks_itself.rs` forks as its first action, and on
+    /// macOS that is about a second before the daemon writes its pid file —
+    /// waits for the daemon to come up and to know the session, then forks.
+    ///
+    /// The daemon here writes its pid file half a second late and answers
+    /// "not found" for the session twice (the recorder has not registered it
+    /// yet), so a scope that read the pid file once, or forked on the first
+    /// answer, is refused.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_fork_asked_before_the_launchs_daemon_is_up_waits_for_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let branches = Arc::new(AtomicUsize::new(0));
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let lookup = axum::Router::new()
+            .route(
+                "/api/v1/sessions/:id",
+                get(|State(seen): State<Arc<AtomicUsize>>| async move {
+                    if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .with_state(Arc::clone(&lookups));
+        let app = mock_fork_routes(Arc::clone(&branches)).merge(lookup);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the mock");
+        let port = listener.local_addr().expect("mock address").port();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let pid_file = home.path().join("server.pid");
+        let late = {
+            let pid_file = pid_file.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                crate::daemon::write_pid_file_atomic(
+                    &pid_file,
+                    &crate::daemon::DaemonPidFile {
+                        pid: std::process::id(),
+                        version: "test".to_string(),
+                        started_at: chrono::Utc::now().to_rfc3339(),
+                        control_sock: pid_file.with_extension("sock"),
+                        rest: Some(crate::daemon::RestEndpoint {
+                            host: "127.0.0.1".to_string(),
+                            port,
+                        }),
+                        fleet: None,
+                        acp_sock: None,
+                        task_manager_sock: None,
+                    },
+                )
+                .expect("write the pid file");
+            })
+        };
+
+        let scope = SessionForkScope::from_pid_file(
+            "ses-asked-early".to_string(),
+            pid_file,
+            ah_rest_client::AuthConfig::default(),
+        );
+        let ask = format!(r#"{{"protocol":{PROTOCOL_VERSION},"message":"fix it"}}"#);
+        let answer = scope.answer(&ask).await;
+        assert!(
+            matches!(&answer, SessionForkResponse::Forked { session_id, .. }
+                if session_id == "ses-asked-early"),
+            "the fork waits for the daemon and is taken: {answer:?}"
+        );
+        assert!(
+            lookups.load(Ordering::SeqCst) >= 3,
+            "the fork waited until the daemon knew the session"
+        );
+        assert_eq!(branches.load(Ordering::SeqCst), 1, "one fork was taken");
+
+        late.await.expect("the pid file writer");
+        serving.abort();
+    }
+
+    /// A daemon that never comes up is waited for only up to the scope's
+    /// bound, and the refusal says it waited and why it gave up.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_fork_waits_for_an_absent_daemon_only_up_to_its_bound() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let bound = std::time::Duration::from_millis(600);
+        let scope = SessionForkScope::from_pid_file(
+            "ses-no-daemon".to_string(),
+            home.path().join("server.pid"),
+            ah_rest_client::AuthConfig::default(),
+        )
+        .with_ready_wait(bound);
+        let ask = format!(r#"{{"protocol":{PROTOCOL_VERSION},"message":"fix it"}}"#);
+        let started = std::time::Instant::now();
+        let answer = scope.answer(&ask).await;
+        let took = started.elapsed();
+        let SessionForkResponse::Refused { reason } = &answer else {
+            panic!("no daemon, no fork: {answer:?}");
+        };
+        assert!(
+            reason.contains("could not be read") && reason.contains("waited"),
+            "the refusal names the missing daemon and the wait: {reason}"
+        );
+        assert!(
+            took >= bound && took < bound + std::time::Duration::from_secs(5),
+            "waited {took:?} against a bound of {bound:?}"
+        );
     }
 
     /// A peer that connects and sends nothing does not wedge the endpoint for

@@ -205,6 +205,25 @@ Subsequent reads of the same blob hit the local CAS — no network. Storage dedu
 
 **A hash in a manifest is a claim, not a capability.** A manifest is written by whoever sent it, so it can name the hash of content its sender never had. Where the receiver's blob store holds one user's content (a single-user daemon), a blob already present is that user's and step 1 reuses it, whichever import or work stored it. Where the store is shared by several organizations (a hosted server), an import reuses only the blobs it holds: those its own AHR upload carried and those it fetched from its source and verified itself. Any other blob is fetched from the source as in step 2, even when the store already holds the bytes, or refused for an offline AHR import ("not carried"). The same holds for everything an import hands out as its own: the blob route, a share of the import, its AHR export, and the fetch status and prefetch counts, which never report another organization's blob as present ([Hosted-Tenant-Isolation.md](../Hosted-Tenant-Isolation.md#design-rules-for-hosted-data-access), design rule 12).
 
+### Snapshots a hosted session's executor holds
+
+A hosted session's workspace is on its organization's executor, and so are its
+snapshots: the executor takes them in its own AgentHarborFS snapshot service,
+and the hosted server keeps only a registry entry naming the session, and so
+the executor, that holds each one
+([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+The manifest of such a snapshot is served by its executor through the hosted
+server, and so is a blob, read with the snapshot it belongs to
+(`GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}?snapshot={id}`): the
+executor releases the blob only if that snapshot's manifest names it, so a
+content hash alone is still not a capability (design rule 12). A seek view and
+a branch's fork are materialized on the executor, beside the workspace. The
+hosted server's own blob store never holds that content. The generic snapshot
+routes (`GET /api/v1/snapshots`, a snapshot, a diff, a deletion and the reclaim
+route) resolve such a snapshot through its registry entry too: the list and the
+snapshot from the registry, the diff and the deletion on the executor
+([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+
 ### Prefetch and warm-up
 
 A `POST /api/v1/agentharborfs/branches/<bid>/prefetch` request (with optional path-glob filters) tells the daemon to eagerly fetch matching blobs. The editor extensions issue this when the user focuses an imported branch, scoped to the manifest's "likely to be opened soon" set — i.e. all files that are not in `.gitignore`, plus the top 200 most-recently-modified files. This makes the first-open experience feel responsive without warming up node_modules or build artifacts.

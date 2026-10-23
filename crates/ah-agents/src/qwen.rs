@@ -183,6 +183,7 @@ impl AgentExecutor for QwenAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {
@@ -215,6 +216,20 @@ impl AgentExecutor for QwenAgent {
         );
 
         self.prepare_session_home(&config).await?;
+
+        // A resumed launch continues the session its fork seeded: carry it to
+        // the project chats `qwen -r <id>` scans in the Qwen home and working
+        // directory of this launch (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let home = crate::resumed_session::child_home(&config, true);
+            let carried =
+                crate::resumed_session::carry_qwen_session(source, &home, &config.working_dir)?;
+            info!(
+                session = %carried.display(),
+                "Carried the resumed Qwen Code session into its home"
+            );
+        }
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
@@ -319,7 +334,19 @@ impl AgentExecutor for QwenAgent {
             }
         }
 
+        // The operator's arguments after `--`, verbatim. The prompt travels as
+        // an option value, so their relative order is immaterial.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         debug!("Qwen command prepared successfully");
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Qwen,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -452,7 +479,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 
@@ -463,6 +493,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_qwen_prepare_launch_openai_noninteractive_flags() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -503,6 +534,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_operator_key_on_qwen_argv_and_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -535,6 +567,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_qwen_prepare_launch_openai_interactive_prompt_flags() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

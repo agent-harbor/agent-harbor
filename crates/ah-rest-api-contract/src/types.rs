@@ -231,7 +231,7 @@ pub enum SessionStatus {
     /// `Running` says the work is going. A sub-session whose agent has exited
     /// while its workspace clone is deliberately preserved fitted neither, so
     /// it had to claim `running` -- and
-    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+    /// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
     /// measured a reviewer doing exactly that for twenty minutes after it
     /// exited.
     ///
@@ -2527,7 +2527,7 @@ pub struct CreateTaskRequest {
     ///
     /// The REST surface of the launch-time Extra overrides. Carries `with` /
     /// `without` reference lists, resolved on the executor after the layered
-    /// `[extras] default` merges under the monotonic policy floor. Omitting it
+    /// `[extensions] default` merges under the monotonic policy floor. Omitting it
     /// (serde default) falls through to the layered defaults. See
     /// `specs/Extras.md`.
     ///
@@ -3125,6 +3125,27 @@ pub struct SessionActivity {
     /// Agent Harbor's annotations on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_outcome: Option<String>,
+    /// How the agent's conversation context was reconstructed when this
+    /// session was restored or branched, when it was not resumed from the
+    /// agent's own session: `replay` when the agent could not resume and was
+    /// launched fresh with the prior user turns replayed, which restores the
+    /// context only approximately (`specs/Agent-Time-Travel.md`,
+    /// "Restarting the agent from a SessionMoment"). Clients show it as a
+    /// hint next to the session.
+    #[serde(
+        default,
+        rename = "contextReconstruction",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_reconstruction: Option<String>,
+    /// The warning raised with `contextReconstruction`: why the agent could
+    /// not resume, and what replay means for the session.
+    #[serde(
+        default,
+        rename = "contextReconstructionWarning",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_reconstruction_warning: Option<String>,
 }
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
@@ -7075,6 +7096,16 @@ pub struct SessionInfoResponse {
     pub working_copy_mode: Option<String>,
     pub fleet: FleetInfo,
     pub endpoints: SessionEndpoints,
+    /// The enrolled executor the server routes this session to, when it runs
+    /// on one (`None` for a server-resident session). Lets a client select
+    /// sessions by executor (`ah session attach --running --executor <ID>`,
+    /// Self-Hosted-Fleet.md §3.5) without a listing filter of its own.
+    #[serde(
+        rename = "executorId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub executor_id: Option<String>,
 }
 
 /// Fleet information for session
@@ -7388,7 +7419,7 @@ pub struct ManagerRequest {
 /// Overrides").
 ///
 /// Carried on `CreateTaskRequest.extras`. Resolved on the executor **after** the
-/// layered `[extras] default` merges (and passes through the monotonic policy
+/// layered `[extensions] default` merges (and passes through the monotonic policy
 /// floor): `effective = (layered_default ∪ with) \ without`. Omitting the field
 /// (serde default) falls through to the layered defaults, exactly as
 /// `manager.autoAnswer` is carried and defaulted.
@@ -7595,7 +7626,7 @@ impl<'de> Deserialize<'de> for ExtrasWithEntry {
 // =============================================================================
 // The list/info/add/remove/install management endpoints used by the CLI, GUI,
 // and Marketplace. See `specs/Extras.md` §"REST surface". The scope of an
-// `add`/`remove` is the config scope its `[extras] default` edit lands in
+// `add`/`remove` is the config scope its `[extensions] default` edit lands in
 // (`user` | `repo` | `repo-user`); the workspace scopes are untrusted and
 // surface the EX3 monotonic policy floor.
 
@@ -7755,7 +7786,7 @@ pub struct ExtrasMutationResponse {
     pub scope: String,
     /// The Extra reference that was added/removed.
     pub reference: String,
-    /// The resulting `[extras] default` list at the edited scope.
+    /// The resulting `[extensions] default` list at the edited scope.
     pub default: Vec<String>,
     /// An honest warning when a privileged Extra is added at an untrusted scope
     /// (the monotonic policy floor may clamp it at launch).
@@ -7840,10 +7871,10 @@ pub struct MarketplaceBrowseResponse {
 // =============================================================================
 // The per-scope enabled-set surface: read a scope's enabled Extras (each entry
 // carrying its `state` + option overrides) plus the computed effective UNION,
-// and edit the set (add/remove) — writing the `extras.<name>.enabled`
-// (+ `extras.<name>.options.<key>`) keys of the EX11 `extras` config fragment at
+// and edit the set (add/remove) — writing the `extensions.<name>.enabled`
+// (+ `extensions.<name>.options.<key>`) keys of the EX11 `extensions` config fragment at
 // that scope. Mirrors the TS `js-libs/rest-client` types + API.md §Extras. The
-// `extras.<name>.disabled` fail-safe state (EX16) rides along on each entry so a
+// `extensions.<name>.disabled` fail-safe state (EX16) rides along on each entry so a
 // disabled Extra surfaces its remediation card rather than being silently
 // omitted.
 
@@ -7894,9 +7925,9 @@ impl ExtraOptionsScope {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ExtraEnablementState {
-    /// `extras.<name>.enabled = true` and not admin-disabled.
+    /// `extensions.<name>.enabled = true` and not admin-disabled.
     Enabled,
-    /// `extras.<name>.disabled = true` (the pinned admin fail-safe).
+    /// `extensions.<name>.disabled = true` (the pinned admin fail-safe).
     Disabled,
 }
 
@@ -7908,7 +7939,7 @@ pub enum ExtraEnablementState {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExtraEnablementEntry {
-    /// The Extra name (the `extras.<name>` key segment).
+    /// The Extra name (the `extensions.<name>` key segment).
     pub name: String,
     /// Human-readable title, when known (sourced from the catalog manifest, not
     /// the config fragment).
@@ -7920,21 +7951,21 @@ pub struct ExtraEnablementEntry {
     pub affects_sessions: Option<bool>,
     /// `enabled` or `disabled`.
     pub state: ExtraEnablementState,
-    /// Why the Extra was disabled (`extras.<name>.disabled-reason`), when disabled.
+    /// Why the Extra was disabled (`extensions.<name>.disabled-reason`), when disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
-    /// The inline remediation message string (`extras.<name>.remediation`).
+    /// The inline remediation message string (`extensions.<name>.remediation`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
-    /// The remediation file reference (`extras.<name>.remediation-file`).
+    /// The remediation file reference (`extensions.<name>.remediation-file`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation_file: Option<String>,
-    /// The pre-rendered remediation markdown (`extras.<name>.disabled-md`), when
+    /// The pre-rendered remediation markdown (`extensions.<name>.disabled-md`), when
     /// the server resolved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation_markdown: Option<String>,
     /// The Extra's stored option overrides at the scope this entry belongs to
-    /// (`extras.<name>.options.<key>`).
+    /// (`extensions.<name>.options.<key>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<std::collections::BTreeMap<String, String>>,
 }
@@ -7965,7 +7996,7 @@ pub struct ExtraDefaultsResponse {
 /// Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
 /// scope's enabled set (removals win). Each `add` entry is the structured
 /// [`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the
-/// per-scope `extras.<name>.options.<key>` overrides in one write. Mirrors the
+/// per-scope `extensions.<name>.options.<key>` overrides in one write. Mirrors the
 /// TS `SetExtraDefaultsRequest`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -8052,22 +8083,22 @@ pub struct ConfigReloadDiff {
 
 /// A `removed` in-use Extra transitioned to the disabled state by the reload
 /// (EX15 provides the transition; EX16 completes remediation rendering). The
-/// enabling `extras.<name>.enabled` key is retained; the pinned
-/// `extras.<name>.disabled` marker shadows it as the fail-safe.
+/// enabling `extensions.<name>.enabled` key is retained; the pinned
+/// `extensions.<name>.disabled` marker shadows it as the fail-safe.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigReloadDisabledEntry {
     /// The Extra name whose enablement rows were transitioned to disabled.
     pub name: String,
-    /// The disabled reason (`extras.<name>.disabled-reason`), when set.
+    /// The disabled reason (`extensions.<name>.disabled-reason`), when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The inline admin remediation message (`extras.<name>.remediation`), when
+    /// The inline admin remediation message (`extensions.<name>.remediation`), when
     /// set (EX16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
-    /// The admin remediation file reference (`extras.<name>.remediation-file`),
+    /// The admin remediation file reference (`extensions.<name>.remediation-file`),
     /// when set (EX16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation_file: Option<String>,
@@ -10801,6 +10832,46 @@ pub struct LoginSurfaceResponse {
     pub handle: Option<String>,
 }
 
+/// One hard credential's state in a login request's enrollment.
+///
+/// Metadata only: the kind and where it stands. Never a seed, code, key,
+/// token, credential id or mailbox address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginEnrollmentFactorStatus {
+    /// `passkey` | `totp` | `email_channel` | `setup_token`.
+    pub factor: String,
+    /// `pending` | `established` | `failed`.
+    pub status: String,
+}
+
+/// The enrollment step of a login request.
+///
+/// GET /api/v1/login-requests/{id}/enrollment response. `state` is `none` when
+/// the request recorded no enrollment, `pending` while a requested credential
+/// is not established, and `complete` once all are. The ceremonies run on the
+/// host that holds the account's Agent Browser Profile and vault, in a window
+/// the developer sees, never inside the server: the response names the command
+/// to run there ([`Self::command`]) and the page polls this route for progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginEnrollmentStatusResponse {
+    /// The login request id.
+    pub request_id: String,
+    /// `none` | `pending` | `complete`.
+    pub state: String,
+    /// The provider the account is for (empty when `state` is `none`).
+    pub provider: String,
+    /// The command to run on the host holding the profile and vault, or
+    /// absent when nothing is pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// One entry per requested credential, in the order they run.
+    pub factors: Vec<LoginEnrollmentFactorStatus>,
+}
+
 // =============================================================================
 // Fleet Availability API Types (M12.3)
 // =============================================================================
@@ -11505,6 +11576,26 @@ impl SubSessionLaunchEnvelope {
         crate::validation::validate_sub_session_launch_envelope(self)
     }
 
+    /// Whether a launch under this envelope runs the agent's binary on the
+    /// host that launches it.
+    ///
+    /// Not when its sandbox is a container or a VM: `ah agent start` resolves
+    /// `--sandbox-type devcontainer` / `vm` to an executor that runs the agent
+    /// inside the image (its `ExecutionTarget`, which only these two values
+    /// select). Not when it launches the agent's cloud variant (`--cloud`),
+    /// which runs remotely. The host-local sandbox (`local`, the default) and
+    /// an unsandboxed launch run the host's binary.
+    #[must_use]
+    pub fn runs_agent_on_launching_host(&self) -> bool {
+        let sandboxed_elsewhere = self.sandbox
+            && self
+                .sandbox_type
+                .as_deref()
+                .is_some_and(|kind| matches!(kind, "devcontainer" | "vm"));
+        let cloud = self.launcher_flags.iter().any(|flag| flag == "--cloud");
+        !sandboxed_elsewhere && !cloud
+    }
+
     /// The launcher flags a sub-session in `slot` is launched with.
     ///
     /// The ONE rendering of the envelope as a command line: the daemon's
@@ -11774,6 +11865,17 @@ pub struct SessionBranchResponse {
     /// Message ID for the optional injected prompt when one was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injected_message_id: Option<String>,
+    /// `replay` when the child's agent cannot resume the parent's session, so
+    /// the child is launched fresh with the parent's user turns, then the
+    /// injected message, replayed as its prompt, which reconstructs the
+    /// conversation context only approximately (`specs/Agent-Time-Travel.md`).
+    /// Absent when the child's context is not reconstructed by replay. The
+    /// child session reports the same value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_reconstruction: Option<String>,
+    /// The warning raised with `contextReconstruction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_reconstruction_warning: Option<String>,
 }
 
 // =============================================================================
@@ -14748,6 +14850,42 @@ mod tests {
         // stands.
         let off = SubSessionLaunchEnvelope::default();
         assert!(off.launcher_args(None).expect("no slot").is_empty());
+    }
+
+    /// A container or VM sandbox, or the agent's cloud variant, runs the agent
+    /// somewhere other than the launching host; the host-local sandbox and no
+    /// sandbox run it there.
+    #[test]
+    fn a_launch_envelope_says_whether_its_agent_runs_on_the_launching_host() {
+        let envelope = |value: serde_json::Value| -> SubSessionLaunchEnvelope {
+            let envelope: SubSessionLaunchEnvelope =
+                serde_json::from_value(value).expect("an envelope");
+            envelope.validate().expect("a valid envelope");
+            envelope
+        };
+        for here in [
+            serde_json::json!({}),
+            serde_json::json!({ "sandbox": true }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "local" }),
+            // The type is ignored while the sandbox is off.
+            serde_json::json!({ "sandbox": false, "sandboxType": "vm" }),
+            serde_json::json!({ "launcherFlags": ["--no-auto-update"] }),
+        ] {
+            assert!(
+                envelope(here.clone()).runs_agent_on_launching_host(),
+                "{here}"
+            );
+        }
+        for elsewhere in [
+            serde_json::json!({ "sandbox": true, "sandboxType": "vm" }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "devcontainer" }),
+            serde_json::json!({ "launcherFlags": ["--cloud"] }),
+        ] {
+            assert!(
+                !envelope(elsewhere.clone()).runs_agent_on_launching_host(),
+                "{elsewhere}"
+            );
+        }
     }
 
     /// Nothing an envelope carries can be read as a flag of its own, and only

@@ -64,6 +64,9 @@ mod macos {
         allow_file_map_executable_all: bool,
         allow_file_map_executable_subpaths: Vec<String>,
         allow_unix_sockets: Vec<String>,
+        /// Loopback TCP ports denied even when the network is allowed (SDS5:
+        /// the daemon's main REST port). See [`super::loopback_port_deny_rules`].
+        deny_loopback_tcp_ports: Vec<u16>,
         deny_network: bool,
         deny_process_info_global: bool,
         allow_signal_same_group: bool,
@@ -95,6 +98,7 @@ mod macos {
                 allow_file_map_executable_all: false,
                 allow_file_map_executable_subpaths: Vec::new(),
                 allow_unix_sockets: Vec::new(),
+                deny_loopback_tcp_ports: Vec::new(),
                 deny_network: true,
                 deny_process_info_global: false,
                 allow_signal_same_group: false,
@@ -167,6 +171,17 @@ mod macos {
             self
         }
 
+        /// Deny outbound connections to these loopback TCP ports even when the
+        /// network is allowed: the carve-out that keeps a sandbox off the
+        /// daemon's unauthenticated main REST port while its token-only
+        /// session listener stays reachable (`specs/Sensitive-Data-Sources.md`
+        /// § "Daemon authentication as implemented"). With the network denied
+        /// the rules are redundant and are not emitted.
+        pub fn deny_loopback_tcp_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+            self.deny_loopback_tcp_ports.extend(ports);
+            self
+        }
+
         /// Allow network (by default network is denied to align with egress-off-by-default)
         pub fn allow_network(mut self) -> Self {
             self.deny_network = false;
@@ -218,6 +233,11 @@ mod macos {
         }
 
         pub fn build(self) -> String {
+            // Computed before the lists are consumed below.
+            let reopened = super::write_subpaths_reopened_after_denies(
+                &self.allow_write_subpaths,
+                &self.deny_read_subpaths,
+            );
             let mut lines = vec![
                 "(version 1)".to_string(),
                 "(deny default)".to_string(),
@@ -263,12 +283,24 @@ mod macos {
 
             if !self.deny_network {
                 lines.push("(allow network*)".to_string());
+                // Last matching rule wins, so the port denies follow the allow.
+                lines.extend(super::loopback_port_deny_rules(
+                    &self.deny_loopback_tcp_ports,
+                ));
             }
 
             // Explicit deny rules for sensitive paths (applied AFTER allows for precedence).
             // In SBPL, the last matching rule wins, so these deny rules override broader allows.
             for p in self.deny_read_subpaths {
                 lines.push(format!("(deny file-read* (subpath \"{}\"))", p));
+            }
+            // A write allowance nested strictly inside a denied subpath is an
+            // explicit exception to the deny (the session's own artifact
+            // directory inside the hidden `recordings/`): re-allow it after the
+            // denies, since the last matching rule wins.
+            for p in reopened {
+                lines.push(format!("(allow file-read* (subpath \"{}\"))", p));
+                lines.push(format!("(allow file-write* (subpath \"{}\"))", p));
             }
 
             // Networking: deny by default
@@ -362,6 +394,9 @@ mod macos {
         pub fn allow_network(self) -> Self {
             self
         }
+        pub fn deny_loopback_tcp_ports(self, _ports: impl IntoIterator<Item = u16>) -> Self {
+            self
+        }
         pub fn loopback_only(self) -> Self {
             self
         }
@@ -397,6 +432,96 @@ mod macos {
 
 pub use macos::*;
 
+/// The write allowances that lie strictly inside a denied read subpath.
+///
+/// Seatbelt applies the last matching rule, and the builder emits denies after
+/// allows so a deny such as Agent Harbor's `recordings/` wins over the broad
+/// read baseline. An explicit write allowance nested inside a denied path (the
+/// session's own `recordings/<session>/artifacts`) would then be unreadable,
+/// so the builder re-allows these after the denies. A write allowance equal to
+/// or above a denied path does not re-open it. Paths are compared by
+/// component ([`std::path::Path::starts_with`]), so `/a/bc` is not inside
+/// `/a/b`. This matches the Linux sandbox, which carries a sandbox mount across
+/// the tmpfs that hides its ancestor.
+pub fn write_subpaths_reopened_after_denies(write: &[String], deny: &[String]) -> Vec<String> {
+    use std::path::Path;
+    write
+        .iter()
+        .filter(|w| {
+            deny.iter().any(|d| {
+                let (w, d) = (Path::new(w.as_str()), Path::new(d.as_str()));
+                w != d && w.starts_with(d)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The SBPL rules that deny outbound TCP to `ports` on the loopback interface,
+/// one per distinct port, in ascending order. Emitted after `(allow network*)`
+/// (the last matching rule wins), they keep a network-enabled sandbox off the
+/// daemon's main REST port, whose routes other than the data endpoints are
+/// unauthenticated on a loopback daemon (SDS5,
+/// `specs/Sensitive-Data-Sources.md` § "Daemon authentication as
+/// implemented"). Port `0` names no listener and is skipped.
+///
+/// SBPL accepts only `localhost` or `*` as the host of a `remote ip` filter;
+/// `localhost` covers the loopback addresses
+/// (<https://reverse.put.as/wp-content/uploads/2011/09/Apple-Sandbox-Guide-v1.0.pdf>,
+/// § "network-outbound").
+pub fn loopback_port_deny_rules(ports: &[u16]) -> Vec<String> {
+    let mut ports: Vec<u16> = ports.iter().copied().filter(|port| *port != 0).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+        .into_iter()
+        .map(|port| format!("(deny network-outbound (remote ip \"localhost:{port}\"))"))
+        .collect()
+}
+
+#[cfg(test)]
+mod loopback_port_tests {
+    use super::loopback_port_deny_rules;
+
+    #[test]
+    fn each_denied_loopback_port_gets_exactly_one_rule() {
+        assert_eq!(
+            loopback_port_deny_rules(&[3001, 0, 3001, 41733]),
+            vec![
+                "(deny network-outbound (remote ip \"localhost:3001\"))".to_string(),
+                "(deny network-outbound (remote ip \"localhost:41733\"))".to_string(),
+            ]
+        );
+        assert!(loopback_port_deny_rules(&[]).is_empty());
+        assert!(loopback_port_deny_rules(&[0]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use super::write_subpaths_reopened_after_denies;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn only_strictly_nested_write_allowances_are_reopened() {
+        let deny = strings(&["/s/recordings", "/s/vault", "/s/state.db"]);
+        let write = strings(&[
+            "/s/recordings/s1/artifacts",
+            "/s/vault",
+            "/s/recordingsX/out",
+            "/w/workspace",
+            "/s",
+        ]);
+        assert_eq!(
+            write_subpaths_reopened_after_denies(&write, &deny),
+            strings(&["/s/recordings/s1/artifacts"])
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::SbplBuilder;
@@ -423,6 +548,58 @@ mod tests {
         assert!(
             profile.contains("(allow network*)"),
             "explicitly network-enabled profiles must allow network operations despite deny default"
+        );
+    }
+
+    /// SDS5: the daemon port deny follows `(allow network*)`, since the last
+    /// matching rule wins; with the network denied it is not emitted.
+    #[test]
+    fn loopback_port_denies_follow_the_network_allow() {
+        let profile = SbplBuilder::new().allow_network().deny_loopback_tcp_ports([3001]).build();
+        let allow = profile.find("(allow network*)").expect("network allowed");
+        let deny = profile
+            .find("(deny network-outbound (remote ip \"localhost:3001\"))")
+            .expect("the daemon port is denied");
+        assert!(allow < deny, "{profile}");
+
+        let offline = SbplBuilder::new().deny_loopback_tcp_ports([3001]).build();
+        assert!(offline.contains("(deny network*)"));
+        assert!(!offline.contains("localhost:3001"), "{offline}");
+    }
+
+    /// SDS5, enforced by the kernel: under a network-enabled profile carrying
+    /// the carve-out, a process cannot connect to the denied loopback port and
+    /// still connects to another one (the control that the probe can connect
+    /// at all). `sandbox-exec` runs the probe under the profile in a child.
+    #[test]
+    fn the_denied_loopback_port_is_unreachable_and_another_is_not() {
+        let denied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind denied");
+        let other = std::net::TcpListener::bind("127.0.0.1:0").expect("bind other");
+        let denied_port = denied.local_addr().expect("addr").port();
+        let other_port = other.local_addr().expect("addr").port();
+        let mut profile = vec!["(version 1)".to_string(), "(allow default)".to_string()];
+        profile.push("(allow network*)".to_string());
+        profile.extend(super::loopback_port_deny_rules(&[denied_port]));
+        let profile = profile.join("\n");
+        let probe = |port: u16| {
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .arg("-p")
+                .arg(&profile)
+                .args(["/usr/bin/nc", "-z", "-G", "5", "127.0.0.1"])
+                .arg(port.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run sandbox-exec")
+                .success()
+        };
+        assert!(
+            probe(other_port),
+            "the other loopback port must stay reachable"
+        );
+        assert!(
+            !probe(denied_port),
+            "the denied loopback port must be unreachable"
         );
     }
 

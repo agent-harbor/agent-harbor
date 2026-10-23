@@ -1,0 +1,71 @@
+---
+# cspell:words undrain
+title: ah login / executors / server
+description: CLI reference for authentication, automatic executor enlistment, credential sync, fleet management, and self-hosting the Central Hub.
+---
+
+# Fleet, Auth & Self-Hosting Commands
+
+## Authentication, Credential Sync & Automatic Executor Enlistment (`ah login` & `ah logout`)
+
+On first use, launching `ah` (or the Desktop App) automatically runs the onboarding wizard, which has `ah login` as one of its first steps. You can also run `ah login` directly on any machine:
+
+```bash
+# Authenticate interactively with agent-harbor.com (or a self-hosted hub)
+ah login [--server <profile-or-url>]
+
+# Revoke local session credentials
+ah logout
+```
+
+Running `ah login` automatically:
+
+1. **Authenticates your CLI and Desktop App** via browser OAuth 2.0 / Passkey or device-code flow.
+2. **Pulls down your existing account data and synced encrypted credentials**, so onboarding skips importing credentials that are already in your account.
+3. **Enlists your machine as an executor in your account** over mTLS QUIC so you can launch and monitor tasks on it from anywhere (Web UI, Desktop App, TUI, editor plugins, or mobile).
+
+---
+
+## Managing Fleet Executors & Headless Servers (`ah executors` & `ah enroll`)
+
+```bash
+# List, inspect, drain, or remove enlisted executors in your account
+ah executors list
+ah executors status <name>
+ah executors drain <name>
+ah executors undrain <name>
+ah executors remove <name>
+
+# Optional (headless server provisioning): mint a single-use token and install the system service
+ah executors mint-token --name <hostname> [--labels key=val,...] [--ttl 15m]
+sudo ah enroll install --token <token> [--server <url>]
+```
+
+---
+
+## Self-Hosting & Hub Profiles (`ah server` & `ah servers`)
+
+```bash
+# Start a self-hosted Agent Harbor Central Hub
+ah server start --host 0.0.0.0 --port 8080
+
+# Manage client connections to multiple hubs
+ah servers add <profile-name> <https://harbor.yourcompany.com>
+ah servers list
+ah servers use <profile-name>
+ah servers remove <profile-name>
+```
+
+---
+
+## Vault Credentials & Diagnostics (`ah credentials` & `ah health`)
+
+```bash
+# Add or manage credentials in your encrypted, synced vault
+ah credentials add <AGENT>
+ah credentials list
+ah credentials verify <AGENT>
+
+# Run a full diagnostic check of sandboxing, CoW drivers, discovered agents, and hub connectivity
+ah health
+```

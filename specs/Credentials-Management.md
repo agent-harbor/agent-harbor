@@ -27,6 +27,11 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md) — supporting mechanisms.
 - [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md) — the vault (storage
   - cross-executor sync).
+- [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) — the fleet's remote LLM proxy, which presents the
+  proxy host's accounts ([§ Remote proxy accounts](#remote-proxy-accounts)). Its
+  [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered) requires credential
+  management, account selection and rollover for every provider and agent `ah` launches; the
+  [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
 - **Canonical per-agent detail** (each agent's native credential files, auth modes, headless token)
   lives in `specs/3rd-Party-Agents/<Agent>.md` §Credentials; the docs above are
   cross-cutting _views_ over those per-agent homes.
@@ -234,21 +239,23 @@ the explicit window length, reset time, observation time, and usage percentage.
 
 ### `ah credentials refresh-usage [account-name]`
 
-Refresh browser-backed Claude and Gemini usage telemetry into `accounts.toml`:
+Specified in [Account-Limits-Dashboard.md § CLI](Account-Limits-Dashboard.md#cli) and
+[CLI/credentials.md § `ah credentials refresh-usage`](CLI/credentials.md#ah-credentials-refresh-usage)
+since milestone AL11. It is a compatibility alias of `ah credentials status --refresh
+[account-name]`: one manual refresh through the daemon's account limits refresh scheduler, whether
+or not unattended refresh (`credentials.account-limits.refresh-enabled`, aliased by
+`credentials.usage-refresh.enabled`) is on, followed by the refreshed table. `--once` is accepted
+and ignored; the foreground loop is gone. Which accounts a refresh can read, and how each one that
+cannot is reported, is in the dashboard spec.
 
 ```bash
-# Run one pass for every supported active account
-ah credentials refresh-usage --once
-
-# Run one pass for a single account and emit the refresh report as JSON
-ah credentials refresh-usage claude-work --once --json
+ah credentials refresh-usage                 # every account
+ah credentials refresh-usage claude-work     # one account
+ah credentials status --refresh --provider anthropic
 ```
 
-Unattended refresh is opt-in through `credentials.usage-refresh.enabled`, with a default interval
-of 30 minutes. Production refresh uses the account's persisted `browser_profile` binding when one
-exists, falling back to the account name only for legacy accounts whose browser profile intentionally
-shares the account name. Web re-authentication records this binding when run with
-`--method web --browser-profile <profile>`.
+The browser-page reading of Claude and Gemini usage that this command used to run is the browser
+collector of milestone AL13.
 
 Grok accounts can be verified as stored JSON, but AH does not refresh Grok/xAI usage telemetry until
 xAI exposes account-limit metadata through a stable browser or API surface.
@@ -388,6 +395,12 @@ ah agent start --agent codex --account ? task-789
 3. **Agent default**: Use most recently used active account for the agent type
 4. **Interactive selection**: Prompt user if multiple accounts exist and none specified
 
+A launch with `--home-isolation host` and no `--account` never reaches step 4,
+whatever its stdin is: it chooses among the agent's active accounts with the
+selection policy (`auto` unless another strategy is configured) or, with none,
+keeps the agent's own login. See
+[Stored accounts with the host HOME](#stored-accounts-with-the-host-home).
+
 **Note**: The `--agent` flag is required to specify which agent type to use. The `--account` flag selects a specific account within that agent type.
 
 ### Account Resolution
@@ -448,9 +461,137 @@ per-agent variable table with the session launchers. The full statement,
 including how credential aliases are grouped, lives in
 [LLM Request Capture](LLM-Request-Capture.md#credential-precedence-for-a-proxied-agent).
 
+**Transparent request capture changes no credential.** Unlike the proxy route
+above, transparent capture does not pin a base URL: it observes the agent's own
+traffic. A credential the agent already has, whether exported or in its native
+credential file, stays its credential. Capture does not move the agent to
+another config directory, export a placeholder over it, or write the credential
+file. Codex is the case where this needed a rule, because its capture route
+once replaced `CODEX_HOME` and the key: see
+[LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
+This matters for every monitored launch, because capture is on by default. A
+launch whose endpoint is set explicitly (`--llm-api`, `--llm-api-proxy-url`, or
+the agent's own base-URL variable) keeps that endpoint and is not wrapped
+unless capture is required
+([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
+
+### Stored accounts with the host HOME
+
+`--home-isolation host` runs the agent against the caller's real HOME. That HOME
+is never a credential target: Agent Harbor does not write a stored account's
+credential, a projection marker or anything else into `~/.claude`, `~/.codex`,
+`~/.grok` or the agent's other native paths. Host files remain import sources
+only, as in rule 4 of
+[AH-Managed Agent Homes](#ah-managed-agent-homes-and-subscription-token-refresh).
+
+**Without `--account`, a stored account is used when there is one.** The
+goal is that agents run on vault-managed credentials, so a host-home launch
+whose agent has active accounts in the registry uses one of them:
+
+- It is chosen exactly as for any other launch without `--account`
+  ([Account Resolution](#account-resolution)): a continuation's re-bound
+  account (its session affinity), then a task hint, then the configured default
+  account, then the
+  [Multi-Account Selection Policy](#multi-account-selection-policy) over the
+  active accounts. The prompting `default` strategy is replaced by `auto` for
+  this choice; a configured `round-robin` or `highest-limit` applies as
+  configured. The governed repositories' LLM policy narrows the candidates,
+  and when it leaves none the launch is refused with the policy error.
+- It is **never** chosen by prompting. The interactive "Select account" picker
+  of [Account Selection](#account-selection-in-ah-agent-start) does not run for
+  a host-home launch, whatever its stdin is. A wrapper commonly gives `ah` a
+  pseudo-terminal (the dotfiles `ai --ah-lite` launcher does), so a terminal on
+  stdin is no evidence that someone is there to answer; a scripted `-p` launch
+  used to stop at the picker until its timeout.
+- Only an account the launch can read is a candidate. An encrypted account
+  needs a passphrase a launch does not have, so it is skipped (logged) for the
+  next account, or for the host login when none is left, rather than turning a
+  launch that would have run into one that fails. An explicit `--account`
+  naming such an account keeps its error. An account known only to the
+  daemon's background vault sync is not in the registry and is never a
+  candidate.
+- The chosen account is projected exactly like an explicit `--account`
+  (below): nothing is written under the real HOME, and refreshes are
+  re-imported.
+
+When the agent has no active account in the registry, the agent keeps its own
+login, as it would run without Agent Harbor: its native files in the caller's
+HOME, its keyring, or the caller's exported variables. Agent Harbor adds none
+of its own; in particular the managed home's stored `claude setup-token` is not
+given to a host-home Claude launch. This fallback exists for agents whose
+logins still stay per host, which in practice means Codex and Grok when they
+have no registry account. The same fallback applies, whatever the registry
+holds, to an agent that has no host-home carrier yet (below) and to a
+sandboxed host-home launch, since neither can be given a projected account.
+With `--llm-api-proxy-url`, the proxy session uses whichever credential was
+chosen. When the agent keeps its host login and the session's governed
+repositories restrict LLM providers or accounts, the launch is refused with
+the policy error and asks for a permitted `--account`, because a host login
+cannot be attributed to a permitted account.
+
+**With `--account`, the account is projected without touching the HOME.**
+The credential travels in the agent's environment, or in an AH-owned config
+directory that holds only the auth file the agent reads:
+
+| Agent  | Account kind             | Carrier                                                                                                                                  |
+| ------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| claude | setup token              | `CLAUDE_CODE_OAUTH_TOKEN`                                                                                                                |
+| claude | claude.ai OAuth          | `ANTHROPIC_AUTH_TOKEN`, from the projected file named by `AH_CLAUDE_CREDENTIALS_JSON_FILE`                                               |
+| codex  | ChatGPT login or API key | `CODEX_HOME` naming a directory that holds only the account's `auth.json`; an API key also travels as `OPENAI_API_KEY` / `CODEX_API_KEY` |
+| grok   | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
+
+Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
+the projected config directory, so for that launch they do not see the
+caller's `~/.codex` or `~/.grok` configuration and sessions; anything they write
+there is discarded with the directory (see below). A Codex launch routed to a
+custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
+API-key home instead, and the account travels as the key or through the
+proxy. Other agents have no carrier yet: an explicit `--account` for one is
+refused with an error that names the agent, and without `--account` they keep
+their host login. A sandboxed launch with `--account` is refused too, because
+the projection directory is released only by a launcher that waits for its
+agent.
+
+The projected credential **takes precedence over ambient credentials.** Every
+other spelling of the agent's credential that the caller exported
+(`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY_FILE`,
+`CLAUDE_CODE_OAUTH_TOKEN`; `OPENAI_API_KEY`, `CODEX_API_KEY`,
+`OPENAI_API_KEY_FILE`; `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY`) is removed or
+blanked for the agent, so a resolved account stays tier 1 of
+[Credential Precedence](#credential-precedence-for-proxied-agent-sessions).
+Transparent request capture, on by default, then carries the projected
+credential to the provider unchanged: Codex with a projected `auth.json`
+counts as having its own authentication
+([LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication)).
+
+**The projection directory.** It is
+`$AH_HOME/host-home-credentials/<agent>-<account key>/` (directories 0700,
+files 0600), laid out like an AH-managed agent home: the native credential
+file at the agent's usual relative path and the projection marker. Concurrent
+launches of the same account share it, as concurrent isolated sessions share
+a managed home, so a token one of them refreshes is the one the others read
+next. Each launch registers its process there. A host-home launch with a
+projected account therefore always waits for its agent rather than replacing
+itself with it.
+
+**Token refreshes are re-imported, as for managed homes.** When the agent
+exits, a credential in the projection directory that is fresher than the
+registry copy, has the same shape and belongs to the same account (rule 3 of
+[AH-Managed Agent Homes](#ah-managed-agent-homes-and-subscription-token-refresh))
+is written back to the registry. The same comparison runs when a launch of
+the account starts while the directory exists, and when the LLM proxy reads
+the account. Claude's launch preflight refreshes an expired OAuth token into
+the projected file before the launch, and that refresh is re-imported the same
+way. Then the launch unregisters, and the last launch out deletes the
+directory. A launcher that dies without doing so (killed, or a crash) leaves
+its registration behind. The next host-home launch drops every registration
+whose process is gone, then re-imports and deletes each directory left
+without a live registration. A process that cannot be shown to be gone counts
+as live.
+
 ### Remote proxy accounts
 
-A remote LLM proxy (`specs/Remote-LLM-Proxy.md`) presents
+A remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) presents
 credentials from **the proxy host's own registry**, not from the device. The
 precedence above therefore changes in remote mode:
 
@@ -461,17 +602,29 @@ precedence above therefore changes in remote mode:
    every request and adds the headers of the selected account. A credential
    exported on the device (step 2 above) or a placeholder (step 3) is never
    forwarded; it is replaced.
-2. **The device selects the account through its capture session.** The
-   selection names an agent and optionally an account name. A named account
-   must exist in the proxy host's registry under exactly that name for that
-   agent. Without a name, the proxy host's configured default account for the
-   agent (`[credentials] default-accounts` in the configuration file given to
-   `serve-remote --credentials-config`) is used.
-3. **There is no further fallback.** A missing account, a missing default, an
-   inactive account or an encrypted account (the service holds no passphrase)
-   is refused with a typed error before any upstream connection. The proxy
-   never picks another account or another agent's account, and never falls
-   back to the agent's own credential.
+2. **The proxy host selects the account for the capture session.** The
+   capture-session request names the agent and optionally an account
+   (`--account`), the session's persisted `associated_account` and its
+   repository LLM policy. A named account must exist in the proxy host's
+   registry under exactly that name for that agent and is never switched.
+   Otherwise the proxy keeps the session's account across capture sessions
+   (its own affinity record for the AH session id, then the device's hint)
+   and else runs the [Multi-Account Selection Policy](#multi-account-selection-policy)
+   (`SelectionStrategy::Auto`) over its own accounts, with the live load of
+   every device's sessions, the per-account cap
+   `[credentials.selection] max-concurrent-per-account`, health back-off and
+   the limits it observes. The proxy host's `[credentials] default-accounts`
+   entry (in the file given to `serve-remote --credentials-config`) is a
+   preference, not a pin. The session keeps the account for its lifetime;
+   the proxy's runtime switching and wait-out (`RAR5`) move it only on a
+   limit or credential fault. The design and decisions Q33-Q38 are in
+   [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md).
+3. **There is no fallback outside the proxy host's accounts.** A missing
+   named account, an agent with no active account, or a named account that
+   is inactive or encrypted (the service holds no passphrase) is refused with
+   a typed error before any upstream connection. The proxy never presents
+   another agent's account, and never falls back to the agent's own
+   credential.
 4. **Only static keys and long-lived issued tokens are served.** A credential
    that rotates on use (an OAuth login carrying a refresh token, or a browser
    session) is refused with `remote_proxy_rotating_credential_unsupported`.
@@ -479,7 +632,38 @@ precedence above therefore changes in remote mode:
    refreshes it would trip refresh-token reuse detection and invalidate the
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
-   (`CredentialKind::rotates_on_use`).
+   (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
+   carries a refresh token, except the two kinds below. A Gemini CLI Google
+   login is still refused, although its refresh token does not rotate.
+
+   ✓ **agy's Google login.** An agy `consumer` login is served without
+   custody, because Google refresh tokens do not rotate and `ah credentials
+push` syncs it by default
+   ([Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
+   the proxy refreshes its access token itself, keeps it in memory and never
+   rewrites the key file, whatever kind the account records
+   ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
+   decision Q32).
+
+   ✓ **Held logins.** A Codex ChatGPT or `grok login` OIDC login
+   that the proxy host has taken into custody (`ah credentials add` or `import`
+   on the proxy's credential store, or `pull` of a login another device
+   handed over with `push`) carries
+   a **holder record** in its `accounts.toml` entry
+   (`[accounts.holder]`: holder device, `since`,
+   `handed_over_refresh_token_sha256`, `last_refresh`,
+   `last_refresh_error`). The proxy refreshes such a login itself, serialized
+   per account under the credential-file lock with a write-ahead refresh
+   journal (`keys/<account>/.<agent>.refresh.json`), and serves it; the
+   refusal above stays for every rotating login the host does not hold.
+   Every other copy is **retired**: an Agent-Harbor-owned copy is renamed
+   and its entry gets `status = "retired"` until `ah credentials remove`; a
+   native copy is moved aside only on the operator's confirmation. A held
+   login is never projected into an AH-managed agent home and a local launch
+   that selects it is refused (`credential_held_by_llm_proxy`). The design,
+   decisions Q17-Q27 and the tests are in
+   [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md).
+
 5. **A credential is presented only to its own provider's hosts.** An
    Anthropic key is never sent to an OpenAI host, even for an agent that talks
    to both. OpenCode's own key belongs to `opencode.ai` only. A request to
@@ -491,6 +675,87 @@ launch uses (`ah_credentials::provider_headers`), so an account is presented
 the same way locally and through a remote proxy. The configuration and the
 registry are re-read for every new connection, so an account added or a
 default changed on the proxy host applies without restarting the proxy.
+
+On the device, a remote-mode launch holds only a placeholder
+([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)):
+
+- The agent adapter is given the placeholder `ah-proxy-managed` instead of a
+  credential and copies none, so the session home is seeded neither from the
+  developer's own agent login nor from a stored account of the device's
+  registry. ✓ For a held login the placeholder is a login in the agent's own
+  format (a ChatGPT-mode Codex `auth.json`, a Grok OIDC entry) with a
+  far-future expiry and the placeholder refresh token, written to a
+  session-scoped config directory, and the agent is given no API key at all
+  ([Remote-LLM-Proxy-Placeholder-Logins.md § What the device's agent sees](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
+  The placeholder is never imported or re-imported (`ah credentials import`
+  refuses it; the managed-home and host-file re-imports skip it).
+- `--account NAME` is the capture session's account name (item 2 above). It
+  is not resolved against the device's registry, so an account that exists
+  only on the proxy host can be selected, and one the proxy host does not
+  have fails the launch before the agent starts. Without it the proxy host
+  selects; the device records the answered account as the session's
+  `associated_account` when its row has none. A session under a repository
+  LLM policy is served as described in
+  [§ Repository LLM policy in remote mode](#-repository-llm-policy-in-remote-mode).
+- Every provider credential variable the operator exported is removed from
+  the agent's environment, for every agent, and the agent's own credential
+  variables are set to the placeholder (for a held login they stay unset). This deliberately departs from step 2
+  of the precedence above: in remote mode the proxy host's account is the
+  only credential that can reach the provider, so an exported device
+  credential would serve no purpose and would only be exposed to the agent.
+- The device proxy token (one per device and vouching server, written by
+  `ah servers proxy register` or by the first launch) is stored owner-only
+  under `$XDG_STATE_HOME/agent-harbor/llm-proxy/` and handed to the device
+  relay on a named pipe, never to the agent.
+- A proxy, server or token failure fails the launch. The agent is never
+  started against the provider directly.
+
+#### ✓ Repository LLM policy in remote mode
+
+_Serves: [RLP-AREQ6](Remote-LLM-Proxy.md#rlp-areq6-sessions-under-a-repository-llm-policy-are-served-in-remote-mode),
+`RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ6`, `RAR-AREQ8`._
+
+✓ Implemented (gap G12 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps); decisions
+Q35-Q36 of
+[Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#the-portable-policy)).
+A session under a repository LLM policy is served in remote mode, and the
+proxy host applies the policy to its own accounts:
+
+- **The capture-session request carries the effective policy** in portable
+  form: per governed repository
+  ([§ Intersection Over the Remaining Repository Set and History Taint](#intersection-over-the-remaining-repository-set-and-history-taint-))
+  its allowed providers and the account-token sets of its inline policy and
+  matched trusted routing rules, the `preferred-accounts` tokens, and the
+  session's persisted allow-lists as one more constraint. The tokens come
+  from trusted configuration on the device, so repositories still carry no
+  personal account labels (`RAR-AREQ2`). The device still fails closed on
+  what does not depend on accounts (no common provider, an unmatched
+  repository under `deny`, an invalid rule).
+- **The proxy host selects within it.** It evaluates the policy against its
+  own registry with the local resolver's final phase and filters every
+  choice through the result (`filter_candidates_by_repo_policy`, preferred
+  tiers first): a named `--account` outside the policy is refused, an
+  excluded affinity account or default is skipped. The capture-session
+  answer names the selected account, which the device records as the
+  session's associated account (`RAR-AREQ6`).
+- **Runtime switching and wait-out hold to it.** The proxy host's switcher
+  never switches to an account the policy excludes; with no permitted
+  alternate the session waits the limit out (`RAR-AREQ8`), holding the
+  request in flight when that fits the agent's client timeout.
+- **Auxiliary calls hold to it.** An auxiliary LLM call on repository
+  content in remote mode (`ah review` reviewers, ask-expert) runs through
+  `ah agent start`, opens its own capture session with its own policy and is
+  held to it the same way (`RAR-AREQ4`).
+- **Refusal only for an empty intersection.** When no account of the proxy
+  host for the agent satisfies the policy, the capture session is refused
+  (`403`) with `disjoint-repository-llm-policy`, the policy error a local
+  launch gives, and the launch fails before the agent starts. This refusal
+  is not `remote_proxy_no_account`, so `llm-proxy.unserved-agents = "direct"`
+  never turns it into a direct launch.
+- **Trust.** The policy only narrows: the device is authenticated by its
+  device token, which already lets it name any proxy-host account, so a
+  missing or altered policy cannot widen what the token permits.
 
 ### AH-Managed Agent Homes and Subscription Token Refresh
 
@@ -774,6 +1039,23 @@ W_PRESSURE`. The pressure ratio asymptotes high as a window nears reset with quo
 - **`rotation_jitter`** — tiny ε-weight bonus for the `RotationState`-preferred index, so tied
   candidates rotate deterministically across runs.
 
+**Window inputs.** The window components read the account's usage windows from the account
+limits store of the daemon database ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),
+milestone AL9): `weekly_pressure` and `new_window_bonus` read the account-wide `weekly` window,
+and `five_hour_risk` reads the account-wide `rolling_5h` window. A window's
+`remaining_quota_fraction` (the headroom of `five_hour_risk`) is its unused share, clamped to
+$[0, 1]$:
+
+- $\text{remaining} / \text{limit}$ when the window reports counts (a positive limit and a
+  remaining count);
+- otherwise $1 - \text{used\_percent} / 100$ when it reports a usage percentage only, as the
+  Claude unified and Codex limit headers and the Claude usage page do;
+- otherwise unknown, and the component contributes its "no telemetry" value.
+
+Counts take precedence, so a reading that carries counts scores exactly as it did before
+percentages were read. The M11 capacity planner's at-limit test (which decides whether a banked
+reset is spent) still requires counts.
+
 Each soft component checks whether its required inputs are present and contributes `0.0` if
 not. With no telemetry adapter wired up for an agent the policy reduces to "round-robin across
 active accounts, capped at `max_concurrent_per_account` per account, with health-probe back-off"
@@ -807,7 +1089,7 @@ decision are one joint optimization, not two. It is modeled behind a provider ca
 
 **Additional state** (extends `RateLimitInfo`): per account, `available_resets: u32` and, per
 reset, an `expires_at`, observed by the same usage-telemetry path that populates `rate_limits`
-(`ah credentials refresh-usage` / the usage loop). Concretely (D6, confirmed 2026-09-09): Codex/
+(the account limits collectors, [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Concretely (D6, confirmed 2026-09-09): Codex/
 ChatGPT "banked resets" — one granted to every Plus/Pro subscriber at launch, more earned via
 promotions/referrals — each **expire 30 days after grant** and vanish if unredeemed; that 30-day
 window is the `expires_at` the planner tracks. Triggering a reset is a provider **action** — a
@@ -858,10 +1140,14 @@ recommendation.
   length for `weekly_pressure` and `new_window_bonus`. Legacy accounts without `window_seconds`
   still deserialize and keep those score components neutral.
 
-- **Usage-limit collector (shipped in AH-Browser M5/M6)**: Claude and Gemini browser adapters
-  populate `UsageRecord`, and `ah credentials refresh-usage` persists those observations into
-  `HealthTelemetry::rate_limits`. The refresh worker is intentionally opt-in because it depends on
-  authenticated browser profiles that may require human maintenance outside CI.
+- **Usage-limit collection** moved to the account limits dashboard
+  ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)), which tracks its own gaps there:
+  the store and passive proxy recording (AL1-AL2), the daemon's refresh scheduler (AL10), manual
+  refresh with `ah credentials status --refresh` and its `refresh-usage` alias (AL11), the Claude
+  usage-API collector (AL12) and the remaining provider and browser collectors (AL12b, AL13).
+  Selection reads the account-wide `weekly` window for `weekly_pressure` and `new_window_bonus`,
+  and `rolling_5h` for `five_hour_risk` (AL9); `HealthTelemetry::rate_limits` is a legacy field
+  the daemon imports once and then removes.
 
 - **Daemon-side `concurrent_sessions`**: the per-account concurrent-session count requires
   daemon visibility into which session is using which account. Today `concurrent_sessions` is
@@ -891,16 +1177,18 @@ recommendation.
   commands still require `--accounts-strategy auto` or `accounts.toml` opt-in; `RoundRobin` and
   `HighestLimit` remain selectable indefinitely.
 
-## Repository-Scoped Provider and Account Routing & Restrictions ☐
+## Repository-Scoped Provider and Account Routing & Restrictions ✓
 
-> **Implementation Status:** ◐ In progress (`RAR1`–`RAR6` in
+> **Implementation Status:** ✓ Implemented (`RAR1`–`RAR6` in
 > [2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
 > `RAR1` (prompt-cache research), `RAR2` (configuration schema, policy floor and the
 > governed-repository intersection resolver) and `RAR3` (governed-repository extraction,
 > Manager manifest-only triage, contract admission and policy-constrained launch,
 > review and ask-expert account selection), durable session affinity (`RAR4`) and the
-> runtime wait-out/switch decision with policy-filtered switching (`RAR5`) are
-> implemented; surfacing (`RAR6`) is planned.
+> runtime wait-out/switch decision with policy-filtered switching (`RAR5`) and the
+> surfacing through `ah credentials resolve`, `ah session show`, the server-side preview,
+> publish and admission paths, REST `SessionView.accountAffinity`, the TUI session
+> indicators and the WebUI session card (`RAR6`) are implemented.
 
 Users of Agent Harbor commonly hold multiple LLM accounts across several providers while working on
 a mix of **open-source**, **personal private**, and **proprietary company-governed** projects.
@@ -1351,7 +1639,7 @@ As of 2026-05-22, credential selection has four runtime layers:
 1. **Session-start selection** chooses the initial stored account using explicit `--account`, config
    defaults, recency, round-robin, or highest-limit telemetry (filtered by the session's effective
    repository policy $\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$ and honoring
-   any inherited `associated_account` on fork, resume, or migration once `RAR3`–`RAR4` land).
+   any inherited `associated_account` on fork, resume, or migration; `RAR3`–`RAR4`).
 2. **Persistent-home refresh import** reconciles the selected account's native credential file from
    AH's managed agent home before launch and before proxy credential rotation.
 3. **Host refresh import** reconciles fresher native credentials from the user's real HOME into AH
@@ -1502,8 +1790,13 @@ headers have already been forwarded — bypass the wait-out check:
   from whichever window(s) are exhausted ($\ge 100\%$, taking the maximum if both are exhausted)
   and evaluate $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ uniformly regardless of whether
   the primary (5-hour) or secondary (7-day) window triggered the `429`.
-- **Cached telemetry fallback**: When headers omit a timestamp, consult
-  `HealthTelemetry::rate_limits.reset_at` in `accounts.toml`.
+- **Cached telemetry fallback**: When headers omit a timestamp, consult the account limits store
+  of the session's daemon database ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)):
+  the reset of the window whose limit holds longest (the latest reset among the windows reported
+  `limited` with a reset still ahead). A window that is not limited never supplies the reset. The
+  launcher names the daemon database in the session binding whenever the database exists, also
+  for a launch without a daemon session row; the fallback needs no device id and works whether or
+  not the session records limit headers.
 
 #### Decision Rule on Rate/Usage-Limit Faults
 
@@ -1880,6 +2173,12 @@ default-accounts = [
   { agent = "codex", account = "work" },
   { agent = "claude", account = "personal" },
 ]
+
+[credentials.selection]
+# Hard cap on the live sessions one account serves (SelectionStrategy::Auto).
+# Read by the remote LLM proxy host for every device's capture sessions
+# (Remote-LLM-Proxy-Account-Selection.md); default 2.
+max-concurrent-per-account = 2
 
 [credentials.switching]
 # Wait out a 5-hour rolling session limit if the reset is at most N minutes away.

@@ -34,8 +34,9 @@ use tracing::{debug, trace, warn};
 
 use super::recorder_ingest::{NativeSessionFileIdentity, native_session_file_identity};
 use super::{
-    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult,
 };
 
 /// Return the session ID encoded by a Copilot 1.0.40 session-event path.
@@ -180,13 +181,43 @@ impl CopilotSessionWatcher {
         String::new()
     }
 
+    /// Why this reader deliberately projects `record`, one parsed
+    /// `events.jsonl` line, to no event, or `None` when it converts the
+    /// record or does not know its type. The import audit counts such a
+    /// record as `ignored` under the reason (Native-Session-Migration.md R2,
+    /// "Records not converted by design", has the table):
+    ///
+    /// - `system.message` is the system prompt: `Instructions`;
+    /// - `assistant.turn_start` / `assistant.turn_end` mark a turn: `UiEvent`;
+    /// - `session.model_change` and `session.shutdown` (the session's
+    ///   totals) are runtime state;
+    /// - `session.error` (`errorType`, `message`) is an error Copilot showed:
+    ///   no AHR conversation event represents it;
+    /// - an `assistant.message` or `assistant.reasoning` without text has
+    ///   nothing to convert.
+    pub fn no_event_reason(record: &Value) -> Option<IgnoredRecordReason> {
+        let data = record.get("data").unwrap_or(&Value::Null);
+        let empty_content =
+            || data.get("content").and_then(Value::as_str).is_some_and(str::is_empty);
+        match record.get("type").and_then(Value::as_str)? {
+            "system.message" => Some(IgnoredRecordReason::Instructions),
+            "assistant.turn_start" | "assistant.turn_end" => Some(IgnoredRecordReason::UiEvent),
+            "session.model_change" | "session.shutdown" => Some(IgnoredRecordReason::RuntimeState),
+            "session.error" => Some(IgnoredRecordReason::ErrorNotice),
+            "assistant.message" | "assistant.reasoning" if empty_content() => {
+                Some(IgnoredRecordReason::EmptyContent)
+            }
+            _ => None,
+        }
+    }
+
     /// Parse one complete Copilot session-event record.
     ///
     /// Lifecycle, streaming-delta, and other non-semantic records intentionally
     /// produce no projected events. Copilot excludes streaming deltas from the
     /// persisted log, but ignoring them keeps this reader forward-compatible
     /// with captured/debug streams that may contain those schema variants.
-    pub(crate) fn parse_line(
+    pub fn parse_line(
         json_line: &str,
         line_offset: u64,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
@@ -573,7 +604,11 @@ impl CopilotSessionWatcher {
                                 }
                             }
                             Err(error) => {
-                                parse_failures.record("CopilotSessionWatcher", None, &error);
+                                parse_failures.record(
+                                    "CopilotSessionWatcher",
+                                    error.offset(),
+                                    &error,
+                                );
                             }
                         }
                     }
@@ -587,6 +622,14 @@ impl CopilotSessionWatcher {
                 }
             }
         }
+    }
+}
+
+/// Dropping a running watcher ends its watch task; see
+/// [`super::signal_watch_task_stop`].
+impl Drop for CopilotSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
 
@@ -659,6 +702,13 @@ impl SessionFileWatcher for CopilotSessionWatcher {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                 Err(_) => false,
             }
+    }
+
+    /// Every byte has been read. A partial last line keeps `is_caught_up`
+    /// waiting for its newline; in a complete file that newline never comes,
+    /// so a one-shot read stops here and the partial line stays unread.
+    fn has_read_to_end(&self) -> bool {
+        super::byte_offset_reached_end(&self.session_path, self.current_offset())
     }
 }
 
@@ -1177,6 +1227,90 @@ mod tests {
                 "misclassified non-Copilot path {path}; {}",
                 log.hint()
             );
+        }
+        Ok(())
+    }
+
+    /// FSA2 round E (FSA1 class 10, high-mem-server's Copilot 1.0.40
+    /// shapes): each record that projects to no event names its reason, so
+    /// the import audit counts it as `ignored` rather than as a lost
+    /// `no-event`; a record that converts, and a type the reader does not
+    /// know, name none.
+    #[test]
+    fn class10_records_without_an_event_name_their_reason() -> Result<()> {
+        let id = "40000000-0000-4000-8000-0000000000e1";
+        let cases = [
+            (
+                event_line(
+                    "system.message",
+                    json!({"role": "system", "content": "x"}),
+                    id,
+                ),
+                Some("instructions"),
+            ),
+            (
+                event_line(
+                    "assistant.turn_start",
+                    json!({"turnId": "0", "interactionId": "i"}),
+                    id,
+                ),
+                Some("ui-event"),
+            ),
+            (
+                event_line("assistant.turn_end", json!({"turnId": "0"}), id),
+                Some("ui-event"),
+            ),
+            (
+                event_line("session.model_change", json!({"newModel": "m"}), id),
+                Some("runtime-state"),
+            ),
+            (
+                event_line("session.shutdown", json!({"shutdownType": "routine"}), id),
+                Some("runtime-state"),
+            ),
+            (
+                event_line(
+                    "session.error",
+                    json!({"errorType": "e", "message": "x"}),
+                    id,
+                ),
+                Some("error-notice"),
+            ),
+            (
+                event_line(
+                    "assistant.message",
+                    json!({"messageId": "m", "content": ""}),
+                    id,
+                ),
+                Some("empty-content"),
+            ),
+            (
+                event_line(
+                    "assistant.message",
+                    json!({"messageId": "m", "content": "hi"}),
+                    id,
+                ),
+                None,
+            ),
+            (
+                event_line("user.message", json!({"content": "hi"}), id),
+                None,
+            ),
+            (event_line("session.future_event", json!({}), id), None),
+        ];
+        for (line, expected) in cases {
+            let record: Value = serde_json::from_str(&line)?;
+            let reason = CopilotSessionWatcher::no_event_reason(&record);
+            ensure!(
+                reason.map(IgnoredRecordReason::as_str) == expected,
+                "{line}: {reason:?}, expected {expected:?}"
+            );
+            if reason.is_some() {
+                ensure!(
+                    CopilotSessionWatcher::parse_line(&line, 0)?.is_empty(),
+                    "an ignored record converts to nothing: {line}"
+                );
+            }
         }
         Ok(())
     }

@@ -17,6 +17,9 @@ net = ["sandbox-net"]
 devices = ["sandbox-devices"]
 
 [dependencies]
+# Agent Harbor's sensitive-state path set (`ah_domain_types::agent_harbor_state`),
+# hidden in every sandbox (SDS1).
+ah-domain-types = { workspace = true }
 # `walk::TREE_SIGNAL`: the mark of a stop sent to every process of a tree,
 # which the launcher's signal forwarding does not pass on a second time.
 ah-proc-contain = { workspace = true }

@@ -274,9 +274,11 @@ impl InMemoryBackend {
     ///     Two branches then share one `ContentId` at refcount 1, so deleting
     ///     in either would free content the other is still reading.
     ///
-    /// The real gap is that bulk discard is not implemented either:
-    /// `FsCore::branch_delete` reclaims nothing (it has its own TODO), and
-    /// per-branch backing storage does not exist yet. Tracked as M7 in
+    /// Bulk discard exists for persistent stores: `FsCore::branch_delete`
+    /// and `snapshot_delete` remove the blobs no remaining branch or
+    /// snapshot references (specs/AgentHarborFS/AgentHarborFS-Persistence.md
+    /// § Reclaiming space). Scratch cores, this backend included, still
+    /// reclaim nothing; tracked as M7 in
     /// milestones/AgentHarborFS/Adapter-Thinning.milestones.org.
     #[allow(dead_code)]
     fn decrement_refcount(&self, id: ContentId) {
@@ -588,6 +590,27 @@ pub struct HostFsBackend {
     /// the daemon hit EMFILE because every handle stayed open forever.
     /// `None` means caching is disabled and every I/O reopens the blob.
     file_handles: Mutex<Option<LruCache<ContentId, Arc<Mutex<File>>>>>,
+}
+
+/// Open a blob only to flush it to stable storage.
+///
+/// On Windows `sync_data` is `FlushFileBuffers`, which requires a handle with
+/// write access: on the read-only handle `File::open` returns it fails with
+/// `ERROR_ACCESS_DENIED` ("Access is denied"), which failed every commit of a
+/// persistent store there, and so every snapshot of the REST server's
+/// AgentHarborFS snapshot service
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers>).
+/// Elsewhere a read-only handle can be flushed, and a sealed blob may not be
+/// writable at all, so it is opened read-only.
+fn open_blob_for_flush(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        OpenOptions::new().read(true).write(true).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
 }
 
 impl HostFsBackend {
@@ -1009,7 +1032,7 @@ impl StorageBackend for HostFsBackend {
         let passthrough: Vec<ContentId> =
             self.passthrough_written.lock().unwrap().drain().collect();
         for id in written.iter().chain(passthrough.iter()) {
-            match File::open(self.content_path(*id)) {
+            match open_blob_for_flush(&self.content_path(*id)) {
                 Ok(file) => file.sync_data()?,
                 // Removed since (a clone replaced it): nothing to flush.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

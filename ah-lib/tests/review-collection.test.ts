@@ -4,7 +4,7 @@
  *
  * Collecting reviewers' commits into the caller's repository — the step whose
  * absence destroyed a real security fix
- * (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`).
+ * (issue `2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces`, closed in `cbbdd10930`).
  *
  * `collectBranches` (`ah-lib/loops/review-isolation.ts`) is the only
  * implementation since M2 of

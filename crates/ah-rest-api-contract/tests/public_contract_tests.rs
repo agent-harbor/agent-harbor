@@ -358,14 +358,30 @@ fn test_workspace_config_public_contract_omits_execution_host_id() {
     assert_no_legacy_host_pin_field(workspace_schema);
 
     let root = repo_root();
-    for relative in [
-        "js-libs/rest-client/src/types.ts",
-        "js-libs/rest-client/dist/types.d.ts",
-        "js-libs/rest-client/dist/types.js",
-        "js-libs/rest-client/dist/client.d.ts",
-        "public-repo/api/openapi.json",
+    // The checked-in sources and the published OpenAPI document must exist.
+    // `js-libs/rest-client/dist/` is the client's gitignored build output
+    // (`yarn workspace @agent-harbor/rest-client run build`, run by `just
+    // webui-build-libs`), so a clean checkout has none: it is checked when it
+    // was built, and its absence is recorded as a skip rather than failing a
+    // checkout that never built it.
+    for (relative, built) in [
+        ("js-libs/rest-client/src/types.ts", false),
+        ("js-libs/rest-client/dist/types.d.ts", true),
+        ("js-libs/rest-client/dist/types.js", true),
+        ("js-libs/rest-client/dist/client.d.ts", true),
+        ("public-repo/api/openapi.json", false),
     ] {
         let path = root.join(relative);
+        if built && !path.exists() {
+            ci_skip_tracker::record_skipped_test(
+                &format!(
+                    "test_workspace_config_public_contract_omits_execution_host_id::{relative}"
+                ),
+                "the REST client's build output is absent (gitignored); build it with \
+                 `just webui-build-libs` to check it",
+            );
+            continue;
+        }
         let artifact = std::fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
         assert!(
@@ -462,4 +478,54 @@ fn test_extras_management_contract_types() {
     let list_rt: ExtrasListResponse = serde_json::from_value(serde_json::to_value(&list).unwrap())
         .expect("round-trip ExtrasListResponse");
     assert_eq!(list_rt, list);
+}
+
+/// Remote LLM proxy (milestone M3 of
+/// `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`): the
+/// `/api/v1/llm-proxy` contract is published, and no published schema can
+/// carry a CA private key or a stored token digest.
+#[test]
+fn test_openapi_publishes_llm_proxy_contract() {
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize generated OpenAPI schema");
+    let schemas = generated
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("generated OpenAPI output must contain components.schemas");
+    for schema in [
+        "IssueDeviceTokenRequest",
+        "IssueServiceTokenRequest",
+        "IssuedLlmProxyToken",
+        "LlmProxyTokenSummary",
+        "LlmProxyTokenList",
+        "LlmProxyDeviceState",
+        "LlmProxyIntrospectionRequest",
+        "LlmProxyIntrospectionResponse",
+        "LlmProxyRegistrationRequest",
+        "LlmProxyRegistration",
+        "LlmProxyNameConstraints",
+        "LlmProxyHeldAccount",
+    ] {
+        let properties = schemas
+            .get(schema)
+            .and_then(|schema| schema.pointer("/properties"))
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("{schema} must be published with properties"));
+        for forbidden in [
+            "key",
+            "key_pem",
+            "ca_key",
+            "token_sha256",
+            "sha256_of_token",
+        ] {
+            assert!(
+                !properties.contains_key(forbidden),
+                "{schema} must not expose {forbidden}"
+            );
+        }
+    }
+    assert!(
+        schemas["LlmProxyTokenSummary"]["properties"].get("token").is_none(),
+        "a listed token never carries its value"
+    );
 }

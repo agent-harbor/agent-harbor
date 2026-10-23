@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use crate::decision::situation::ManagerSituation;
+use crate::openai_chat::extract_openai_message_text;
 
 /// Errors from the Manager LLM boundary.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -199,26 +200,6 @@ impl ManagerLlm for HttpManagerLlm {
     }
 }
 
-/// Extract the assistant message text from an OpenAI-style chat-completions
-/// response body. Tolerates the `content` being either a plain string or the
-/// array-of-parts form some providers/proxies emit.
-fn extract_openai_message_text(value: &serde_json::Value) -> Option<String> {
-    let content = value.get("choices")?.as_array()?.first()?.get("message")?.get("content")?;
-
-    match content {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Array(parts) => {
-            let joined = parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join("");
-            (!joined.is_empty()).then_some(joined)
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,34 +223,6 @@ mod tests {
         let llm = ScriptedManagerLlm::new();
         let err = llm.respond(ManagerSituation::HeartbeatDecision, "p").await.unwrap_err();
         assert!(matches!(err, ManagerLlmError::NoScriptedResponse(_)));
-    }
-
-    #[test]
-    fn extracts_string_content() {
-        let v = serde_json::json!({
-            "choices": [ { "message": { "role": "assistant", "content": "hello" } } ]
-        });
-        assert_eq!(extract_openai_message_text(&v).as_deref(), Some("hello"));
-    }
-
-    #[test]
-    fn extracts_array_content_parts() {
-        let v = serde_json::json!({
-            "choices": [ { "message": { "content": [
-                { "type": "text", "text": "part-a " },
-                { "type": "text", "text": "part-b" }
-            ] } } ]
-        });
-        assert_eq!(
-            extract_openai_message_text(&v).as_deref(),
-            Some("part-a part-b")
-        );
-    }
-
-    #[test]
-    fn missing_content_yields_none() {
-        let v = serde_json::json!({ "choices": [] });
-        assert!(extract_openai_message_text(&v).is_none());
     }
 
     #[test]

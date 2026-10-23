@@ -89,14 +89,19 @@ tokio-rustls = "0.26"
 [dev-dependencies]
 ah-agents = { workspace = true }
 # EP14 cost-accounting e2e: aggregation, the cost report and the price table,
-# and a credentials registry carrying plan-usage telemetry.
+# a credentials registry, and the plan usage in the daemon database's account
+# limits store (Account Limits Dashboard AL9).
 ah-analytics = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-llm-cost = { workspace = true }
+ah-local-db = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-test-paths = { workspace = true }
+# The traced shells `shim_process_identity` runs, and everything they start,
+# are torn down however the test ends.
+ah-test-process-tree = { workspace = true }
 chrono = "0.4"
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }

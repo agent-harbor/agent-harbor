@@ -48,7 +48,15 @@
     },
     "AutoAnswerCategory": {
       "type": "string",
-      "enum": ["questions", "permissions", "feedback", "product-decisions", "all", "none"]
+      "enum": [
+        "questions",
+        "permissions",
+        "feedback",
+        "product-decisions",
+        "safety-prompts",
+        "all",
+        "none"
+      ]
     }
   },
   "properties": {

@@ -18,6 +18,11 @@ source "$SCRIPT_DIR/lib/detect-fuse.sh"
 # lifecycle for both newly created and pre-existing datasets.
 source "$SCRIPT_DIR/lib/zfs-test-delegation.sh"
 
+# Defines ah_zfs: run `zfs` unprivileged when delegated, accept the
+# "may only be mounted by root" outcome of a delegated create, and only then
+# escalate with `sudo`.
+source "$SCRIPT_DIR/lib/zfs-privilege-fallback.sh"
+
 echo "Creating reusable test filesystems in $CACHE_DIR"
 echo "These filesystems will be shared across git worktrees and persist between test runs."
 echo ""
@@ -35,8 +40,10 @@ if [[ "$(uname -s)" != MSYS_NT* ]] && [[ "$(uname -s)" != MINGW* ]]; then
   GID=$(id -g "$USER")
 fi
 
-# Create cache directory
-mkdir -p "$CACHE_DIR"
+# Create cache directory. Owned by the invoking user even when this script is
+# run through sudo, so the next worktree's cleanup can remove it (see
+# ah_mkdir_user_owned in test-filesystems-config.sh).
+ah_mkdir_user_owned "$CACHE_DIR"
 
 # Check if ZFS is available
 if command -v zfs >/dev/null 2>&1; then
@@ -74,16 +81,19 @@ if command -v zfs >/dev/null 2>&1; then
     # Create parent dataset if needed.
     if ! zfs list "$ZFS_PARENT" >/dev/null 2>&1; then
       echo "Creating dataset $ZFS_PARENT..."
-      sudo zfs create -o canmount=noauto -o mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
+      ah_zfs create -o canmount=noauto -o mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
     fi
     ah_mount_native_test_dataset "$ZFS_PARENT"
 
     # Create test_dataset if needed.
     if ! zfs list "$ZFS_DATASET" >/dev/null 2>&1; then
       echo "Creating dataset $ZFS_DATASET..."
-      sudo zfs create -o canmount=noauto -o mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
+      ah_zfs create -o canmount=noauto -o mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
       # Set a quota to prevent unbounded growth.
-      sudo zfs set quota="$AH_TEST_FS_SIZE" "$ZFS_PARENT"
+      # `quota` cannot be set from inside a user namespace (zfs-zone(8)), so a
+      # delegated container leaves it to whoever provisioned the dataset.
+      ah_zfs set quota="$AH_TEST_FS_SIZE" "$ZFS_PARENT" ||
+        echo "Note: could not set quota on $ZFS_PARENT; the provisioner owns it."
       ZFS_DATASET_WAS_CREATED=1
       echo "Native ZFS dataset created at $ZFS_NATIVE_MOUNT/test_dataset (quota: $AH_TEST_FS_SIZE)."
     else
@@ -92,10 +102,11 @@ if command -v zfs >/dev/null 2>&1; then
       MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_DATASET")
       if [ "$MOUNTPOINT" = "none" ] || [ "$MOUNTPOINT" = "-" ]; then
         echo "Fixing missing mountpoint..."
-        sudo zfs set mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
-        sudo zfs set mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
+        ah_zfs set mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
+        ah_zfs set mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
         MOUNTPOINT="$ZFS_NATIVE_MOUNT/test_dataset"
       fi
+
     fi
     ah_mount_native_test_dataset "$ZFS_DATASET"
     ah_ensure_zfs_test_dataset_access \
@@ -211,8 +222,12 @@ elif command -v mkfs.btrfs >/dev/null 2>&1; then
       sudo mkfs.btrfs -f "$BTRFS_LOOP"
     fi
 
-    # Create mount point and mount with user subvolume deletion allowed
-    sudo mkdir -p "$CACHE_DIR/btrfs_mount"
+    # Create mount point and mount with user subvolume deletion allowed.
+    # The mountpoint is created as the invoking user, NOT with `sudo mkdir -p`:
+    # that spelling left both the mountpoint and (whenever cleanup had already
+    # removed it) $CACHE_DIR itself owned by root, and the next worktree's
+    # cleanup could then no longer unlink either one.
+    ah_mkdir_user_owned "$CACHE_DIR/btrfs_mount"
     sudo mount -o user_subvol_rm_allowed "$BTRFS_LOOP" "$CACHE_DIR/btrfs_mount"
 
     # Create subvolume if it doesn't exist

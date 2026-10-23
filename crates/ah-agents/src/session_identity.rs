@@ -9,24 +9,33 @@
 //! `ah session-file convert`, `ah session export` and `ah session migrate`:
 //!
 //! - **Session ID** (R3), in order: the operator's `--session-id`; the
-//!   source's native metadata; a per-agent path rule (AntiGravity: the `<id>`
-//!   of `brain/<id>/` or `conversations/<id>.db`). A generic file stem such as
+//!   source's native metadata (OpenCode SQLite: the selected `session` row's
+//!   `id`, see [`SourceIdentity::with_opencode_session`]); a per-agent path
+//!   rule (AntiGravity: the `<id>` of `brain/<id>/` or
+//!   `conversations/<id>.db`). A generic file stem such as
 //!   `transcript_full` is never an ID ([`GENERIC_SESSION_FILE_STEMS`]). A
-//!   target whose IDs are UUIDs keeps a UUID source ID and otherwise gets a
-//!   fresh v4, reported as [`SessionIdSource::Generated`] together with the
-//!   ID it replaced.
+//!   target whose IDs have a required format ([`SessionIdFormat`]: UUIDs, or
+//!   OpenCode's `ses_…`) keeps a source ID that fits and otherwise gets a
+//!   fresh one in that format, reported as [`SessionIdSource::Generated`]
+//!   together with the ID it replaced.
 //! - **Working directory** (R4), in order: the operator's `--cwd`; the
 //!   source's native metadata (AntiGravity: the workspace `file://` URIs in
-//!   the conversation database, see [`crate::agy_session::metadata`]).
+//!   the conversation database, see [`crate::agy_session::metadata`];
+//!   OpenCode SQLite: the selected `session` row's `directory`).
 //!   Otherwise a target whose store is keyed by working directory gets an
 //!   error naming `--cwd`. The process working directory is never consulted.
-//!   Several recorded workspaces are an error that lists them; a directory
-//!   that does not exist is an error unless `--allow-missing-cwd`.
+//!   Several recorded workspaces are an error that lists them (spellings of
+//!   one directory, `C:/w/p` and `C:\w\p`, are one workspace); a directory
+//!   that does not exist is an error unless `--allow-missing-cwd`. A recorded
+//!   directory is absolute or relative by the OS form it was written in
+//!   ([`ah_core::path_forms::is_absolute_in_any_form`]), not by the host's:
+//!   a Windows `C:\…` read on Linux is an absolute directory that is missing
+//!   there, not a relative one.
 //! - **Fidelity** (R8): [`FidelityReport`] carries what the text and JSON
 //!   results must always say.
 //!
-//! [`TargetIdentityRules::for_agent`] records, per target writer, whether IDs
-//! must be UUIDs, whether the store is keyed by file stem, and how the
+//! [`TargetIdentityRules::for_agent`] records, per target writer, the format
+//! its IDs must have, whether the store is keyed by file stem, and how the
 //! working directory is used.
 
 use std::collections::BTreeSet;
@@ -34,11 +43,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ah_core::AgentType;
+use ah_core::path_forms;
 use serde::Serialize;
 
 use crate::agy_session::metadata::{AgyConversationMetadata, read_conversation_metadata};
 use crate::agy_session::source as agy_source;
-use crate::session_watchers::{SessionEntryType, SessionFileEvent};
+use crate::opencode_session::identifier as opencode_identifier;
+use crate::session_watchers::{OpenCodeSqliteSession, SessionEntryType, SessionFileEvent};
 
 /// File stems that name a kind of file, not a session. A session ID is never
 /// taken from one of these (R3, trap T4).
@@ -81,6 +92,57 @@ pub enum SessionIdFormat {
     /// A UUID: the agent generates UUIDs and resumes or looks sessions up by
     /// one.
     Uuid,
+    /// An opencode session ID, `ses_<12 hex><14 base62>`. opencode refuses
+    /// any session ID without the `ses` prefix (its `SessionID` schema is
+    /// `isStartsWith("ses")`); see [`crate::opencode_session::identifier`].
+    #[serde(rename = "opencode")]
+    OpenCode,
+}
+
+impl SessionIdFormat {
+    /// Does `id` fit this format?
+    pub fn accepts(self, id: &str) -> bool {
+        match self {
+            SessionIdFormat::Any => true,
+            SessionIdFormat::Uuid => is_uuid(id),
+            SessionIdFormat::OpenCode => opencode_identifier::is_session_id(id),
+        }
+    }
+
+    /// A fresh ID in this format, made the way the target agent makes one.
+    /// `Any` targets get a v4 UUID.
+    pub fn fresh(self) -> String {
+        match self {
+            SessionIdFormat::Any | SessionIdFormat::Uuid => uuid::Uuid::new_v4().to_string(),
+            SessionIdFormat::OpenCode => opencode_identifier::new_session_id(),
+        }
+    }
+
+    /// What a fresh ID is, for the text report: "fresh v4 UUID".
+    fn fresh_description(self) -> &'static str {
+        match self {
+            SessionIdFormat::Any | SessionIdFormat::Uuid => "fresh v4 UUID",
+            SessionIdFormat::OpenCode => "fresh opencode session ID",
+        }
+    }
+
+    /// The format as a requirement, for messages: "UUIDs".
+    fn requirement(self) -> &'static str {
+        match self {
+            SessionIdFormat::Any => "any non-empty string",
+            SessionIdFormat::Uuid => "UUIDs",
+            SessionIdFormat::OpenCode => "`ses_` followed by letters and digits",
+        }
+    }
+
+    /// Why `id` does not fit, for the text report: "is not a UUID".
+    fn misfit(self) -> &'static str {
+        match self {
+            SessionIdFormat::Any => "is empty",
+            SessionIdFormat::Uuid => "is not a UUID",
+            SessionIdFormat::OpenCode => "is not an opencode session ID (`ses_…`)",
+        }
+    }
 }
 
 /// How a target uses the working directory.
@@ -120,8 +182,18 @@ impl TargetIdentityRules {
     ///   finds the rollout by the UUID in its file name; sessions are listed
     ///   by date, the cwd is recorded.
     /// - Grok: `sessions/<url-encoded cwd>/…`; the writer has no session ID.
-    /// - OpenCode: sessions belong to the project of their directory.
+    /// - OpenCode: sessions belong to the project of their directory; session
+    ///   IDs must start with `ses` (opencode's `SessionID` schema) and are
+    ///   generated as `ses_<12 hex><14 base62>`.
     /// - Goose: `sessions.db` rows record `working_dir`; lookup is by ID.
+    /// - Cursor: a read-only source (there is no Cursor writer); its ids are
+    ///   whatever Cursor recorded (UUIDs), and the cwd is recorded.
+    /// - VS Code Copilot Chat and Windsurf: read-only sources too; the session
+    ///   id is the file stem (`chatSessions/<id>.json[l]`, `cascade/<id>.pb`),
+    ///   and the workspace folder is recorded.
+    /// - Zed: a read-only source; the thread id is the store's (a UUID), and
+    ///   the first folder of the thread is recorded (a text thread records
+    ///   none).
     /// - AntiGravity: conversation IDs are UUIDs; the transcript writer
     ///   records no working directory.
     pub fn for_agent(agent: &AgentType) -> Self {
@@ -136,12 +208,15 @@ impl TargetIdentityRules {
             }
             AgentType::Gemini => rules(SessionIdFormat::Uuid, false, CwdUse::Keyed),
             AgentType::Codex => rules(SessionIdFormat::Uuid, false, CwdUse::Recorded),
-            AgentType::Grok | AgentType::OpenCode => {
-                rules(SessionIdFormat::Any, false, CwdUse::Keyed)
-            }
+            AgentType::Grok => rules(SessionIdFormat::Any, false, CwdUse::Keyed),
+            AgentType::OpenCode => rules(SessionIdFormat::OpenCode, false, CwdUse::Keyed),
             AgentType::AntiGravity => rules(SessionIdFormat::Uuid, false, CwdUse::Ignored),
             AgentType::Goose
             | AgentType::Copilot
+            | AgentType::Cursor
+            | AgentType::CopilotChat
+            | AgentType::Windsurf
+            | AgentType::Zed
             | AgentType::MockAgent
             | AgentType::Unknown(_) => rules(SessionIdFormat::Any, false, CwdUse::Recorded),
         }
@@ -162,8 +237,8 @@ pub enum SessionIdSource {
     Metadata,
     /// The per-agent path rule.
     Path,
-    /// A fresh v4 UUID: the source had no usable ID, or the target needs a
-    /// UUID and the source ID is not one.
+    /// A fresh ID in the target's format (a v4 UUID, or opencode's `ses_…`):
+    /// the source had no usable ID, or its ID does not fit the target.
     Generated,
 }
 
@@ -249,6 +324,23 @@ impl SourceIdentity {
                 }
             }
         }
+        // A Cursor agent transcript records no working directory; its project
+        // directory and its tool calls' working directories name it
+        // (`cursor_session::paths::transcript_cwd`).
+        if *agent == AgentType::Cursor && identity.metadata_cwds.is_empty() {
+            let working_directories = events.iter().filter_map(|event| match &event.entry_type {
+                SessionEntryType::ToolUse { args, .. } => args
+                    .get("working_directory")
+                    .or_else(|| args.get("cwd"))
+                    .and_then(serde_json::Value::as_str),
+                _ => None,
+            });
+            if let Some((cwd, _)) =
+                crate::cursor_session::paths::transcript_cwd(path, working_directories)
+            {
+                identity.metadata_cwds.push(cwd);
+            }
+        }
         identity
     }
 
@@ -261,6 +353,108 @@ impl SourceIdentity {
             Err(error) => self.warnings.push(error.to_string()),
         }
         self
+    }
+
+    /// Add the working directory AntiGravity's prompt history records for
+    /// the conversation (R4), when the conversation database records none.
+    ///
+    /// A conversation database can name no workspace at all (no
+    /// `CortexTrajectoryMetadata` field 1.1 or 7, and an empty project
+    /// registry; two `antigravity-cli` conversations on eli-pc, FSA2w) while
+    /// `agy`'s `history.jsonl` names one for every prompt of it
+    /// ([`crate::agy_session::history`]). The history's entries for this
+    /// conversation (by `conversationId`) are read from the data root of
+    /// `conversation_path` (a transcript or a trajectory store) and, for
+    /// another root, from the CLI's own; when they all name one directory,
+    /// that is the working directory, in the form it was written (a Windows
+    /// path stays one on every host, `ah_core::path_forms`). Entries that
+    /// disagree name none, and a warning says so; so does a history that
+    /// cannot be read.
+    ///
+    /// A database that recorded a workspace, usable or not, is not
+    /// second-guessed: the history is only a fallback.
+    pub fn with_agy_prompt_history(mut self, conversation_path: &Path) -> Self {
+        use crate::agy_session::history::{
+            HistoryWorkspace, conversation_workspace, history_files_for_data_root,
+        };
+        if !self.metadata_cwds.is_empty() || !self.unusable_workspaces.is_empty() {
+            return self;
+        }
+        let Some(conversation_id) =
+            self.metadata_session_id.clone().or_else(|| self.path_session_id.clone())
+        else {
+            return self;
+        };
+        let Some(data_root) = agy_source::data_root_of_conversation_path(conversation_path) else {
+            return self;
+        };
+        let histories = history_files_for_data_root(&data_root);
+        let described = || {
+            histories
+                .iter()
+                .map(|file| file.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match conversation_workspace(&histories, &conversation_id) {
+            Ok(HistoryWorkspace::Unrecorded) => {}
+            Ok(HistoryWorkspace::One(cwd)) => self.add_metadata_cwd(cwd),
+            Ok(HistoryWorkspace::Ambiguous(workspaces)) => self.warnings.push(format!(
+                "the conversation database records no workspace, and the prompt history ({}) \
+                 records {} workspaces for conversation {conversation_id} that are not one \
+                 absolute directory; no working directory is taken from it",
+                described(),
+                workspaces.len()
+            )),
+            Err(error) => self.warnings.push(format!(
+                "cannot read the AntiGravity prompt history ({}): {error}",
+                described()
+            )),
+        }
+        self
+    }
+
+    /// Add what an OpenCode SQLite store's `session` row records for the
+    /// session read from `store`: its `id` and `directory` (R3, R4). When the
+    /// store holds several sessions, a warning says which one was taken.
+    pub fn with_opencode_session(mut self, store: &Path, session: &OpenCodeSqliteSession) -> Self {
+        let id = session.id.trim();
+        if !id.is_empty() {
+            // A store named after a session (`<ses_id>.db`, as ah writes it)
+            // that disagrees with its row; opencode's own `opencode.db`
+            // names no session, so it is not compared.
+            if let Some(path_id) = &self.path_session_id {
+                if opencode_identifier::is_session_id(path_id) && path_id != id {
+                    self.warnings.push(format!(
+                        "the store's session row names session {id}, but the path names \
+                         {path_id}; using {id} from the session row"
+                    ));
+                }
+            }
+            self.metadata_session_id = Some(id.to_string());
+        }
+        if let Some(directory) = &session.directory {
+            self.add_metadata_cwd(PathBuf::from(directory));
+        }
+        if session.session_count > 1 {
+            self.warnings.push(format!(
+                "{} holds {} sessions; using the most recently updated one, {}",
+                store.display(),
+                session.session_count,
+                session.id
+            ));
+        }
+        self
+    }
+
+    /// Record `cwd` unless it is a spelling of a working directory already
+    /// recorded ([`path_forms::same_cwd`]): OpenCode writes a Windows
+    /// directory as `C:/w/p`, a session header may say `C:\w\p`, and one
+    /// directory is one workspace, not the "several workspaces" error.
+    fn add_metadata_cwd(&mut self, cwd: PathBuf) {
+        if !self.metadata_cwds.iter().any(|known| path_forms::same_cwd(known, &cwd)) {
+            self.metadata_cwds.push(cwd);
+        }
     }
 
     fn merge_agy_metadata(&mut self, metadata: AgyConversationMetadata) {
@@ -277,11 +471,7 @@ impl SourceIdentity {
         }
         for workspace in metadata.workspaces {
             match workspace.path {
-                Some(path) => {
-                    if !self.metadata_cwds.contains(&path) {
-                        self.metadata_cwds.push(path);
-                    }
-                }
+                Some(path) => self.add_metadata_cwd(path),
                 None => self.unusable_workspaces.push(workspace.uri),
             }
         }
@@ -307,6 +497,8 @@ fn line_identity(raw_json: Option<&str>) -> (Option<String>, Option<String>) {
 ///   `<id>.rollout.jsonl`.
 /// - Copilot (`session-state/<id>/events.jsonl`) and AHR recordings
 ///   (`<session-id>/events.ahr`): the parent directory.
+/// - Cursor: the `<id>` of `chats/<md5>/<id>/store.db`, or the stem of an
+///   agent transcript; none for the IDE's `state.vscdb`.
 /// - Gemini (`session-<timestamp>-<prefix>`) and Grok (`chat_history.jsonl`):
 ///   none; their IDs are only in the metadata.
 /// - Others: the file stem, unless generic.
@@ -337,6 +529,9 @@ pub fn path_session_id(agent: &AgentType, path: &Path) -> Option<String> {
                 .or_else(|| usable(stem).filter(|_| !stem.starts_with("rollout-")))
         }
         AgentType::Copilot => parent_name(),
+        // A CLI store's directory, a transcript's stem; the IDE store holds
+        // many conversations and names none.
+        AgentType::Cursor => crate::cursor_session::paths::conversation_id_from_path(path),
         AgentType::Gemini | AgentType::Grok => None,
         _ if stem == "events" && path.extension().is_some_and(|ext| ext == "ahr") => parent_name(),
         _ => usable(stem),
@@ -362,7 +557,8 @@ pub struct IdentityOverrides {
     pub allow_missing_cwd: bool,
 }
 
-/// A source ID a UUID-requiring target could not keep.
+/// A source ID a target could not keep because it does not fit the target's
+/// [`SessionIdFormat`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReplacedSessionId {
     pub session_id: String,
@@ -374,9 +570,12 @@ pub struct ReplacedSessionId {
 pub struct ResolvedIdentity {
     pub session_id: String,
     pub session_id_source: SessionIdSource,
-    /// Set when a fresh UUID replaced a source ID that is not a UUID.
+    /// Set when a fresh ID replaced a source ID that does not fit the target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced_session_id: Option<ReplacedSessionId>,
+    /// The target's session-ID format, which a generated ID was made in.
+    #[serde(skip)]
+    pub session_id_format: SessionIdFormat,
     /// `None` when neither `--cwd` nor the source names one and the target
     /// does not require it; it is then written empty.
     pub cwd: Option<PathBuf>,
@@ -402,8 +601,16 @@ pub enum IdentityError {
     #[error("--session-id must not be empty")]
     EmptySessionIdFlag,
 
-    #[error("--session-id {session_id} is not a UUID, and {target} session IDs are UUIDs")]
-    SessionIdFlagNotUuid { session_id: String, target: String },
+    #[error(
+        "--session-id {session_id} {}, and {target} session IDs are {}",
+        .format.misfit(),
+        .format.requirement()
+    )]
+    SessionIdFlagMisfit {
+        session_id: String,
+        target: String,
+        format: SessionIdFormat,
+    },
 
     #[error(
         "the source session records no working directory{}, and {target} keys its sessions by \
@@ -467,6 +674,10 @@ fn display_paths(paths: &[PathBuf]) -> String {
 /// Resolve the session ID and working directory a converted session gets
 /// (R3, R4); see the module docs for the precedence. `target` names the
 /// target in messages.
+// `IdentityError::StemMismatch` carries a `PathBuf` and four `String`s. That
+// stays under clippy's 128-byte `result_large_err` limit on Unix, but a
+// Windows `PathBuf` is wider and tips it over, failing `-D warnings` there only.
+#[cfg_attr(windows, allow(clippy::result_large_err))]
 pub fn resolve_identity(
     source: &SourceIdentity,
     overrides: &IdentityOverrides,
@@ -482,10 +693,14 @@ pub fn resolve_identity(
             if flag.is_empty() {
                 return Err(IdentityError::EmptySessionIdFlag);
             }
-            if rules.session_id_format == SessionIdFormat::Uuid && !is_uuid(flag) {
-                return Err(IdentityError::SessionIdFlagNotUuid {
+            // The operator named this ID explicitly, so a misfit is an error
+            // rather than a silent replacement: the operator would then try
+            // to resume an ID that was never written.
+            if !rules.session_id_format.accepts(flag) {
+                return Err(IdentityError::SessionIdFlagMisfit {
                     session_id: flag.to_string(),
                     target: target.to_string(),
+                    format: rules.session_id_format,
                 });
             }
             (flag.to_string(), SessionIdSource::Flag, None)
@@ -502,28 +717,36 @@ pub fn resolve_identity(
             let candidate = usable(&source.metadata_session_id, SessionIdSource::Metadata)
                 .or_else(|| usable(&source.path_session_id, SessionIdSource::Path));
             match candidate {
-                Some((id, from))
-                    if rules.session_id_format == SessionIdFormat::Any || is_uuid(&id) =>
-                {
-                    (id, from, None)
-                }
+                Some((id, from)) if rules.session_id_format.accepts(&id) => (id, from, None),
                 Some((id, from)) => (
-                    fresh_uuid(),
+                    rules.session_id_format.fresh(),
                     SessionIdSource::Generated,
                     Some(ReplacedSessionId {
                         session_id: id,
                         source: from,
                     }),
                 ),
-                None => (fresh_uuid(), SessionIdSource::Generated, None),
+                None => (
+                    rules.session_id_format.fresh(),
+                    SessionIdSource::Generated,
+                    None,
+                ),
             }
         }
     };
 
     // R4: working directory. The process cwd is never a candidate: a
     // relative recorded cwd would be resolved against it, so it is unusable.
-    let (absolute_cwds, relative_cwds): (Vec<PathBuf>, Vec<PathBuf>) =
-        source.metadata_cwds.iter().cloned().partition(|cwd| cwd.is_absolute());
+    // A recorded cwd is absolute by the form it was written in, not by this
+    // host's: a session is converted wherever it is imported or resumed
+    // (Fleet-Session-Archive.md), so `C:\w` read on Linux and `/home/u` read
+    // on Windows are absolute directories that may be missing here, not
+    // relative ones.
+    let (absolute_cwds, relative_cwds): (Vec<PathBuf>, Vec<PathBuf>) = source
+        .metadata_cwds
+        .iter()
+        .cloned()
+        .partition(|cwd| path_forms::is_absolute_in_any_form(cwd));
     let (cwd, cwd_source) = match &overrides.cwd {
         Some(flag) => (
             Some(std::path::absolute(flag).unwrap_or_else(|_| flag.clone())),
@@ -560,7 +783,11 @@ pub fn resolve_identity(
             }
         },
     };
-    let cwd_exists = cwd.as_deref().is_some_and(Path::is_dir);
+    // A directory absolute only in another OS's form (`C:\w` read on Linux,
+    // `/home/u` read on Windows) is missing on this host: `Path::is_dir`
+    // would resolve it against the process cwd (or, on Windows, the current
+    // drive), which is never used implicitly.
+    let cwd_exists = cwd.as_deref().is_some_and(|dir| dir.is_absolute() && dir.is_dir());
     if let (Some(dir), Some(from)) = (&cwd, cwd_source) {
         if !cwd_exists && rules.cwd != CwdUse::Ignored {
             if !overrides.allow_missing_cwd {
@@ -589,15 +816,12 @@ pub fn resolve_identity(
         session_id,
         session_id_source,
         replaced_session_id,
+        session_id_format: rules.session_id_format,
         cwd,
         cwd_source,
         cwd_exists,
         warnings,
     })
-}
-
-fn fresh_uuid() -> String {
-    uuid::Uuid::new_v4().to_string()
 }
 
 /// `<session-id>.<extension>`: the file name for a directory output (R3).
@@ -607,6 +831,10 @@ pub fn output_file_name(session_id: &str, extension: &str) -> String {
 
 /// Refuse an explicit output file a stem-keyed target would never find (R3):
 /// its name must be [`output_file_name`] of the session ID.
+// `IdentityError::StemMismatch` carries a `PathBuf` and four `String`s. That
+// stays under clippy's 128-byte `result_large_err` limit on Unix, but a
+// Windows `PathBuf` is wider and tips it over, failing `-D warnings` there only.
+#[cfg_attr(windows, allow(clippy::result_large_err))]
 pub fn check_output_file_name(
     output: &Path,
     session_id: &str,
@@ -642,18 +870,9 @@ pub const TOOL_NAMES_NOTE: &str = "tool calls keep the source agent's tool names
 /// How many distinct source tool names a report lists.
 const TOOL_NAME_SAMPLE: usize = 8;
 
-/// One item of still-active scheduled or background work in the source (R7).
-///
-/// No extractor fills these yet (milestone M4); see
-/// [`FidelityReport::live_state`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LiveStateItem {
-    pub kind: String,
-    pub schedule: Option<String>,
-    pub prompt: Option<String>,
-    pub source_task_id: Option<String>,
-    pub disposition: String,
-}
+/// One item of still-active scheduled or background work in the source (R7);
+/// see [`crate::session_live_state`].
+pub use crate::session_live_state::LiveStateItem;
 
 /// What a conversion's text and JSON results always say about its fidelity
 /// (R8).
@@ -676,16 +895,18 @@ pub struct FidelityReport {
     /// Distinct tool names in the session, as the source wrote them (sorted,
     /// at most a few).
     pub source_tool_names: Vec<String>,
-    /// Still-active scheduled and background work (R7). `None` means it was
-    /// **not checked**: the extraction lands with milestone M4. It is never an
-    /// empty list standing in for "not checked"; an empty list will mean
-    /// "checked, nothing live".
+    /// Still-active scheduled and background work (R7), with each item's
+    /// disposition for the target. `None` means it was **not checked** (no
+    /// extractor exists for the source agent, or extraction failed with a
+    /// warning); an empty list means "checked, nothing live". The caller
+    /// fills it: [`FidelityReport::new`] leaves it `None`.
     pub live_state: Option<Vec<LiveStateItem>>,
 }
 
 impl FidelityReport {
     /// A report for `identity`, with the counts and tool names of the
-    /// session. `live_state` stays `None` (not checked).
+    /// session. `live_state` starts as `None` (not checked); a caller with a
+    /// live-state extractor for the source sets it.
     pub fn new<'a>(
         identity: &ResolvedIdentity,
         parsed_entry_count: usize,
@@ -723,12 +944,16 @@ pub fn format_identity_report(identity: &ResolvedIdentity, fidelity: &FidelityRe
     };
     let id_note = match (&identity.session_id_source, &identity.replaced_session_id) {
         (SessionIdSource::Generated, Some(replaced)) => format!(
-            "fresh v4 UUID; the source ID {} (from {}) is not a UUID",
-            replaced.session_id, replaced.source
+            "{}; the source ID {} (from {}) {}",
+            identity.session_id_format.fresh_description(),
+            replaced.session_id,
+            replaced.source,
+            identity.session_id_format.misfit()
         ),
-        (SessionIdSource::Generated, None) => {
-            "fresh v4 UUID; the source names no session ID".to_string()
-        }
+        (SessionIdSource::Generated, None) => format!(
+            "{}; the source names no session ID",
+            identity.session_id_format.fresh_description()
+        ),
         (from, _) => format!("from {from}"),
     };
     line(
@@ -767,14 +992,12 @@ pub fn format_identity_report(identity: &ResolvedIdentity, fidelity: &FidelityRe
         format!(" ({})", fidelity.source_tool_names.join(", "))
     };
     line("Tool names:", format!("{TOOL_NAMES_NOTE}{names}"));
-    line(
-        "Live state:",
-        match &fidelity.live_state {
-            None => "not checked (scheduled and background work is not extracted yet)".to_string(),
-            Some(items) if items.is_empty() => "none".to_string(),
-            Some(items) => format!("{} item(s)", items.len()),
-        },
-    );
+    let (summary, items) =
+        crate::session_live_state::format_live_state(fidelity.live_state.as_deref());
+    line("Live state:", summary);
+    for item in items {
+        out.push_str(&format!("    {item}\n"));
+    }
     out
 }
 
@@ -890,8 +1113,109 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, IdentityError::SessionIdFlagNotUuid { .. }),
+            matches!(err, IdentityError::SessionIdFlagMisfit { .. }),
             "{err}"
+        );
+    }
+
+    /// OpenCode refuses a session ID without the `ses` prefix, so a UUID
+    /// source ID (AntiGravity, Claude Code, Codex) is replaced by a fresh
+    /// opencode-format ID and reported; an opencode ID is kept; a misfit
+    /// `--session-id` is an error, as for UUID targets.
+    #[test]
+    fn opencode_target_needs_a_ses_id_and_replaces_a_uuid() {
+        let (_temp, dir) = existing_dir();
+        let opencode = TargetIdentityRules::for_agent(&AgentType::OpenCode);
+        assert_eq!(opencode.session_id_format, SessionIdFormat::OpenCode);
+
+        let resolved = resolve_identity(
+            &source(Some(UUID_A), None, &[&dir]),
+            &IdentityOverrides::default(),
+            opencode,
+            "opencode",
+        )
+        .unwrap();
+        assert_eq!(resolved.session_id_source, SessionIdSource::Generated);
+        assert!(
+            opencode_identifier::is_session_id(&resolved.session_id),
+            "{}",
+            resolved.session_id
+        );
+        // opencode's own shape: ses_ + 12 hex + 14 base62.
+        assert_eq!(resolved.session_id.len(), "ses_".len() + 26);
+        assert_eq!(
+            resolved.replaced_session_id,
+            Some(ReplacedSessionId {
+                session_id: UUID_A.into(),
+                source: SessionIdSource::Metadata,
+            })
+        );
+        let fidelity = FidelityReport::new(&resolved, 0, 0, 0, false, []);
+        let report = format_identity_report(&resolved, &fidelity);
+        assert!(
+            report.contains("fresh opencode session ID")
+                && report.contains(UUID_A)
+                && report.contains("is not an opencode session ID"),
+            "{report}"
+        );
+
+        // No source ID at all: still an opencode-format ID, not a UUID.
+        let none = resolve_identity(
+            &source(None, None, &[&dir]),
+            &IdentityOverrides::default(),
+            opencode,
+            "opencode",
+        )
+        .unwrap();
+        assert!(opencode_identifier::is_session_id(&none.session_id));
+        assert_eq!(none.replaced_session_id, None);
+
+        // An opencode source ID is kept, from metadata or from the flag.
+        let kept = resolve_identity(
+            &source(Some("ses_fe3a9c0b1d2eAbCdEfGhIjKlMn"), None, &[&dir]),
+            &IdentityOverrides::default(),
+            opencode,
+            "opencode",
+        )
+        .unwrap();
+        assert_eq!(
+            (kept.session_id.as_str(), kept.session_id_source),
+            ("ses_fe3a9c0b1d2eAbCdEfGhIjKlMn", SessionIdSource::Metadata)
+        );
+        let flag = resolve_identity(
+            &source(Some(UUID_A), None, &[&dir]),
+            &IdentityOverrides {
+                session_id: Some("ses_chosen01".into()),
+                ..Default::default()
+            },
+            opencode,
+            "opencode",
+        )
+        .unwrap();
+        assert_eq!(
+            (flag.session_id.as_str(), flag.session_id_source),
+            ("ses_chosen01", SessionIdSource::Flag)
+        );
+
+        // A --session-id opencode would refuse is an error naming the format.
+        let err = resolve_identity(
+            &source(None, None, &[&dir]),
+            &IdentityOverrides {
+                session_id: Some(UUID_B.into()),
+                ..Default::default()
+            },
+            opencode,
+            "opencode",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IdentityError::SessionIdFlagMisfit { .. }),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains(UUID_B) && message.contains("opencode session IDs are `ses_"),
+            "{message}"
         );
     }
 
@@ -981,6 +1305,55 @@ mod tests {
             ahr_path_session_id(Path::new("/r/session-abc/events.ahr")).as_deref(),
             Some("session-abc")
         );
+    }
+
+    /// An OpenCode SQLite store's selected `session` row supplies the
+    /// metadata ID and working directory; opencode's own `opencode.db` name is
+    /// not compared with it, a `<ses_id>.db` that disagrees is warned about,
+    /// and a store with several sessions says which one was taken.
+    #[test]
+    fn an_opencode_session_row_is_the_source_metadata() {
+        let row = |session_count| OpenCodeSqliteSession {
+            id: "ses_0123456789abcdefghijklmnop".to_string(),
+            directory: Some("/work/project".to_string()),
+            session_count,
+        };
+        let store = Path::new("/data/opencode/opencode.db");
+        let native = SourceIdentity::from_session_events(&AgentType::OpenCode, store, &[])
+            .with_opencode_session(store, &row(1));
+        assert_eq!(
+            native.metadata_session_id.as_deref(),
+            Some("ses_0123456789abcdefghijklmnop")
+        );
+        assert_eq!(native.metadata_cwds, vec![PathBuf::from("/work/project")]);
+        assert!(native.warnings.is_empty(), "{:?}", native.warnings);
+
+        let named = Path::new("/out/ses_zzzzzzzzzzzzzzzzzzzzzzzzzz.db");
+        let mismatched = SourceIdentity::from_session_events(&AgentType::OpenCode, named, &[])
+            .with_opencode_session(named, &row(3));
+        assert_eq!(
+            mismatched.metadata_session_id.as_deref(),
+            Some("ses_0123456789abcdefghijklmnop")
+        );
+        assert!(
+            mismatched.warnings.iter().any(|w| w.contains("the path names")),
+            "{:?}",
+            mismatched.warnings
+        );
+        assert!(
+            mismatched.warnings.iter().any(|w| w.contains("holds 3 sessions")),
+            "{:?}",
+            mismatched.warnings
+        );
+
+        let no_directory = SourceIdentity::default().with_opencode_session(
+            store,
+            &OpenCodeSqliteSession {
+                directory: None,
+                ..row(1)
+            },
+        );
+        assert!(no_directory.metadata_cwds.is_empty());
     }
 
     #[test]
@@ -1115,6 +1488,225 @@ mod tests {
             assert_eq!(allowed.cwd.as_deref(), Some(gone.as_path()));
             assert!(!allowed.cwd_exists);
         }
+    }
+
+    /// An archived session is imported and resumed on any executor
+    /// (`specs/Fleet-Session-Archive.md`), so a recorded working directory is
+    /// absolute or relative by the form it was written in, not by the host
+    /// that reads it: a Windows `C:\…` on Linux and a `/home/…` on Windows
+    /// are absolute, missing directories rather than relative ones.
+    #[test]
+    fn recorded_cwds_are_absolute_by_the_form_they_were_written_in() {
+        for cwd in [
+            r"C:\w\p",
+            "C:/w/p",
+            r"\\server\share\p",
+            r"\\?\C:\w\p",
+            "/home/u/p",
+        ] {
+            let resolved = resolve_identity(
+                &source(Some(UUID_A), None, &[Path::new(cwd)]),
+                &IdentityOverrides {
+                    allow_missing_cwd: true,
+                    ..Default::default()
+                },
+                claude(),
+                "claude-code",
+            )
+            .unwrap_or_else(|err| panic!("{cwd}: {err}"));
+            assert_eq!(
+                (resolved.cwd.as_deref(), resolved.cwd_source),
+                (Some(Path::new(cwd)), Some(CwdSource::Metadata)),
+                "{cwd}"
+            );
+        }
+        // Relative in every form: resolving them would consult the process cwd
+        // (or, for `C:rel` and `\rel`, the current directory of a drive).
+        for cwd in ["some/rel", r"some\rel", "C:rel", r"\rel"] {
+            let err = resolve_identity(
+                &source(Some(UUID_A), None, &[Path::new(cwd)]),
+                &IdentityOverrides {
+                    allow_missing_cwd: true,
+                    ..Default::default()
+                },
+                claude(),
+                "claude-code",
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, IdentityError::NoWorkingDirectory { .. }),
+                "{cwd}: {err}"
+            );
+        }
+    }
+
+    /// A recorded directory that is absolute only in another OS's form is
+    /// missing on this host, even where the host would resolve it to an
+    /// existing directory: `/Users/u/Temp/x` read on Windows names
+    /// `<current drive>:\Users\u\Temp\x`, a directory the process's current
+    /// drive picked, which is never used implicitly.
+    #[cfg(windows)]
+    #[test]
+    fn a_posix_cwd_read_on_windows_is_missing_even_if_the_current_drive_has_it() {
+        use std::path::{Component, Prefix};
+
+        let (_temp, dir) = existing_dir();
+        let current = std::env::current_dir().unwrap();
+        let drive = |path: &Path| match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) => Some(letter.to_ascii_uppercase()),
+                _ => None,
+            },
+            _ => None,
+        };
+        // `/…` resolves against the current drive; the temporary directory
+        // must be on it for the POSIX spelling to name an existing directory.
+        let temp_drive = drive(&dir).expect("temp dir on a drive");
+        assert_eq!(drive(&current), Some(temp_drive), "{}", current.display());
+        let posix: String = dir
+            .components()
+            .skip(1)
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .filter(|part| part != "\\")
+            .fold(String::new(), |path, part| format!("{path}/{part}"));
+        assert!(Path::new(&posix).is_dir(), "{posix} resolves on this drive");
+
+        let src = source(Some(UUID_A), None, &[Path::new(&posix)]);
+        let err = resolve_identity(&src, &IdentityOverrides::default(), claude(), "claude-code")
+            .unwrap_err();
+        assert!(
+            matches!(err, IdentityError::MissingWorkingDirectory { .. }),
+            "{posix}: {err}"
+        );
+        let allowed = resolve_identity(
+            &src,
+            &IdentityOverrides {
+                allow_missing_cwd: true,
+                ..Default::default()
+            },
+            claude(),
+            "claude-code",
+        )
+        .unwrap();
+        assert_eq!(allowed.cwd.as_deref(), Some(Path::new(&posix)));
+        assert!(!allowed.cwd_exists);
+    }
+
+    /// OpenCode writes a Windows working directory with forward slashes; the
+    /// same directory recorded in another spelling is one workspace, not the
+    /// "several workspaces" error.
+    #[test]
+    fn one_directory_recorded_in_two_spellings_is_one_workspace() {
+        let session = OpenCodeSqliteSession {
+            id: "ses_0123456789abcdefghijklmnop".to_string(),
+            directory: Some("c:/w/p/".to_string()),
+            session_count: 1,
+        };
+        for recorded in [r"C:\w\p", r"\\?\C:\w\p"] {
+            let identity = source(None, None, &[Path::new(recorded)])
+                .with_opencode_session(Path::new("opencode.db"), &session);
+            assert_eq!(identity.metadata_cwds, vec![PathBuf::from(recorded)]);
+        }
+        // A different directory is still a second workspace.
+        let other = OpenCodeSqliteSession {
+            directory: Some("C:/w/q".to_string()),
+            ..session
+        };
+        let identity = source(None, None, &[Path::new(r"C:\w\p")])
+            .with_opencode_session(Path::new("opencode.db"), &other);
+        assert_eq!(
+            identity.metadata_cwds,
+            vec![PathBuf::from(r"C:\w\p"), PathBuf::from("C:/w/q")]
+        );
+    }
+
+    /// A synthetic `antigravity-cli` data root holding conversation `id`'s
+    /// database, whose `trajectory_metadata_blob` row names no workspace (as
+    /// eli-pc's two did), and a `history.jsonl` of `lines`.
+    fn agy_root_without_workspace(
+        id: &str,
+        lines: &[serde_json::Value],
+    ) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".gemini").join("antigravity-cli");
+        let database = root.join("conversations").join(format!("{id}.db"));
+        crate::agy_session::trajectory::fixture::write_database(&database, id, &[]);
+        // A `CortexTrajectoryMetadata` with neither field 1 (`workspaces`) nor
+        // field 7 (`workspace_uris`): only an invented varint field 2 = 1.
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                [vec![(2_u8 << 3), 1]],
+            )
+            .unwrap();
+        let history: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(root.join("history.jsonl"), history).unwrap();
+        (temp, database)
+    }
+
+    /// FSA2w G2: a conversation database that records no workspace leaves
+    /// the identity without a working directory, although `agy`'s prompt
+    /// history names one for the conversation. The history's agreeing
+    /// entries now give it, in the Windows form they were written in, on
+    /// every host; other conversations' entries do not count.
+    #[test]
+    fn agy_workspace_falls_back_to_the_prompt_history() {
+        let (_temp, database) = agy_root_without_workspace(
+            UUID_A,
+            &[
+                serde_json::json!({"conversationId": UUID_B, "display": "x", "timestamp": 1,
+                    "workspace": "D:\\other"}),
+                serde_json::json!({"conversationId": UUID_A, "display": "x", "timestamp": 2,
+                    "workspace": "C:\\w\\p"}),
+                serde_json::json!({"conversationId": UUID_A, "display": "y", "timestamp": 3,
+                    "workspace": "C:\\w\\p"}),
+            ],
+        );
+        let identity = SourceIdentity {
+            path_session_id: Some(UUID_A.to_string()),
+            ..SourceIdentity::default()
+        }
+        .with_agy_database(&database);
+        assert_eq!(identity.metadata_session_id.as_deref(), Some(UUID_A));
+        assert!(identity.metadata_cwds.is_empty(), "the database names none");
+
+        let identity = identity.with_agy_prompt_history(&database);
+        assert_eq!(identity.metadata_cwds, vec![PathBuf::from(r"C:\w\p")]);
+        assert!(identity.warnings.is_empty(), "{:?}", identity.warnings);
+    }
+
+    /// FSA2w G2: entries of the conversation that name different
+    /// directories give no working directory, with a warning; a workspace the
+    /// database recorded is never replaced by the history's.
+    #[test]
+    fn agy_prompt_history_that_disagrees_gives_no_workspace() {
+        let lines = [
+            serde_json::json!({"conversationId": UUID_A, "display": "x", "timestamp": 1,
+                "workspace": "C:\\w\\p"}),
+            serde_json::json!({"conversationId": UUID_A, "display": "y", "timestamp": 2,
+                "workspace": "C:\\w\\q"}),
+        ];
+        let (_temp, database) = agy_root_without_workspace(UUID_A, &lines);
+        let identity = SourceIdentity::default()
+            .with_agy_database(&database)
+            .with_agy_prompt_history(&database);
+        assert!(
+            identity.metadata_cwds.is_empty(),
+            "{:?}",
+            identity.metadata_cwds
+        );
+        assert_eq!(identity.warnings.len(), 1, "{:?}", identity.warnings);
+        assert!(
+            identity.warnings[0].contains("2 workspaces"),
+            "{:?}",
+            identity.warnings
+        );
+
+        let recorded = source(Some(UUID_A), None, &[Path::new("/work/proj")])
+            .with_agy_prompt_history(&database);
+        assert_eq!(recorded.metadata_cwds, vec![PathBuf::from("/work/proj")]);
+        assert!(recorded.warnings.is_empty(), "{:?}", recorded.warnings);
     }
 
     #[test]

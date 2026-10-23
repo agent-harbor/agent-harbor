@@ -114,15 +114,15 @@ impl GrokAgent {
         std::env::var(key).ok().filter(|value| !value.trim().is_empty())
     }
 
+    /// `key` from this launch's own environment, else the process's. A key
+    /// the launch environment sets blank is unset for the launch (that is how
+    /// `ah agent start` keeps an ambient key from displacing a selected
+    /// account), so the process value is not consulted for it.
     fn config_or_process_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
-        Self::config_env(config, key).or_else(|| Self::process_env(key))
-    }
-
-    fn env_flag_enabled(value: &str) -> bool {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on" | "required"
-        )
+        if config.env_vars.iter().any(|(candidate, _)| candidate == key) {
+            return Self::config_env(config, key);
+        }
+        Self::process_env(key)
     }
 
     /// Resolve the Grok state directory used for credential discovery.
@@ -289,10 +289,24 @@ impl GrokAgent {
             .or_else(|| Self::config_or_process_env(config, "GROK_CODE_XAI_API_KEY"))
     }
 
+    /// The base URL of an API-key Grok launch under transparent capture:
+    /// the CLI chat proxy origin, which is a capture route.
+    ///
+    /// Reached only when no base URL was configured (see
+    /// [`Self::proxy_base_url`]), so the launch has no endpoint of its own.
+    /// Whether capture runs is the shared decision
+    /// ([`crate::request_capture::transparent_request_capture_enabled`]);
+    /// `ah agent start` tells the adapter whether monitoring is on through
+    /// `AH_MONITORING` in the launch environment.
     fn transparent_capture_api_key_base_url(config: &AgentLaunchConfig) -> Option<String> {
-        let capture_enabled = Self::config_or_process_env(config, "AH_REQUEST_CAPTURE")
-            .as_deref()
-            .is_some_and(Self::env_flag_enabled);
+        let env = |key: &str| Self::config_or_process_env(config, key);
+        let capture_enabled = crate::request_capture::transparent_request_capture_enabled(
+            crate::request_capture::CaptureLaunch {
+                monitoring_enabled: env("AH_MONITORING").as_deref().map(str::trim) != Some("0"),
+                ..Default::default()
+            },
+            env,
+        );
         if capture_enabled && Self::xai_api_key(config).is_some() {
             Some(PRODUCTION_CLI_CHAT_PROXY_BASE_URL.to_string())
         } else {
@@ -458,8 +472,32 @@ impl GrokAgent {
     pub async fn prepare_session_grok_home_for_launch(
         config: &AgentLaunchConfig,
     ) -> AgentResult<PathBuf> {
-        let grok_home =
-            Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?;
+        // In a host-home launch, a `GROK_HOME` named in this launch's own
+        // environment is where Grok runs (it is applied to the command after
+        // `apply_common_env`'s), so it is the one prepared: `ah agent start`
+        // names the AH-owned projection home of a stored account there, which
+        // keeps the launch configuration out of the caller's `~/.grok`. An
+        // isolated launch always prepares its session home, which replaces
+        // any stale `GROK_HOME` (the ACP path relies on that).
+        let launch_grok_home = (!config.uses_isolated_home())
+            .then(|| Self::config_env(config, "GROK_HOME"))
+            .flatten();
+        let grok_home = match launch_grok_home {
+            Some(grok_home) => {
+                let grok_home = PathBuf::from(grok_home);
+                tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to create Grok home {:?}: {e}",
+                        grok_home
+                    ))
+                })?;
+                Self::write_minimal_config(&grok_home).await?;
+                grok_home
+            }
+            None => {
+                Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?
+            }
+        };
         Self::write_proxy_model_config(&grok_home, config).await?;
         Ok(grok_home)
     }
@@ -503,7 +541,15 @@ impl GrokAgent {
     }
 
     fn apply_automation_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
-        if config.unrestricted || config.output_config.non_interactive || !config.interactive {
+        // The operator's own `--always-approve` after `--` is appended later;
+        // emitting ours as well would repeat the flag
+        // (specs/CLI/direct-launchers.md §"Permission posture").
+        if (config.unrestricted || config.output_config.non_interactive || !config.interactive)
+            && !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::ALWAYS_APPROVE,
+            )
+        {
             cmd.arg("--always-approve");
         }
     }
@@ -545,6 +591,7 @@ impl AgentExecutor for GrokAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {
@@ -574,6 +621,30 @@ impl AgentExecutor for GrokAgent {
         );
 
         let grok_home = Self::prepare_session_grok_home_for_launch(&config).await?;
+        // A resumed launch continues the session its fork seeded: carry it to
+        // where `grok --resume <id>` looks, in the GROK_HOME and working
+        // directory of this launch (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            // `apply_common_env` sets GROK_HOME, and only this launch's own
+            // `env_vars` (applied after it) can name another.
+            let effective_grok_home = config
+                .env_vars
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "GROK_HOME")
+                .map(|(_, value)| PathBuf::from(value))
+                .unwrap_or_else(|| grok_home.clone());
+            let carried = crate::resumed_session::carry_grok_session(
+                source,
+                &effective_grok_home,
+                &config.working_dir,
+            )?;
+            info!(
+                session = %carried.display(),
+                "Carried the resumed Grok session into its home"
+            );
+        }
         let non_interactive = config.output_config.non_interactive || !config.interactive;
         let acp_stdio = Self::uses_acp_stdio(&config);
 
@@ -590,6 +661,10 @@ impl AgentExecutor for GrokAgent {
             }
 
             Self::apply_acp_proxy_flags(&mut cmd, &config);
+
+            // Operator options belong to `grok agent`, so they precede its
+            // transport subcommand.
+            crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
             if let Some(acp_cmd) = &config.acp_stdio_command {
                 for arg in &acp_cmd.args {
@@ -621,6 +696,9 @@ impl AgentExecutor for GrokAgent {
                 cmd.arg("-m").arg(model);
             }
 
+            // The operator's arguments after `--`, verbatim.
+            crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
             Self::apply_noninteractive_stdio(&mut cmd);
         } else {
             if let Some(prompt) = &config.prompt {
@@ -635,12 +713,23 @@ impl AgentExecutor for GrokAgent {
                 cmd.arg("--no-alt-screen");
             }
 
+            // The operator's arguments after `--`, verbatim.
+            crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
             cmd.stdin(Stdio::inherit());
             cmd.stdout(Stdio::inherit());
             cmd.stderr(Stdio::inherit());
         }
 
         debug!("Grok command prepared successfully");
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Grok,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -877,7 +966,10 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 
@@ -1171,6 +1263,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_headless() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1204,6 +1297,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_headless_uses_proxy_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1270,6 +1364,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_operator_key_in_grok_environment() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1379,6 +1474,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_headless_honors_max_turns_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1409,6 +1505,7 @@ exit 0
 
     /// Optional live integration: requires `grok` on PATH and seeded auth in the user home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[ignore = "live grok binary integration; run manually when grok is installed"]
     async fn test_grok_prepare_launch_headless_live() {
         if which::which("grok").is_err() {
@@ -1443,6 +1540,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_acp_stdio() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1492,6 +1590,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_prepare_launch_rejects_noninteractive_without_prompt() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

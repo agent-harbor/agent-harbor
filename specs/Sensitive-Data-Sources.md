@@ -37,14 +37,14 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 
 ## Implementation Status
 
-| Component                                            | Status | Notes                                                                                                                      |
-| ---------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------- |
-| Chat/session history store and REST endpoints        | ⚠     | Exist, but `/api/v1/chat-history/*` is unauthenticated on the default loopback daemon; see [Current state](#current-state) |
-| Data-source configuration and grants                 | ☐      | [Planned Changes](#planned-changes)                                                                                        |
-| Composition with repository provider/account routing | ☐      | Depends on RAR4–RAR6                                                                                                       |
-| Sandbox hiding of data-source stores                 | ☐      | The default blacklist covers neither Agent Harbor's state directory nor mail/chat client stores                            |
-| Daemon authentication, session capability tokens     | ☐      | Only manager launches get `AH_SDK_TOKEN`, and an unauthenticated daemon ignores its absence                                |
-| Step-up, read budgets, masking, audit                | ☐      |                                                                                                                            |
+| Component                                            | Status | Notes                                                                                                                                                                          |
+| ---------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Chat/session history store and REST endpoints        | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                            |
+| Data-source configuration and grants                 | ☐      | [Planned Changes](#planned-changes)                                                                                                                                            |
+| Composition with repository provider/account routing | ☐      | Depends on RAR4–RAR6                                                                                                                                                           |
+| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); mail and chat client stores are not yet                                                                                |
+| Daemon authentication, session capability tokens     | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                             |
+| Step-up, read budgets, masking, audit                | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6)) |
 
 ## Authoritative Requirements
 
@@ -141,25 +141,50 @@ ever holding the credential. Observed: a granted session queries a database
 through a local port, while the credential appears nowhere in the session's
 environment, files or traffic.
 
+### SDS-AREQ12: Whatever the UI displays is assumed to be extracted
+
+`[status:proposed]`
+
+Same-user malware is assumed to be able to capture the screen and run OCR on
+it, so anything an Agent Harbor UI displays can be extracted. The goal is not
+to prevent that, which is impossible on an ordinary desktop, but to make a
+**full extraction** slow, visible and incomplete: displaying content costs read
+budget like fetching it, secrets stay masked unless revealed one at a time, and
+every reveal is audited. Observed: an automated loop that pages through the
+history in the GUI exhausts the principal's read budget at the same point as
+the equivalent API loop, and gets masked secrets throughout.
+
 ## Current state
 
 What exists today, stated plainly so the planned work is measured against it:
 
 - `GET /api/v1/chat-history/sessions/:id` returns decrypted transcripts.
-  `crates/ah-rest-server/src/handlers/chat_history.rs` takes only `State`.
-  The tenant middleware grants tenant zero with role `owner` to every caller
-  when neither `AH_API_KEY` nor `AH_JWT_SECRET` is set, and that is the
-  default for a loopback daemon (`crates/ah-cli/src/daemon/runtime.rs`).
-- The history master key is read from a `0600` file before the Keychain, and
-  that file is created whenever it is missing. Any same-user process can read
-  it. If loading fails, the REST handler falls back to a hard-coded key. See
-  [Encrypted-Chat-History-Database.md § Known Defects](Encrypted-Chat-History-Database.md#known-defects).
-- The default sandbox blacklist (`crates/ah-sandbox/src/path_policy_builder.rs`)
-  hides `~/.ssh`, `~/.aws` and similar paths, but not Agent Harbor's own state
-  directory (`daemon.sqlite`, key files, `vault/`). Mail and chat client stores
-  are not hidden either.
-- On macOS, a sandbox profile with networking enabled can reach the daemon's
-  loopback port. The Seatbelt network rule is all or nothing.
+  Before SDS5 the tenant middleware granted tenant zero with role `owner` to
+  every caller when neither `AH_API_KEY` nor `AH_JWT_SECRET` is set, the
+  default for a loopback daemon. Since SDS5 the data endpoints refuse that
+  path and require a session token, a UI credential or a validated REST
+  credential ([as implemented](#daemon-authentication-as-implemented-sds5)).
+  The rest of the loopback REST API still takes it.
+- Since SDS6 every content read through those endpoints is charged to the
+  principal's read budget, masked, and recorded in the hash-chained audit log;
+  a human over budget, or reading a `human-access = "step-up"` source, steps up
+  first ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6)).
+  The CLI's `ah chat-history` reads still open the store directly.
+- Since SDS1 the history master key is read from the OS store first and is
+  kept only there on macOS and Windows; Linux uses a `0600` key file only when
+  configured or without a Secret Service. There is no fallback key: history
+  endpoints answer `503 history-unavailable` when the key cannot be loaded. See
+  [Encrypted-Chat-History-Database.md § Key storage](Encrypted-Chat-History-Database.md#key-storage)
+  and § Known Defects.
+- Since SDS1 every sandbox profile hides Agent Harbor's own state: the daemon
+  and CLI databases, key files, `recordings/` and the credential `vault/`
+  (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
+  [Session availability](#session-availability-three-conditions-all-required)).
+  Mail and chat client stores are not hidden yet.
+- On macOS, a sandbox profile with networking enabled could reach the daemon's
+  loopback port, because the Seatbelt network rule was all or nothing. Since
+  SDS5 the default launcher denies the daemon's main REST port in such
+  profiles (pending macOS CI).
 
 ## Design
 
@@ -400,8 +425,15 @@ A session `S` can read source `D` only when all three hold:
 **The sandbox removes every other path.** All profiles hide a
 `sensitive-data` path set:
 
-- Agent Harbor's state directories: the daemon database, key files, the
-  vault, recordings.
+- Agent Harbor's state: the daemon database (`daemon.sqlite`) and CLI state
+  database (`state.db`) with their SQLite companions, the key files
+  (`chat-history.master.key`, `sandbox-capability.key`), the vault, recordings.
+  ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry),
+  macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist), and in
+  every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names
+  entries inside Agent Harbor's directories, not the directories, so the
+  daemon socket under `$AH_HOME` stays reachable, and a session's own
+  read-write `recordings/<session>/artifacts` carve-out stays writable.
 - The local stores of the mail and chat clients the adapters use.
 
 The daemon's loopback port is reachable from a session only through the
@@ -429,6 +461,218 @@ A same-user process that is not an Agent Harbor binary can still get in by
 completing a step-up. That requires the user, which is the visible friction
 SDS-AREQ1 asks for.
 
+#### Daemon authentication as implemented (SDS5)
+
+The decisions below settle what the table above leaves open. They are
+implemented in `crates/ah-rest-server/src/data_auth.rs` (the REST side),
+`crates/ah-server/src/rpc/server.rs` (credential minting on the control socket)
+and `crates/ah-ipc/src/peer.rs` with `crates/ah-ipc/src/codesign.rs` (peer
+attestation).
+
+**Data endpoints.** A data endpoint is a REST path that serves content of a
+data source. Today these are `/api/v1/chat-history` and everything under it,
+which serves two sources at once: `llm-chat-history` and `session-history`;
+and `/api/v1/account-limits` and everything under it, which serves the
+`account-limits` source (account names, plan tiers and credential expiry;
+[Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § REST API).
+The `GET` and `HEAD` requests of `/api/v1/credentials` and everything under
+it are data endpoints of the same `account-limits` source: since
+Account-Limits-Dashboard AL7 they serve the daemon's credential registry
+(account names, credential kinds and expiry, enrolled factor labels,
+browser-session origins and each account's `limits_summary`), the same
+account data as `/api/v1/account-limits`, and a separate source would grant
+the same names twice. A request with any other method on that tree is not a
+data endpoint: it keeps the owner model of
+[Credential-Automation.md](Credential-Automation.md) M12, and the daemon's
+registry-backed provider refuses every such action (`400`). A data credential
+admitted on these reads carries the cooperative `X-User-Id` as its owner, as
+the unauthenticated single-user path does, because the M12 handlers scope by
+it. Every future source endpoint registers its path prefix, sources and, for
+a read-only tree, the read methods in the same classifier
+(`data_endpoint_sources`). On a single-user daemon a data endpoint
+accepts only these credentials, and answers `401` with problem type
+`data-auth-required` when none is present:
+
+| Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified history endpoint, until SDS8 splits it); otherwise `403 data-source-not-granted`                                                                                                                                                                                                            |
+| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below)                                                                                                                                                                                                                                                                                                                                                     |
+| Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none` |
+| `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                             |
+
+An `AhSdkToken` is not a data credential: it names a task, not granted
+sources, and the SDK route allowlist already refuses data endpoints. A
+multi-tenant deployment keeps its own authentication (hosted cookie, JWT),
+which never falls back to tenant zero; it refuses the three local credentials
+above.
+
+**Session capability token.** The daemon signs it with the same deployment key
+as SDK tokens (`SdkTokenIssuer`, HS256), under its own scope `session`, so
+neither token is accepted as the other. Claims: the session id (`sid`), the
+granted sources (`sources`) and `exp` (30 days, the SDK ceiling). It expires
+with the session: a request is refused once the session record is missing or
+in a terminal status. The REST executor injects it into every session it
+launches locally, as `AH_SESSION_TOKEN`, together with
+`AH_DAEMON_SESSION_URL` (the session listener, below). Until SDS7 adds the
+`data-sources` grant, `sources` is empty, so a session token reaches no
+content; that is the "unset grant grants nothing" rule. Inside the agent's
+sandbox the token is carried explicitly, like `AH_SESSION_ID`.
+
+**UI credentials are minted only over the control socket.** Loopback TCP is
+reachable by every local user and by browser pages, so no HTTP route mints a
+credential. A client asks the daemon's control socket (`MintUiCredential`) for
+a **login code** (single use, valid 120 seconds), a **GUI token** (valid 12
+hours), or a **connection-bound GUI token**: a GUI token that the daemon
+revokes as soon as the control-socket connection that minted it closes,
+however the client ends (exit, error, Ctrl-C, a kill). A short-lived CLI
+reader of a data endpoint (`ah credentials status`) holds that connection
+open while it runs and asks for this kind, so no run leaves a live token
+behind; a 12-hour token per run would let a script that polls every 10
+seconds reach the daemon's cap of 4096 outstanding UI secrets, after which
+every mint is refused and the WebUI and GUI cannot sign in. The daemon answers only a peer that attests unsandboxed
+(`ah_ipc::PeerProcess::sandbox_attestation`: the daemon's PID namespace on
+Linux, no Seatbelt profile on macOS), which keeps sandboxed agents, which can
+reach the control socket, from minting one. On macOS the peer must also pass
+the code-signature check below. Windows cannot attest a named-pipe peer yet
+(`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`); there
+the pipe's owner-only access is the boundary until it can. The daemon keeps
+only SHA-256 digests of the secrets it issued, in memory, so a daemon restart
+signs every UI out. The connection loop likewise keeps only the digests of
+the connection-bound tokens it must revoke.
+
+- **WebUI.** `ah webui --open` mints a login code and opens
+  `/api/v1/auth/ui-login?code=…`. The exchange consumes the code, sets
+  `ah_ui_session` with `HttpOnly; SameSite=Strict; Path=/` (no `Secure`, since
+  the loopback daemon speaks plain HTTP) and redirects to `/`, with
+  `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The browser
+  is given the link through an owner-only HTML file that redirects to it,
+  because a launcher's command line is readable by every local user, and the
+  request log records the path only, never the query. `ah webui
+--login-url` prints such a URL instead, for a browser on another display;
+  plain `ah webui` still prints the bare URL. A WebUI that has not signed in
+  gets `401 data-auth-required` from the history endpoints, and its history
+  sidebar then shows a notice that names `ah webui --open` instead of an
+  empty list.
+- **The cookie and other loopback ports.** Browsers do not isolate cookies by
+  port ([RFC 6265 § 8.5](https://www.rfc-editor.org/rfc/rfc6265#section-8.5)),
+  and `SameSite` treats every port of `127.0.0.1` as one site. So a page served
+  by any other listener on the same loopback host receives `ah_ui_session`
+  with its own requests, and the browser would attach it to that page's
+  requests to the daemon. The daemon refuses the cookie on a request whose
+  `Sec-Fetch-Site` ([Fetch Metadata](https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header))
+  is `same-site` or `cross-site`: the WebUI's own requests are `same-origin`,
+  and a URL the user opens directly is `none`. That stops such a page from
+  reading through the user's browser. It does not stop a server on another
+  loopback port, run by another local user, from keeping the cookie the
+  browser sent it and replaying it. That needs a cookie bound to the port,
+  which plain-HTTP loopback cannot have; the session expires after 12 hours
+  and with every daemon restart, and SDS6 adds an audit record of each read.
+- **Electron GUI.** The main process runs `ah webui --gui-token`, reads the
+  token from the child's stdout pipe (never logged), and adds
+  `Authorization: AhUiToken …` to the requests its window sends to the daemon's
+  data endpoints (`session.webRequest.onBeforeSendHeaders`). The token never
+  enters the renderer. The listener belongs to the whole Electron session,
+  which the browser-automation windows (third-party sites) can share, so it
+  adds the token only to requests from the GUI window's own web contents.
+
+**macOS peer code signature.** On an accepted control-socket connection the
+daemon reads the peer's audit token (`LOCAL_PEERTOKEN`), resolves it to a
+`SecCode` (`SecCodeCopyGuestWithAttributes` with `kSecGuestAttributeAudit`)
+and validates it against the requirement `anchor apple generic and certificate
+leaf[subject.OU] = "<team>"`, where `<team>` is the daemon's own team
+identifier. An unsigned or ad-hoc-signed daemon (a developer build, or the
+Nix-built app) has no team; it then accepts a peer whose signature is valid
+and whose main executable is either the daemon's own executable file or the
+**same-build CLI** recorded beside it (below). Only credential-minting
+requests require the check: the other control-socket requests are also made by
+agents inside sandboxes, which run the same signed binary and are told apart
+by the sandbox attestation instead. CLI and TUI reads of history over REST
+arrive with SDS8 and will use a connection-bound GUI token minted the same way.
+
+**Same-build CLI (unsigned daemons).** A host that pins the flake by revision
+runs two Agent Harbor executables of one revision: the app's bundled
+`Contents/Resources/cli/ah`, which is usually the daemon, and the standalone
+`ah` package on `PATH` (`<store>/bin/ah`, a wrapper that `exec`s
+`<store>/bin/.ah-wrapped`). They are different files with no team identity,
+so the own-executable rule alone refuses every daemon-backed command the
+standalone CLI runs (`ah credentials status`). Neither signing key nor
+team can be made available to a sandboxed Nix build, so the trust comes from
+the build instead:
+
+- The app derivation writes `Contents/Resources/cli/same-build-cli`, a record
+  of the standalone CLI of the same revision: its exact executable path
+  (`packages.aarch64-darwin.ah`'s `bin/.ah-wrapped`) and its **cdhash**, the
+  hash of its code directory that macOS uses as the identity of running code,
+  computed at build time from that very file
+  ([Packaging § Same-build CLI](Packaging.md#same-build-cli)).
+- The daemon reads the record from the directory of its own executable. It
+  must be a regular file (not followed through a symlink), owned by root or
+  by the user that both runs the daemon and owns its executable, writable by
+  neither group nor others, in the strict
+  `format=1` / `executable=` / `cdhash=` form; otherwise the record is
+  reported as unusable and nothing extra is trusted. No record (every
+  non-Nix build) leaves the own-executable rule as it was.
+- A peer is admitted when its resolved executable path equals the recorded
+  path as a whole (no prefix match, symlinks resolved on both sides) **and**
+  the cdhash of its running code (`kSecCodeInfoUnique`, read after
+  `SecCodeCheckValidity` accepted the peer) equals the recorded cdhash.
+
+Trust is to one recorded file, never to a location: any local user can
+add new paths to the Nix store, so "anything under `/nix/store`" would
+admit arbitrary code, and the cdhash also refuses a different build at the
+recorded path. Whoever can write an accepted record can also replace the
+daemon executable beside it, so the record gives no one a new way in.
+Neither binary of an ad-hoc-signed pair has the hardened runtime, so a
+process of the daemon's own user can still start either one with
+`DYLD_INSERT_LIBRARIES` and run its code under an accepted identity. The
+own-executable rule always had that limit, and the record extends it to a
+second file rather than widening it; only a Developer ID build with the
+hardened runtime (and the team requirement) closes it. A team-signed
+daemon ignores the record; it keeps requiring
+its own team. The trust is one-directional: a standalone `ah` running as the
+daemon cannot know the cdhash of an app built after it, so it still accepts
+only itself, and the app's bundled CLI is refused credentials by it. The rule
+is implemented once, in `crates/ah-ipc/src/codesign/same_build_cli.rs`
+(`attest_unsigned_peer`); `crates/ah-ipc/src/codesign.rs` supplies the
+paths and the cdhash from the Security framework. The alternative of making
+the standalone CLI hand every daemon-backed command to the app's bundled CLI
+was rejected: it would make the CLI a user pinned depend on whatever app
+happens to be in `/Applications`, which can be another revision.
+
+**Session listener: the only daemon port a sandbox reaches.** The rest of the
+loopback REST API still takes the tenant-zero path, so exposing the daemon's
+main port to a sandbox would expose all of it (the defect the
+`test_sandbox_reaches_only_the_host_loopback_ports_it_names` test records). The
+daemon therefore serves the same application on a second loopback port that
+accepts only `AhSessionToken` (on data endpoints) and `AhSdkToken` (on SDK
+routes) and refuses every other request with `401`. Its gate verifies each
+token's signature, expiry and scope itself rather than only its scheme, so
+what the port admits never depends on a later layer recognizing the header;
+a scheme with no token after it is no token. `AH_DAEMON_SESSION_URL` names
+it.
+
+- **Linux.** When the sandbox has a slirp uplink, the session listener's port
+  joins the launch's host loopback ports (the per-port exception), and
+  `AH_DAEMON_SESSION_URL` is rewritten to the slirp host address. Without an
+  uplink the session reaches the daemon only through its Unix sockets, and
+  the variable is not passed.
+- **macOS.** A profile with network gains
+  `(deny network-outbound (remote ip "localhost:<port>"))` for the daemon's
+  main REST port after `(allow network*)`, so of the daemon's ports only the
+  session listener stays reachable. A profile without network keeps
+  `(deny network*)` and reaches the daemon only through its Unix sockets. The
+  rule is applied by the default Seatbelt launcher (approach 2); the
+  chroot-based approach 1, opt-in through `AH_MACOS_SANDBOX_APPROACH=1`, does
+  not carry it yet.
+
+**What SDS5 does not stop.** A same-user process can run `ah webui
+--login-url` itself (a confused deputy on every platform, and with a signed
+binary on macOS). SDS6's budgets, step-up and audit bound what it gets. What
+SDS5 closes is content access by any caller that can only make HTTP requests:
+other local users, browser pages and DNS rebinding, and sandboxed agents. The
+one gap left among them is a signed-in WebUI's cookie reaching another
+loopback server the user's browser visits (above).
+
 ### Step-up
 
 A step-up grant is a short-lived (default 15 minutes) elevation bound to one
@@ -441,8 +685,10 @@ principal. Methods, configured by `step-up-methods`:
 - **History passphrase:** the fallback on Linux, and required for `locked`
   sources.
 
-A grant raises the principal's read budget, lifts masking for its responses,
-and satisfies `human-access = "step-up"`.
+A grant raises the principal's read budget and satisfies
+`human-access = "step-up"`. Lifting masking is a separate, per-item grant with
+its own small budget ([Display is disclosure](#display-is-disclosure)), so one
+step-up does not unmask a whole conversation on screen.
 
 ### Read budgets
 
@@ -459,9 +705,46 @@ Before content leaves the daemon, secrets are replaced with typed placeholders
 (`[masked: api-key …1a2b]`). Masking reuses the detectors of
 [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md) plus high-entropy
 token heuristics. Masking is applied server-side for every principal, so the
-WebUI, Electron, TUI and CLI all show the masked form. A step-up grant returns
-unmasked content for that principal only. Agent sessions always get masked
-content.
+WebUI, Electron, TUI and CLI all show the masked form. A per-item unmask grant
+returns that one value unmasked, for that principal only, for a short time
+([Display is disclosure](#display-is-disclosure)). Agent sessions always get
+masked content.
+
+### Display is disclosure
+
+The UIs are a read path like any other (SDS-AREQ12):
+
+- **Display is charged like a fetch.** Showing a conversation, a message, a
+  search result preview or a list row with content snippets is charged to the
+  principal's read budget exactly as the API fetch of the same content would
+  be. Over budget, the UI shows titles and metadata only, with the
+  step-up prompt.
+- **Unmasking is per item, short-lived and separately budgeted.** Step-up
+  reveals one masked value (one secret in one message), not a whole
+  conversation. The revealed value is shown for a short time (default 30
+  seconds) and then masked again, and it is not left on screen when the view
+  changes. Unmask grants have their own small budget (default 10 per hour),
+  separate from the read budget. Copying a revealed value to the clipboard is
+  audited, and the clipboard is cleared after a timeout where the OS allows it.
+- **Capture exclusion is cheap friction, not protection.** Windows that show
+  revealed secrets set `WDA_EXCLUDEFROMCAPTURE` on Windows
+  (`SetWindowDisplayAffinity`) and `setContentProtection(true)` in Electron on
+  macOS. On Windows this blanks the window in most capture APIs. On recent
+  macOS versions ScreenCaptureKit-based capture is not reliably blocked by it,
+  so it is weaker there. Neither stops a camera or a process that reads the
+  window's memory. They are applied because they cost nothing and defeat
+  casual screen scrapers.
+- **OS capture permissions differ.** macOS requires the Screen Recording
+  permission (TCC) for any process that captures other apps' windows, and the
+  user sees and grants it. Wayland compositors require a portal consent
+  dialog per capture session. Windows and X11 have no such gate: any process of
+  the user can capture the screen silently. Budgets, masking and audit are
+  therefore the controls that apply on every platform. The OS permission is an
+  extra obstacle where it exists, and `ah health` reports which applies.
+- **The screen activity archive does not launder content.** It excludes Agent
+  Harbor windows by default, or, when the user opts in, stores their entries at
+  the sensitivity of the source they show
+  ([Screen-Activity-Archive.md § SAA-AREQ9](Screen-Activity-Archive.md#saa-areq9-the-archive-cannot-launder-agent-harbor-content-past-its-controls)).
 
 ### Audit
 
@@ -471,16 +754,251 @@ partition, item ids, bytes, whether masking was lifted, and the grant used.
 `ah audit data-sources` and the WebUI show recent reads. A burst near the budget
 raises a notification through the notification channel.
 
+### Step-up, budgets, masking and audit as implemented (SDS6)
+
+The decisions below settle what the four sections above leave open. They are
+implemented in `crates/ah-rest-server/src/data_access/` (the policy
+enforcement, routes and audit records), `crates/ah-user-presence` (the OS
+prompt), `crates/ah-credentials/src/secret_patterns.rs` (the detectors),
+`crates/ah-config-types/src/data_sources.rs` (the configuration),
+`crates/ah-cli/src/data_access_cmd.rs` (the CLI) and the WebUI
+(`webui/app/src/lib/data-access.ts`, the step-up prompt and the audit page).
+
+**Configuration.** The human-access keys of the two history sources the daemon
+serves, and a `[step-up]` section:
+
+```toml
+[data-sources.llm-chat-history]          # and [data-sources.session-history]
+human-access = "open"                    # open (default) | step-up | locked
+masking = true                           # default true
+read-budget = { sessions-per-hour = 30, snippets-per-hour = 1000, bytes-per-hour = "4MiB" }
+
+[step-up]
+methods = ["os-user-presence", "passkey", "history-passphrase"]   # default: all three
+lifetime = "15m"                         # default 15m, from 1m to 12h
+```
+
+The values above are the defaults. Another source name, a partition key, or a
+key of the full schema above that SDS7 adds (`agent-access`,
+`allowed-providers`, `allowed-accounts`) is a configuration error, not a
+policy silently ignored. Byte counts are a bare integer or digits with `B`,
+`KiB`, `MiB` or `GiB`. A layer of the untrusted tier (the repository's
+`.agents/config.toml` and `.agents/config.user.toml`) may only narrow each key:
+raise `human-access`, turn masking on, lower a budget, drop a method or shorten
+the lifetime. A relaxation it attempts is ignored and logged. A configuration
+that does not resolve makes the daemon fail closed: both sources become
+`human-access = "step-up"`. The history endpoint serves both sources, so it
+applies the stricter value of each key. Until the lockable history key exists
+(SDS4), `locked` is enforced as `step-up` that only the history passphrase can
+satisfy.
+
+**Principals and budgets.** Budgets count content in a sliding hour, per
+principal:
+
+| Principal            | Budget ledger                                                                                           | Over budget                                                                                                       |
+| -------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Human UI credentials | One ledger shared by every GUI token and WebUI session, so minting a fresh credential does not reset it | `403 step-up-required` without a grant; `429 read-budget-exhausted` with a grant (the raised budget is spent too) |
+| Agent session        | One ledger per session id                                                                               | `429 read-budget-exhausted`; an agent never steps up                                                              |
+| REST credential      | One ledger                                                                                              | `429 read-budget-exhausted`                                                                                       |
+
+A transcript fetch (`GET …/sessions/{id}`) is one session; a list or search
+(`GET …/sessions`) is one snippet per result; bytes are the serialized
+response. The handler builds the response, then charges it in one locked step
+with the check, so concurrent reads cannot together exceed the budget, and a
+response that does not fit is not sent. A cheap check before the store is
+opened refuses a principal whose budget is already spent. A dimension a read
+does not charge never refuses it, so spent snippets do not block a transcript.
+A live step-up grant multiplies the human budget by ten. The facets and status
+endpoints carry no content and are not charged. `step-up-required` lists the
+methods usable now in `errors.stepUpMethods`; `read-budget-exhausted` gives
+`errors.retryAfterSeconds` when the read will fit again. The ledgers are in
+daemon memory: a restart resets them, as it signs every UI out.
+
+**Step-up grants.** A grant is bound to the UI credential that earned it (the
+SHA-256 digest of the GUI token or WebUI session), lasts `[step-up] lifetime`,
+and lives in daemon memory. Another credential, including one a same-user
+process mints with `ah webui --login-url`, does not share it.
+`DELETE /api/v1/auth/step-up` ends it. The methods:
+
+- **`os-user-presence`**: `LAContext evaluatePolicy` with
+  `LAPolicyDeviceOwnerAuthentication` (Touch ID, an Apple Watch or the login
+  password) on macOS, and `UserConsentVerifier.RequestVerificationAsync`
+  (Windows Hello) on Windows, shown by the daemon. Prompts are serialized. On
+  macOS an unanswered prompt is cancelled after 120 seconds; on Windows the
+  daemon waits until the Windows Hello dialog is answered or dismissed, and
+  other OS step-ups wait behind it. Linux has no such service, so the method
+  is unavailable there. Any process holding a UI credential can ask for the
+  prompt: a user who approves a prompt they did not start grants that
+  process's credential.
+- **`history-passphrase`**: an Argon2id verifier (`ah_auth::password`:
+  19 MiB, 2 passes, 1 lane, the OWASP minimum, compared in constant time by
+  the `argon2` crate). Until SDS4 the passphrase guards step-up only; it does
+  not wrap the history key yet. A same-user process can read the verifier and
+  guess offline, so the passphrase is only as strong as itself; sandboxes
+  cannot read it.
+- **`passkey`**: a WebAuthn ES256 credential registered for step-up
+  (attestation `none`). The daemon checks the ceremony type, the single-use
+  challenge (120 seconds, bound to the credential that asked for it), the
+  origin, the RP ID hash, the user-presence flag and the signature counter (a
+  counter that does not advance is refused, unless the authenticator reports
+  zero every time). WebAuthn does not accept an IP address as a relying party
+  ([WebAuthn § RP ID](https://www.w3.org/TR/webauthn-2/#rp-id)), so passkeys
+  work in a WebUI opened at `http://localhost:<port>`, not `127.0.0.1`, which
+  is what `ah webui --open` opens. The origin is taken from the request's
+  `Host`, so it names the page's port as the browser reports it; another
+  `localhost` page the user visits can run a ceremony for the same RP ID, but
+  only with the user's own gesture on the authenticator. Registration is a
+  REST route only so far; no UI registers a step-up passkey yet.
+  **Deviation from the plan and from § Step-up.** Both name "the same backend
+  as the vault's `passkey` unlock" (the plan: "vault PRF backend"). SDS6 does
+  not use it: the vault's PRF ceremony derives key material for unwrapping,
+  its evaluator lives outside the local product (`ah-vault` has only the
+  derivation), and a step-up needs proof that the user is present, which a
+  plain assertion gives. The method is therefore a WebAuthn assertion against
+  a public key the daemon stores, checked by the same WebAuthn verifier in
+  `ah_auth` that the hosted passkey login uses. What the spec asks of the method, a
+  phishing-resistant confirmation another process cannot forge, holds; when
+  SDS4 makes the passphrase wrap the history key, a PRF-wrapped key can be
+  added as a further way to unlock, not to step up.
+
+Five failed step-ups in ten minutes, counted across all credentials, refuse
+every step-up for the rest of the window (`429 step-up-locked-out`) and raise a
+notification. An attempt counts from the moment it starts until it succeeds,
+so guesses sent in parallel get no more tries than sequential ones; a
+malformed request, or one the daemon fails to process, does not count. The
+lockout is global on purpose: a per-credential count would not limit a
+process that mints credentials. Its cost is that a same-user process holding a
+UI credential can keep step-up locked for the user, at five audited failures
+and a notification per ten minutes. Agent sessions and sandboxed processes
+cannot: they cannot obtain a UI credential, and the step-up routes refuse
+every other credential. The verifier and the passkey public keys are kept in
+`step-up-factors.json` beside `daemon.sqlite`, owner-only and in the
+`sensitive-data` set every sandbox hides. A factor file that exists but does
+not parse verifies nothing and enrolls nothing. **Enrolling or changing a
+factor** (`PUT`/`DELETE …/step-up/passphrase`, `POST …/step-up/passkey`) needs
+a live grant whenever a method is usable. Only the first factor on a host
+without OS presence (Linux) is trust-on-first-use; it is audited and raises a
+notification, and the store checks again, under the lock that writes it, that
+no factor exists, so two first-factor requests cannot both land. A step-up
+grant becomes live, and a factor change is written, only after its audit
+record is written.
+
+| Route                                           | Purpose                                                               |
+| ----------------------------------------------- | --------------------------------------------------------------------- |
+| `GET /api/v1/auth/step-up`                      | Methods and whether each is usable, the grant, budget usage           |
+| `POST /api/v1/auth/step-up`                     | Step up: `{method, passphrase}` or `{method, challengeId, assertion}` |
+| `DELETE /api/v1/auth/step-up`                   | End the caller's grant                                                |
+| `PUT`, `DELETE /api/v1/auth/step-up/passphrase` | Set or replace, or remove, the history passphrase                     |
+| `POST /api/v1/auth/step-up/passkey/challenge`   | A WebAuthn challenge, `{purpose: register \| step-up}`                |
+| `POST /api/v1/auth/step-up/passkey`             | Register a step-up passkey                                            |
+| `GET /api/v1/audit/data-sources`                | Recent records, `?limit=&since=&verify=`                              |
+
+These routes are **human-UI-only** (`data_auth::is_human_ui_route`): the
+data-auth layer admits a GUI token or the WebUI cookie and nothing else, and a
+cookie on a state-changing request needs `Sec-Fetch-Site: same-origin`
+(present, not merely not cross-site). The CLI (`ah audit data-sources`,
+`ah chat-history passphrase`) reaches them with a connection-bound GUI token
+minted over the control socket and holds that connection for the run, so a
+step-up and the change it authorizes use the same token and nothing outlives
+the command. The Electron GUI's main process adds its token to these routes as
+well as to the data endpoints (`electron-app/src/main/daemon-ui-token.ts`).
+
+**Masking.** The detectors are the Outbound Secret Shielding backstop's
+signatures and entropy heuristic (shared through
+`ah_credentials::secret_patterns`), plus the values of `password = …`-style
+assignments. For text a person reads, an entropy hit that is a hyphenated or
+slashed phrase (three or more segments, at least three quarters of them only
+letters or only digits) is not masked, so slugs and URL paths stay readable.
+A placeholder names the detector and keeps the last four characters of a
+secret of 16 characters or more, except for a password or a private key
+(`[masked: github-token …Q7r8]`, `[masked: secret]`,
+`[masked: private-key]`). The masked fields are list titles, snippets and
+source URLs, and in a transcript the turns, citations, title, preview, source
+URL, tags and metadata values. Agent sessions always get masked content. A
+human gets masked content unless the source sets `masking = false` or, as the
+SDS6 milestone specifies, the UI credential holds a live step-up grant.
+
+**Open conflict, for the operator.** The grant-wide lift follows the SDS6
+milestone and the Key Integration Tests line "After a step-up it succeeds,
+unmasked", which SDS6's verification test implements. It conflicts with
+§ "Step-up" ("Lifting masking is a separate, per-item grant with its own
+small budget") and with § "Display is disclosure" (SDS-AREQ12, SDS27), under
+which one step-up never unmasks a whole conversation. The operator has not
+decided which governs; the Key Integration Tests line is left as written
+until they do. `ContentRead::masks` in `crate::data_access` is the one place
+the decision is made, so SDS27's per-item unmasking replaces it there.
+
+**Audit.** Three verbs in the policy decision log: `data-source.read` (every
+read, admitted or refused), `data-source.step-up` (every attempt the lockout admits; an attempt refused during a lockout is not recorded, the lockout raises a notification instead) and
+`data-source.step-up-factor` (every factor change). The log gained an optional
+`detail` column (a JSON object) that the event hash covers when present, under
+its own domain tag; a row without a detail hashes as before, so existing
+chains still verify. A read's detail names the principal (kind, the agent's
+session id, or the first 8 bytes of a UI credential's digest), the sources,
+the item ids (at most 200, with the exact count), the sessions, snippets and
+bytes charged, the secrets masked, whether masking was lifted, the grant's
+method and expiry, and whether the read was a search. It never holds content,
+the query text or a secret. A read whose record cannot be written is not
+served (`503`). `ah audit data-sources` (`--limit`, `--since`, `--verify`,
+`--json`) and the WebUI page `/audit/data-sources` list the records newest
+first and verify the chain.
+
+**Notifications.** A principal crossing 80% of a dimension of its base budget
+raises one alert per hour (not after a step-up, which is the user reading on
+purpose). An exhausted budget raises its own alert, also at most once per hour
+per principal, whether or not a burst alert came first; a step-up lockout
+raises one per lockout window, and a first factor one each. They
+reach the deployment owner's WebUI inbox through the notification router
+(kind `PolicyViolationAlert`), or the daemon log when no notification store is
+wired.
+
+**The CLI's direct store reads.** `ah chat-history list`, `search`, `show` and
+`export` open the history store with its key, outside the daemon. Until SDS8
+moves them onto the daemon they refuse to run when either source needs a
+step-up, and mask what they print when masking is on; they are not budgeted or
+audited. The refusal keeps the user on the audited path; it does not stop a
+same-user process, which can read the store's key the same way these commands
+do until the key moves out of its reach (SDS3, SDS21–SDS23).
+`ah chat-history passphrase set|clear|status` manage the history
+passphrase through the daemon, stepping up with the current passphrase (or the
+OS prompt) when a change needs it.
+
+**What SDS6 does not stop.** Known gaps, each closed by a later milestone or
+accepted:
+
+- **Replacing the factor file.** On every platform a same-user process can
+  replace `step-up-factors.json` (it is the user's own file) and enroll its own
+  passphrase or passkey, then step up with it. Only sandboxes are kept out.
+  Tier 1 key custody closes this (SDS21 on Linux, SDS22 on macOS, SDS23 on
+  Windows), by keeping the factors in a service the user's processes cannot
+  write. Until then the factor change is not audited either, because it
+  bypasses the daemon; the step-up that follows is.
+- **Its own UI credential.** A same-user process that mints a UI credential
+  reads within the shared human budget and gets masked content, and can keep
+  step-up locked out (above).
+- **Restarts.** Budgets, grants and the lockout reset when the daemon
+  restarts.
+- **Other data endpoints.** Budgets, masking, `human-access` and the read
+  audit cover the two history sources. The `account-limits` data endpoints
+  (`/api/v1/account-limits` and, since Account-Limits-Dashboard AL7, the
+  reads of `/api/v1/credentials`), added alongside SDS6, are authenticated
+  like every data endpoint (SDS5) but are not yet budgeted, masked or
+  audited, and `[data-sources]` does not accept `account-limits` as a source.
+- **Platforms.** The macOS and Windows presence prompts type-check for those
+  targets but have not yet run on those platforms (pending CI and a manual
+  check).
+
 ## Planned Changes
 
-- ☐ Fix the key-handling defects and hide Agent Harbor's state directory in all
-  sandbox profiles (SDS1).
+- ✓ Fix the key-handling defects and hide Agent Harbor's state in all sandbox
+  profiles (SDS1).
 - ☐ Page-level encryption of the history and daemon databases
   ([Encrypted-Chat-History-Database.md § Planned Changes](Encrypted-Chat-History-Database.md#planned-changes))
   (SDS2–SDS4).
-- ☐ Daemon authentication for data endpoints; session capability tokens for every
-  session (SDS5).
-- ☐ Step-up, read budgets, masking and audit (SDS6).
+- ✓ Daemon authentication for data endpoints; session capability tokens for every
+  session (SDS5). Verified on Linux and on macOS CI.
+- ⚠ Step-up, read budgets, masking and audit (SDS6). Verified on Linux; the macOS
+  and Windows user-presence prompts are pending CI.
 - ☐ Data-source configuration, the `data-sources` grant, and composition with
   repository routing, including custom providers (SDS7).
 - ☐ The history conversation model, `ah history` CLI and `ah mcp history`
@@ -514,3 +1032,8 @@ Planned (see the milestones file for exact names):
 - After reading a source restricted to account A, a credential switch to account B is refused for that session.
 - A sandboxed agent cannot open `daemon.sqlite` or the key file, and with network allowed still cannot reach the daemon port without its token.
 - The third transcript fetch over a budget of two returns `step-up-required`. After a step-up it succeeds, unmasked.
+- Paging through history in the WebUI with a scripted browser exhausts the read
+  budget after the same amount of content as the equivalent API loop.
+- A per-item unmask reveals one value, re-masks it after the timeout, and is
+  refused beyond the unmask budget; each reveal and each clipboard copy appears
+  in the audit log.

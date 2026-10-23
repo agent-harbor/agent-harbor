@@ -48,6 +48,12 @@ const ciChromiumArgs = process.env.CI
 
 const USER_CODE = 'GUI-TEST';
 
+/**
+ * How long the fleet-connect test waits for the daemon to report itself
+ * enrolled. Separate from the test budget on purpose -- see the call site.
+ */
+const ENROLLMENT_POLL_MS = 120_000;
+
 test.setTimeout(ELECTRON_TEST_TIMEOUT_MS);
 
 /**
@@ -147,6 +153,19 @@ test.describe('Fleet-Connect M6 — the GUI wizard against a real server', () =>
   });
 
   test('e2e_gui_onboarding_sign_in_joins_fleet', async () => {
+    // This test needs its own budget, not the file's. It launches the wizard,
+    // which is allowed ELECTRON_LAUNCH_TIMEOUT_MS (90 s), and then polls for
+    // enrollment for ENROLLMENT_POLL_MS (120 s) -- so the file-wide
+    // ELECTRON_TEST_TIMEOUT_MS (120 s) could never cover both. Two
+    // consequences, both seen on CI: the poll got whatever was left after the
+    // launch rather than the 120 s it asks for, and when it ran out the test
+    // died *inside* the loop, so the assertions below -- the ones that print
+    // `last status {...}` and name what the daemon actually reported -- never
+    // ran. Three retries produced only "Test timeout of 120000ms exceeded"
+    // and no page snapshot. Budget launch + poll + room for the assertions,
+    // so the poll gets its full window and a failure can explain itself.
+    test.setTimeout(ELECTRON_LAUNCH_TIMEOUT_MS + ENROLLMENT_POLL_MS + 60_000);
+
     // The server answers from the real backend: signed out, with remote-tasks
     // unavailable for exactly that reason.
     const before = await (await fetch(`${daemon.url}/api/onboard/status`)).json();
@@ -171,7 +190,7 @@ test.describe('Fleet-Connect M6 — the GUI wizard against a real server', () =>
 
       // The machine joins: the daemon reconciles on its own and reports the
       // enrollment the wizard renders.
-      const deadline = Date.now() + 120_000;
+      const deadline = Date.now() + ENROLLMENT_POLL_MS;
       let status: Record<string, unknown> = {};
       while (Date.now() < deadline) {
         status = await (await fetch(`${daemon.url}/api/onboard/sign-in/status`)).json();

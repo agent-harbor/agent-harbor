@@ -16,6 +16,9 @@ linux = []
 
 [dependencies]
 agentharborfs-core = { workspace = true }
+# The Agent Harbor sensitive-state path set every sandbox hides
+# (`ah_domain_types::agent_harbor_state`, SDS1).
+ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = { workspace = true }

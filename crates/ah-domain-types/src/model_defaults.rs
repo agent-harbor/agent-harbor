@@ -258,6 +258,28 @@ mod tests {
                                 // bootstrap reads the requesting agent's
                                 // version from.
                                 | "claude-cli"
+                                // The `grok login` OIDC login shape a remote LLM
+                                // proxy holds (`ah_credentials::held`), and the
+                                // `shape` of its placeholder descriptor.
+                                | "grok-oidc"
+                        ) || matches!(
+                            (relative.to_str().unwrap(), &found[1]),
+                            // Credential KINDS, one per provider, named for how
+                            // the credential was obtained rather than for any
+                            // model: the provider half merely matches a prefix
+                            // this regex looks for.
+                            ("ah-rest-server/src/credentials_provider.rs", "claude-minted")
+                                | ("ah-rest-server/src/credentials_provider.rs", "gemini-minted")
+                                | ("ah-rest-server/src/credentials_provider.rs", "grok-minted")
+                                // The name of a config file Claude Code writes,
+                                // which the session verifier reads.
+                                | ("ah-agents/src/claude_code/session_verify.rs", "claude-config")
+                                // The `model` field of a SYNTHETIC upstream
+                                // response the scenario engine returns
+                                // (`"object": "response"`): it echoes what a
+                                // recorded OpenAI reply carried, not a default
+                                // this product picks for anyone.
+                                | ("llm-api-proxy/src/scenario/mod.rs", "gpt-4o")
                         );
                         if !fixture && !non_model && !protocol_identifier {
                             violations.push(format!("{}: {}", path.display(), &found[1]));

@@ -388,10 +388,21 @@ impl L1Classifier {
             return (l0_result.category, l0_result.confidence);
         }
 
-        // Count categories across threads
+        // Count categories across threads. A thread classified `Unknown` (a
+        // running thread shows no syscall or wait channel) is the absence of
+        // evidence, not a reading: it dilutes the agreement below, but it
+        // cannot outvote what L0 saw. Counted as a category, one running
+        // thread "agreed" on `Unknown` at full confidence and overrode L0's
+        // busy-loop reading, which also stopped the ladder before L2 could
+        // sample its stack.
         let mut category_counts: HashMap<BlockedCategory, u32> = HashMap::new();
         for thread in threads {
-            *category_counts.entry(thread.category).or_insert(0) += 1;
+            if thread.category != BlockedCategory::Unknown {
+                *category_counts.entry(thread.category).or_insert(0) += 1;
+            }
+        }
+        if category_counts.is_empty() {
+            return (l0_result.category, l0_result.confidence);
         }
 
         // Find the dominant category
@@ -519,6 +530,22 @@ mod tests {
         assert!((confidence - 0.5).abs() < f32::EPSILON);
     }
 
+    /// Threads that show nothing (`Unknown`: a running thread has no
+    /// syscall or wait channel) leave L0's reading as it was, rather than
+    /// overriding it at full confidence.
+    #[test]
+    fn test_aggregate_threads_that_show_nothing_keep_the_l0_reading() {
+        let classifier = L1Classifier::new();
+        let threads = vec![BlockedInfo::new(1, BlockedCategory::Unknown)];
+        let l0_result = Classification::new(BlockedCategory::BusyLoop, 0.5);
+
+        let (category, confidence) =
+            classifier.aggregate_thread_classifications(&threads, &l0_result);
+
+        assert_eq!(category, BlockedCategory::BusyLoop);
+        assert!((confidence - 0.5).abs() < f32::EPSILON);
+    }
+
     #[test]
     fn test_aggregate_matching_threads() {
         let classifier = L1Classifier::new();
@@ -581,6 +608,46 @@ mod tests {
 
         assert!(ctx.is_stdin);
         assert_eq!(ctx.fd_type, Some(FdType::Tty));
+    }
+
+    /// `Unknown` is not a finding, and L1 must never return it as one.
+    ///
+    /// Every thread agreeing that none of them is in a wait this level
+    /// recognises is exactly what a busy loop looks like from
+    /// `/proc/<pid>/syscall` — it is in no syscall at all. The agreement
+    /// arithmetic used to turn that into `Unknown` at 100%, which discarded
+    /// L0's real reading and, through the engine's early stop, ended the
+    /// ladder before L2 and L3 ever ran.
+    #[test]
+    fn an_agreed_unknown_never_overrides_what_l0_read() {
+        let classifier = L1Classifier::new();
+        let threads = vec![
+            BlockedInfo::new(1, BlockedCategory::Unknown),
+            BlockedInfo::new(2, BlockedCategory::Unknown),
+        ];
+
+        // L0 named it: L1 saw nothing it could name, so L0's reading stands.
+        let l0 = Classification::new(BlockedCategory::BusyLoop, 0.5);
+        let (category, confidence) = classifier.aggregate_thread_classifications(&threads, &l0);
+        assert_eq!(category, BlockedCategory::BusyLoop);
+        assert!((confidence - 0.5).abs() < f32::EPSILON, "{confidence}");
+
+        // Neither level named it: L0's reading stands, unchanged — the
+        // threads diluted nothing, because they counted for nothing.
+        let l0 = Classification::new(BlockedCategory::Unknown, 0.9);
+        let (category, confidence) = classifier.aggregate_thread_classifications(&threads, &l0);
+        assert_eq!(category, BlockedCategory::Unknown);
+        assert!((confidence - 0.9).abs() < f32::EPSILON, "{confidence}");
+
+        // A category the threads *can* name still overrides a weaker L0.
+        let threads = vec![
+            BlockedInfo::new(1, BlockedCategory::Interactive),
+            BlockedInfo::new(2, BlockedCategory::Interactive),
+        ];
+        let l0 = Classification::new(BlockedCategory::Unknown, 0.3);
+        let (category, confidence) = classifier.aggregate_thread_classifications(&threads, &l0);
+        assert_eq!(category, BlockedCategory::Interactive);
+        assert!(confidence >= 0.8, "{confidence}");
     }
 
     #[test]

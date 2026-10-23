@@ -805,6 +805,7 @@ mod tests {
             endpoints: SessionEndpoints {
                 events: "/api/v1/sessions/info-session/events".to_string(),
             },
+            executor_id: None,
         };
 
         let result: StatusResult = info.into();

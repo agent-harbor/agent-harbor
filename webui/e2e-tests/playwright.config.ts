@@ -173,6 +173,7 @@ export default defineConfig({
         '**/mock-api-example.spec.ts',
         '**/model-selection-task-payload.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
+        '**/history-sidebar-filters.spec.ts',
         '**/complete-rest-m5-conversation-export-downloads.spec.ts',
         '**/complete-rest-m9-task-details-snapshot-diff.spec.ts',
         // Session-Analytics M4: Task Details health chips (halts prevented +

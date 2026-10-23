@@ -2,17 +2,17 @@
 
 * Document
 :PROPERTIES:
-:status: planned
-:last_updated: 2026-10-16
-:current_milestone: SDS1
+:status: in_progress
+:last_updated: 2026-10-21
+:current_milestone: SDS2
 :executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
-:next_steps: Execute SDS1 (key-handling defects and sandbox hiding of Agent Harbor state). SDS2 (SQLCipher compatibility spike) can run in parallel with SDS1.
+:next_steps: SDS2 is in progress. The Linux part is done and verified on 2026-10-20: =just test-sqlcipher-compat= passes 10/10 (including the key-never-logged test), lint is clean, the SQLite-using crates fail only Postgres-gated and pre-existing tests, and a native and a static Nix package build. Remaining SDS2 work: (1) get the macOS and Windows CI runs of the probe pull request #660 (branch =sds2-sqlcipher-ci=, against =dev=, not for merging) to pass =just test-sqlcipher-compat= and the Rust suites. The Linux gated package suites (Postgres, AgentHarborFS and the snapshot daemon) ran on 2026-10-20 with only failures that also occur on =origin/agents= (see the first deliverable), so Linux is fully verified. This also exercises the new Windows perl action for the first time (x64 and, in a release run, arm64 under emulation). That makes the decision final on macOS and Windows. The probe branch was fast-forwarded on 2026-10-20 to the commit that landed the read-write hardening and this review, so its next macOS and Windows run covers the =ah-foreign-sqlite= tests and the call-site regressions. (2) Done: the platform workspace consumes =ah-local-db=, which now depends on =ah-foreign-sqlite=, so its lock gained =ah-foreign-sqlite=, =rusqlite= and the crates =rusqlite= pulls in; that refresh landed on platform =agents= and the gitlink moved with its pin followers. The foreign-database hardening the spec's SDS2 security note requires before SDS3 was done on Linux on 2026-10-20 (deliverable below). The read-write opens of third-party stores (the Goose and OpenCode session writers, the carried Goose session import, the Cursor credential copy, and the Chromium cookie writer) were hardened on Linux on 2026-10-20; with that, every foreign open on Linux is hardened, and only the macOS and Windows CI run in (1) keeps SDS2 in progress. SDS3 must also keep the history key out of every process that reads foreign databases, which the =ah_foreign_sqlite::isolation= tripwire now enforces. SDS13–SDS27 were added on 2026-10-20 from specs/Screen-Activity-Archive.md and specs/Sensitive-Store-Key-Custody.md (both Proposed, approved for planning) and the display-is-disclosure requirement SDS-AREQ12; SDS13 and SDS14 are research and proofs of concept whose findings update those specs. SDS6 (step-up, read budgets, masking, audit) was implemented and verified on Linux on 2026-10-21; it stays in_progress until the macOS and Windows CI builds the user-presence prompts (see its Outstanding Tasks). SDS5 was completed on 2026-10-21 by the macOS CI run 39533777883 (code-signature and Seatbelt tests, and the ah-ipc and ah-sandbox-macos suites). Open for the operator: the Key Integration Tests line "After a step-up it succeeds, unmasked" conflicts with the per-item unmasking of SDS-AREQ12 (SDS27); SDS6 implements its own entry.
 :END:
 
 * Introduction
 :PROPERTIES:
 :initiative_goals: Model sensitive resources as communication-history sources or directories (SDS-AREQ9, SDS-AREQ10), or authenticated endpoints (SDS-AREQ11). Defend the history store against same-user malware with balanced friction (SDS-AREQ1); make each data source a resource a session either has or not (SDS-AREQ2), restricted to providers, accounts or self-hosted models (SDS-AREQ3), enforced jointly by grants, LLM routing and the sandbox (SDS-AREQ4); daemon-issued scoped credentials, read budgets with step-up, masking on every surface, and an optional password on every human path (SDS-AREQ5..8).
-:related_specs: specs/Sensitive-Data-Sources.md, specs/Encrypted-Chat-History-Database.md, specs/Credentials-Management.md, specs/Execution-Profiles.md, specs/Sandbox-Profiles.md, specs/Sandboxing/Local-Sandboxing-on-macOS.md, specs/Sandboxing/Local-Sandboxing-on-Linux.md, specs/Credential-Threat-Model.md, specs/Outbound-Secret-Shielding.md
+:related_specs: specs/Sensitive-Data-Sources.md, specs/Encrypted-Chat-History-Database.md, specs/Credentials-Management.md, specs/Execution-Profiles.md, specs/Sandbox-Profiles.md, specs/Sandboxing/Local-Sandboxing-on-macOS.md, specs/Sandboxing/Local-Sandboxing-on-Linux.md, specs/Credential-Threat-Model.md, specs/Outbound-Secret-Shielding.md, specs/Screen-Activity-Archive.md, specs/Sensitive-Store-Key-Custody.md; external prerequisites: apple-endpoint-security-entitlement (the Apple Endpoint Security client entitlement, SDS25), windows-ev-certificate (an EV code-signing certificate, SDS26), windows-driver-attestation-signing (Microsoft attestation signing for the driver, SDS26)
 :END:
 
 The chat-history store shipped on 2026-10-16 encrypts rows but keeps its key in a
@@ -23,39 +23,78 @@ with an on-disk FTS5 index. It then puts every read behind daemon
 authentication, grants, budgets, step-up, masking and audit, and composes data
 sources with the repository LLM routing model.
 
+* Executor
+
+| Host              | Milestones                                                        |
+|-------------------+-------------------------------------------------------------------|
+| nixos-ci-bare-002 | SDS1, SDS2 (Linux), SDS3, SDS11, SDS12, SDS4, SDS5, SDS6, SDS7, SDS8, SDS9, SDS10 |
+| CI (pull request) | SDS2 (macOS, Windows)                                             |
+
+The macOS and Windows parts of SDS2 run through a pull request's checks, not
+on a campaign host: the =test= job on =aarch64-darwin=, =test-rust-windows=
+and =build-electron-windows=. Host =m1= is not used. SDS3 and later change the history
+store that the History Sidebar Filters (HSF) and History Backfill Robustness
+(HBR) campaigns are also changing: SDS3 starts only after HSF2 and HBR4 are
+=completed= in their milestone files.
+
 * Milestones
 
 ** SDS1: Key-handling defects and sandbox hiding of Agent Harbor state
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] =load_or_provision_keychain_master_key= consults the OS store first. On macOS and Windows the =0600= mirror is never written, and an existing mirror is deleted once the key is confirmed in the Keychain. On Linux the file is used only when =[history] key-storage = "file"= is configured or no Secret Service exists, with a warning.
-- [ ] Remove the hard-coded fallback key in =crates/ah-rest-server/src/handlers/chat_history.rs=. When no key is available, history endpoints return =503 history-unavailable= with the reason.
-- [ ] Create key files atomically with mode =0600= (=OpenOptions::mode=). Fail if permissions cannot be set.
-- [ ] The secret filter in tokenization and masking recognizes =sk-…=, =sk-ant-…=, =xai-…=, JWTs and PEM blocks.
-- [ ] Add Agent Harbor's state and data directories (daemon database, key files, =vault/=, =recordings/=, =sandbox-capability.key=) to the default sensitive-path set for every sandbox profile on Linux, macOS and Windows.
+- [x] =load_or_provision_keychain_master_key= consults the OS store first. On macOS and Windows the =0600= mirror is never written, and an existing mirror is deleted once the key is confirmed in the Keychain. On Linux the file is used only when =[history] key-storage = "file"= is configured or no Secret Service exists, with a warning.
+- [x] Remove the hard-coded fallback key in =crates/ah-rest-server/src/handlers/chat_history.rs=. When no key is available, history endpoints return =503 history-unavailable= with the reason.
+- [x] Create key files atomically with mode =0600= (=OpenOptions::mode=). Fail if permissions cannot be set.
+- [x] The secret filter in tokenization and masking recognizes =sk-…=, =sk-ant-…=, =xai-…=, JWTs and PEM blocks.
+- [x] Add Agent Harbor's state and data directories (daemon database, key files, =vault/=, =recordings/=, =sandbox-capability.key=) to the default sensitive-path set for every sandbox profile on Linux, macOS and Windows.
 
 *** Verification
 
 - test_name: test_master_key_prefers_os_store_and_never_writes_mirror_on_macos
+  file: crates/ah-local-db/src/chat_history_keys.rs
   description: With a mock keyring holding key A and a mirror file holding key B, loading returns A, and on macOS deletes the mirror. With an empty store and no mirror, a new key is created in the store only.
-  status: pending
-  falsifying_mutation: Restoring the file-first read returns B.
+  status: passing 2026-10-20 (Linux, platform-parameterized loader with the keyring_core mock store; first passed 2026-10-18)
+  falsifying_mutation: Restoring the file-first read returns B. (Applied 2026-10-18: the test failed; reverted.)
 - test_name: test_chat_history_handler_refuses_without_key
+  file: crates/ah-rest-server/src/handlers/chat_history.rs
   description: The REST handler returns 503 when the key loader fails, and never seals with a constant key.
-  status: pending
+  status: passing 2026-10-20 (first passed 2026-10-18)
 - test_name: test_default_sensitive_paths_hide_agent_harbor_state
+  file: crates/ah-config-types/src/sandbox_profiles/tests.rs
   description: The resolved policy of every built-in sandbox profile hides the daemon database, key files and vault paths.
-  status: pending
+  status: passing 2026-10-20 (Linux, macOS and Windows layouts; first passed 2026-10-18)
+  falsifying_mutation: Resolving with an empty sensitive-data set. (Applied 2026-10-20: the test failed; reverted.)
+- Full gated package runs, 2026-10-20 (Linux), with this worktree's snapshot daemon and the ephemeral PostgreSQL (=just test-rust-package <crate>=), on the tree that merges =origin/agents= =f8c9f82ca=. =ah-domain-types= 264/264. =ah-local-db= 596/596. =ah-rest-api-contract= 295/295 (5 skipped; =js-libs/rest-client/dist= built with =yarn workspace @agent-harbor/rest-client run build=). =agentharborfs-core= =windows_links= 21/21, so the three failures noted while SDS1 was in progress no longer occur. =ah-rest-server= 2583 run, 2576 passed, 7 failed. Six of the seven also fail on =origin/agents= =f8c9f82ca= in a scratch worktree: the four =session_diff_executor_routing= =*_returns_503_for_unrouted_*= tests (404 where 503 is expected), =session_sharing_redaction_honesty= =external_grant_redacts_diff_files_and_content= and =devcontainer_image_task_launch_live= (the real-target session ends Failed). The seventh, =sdk_task_graph= =pipeline_finishes_strictly_before_the_equivalent_staged_parallel=, is a timing comparison that failed under full-suite load and passes 3/3 alone on this tree. =ah-cli= 4402 run, 4341 passed, 61 failed. The same 61 fail on =origin/agents= =f8c9f82ca=: the =live_anti_halting_record=, =remote_agent_matrix=, =launched_sub_session_notifications=, AgentHarborFS-interpose and sandbox-boundary groups, plus =milestone_lint_exclude_list= (it fails on =2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org=, which this campaign does not touch). None is caused by SDS1, and none was fixed here.
+
+*** Implementation Details
+
+- =ChatHistoryMasterKeyLoader= takes the platform policy as a value (=KeyStorePlatform=) and the credential store as an injectable =KeyStoreSource=, so the macOS and Windows policies run on every host against the =keyring_core= mock. A legacy key file is imported into an empty store only after a read-back confirms the write, and deleted only then; a store that exists but fails is never replaced by a new file key on Linux.
+- Every consumer takes a =ChatHistoryKeySource=. The daemon builds the production loader from =[history] key-storage= (=ServerConfig::chat_history_key_storage=); servers that configure none (test harnesses, mock dependencies) get =UnavailableKeySource= and answer =503 history-unavailable=.
+- =secret_file::create_secret_file= writes a =0600= temporary file (=O_EXCL=, explicit =fchmod= and verification), =fsync=s it and publishes it with =link(2)=, so an existing key is never overwritten. The sandbox-job capability key uses it too.
+- One detector set (=ah_domain_types::secret_patterns=) serves the blind-index tokenizer (blanking matches before splitting) and REST masking (=redact_secrets=).
+- The sensitive-state set (=ah_domain_types::agent_harbor_state=) names entries inside Agent Harbor's directories, not the directories, so the daemon socket under =$AH_HOME= stays reachable. Linux masks existing entries in sandbox-core (an entry created or re-created after launch is not covered; SDS3's encrypted =daemon.sqlite= closes that for the database), macOS adds Seatbelt deny rules (approach 2), Windows adds them to the AgentHarborFS blacklist, and =resolve_sandbox_spec= appends them to every resolved spec.
+
+*** Key Source Files
+
+- crates/ah-local-db/src/chat_history_keys.rs - master-key loader, platform policy, key sources
+- crates/ah-local-db/src/secret_file.rs - atomic owner-only key-file creation
+- crates/ah-rest-server/src/handlers/chat_history.rs - 503 history-unavailable, no fallback key
+- crates/ah-domain-types/src/secret_patterns.rs - shared secret detectors
+- crates/ah-domain-types/src/agent_harbor_state.rs - Agent Harbor sensitive-state path set
+- crates/sandbox-core/src/process/mod.rs - =hide_agent_harbor_state= (Linux)
+- crates/ah-cli/src/sandbox.rs - Seatbelt deny rules (macOS)
+- crates/ah-sandbox/src/path_policy_builder.rs - AgentHarborFS blacklist defaults (Windows)
+- crates/ah-config-types/src/sandbox_profiles.rs - step 6 of =resolve_sandbox_spec=
 
 ** SDS2: SQLCipher compatibility spike
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :complexity: medium
 :requires: os.macos os.linux os.windows
@@ -63,17 +102,230 @@ sources with the repository LLM routing model.
 
 *** Deliverables
 
-- [ ] Enable =libsqlite3-sys= =bundled-sqlcipher= on macOS (CommonCrypto) and =bundled-sqlcipher-vendored-openssl= on Linux and Windows. Run the full Rust test suites on all three platforms.
-- [ ] Prove: FTS5 with =unicode61= and =trigram= tokenizers works under SQLCipher; =PRAGMA key= as the first statement works in sqlx's migration pool and in the runtime =AnyPool= =after_connect=; WAL works and the =-wal= file contains no plaintext; unkeyed connections (cookie import, agent adapter databases) are unaffected.
-- [ ] Benchmark insert, FTS query and open latency against the current engine on a 10k-conversation corpus.
-- [ ] Record the decision (SQLCipher or the SQLite3 Multiple Ciphers fallback) in =specs/Encrypted-Chat-History-Database.md=.
+- [-] Enable =libsqlite3-sys= =bundled-sqlcipher= on macOS (CommonCrypto) and =bundled-sqlcipher-vendored-openssl= on Linux and Windows. Run the full Rust test suites on all three platforms. — Enabled in =crates/ah-local-db/Cargo.toml= (target-specific). Linux 2026-10-20: the whole workspace compiles and =just lint-rust= is clean (both workspaces). The package tests of the 10 SQLite-using crates (=ah-local-db=, =ah-db-migrations=, =ah-browser-detect=, =agent-browser-profiles-utils=, =ah-domain-types=, =browser-credentials-migration=, =ah-semantic-index=, =ah-scheduled-tasks-runtime=, =ah-execution-profiles=, =ah-notification-routing=), run through =scripts/run-test-suite.sh= without Postgres: 1295 run, 1234 passed, 61 failed, 2 skipped. 59 of the failures are tests that refuse to run without the ephemeral PostgreSQL (=DATABASE_URL= unset). The other 2 (=ah-notification-routing= =test_no_event_while_the_ladder_is_escalating=, which sees =stall.concluded= published during escalation, and =test_a_response_reaches_the_queue_only_when_nothing_else_tells_the_agent=, HTTP 404 where 200 was expected) fail identically at =3a5a9dcb0= and, in the review on 2026-10-20, in a full package run on =origin/agents= =64f117adc=, both on plain SQLite, so they predate SDS2 (the second passes when run alone). The gated runs followed on 2026-10-20, once the operator started this worktree's snapshot daemon, with the ephemeral PostgreSQL, on the tree that merges =origin/agents= =f8c9f82ca= (=just test-rust-package <crate>=): =ah-foreign-sqlite= 20/20, =browser-credentials-migration= 35/35, =agent-browser-profiles-utils= 9/9, =ah-browser-detect= 23/23, =ah-semantic-index= 36/36 (2 skipped), =ah-domain-types= 264/264, =ah-local-db= 596/596, =ah-rest-api-contract= 295/295 (5 skipped), =ah-notification-routing= 249/251 (the two failures above, recorded as predating SDS2), =ah-agents= 1509/1519, =ah-rest-server= 2576/2583 and =ah-cli= 4341/4402. Every =ah-agents= failure (the eight =live_anti_halting= relay tests and two =sandbox_integration_tests=, exit code 2 from the sandboxed shell), every =ah-cli= failure and six of the seven =ah-rest-server= failures fail identically on =origin/agents= =f8c9f82ca= in a scratch worktree; the seventh is a timing test that passes 3/3 alone (details under SDS1). The earlier claim that 13 =ah-agents= failures were environmental was not checked against =origin/agents=; 10 remain, all pre-existing. The complete =just test-rust= suite was not run: AGENTS.md reserves it for the promotion of =agents= to =dev=. macOS and Windows run in the pull request's CI (=test= Linux/macOS, =test-rust-windows=).
+- [-] Prove: FTS5 with =unicode61= and =trigram= tokenizers works under SQLCipher; =PRAGMA key= as the first statement works in sqlx's migration pool and in the runtime =AnyPool= =after_connect=; WAL works and the =-wal= file contains no plaintext; unkeyed connections (cookie import, agent adapter databases) are unaffected. — Proven on Linux 2026-10-20 by =crates/ah-local-db/tests/sqlcipher_compat.rs= (=just test-sqlcipher-compat=, 10/10). The suite also proves that the key never reaches a log. macOS and Windows pending CI.
+- [x] Benchmark insert, FTS query and open latency against the current engine on a 10k-conversation corpus. — =just bench-sqlite-engines= (=crates/ah-sqlite-engine-bench=), Linux 2026-10-20; results in the spec.
+- [x] Record the decision (SQLCipher or the SQLite3 Multiple Ciphers fallback) in =specs/Encrypted-Chat-History-Database.md=. — SQLCipher; final for Linux, final for macOS and Windows when their CI runs pass (spec § "SDS2 spike results").
+- [-] Before SDS3, harden every open of a foreign SQLite database, as the spec's SDS2 security note requires, and keep foreign opens out of any process that holds the history key. Done on Linux 2026-10-20. =crates/ah-foreign-sqlite= provides =open_foreign_sqlite=. It opens the file read-only (or with =immutable=1=), sets =SQLITE_DBCONFIG_DEFENSIVE=, =trusted_schema = OFF=, =cell_size_check = ON= and =mmap_size = 0=, and disables =ATTACH=. It reads every setting back and runs =PRAGMA quick_check= first; polling readers skip only the scan. Callers: =cookie_check=, the =ah-browser-detect= Linux classifier, the Chromium and Firefox readers of =browser-credentials-migration=, the =ah-cli= importer's source-store validation, Cursor's =state.vscdb=, agy metadata, the OpenCode and Goose session readers and watchers, the recorder's session discovery, the resumed-session source stores, and the =ah-semantic-index= docset ingester (a downloaded Dash or Zeal =docSet.dsidx=). =rookie= opens files itself, so the importer hands it only a validated private copy (=PrivateSnapshot=) whose =cookies= is a plain table, not a view or a virtual table. The =isolation= tripwire is wired into =keyed_sqlite_connect_options= and =key_connection=. It refuses foreign opens in a process that has keyed a history connection, and refuses keying in a process that has opened a foreign database. The read-write opens are hardened too (Linux, 2026-10-20): =open_foreign_sqlite_read_write= shares the read-only open's code, applies the same settings and the tripwire, checks that the connection is writable, never creates a file, honours the store's locks and =-wal=, and runs =quick_check= before it returns. Routed through it: the carried Goose session import (=carry_goose_session=, which no longer =ATTACH=es the seed; it reads the seed through the read-only open and inserts with bound parameters), the OpenCode writer's rebuild from a stored =opencode.db= template, the Cursor credential copy into =state.vscdb=, and the Chromium cookie writer of =browser-credentials-migration= (found by the grep audit; every other read-write open is of a database Agent Harbor creates). The Goose and OpenCode writers' read-back of a stored database is now a read-only immutable hardened open of the private staged copy. The quick_check cost on a synthetic 202 MB Cursor =state.vscdb= (=examples/quick_check_cost.rs=, release, NVMe, warm; ZFS caching prevents a cold measurement without root) is 73–80 ms whole-file against ~0.1 ms bounded (0.096 ms re-measured with the schema check), so the Cursor credential lookup uses the bounded scan =IntegrityScan::QuickCheckTables=: =quick_check= of the schema table and then of =ItemTable=, plus a plain-table check, which checks every page that connection parses; documented in the spec. The review on 2026-10-20 found that the first version checked only =ItemTable=, and =quick_check(<table>)= alone skips the schema b-tree and the free-page list, which every statement parses; the schema table was added with a regression test. The same review removed a debug log of the first and last 20 characters of the Cursor access token in =check_cursor_login_status= (now the token kind and length only), with a log-capture test. macOS and Windows pending the pull request's CI.
 
 *** Verification
 
 - test_name: test_sqlcipher_fts5_trigram_roundtrip_and_no_plaintext_on_disk
+  file: crates/ah-local-db/tests/sqlcipher_compat.rs
   description: Creates a keyed database with an FTS5 trigram table, indexes a known sentinel phrase, finds it by substring, and asserts the sentinel bytes appear nowhere in the database, WAL or SHM files.
-  status: pending
-  negative_control: The same test against an unkeyed database finds the sentinel bytes on disk.
+  status: passing on Linux only, 2026-10-20 (SQLCipher 4.5.3 / OpenSSL provider, through just test-sqlcipher-compat); macOS and Windows pending CI (just test-sqlcipher-compat in ci.yml test aarch64-darwin and test-rust-windows)
+  vacuity_guard: Asserts the WAL is non-empty while the pages are only there and the main file holds them after the checkpoint; scans the main, -wal and -shm files at three points (in WAL, after checkpoint, after close).
+  negative_control: The same test against an unkeyed database finds the sentinel bytes on disk. (test_unkeyed_fts5_database_leaves_sentinel_on_disk, passing 2026-10-20 on Linux)
+  falsifying_mutation: Dropping the key pragma from keyed_sqlite_connect_options. (Applied 2026-10-20: this test and four others failed; reverted.)
+- test_name: just test-sqlcipher-compat
+  file: Justfile
+  description: The whole spike suite (9 integration tests plus the sqlcipher module's unit test) against the platform's engine and crypto provider (CommonCrypto on macOS, vendored OpenSSL on Linux and Windows): FTS5 unicode61 and trigram with bm25 weights, no plaintext on disk with the unkeyed negative control, PRAGMA key first in the migration pool (all daemon migrations) and in an AnyPool after_connect, unkeyed rusqlite and SQLx connections unaffected, wrong or missing key refused, sqlcipher_export of a plaintext database, the key absent from every tracing event.
+  status: passing on Linux 2026-10-20 (just test-sqlcipher-compat: 10 tests run, 10 passed); macOS and Windows pending CI.
+- test_name: test_sqlcipher_key_never_reaches_statement_logs
+  file: crates/ah-local-db/tests/sqlcipher_compat.rs
+  description: Installs a capturing global tracing subscriber (sqlx-sqlite logs from its per-connection worker thread). It then keys a SqlitePool through keyed_sqlite_connect_options and an AnyPool through keyed_any_connect_options plus key_connection in after_connect, both after requesting statement logging at INFO, runs statements through both, and asserts that no captured event contains the key in hex.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  vacuity_guard: A control AnyPool keys with key_connection on options that log statements; its key must appear in the capture, which proves the search would find a leaked key.
+  falsifying_mutation: Removing disable_statement_logging() from keyed_any_connect_options, and separately from keyed_sqlite_connect_options. (Applied 2026-10-20: the test failed both times with "the key must not appear in any tracing event"; reverted.)
+- test_name: test_trusted_schema_off_blocks_view_calling_unsafe_function
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: A fixture store has a planted view that calls sqlcipher_export(). The engine registers that function without the innocuous flag, and it can write a whole database into an attached file. The hardened connection refuses to compile the view ("unsafe use of sqlcipher_export()"), and the legitimate table stays readable.
+  status: passing on Linux 2026-10-20 (SQLite 3.39.4 / SQLCipher 4.5.3); macOS and Windows pending CI
+  negative_control: An unhardened read-only connection compiles the same view.
+  falsifying_mutation: Setting trusted_schema to 1 in the hardening. (Applied 2026-10-20: this test and test_hardened_open_reads_valid_fixture_with_every_setting_in_effect failed; reverted.)
+- test_name: test_quick_check_rejects_page_corrupted_file
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: One leaf page of the cookies table, located with dbstat, gets an invalid b-tree page type. The hardened open rejects the file with IntegrityCheckFailed ("Page N: btreeInitPage() returns error code 11"). A polling open, which skips the scan, turns the corrupt page into SQLITE_CORRUPT on the first query instead of returning data.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: An unhardened connection opens the corrupted file and reads its schema without error.
+  falsifying_mutation: Skipping quick_check. (Applied 2026-10-20 together with the trusted_schema mutation: this test and test_hardened_open_rejects_non_database_file failed; reverted.)
+- test_name: test_hardened_connection_cannot_write
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: On a hardened connection, INSERT and CREATE TABLE fail with SQLITE_READONLY. ATTACH of an existing writable database fails ("too many attached databases - max 0"). A direct write to sqlite_schema with writable_schema ON fails. The file is byte-identical afterwards.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: An unhardened connection attaches the same database.
+- test_name: test_hardened_open_reads_valid_fixture_with_every_setting_in_effect
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: A valid invented cookie store opens read-only and immutable, reads all of its rows, and reports trusted_schema 0, cell_size_check 1, mmap_size 0, DEFENSIVE on and read-only. It also asserts that the tests run on the SQLCipher engine.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_key_holder_process_refuses_foreign_open
+  file: crates/ah-foreign-sqlite/tests/isolation_key_holder_first.rs
+  description: The tripwire in both directions, alone and through the keying helpers. Each test is the only test in its binary, because the flags are process-global. After keyed_sqlite_connect_options, foreign opens fail with KeyHolderProcess. After a foreign open, keyed_sqlite_connect_options and key_connection refuse.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  falsifying_mutation: Removing declare_history_key_holder() from keyed_sqlite_connect_options. (Applied 2026-10-20: both ah-local-db tests failed; reverted.)
+- test_name: test_foreign_open_process_cannot_become_key_holder
+  file: crates/ah-foreign-sqlite/tests/isolation_foreign_first.rs
+  description: One of the group described at =test_key_holder_process_refuses_foreign_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_keyed_options_make_process_refuse_foreign_opens
+  file: crates/ah-local-db/tests/sqlcipher_key_holder_isolation.rs
+  description: One of the group described at =test_key_holder_process_refuses_foreign_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_process_that_opened_foreign_database_refuses_to_key
+  file: crates/ah-local-db/tests/sqlcipher_foreign_first_isolation.rs
+  description: One of the group described at =test_key_holder_process_refuses_foreign_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_non_database_cookie_store_is_rejected_by_hardened_open
+  file: crates/agent-browser-profiles-utils/src/cookie_check.rs
+  description: Call-site regressions. Each test proves that its site goes through the hardened open. The error is the hardening's quick_check rejection, not a plain SQLite error from the first query. ah-browser-detect's browser_detect_skips_browser_whose_cookie_store_is_refused shows that the survey still reports the other browsers.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_classify_refuses_non_database_store_through_hardened_open
+  file: crates/ah-browser-detect/src/linux.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_cookies_refuses_non_database_store
+  file: crates/browser-credentials-migration/src/chromium.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_firefox_cookies_refuses_non_database_store
+  file: crates/browser-credentials-migration/src/firefox.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: source_store_validation_refuses_non_database_through_hardened_open
+  file: crates/ah-cli/src/login_acquisition/import.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: rookie_backend_validates_store_before_rookie_reads_it
+  file: crates/ah-cli/src/login_acquisition/import.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_extract_cursor_auth_data_uses_hardened_open
+  file: crates/ah-agents/src/cursor.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_sqlite_reads_refuse_non_database_store
+  file: crates/ah-agents/src/session_watchers/opencode.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_ingest_docset_refuses_non_database_index_through_hardened_open
+  file: crates/ah-semantic-index/src/docset_ingester.rs
+  description: One of the group described at =test_non_database_cookie_store_is_rejected_by_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_sqlite_polling_read_keeps_trusted_schema_off
+  file: crates/ah-agents/src/session_watchers/opencode.rs
+  description: The OpenCode polling read skips quick_check, so a non-database file cannot show that it is hardened (the first query fails the same way without the hardening). A planted session view whose id calls sqlcipher_export() is refused with "unsafe use of sqlcipher_export".
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: An unhardened read-only connection runs the same query past the function check.
+  falsifying_mutation: Replacing the polling open with a plain read-only rusqlite open. (Applied 2026-10-20: the test failed with "unknown database planted", the error of sqlcipher_export actually running; reverted.)
+- test_name: test_trusted_schema_off_blocks_trigger_calling_unsafe_function_on_write
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: A planted AFTER INSERT trigger on messages calls sqlcipher_export('planted'). On the hardened read-write connection the insert that would fire it fails with "unsafe use of sqlcipher_export()" and nothing is written; a table without the trigger stays writable.
+  status: passing on Linux 2026-10-20 (SQLite 3.39.4 / SQLCipher 4.5.3); macOS and Windows pending CI
+  negative_control: An unhardened read-write connection with a database attached as planted fires the trigger on the same insert, and the whole store is exported into the attached file.
+  falsifying_mutation: Setting trusted_schema to 1 in the shared hardening. (Applied 2026-10-20: this test, test_read_write_open_writes_valid_store_with_every_setting_in_effect and the two read-only trusted_schema tests failed; reverted.)
+- test_name: test_read_write_open_refuses_page_corrupted_store_without_writing
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One leaf page of messages gets an invalid b-tree page type. The read-write open fails with IntegrityCheckFailed before any write; the file is byte-for-byte unchanged and no journal or WAL is left in its directory.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: An unhardened read-write connection opens a copy of the corrupted file and writes into it, changing its bytes.
+  falsifying_mutation: Removing quick_check from open_foreign_sqlite_read_write. (Applied 2026-10-20: this test failed; reverted.)
+- test_name: test_read_write_open_writes_valid_store_with_every_setting_in_effect
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: A valid store opens writable with every setting read back (trusted_schema 0, cell_size_check 1, mmap_size 0, DEFENSIVE, busy_timeout), takes a write, and its own trigger that uses only built-in functions still fires. A store whose owner holds it in WAL mode with uncheckpointed frames is read through the WAL and written, and the owner's open connection sees the write. ATTACH fails with "too many attached databases". A missing file is SQLITE_CANTOPEN and is not created. A 0400 file comes back read-only from SQLite and is refused (HardeningNotApplied SQLITE_OPEN_READ_WRITE); under root, where the premise does not hold, the test records that it was not exercised.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: An unhardened connection attaches the same database.
+  falsifying_mutation: Allowing ATTACH (limit 10, no read-back): test_read_write_open_blocks_attach and test_hardened_connection_cannot_write failed. Dropping the writable read-back: test_read_write_open_refuses_store_it_cannot_write failed. (Applied 2026-10-20; reverted.)
+- test_name: test_read_write_open_writes_store_with_wal_in_use_by_owner
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One of the group described at =test_read_write_open_writes_valid_store_with_every_setting_in_effect= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_write_open_blocks_attach
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One of the group described at =test_read_write_open_writes_valid_store_with_every_setting_in_effect= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_write_open_does_not_create_missing_store
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One of the group described at =test_read_write_open_writes_valid_store_with_every_setting_in_effect= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_write_open_refuses_store_it_cannot_write
+  file: crates/ah-foreign-sqlite/tests/hardened_write_open.rs
+  description: One of the group described at =test_read_write_open_writes_valid_store_with_every_setting_in_effect= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_read_write_foreign_open_process_cannot_become_key_holder
+  file: crates/ah-foreign-sqlite/tests/isolation_foreign_write_first.rs
+  description: The tripwire for the read-write open, in both directions. After a read-write foreign open and write, declare_history_key_holder fails. In a key-holding process the read-write open fails with KeyHolderProcess and leaves the file unchanged. =test_key_holder_process_refuses_foreign_open= (its own entry above) covers the other direction.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  falsifying_mutation: Skipping the tripwire in open_foreign_sqlite_read_write. (Applied 2026-10-20: both tests failed; reverted.)
+- test_name: goose_carry_writes_the_store_through_hardened_open
+  file: crates/ah-agents/src/resumed_session.rs
+  description: Call-site regressions for the read-write sites. A planted trigger that calls sqlcipher_export() (crate::test_support::plant_unsafe_trigger, which first asserts the SQLCipher engine) is refused with "unsafe use of sqlcipher_export" and nothing is written; a non-database store is refused by quick_check and left unchanged; the carry imports into a goose store held in WAL mode with uncheckpointed frames, and goose's open connection sees the import; the writers trim a store whose header says WAL; the Cursor copy does not create a missing target.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  falsifying_mutation: Switching each site back to a plain rusqlite open, five sites at once (each pinned by a different test), plus Cursor's lookup back to the whole-file scan. (Applied 2026-10-20: all six tests failed. The carry and Cursor copy failed with "unknown database planted", which is sqlcipher_export actually running, and the writers' read-back failed with "file is not a database" from the first query instead of quick_check. The OpenCode template write was mutated alone: the test failed with "insert opencode part row: unknown database planted". Reverted.)
+- test_name: goose_session_is_imported_into_a_store_in_wal_use
+  file: crates/ah-agents/src/resumed_session.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_trim_uses_hardened_opens_for_the_stored_database
+  file: crates/ah-agents/src/opencode_session/session_writer.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_trim_and_inject_read_the_stored_database_through_hardened_open
+  file: crates/ah-agents/src/goose/session_writer.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_populate_database_with_credentials_uses_hardened_read_write_open
+  file: crates/ah-agents/src/cursor.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_write_cookies_refuses_planted_unsafe_trigger_through_hardened_open
+  file: crates/browser-credentials-migration/src/chromium.rs
+  description: One of the group described at =goose_carry_writes_the_store_through_hardened_open= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_bounded_quick_check_verifies_the_named_tables_only
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: The bounded scan (IntegrityScan::QuickCheckTables, used by the Cursor credential lookup) verifies only the named tables. A corrupt leaf page in another table does not stop the open, and the named table reads. A corrupt leaf page in the named table is refused with IntegrityCheckFailed. A view or an FTS5 virtual table under the name is refused with MissingTable, a non-database file with IntegrityCheckFailed, and an empty table list falls back to the whole-file scan.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: The whole-file scan refuses the store whose only corrupt page is in the other table.
+  falsifying_mutation: Dropping the plain-table check after the bounded scan: the masquerade test failed. Dropping the bounded scan itself: both tests failed. (Applied 2026-10-20; reverted.)
+- test_name: test_bounded_quick_check_refuses_masquerade_and_non_database
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: One of the group described at =test_bounded_quick_check_verifies_the_named_tables_only= above.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+- test_name: test_bounded_quick_check_checks_the_schema_table
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: The first two cells of page 1 (the schema b-tree) get swapped rowids, so the schema's keys are out of order while every row still parses. The bounded scan on cookies refuses the store with IntegrityCheckFailed, because it checks the schema table before the named tables.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: The same store opens without a scan and its cookies table reads; the whole-file scan refuses it.
+  falsifying_mutation: Removing the schema-table quick_check from the bounded scan (the version the review found). (Applied 2026-10-20: the test failed, the bounded open succeeded; reverted.)
+- test_name: test_cursor_token_lookup_never_logs_token_material
+  file: crates/ah-agents/src/cursor.rs
+  description: For an access token, an 8-byte access token, an API key and a refresh token (all invented) in a fixture state.vscdb under a temporary home, the Cursor token lookup with every event captured at TRACE logs the token kind and its length, and no 4-character window of the token.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Logging a 4-character prefix of the access token. (Applied 2026-10-20: the test failed with "1 token windows appear in the log"; reverted.) The code before the review logged a 20-character prefix and suffix and panicked on the 8-byte token.
+- test_name: goose_carry_matches_the_attach_import_it_replaced
+  file: crates/ah-agents/src/resumed_session.rs
+  description: The pre-SDS2 import (ATTACH plus INSERT … SELECT over the shared columns) is the oracle. On two copies of one store it and carry_goose_session leave identical sessions and messages tables, every column and storage class included. The fixture has NULL, REAL, BLOB and numeric-text values, a seed-only column, a store-only column with a default, and a second seed session that must stay behind.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Dropping updated_at from the shared columns. (Applied 2026-10-20: the test failed with "sessions: the carry must match the ATTACH import"; reverted.)
+- test_name: test_private_snapshot_refuses_virtual_table_masquerade
+  file: crates/ah-foreign-sqlite/tests/hardened_open.rs
+  description: A store whose cookies is an FTS5 virtual table is refused by PrivateSnapshot::validated_copy with MissingTable, so rookie never runs a virtual-table module in its unhardened connection.
+  status: passing on Linux 2026-10-20; macOS and Windows pending CI
+  negative_control: sqlite_schema reports the virtual table with type 'table'.
+  falsifying_mutation: Looking the table up in sqlite_schema instead of pragma_table_list. (Applied 2026-10-20: the test failed; reverted.)
+
+*** Implementation Details
+
+- =ah_local_db::sqlcipher= holds the keying helpers SDS3 builds on: =keyed_sqlite_connect_options= (key pragma, which SQLx sends first, and statement logging off because the pragma text carries the key) =keyed_any_connect_options= (statement logging off for an =AnyPool= that keys in =after_connect=; =key_connection= cannot see a connection's logging settings, so such a pool must use it), and =key_connection= for =AnyPool::after_connect=, which refuses an engine that does not answer =PRAGMA cipher_version= (plain SQLite ignores =PRAGMA key=) and reads the schema so a wrong key fails at connect time. Keys are raw (=x'…'=); a passphrase open costs about 100 ms of PBKDF2.
+- The engine is SQLCipher 4.5.3 community on SQLite 3.39.4 (=libsqlite3-sys= 0.28). SQL written for SDS3 must stay within 3.39.4: no FTS5 =contentless_delete=, so the FTS indexes are external-content tables.
+- Build: Linux and Windows compile OpenSSL (=openssl-src=, needs perl). The Nix package builds get perl from =nix/workspace-rust-platform.nix= (pinned by =tests/cargo_registry_contract.py=, passing 2026-10-20). Verified 2026-10-20 with one native and one static package whose graph reaches =ah-local-db=: =nix build .#ah-fs-snapshot-daemon= and =nix build .#ah-fs-snapshots-daemon-musl= both succeed and compile =openssl-src=, and the musl binary is static-pie linked. Windows CI jobs install a pinned Strawberry Perl (5.42.3.1, SHA-256 checked) with =.github/actions/setup-strawberry-perl=, which exports =OPENSSL_SRC_PERL= and verifies it with =scripts/select-native-windows-perl-ci.ps1= (OpenSSL's MSVC =Configure= refuses Git's MSYS perl). arm64 runs the x64 perl under emulation. The long-term fix is a Windows download realization in Reprobuild's stdlib =perl= package (recorded in =reprobuild-specs/issues/2026-10-20-stdlib-perl-tarball-realization-is-a-source-tree-not-a-perl.md=). =platform/Cargo.lock= gains =openssl-src= because the platform workspace consumes =ah-local-db=; that is platform commit =7743531= on its =agents= branch, and the gitlink and its pin followers point at it.
+- CI: =ci.yml= runs =just test-sqlcipher-compat= in shard 1 of the =test= job on Linux and on macOS, and as a named step in shard 1 of =test-rust-windows=. The perl action is in =build-electron-windows=, =test-rust-windows=, and =release.yml='s =build-windows-x64= and =build-windows-arm64=. The workflow contract tests (=test-agents-branch-ci-contract=, =test-extras-ci-coverage-contract=, =test-private-submodule-checkout-contract=, =test-publish-release-workflow-contract=, =test-collect-windows-artifacts=) pass on 2026-10-20.
+- =SQLITE_RUNTIME_CONNECTION_PRAGMAS= in =connection.rs= is public, so the spike suite (and SDS3's keyed pool) applies the production pragma sequence instead of a copy.
+
+*** Key Source Files
+
+- crates/ah-local-db/src/sqlcipher.rs - keying helpers, engine identity, fail-closed check
+- crates/ah-foreign-sqlite/src/lib.rs - hardened foreign-database open and the rookie private snapshot
+- crates/ah-foreign-sqlite/src/isolation.rs - the history-key / foreign-database process tripwire
+- crates/ah-foreign-sqlite/tests/hardened_open.rs - hardening tests
+- crates/ah-foreign-sqlite/tests/hardened_write_open.rs - read-write hardening tests
+- crates/ah-foreign-sqlite/examples/quick_check_cost.rs - quick_check cost measurement on a synthetic Cursor state.vscdb
+- crates/ah-local-db/tests/sqlcipher_compat.rs - the spike suite
+- crates/ah-local-db/Cargo.toml - per-platform SQLCipher features
+- crates/ah-sqlite-engine-bench/src/main.rs - plain SQLite vs SQLCipher benchmark
+- .github/actions/setup-strawberry-perl/action.yml - pinned, hash-checked Strawberry Perl for Windows CI
+- scripts/select-native-windows-perl-ci.ps1 - verifies a native perl for the Windows OpenSSL build
+- nix/workspace-rust-platform.nix - perl on the Nix Rust package build PATH
 
 ** SDS3: Page-encrypted history.sqlite with FTS5, encrypted daemon.sqlite
 :PROPERTIES:
@@ -88,6 +340,7 @@ sources with the repository LLM routing model.
 - [ ] Migration from the current tables in =daemon.sqlite=: decrypt with the old hierarchy, copy, drop, =VACUUM=. Idempotent and resumable.
 - [ ] =daemon.sqlite= opened with a daemon key from the OS store. Existing plaintext databases are migrated with =sqlcipher_export=.
 - [ ] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5.
+- [ ] Bring the specs that describe history indexing up to the FTS5 design: =specs/WebUI-PRD.md=, =specs/Federated-Session-Search.md=, =specs/AHR-Event-Fusion.md=, =specs/Agent-Session-Supervision.md=, =specs/Local-Mode.md= and =specs/Native-Session-Migration.md= (no remaining blind-index or in-memory snapshot descriptions).
 
 *** Verification
 
@@ -119,45 +372,250 @@ sources with the repository LLM routing model.
 
 ** SDS5: Daemon authentication for data endpoints and session capability tokens
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: SDS1
 :complexity: large
+:requires: os.linux os.macos
 :END:
 
 *** Deliverables
 
-- [ ] Data endpoints (=/api/v1/chat-history/*= and future source endpoints) never take the unauthenticated tenant-zero path.
-- [ ] Session capability token for every spawned session (generalizing =AH_SDK_TOKEN=), listing the session's granted sources.
-- [ ] Electron GUI token over IPC. WebUI one-time login URL from =ah webui --open=, exchanged for an =HttpOnly=, =SameSite=Strict= cookie.
-- [ ] macOS: the daemon's Unix socket checks the peer's code signature (audit token → designated requirement, same team as the daemon) for CLI and TUI clients.
-- [ ] Sandboxes reach the daemon port only with a token: Linux per-port exception; macOS Seatbelt loopback-port carve-out.
+- [x] Data endpoints (=/api/v1/chat-history/*= and future source endpoints) never take the unauthenticated tenant-zero path. — =crates/ah-rest-server/src/data_auth.rs= (=data_endpoint_auth_middleware=, ahead of the tenant middleware): a single-user daemon admits a data endpoint only with a session capability token that lists every source the endpoint serves (=llm-chat-history= and =session-history= for the unified endpoint), a UI credential, or an =ApiKey=/=Bearer= credential when REST authentication is configured; otherwise =401 data-auth-required= (=403 data-source-not-granted= for a token missing a source). Future source endpoints register in =data_endpoint_sources=. The request log records the path only, never the query. Linux 2026-10-20.
+- [x] Session capability token for every spawned session (generalizing =AH_SDK_TOKEN=), listing the session's granted sources. — HS256, the SDK issuer's key, scope =session=, claims =sid=, =sources=, =exp=; refused once the session record is missing or terminal. The REST executor injects =AH_SESSION_TOKEN= and =AH_DAEMON_SESSION_URL= into every local launch and relaunch (=TaskExecutor::with_session_capabilities=). =sources= is empty until SDS7 adds the =data-sources= grant. Linux 2026-10-20.
+- [x] Electron GUI token over IPC. WebUI one-time login URL from =ah webui --open=, exchanged for an =HttpOnly=, =SameSite=Strict= cookie. — UI credentials are minted only by the control socket's new =MintUiCredential= request, for a peer that attests unsandboxed (and, on macOS, signed like the daemon); the daemon keeps SHA-256 digests in memory. =ah webui --open= opens =/api/v1/auth/ui-login?code=…= through an owner-only redirect file (never on a command line); =--login-url= prints it; the hidden =--gui-token= feeds =electron-app/src/main/daemon-ui-token.ts=, which adds =Authorization: AhUiToken …= to the window's data-endpoint requests in the main process. Linux 2026-10-20.
+- [x] macOS: the daemon's Unix socket checks the peer's code signature (audit token → designated requirement, same team as the daemon) for CLI and TUI clients. — =crates/ah-ipc/src/codesign.rs= (=LOCAL_PEERTOKEN=, =SecCodeCopyGuestWithAttributes=, requirement =anchor apple generic and certificate leaf[subject.OU] = "<team>"=; an unsigned developer daemon accepts only its own executable), applied by =authorize_ui_credential_peer= to credential minting. Type-checked for =aarch64-apple-darwin= on Linux (=-Zbuild-std=, 2026-10-20); macOS run passed: macOS CI 2026-10-21: run 39533777883 on =sds-ci-probe= (commit 28150e2614, directly on 1546d349bd), job "SDS5 ah-ipc + ah-sandbox-macos | aarch64-darwin" (119005544885), success.
+- [x] Sandboxes reach the daemon port only with a token: Linux per-port exception; macOS Seatbelt loopback-port carve-out. — The daemon serves a token-only session listener (=BoundServer::with_session_listener=, =session_listener_gate=). Linux: the slirp per-port exception names only that port, and =AH_DAEMON_SESSION_URL= is rewritten to the slirp host (=sandbox_daemon_session_access=, 2026-10-20). macOS: network-enabled approach-2 profiles deny the daemon's main REST port after =(allow network*)= (=SbplBuilder::deny_loopback_tcp_ports=); passed on macOS CI 2026-10-21: run 39533777883 on =sds-ci-probe= (commit 28150e2614, directly on 1546d349bd), job "SDS5 ah-ipc + ah-sandbox-macos | aarch64-darwin" (119005544885), success. Approach 1 (=AH_MACOS_SANDBOX_APPROACH=1=) does not carry the rule yet (recorded in the spec).
 
 *** Verification
 
 - test_name: e2e_unauthenticated_loopback_transcript_request_is_refused
+  file: crates/ah-rest-server/tests/data_endpoint_auth.rs
   description: A plain HTTP client on loopback gets 401 for a transcript. The same request with a GUI token returns it.
-  status: pending
+  status: passing on Linux 2026-10-20 (just test-rust-package-focused ah-rest-server; also every history route, ApiKey/Bearer without REST auth, and an unminted token get 401 without the sentinel)
+  falsifying_mutation: Making the middleware treat no path as a data endpoint. (Applied 2026-10-20: all four data_endpoint_auth tests failed; reverted.)
+- test_name: webui_login_code_is_exchanged_once_for_an_httponly_samesite_strict_cookie
+  file: crates/ah-rest-server/tests/data_endpoint_auth.rs
+  description: A login code is not itself a credential; redeeming it sets an HttpOnly, SameSite=Strict, Path=/ cookie that reads the transcript (also with Sec-Fetch-Site same-origin or none) but not with Sec-Fetch-Site same-site or cross-site, and not on POST; the code then fails, and a forged cookie gets nothing.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Keeping a login code after its first use (=secrets.get= instead of =secrets.remove=) failed this test and =data_auth::tests::a_login_code_is_single_use_and_is_not_a_session=; ignoring =Sec-Fetch-Site= failed this test. (Applied 2026-10-20; reverted.)
+- test_name: session_capability_tokens_read_data_only_when_granted_and_live
+  file: crates/ah-rest-server/tests/data_endpoint_auth.rs
+  description: A session token reads a transcript only when it lists both history sources and its session is live; a token with no or one source gets 403, a foreign-key token or an unknown session 401, an SDK token 403, and a session token on a non-data route 403.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Dropping the granted-sources check, and separately dropping the ended-session check; the test failed each time. (Applied 2026-10-20; reverted.)
+- test_name: the_session_listener_admits_only_capability_and_sdk_tokens
+  file: crates/ah-rest-server/tests/data_endpoint_auth.rs
+  description: The session listener refuses requests without a token (including routes the main port serves unauthenticated), a GUI token, a session token off data endpoints, a bare AhSdkToken or AhSessionToken scheme, a non-JWT SDK token and foreign-key tokens; it admits a granted session token on a data endpoint and passes a valid SDK token on to the SDK middleware.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Letting every request through the gate failed it; restoring the scheme-only gate (no signature check, a bare scheme classified as that scheme), which admitted a bare =AhSdkToken= to the tenant-zero routes, failed it. (Applied 2026-10-20; reverted.)
+- test_name: webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none
+  file: crates/ah-cli/tests/daemon_rest.rs
+  description: Against a real daemon: plain request 401; ah webui --login-url link exchanged once for the cookie; ah webui --gui-token token passes; a peer in a nested user and PID namespace gets no UI credential from the control socket.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Skipping =authorize_ui_credential_peer= in =mint_ui_credential= failed this test and =ui_credential_tests::an_unattested_peer_gets_nothing= (ah-server). (Applied 2026-10-20; reverted.)
+- test_name: sandboxed_sessions_reach_only_the_session_listener_with_their_token
+  file: crates/ah-cli/src/agent/start_tests.rs
+  description: A sandboxed session keeps its capability token; the session listener becomes a per-port exception at the slirp host address only with a slirp uplink, and a non-loopback or non-HTTP listener URL is never opened.
+  status: passing on Linux 2026-10-20
+  falsifying_mutation: Passing the session listener without a slirp uplink failed it. (Applied 2026-10-20; reverted.)
+- test_name: history_sidebar_asks_to_sign_in_when_the_daemon_refuses
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
+  description: When the history endpoints answer 401 data-auth-required, the sidebar shows a sign-in notice naming ah webui --open instead of an empty list (the signed-in control shows no notice); the classifier is unit-tested in webui/app/src/lib/chat-history-access.test.ts.
+  status: passing on Linux 2026-10-21 (just webui-test tests/history-sidebar-filters.spec.ts, 8/8)
+  falsifying_mutation: Never setting the sign-in flag failed it. (Applied 2026-10-21; reverted.)
+- test_name: only_a_peer_signed_like_this_process_is_the_same_signer
+  file: crates/ah-ipc/src/peer.rs
+  description: macOS: an unsigned test build accepts only its own executable as a peer, not /usr/bin/nc; the daemon port deny follows (allow network*); under sandbox-exec the denied loopback port is unreachable and another is reachable.
+  status: passing on macOS CI 2026-10-21 (run 39533777883, job 119005544885 on aarch64-darwin: the first test 1 passed and the two Seatbelt tests 2 passed, each run with --no-tests=fail; the full ah-ipc suite 8/8 and ah-sandbox-macos suite 6/6 in the same job)
+- test_name: loopback_port_denies_follow_the_network_allow
+  file: crates/ah-sandbox-macos/src/lib.rs
+  description: One of the group described at =only_a_peer_signed_like_this_process_is_the_same_signer= above.
+  status: passing on macOS CI 2026-10-21 (run 39533777883, job 119005544885 on aarch64-darwin: the first test 1 passed and the two Seatbelt tests 2 passed, each run with --no-tests=fail; the full ah-ipc suite 8/8 and ah-sandbox-macos suite 6/6 in the same job)
+- test_name: the_denied_loopback_port_is_unreachable_and_another_is_not
+  file: crates/ah-sandbox-macos/src/lib.rs
+  description: One of the group described at =only_a_peer_signed_like_this_process_is_the_same_signer= above.
+  status: passing on macOS CI 2026-10-21 (run 39533777883, job 119005544885 on aarch64-darwin: the first test 1 passed and the two Seatbelt tests 2 passed, each run with --no-tests=fail; the full ah-ipc suite 8/8 and ah-sandbox-macos suite 6/6 in the same job)
+- Unit tests, Linux 2026-10-20: =data_auth::tests= (6), =the_launch_environment_carries_the_sessions_own_capability_token= (executor), =mint_ui_credential_round_trips_and_debug_redacts_the_secret= (ah-core), =ui_credential_tests= (ah-server, 2), =a_unix_peer_has_no_code_signature_attestation_off_macos= and =the_requirement_names_exactly_a_well_formed_team= (ah-ipc), =each_denied_loopback_port_gets_exactly_one_rule= (ah-sandbox-macos), =webui::tests= (2), =webui/app/src/lib/chat-history-access.test.ts= (3), and the Electron unit test =src/main/__tests__/daemon-ui-token.test.ts= (6, with the 42 existing =ah-webui-subprocess= tests; dropping the web-contents check failed the new one).
+
+*** Implementation Details
+
+- Design decisions are in specs/Sensitive-Data-Sources.md § "Daemon authentication as implemented (SDS5)"; =ah webui= flags in specs/CLI/webui.md.
+- Not covered by SDS5: a same-user process can run =ah webui --login-url= itself (SDS6 budgets, step-up and audit bound it). Windows cannot attest a named-pipe peer, so the control socket mints there without attestation (issue =2026-10-13-windows-cannot-attest-a-recorder-control-peer=). Browsers do not isolate cookies by port, so a server on another loopback port that the user's browser visits receives =ah_ui_session= (recorded in the spec; the daemon refuses the cookie on =same-site= and =cross-site= fetches).
+- Review fixes (2026-10-20): the session listener's gate admitted a bare =Authorization: AhSdkToken= (no token), which no SDK or tenant layer recognises, so it reached the main port's tenant-zero routes; it now verifies every token's signature, expiry and scope itself, and a scheme without a credential is malformed. The WebUI cookie is refused when =Sec-Fetch-Site= is =same-site= or =cross-site=. The Electron GUI token is added only to requests from the GUI window's web contents (the automation windows can share its session). A WebUI that has not signed in shows a sign-in notice naming =ah webui --open= instead of an empty history list.
+- Linux verification, 2026-10-21: =just lint-rust= clean; prek over every changed file clean; package suites (=just test-rust-package=): ah-ipc 12/12, ah-core 805/807, ah-server 97/97, ah-sandbox 72/72, ah-sandbox-macos 2/2 (Linux part; ah-macos-launcher has no Linux tests), ah-rest-server 2595/2601, ah-cli 4355/4417. Every failure but one also fails on the base commit f80e5ebaae with the change stashed (2 ah-core grok catalog tests; 6 ah-rest-server: 4 unrouted-VM diff/files routing, the redaction-honesty diff test, the live devcontainer launch; 61 ah-cli: the AgentHarborFS interpose, ZFS and external-git-dir sandbox tests, anti-halting live records, remote agent matrix, sub-session notifications without Claude credentials, and others). The remaining one, =test_cli_renews_oss_session_with_refresh_token=, passed 2 of 3 reruns on the same tree (flaky; it does not reach a data endpoint). Electron type check: the 2 errors (=chat-history-gemini.test.ts=, untouched) are identical on origin/agents b0c9ce2333; WebUI type check clean.
+- Completed 2026-10-21: macOS CI 2026-10-21: run 39533777883 on =sds-ci-probe= (commit 28150e2614, directly on 1546d349bd), job "SDS5 ah-ipc + ah-sandbox-macos | aarch64-darwin" (119005544885), success. The focused runs (=only_a_peer_signed_like_this_process_is_the_same_signer=, 1 passed; =loopback_port_denies_follow_the_network_allow= and =the_denied_loopback_port_is_unreachable_and_another_is_not=, 2 passed) used =--no-tests=fail=; the full ah-ipc (8/8) and ah-sandbox-macos (6/6) package suites ran in the same job. Approach 1 (=AH_MACOS_SANDBOX_APPROACH=1=) still lacks the daemon-port deny, as the spec records.
+
+*** Key Source Files
+
+- crates/ah-rest-server/src/data_auth.rs - data-endpoint middleware, UI credentials, session listener gate, login exchange, launch environment
+- crates/ah-rest-server/src/sdk_auth.rs - session capability token mint and validation
+- crates/ah-server/src/rpc/server.rs - =MintUiCredential= and =authorize_ui_credential_peer=
+- crates/ah-ipc/src/codesign.rs - macOS audit-token code-signature check
+- crates/ah-cli/src/webui.rs - =--open=, =--login-url=, =--gui-token=
+- crates/ah-cli/src/agent/start.rs - Linux per-port exception for the session listener
+- crates/ah-sandbox-macos/src/lib.rs, crates/ah-cli/src/sandbox.rs - macOS Seatbelt carve-out
+- electron-app/src/main/daemon-ui-token.ts - Electron GUI token
 
 ** SDS6: Step-up, read budgets, masking and audit
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS5
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] Step-up grants: macOS LocalAuthentication, Windows Hello, passkey (vault PRF backend), history passphrase. Configured by =step-up-methods=; default lifetime 15 minutes.
-- [ ] Per-principal content budgets (transcripts, snippets, bytes per window). Over budget returns =step-up-required=, which the UIs turn into a prompt.
-- [ ] Server-side masking of secrets in all content responses, lifted for a principal with a live step-up grant. Masked by default in every UI.
-- [ ] Every content read recorded in the hash-chained policy decision log. =ah audit data-sources= and a WebUI view. Notification on bursts.
-- [ ] =human-access = "step-up"= requires a live grant for every read (SDS-AREQ8).
+- [-] Step-up grants: macOS LocalAuthentication, Windows Hello, passkey (vault PRF backend), history passphrase. Configured by =step-up-methods=; default lifetime 15 minutes. — =crates/ah-rest-server/src/data_access/step_up.rs= and =handlers.rs=: a grant is bound to one UI credential (the digest of its GUI token or WebUI session), lives in daemon memory for =[step-up] lifetime= (default 15m, 1m–12h; =[step-up] methods= selects the methods, the plan's =step-up-methods=). =history-passphrase=: an Argon2id verifier in =step-up-factors.json= beside =daemon.sqlite= (owner-only, added to the sandbox-hidden set); until SDS4 it guards step-up only and does not wrap the history key. =passkey=: WebAuthn ES256 verified with =ah_auth::webauthn= plus RP ID hash, origin, ceremony type, user-presence flag and counter checks, single-use challenges bound to the credential; RP ID =localhost= only (WebAuthn refuses an IP address). Deviation from this entry's "vault PRF backend" (recorded in the spec, § "as implemented (SDS6)", =passkey=): the local product has no vault PRF ceremony to reuse (the PRF derivation lives in =ah-vault= with the evaluator outside it, used by the hosted vault), and a step-up needs proof of presence, not a PRF output, so the passkey method is a plain WebAuthn assertion verified by the same =ah_auth::webauthn= code as the hosted passkey login. Registration is a REST route only; no UI registers a step-up passkey yet (Outstanding Tasks). =os-user-presence=: =crates/ah-user-presence= (=LAContext evaluatePolicy= with =LAPolicyDeviceOwnerAuthentication= on macOS, =UserConsentVerifier= on Windows, unavailable on Linux); type-checked for =aarch64-apple-darwin= and =x86_64-pc-windows-msvc= on Linux (=-Zbuild-std=, 2026-10-21), not yet run on those platforms. Five failures in ten minutes lock step-up out for everyone; an attempt counts from the moment it starts, so parallel guesses get no more tries. Enrolling or changing a factor needs a live grant whenever a method is usable; only the first factor on a host without OS presence is trust-on-first-use (audited, notified, and checked again atomically when written). A grant becomes live, and a factor change is written, only after its audit record. Linux 2026-10-21.
+- [x] Per-principal content budgets (transcripts, snippets, bytes per window). Over budget returns =step-up-required=, which the UIs turn into a prompt. — =data_access/budget.rs=: sliding hour, one ledger shared by all human UI credentials, one per agent session; check and charge in one locked step after the response is built, so a response that does not fit is never sent. =[data-sources.<source>] read-budget = { sessions-per-hour, snippets-per-hour, bytes-per-hour }= (defaults 30 / 1000 / 4 MiB); a live grant multiplies a human budget by ten. A human without a grant gets =403 step-up-required= with =errors.stepUpMethods=; an agent (which never steps up) =429 read-budget-exhausted= with =errors.retryAfterSeconds=. The WebUI shows a step-up prompt (=webui/app/src/components/data-access/StepUpPrompt.tsx=) and reads again after a granted step-up. Linux 2026-10-21.
+- [x] Server-side masking of secrets in all content responses, lifted for a principal with a live step-up grant. Masked by default in every UI. — =data_access/masking.rs= over =ah_credentials::secret_patterns= (the shielding backstop's detectors, moved out of =llm-api-proxy= so both share them, plus =password = …= assignment values; hyphenated or slashed phrases are not masked). Titles, snippets, source URLs, turns, citations, tags and metadata are masked for every principal unless =masking = false= or the human's credential holds a live grant; agents are always masked. The CLI's direct store reads (=ah chat-history list/search/show=) mask what they print. The grant-wide lift follows this entry; SDS27 (display is disclosure) replaces it with per-item unmasking in =ContentRead::masks=. Linux 2026-10-21.
+- [x] Every content read recorded in the hash-chained policy decision log. =ah audit data-sources= and a WebUI view. Notification on bursts. — Verbs =data-source.read= (admitted and refused), =data-source.step-up=, =data-source.step-up-factor=; the log gained an optional =detail= JSON column (migration =20261021000300_policy_decision_detail=, SQLite and PostgreSQL) that the event hash covers when present, while a row without one hashes as before. A read that cannot be audited is not served. =ah audit data-sources= (=crates/ah-cli/src/data_access_cmd.rs=, =--limit=, =--since=, =--verify=, =--json=) and the WebUI page =/audit/data-sources= read =GET /api/v1/audit/data-sources=. Bursts (80% of a base budget, once an hour), exhausted budgets, step-up lockouts and first factors notify the deployment owner through the notification router. Linux 2026-10-21.
+- [x] =human-access = "step-up"= requires a live grant for every read (SDS-AREQ8). — Enforced before the store is opened (=DataAccess::begin_read=); =locked= is enforced as a step-up only the history passphrase satisfies until SDS4. =ah chat-history list/search/show/export= read the store directly and refuse to run under either. Linux 2026-10-21.
 
 *** Verification
 
 - test_name: e2e_read_budget_exhaustion_requires_step_up_then_unmasks
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
   description: With a budget of two transcripts, the third returns step-up-required. After a step-up it succeeds with secrets unmasked, and all three reads appear in the audit log.
-  status: pending
+  status: passing on Linux 2026-10-21 (also: the first two are masked, a wrong passphrase grants nothing, both refusals and both step-up attempts are audited, the chain verifies, and the audit holds no content or passphrase)
+  falsifying_mutation: Disabling the budget check (=try_charge= and =exhausted= never refuse), returning unmasked content for humans, and skipping the allow record each failed this test. (Applied 2026-10-21; reverted.)
+- test_name: human_access_step_up_requires_a_live_grant_for_every_read
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: Under human-access = "step-up" every list and transcript read needs a grant; the grant does not carry to another UI credential; a factor change needs a step-up once a factor exists; ending the grant ends the access.
+  status: passing on Linux 2026-10-21
+  falsifying_mutation: Skipping the human-access check in =begin_read= failed it. (Applied 2026-10-21; reverted.) In review (2026-10-21): looking a grant up without its credential failed it and a_grant_is_bound_to_one_credential_and_expires; honouring an expired grant failed the latter. (Reverted.)
+- test_name: agent_sessions_read_masked_within_their_budget_and_never_step_up
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: A session token reads masked content, gets 429 read-budget-exhausted with retryAfterSeconds over its own budget (with an alert), leaves the human budget untouched, and cannot reach the step-up or audit routes.
+  status: passing on Linux 2026-10-21
+  falsifying_mutation: In review (2026-10-21): returning unmasked content to agents failed it; dropping the human-UI-route guard in the data-auth layer failed it. (Reverted.)
+- test_name: list_results_are_budgeted_masked_and_audited
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: Each list result is a snippet against the budget, snippets are masked, a transcript still reads when snippets are spent, and the list's ids are audited.
+  status: passing on Linux 2026-10-21
+- test_name: step_up_routes_accept_only_ui_credentials_and_lock_out_guessing
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: Step-up and audit routes refuse a caller without a UI credential; a cookie PUT needs Sec-Fetch-Site same-origin; five wrong passphrases from fresh credentials lock step-up out (429, alert, five audited denials).
+  status: passing on Linux 2026-10-21
+  falsifying_mutation: Accepting a cookie on a state-changing request without Sec-Fetch-Site same-origin failed it. (Applied 2026-10-21; reverted.) In review (2026-10-21): disabling the lockout check failed it and the parallel-attempts test; letting human-UI routes through without the UI-credential check failed it and agent_sessions_read_masked_within_their_budget_and_never_step_up (reverted).
+- test_name: a_registered_passkey_steps_up_and_lifts_masking
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: Over HTTP with Host localhost, a passkey is registered and steps up with a real P-256 signature (ah_auth's virtual authenticator); an IP-address host cannot start a ceremony and a replayed assertion is refused.
+  status: passing on Linux 2026-10-21
+  allowed_mocks: The virtual authenticator stands in for a platform authenticator, which a test host does not have; the verification path is the one a browser's assertion takes.
+- test_name: os_user_presence_steps_up_and_guards_the_first_factor
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: Where the OS can confirm presence, a first passphrase needs a step-up; a declined prompt grants nothing and a confirmed one grants a step-up.
+  status: passing on Linux 2026-10-21
+  allowed_mocks: ScriptedPresence answers in place of the OS prompt, which needs a human.
+- test_name: a_read_burst_near_the_budget_raises_an_alert
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: The read that crosses 80% of the budget raises one ReadBurst alert; reads below it raise none.
+  status: passing on Linux 2026-10-21
+- test_name: cli_passphrase_and_audit_commands_drive_the_daemons_step_up
+  file: crates/ah-cli/tests/daemon_rest.rs
+  description: Against a real daemon, ah chat-history passphrase set sets the first passphrase, replacing it with a wrong current passphrase fails and with the right one steps up first, and ah audit data-sources --json --verify lists the four records in a verified chain; the factor file is 0600 beside the database and holds no passphrase.
+  status: passing on Linux 2026-10-21
+- test_name: history_step_up_prompt_confirms_and_reads_again
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
+  description: A 403 step-up-required from the history list opens the prompt; the passphrase is posted to /api/v1/auth/step-up and the list reads again. Also history_step_up_prompt_reports_a_wrong_passphrase and data_source_audit_page_lists_reads_and_the_chain.
+  status: passing on Linux 2026-10-21 (just webui-test tests/history-sidebar-filters.spec.ts, 11/11)
+- test_name: adds the token to data-endpoint requests and nowhere else
+  file: electron-app/src/main/__tests__/daemon-ui-token.test.ts
+  description: The Electron GUI's token is attached to the data endpoints and, since SDS6, the step-up and audit routes, and to nothing else (with targets only the daemon data endpoints in the same file).
+  status: passing on Linux 2026-10-21 (6/6)
+- test_name: a_fresh_ui_credential_does_not_reset_the_human_budget
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: After one credential spends a budget of one transcript, three freshly minted GUI tokens are each refused with step-up-required and served nothing; an agent session still reads within its own budget.
+  status: passing on Linux 2026-10-21 (review)
+  falsifying_mutation: Keying the human ledger by the UI credential instead of one shared key. (Applied 2026-10-21 in review; the test failed; reverted.)
+- test_name: a_response_larger_than_the_remaining_budget_is_not_served
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: With a 64-byte budget the transcript is built, then refused by the charge (403 step-up-required naming bytes-per-hour) with no content in the body; the refusal is audited and charges nothing.
+  status: passing on Linux 2026-10-21 (review)
+  falsifying_mutation: Disabling the budget check (=try_charge= and =exhausted= never refuse). (Applied 2026-10-21 in review; this test, e2e_read_budget_exhaustion_requires_step_up_then_unmasks and a_fresh_ui_credential_does_not_reset_the_human_budget failed; reverted.)
+- test_name: a_read_or_step_up_that_cannot_be_audited_is_refused
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: With a trigger that aborts every insert into the policy decision log, a transcript and a list read answer 503 with no content, a correct step-up answers 503 and leaves no live grant, and a passphrase change is refused and not applied; after the trigger is dropped the old passphrase still steps up and only the one served read is recorded.
+  status: passing on Linux 2026-10-21 (review)
+  allowed_mocks: None. The trigger is fault injection in the real database; the append path, store and handlers are the production ones.
+  falsifying_mutation: Ignoring the read's audit error in =ContentRead::commit=, and separately making the grant live before its audit record. (Applied 2026-10-21 in review; the test failed each time; reverted.)
+- test_name: parallel_step_up_guesses_get_no_more_tries_than_the_lockout_allows
+  file: crates/ah-rest-server/tests/data_access_step_up.rs
+  description: Sixteen overlapping OS-presence attempts from fresh credentials (the stand-in waits 500 ms, then declines): exactly five are checked and refused, eleven get 429 step-up-locked-out, step-up stays locked, and only the five are audited as failures.
+  status: passing on Linux 2026-10-21 (review)
+  allowed_mocks: SlowDecliningPresence answers in place of the OS prompt (which needs a human); its delay is what makes the attempts overlap deterministically. A first version that guessed passphrases did not discriminate, because each Argon2id check finished before the next request arrived.
+  falsifying_mutation: Counting only finished failures (the check-then-record limiter this replaced). (Applied 2026-10-21 in review; this test and running_attempts_count_until_they_succeed_and_unsettled_ones_are_released failed; reverted.)
+- test_name: running_attempts_count_until_they_succeed_and_unsettled_ones_are_released
+  file: crates/ah-rest-server/src/data_access/step_up.rs
+  description: Five attempts in flight block a sixth; a success and an unsettled (malformed or failed-server) attempt free their slots; failures stay counted and the fifth alerts once.
+  status: passing on Linux 2026-10-21 (review)
+- test_name: a_first_factor_enrollment_lands_only_while_none_is_enrolled
+  file: crates/ah-rest-server/src/data_access/step_up.rs
+  description: A second trust-on-first-use passphrase or passkey write is refused with EnrolledMeanwhile and leaves the first passphrase in place; with a grant both writes land.
+  status: passing on Linux 2026-10-21 (review)
+  falsifying_mutation: Dropping the in-lock "nothing enrolled" check. (Applied 2026-10-21 in review; the test failed; reverted.)
+- test_name: an_assertion_without_the_user_present_flag_is_refused
+  file: crates/ah-rest-server/src/data_access/step_up.rs
+  description: A correctly signed ES256 assertion whose authenticator data sets UV but not UP is refused for user presence; the same signer with UP set verifies (so the refusal is the flag, not the signature).
+  status: passing on Linux 2026-10-21 (review)
+  falsifying_mutation: Removing the user-present flag check. (Applied 2026-10-21 in review; the test failed; reverted.)
+- test_name: an_expired_passkey_challenge_is_refused
+  file: crates/ah-rest-server/src/data_access/step_up.rs
+  description: An assertion for a challenge redeemed at its 120-second expiry is refused; one second earlier it verifies.
+  status: passing on Linux 2026-10-21 (review)
+  falsifying_mutation: Ignoring the challenge's expiry in =PasskeyChallenges::take=. (Applied 2026-10-21 in review; the test failed; reverted.)
+- test_name: masking_covers_the_source_url_of_items_and_transcripts
+  file: crates/ah-rest-server/src/handlers/chat_history.rs
+  description: A provider URL carrying an invented token in its query is masked in the list item and in the transcript, the rest of the URL kept.
+  status: passing on Linux 2026-10-21 (review)
+  falsifying_mutation: Not masking the list item's source URL. (Applied 2026-10-21 in review; the test failed; reverted.)
+- test_name: without_an_os_service_presence_is_unavailable_and_never_confirmed
+  file: crates/ah-user-presence/src/lib.rs
+  description: Off macOS and Windows the presence service is unavailable and never confirms.
+  status: passing on Linux 2026-10-21
+- test_name: cargo check -p ah-user-presence --tests --target aarch64-apple-darwin -Zbuild-std=std,panic_abort,test
+  description: Run with RUSTC_BOOTSTRAP=1 in the dev shell. The macOS LocalAuthentication binding type-checks (and the same for x86_64-pc-windows-msvc, Windows Hello). Running the prompts needs macOS and Windows hosts with a person at them.
+  status: passing on Linux 2026-10-21 (type check only)
+
+*** Implementation Details
+
+- Design decisions are in specs/Sensitive-Data-Sources.md § "Step-up, budgets, masking and audit as implemented (SDS6)".
+- Store independence (SDS3 has not landed): the enforcement wraps the history handlers' responses (=DataAccess::begin_read= / =ContentRead::commit= in =crates/ah-rest-server/src/data_access/mod.rs=), not the store, so it works on today's row-encrypted =EncryptedChatHistoryStore= and is unaffected when SDS3 replaces it. The history passphrase is an interim Argon2id verifier; SDS4 makes the same passphrase wrap the history key, and should then verify a step-up by unwrapping instead of by the verifier (=StepUpFactorStore::verify_passphrase=), and enforce =human-access = "locked"= as specified rather than as a passphrase-only step-up.
+- Configuration: =[data-sources.llm-chat-history]= / =[data-sources.session-history]= (=human-access=, =masking=, =read-budget=) and =[step-up]= (=methods=, =lifetime=) in =crates/ah-config-types/src/data_sources.rs=, registered in the config schema (=specs/config.schema.expected.json=). The resolver takes the configuration layers with their trust tiers: an untrusted (repository) layer may only narrow, and its relaxations are logged; an invalid configuration fails closed to =human-access = "step-up"=. SDS7 extends the same tables with the agent-facing keys and partitions, and should move the narrow-only rule onto =policy_floor=.
+- Spec conflict left for the operator: the Key Integration Tests line "After a step-up it succeeds, unmasked." (and this entry's deliverable 3) lift masking for the whole grant, while § "Step-up" and § "Display is disclosure" (SDS-AREQ12) make unmasking per item with its own budget. SDS6 implements this entry; =ContentRead::masks= is the single decision point SDS27 changes. The Key Integration Tests line is left as written until the operator decides; the spec records the conflict in § "as implemented (SDS6)" under "Open conflict, for the operator".
+- The detectors moved from =llm-api-proxy/src/pattern_backstop.rs= to =ah-credentials/src/secret_patterns.rs= unchanged, so the proxy's tokenization is unchanged; masking adds assignment values and drops hyphenated-phrase entropy hits (the SDS5 test sentinel was one such false positive).
+- The policy decision log gained a nullable =detail= column; rows without it hash exactly as before (a test recomputes the old formula), so existing chains verify.
+- The step-up and audit routes are human-UI-only (=data_auth::is_human_ui_route=); =DataPrincipal::HumanUi= now carries the UI credential's identity so grants bind to it.
+- Linux verification, 2026-10-21 (base 1546d349bd, disk and snapshot-daemon checks met): =just lint-rust= (in the dev shell) and clippy =--all-targets= on the touched crates clean; prek over every changed and new file clean; =ah lint --check-tests= on this file reports only the 7 errors already present in the SDS2 and SDS5 entries; WebUI type check clean; WebUI unit tests (=data-access.test.ts= 7, =chat-history-access.test.ts= 3); Electron =daemon-ui-token.test.ts= 6/6 (the GUI token now also reaches the step-up and audit routes). Package suites (=just test-rust-package=): ah-local-db 610/610, ah-config-types 256/256, config-core 89/89, ah-domain-types 265/265, ah-user-presence 2/2, ah-credentials 318/321, llm-api-proxy 861/863, ah-rest-server 2625/2626, ah-cli 4421/4479. Every one of the 64 failures also fails on the base commit with the change stashed (ah-credentials: 3 =config_precedence_integration=; llm-api-proxy: =test_openai_responses_api_format= and the M20 broker test that needs the isolation probe binary; ah-rest-server: the live devcontainer launch; ah-cli: 58, including the AgentHarborFS interpose, anti-halting live records, remote agent matrix and sub-session notification tests SDS5 also recorded).
+- Review verification, 2026-10-21 (after the review fixes; base 1546d349bd; disk and snapshot-daemon checks met before every run): =just lint-rust= clean; prek over every changed and new file clean (after =cargo fmt= and one spelling fix in the spec); =ah lint --check-tests= reports only the 7 pre-existing errors (identical on the base commit); WebUI type check clean, WebUI unit tests 10/10, =just webui-test tests/history-sidebar-filters.spec.ts= 11/11; Electron =daemon-ui-token.test.ts= 6/6, Electron type check fails only on the 2 errors in the untouched =chat-history-gemini.test.ts= (that file and its imports are identical to the base commit). Package suites: ah-user-presence 2/2, ah-domain-types 265/265, ah-config-types 256/256, config-core 89/89, ah-local-db 610/610, ah-credentials 318/321, llm-api-proxy 861/863, ah-rest-server 2634/2635, ah-cli 4420/4479. All 65 failing tests were rerun by exact name on 1546d349bd with the change stashed, and all 65 fail there too (3, 2, 1 and 59; none passed). Seventeen falsifying mutations of the critical gates were applied in review; every one failed at least one test (see the verification entries).
+- Not covered by SDS6 (recorded in the spec, § "What SDS6 does not stop"): =ah chat-history list/search/show/export= read the store directly, so they only refuse under step-up and mask; budgets and audit reach them when SDS8 moves them onto the daemon, and the refusal does not stop a same-user process, which can read the key itself until SDS3 and SDS21–SDS23. On every platform a same-user process can replace =step-up-factors.json= and enroll its own factor (SDS21, SDS22, SDS23 close it); one that mints a UI credential can keep step-up locked out (five audited failures and a notification per ten minutes; agent sessions and sandboxes cannot). Ledgers, grants and the lockout reset on a daemon restart.
+- Review fixes (2026-10-21): (1) the lockout checked before verifying and counted a failure only after Argon2id finished, so parallel guesses all passed the check; an attempt now counts from the moment it starts (=AttemptLimiter::begin=, =AttemptReservation=). (2) A step-up granted, and a factor change wrote, before its audit record, so a failed append left a live grant or a changed factor unrecorded; the record is now written first. (3) Two concurrent trust-on-first-use enrollments could both land (the second replacing the first); the store now rechecks "nothing enrolled" under its write lock (=Enrollment::FirstFactor=). (4) A burst alert at 80% suppressed the exhausted-budget alert for the rest of the hour; each now has its own once-per-hour suppression. (5) The daemon did not mask =source_url= (the CLI did). (6) Tests added for each, plus the user-present flag, challenge expiry, a fresh credential not resetting the human budget, a response larger than the remaining budget, and =step-up-factors.json= in the sandbox-hidden set on all three platforms. The spec now records the passkey deviation, the global lockout's denial-of-service cost, the Windows prompt wait, the Argon2id parameters, and the grant-wide unmasking as an open conflict with SDS-AREQ12 (the Key Integration Tests line is unchanged).
+
+*** Key Source Files
+
+- crates/ah-rest-server/src/data_access/mod.rs - =DataAccess=, =begin_read= / =ContentRead= (budget, masking decision, audit), alerts
+- crates/ah-rest-server/src/data_access/budget.rs - sliding-hour read ledgers
+- crates/ah-rest-server/src/data_access/step_up.rs - grants, lockout, factor store, passkey ceremonies
+- crates/ah-rest-server/src/data_access/handlers.rs - step-up and audit routes
+- crates/ah-rest-server/src/data_access/masking.rs - placeholders
+- crates/ah-rest-server/src/data_access/audit.rs - audit records
+- crates/ah-rest-server/src/handlers/chat_history.rs - the history handlers charge, mask and audit
+- crates/ah-rest-server/src/data_auth.rs - human-UI-only routes, credential identity
+- crates/ah-user-presence/src/lib.rs - LocalAuthentication and Windows Hello
+- crates/ah-credentials/src/secret_patterns.rs - shared secret detectors
+- crates/ah-config-types/src/data_sources.rs - configuration and narrow-only resolution
+- crates/ah-local-db/src/policy_decision_log.rs - =detail= column
+- crates/ah-cli/src/data_access_cmd.rs - =ah audit data-sources=, =ah chat-history passphrase=, the daemon's policy
+- webui/app/src/lib/data-access.ts, webui/app/src/components/data-access/StepUpPrompt.tsx - WebUI step-up and audit page
+- electron-app/src/main/daemon-ui-token.ts - the GUI token also reaches the step-up and audit routes
+
+*** Outstanding Tasks
+
+- [ ] Run the macOS and Windows CI (the =ah-user-presence= and =ah-rest-server= package suites build there for the first time), and confirm the Touch ID and Windows Hello prompts by hand once (the WebUI's "Confirm on this computer").
+- [x] SDS5 completed on 2026-10-21 (macOS CI run 39533777883), so the dependency rule no longer blocks SDS6.
+- [ ] A WebUI control to register a step-up passkey (=POST /api/v1/auth/step-up/passkey/challenge= with =purpose: register=, then =POST /api/v1/auth/step-up/passkey=). The routes are tested; without a UI the passkey method cannot be set up by a user, and it works only in a WebUI opened at =http://localhost:<port>= while =ah webui --open= opens =127.0.0.1=.
+- [ ] The =account-limits= data endpoint (Account Limits Dashboard, landed on =agents= alongside SDS6) is authenticated but not budgeted, masked or audited, and =[data-sources]= does not accept it; decide with that campaign whether it joins =DataAccess= (recorded in the spec, § "What SDS6 does not stop").
+- [ ] Windows: bound the Windows Hello wait like the macOS prompt's 120 seconds (cancel the =RequestVerificationAsync= operation), so an unanswered dialog does not hold the serialized prompt.
 
 ** SDS7: Data-source policy, grants and composition with repository LLM routing
 :PROPERTIES:
@@ -243,3 +701,416 @@ sources with the repository LLM routing model.
   description: A granted session runs SELECT through the brokered Postgres port and gets rows; an UPDATE is refused; the credential string is absent from the session's environment, files and captured traffic; an ungranted session cannot connect.
   status: pending
   falsifying_mutation: Passing the password through in the connection URL makes the absence assertion fail.
+
+** SDS11: Background history backfill in the daemon
+:PROPERTIES:
+:status: planned
+:depends_on: SDS3
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] When =[ask] backfill-history= is enabled, the daemon schedules incremental sweeps per (provider, profile) at the configured interval, with the configured batch size, using the same backfill engine as =ah chat-history backfill=. Off by default; disabling it stops scheduling at once.
+- [ ] Sweeps run one at a time per account, back off after throttling, and record their outcome per (provider, profile) in =ah chat-history status= and the WebUI status endpoint.
+- [ ] A sweep never runs while history is locked without spooling (SDS4), and never for a profile whose session is reported stale or not authenticated until it is refreshed.
+
+*** Verification
+
+- test_name: test_daemon_backfill_schedules_only_when_enabled
+  description: With the setting off, no sweep runs over several intervals; turning it on schedules a sweep per profile; turning it off cancels pending sweeps.
+  status: pending
+  falsifying_mutation: Ignoring the setting makes the disabled case run a sweep.
+- test_name: test_daemon_backfill_skips_not_authenticated_profiles
+  description: A profile whose last outcome was not-authenticated is not swept again until its credentials change.
+  status: pending
+
+** SDS12: Coding sessions in the unified history
+:PROPERTIES:
+:status: planned
+:depends_on: SDS3
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] Agent Harbor coding sessions (supervised tasks and their =.ahr= recordings) are written to the unified history store as =session_kind = coding=, with title, agent, workspace, timestamps and a searchable transcript extracted from the recording, at session end and by a one-time import of existing recordings.
+- [ ] The WebUI history list and search return coding sessions alongside chats, and opening one shows its task view.
+
+*** Verification
+
+- test_name: test_coding_session_indexed_at_session_end
+  description: A recorded test session appears in the history store with kind coding and is found by a word from its transcript.
+  status: pending
+- test_name: test_existing_recordings_imported_once
+  description: The import of a directory of recordings adds each session once and is idempotent.
+  status: pending
+
+** SDS13: Per-OS app-binding proof of concept for read keys
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: medium
+:END:
+
+Research milestone for [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]] KC-AREQ1.
+Its findings update that spec's per-OS table and Open Questions.
+
+*** Deliverables
+
+- [ ] macOS: a signed test helper and an unsigned one request the same app-bound Keychain item and a Secure Enclave key; record which succeed silently and which prompt.
+- [ ] Windows: the same experiment for DPAPI, Credential Manager, a VBS-enclave-held key (on hardware that supports it) and a separate-account broker service that checks the caller's Authenticode signature.
+- [ ] Linux: a separate-uid broker on a Unix socket that identifies its peer by =SO_PEERCRED= and pidfd and serves only a root-owned =/nix/store= executable, with Yama =ptrace_scope= checked; the same experiment against the Secret Service.
+- [ ] The spec's per-OS table and comparison table are updated with the measured results, and the Windows choice open question is answered.
+
+*** Verification
+
+- test_name: test_unsigned_same_user_process_cannot_read_app_bound_key
+  description: On each platform's chosen mechanism, a same-user process that is not an Agent Harbor binary fails to obtain the key or triggers a visible prompt; the Agent Harbor binary obtains it.
+  status: pending
+  negative_control: The same process reads a DPAPI- or Secret-Service-protected item silently, proving the test can observe a leak.
+- test_name: test_linux_broker_refuses_non_store_executable
+  description: The broker serves a request from the pinned /nix/store executable and refuses a copy of it at a user-writable path and a ptrace-attached instance.
+  status: pending
+
+** SDS14: Screen capture cost benchmark
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: small
+:requires: desktop.automation
+:END:
+
+*** Deliverables
+
+- [ ] A benchmark that runs a scripted hour of desktop activity in an agent desktop session on each platform and measures CPU, GPU, memory, battery (laptops) and bytes per hour for: accessibility snapshots on change, SSIM-gated keyframes plus diffs, and continuous video.
+- [ ] A decision on the GuiAssert integration (subprocess, Rust port, or native library), recorded in [[file:../specs/Screen-Activity-Archive.md][Screen-Activity-Archive.md]].
+- [ ] Default sampling parameters chosen from the measurements and written into the spec.
+
+*** Verification
+
+- test_name: just bench-screen-capture
+  description: Produces a per-platform report with the measured cost of each pipeline, run on a recorded fixture session so results are comparable.
+  status: pending
+
+** SDS15: Capture building blocks
+:PROPERTIES:
+:status: planned
+:depends_on: SDS14
+:complexity: large
+:requires: desktop.automation
+:END:
+
+*** Deliverables
+
+- [ ] Accessibility snapshot of the focused window (text, roles, bounds, app id, title, browser URL) on Linux, macOS and Windows, exposed as =ah desktop snapshot=.
+- [ ] SSIM change detection and pixel-only window detection available to Agent Harbor (per the SDS14 decision).
+- [ ] Exclusions applied before data leaves the building block: secure text fields, private/incognito windows, capture-protected surfaces, a deny list of apps and URL patterns, and pause.
+
+*** Verification
+
+- test_name: test_snapshot_uses_accessibility_text_before_ocr
+  description: An accessible fixture app yields its text from the accessibility tree with no OCR call; an inaccessible fixture yields OCR text.
+  status: pending
+- test_name: test_exclusions_remove_password_and_private_window
+  description: A capture with a password typed into a secure field, a private browser window and a deny-listed app contains none of them as text or pixels.
+  status: pending
+  negative_control: The same scene captured with exclusions disabled contains all three.
+
+** SDS16: Screen activity archive store
+:PROPERTIES:
+:status: planned
+:depends_on: SDS4 SDS15
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] The =screen-activity= data-source kind, with per-trust-mode archives (=personal=, =agent-session=, =org-monitored=), each with its own X25519 key pair.
+- [ ] The capture tool writes append-only sealed chunks (fresh data key per chunk, sealed to the archive public key) with a chained header; it holds no private key.
+- [ ] Ingest after unlock into a page-encrypted index (FTS5), reusing the SDS4 spool; retention by age and size.
+
+*** Verification
+
+- test_name: test_capture_process_cannot_decrypt_own_chunks
+  description: The capture process, holding only the public key, fails to decrypt a chunk it wrote; the daemon after unlock decrypts it.
+  status: pending
+  falsifying_mutation: Handing the private key to the capture process makes the test fail.
+- test_name: test_chunk_deletion_and_reordering_detected
+  description: Removing or swapping a chunk file is reported on ingest and nothing after the gap is silently accepted.
+  status: pending
+- test_name: test_retention_removes_chunks_and_index_rows
+  description: Entries past the age or size limit are gone from disk and from search after a sweep.
+  status: pending
+
+** SDS17: Search and agent delivery for screen activity
+:PROPERTIES:
+:status: planned
+:depends_on: SDS8 SDS16
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] =ah history search --source screen-activity= and the MCP tools return entries filtered by time, app, window, URL and session, with masking, budgets and audit.
+- [ ] Images are returned only when the grant allows them.
+- [ ] Optional semantic search through the semantic index, stored inside the encrypted index.
+
+*** Verification
+
+- test_name: test_screen_activity_requires_grant
+  description: A session without a screen-activity grant gets no result on any path; a granted session finds a fixture entry by a word from its text.
+  status: pending
+
+** SDS18: Agent desktop session archives
+:PROPERTIES:
+:status: planned
+:depends_on: SDS17
+:complexity: medium
+:requires: desktop.automation
+:END:
+
+*** Deliverables
+
+- [ ] An agent desktop session can be archived (opt-in per launch or profile) into an =agent-session= archive encrypted to the launching user, with each entry linked to the preceding agent action.
+- [ ] The task view shows the archive as a reviewable timeline.
+
+*** Verification
+
+- test_name: test_agent_session_archive_links_actions_to_changes
+  description: A scripted agent session produces entries whose preceding-action field matches the automation log.
+  status: pending
+
+** SDS19: Organization-monitored mode
+:PROPERTIES:
+:status: planned
+:depends_on: SDS16
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] Organization policy enables =org-monitored= capture; the archive is encrypted to an organization key the vendor never holds.
+- [ ] A persistent indicator on every display, and the policy visible to the monitored user; capture stops if the indicator is removed.
+- [ ] Personal archives on the same machine stay unreadable by the organization, and vice versa.
+
+*** Verification
+
+- test_name: test_org_monitoring_indicator_required
+  description: With monitoring on, the indicator is present on every display; killing the indicator process stops capture.
+  status: pending
+- test_name: test_org_and_personal_archives_are_mutually_unreadable
+  description: The organization key cannot open the personal archive and the user's key cannot open the organization archive.
+  status: pending
+
+** SDS20: Remote key holders
+:PROPERTIES:
+:status: planned
+:depends_on: SDS13 SDS16
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] Pairing of a client device-bound key with a remote holder (second laptop first; phone later), confirmed by a short code on both screens.
+- [ ] Split read keys (one share local and app-bound, one on the holder).
+- [ ] Hardware-token unwrap of an archive's private key (FIDO2 PRF), requiring a touch per search session.
+- [ ] Design and proof of concept of an AgentHarborOS confidential-VM holder: client-side attestation verification against a published measurement log; the client refuses an unlisted measurement.
+
+*** Verification
+
+- test_name: test_holder_refuses_unpaired_client
+  description: The holder serves a request signed by the paired client key and refuses one from an unpaired key and a replayed request.
+  status: pending
+- test_name: test_split_key_neither_share_alone_decrypts
+  description: Neither the local share nor the holder share alone opens the archive; both together do.
+  status: pending
+- test_name: test_client_rejects_unlisted_measurement
+  description: Against a mock attestation backend, the client releases its share for a listed measurement and refuses an unlisted one.
+  status: pending
+  allowed_mocks: The ReproOS mock attestation backend stands in for SEV-SNP/TDX hardware, which CI does not have.
+
+** SDS21: Tier 1 key-custody service on Linux
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5 SDS13
+:complexity: large
+:requires: os.linux
+:END:
+
+*** Deliverables
+
+- [ ] The key-custody service runs as its own system uid (installed by the elevated installer and the NixOS module), holds the read keys, never releases them, and answers only budgeted, masked queries.
+- [ ] Peer verification: =SO_PEERCRED= plus a pidfd, executable must be a root-owned =/nix/store= file of a known Agent Harbor build.
+- [ ] Step-up on Linux uses a hardware-token touch when one is enrolled; otherwise it counts as weaker evidence with smaller budget increments, as the spec states.
+- [ ] Electron fuses (=RunAsNode= off, inspector off, asar integrity on) in the Linux GUI build.
+- [ ] The protection level appears in =ah health=, and budgets tighten when only Tier 1 is active.
+
+*** Verification
+
+- test_name: test_custody_service_refuses_unverified_peer
+  description: A same-user client whose executable is outside /nix/store, or a copy of the AH binary at a user-writable path, is refused; the store binary is served.
+  status: pending
+  negative_control: The real AH binary from /nix/store gets results on the same socket.
+- test_name: test_custody_service_never_returns_key_material
+  description: No request type, including malformed and debug ones, returns key bytes; responses are masked and charged to the budget.
+  status: pending
+- test_name: test_electron_run_as_node_disabled
+  description: Launching the packaged GUI with ELECTRON_RUN_AS_NODE=1 or --inspect does not yield a Node REPL or inspector.
+  status: pending
+
+** SDS22: Tier 1 key custody on macOS
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5 SDS13
+:complexity: medium
+:requires: os.macos
+:END:
+
+*** Deliverables
+
+- [ ] Keys held by the signed daemon in app-bound Keychain items (Secure Enclave keys where the key type allows); the daemon never releases them.
+- [ ] Peer verification by audit token and code signature (team id and designated requirement) on every connection.
+- [ ] Step-up through =LocalAuthentication= (Touch ID or the login password) and hardware-token touch.
+- [ ] Release builds: hardened runtime, library validation, no =get-task-allow=; Electron fuses as on Linux.
+
+*** Verification
+
+- test_name: test_unsigned_peer_refused_by_daemon_on_macos
+  description: An ad-hoc-signed copy of the CLI is refused; the release-signed CLI is served.
+  status: pending
+- test_name: test_release_build_entitlements_hardened
+  description: codesign inspection of every shipped binary shows hardened runtime and library validation and no get-task-allow.
+  status: pending
+
+** SDS23: Tier 1 key-custody service on Windows
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5 SDS13
+:complexity: large
+:requires: os.windows
+:END:
+
+*** Deliverables
+
+- [ ] The key-custody service runs as a Windows service under its own account and never releases keys.
+- [ ] Peer verification: named-pipe client process id (=GetNamedPipeClientProcessId=), its image's Authenticode signature, and the MSIX package identity for packaged builds.
+- [ ] Step-up through Windows Hello on the secure desktop and hardware-token touch.
+- [ ] Client processes enable the signed-DLL-only mitigation policy; Electron fuses as on Linux.
+
+*** Verification
+
+- test_name: test_custody_service_refuses_unsigned_pipe_client
+  description: An unsigned or differently signed client on the service's named pipe is refused; the signed AH CLI is served.
+  status: pending
+- test_name: test_unsigned_dll_injection_blocked_in_client
+  description: Loading an unsigned DLL into a running AH client process fails under the mitigation policy.
+  status: pending
+
+** SDS24: Tier 2 on Linux: BPF LSM policy installed by the installer
+:PROPERTIES:
+:status: planned
+:depends_on: SDS21
+:complexity: large
+:requires: os.linux
+:END:
+
+*** Deliverables
+
+- [ ] A BPF LSM program, loaded by the elevated installer and the NixOS module (which also sets =lsm=bpf=), that denies ptrace and =/proc/<pid>/mem= access to AH processes except from root, lets only allowlisted =/nix/store= executables (by inode and content hash) open archive and history files and connect to the custody service socket, and refuses to exec an AH binary with =LD_PRELOAD= in its environment.
+- [ ] AppArmor (or SELinux) profiles as the fallback where BPF LSM is unavailable; IMA or fs-verity integrity for the allowlisted binaries where supported.
+- [ ] =ah health= reports Tier 2 active, degraded (fallback) or absent; budgets tighten when it is not active.
+
+*** Verification
+
+- test_name: test_bpf_lsm_denies_same_user_ptrace_of_ah_process
+  description: A same-user process cannot ptrace or read /proc/<pid>/mem of the AH daemon or GUI; root can.
+  status: pending
+  negative_control: With the policy unloaded, the same attach succeeds.
+- test_name: test_bpf_lsm_denies_non_allowlisted_open_of_archive
+  description: cat on an archive or history file as the user is denied; the allowlisted AH binary opens it.
+  status: pending
+- test_name: test_bpf_lsm_refuses_ld_preload_exec
+  description: exec of an AH binary with LD_PRELOAD set fails.
+  status: pending
+
+** SDS25: Tier 2 on macOS: Endpoint Security system extension
+:PROPERTIES:
+:status: planned
+:depends_on: SDS22
+:external_prereqs: apple-endpoint-security-entitlement
+:complexity: large
+:requires: os.macos
+:END:
+
+*** Deliverables
+
+- [ ] Request the Endpoint Security client entitlement from Apple (external; the milestone cannot complete without it).
+- [ ] A system extension, installed by the installer and approved once by the user, that handles =AUTH_OPEN= for AH data files and =AUTH_GET_TASK= for AH processes, allowing only AH's signed binaries.
+- [ ] =ah health= and the GUI report the extension's state; budgets tighten when it is not active.
+
+*** Verification
+
+- test_name: test_es_extension_denies_foreign_open_of_history
+  description: A same-user non-AH process is denied opening history.sqlite while the extension runs; the signed daemon opens it.
+  status: pending
+- test_name: test_es_extension_denies_get_task_for_ah_processes
+  description: task_for_pid on the AH daemon from a same-user process is denied.
+  status: pending
+
+** SDS26: Tier 2 on Windows: minifilter and handle-rights callbacks
+:PROPERTIES:
+:status: planned
+:depends_on: SDS23
+:external_prereqs: windows-ev-certificate windows-driver-attestation-signing
+:complexity: large
+:requires: os.windows
+:END:
+
+*** Deliverables
+
+- [ ] Obtain an EV code-signing certificate and Microsoft attestation signing for the driver (external; the milestone cannot complete without them).
+- [ ] A file-system minifilter guarding AH data files, and =ObRegisterCallbacks= that strip VM-write and other dangerous rights from handles to AH processes, installed by the installer.
+- [ ] A kill switch that disables the driver's enforcement without a reboot, and a crash-safe default (no enforcement on load failure, reported in =ah health=); budgets tighten when it is not active.
+
+*** Verification
+
+- test_name: test_minifilter_denies_foreign_open_of_history
+  description: A same-user non-AH process is denied opening the history database; the signed service opens it.
+  status: pending
+- test_name: test_handle_callbacks_strip_vm_write
+  description: OpenProcess with PROCESS_VM_WRITE on an AH process returns a handle without that right; WriteProcessMemory fails.
+  status: pending
+- test_name: test_kill_switch_disables_enforcement
+  description: Toggling the kill switch makes the previous two tests' operations succeed, and toggling back restores denial.
+  status: pending
+
+** SDS27: Display is disclosure
+:PROPERTIES:
+:status: planned
+:depends_on: SDS6
+:complexity: medium
+:END:
+
+Implements SDS-AREQ12 ([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] § Display is disclosure).
+
+*** Deliverables
+
+- [ ] Content displayed in the GUI, WebUI and TUI (lists with snippets, previews, conversations) is charged to the principal's read budget like the equivalent fetch.
+- [ ] Per-item unmasking: step-up reveals one value, re-masks it after a timeout and when the view changes; unmask grants have their own budget; reveals and clipboard copies are audited; the clipboard is cleared after a timeout where the OS allows it.
+- [ ] Secret-revealing windows set =WDA_EXCLUDEFROMCAPTURE= on Windows and =setContentProtection(true)= on macOS.
+- [ ] =ah health= reports the platform's screen-capture gate (TCC, Wayland portal, none).
+- [ ] The screen activity archive excludes AH windows by default (SAA-AREQ9).
+
+*** Verification
+
+- test_name: test_ui_paging_exhausts_budget_like_api
+  description: A scripted browser paging through history in the WebUI hits step-up-required after the same content volume as the API loop.
+  status: pending
+  negative_control: Paging titles-only views (no content) does not consume the content budget.
+- test_name: test_unmask_is_per_item_and_budgeted
+  description: One step-up reveals one value, it re-masks after the timeout, the eleventh reveal in an hour is refused by default, and each reveal and clipboard copy is in the audit log.
+  status: pending
+- test_name: test_secret_window_excluded_from_capture_on_windows
+  description: A Desktop Duplication capture of a window showing a revealed secret yields a blank region.
+  status: pending

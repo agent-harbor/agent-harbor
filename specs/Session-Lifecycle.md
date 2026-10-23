@@ -118,7 +118,13 @@ Manager Agent, a channel adapter) sends a message into a session:
 
 - **If `Dormant`** -- append the message to the durable inbox and atomically transition to
   `Resuming`: restore the session (snapshot + session file), launch the agent with its resume
-  flag, and have the resumed process consume the queued messages in order.
+  flag, and have the resumed process consume the queued messages in order: every queued
+  message but the last is a turn of the regenerated session file, and the last is the prompt
+  the resumed process is launched with. A resumed agent never acts on a trailing user turn in
+  its session (`codex exec resume`, `claude -p --resume`, `gemini --resume` and
+  `opencode run --session` refuse to start without a prompt; the interactive TUIs open the
+  session and wait), so the pending turn must be the launch prompt, and it is not also written
+  to the file, where it would be taken twice.
 - **If `Resuming`** -- append durably to that same ordered inbox; the already-running
   projection worker consumes it. `Provisioning` uses the same durable queue and its registered
   structured consumer drains it when the launcher becomes ready.
@@ -154,8 +160,12 @@ that participant. See [Multi-Participant Sessions](Multi-Participant-Sessions.md
 
 Resuming a dormant session reuses existing machinery: `SessionForker` restores the filesystem
 snapshot, regenerates the agent's native session file from the canonical AHR history, injects
-any queued inbox messages, and produces the per-agent launch (`claude --resume`,
-`codex --session`, …). The resumed process is a new `RunningAgent` adopted by the same
+the queued inbox messages but the last, and produces the per-agent launch (`claude --resume <id>`,
+`codex resume <uuid>`, …) with the last queued message as its prompt. The relaunch runs in the
+session's own output mode: a session first launched `--non-interactive` takes the pending turn
+and exits, as its first launch did; a relaunch with no queued message (an explicit resume, a
+switch-os materialization) has nothing to run non-interactively and opens the session
+interactively, waiting for input. The resumed process is a new `RunningAgent` adopted by the same
 `Session` (same session id, continuous history). Whether a turn is served by the original
 process or a freshly resumed one is invisible above the `Session` boundary.
 

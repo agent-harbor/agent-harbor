@@ -202,9 +202,7 @@ impl E2ETestHarness {
         let (event_tx, event_rx) = broadcast::channel(1024);
 
         // Start the command trace bridge
-        let config = CommandTraceBridgeConfig {
-            socket_path: socket_path.clone(),
-        };
+        let config = CommandTraceBridgeConfig::new(socket_path.clone());
         let bridge = CommandTraceBridge::start(config, event_tx)
             .await
             .context("Failed to start command trace bridge")?;

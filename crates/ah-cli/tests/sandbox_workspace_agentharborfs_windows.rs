@@ -67,6 +67,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[path = "common/bounded_command.rs"]
 mod bounded_command;
 
+/// Every bash probe is handed to MSYS2 bash as a file: a `bash -c` script
+/// longer than the MSYS2 runtime's command-line glob buffer arrives cut short.
+#[path = "common/bash_script.rs"]
+mod bash_script;
+use bash_script::BashScript;
+
 /// Path to the `ah.exe` integration tests should drive. Cargo populates
 /// `CARGO_BIN_EXE_ah` automatically for integration tests in the
 /// ah-cli crate (the test sees the same binary nextest just built),
@@ -377,8 +383,9 @@ fn assert_network_posture_matches_probe(bash_cmd: &str, network: SandboxNetwork)
     }
 }
 
-/// Run `ah sandbox --fs-snapshots <provider> -- bash -c '<cmd>'` and
-/// return (exit_code, stdout, stderr). Inherits `AGENTHARBORFS_CONTROL_PATH`.
+/// Run `ah sandbox --fs-snapshots <provider> -- bash <file holding cmd>`
+/// ([`BashScript`]) and return (exit_code, stdout, stderr). Inherits
+/// `AGENTHARBORFS_CONTROL_PATH`.
 ///
 /// `extra_env` is applied on top; every caller goes through this so the
 /// argv/`current_dir` shape stays in one place.
@@ -393,10 +400,12 @@ fn run_sandbox_with_env(
 ) -> (i32, String, String) {
     assert_network_posture_matches_probe(bash_cmd, network);
     let bash = resolve_test_bash();
+    let script_file = BashScript::new(bash_cmd);
     let mut cmd = Command::new(ah);
     cmd.args(["sandbox", "--fs-snapshots", provider]);
     cmd.args(network.cli_args());
-    cmd.args(["--", &bash, "-c", bash_cmd])
+    cmd.arg("--")
+        .args(script_file.argv(&bash))
         .env("AGENTHARBORFS_CONTROL_PATH", control_path)
         .current_dir(cwd);
     for (k, v) in extra_env {
@@ -682,6 +691,57 @@ fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
         ["--allow-network", "true"]
     );
     assert!(SandboxNetwork::Isolated.cli_args().is_empty());
+}
+
+/// **A probe script far longer than the MSYS2 runtime's command-line glob
+/// buffer runs to its end** ([`BashScript`]).
+///
+/// The MSYS2 runtime cuts an argument that holds a quote or a wildcard at
+/// 8186 characters when a native program starts bash, so a `bash -c`
+/// script that long never ran whole: the attributes probe of
+/// [`e2e_windows_sandbox_files_report_and_keep_their_attributes`] is 9617
+/// characters with the suite's temp root on `C:` and stopped parsing
+/// (agent-harbor-pm
+/// `issues/2026-10-09-the-attributes-e2e-script-does-not-parse-with-the-temp-root-on-c.md`).
+/// This runs the shape those probes have — many single-quoted Windows paths,
+/// three times the buffer — the way every probe in this file now runs, and
+/// requires every statement to have run. Passed as `bash -c <script>`, the
+/// same script fails to parse (`unexpected EOF while looking for matching`)
+/// and prints nothing.
+///
+/// Needs only MSYS2 bash; no sandbox.
+#[test]
+fn a_bash_probe_longer_than_the_msys2_glob_buffer_runs_to_its_end() {
+    const STATEMENTS: usize = 300;
+    // A statement as the probes write one: a quoted Windows path argument.
+    let mut script = String::from("n=0; ");
+    for i in 0..STATEMENTS {
+        script.push_str(&format!(
+            "set -- {}; n=$((n + 1)); ",
+            bash_single_quote(&format!(
+                r"C:\Users\someone\AppData\Local\Temp\ah-test-tmp\run-{i}\.tmpXXXX\at\file.txt"
+            ))
+        ));
+    }
+    script.push_str("echo \"SCRIPT_DONE $n\"");
+    assert!(
+        script.len() > 3 * 8192,
+        "the script must exceed the MSYS2 glob buffer (8192) to test anything: {} characters",
+        script.len()
+    );
+
+    let file = BashScript::new(&script);
+    let mut cmd = Command::new(resolve_test_bash());
+    cmd.arg(file.file_arg());
+    let output = bounded_command::output_bounded(cmd);
+    assert_eq!(
+        (output.status_code, output.stdout.trim()),
+        (Some(0), format!("SCRIPT_DONE {STATEMENTS}").as_str()),
+        "a {}-character script handed to bash as {} did not run to its end; stderr: {}",
+        script.len(),
+        file.path().display(),
+        output.stderr
+    );
 }
 
 /// **Regression gate for the shim-log-directory placement.**
@@ -7180,11 +7240,13 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
             secret = secret_host.to_string_lossy().replace('\\', "/"),
         );
 
+        let script_file = BashScript::new(&bash_cmd);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
             .arg("--blacklist")
             .arg(blacklist.path())
-            .args(["--", &bash, "-c", &bash_cmd])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
             .current_dir(ws_path);
@@ -7406,13 +7468,15 @@ fn e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape() {
             carveout = carveout.path().to_string_lossy().replace('\\', "/"),
         );
 
+        let script_file = BashScript::new(&bash_cmd);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
             .arg("--blacklist")
             .arg(blacklist.path())
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &bash_cmd])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
             .current_dir(ws_path);
@@ -7711,11 +7775,13 @@ fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() 
 
     let ah = ah_binary_path();
     let bash = resolve_test_bash();
+    let script_file = BashScript::new(&bash_cmd);
     let mut cmd = Command::new(&ah);
     cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
         .arg("--blacklist")
         .arg(&secret)
-        .args(["--", &bash, "-c", &bash_cmd])
+        .arg("--")
+        .args(script_file.argv(&bash))
         .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
         .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
         .current_dir(&workspace);
@@ -8794,11 +8860,11 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 // measured how far today's sandbox is from that with `workspace_link_probe`,
 // and recorded the gaps as issues:
 //
-//  * `issues/2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md`
+//  * issue `2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed`, fixed in `fd684f8368`
 //    (closed by M2)
-//  * `issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`
+//  * issue `2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host`, fixed in `fd684f8368`
 //    (closed by M2)
-//  * `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`
+//  * issue `2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points`, fixed in `8fc2cbcb10`
 //    (closed by M4)
 //
 // M3 extended the probe (listings, `FSCTL_DELETE_REPARSE_POINT`, blacklisted
@@ -8806,11 +8872,11 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 // workspace / blacklist / a read-only directory) and closed the gaps it
 // recorded, all with these tests (each failed on the pre-M3 tree):
 //
-//  * `issues/2026-10-03-directory-listings-in-the-sandbox-report-links-as-plain-entries.md`
-//  * `issues/2026-10-03-fsctl-delete-reparse-point-does-not-remove-a-link-in-the-sandbox.md`
-//  * `issues/2026-10-03-a-link-target-spelled-with-8-3-short-names-is-compared-in-that-spelling.md`
-//  * `issues/2026-10-03-a-link-in-the-workspace-reads-a-blacklisted-file-from-the-host.md`
-//  * `issues/2026-10-03-a-junction-in-a-carve-out-writes-to-a-read-only-host-directory.md`
+//  * issue `2026-10-03-directory-listings-in-the-sandbox-report-links-as-plain-entries`, fixed in `4484bfc305`
+//  * issue `2026-10-03-fsctl-delete-reparse-point-does-not-remove-a-link-in-the-sandbox`, fixed in `4484bfc305`
+//  * issue `2026-10-03-a-link-target-spelled-with-8-3-short-names-is-compared-in-that-spelling`, fixed in `4484bfc305`
+//  * issue `2026-10-03-a-link-in-the-workspace-reads-a-blacklisted-file-from-the-host`, fixed in `4484bfc305`
+//  * issue `2026-10-03-a-junction-in-a-carve-out-writes-to-a-read-only-host-directory`, fixed in `4484bfc305`
 //
 // The tests that share one run of the probe matrix:
 //
@@ -9321,7 +9387,7 @@ const LINK_PROBE_KNOWN_TODAY: &[(&str, &str)] = &[
 /// symbolic link was created but could not be inspected (`_ATTRS` `ERR:5` or
 /// `reparse=false`, `_GETREPARSE` `ERR:5` / `ERR:1`) — measured on `agents` @
 /// 4484bfc30 (2026-10-03), closed by M4
-/// (`issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`,
+/// (issue `2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points`, fixed in `8fc2cbcb10`,
 /// deleted with the fix).  With the map off the carve-out is the host volume,
 /// and the cells were already these (M3).
 const LINK_PROBE_CARVEOUT_KNOWN_TODAY: &[(&str, &str)] = &[
@@ -9865,13 +9931,15 @@ fn run_drive_alias_session(
         ws_b_bash = q(&path_for_bash(&fixture.workspace.path().join("b"))),
     );
 
+    let script_file = BashScript::new(&script);
     let mut cmd = Command::new(&ah);
     cmd.args(["sandbox", "--fs-snapshots", session.provider])
         .arg("--mount-rw")
         .arg(fixture.carveout.path())
         .arg("--blacklist")
         .arg(fixture.blacklist.path())
-        .args(["--", &bash, "-c", &script])
+        .arg("--")
+        .args(script_file.argv(&bash))
         .env("AGENTHARBORFS_CONTROL_PATH", session.control_path)
         .current_dir(fixture.workspace.path());
     if let Some(net) = session.safety_net {
@@ -10256,9 +10324,11 @@ fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
         y = letters[1],
         ws_a = bash_single_quote(&format!(r"{ws}\a")),
     );
+    let script_file = BashScript::new(&script);
     let mut cmd = Command::new(&ah);
     cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
-        .args(["--", &bash, "-c", &script])
+        .arg("--")
+        .args(script_file.argv(&bash))
         .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
         .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
         .current_dir(fixture.workspace.path());
@@ -10414,11 +10484,11 @@ fn reported_volume_flags(
 /// reads the letter's definition said so: `QueryDosDevice("C:")` answered
 /// `\Device\HarddiskVolumeN\…\agentharborfs\branches\<id>` instead of
 /// `\Device\HarddiskVolumeN`
-/// (`issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`).
+/// (issue `2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox`, fixed in `1b5138cd13`).
 /// Until 2026-10-05 every API that asks the volume about itself was answered
 /// by the AgentHarborFS stack: on the WinFsp volume, file system
 /// `AgentHarborFS`, one serial number for every drive and a fixed 1 GiB disk
-/// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`,
+/// (issue `2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size`, fixed in `838b6c5efd`,
 /// closed by this test's commit).
 ///
 /// For the workspace's drive and, when the machine has one, a second drive
@@ -10495,13 +10565,15 @@ fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
             "P={probe}; {script}echo VOLUME_PROBE_DONE",
             probe = bash_single_quote(&path_for_bash(&probe))
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(fixture.carveout.path())
             .arg("--blacklist")
             .arg(fixture.blacklist.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(fixture.workspace.path());
         if let Some(net) = safety_net {
@@ -10721,7 +10793,7 @@ fn identity_pair<'a>(
 /// file index 0 for every object it served, so every file in a carve-out, a
 /// read-only directory or (on the WinFsp transport) the workspace was the
 /// same file
-/// (`issues/2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object.md`,
+/// (issue `2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object`, fixed in `9f1dbaff95`,
 /// closed by this test's commit).
 ///
 /// On the interpose transport (§ 5.8 map on) and the WinFsp transport, the
@@ -10760,7 +10832,7 @@ fn identity_pair<'a>(
 ///    open copies it, names the host object both names still share. Until
 ///    this test's commit every workspace listing `FileId` was 0 and every
 ///    handle reported its backstore copy's index
-///    (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`,
+///    (issue `2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry`, fixed in `aab70be626`,
 ///    closed by that commit).
 #[test]
 fn e2e_windows_sandbox_file_identity_is_the_objects() {
@@ -10837,6 +10909,7 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
             ws_hla = q(&ws_dir.join("hl-a.txt")),
             ws_sub3 = q(&ws_dir.join("sub").join("three.txt")),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
@@ -10844,7 +10917,8 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
         if let Some(c2) = &carveout2 {
             cmd.arg("--mount-rw").arg(c2.path());
         }
-        cmd.args(["--", &bash, "-c", &script])
+        cmd.arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -11129,7 +11203,7 @@ const HANDOFF_CLASSES: [&str; 3] = ["INFO", "ID128", "INTERNAL"];
 /// identity of the file's copy in the backstore, which is what the handle is
 /// on. Until this test's commit an inherited or duplicated handle reported the
 /// copy's
-/// (`issues/2026-10-06-a-handle-passed-to-another-process-reports-its-backstore-copys-identity.md`,
+/// (issue `2026-10-06-a-handle-passed-to-another-process-reports-its-backstore-copys-identity`, fixed in `435b25d276`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
@@ -11169,18 +11243,12 @@ fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
             one = q(&one),
             new = q(&new),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            &script,
-        ])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .current_dir(workspace.path());
+        cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
+            .args(script_file.argv(&bash))
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
@@ -11300,7 +11368,7 @@ const LINK_HANDOFF_CLASSES: [&str; 7] =
 /// before the session every holder must read what the same probe reads on
 /// the host. Until this test's commit the receivers saw a plain object (the
 /// empty placeholder the handle is on: `10:0` for the junction)
-/// (`issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org`,
+/// (issue `2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process`, fixed in `2ad4c076a5`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to() {
@@ -11374,9 +11442,11 @@ fn e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_i
             tdir = q("tdir"),
             items = items.join(" "),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -11516,7 +11586,7 @@ const HANDOFF_MOVE_FILES: [&str; 11] = [
 ///  * moves a handle marked for deletion the same way (`MD`): the name reads
 ///    as delete-pending while the child holds it (`_HELD`, `ERROR_ACCESS_DENIED`
 ///    as on the host — compared since the commit that closed
-///    `issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`),
+///    issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`),
 ///    and the file is gone once the child has closed it;
 ///  * moves a handle within the process: the moved handle keeps the owner's
 ///    identity;
@@ -11533,12 +11603,12 @@ const HANDOFF_MOVE_FILES: [&str; 11] = [
 /// reported the workspace file's identity and final path and a rename
 /// through it renamed the workspace file, and a file opened at the value of
 /// a closed duplicate's first handle was registered as the duplicate's file
-/// (`issues/2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map.md`,
+/// (issue `2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map`, fixed in `2873ec5119`,
 /// closed by that commit). Until the `NtDuplicateObject` cases' commit the
 /// same moves through `NtDuplicateObject` did all of that, its child read the
 /// backstore copy's identity, and a copy made with it within the process read
 /// the backstore copy's identity: 24 violations on 9d939c3f7
-/// (`issues/2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map.md`,
+/// (issue `2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map`, fixed in `a755c24c41`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
@@ -11580,7 +11650,7 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
     // — the name while the child holds the moved handle with its delete
     // pending — read as delete-pending (`ERROR_ACCESS_DENIED`) since the
     // commit that closed
-    // `issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`
+    // issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`
     // (present before).
     const AS_ON_THE_HOST: [&str; 13] = [
         "MOVE_MV_RENAME",
@@ -11616,18 +11686,12 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
             dir = bash_single_quote(&workspace.path().to_string_lossy()),
             other = bash_single_quote(&other.to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            &script,
-        ])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .current_dir(workspace.path());
+        cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
+            .args(script_file.argv(&bash))
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
@@ -11827,7 +11891,7 @@ fn handoff_delete_cases() -> Vec<(String, String, bool)> {
 /// host run of the probe on identical objects — a name the host reports
 /// delete-pending while it is held (`ERROR_ACCESS_DENIED`, a disposition set
 /// and not yet complete) included since the commit that closed
-/// `issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`
+/// issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`
 /// (16 such reads per transport reported the object present before it).
 ///
 /// Until this test's commit the delete was state of the owner's shim alone:
@@ -11837,7 +11901,7 @@ fn handoff_delete_cases() -> Vec<(String, String, bool)> {
 /// child did not reach the owner, whose close deleted the object — 46
 /// violations on each transport at a755c24c4, 16 of them the delete-pending
 /// reads excluded above
-/// (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`,
+/// (issue `2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost`, fixed in `918608689a`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_delete_pending_on_a_passed_handle_completes_at_its_last_close() {
@@ -11906,18 +11970,12 @@ fn e2e_windows_sandbox_a_delete_pending_on_a_passed_handle_completes_at_its_last
             probe = bash_single_quote(&path_for_bash(&probe)),
             dir = bash_single_quote(&workspace.path().to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            &script,
-        ])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .current_dir(workspace.path());
+        cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
+            .args(script_file.argv(&bash))
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
@@ -12093,14 +12151,14 @@ fn delete_pending_cases() -> Vec<(String, String, bool, PendingAtRead)> {
 /// rename through the handle that holds it moved it, and an open of a
 /// delete-pending directory failed `ERROR_IO_DEVICE` — 82 of the 290 results
 /// compared differed on each transport at 918608689
-/// (`issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`,
+/// (issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`,
 /// closed by that commit). Until 2026-10-08 a delete marked through one open
 /// completed at that open's last close (`FILE_FLAG_DELETE_ON_CLOSE`: the name
 /// went while another open held the object) or was lost (a disposition: the
 /// name read as present, and stayed once every handle was closed) — 235 of
 /// the 651 results compared differed on each transport at 0429f1e5b, all in
 /// the 20 cases another open holds
-/// (`issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`,
+/// (issue `2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object`, fixed in `fd8c6ddce3`,
 /// closed by that change).
 #[test]
 fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() {
@@ -12278,12 +12336,14 @@ fn delete_pending_reads_as_on_the_host(test: &str, place: DeletePendingPlace) {
             probe = bash_single_quote(&path_for_bash(&probe)),
             dir = bash_single_quote(&objects.to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider]);
         if place == DeletePendingPlace::Carveout {
             cmd.arg("--mount-rw").arg(carveout.path());
         }
-        cmd.args(["--", &bash, "-c", &script])
+        cmd.arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -12626,7 +12686,7 @@ fn e2e_windows_winfsp_an_open_keeps_its_object_once_its_name_is_taken_as_on_the_
 /// The host workspace is unchanged afterwards. Until this test's commit the
 /// file behind a link was copied up a second time under the link's path and
 /// the copies diverged, and the link was not reported as one
-/// (`issues/2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch.md`,
+/// (issue `2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch`, fixed in `b079d924c5`,
 /// closed by this test's commit).
 #[test]
 fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch() {
@@ -12725,9 +12785,11 @@ fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch
             sub4 = q(r"sub\four.txt"),
             ids = identity_args.join(" "),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -12879,7 +12941,7 @@ fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch
 /// passed it to the kernel on the directory's empty backstore object), and a
 /// `FILE_DELETE_ON_CLOSE` open removed nothing (the daemon's open of the
 /// object does not carry the flag), so `hd\on-close` survived its close
-/// (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`,
+/// (issue `2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted`, fixed in `63da55ebab`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
@@ -13043,9 +13105,11 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
             "P={probe}; {calls}echo RMDIR_PROBE_DONE",
             probe = bash_single_quote(&path_for_bash(&probe)),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -13141,7 +13205,7 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
 /// exclusive create failed `ERROR_FILE_EXISTS` /
 /// `STATUS_OBJECT_NAME_COLLISION`, and MSYS2 listed and `test -d`'d a
 /// directory it had removed
-/// (`issues/2026-10-06-opening-a-removed-workspace-directory-brings-it-back.md`,
+/// (issue `2026-10-06-opening-a-removed-workspace-directory-brings-it-back`, fixed in `edbb6283a3`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
@@ -13295,8 +13359,9 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
     let host_copy = tempfile::tempdir().expect("host copy");
     let host_rd = host_copy.path().join("rd");
     make_tree(&host_rd);
+    let script_file = BashScript::new(&script(&probe, &host_rd));
     let mut cmd = Command::new(&bash);
-    cmd.args(["-c", &script(&probe, &host_rd)]);
+    cmd.arg(script_file.file_arg());
     let host_output = bounded_command::output_bounded(cmd);
     assert!(
         host_output.stdout.contains("REMOVED_PROBE_DONE"),
@@ -13351,9 +13416,11 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
         let workspace = fresh_git_workspace();
         let rd = workspace.path().join("rd");
         make_tree(&rd);
+        let script_file = BashScript::new(&script(&probe, &rd));
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script(&probe, &rd)])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -13446,8 +13513,8 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
 /// empty, and a renamed workspace file stayed readable under its old name
 /// only. Measured on `origin/agents` edbb6283a: 33 of the cells differed
 /// from the host on each transport, the same 33 on both
-/// (`issues/2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target.md`,
-/// `issues/2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name.md`,
+/// (issue `2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target`, fixed in `4989e26d95`,
+/// issue `2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name`, fixed in `4989e26d95`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
@@ -13602,8 +13669,9 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
     let host_copy = tempfile::tempdir().expect("host copy");
     let host_rd = host_copy.path().join("rd");
     make_tree(&host_rd);
+    let script_file = BashScript::new(&script(&probe, &host_rd));
     let mut cmd = Command::new(&bash);
-    cmd.args(["-c", &script(&probe, &host_rd)]);
+    cmd.arg(script_file.file_arg());
     let host_output = bounded_command::output_bounded(cmd);
     assert!(
         host_output.stdout.contains("TAKEN_PROBE_DONE"),
@@ -13669,9 +13737,11 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
         let workspace = fresh_git_workspace();
         let rd = workspace.path().join("rd");
         make_tree(&rd);
+        let script_file = BashScript::new(&script(&probe, &rd));
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script(&probe, &rd)])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -13790,7 +13860,7 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
 /// below a missing directory `ERR:2`; and `CreateFileW(CREATE_NEW)` /
 /// `NtCreateFile(FILE_CREATE)` below a missing directory inside one the
 /// session made *succeeded*, making the missing directory in the backstore
-/// (`issues/2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found.md`,
+/// (issue `2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found`, fixed in `9d939c3f7f`,
 /// closed by this test's commit).
 #[test]
 fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
@@ -13947,9 +14017,11 @@ fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
             "P={probe}; {calls}echo MISSING_PROBE_DONE",
             probe = bash_single_quote(&path_for_bash(&probe)),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -14023,7 +14095,7 @@ fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
 /// `cmd.exe` could start (`STATUS_DLL_NOT_FOUND`, `0xC0000135`).
 ///
 /// Measured here, in the rows the issue measured
-/// (`issues/2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process.md`,
+/// (issue `2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process`, fixed in `6821df5c77`,
 /// closed by this test's commit):
 ///
 ///  * the workspace on the suite's drive, a carve-out and a blacklist root on
@@ -14116,13 +14188,15 @@ fn e2e_windows_sandbox_roots_on_two_drives_run_like_one() {
             ro_w = q(&format!(r"{ro}\w.txt")),
             ws_file = q(&format!(r"{ws}\from_sandbox.txt")),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(fixture.carveout.path())
             .arg("--blacklist")
             .arg(fixture.blacklist.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(fixture.workspace.path());
         if provider == "agentharborfs-interpose" {
@@ -14357,7 +14431,7 @@ fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Opti
 /// WinFsp adapter as `Open` followed by `Overwrite`. The adapter implemented
 /// no `Overwrite`, so every such open of a file it served failed
 /// `ERROR_INVALID_FUNCTION` ("Incorrect function.")
-/// (`issues/2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function.md`,
+/// (issue `2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function`, fixed in `73213bebfe`,
 /// closed by this test's commit).
 ///
 /// On the interpose transport (§ 5.8 map on) and the WinFsp transport, the
@@ -14387,7 +14461,7 @@ fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Opti
 /// `FILE_ATTRIBUTE_ARCHIVE` and a workspace object `FILE_ATTRIBUTE_NORMAL`
 /// whatever the file's were, and a hidden workspace file was replaced by an
 /// open that did not name it hidden, which the host refuses
-/// (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+/// (issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`).
 ///
 /// Measured before the fix (9f1dbaff9, both transports): in the
 /// carve-out `CREATE_ALWAYS` and `cmd`'s `>` failed `ERROR_INVALID_FUNCTION`
@@ -14484,11 +14558,13 @@ fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
         }
         script.push_str("echo REPLACE_PROBE_DONE");
 
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -14659,7 +14735,7 @@ fn open_case_file(how: &str, state: &str) -> String {
 /// reported `FILE_OPENED`, a successful `CreateFileW` left the last-error
 /// value 0, never `ERROR_ALREADY_EXISTS` (the shim set none), and
 /// `CREATE_NEW` of an existing file failed 183 instead of 80
-/// (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`,
+/// (issue `2026-10-05-replacing-a-workspace-file-reports-a-new-file`, fixed in `ec3e088bb3`,
 /// closed by this test's commit); in the carve-out an exclusive create of
 /// an existing file (`CREATE_NEW`, `FILE_CREATE`) succeeded (0,
 /// `FILE_CREATED`): the WinFsp adapter's `Create` opened it truncated.
@@ -14741,11 +14817,13 @@ fn e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host() {
         }
         script.push_str("echo OPEN_PROBE_DONE");
 
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -14845,7 +14923,7 @@ const CRT_OPEN_ENTRIES: [&str; 8] = [
 /// to the daemon by a route of their own, which reported a missing parent as
 /// `errno` 65538 (the wire-only `PATH_NOT_FOUND_ERRNO`) and set neither
 /// `_doserrno` nor the last-error value
-/// (`issues/2026-10-07-a-workspace-directory-made-through-msvcrt-mkdir-reports-a-wire-only-errno.org`,
+/// (issue `2026-10-07-a-workspace-directory-made-through-msvcrt-mkdir-reports-a-wire-only-errno`, fixed in `a484de5629`,
 /// closed by the commit that removed them; 6 cells per transport).
 ///
 /// Until this test's commit msvcrt.dll's `_open` and `_wopen` reached the
@@ -14854,7 +14932,7 @@ const CRT_OPEN_ENTRIES: [&str; 8] = [
 /// dropped `_O_SHORT_LIVED`, opened a directory, set neither `_doserrno` nor
 /// the last-error value, and gave a missing directory the wire-only errno
 /// `0x10002`
-/// (`issues/2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity.md`,
+/// (issue `2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity`, fixed in `02611dea4f`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
@@ -14933,9 +15011,11 @@ fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
             bash_single_quote(&path_for_bash(&probe)),
             bash_single_quote(&dir.to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -15078,7 +15158,7 @@ fn crt_known_gap(rest: &str) -> Option<&'static str> {
 /// `dwSize` smaller than the structure; and a new file created naming
 /// `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` got it through either API, which
 /// NTFS does not give at creation — 12 cells per transport
-/// (`issues/2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes.org`,
+/// (issue `2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes`, fixed in `a484de5629`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_createfile2_open_does_what_its_parameters_ask() {
@@ -15132,9 +15212,11 @@ fn e2e_windows_sandbox_a_createfile2_open_does_what_its_parameters_ask() {
             bash_single_quote(&path_for_bash(&probe)),
             bash_single_quote(&dir.to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -15436,7 +15518,7 @@ fn unchanged_class_answer<'a>(
 ///    (§ 5.2).
 ///
 /// Measured before the fix: see
-/// `issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`,
+/// issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`,
 /// closed by this test's commit.
 #[test]
 fn e2e_windows_sandbox_files_report_and_keep_their_attributes() {
@@ -15503,11 +15585,13 @@ fn e2e_windows_sandbox_files_report_and_keep_their_attributes() {
         }
         script.push_str("echo ATTR_PROBE_DONE");
 
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -15642,10 +15726,10 @@ fn overlay_cache_open_matrix(key: &str, dir: &str) -> Vec<String> {
 /// (`OPEN_ALWAYS`, `FILE_OPEN_IF`) or failed with an I/O error
 /// (`OPEN_EXISTING`, `TRUNCATE_EXISTING`, `FILE_OPEN`, `FILE_OVERWRITE`; 1359
 /// / `0xc00000e5`), and a missing file was an I/O error rather than not found
-/// (`issues/2026-10-06-a-write-open-of-an-overlay-cache-file-loses-its-host-content.md`);
+/// (issue `2026-10-06-a-write-open-of-an-overlay-cache-file-loses-its-host-content`, fixed in `5ccc30eed1`);
 /// an exclusive create (`CREATE_NEW`, `FILE_CREATE`) of a missing file failed
 /// and of one the session had written succeeded instead of colliding
-/// (`issues/2026-10-06-an-exclusive-create-in-an-overlay-cache-is-opened-as-open-existing.md`).
+/// (issue `2026-10-06-an-exclusive-create-in-an-overlay-cache-is-opened-as-open-existing`, fixed in `5ccc30eed1`).
 /// Both issues are closed by this test's commit.
 #[test]
 fn e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host() {
@@ -15710,11 +15794,13 @@ fn e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host() {
         }
         script.push_str("; echo OPEN_PROBE_DONE");
 
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--overlay")
             .arg(cache.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -15878,6 +15964,142 @@ const BY_NAME_HANDLE_KEYS: [&str; 7] = [
 /// makes of its arguments.
 const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
 
+/// The objects whose name the probe takes while it holds handles on them
+/// (`drive_alias_probe by-name`'s `nameless-<how>:` items): label, how the
+/// name goes — `pending` (a delete disposition set through another open),
+/// `posix` (a delete with POSIX semantics through another open, which takes
+/// the name), `moved` (renamed on the host, outside the sandbox),
+/// `replaced` (renamed on the host and another file made at the name) —
+/// where it is (`CARVE:` / `RO:` / the workspace fixture directory), and
+/// whether it is a directory.
+const BY_NAME_NAMELESS: [(&str, &str, &str, bool); 14] = [
+    ("CFP", "pending", "CARVE:cfp.txt", false),
+    ("CFX", "posix", "CARVE:cfx.txt", false),
+    ("CFM", "moved", "CARVE:cfm.txt", false),
+    ("CFR", "replaced", "CARVE:cfr.txt", false),
+    ("CDP", "pending", "CARVE:cdp", true),
+    ("CDX", "posix", "CARVE:cdx", true),
+    ("CDM", "moved", "CARVE:cdm", true),
+    ("RFM", "moved", "RO:rfm.txt", false),
+    ("RFR", "replaced", "RO:rfr.txt", false),
+    ("RDM", "moved", "RO:rdm", true),
+    ("WFP", "pending", "wfp.txt", false),
+    ("WFX", "posix", "wfx.txt", false),
+    ("WDP", "pending", "wdp", true),
+    ("WDX", "posix", "wdx", true),
+];
+
+/// Make each [`BY_NAME_NAMELESS`] object where `where_is` puts it, and the
+/// signal directory `sig`; the probe's items for them.
+fn seed_nameless(where_is: &dyn Fn(&str) -> PathBuf, sig: &std::path::Path) -> Vec<String> {
+    std::fs::create_dir_all(sig).expect("signal dir");
+    let mut items: Vec<String> = BY_NAME_NAMELESS
+        .iter()
+        .map(|(label, how, rel, is_dir)| {
+            let path = where_is(rel);
+            if *is_dir {
+                std::fs::create_dir(&path).expect("nameless dir");
+            } else {
+                std::fs::write(&path, label.as_bytes()).expect("nameless file");
+            }
+            let how = if *how == "replaced" { "moved" } else { how };
+            format!("{label}=nameless-{how}:{}", path.display())
+        })
+        .collect();
+    items.push(format!("SIG=signal:{}", sig.display()));
+    items
+}
+
+/// Rename the `moved` and `replaced` [`BY_NAME_NAMELESS`] objects on the
+/// host — outside any sandbox — once the probe holds its handles on them
+/// (`<sig>\READY`), make another file at each `replaced` one's name, and let
+/// the probe go on (`<sig>\GO`). Gives up when `done` is set first (the
+/// probe never got that far; it reports `NL_MOVED`).
+fn move_nameless_on_the_host(
+    where_is: impl Fn(&str) -> PathBuf + Send + 'static,
+    sig: PathBuf,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !sig.join("READY").exists() {
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        for (_, how, rel, _) in BY_NAME_NAMELESS {
+            if !matches!(how, "moved" | "replaced") {
+                continue;
+            }
+            let path = where_is(rel);
+            let mut moved = path.clone().into_os_string();
+            moved.push(".moved");
+            std::fs::rename(&path, &moved).expect("rename on the host");
+            if how == "replaced" {
+                std::fs::write(&path, b"ANOTHER OBJECT AT THE NAME").expect("replace");
+            }
+        }
+        std::fs::write(sig.join("GO"), b"GO").expect("GO");
+    })
+}
+
+/// What the probe reports of a nameless handle that must be compared with
+/// the host: the stat classes, `FileStatLxInformation` with `FILE_READ_EA`,
+/// `FileIdInformation`, `FileInternalInformation`, and `FileStatLxInformation`
+/// without `FILE_READ_EA` but on a workspace object, whose forwarded handle
+/// carries more access than the program asked (agent-harbor-pm
+/// `issues/2026-10-13-a-workspace-handle-answers-what-its-granted-access-does-not-allow.md`).
+fn nameless_handle_keys(label: &str) -> Vec<&'static str> {
+    BY_NAME_HANDLE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !(label.starts_with('W') && *key == "H_STATLX"))
+        .collect()
+}
+
+/// How a nameless handle's answer `post` differs from the same handle's
+/// answer `pre`, before its object lost its name, against what the host's
+/// does (`host_pre` → `host_post`, on an object of its own made the same
+/// way): `None` when they agree — the same status; for an answer, the same
+/// fields changed, and a changed `links` to the host's value. The access
+/// and change times are not compared: the rename made on the host moves
+/// them, and the host's object is another object.
+fn nameless_difference(host_pre: &str, host_post: &str, pre: &str, post: &str) -> Option<String> {
+    let status = |v: &str| {
+        if v.starts_with("OK:") {
+            "OK".to_string()
+        } else {
+            v.to_string()
+        }
+    };
+    if status(host_post) != status(post) {
+        return Some(format!("`{post}`, the host `{host_post}`"));
+    }
+    let (Some(hp), Some(hq)) = (by_name_fields(host_pre), by_name_fields(host_post)) else {
+        return None;
+    };
+    let (Some(sp), Some(sq)) = (by_name_fields(pre), by_name_fields(post)) else {
+        return Some(format!("before `{pre}`, after `{post}`"));
+    };
+    let changed = |a: &std::collections::BTreeMap<String, String>,
+                   b: &std::collections::BTreeMap<String, String>| {
+        a.keys()
+            .filter(|k| !matches!(k.as_str(), "atime" | "chtime") && a.get(*k) != b.get(*k))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let (host_changed, changed_here) = (changed(&hp, &hq), changed(&sp, &sq));
+    if host_changed != changed_here
+        || (host_changed.contains(&"links".to_string()) && hq.get("links") != sq.get("links"))
+    {
+        return Some(format!(
+            "`{pre}` -> `{post}` changed {changed_here:?}; the host's {host_changed:?} (links {:?})",
+            hq.get("links")
+        ));
+    }
+    None
+}
+
 /// **A query of an object by name reports what the host reports for it**
 /// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, "A query by
 /// name"; § 5.8 "File identity").
@@ -15899,6 +16121,14 @@ const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
 ///    the stat classes, `FileStatLxInformation` on a handle opened with and
 ///    without `FILE_READ_EA`, `FileIdInformation` and
 ///    `FileInternalInformation` must answer as the host's handle does;
+///  * a handle whose object loses its name while the handle is held — a
+///    delete pending on it, a delete with POSIX semantics, a rename on the
+///    host outside the sandbox, the same with another file made at the name
+///    ([`BY_NAME_NAMELESS`]: carve-out files and directories, read-only
+///    files and directories, workspace files and directories): every class
+///    answers as the host's handle on an object of its own made the same way
+///    does — the same status, the same fields changed (`NumberOfLinks` 0
+///    after a delete), the rest still the object's ([`nameless_difference`]);
 ///  * a name that is not there, a name below a missing directory and a file
 ///    the session deleted: the host's "not found" answers, name and path
 ///    told apart; a file with a delete pending: the host's
@@ -15933,6 +16163,16 @@ const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
 /// `FILE_READ_EA`) and `FileIdInformation` `STATUS_INVALID_PARAMETER` where
 /// the host answers: 20 of the 28 handle cells per transport (agent-harbor-pm
 /// `issues/2026-10-08-a-handle-on-a-carve-out-file-fails-the-stat-information-classes.md`,
+/// closed by that commit).
+///
+/// Until the nameless checks' commit that answer was the query by name of
+/// the handle's name, which a carve-out's or read-only object no longer has
+/// once its delete is pending (the answer then held none of the object's
+/// fields), a POSIX delete took it or the host renamed it
+/// (`STATUS_INVALID_PARAMETER`), or which another object holds (its
+/// answer): 52 of the 112 nameless cells per transport differed from the
+/// host, on NTFS and ReFS (agent-harbor-pm
+/// `issues/2026-10-13-a-handle-whose-carve-out-object-lost-its-name-fails-the-stat-classes.md`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
@@ -15974,8 +16214,31 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
         format!("MISSP={}", host_only.path().join(r"nodir\x.txt").display()).as_ref(),
         format!("P=pending:{}", host_only.path().join("pend.txt").display()).as_ref(),
     ]);
+    // The host's answers through handles whose objects lose their names, on
+    // objects of its own made the same way.
+    let host_nameless = tempfile::tempdir().expect("host nameless dir");
+    let host_nameless_report = {
+        let root = host_nameless.path().to_path_buf();
+        let where_is = move |rel: &str| root.join(rel.rsplit(':').next().unwrap_or(rel));
+        let sig = host_nameless.path().join("sig");
+        let items = seed_nameless(&where_is, &sig);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mover = move_nameless_on_the_host(where_is, sig, done.clone());
+        let mut args: Vec<&std::ffi::OsStr> = vec!["by-name".as_ref(), "HOST".as_ref()];
+        args.extend(items.iter().map(|i| std::ffi::OsStr::new(i.as_str())));
+        let report = host_probe_report(&args);
+        done.store(true, std::sync::atomic::Ordering::Release);
+        mover.join().expect("host mover");
+        report
+    };
     let mut violations: Vec<String> = Vec::new();
     let mut contexts: Vec<String> = Vec::new();
+    if host_nameless_report.get("HOST_NL_MOVED").map(String::as_str) != Some("OK") {
+        violations.push(format!(
+            "(host) the nameless objects were not moved: {:?}",
+            host_nameless_report.get("HOST_NL_MOVED")
+        ));
+    }
     if host_only_report.get("HOST_P_PENDING_SET").map(String::as_str) != Some("OK")
         || host_only_report.get("HOST_P_NT_STAT").map(String::as_str) != Some("ERR:0xc0000056")
     {
@@ -16079,6 +16342,24 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
             format!("NEWDIR={}", ws.join("newdir").display()),
             format!("BLINK={}", ws.join("blink").display()),
         ]);
+        let nameless_where = {
+            let (carve, ro, ws) = (
+                carveout.path().to_path_buf(),
+                readonly.path().to_path_buf(),
+                ws.clone(),
+            );
+            move |rel: &str| -> PathBuf {
+                if let Some(rest) = rel.strip_prefix("CARVE:") {
+                    carve.join(rest)
+                } else if let Some(rest) = rel.strip_prefix("RO:") {
+                    ro.join(rest)
+                } else {
+                    ws.join(rel)
+                }
+            }
+        };
+        let sig = carveout.path().join("sig");
+        session_items.extend(seed_nameless(&nameless_where, &sig));
         let python_call = match &python {
             Some(py) => format!(
                 "{} -I -c {} {}; ",
@@ -16112,17 +16393,23 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
             items =
                 session_items.iter().map(|i| bash_single_quote(i)).collect::<Vec<_>>().join(" "),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mover = move_nameless_on_the_host(nameless_where, sig, done.clone());
         let output = bounded_command::output_bounded(cmd);
+        done.store(true, std::sync::atomic::Ordering::Release);
+        mover.join().expect("session mover");
         let capture = write_sandbox_capture_log(
             &format!("{TEST}-{}", label.replace('/', "-")),
             &output.stdout,
@@ -16211,6 +16498,39 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
                     violations.push(format!(
                         "({label}) {key}: the sandbox reports `{s}`, the host `{h}`"
                     ));
+                }
+            }
+        }
+
+        // 1c. A handle whose object lost its name while it was held: what
+        //     the host's handle on an object made the same way answers.
+        if got("SB_NL_MOVED") != "OK" {
+            violations.push(format!(
+                "({label}) the nameless objects were not moved: {}",
+                got("SB_NL_MOVED")
+            ));
+        }
+        for (l, how, _, _) in BY_NAME_NAMELESS {
+            if how == "pending" || how == "posix" {
+                let set = format!("{l}_NL_SET");
+                if got(&format!("SB_{set}")) != "OK" {
+                    violations.push(format!("({label}) {set}={}", got(&format!("SB_{set}"))));
+                }
+            }
+            for key in nameless_handle_keys(l) {
+                let host_at = |k: &str| {
+                    host_nameless_report
+                        .get(&format!("HOST_{l}_{k}"))
+                        .map(String::as_str)
+                        .unwrap_or("<missing>")
+                };
+                if let Some(why) = nameless_difference(
+                    host_at(&format!("PRE_{key}")),
+                    host_at(key),
+                    got(&format!("SB_{l}_PRE_{key}")),
+                    got(&format!("SB_{l}_{key}")),
+                ) {
+                    violations.push(format!("({label}) {l} ({how}) {key}: {why}"));
                 }
             }
         }
@@ -16612,9 +16932,11 @@ fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
             inner = q(&ws.join("deep").join("inner")),
             root = q(root),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(root);
         if let Some(net) = safety_net {
@@ -16911,7 +17233,7 @@ fn workspace_entries(
 /// file, a file onto a directory's name failed `ERROR_ACCESS_DENIED` where
 /// the host collides, a directory onto a file failed `ERROR_DIRECTORY`
 /// (267), and a case-only rename left a file unreadable
-/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`,
+/// (issue `2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object`, fixed in `aab5cb9cc3`,
 /// closed by this test's commit).
 #[test]
 fn e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host() {
@@ -17095,11 +17417,13 @@ fn rename_matrix_against_the_host(test: &str, outside: bool) {
             script.push_str(&format!("\"$P\" run {key} {} {} cross; ", q(src), q(dst)));
         }
         script.push_str("echo RENAME_PROBE_DONE");
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -17680,11 +18004,13 @@ fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
             bash_single_quote(&ws_dots.join("made").to_string_lossy()),
             dots_args.iter().map(|a| bash_single_quote(a)).collect::<Vec<_>>().join(" "),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -17920,11 +18246,14 @@ fn e2e_windows_sandbox_session_leaves_the_host_workspace_root_untouched() {
                 ready = bash_single_quote(&path_for_bash(&ready)),
                 go = bash_single_quote(&path_for_bash(&go)),
             );
+            // Joined below, before this guard of the script file goes.
+            let script_file = BashScript::new(&script);
             let mut cmd = Command::new(&ah);
             cmd.args(["sandbox", "--fs-snapshots", provider])
                 .arg("--mount-rw")
                 .arg(signals.path())
-                .args(["--", &bash, "-c", &script])
+                .arg("--")
+                .args(script_file.argv(&bash))
                 .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
                 .current_dir(ws);
             if let Some(net) = safety_net {

@@ -287,7 +287,7 @@ impl ServiceAccount {
 /// resolved TARGET is. They are different questions and both have to be
 /// answered: `agent-session-user = "root"` on a root-running Unix daemon makes
 /// [`crate::session_identity`]'s Windows guard irrelevant and
-/// `should_drop_to_agent` return "no drop needed" — because the uids match —
+/// the Unix privilege drop decide "no drop needed" — because the uids match —
 /// and the agent then runs as root with no wrapper and no diagnostic.
 ///
 /// Account names have no lattice ordering ("is `alice` less privileged than
@@ -465,6 +465,24 @@ pub enum SessionIdentityError {
         /// What kind of principal it turned out to be.
         principal: PrivilegedPrincipal,
     },
+    /// The configured account is the executor daemon's own, or one that can
+    /// read or control what only the daemon may: its identity key (the SVID
+    /// private key), its enrollment registry, its control socket.
+    ///
+    /// Unconditional, like [`Self::PrivilegedIdentityRefused`] and for the
+    /// same reason: `agent-session-user` is settable from a repository's own
+    /// `.agents/config.toml`, and an agent running as such an account can read
+    /// the daemon's identity by absolute path from any workspace
+    /// (`specs/Executor-Enrollment.md` §2.3.3).
+    DaemonEquivalentIdentityRefused {
+        /// The account name that was configured.
+        user: String,
+        /// Which precedence step produced it.
+        source: SessionIdentitySource,
+        /// What makes it equivalent to the daemon: "it is the account this
+        /// executor daemon runs as", "it can read '<path>'", ….
+        reason: String,
+    },
     /// A resolved user cannot read the workspace it was asked to work
     /// in. Names both the user and the path, per M13's deliverable.
     WorkspaceUnreadable {
@@ -510,6 +528,22 @@ impl fmt::Display for SessionIdentityError {
                  system or user scope on any host that clones untrusted repositories; see \
                  specs/Configuration.md 'Agent session identity'.",
                 principal.explanation(),
+                source.tag(),
+                source.explanation()
+            ),
+            SessionIdentityError::DaemonEquivalentIdentityRefused {
+                user,
+                source,
+                reason,
+            } => write!(
+                f,
+                "M13: refusing to run an agent session as '{user}': {reason}. An agent \
+                 session never runs as the executor daemon's own account, or as one that \
+                 can read or control what only the daemon may (its identity key, its \
+                 enrollment registry, its control socket): such an agent could read the \
+                 executor's identity by absolute path from any workspace. The identity \
+                 came from source '{}' ({}). Name an ordinary, unprivileged account \
+                 instead; see specs/Executor-Enrollment.md §2.3.3.",
                 source.tag(),
                 source.explanation()
             ),

@@ -35,6 +35,12 @@
 
 use std::{fmt, io, sync::Arc, time::Duration};
 
+pub mod workspace;
+pub use workspace::{
+    MaterializePurpose, WorkspaceEntry, WorkspaceEntryKind, WorkspaceExpectation,
+    WorkspaceInspection, WorkspaceOp, WorkspaceResult, WorkspaceScope,
+};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -116,6 +122,45 @@ impl fmt::Debug for AgentCredentialEnv {
     }
 }
 
+/// The label key under which a client hands the server a
+/// [`SealedCredentialProjection`] when it creates a task
+/// (`POST /api/v1/tasks`, `labels`). The server removes it from the stored
+/// labels and carries it to the executor in the placed `ExecuteAgent`; it is
+/// never echoed back to clients.
+pub const CREDENTIAL_PROJECTION_LABEL: &str = "agentHarbor.credentialProjection";
+
+/// A credential sealed by the launching device for ONE enrolled vault device,
+/// the executor's (Self-Hosted-Fleet M7, `specs/Self-Hosted-Fleet.md` § 3.6
+/// "Launcher projection").
+///
+/// Everything in it is ciphertext or non-secret routing: the server that
+/// places the session, the relay and the durable command queue carry it
+/// verbatim and can neither read nor forge it, and only the addressed device,
+/// holding the vault's keys, opens it ([`ah_vault::Vault::open_projection`]).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealedCredentialProjection {
+    /// The vault device the envelope is addressed to (the executor host's).
+    pub device_id: String,
+    /// The launch context the envelope is bound to: an opaque, non-secret
+    /// per-launch identifier the sealing device chose.
+    pub context: String,
+    /// The sealed envelope, hex-encoded.
+    pub envelope: String,
+}
+
+impl fmt::Debug for SealedCredentialProjection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedCredentialProjection")
+            .field("device_id", &self.device_id)
+            .field("context", &self.context)
+            .field(
+                "envelope",
+                &format_args!("<sealed:{} bytes>", self.envelope.len()),
+            )
+            .finish()
+    }
+}
+
 /// The prefix of every `ExecuteAgent` `credential_reference`:
 /// the version of the reference format, followed by the base64url (no
 /// padding) encoding of 32 random bytes. The server stores only a hash of it.
@@ -128,6 +173,14 @@ pub const CREDENTIAL_REFERENCE_PREFIX: &str = "ahcr1.";
 /// gateway treats the code as terminal: a redelivery could only present the
 /// same, now spent, reference.
 pub const CREDENTIALS_REFUSED_CODE: &str = "credentials_refused";
+
+/// The error code of an `ExecuteAgent`, or a hosted workspace operation, whose
+/// configured session identity (`agent-session-user`) the executor refuses:
+/// the daemon's own account, or one that can read what only the daemon may
+/// (its identity key, its enrollment registry, its control socket;
+/// `specs/Executor-Enrollment.md` §2.3.3). Deterministic, so the gateway treats
+/// it as terminal: a redelivery is refused the same way.
+pub const SESSION_IDENTITY_REFUSED_CODE: &str = "session_identity_refused";
 
 /// The credentials a redeemed `ExecuteAgent` `credential_reference` delivers:
 /// exactly the `credential_env` and `credential_files` the server built the
@@ -332,6 +385,13 @@ pub enum PullRpcRequest {
         /// as the manager harness refuses.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credential_reference: Option<String>,
+        /// A credential sealed by the launching device for this executor's vault
+        /// device ([`SealedCredentialProjection`]). Unlike `credential_env` it
+        /// carries no credential value, so the server can relay it, durably,
+        /// without holding the credential; the executor opens it with its own
+        /// device key before the agent runs and the run never starts without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_projection: Option<Box<SealedCredentialProjection>>,
         /// Relative files to collect from the executor-side cwd after the
         /// agent exits. Used for coordinator-readable artifacts such as
         /// review reports produced in an isolated VM/devcontainer workspace.
@@ -372,6 +432,21 @@ pub enum PullRpcRequest {
         /// is wanted. Host-assigned and unique per launch, so it identifies
         /// exactly one run on exactly one executor.
         session_id: String,
+    },
+
+    /// A hosted workspace operation ([`workspace`]): read or write the task's
+    /// `.ah/` state, inspect, snapshot, seek or fork the workspace of
+    /// `session_id`, which lives at `root` on this executor. The server sends
+    /// it instead of touching its own disk
+    /// (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem").
+    Workspace {
+        /// The session the operation acts for: the placement the server routed
+        /// it by (`hosted_executor_assignments.executor_session_id`).
+        session_id: String,
+        /// The workspace's absolute path on this executor, from the server's
+        /// durable record of the task or session.
+        root: String,
+        op: WorkspaceOp,
     },
 }
 
@@ -446,6 +521,20 @@ impl PullRpcRequest {
             PullRpcRequest::Goodbye { .. } => "goodbye",
             PullRpcRequest::ExecuteAgent { .. } => "execute_agent",
             PullRpcRequest::AwaitAgentResult { .. } => "await_agent_result",
+            PullRpcRequest::Workspace { .. } => "workspace",
+        }
+    }
+
+    /// Whether delivering the request twice has the effect of delivering it
+    /// once. The executor runs a request that is not behind its command
+    /// journal, so a redelivery after a gateway crash returns the first
+    /// delivery's result instead of repeating its side effect
+    /// (`specs/Durable-Execution-State-and-HA.md` §4).
+    pub fn is_idempotent(&self) -> bool {
+        match self {
+            PullRpcRequest::ExecuteAgent { .. } => false,
+            PullRpcRequest::Workspace { op, .. } => op.is_idempotent(),
+            _ => true,
         }
     }
 }
@@ -490,6 +579,12 @@ pub enum PullRpcResponse {
         /// Optional human-readable detail for operators.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+    /// The result of a [`PullRpcRequest::Workspace`] operation. A field, not a
+    /// newtype: the result's own entries carry a `kind`, as this envelope's
+    /// tag is named.
+    Workspace {
+        result: WorkspaceResult,
     },
     /// Acknowledgement for `Heartbeat` and `Goodbye`. No body.
     Ack,
@@ -700,11 +795,46 @@ impl PullRpcError {
         }
     }
 
+    /// A workspace path the executor refused to resolve
+    /// ([`workspace::PATH_REFUSED_CODE`]).
+    pub fn path_refused(detail: impl Into<String>) -> Self {
+        Self {
+            code: workspace::PATH_REFUSED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
+    /// A workspace write whose expectation did not hold
+    /// ([`workspace::PRECONDITION_FAILED_CODE`]).
+    pub fn precondition_failed(detail: impl Into<String>) -> Self {
+        Self {
+            code: workspace::PRECONDITION_FAILED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
+    /// A workspace body or file over its limit ([`workspace::TOO_LARGE_CODE`]).
+    pub fn too_large(detail: impl Into<String>) -> Self {
+        Self {
+            code: workspace::TOO_LARGE_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
     /// Build the refused-credential-reference envelope
     /// ([`CREDENTIALS_REFUSED_CODE`]).
     pub fn credentials_refused(detail: impl Into<String>) -> Self {
         Self {
             code: CREDENTIALS_REFUSED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
+    /// Build the refused-session-identity envelope
+    /// ([`SESSION_IDENTITY_REFUSED_CODE`]).
+    pub fn session_identity_refused(detail: impl Into<String>) -> Self {
+        Self {
+            code: SESSION_IDENTITY_REFUSED_CODE.to_string(),
             message: detail.into(),
         }
     }
@@ -952,6 +1082,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: Some(format!("{CREDENTIAL_REFERENCE_PREFIX}opaque")),
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let json = serde_json::to_string(&request).expect("serialize");
@@ -966,6 +1097,7 @@ mod tests {
             legacy,
             PullRpcRequest::ExecuteAgent {
                 credential_reference: None,
+                credential_projection: None,
                 ..
             }
         ));
@@ -988,6 +1120,81 @@ mod tests {
         );
         assert!(!bundle.is_empty());
         assert!(CredentialBundle::default().is_empty());
+    }
+
+    /// The workspace verb travels with its address and operation, and only
+    /// the operations with side effects run behind the executor's journal.
+    #[test]
+    fn workspace_requests_round_trip_and_declare_their_idempotency() {
+        let read = PullRpcRequest::Workspace {
+            session_id: "s-1".into(),
+            root: "/workspace/task".into(),
+            op: WorkspaceOp::Read {
+                scope: WorkspaceScope::TaskState,
+                path: ".ah/memory/notes.md".into(),
+                max_bytes: 1024,
+            },
+        };
+        let json = serde_json::to_string(&read).expect("serialize");
+        assert!(json.contains(r#""method":"workspace""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<PullRpcRequest>(&json).expect("decode"),
+            read
+        );
+        assert_eq!(read.method_name(), "workspace");
+        assert!(read.is_idempotent());
+        let write = PullRpcRequest::Workspace {
+            session_id: "s-1".into(),
+            root: "/workspace/task".into(),
+            op: WorkspaceOp::Write {
+                path: ".ah/memory/notes.md".into(),
+                bytes_b64: "eA==".into(),
+                append: true,
+                expect: None,
+                max_bytes: 1024,
+            },
+        };
+        assert!(!write.is_idempotent());
+        assert!(
+            !PullRpcRequest::ExecuteAgent {
+                session_id: None,
+                agent: "codex".into(),
+                prompt: None,
+                cwd: None,
+                model: None,
+                acp_agent_cmd: None,
+                non_interactive: true,
+                fs_snapshots: None,
+                credential_files: Vec::new(),
+                credential_env: Vec::new(),
+                credential_reference: None,
+                credential_projection: None,
+                output_files: Vec::new(),
+            }
+            .is_idempotent()
+        );
+        assert!(
+            PullRpcRequest::GetSessionDiff {
+                session_id: "s".into()
+            }
+            .is_idempotent()
+        );
+        // Both the response and an entry name a `kind`; the result nests so
+        // neither shadows the other.
+        let result = PullRpcResponse::Workspace {
+            result: WorkspaceResult::Entry(WorkspaceEntry {
+                path: ".ah/memory/notes.md".into(),
+                kind: WorkspaceEntryKind::File,
+                size: 3,
+                modified_unix_nanos: Some(1),
+                blake3: None,
+            }),
+        };
+        let json = serde_json::to_string(&result).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
+            result
+        );
     }
 
     #[test]

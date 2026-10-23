@@ -11,6 +11,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The shared limit-header table and model of the account limits dashboard
+# (passive recording of provider limit headers, `src/account_limits.rs`).
+ah-account-limits = { workspace = true }
 
 # Additional utilities
 # Reusable amp RivetKit / thread-actor protocol server core (bootstrap +
@@ -34,12 +37,15 @@ ah-local-db = { workspace = true }
 # (`MonitorPresence`). Already in this crate's dependency closure through
 # ah-credentials -> ah-authenticator, so this adds no build.
 ah-notification-routing = { workspace = true }
+# RLP-AREQ3: the OS secret store that holds the proxy CA private keys.
+ah-proxy-ca-custody = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }
 amp-poc-backend = { workspace = true }
+zeroize = "1.8"
 
 # Multi-pattern exact-match tokenization for outbound secret shielding.
 aho-corasick = "1.1"
@@ -59,6 +65,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
 
 # Configuration
+brotli-decompressor = "5.0"
 config = "0.15"
 # Canonicalize scenario workspace roots WITHOUT the Windows `\\?\` verbatim
 # prefix, which no agent accepts for its own project directory. Aliases
@@ -86,6 +93,7 @@ reqwest = { version = "0.12", default-features = false, features = [
   "gzip",
 ] }
 rustls-pemfile = { workspace = true }
+zstd = { workspace = true }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -125,7 +133,19 @@ x509-parser = "0.16"
 # skip end to end. ah-agents depends on this crate only as a dev-dependency,
 # so its normal build carries no second copy of llm-api-proxy.
 ah-agents = { workspace = true }
+# Account Limits Dashboard AL2: the inference fixture that answers with the
+# Anthropic unified and Codex limit-header families
+# (`tests/account_limits_recording.rs`).
+ah-cred-test-server = { path = "../ah-cred-test-server" }
+# M3 (remote LLM proxy): the server-introspection tests run the real Agent
+# Harbor server in-process (`test_harness::rest_harness::RestHarness`).
+ah-rest-server = { workspace = true }
+# Test fixtures spelled absolute on every platform (`platform_absolute`): a
+# rooted Unix path is not absolute on Windows.
+ah-test-paths = { workspace = true }
 base64 = "0.22"
+# Encodes the `br` fixture bodies of the usage-body decoding tests (AL8).
+brotli = "8.0"
 # TPWI M20: a missing multi-UID user namespace is a recorded SKIP, not a silent
 # pass — it has to show up in the skip report rather than vanishing.
 ci-skip-tracker = { workspace = true }
@@ -144,11 +164,19 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 tempfile = "3.0"
 tokio-test = "0.4"
+# Muse M1: the capture test resolves the real `muse` binary (and python3 for
+# the capture harness) from PATH, and skips with a recorded reason without it.
+which = { workspace = true }
 
 # TPWI M18: the credential isolation profile, so this launcher can REFUSE to serve a
 # third-party grant from a single-uid process tree rather than silently doing it.
 # Unix-only because the mechanism is (`getuid`/`prctl`/`ptrace`); the non-unix branch of
 # the launcher refuses UNCONDITIONALLY rather than compiling the gate away.
+# The agent the raw MITM launches runs as this process's stand-in: signals
+# addressed to the wrapper reach it, and it dies with the wrapper.
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-proc-contain = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 ah-credential-broker = { workspace = true }
 # TPWI M20: `chown` in the brokered-session fixture's orchestrator, which must

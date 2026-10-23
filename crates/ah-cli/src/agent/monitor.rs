@@ -57,6 +57,17 @@
 //! to a monitor that cannot write the database gives the session no note
 //! (`ah agent start`). Presence failures cost a log line, never the stream.
 //!
+//! ## Reading through the endpoint
+//!
+//! Every sandbox also hides the daemon database itself
+//! (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+//! path"), so the own monitor inside one cannot read its queue there either.
+//! When its launch handed it a monitor endpoint for exactly its session, it
+//! reads the session's lifecycle and events through that endpoint
+//! (`DrainOp::Read`), which reads them on the trusted side in the same order
+//! the database route does — the lifecycle first — and falls back to the
+//! database only when nothing listens there.
+//!
 //! ## Tenancy
 //!
 //! `--session <id>` is a **request**, not an authorization.  The id is
@@ -193,6 +204,34 @@ impl AgentMonitorArgs {
             "attaching to the agent notification queue"
         );
 
+        let own_endpoint = own_monitor_read_endpoint(&session_id, |name| std::env::var(name).ok());
+        if let Some(socket) = own_endpoint.as_deref() {
+            if let Some(streamed) = self
+                .run_through_endpoint(socket, &session_id, &authenticated_org, &database)
+                .await
+            {
+                return streamed;
+            }
+        }
+
+        if let Some(hidden) = database_hidden_here(&database) {
+            let reader = if enclosing_session_from(|name| std::env::var(name).ok())
+                .is_some_and(|enclosing| enclosing == session_id)
+            {
+                MonitorReader::Own {
+                    endpoint: own_endpoint.as_deref(),
+                }
+            } else {
+                MonitorReader::OtherSession
+            };
+            return Err(refusal_for_hidden_database(
+                &session_id,
+                &database,
+                hidden,
+                reader,
+            ));
+        }
+
         let pool = open_session_pool(&database).await?;
         let session_id = expand_session_id_prefix(&pool, &authenticated_org, &session_id).await?;
         let records = SqliteAgentSessionRecords::new(pool.clone());
@@ -224,6 +263,96 @@ impl AgentMonitorArgs {
             presence.withdraw().await;
         }
         streamed
+    }
+
+    /// Stream the session's queue through the monitor endpoint its launch
+    /// bound outside the sandbox (module docs, "Reading through the
+    /// endpoint"). `None` when nothing listens there, so the database route
+    /// may be tried; otherwise the stream's outcome.
+    async fn run_through_endpoint(
+        &self,
+        socket: &Path,
+        session_id: &str,
+        authenticated_org: &str,
+        database: &Path,
+    ) -> Option<Result<()>> {
+        use ah_notification_routing::drain_endpoint::{
+            DrainClientError, DrainOp, DrainRequest, exchange,
+        };
+        // A first read tells a live endpoint from a dead one before anything
+        // is recorded through it.
+        match exchange(
+            socket,
+            &DrainRequest::monitor(DrainOp::Read, Some(NO_EVENT_SEEN)),
+        )
+        .await
+        {
+            Err(error @ DrainClientError::Unreachable { .. }) => {
+                debug!(
+                    component = "ah-cli",
+                    operation = "agent_monitor",
+                    session_id = %session_id,
+                    "the monitor endpoint is unreachable; reading the database: {error}"
+                );
+                return None;
+            }
+            Err(error) => {
+                return Some(Err(anyhow::Error::new(error).context(
+                    "could not read the session's queue through its monitor endpoint",
+                )));
+            }
+            Ok(_) => {}
+        }
+        info!(
+            component = "ah-cli",
+            operation = "agent_monitor",
+            session_id = %session_id,
+            socket = %socket.display(),
+            "reading the session's queue through the monitor endpoint its launch bound"
+        );
+        // The endpoint scopes the session, its organization and its database
+        // on the trusted side; the target here only names them for the
+        // database fallbacks below.
+        let target = ResolvedAgentSession {
+            session_id: session_id.to_string(),
+            org_id: authenticated_org.to_string(),
+            status: "unknown".to_string(),
+            lifecycle: SessionLifecycle::Live,
+        };
+        // Opened lazily: a sandbox hides the database, and the presence's and
+        // the note position's database fallbacks then fail (logged) without
+        // the stream depending on them.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_lazy_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(database)
+                .create_if_missing(false)
+                .busy_timeout(Duration::from_secs(5)),
+        );
+        let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
+        let presence = own_reader_presence(&target, pool, |name| std::env::var(name).ok());
+        let since = match (self.since, presence.as_ref()) {
+            (Some(since), _) => since,
+            (None, Some(presence)) => own_monitor_start(&queue, presence, &target).await,
+            (None, None) => NO_EVENT_SEEN,
+        };
+        let mut stdout = std::io::stdout().lock();
+        let streamed = stream_from(
+            &QueueSource::Endpoint {
+                socket,
+                queue: &queue,
+            },
+            &target,
+            since,
+            &mut stdout,
+            POLL_INTERVAL,
+            presence.as_ref(),
+            &UNCONFIRMED_RECORDS,
+        )
+        .await;
+        if let Some(presence) = &presence {
+            presence.withdraw().await;
+        }
+        Some(streamed)
     }
 
     /// The session to stream and, when something names them, the database
@@ -280,6 +409,110 @@ pub(crate) fn own_reader_presence(
     )
 }
 
+/// The monitor endpoint to read `session_id`'s queue through: the one the
+/// launch handed this process for exactly that session
+/// ([`crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET`]), when the
+/// session is the one this process runs inside. Every sandbox hides the daemon
+/// database (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every
+/// other path"), so a session's own monitor inside one reads through the
+/// endpoint as it records through it.
+fn own_monitor_read_endpoint(
+    session_id: &str,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    use crate::notification_drain::{DrainReader, inherited_endpoint_for};
+    enclosing_session_from(&variable).filter(|enclosing| enclosing == session_id)?;
+    inherited_endpoint_for(DrainReader::Monitor, session_id, &variable)
+}
+
+/// How a sandbox hides the daemon database from this process, when it does
+/// (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+/// path"): the Linux sandbox binds `/dev/null` over it, so the path is there
+/// but is not a regular file; Seatbelt denies reading it, metadata included.
+/// `None` for a database this process can see, and for a missing one (which
+/// [`open_session_pool`] reports as such).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenDatabase {
+    /// The path is not a regular file here (a Linux sandbox's `/dev/null`).
+    NotARegularFile,
+    /// Reading it is denied here (a macOS Seatbelt deny rule).
+    ReadDenied,
+}
+
+pub(crate) fn database_hidden_here(database: &Path) -> Option<HiddenDatabase> {
+    match std::fs::metadata(database) {
+        Ok(metadata) if metadata.is_file() => None,
+        Ok(_) => Some(HiddenDatabase::NotARegularFile),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Some(HiddenDatabase::ReadDenied)
+        }
+        Err(_) => None,
+    }
+}
+
+/// The error `ah agent monitor` answers with when the daemon database is
+/// hidden here and no monitor endpoint serves the session, instead of the
+/// SQLite I/O error opening it would give
+/// (`specs/Agent-Notification-Channel.md` § "The command").
+///
+/// A monitor inside a sandbox reads a queue only through the monitor
+/// endpoint its launch binds, and that endpoint is scoped to the launch's own
+/// session. Following **another** session from inside a sandbox is therefore
+/// refused: no route reads another session's queue there, and none is given,
+/// because the sessions an agent launches publish their progress to the
+/// agent's own queue. The session's **own** monitor is refused only when its
+/// launch handed it no endpoint.
+pub(crate) fn refusal_for_hidden_database(
+    session_id: &str,
+    database: &Path,
+    hidden: HiddenDatabase,
+    reader: MonitorReader<'_>,
+) -> anyhow::Error {
+    let how = match hidden {
+        HiddenDatabase::NotARegularFile => "it is not a regular file here",
+        HiddenDatabase::ReadDenied => "reading it is denied here",
+    };
+    match reader {
+        MonitorReader::Own {
+            endpoint: Some(endpoint),
+        } => anyhow::anyhow!(
+            "cannot read session `{session_id}`'s notification queue: the sandbox hides the \
+             daemon database ({} — {how}) and nothing listens on the monitor endpoint its \
+             launch handed this monitor ({}); that launch has ended or never served it",
+            database.display(),
+            endpoint.display(),
+        ),
+        MonitorReader::Own { endpoint: None } => anyhow::anyhow!(
+            "cannot read session `{session_id}`'s notification queue: the sandbox hides the \
+             daemon database ({} — {how}) and the launch that built it handed this monitor no \
+             monitor endpoint ({} with {}). Launch the agent through a launcher that hosts one: \
+             `ah sandbox --session-id <ID>` on Linux, or `ah agent start`'s Linux local sandbox",
+            database.display(),
+            crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+            crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+        ),
+        MonitorReader::OtherSession => anyhow::anyhow!(
+            "cannot follow session `{session_id}` from inside this sandbox: the sandbox hides the \
+             daemon database ({} — {how}), and a monitor inside a sandbox reads only its own \
+             session's queue, through the monitor endpoint its launch binds. The sessions this \
+             agent launched publish their progress (session.finished, session.slow, \
+             issue.confirmed) to this agent's own queue: stream it with `ah agent monitor` and \
+             no --session, or follow the session from outside the sandbox",
+            database.display(),
+        ),
+    }
+}
+
+/// Whose queue a refused monitor was reading ([`refusal_for_hidden_database`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MonitorReader<'a> {
+    /// The session's own monitor, with the monitor endpoint its launch handed
+    /// it, if any.
+    Own { endpoint: Option<&'a Path> },
+    /// A monitor following a session other than the one it runs inside.
+    OtherSession,
+}
+
 /// The session this process runs inside, as an agent launch told it: the
 /// session bound into the agent's environment
 /// ([`BOUND_SESSION_ENV`](ah_agents::notification_capability::BOUND_SESSION_ENV)),
@@ -295,8 +528,9 @@ fn enclosing_session_from(variable: impl Fn(&str) -> Option<String>) -> Option<S
 }
 
 /// Where the session's own monitor starts when no `--since` is given: after
-/// the events the session's Active Proxy note (`proxy-inject`) has already
-/// delivered into this agent.
+/// the events the session's Active Proxy note (`proxy-inject`) or TUI
+/// injection (`tui-inject`) has already delivered into this agent — the
+/// furthest of the two (`ah_domain_types::tui_inject::AGENT_INJECTING_READERS`).
 ///
 /// The presence heartbeat is recorded and the note's position read in one
 /// write transaction ([`OwnReaderPresence::record_delivery`]). The note claims
@@ -313,13 +547,15 @@ pub(crate) async fn own_monitor_start(
     target: &ResolvedAgentSession,
 ) -> EventId {
     let position = match presence.record_delivery(NO_EVENT_SEEN).await {
-        Some(position) => Ok(position),
-        None => {
+        DeliveryRecord::Recorded { note_position } => Ok(note_position),
+        // Nothing is written on this answer, so the note's position read on
+        // its own is enough to start from; every later write is recorded.
+        DeliveryRecord::Unconfirmed | DeliveryRecord::Unrecordable => {
             queue
-                .reader_position(
+                .furthest_position(
                     &target.org_id,
                     &target.session_id,
-                    ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                    &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
                 )
                 .await
         }
@@ -332,7 +568,8 @@ pub(crate) async fn own_monitor_start(
                     operation = "agent_monitor",
                     session_id = %target.session_id,
                     after = position,
-                    "starting after the events the session's proxy note already delivered"
+                    "starting after the events the session's proxy note or TUI injection \
+                     already delivered"
                 );
             }
             position
@@ -365,6 +602,49 @@ pub struct OwnReaderPresence {
     org_id: String,
     session_id: String,
     warned: std::sync::atomic::AtomicBool,
+}
+
+/// What [`OwnReaderPresence::record_delivery`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryRecord {
+    /// The delivery is recorded, and the note and TUI injection had delivered
+    /// through `note_position` when it was: the monitor may write the events
+    /// past it.
+    Recorded {
+        /// How far the readers that write into the same agent had delivered.
+        note_position: EventId,
+    },
+    /// The record may not have been made — the endpoint failed or refused, or
+    /// the database write failed for a reason other than a database this
+    /// monitor may never write. A note may be running beside this monitor,
+    /// and without the record its claim is not refused, so the monitor writes
+    /// **nothing** on this answer and asks again
+    /// (`specs/Agent-Notification-Channel.md` § "No event twice, between the
+    /// note and the monitor": before every write, the monitor records).
+    Unconfirmed,
+    /// No route can ever record here: the launch handed this monitor no
+    /// endpoint and the database refuses it every write (`SQLITE_READONLY`).
+    /// A launch withholds the note from exactly such a session (§ "No event
+    /// twice …": a session whose monitor would have neither that endpoint nor
+    /// the database write gets no note), so the monitor streams, skipping
+    /// what the note's position — read on its own — says was delivered.
+    Unrecordable,
+}
+
+/// Whether `error` is SQLite refusing a write because this connection may
+/// never write the database (`SQLITE_READONLY` and its extended codes), as
+/// opposed to a transient failure such as a lock held past the busy timeout.
+///
+/// See <https://www.sqlite.org/rescode.html#readonly>.
+fn is_read_only_refusal(error: &ah_notification_routing::QueueError) -> bool {
+    const SQLITE_READONLY: i32 = 8;
+    match error {
+        ah_notification_routing::QueueError::Db(sqlx::Error::Database(error)) => error
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code & 0xff == SQLITE_READONLY),
+        _ => false,
+    }
 }
 
 /// What one exchange with the monitor endpoint came to.
@@ -457,36 +737,43 @@ impl OwnReaderPresence {
     /// is about to deliver them, and return how far the session's Active
     /// Proxy note has already delivered into the same agent
     /// (`MonitorPresence::record_delivery`, one write transaction, on the
-    /// trusted side when it goes through the endpoint). `None` when the
-    /// record could not be made — logged as for [`Self::heartbeat`].
-    pub(crate) async fn record_delivery(&self, through: EventId) -> Option<EventId> {
+    /// trusted side when it goes through the endpoint). A record that could
+    /// not be made is logged as for [`Self::heartbeat`] and answered as
+    /// [`DeliveryRecord::Unconfirmed`] or [`DeliveryRecord::Unrecordable`].
+    pub(crate) async fn record_delivery(&self, through: EventId) -> DeliveryRecord {
         use ah_notification_routing::drain_endpoint::{DrainOp, DrainResponse};
         match self.ask(DrainOp::RecordDelivery, Some(through)).await {
             Some(EndpointAnswer::Answered(DrainResponse::MonitorRecorded { note_position })) => {
-                return Some(note_position);
+                return DeliveryRecord::Recorded { note_position };
             }
             Some(EndpointAnswer::Answered(other)) => {
                 self.warn_once(&format_args!("the monitor endpoint refused: {other:?}"));
-                return None;
+                return DeliveryRecord::Unconfirmed;
             }
-            Some(EndpointAnswer::Failed) => return None,
+            Some(EndpointAnswer::Failed) => return DeliveryRecord::Unconfirmed,
             Some(EndpointAnswer::Unreachable) | None => {}
         }
         match self
             .presence
-            .record_delivery(
+            .record_delivery_above(
                 &self.org_id,
                 &self.session_id,
-                ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
                 through,
                 chrono::Utc::now(),
             )
             .await
         {
-            Ok(position) => Some(position),
+            Ok(note_position) => DeliveryRecord::Recorded { note_position },
             Err(error) => {
                 self.warn_once(&error);
-                None
+                // A launch that handed this monitor an endpoint may have handed
+                // the session a note, whatever the database allows here.
+                if self.endpoint.is_none() && is_read_only_refusal(&error) {
+                    DeliveryRecord::Unrecordable
+                } else {
+                    DeliveryRecord::Unconfirmed
+                }
             }
         }
     }
@@ -780,8 +1067,227 @@ pub async fn stream_events_with_presence<W: Write>(
     poll_interval: Duration,
     presence: Option<&OwnReaderPresence>,
 ) -> Result<()> {
+    stream_from(
+        &QueueSource::Database { queue, records },
+        target,
+        since,
+        out,
+        poll_interval,
+        presence,
+        &UNCONFIRMED_RECORDS,
+    )
+    .await
+}
+
+/// Where a monitor reads its session's lifecycle and events.
+enum QueueSource<'a> {
+    /// The daemon database, directly.
+    Database {
+        queue: &'a AgentEventQueue,
+        records: &'a dyn AgentSessionRecords,
+    },
+    /// The monitor endpoint the launch bound outside the sandbox, which reads
+    /// the database on the trusted side (`DrainOp::Read`). `queue` is the
+    /// (hidden, lazily opened) database, for the note position's fallback.
+    Endpoint {
+        socket: &'a Path,
+        queue: &'a AgentEventQueue,
+    },
+}
+
+/// One poll of a [`QueueSource`]: the lifecycle observed **before** the
+/// events, the events after the cursor, and how many more wait beyond them.
+struct Poll {
+    lifecycle: SessionLifecycle,
+    events: Vec<ah_notification_routing::NotificationEvent>,
+    remaining: usize,
+}
+
+impl QueueSource<'_> {
+    fn queue(&self) -> &AgentEventQueue {
+        match self {
+            Self::Database { queue, .. } | Self::Endpoint { queue, .. } => queue,
+        }
+    }
+
+    async fn poll(&self, target: &ResolvedAgentSession, cursor: EventId) -> Result<Poll> {
+        match self {
+            Self::Database { queue, records } => {
+                let lifecycle = match records
+                    .resolve_within_org(&target.org_id, &target.session_id)
+                    .await
+                    .context("could not re-read the session record")?
+                {
+                    Some(resolved) => resolved.lifecycle,
+                    None => {
+                        // The record was removed while we streamed.  For a
+                        // reader that is termination, not an error: there is
+                        // nothing left to produce events.
+                        warn!(
+                            component = "ah-cli",
+                            operation = "agent_monitor",
+                            session_id = %target.session_id,
+                            "the session record disappeared; treating it as the end of the \
+                             stream"
+                        );
+                        SessionLifecycle::Ended
+                    }
+                };
+                let events = queue
+                    .read_from(&target.org_id, &target.session_id, cursor)
+                    .await
+                    .context("could not read the session's notification queue")?;
+                Ok(Poll {
+                    lifecycle,
+                    events,
+                    remaining: 0,
+                })
+            }
+            Self::Endpoint { socket, .. } => {
+                use ah_notification_routing::drain_endpoint::{
+                    DrainOp, DrainRequest, DrainResponse, exchange,
+                };
+                match exchange(socket, &DrainRequest::monitor(DrainOp::Read, Some(cursor)))
+                    .await
+                    .context("could not read the session's queue through its monitor endpoint")?
+                {
+                    DrainResponse::MonitorEvents {
+                        ended,
+                        events,
+                        remaining,
+                        ..
+                    } => Ok(Poll {
+                        lifecycle: if ended {
+                            SessionLifecycle::Ended
+                        } else {
+                            SessionLifecycle::Live
+                        },
+                        events,
+                        remaining,
+                    }),
+                    DrainResponse::Refused { reason } => {
+                        bail!("the monitor endpoint refused to read the session's queue: {reason}")
+                    }
+                    other => bail!("the monitor endpoint answered a read with {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// How a session's own monitor treats delivery records that are not
+/// confirmed ([`DeliveryRecord::Unconfirmed`]).
+#[derive(Debug, Clone, Copy)]
+struct UnconfirmedRecordPolicy {
+    /// How long, once the session has ended, the monitor keeps asking to
+    /// record a delivery that was not confirmed before it gives up on the
+    /// events it could not record (and exits with an error rather than
+    /// writing them unrecorded). While the session is live it keeps asking.
+    grace_after_end: Duration,
+    /// How often, at most, a run of unconfirmed records is warned about while
+    /// it lasts. Its first record is warned about at once.
+    warning_interval: Duration,
+}
+
+/// The policy every monitor runs with (`specs/Agent-Notification-Channel.md`
+/// § "No event twice, between the note and the monitor", and § "Logging").
+const UNCONFIRMED_RECORDS: UnconfirmedRecordPolicy = UnconfirmedRecordPolicy {
+    grace_after_end: Duration::from_secs(30),
+    warning_interval: Duration::from_secs(60),
+};
+
+/// A run of consecutive delivery records that were not confirmed.
+#[derive(Debug, Default)]
+struct UnconfirmedRun {
+    /// Unconfirmed records in this run.
+    attempts: u32,
+    /// When the run's first record was answered.
+    started: Option<std::time::Instant>,
+    /// When the run's first record answered after the session had ended was.
+    since_end: Option<std::time::Instant>,
+    /// When the run was last warned about, and its attempt count then.
+    last_warning: Option<(std::time::Instant, u32)>,
+}
+
+/// What one more unconfirmed record means for its run.
+#[derive(Debug, PartialEq, Eq)]
+enum UnconfirmedStep {
+    /// Keep asking, without a warning now.
+    Retry,
+    /// Keep asking, and warn: the run has lasted `withheld_for`, with
+    /// `attempts_since_warning` records since the previous warning (all of
+    /// them, on the first) and `attempts` in all.
+    Warn {
+        withheld_for: Duration,
+        attempts: u32,
+        attempts_since_warning: u32,
+    },
+    /// The session has ended and the grace has run out: give up.
+    GiveUp { attempts: u32 },
+}
+
+impl UnconfirmedRun {
+    /// Count one more unconfirmed record, answered at `now`.
+    fn unconfirmed(
+        &mut self,
+        now: std::time::Instant,
+        ended: bool,
+        policy: &UnconfirmedRecordPolicy,
+    ) -> UnconfirmedStep {
+        self.attempts += 1;
+        let started = *self.started.get_or_insert(now);
+        if ended {
+            let since_end = *self.since_end.get_or_insert(now);
+            if now.duration_since(since_end) >= policy.grace_after_end {
+                return UnconfirmedStep::GiveUp {
+                    attempts: self.attempts,
+                };
+            }
+        }
+        let due = self
+            .last_warning
+            .is_none_or(|(at, _)| now.duration_since(at) >= policy.warning_interval);
+        if !due {
+            return UnconfirmedStep::Retry;
+        }
+        let attempts_since_warning =
+            self.attempts - self.last_warning.map_or(0, |(_, attempts)| attempts);
+        self.last_warning = Some((now, self.attempts));
+        UnconfirmedStep::Warn {
+            withheld_for: now.duration_since(started),
+            attempts: self.attempts,
+            attempts_since_warning,
+        }
+    }
+
+    /// A record was confirmed at `now`: end the run, and return its attempt
+    /// count and length if it was warned about (so its end is reported too).
+    fn recorded(&mut self, now: std::time::Instant) -> Option<(u32, Duration)> {
+        let run = std::mem::take(self);
+        run.last_warning.map(|_| {
+            (
+                run.attempts,
+                run.started.map_or(Duration::ZERO, |at| now.duration_since(at)),
+            )
+        })
+    }
+}
+
+/// [`stream_events_with_presence`] over either [`QueueSource`].
+async fn stream_from<W: Write>(
+    source: &QueueSource<'_>,
+    target: &ResolvedAgentSession,
+    since: EventId,
+    out: &mut W,
+    poll_interval: Duration,
+    presence: Option<&OwnReaderPresence>,
+    unconfirmed_policy: &UnconfirmedRecordPolicy,
+) -> Result<()> {
+    let queue = source.queue();
     let mut cursor = since;
     let mut last_heartbeat: Option<std::time::Instant> = None;
+    // The current run of delivery records that were not confirmed.
+    let mut unconfirmed = UnconfirmedRun::default();
     loop {
         if let Some(presence) = presence {
             if last_heartbeat.is_none_or(|at| at.elapsed() >= MONITOR_PRESENCE_HEARTBEAT) {
@@ -789,30 +1295,11 @@ pub async fn stream_events_with_presence<W: Write>(
                 last_heartbeat = Some(std::time::Instant::now());
             }
         }
-        let lifecycle = match records
-            .resolve_within_org(&target.org_id, &target.session_id)
-            .await
-            .context("could not re-read the session record")?
-        {
-            Some(resolved) => resolved.lifecycle,
-            None => {
-                // The record was removed while we streamed.  For a reader
-                // that is termination, not an error: there is nothing left
-                // to produce events.
-                warn!(
-                    component = "ah-cli",
-                    operation = "agent_monitor",
-                    session_id = %target.session_id,
-                    "the session record disappeared; treating it as the end of the stream"
-                );
-                SessionLifecycle::Ended
-            }
-        };
-
-        let events = queue
-            .read_from(&target.org_id, &target.session_id, cursor)
-            .await
-            .context("could not read the session's notification queue")?;
+        let Poll {
+            lifecycle,
+            events,
+            remaining,
+        } = source.poll(target, cursor).await?;
         // The session's own monitor records how far it is about to write
         // **before** it writes, and in the same transaction learns how far the
         // session's Active Proxy note has delivered into the same agent. The
@@ -823,15 +1310,85 @@ pub async fn stream_events_with_presence<W: Write>(
         let mut note_position = NO_EVENT_SEEN;
         if let (Some(presence), Some(last)) = (presence, events.last()) {
             note_position = match presence.record_delivery(last.id).await {
-                Some(position) => position,
-                // The record could not be made (a failed endpoint exchange,
-                // or a database write denied with no endpoint): the note's
-                // position is still readable, if not atomically.
-                None => queue
-                    .reader_position(
+                DeliveryRecord::Recorded { note_position } => {
+                    if let Some((attempts, withheld_for)) =
+                        unconfirmed.recorded(std::time::Instant::now())
+                    {
+                        info!(
+                            component = "ah-cli",
+                            operation = "agent_monitor",
+                            session_id = %target.session_id,
+                            through = last.id,
+                            attempts,
+                            withheld_secs = withheld_for.as_secs(),
+                            "the delivery record is confirmed again; writing the events it \
+                             withheld"
+                        );
+                    }
+                    note_position
+                }
+                // The record may not have been made (a failed or refused
+                // endpoint exchange, a lock held past the busy timeout), so
+                // the note's claim of these events may not be refused: write
+                // none of them, and record again after the poll interval. The
+                // cursor stays, so nothing is skipped.
+                DeliveryRecord::Unconfirmed => {
+                    match unconfirmed.unconfirmed(
+                        std::time::Instant::now(),
+                        lifecycle.has_ended(),
+                        unconfirmed_policy,
+                    ) {
+                        UnconfirmedStep::GiveUp { attempts } => bail!(
+                            "could not record this monitor's delivery of session `{}`'s events \
+                             after {} through {} before writing them ({attempts} attempts), and \
+                             the session has ended; they are not written, so the session's \
+                             proxy note may still deliver them, never both",
+                            target.session_id,
+                            cursor,
+                            last.id
+                        ),
+                        // A record that stays unconfirmed withholds every
+                        // event the session queues meanwhile, which must not
+                        // go unnoticed for as long as it lasts.
+                        UnconfirmedStep::Warn {
+                            withheld_for,
+                            attempts,
+                            attempts_since_warning,
+                        } => warn!(
+                            component = "ah-cli",
+                            operation = "agent_monitor",
+                            session_id = %target.session_id,
+                            after = cursor,
+                            through = last.id,
+                            attempts,
+                            attempts_since_warning,
+                            withheld_secs = withheld_for.as_secs(),
+                            "the delivery record is not confirmed; this monitor writes none of \
+                             the session's events until one is, and the session's proxy note \
+                             may deliver them meanwhile"
+                        ),
+                        UnconfirmedStep::Retry => debug!(
+                            component = "ah-cli",
+                            operation = "agent_monitor",
+                            session_id = %target.session_id,
+                            after = cursor,
+                            through = last.id,
+                            attempt = unconfirmed.attempts,
+                            "the delivery record was not confirmed; writing nothing and \
+                             recording again"
+                        ),
+                    }
+                    tokio::time::sleep(poll_interval).await;
+                    continue;
+                }
+                // No route can ever record here, and such a session gets no
+                // note: the note's position is still readable, if not
+                // atomically.
+                DeliveryRecord::Unrecordable => queue
+                    .furthest_position(
                         &target.org_id,
                         &target.session_id,
-                        ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                        &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
                     )
                     .await
                     .unwrap_or(NO_EVENT_SEEN),
@@ -867,6 +1424,11 @@ pub async fn stream_events_with_presence<W: Write>(
             out.flush().context("could not flush stdout")?;
         }
 
+        if remaining > 0 {
+            // More events already wait: read them before deciding anything,
+            // so an ended session's stream still closes only after its last.
+            continue;
+        }
         if lifecycle.has_ended() {
             info!(
                 component = "ah-cli",
@@ -1266,9 +1828,12 @@ mod tests {
     }
 
     /// A tiny deterministic generator, so the interleaving below varies per
-    /// run (the seed is logged) without a dependency.
+    /// run (the seed is logged) without a dependency. Used only by the
+    /// Unix-only drain-endpoint tests.
+    #[cfg(unix)]
     struct Jitter(u64);
 
+    #[cfg(unix)]
     impl Jitter {
         fn next(&mut self, bound: u64) -> u64 {
             self.0 ^= self.0 << 13;
@@ -1299,6 +1864,10 @@ mod tests {
     /// event a claim took while it was not looking, or if the endpoint does
     /// not record a sandboxed monitor's delivery and read the note's position
     /// in one write transaction.
+    ///
+    /// Unix-only: it binds a `notification_drain::NotificationDrainEndpoint`,
+    /// which exists only on Unix, so the Windows test build did not compile.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn the_note_and_the_own_monitor_never_deliver_one_event_twice_under_concurrency() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;
@@ -1313,9 +1882,17 @@ mod tests {
         const ORG: &str = "org-race";
         const SESSION: &str = "ses-race";
         const EVENTS: u64 = 240;
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0x9e37_79b9, |elapsed| elapsed.as_nanos() as u64)
+        // A failing run's seed (in its log) replays its jitter with
+        // `AH_TEST_MONITOR_RACE_SEED=<seed>`; the interleaving still varies
+        // with the scheduler.
+        let seed = std::env::var("AH_TEST_MONITOR_RACE_SEED")
+            .ok()
+            .and_then(|seed| seed.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0x9e37_79b9, |elapsed| elapsed.as_nanos() as u64)
+            })
             | 1;
         let log_path = std::env::temp_dir().join(format!(
             "ah-monitor-note-concurrency-{}-{seed}.log",
@@ -1373,6 +1950,7 @@ mod tests {
                 let queue = AgentEventQueue::new(pool, AdmissionAllowlist::new());
                 let mut jitter = Jitter(seed.rotate_left(17 + index as u32) | 1);
                 let mut claimed: Vec<u64> = Vec::new();
+                let mut failed_claims = 0_usize;
                 let mut idle_after_done = 0;
                 loop {
                     let peek = queue
@@ -1389,7 +1967,7 @@ mod tests {
                         if done.load(Ordering::SeqCst) {
                             idle_after_done += 1;
                             if idle_after_done > 40 {
-                                return claimed;
+                                return (claimed, failed_claims);
                             }
                         }
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1405,7 +1983,10 @@ mod tests {
                     } else {
                         chrono::Utc::now()
                     };
-                    let outcome = queue
+                    // A claim whose write transaction failed (a lock held past
+                    // the busy timeout, under load) committed nothing, and the
+                    // note delivers nothing for it, as `NoteInjector` does.
+                    match queue
                         .claim_unless_monitor_attached(
                             ORG,
                             SESSION,
@@ -1414,9 +1995,12 @@ mod tests {
                             now,
                         )
                         .await
-                        .expect("claim");
-                    if outcome == ClaimOutcome::Claimed {
-                        claimed.extend(peek.events.iter().map(|event| event.id));
+                    {
+                        Ok(ClaimOutcome::Claimed) => {
+                            claimed.extend(peek.events.iter().map(|event| event.id));
+                        }
+                        Ok(_) => {}
+                        Err(_) => failed_claims += 1,
                     }
                 }
             }));
@@ -1492,8 +2076,10 @@ mod tests {
         let monitor: BTreeSet<u64> = monitor_written.iter().copied().collect();
         let mut noted = BTreeSet::new();
         let mut twice_by_notes = Vec::new();
-        for (index, claims) in note_claims.iter().enumerate() {
-            report.push_str(&format!("claimant {index} took {claims:?}\n"));
+        for (index, (claims, failed)) in note_claims.iter().enumerate() {
+            report.push_str(&format!(
+                "claimant {index} took {claims:?} ({failed} claims failed)\n"
+            ));
             for id in claims {
                 if !noted.insert(*id) {
                     twice_by_notes.push(*id);
@@ -1522,6 +2108,588 @@ mod tests {
         let _ = std::fs::remove_file(&log_path);
     }
 
+    /// Append the three `session.finished` events the unconfirmed-record
+    /// tests stream, as the session's spawned children would, and return
+    /// their ids in order.
+    async fn append_three_events(
+        store: &NotificationStore,
+        org: &str,
+        session: &str,
+    ) -> Vec<EventId> {
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            EventKind::new("session.finished").expect("kind"),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        let appender = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let mut appended = Vec::new();
+        for summary in ["one", "two", "three"] {
+            appended.push(appender.append(org, session, event(summary)).await.expect("append").id);
+        }
+        appended
+    }
+
+    /// Stream `target` (kept live, so the monitor keeps asking) through a
+    /// monitor whose every delivery record is unconfirmed, stop it after
+    /// many polls as a killed monitor is, and assert that it wrote nothing.
+    async fn assert_an_unconfirmed_monitor_writes_nothing(
+        queue: &AgentEventQueue,
+        presence: &OwnReaderPresence,
+        target: &ResolvedAgentSession,
+    ) {
+        let records = ScriptedRecords::new(
+            &target.org_id,
+            &target.session_id,
+            &[SessionLifecycle::Live],
+        );
+        let mut out = Vec::new();
+        let streamed = tokio::time::timeout(
+            Duration::from_millis(500),
+            stream_events_with_presence(
+                queue,
+                &records,
+                target,
+                NO_EVENT_SEEN,
+                &mut out,
+                Duration::from_millis(1),
+                Some(presence),
+            ),
+        )
+        .await;
+        let written: Vec<u64> = String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("event")["id"]
+                    .as_u64()
+                    .expect("id")
+            })
+            .collect();
+        assert!(
+            written.is_empty(),
+            "the monitor wrote {written:?} without a confirmed record (stream: {streamed:?})"
+        );
+        assert!(
+            streamed.is_err(),
+            "a live stream whose records are not confirmed keeps asking: {streamed:?}"
+        );
+    }
+
+    /// The note's side of an unconfirmed monitor record: nothing recorded the
+    /// monitor's delivery, so the note's claim of the same events — judged
+    /// with the monitor's presence absent — wins, and it delivers each event
+    /// exactly once.
+    async fn assert_the_note_delivers_every_event(
+        path: &Path,
+        target: &ResolvedAgentSession,
+        appended: &[EventId],
+    ) {
+        use ah_domain_types::proxy_note::PROXY_INJECT_READER;
+        use ah_notification_routing::{BatchClaim, ClaimOutcome, MONITOR_DELIVERED_READER};
+
+        let (org, session) = (target.org_id.as_str(), target.session_id.as_str());
+        let note = AgentEventQueue::new(
+            open_session_pool(path).await.expect("note pool"),
+            AdmissionAllowlist::new(),
+        );
+        let peek = note
+            .peek_for_reader_above(
+                org,
+                session,
+                PROXY_INJECT_READER,
+                &[MONITOR_DELIVERED_READER],
+                8,
+            )
+            .await
+            .expect("peek");
+        let noted: Vec<u64> = peek.events.iter().map(|event| event.id).collect();
+        assert_eq!(
+            noted, appended,
+            "the note sees every event the monitor did not write"
+        );
+        let through = *appended.last().expect("events were appended");
+        assert_eq!(
+            note.claim_unless_monitor_attached(
+                org,
+                session,
+                PROXY_INJECT_READER,
+                BatchClaim::of(&peek, through),
+                chrono::Utc::now(),
+            )
+            .await
+            .expect("claim"),
+            ClaimOutcome::Claimed
+        );
+    }
+
+    /// The root cause the concurrency test above caught on a loaded Linux
+    /// host, made deterministic: a session's own monitor whose delivery
+    /// record is **not confirmed** — here its endpoint refuses every request,
+    /// as it answers a record that failed on the trusted side (a lock held
+    /// past the busy timeout) — must write nothing, because the
+    /// `monitor-delivered` row did not move and the note's claim of the same
+    /// events is not refused. The note then delivers every event exactly
+    /// once.
+    ///
+    /// Fails if the monitor writes events after a record it could not make
+    /// (the fallback that read the note's position on its own and wrote
+    /// anyway: "the note and the monitor both delivered [1, 2, 3]").
+    ///
+    /// Unix-only: it binds a `notification_drain::NotificationDrainEndpoint`,
+    /// which exists only on Unix. The same contract with no endpoint at all
+    /// runs on every platform in
+    /// `an_own_monitor_whose_delivery_record_meets_a_held_write_lock_writes_nothing`.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_own_monitor_whose_delivery_record_is_not_confirmed_writes_nothing() {
+        use ah_notification_routing::MonitorPresence;
+
+        const ORG: &str = "org-unconfirmed";
+        const SESSION: &str = "ses-unconfirmed";
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("daemon.sqlite");
+        let store = daemon_database(&path, ORG, SESSION).await;
+        let appended = append_three_events(&store, ORG, SESSION).await;
+        // An endpoint that answers every monitor request with a refusal: it
+        // is scoped to an organization the session is not recorded in.
+        let endpoint = crate::notification_drain::NotificationDrainEndpoint::bind(
+            crate::notification_drain::NotificationDrainScope::new(
+                SESSION,
+                "org-not-recording-it",
+                path.clone(),
+                crate::notification_drain::DrainReader::Monitor,
+            ),
+        )
+        .expect("bind the monitor endpoint");
+        let target = ResolvedAgentSession {
+            session_id: SESSION.to_string(),
+            org_id: ORG.to_string(),
+            status: "running".to_string(),
+            lifecycle: SessionLifecycle::Live,
+        };
+        let read_only = read_only_pool(&path).await;
+        let queue = AgentEventQueue::new(read_only.clone(), AdmissionAllowlist::new());
+        let presence = OwnReaderPresence::new(MonitorPresence::new(read_only.clone()), &target)
+            .through_endpoint(endpoint.socket_path().to_path_buf());
+        assert_eq!(
+            presence.record_delivery(appended[2]).await,
+            DeliveryRecord::Unconfirmed,
+            "a refused record is not confirmed"
+        );
+        assert_an_unconfirmed_monitor_writes_nothing(&queue, &presence, &target).await;
+        assert_the_note_delivers_every_event(&path, &target, &appended).await;
+        drop(endpoint);
+    }
+
+    /// The same contract for a monitor that records through the database
+    /// itself — the only way on a platform with no drain endpoint (Windows),
+    /// and the unsandboxed way everywhere: while another connection holds
+    /// the database's write lock past the monitor's busy timeout (the root
+    /// cause above, met directly), every delivery record fails without being
+    /// a read-only refusal, so it is [`DeliveryRecord::Unconfirmed`] and the
+    /// monitor writes nothing. Once the lock is released, the note delivers
+    /// every event exactly once.
+    ///
+    /// Fails if the monitor writes events after a record that failed on a
+    /// held lock, or if such a failure is taken for a database that refuses
+    /// every write ([`DeliveryRecord::Unrecordable`], which streams without a
+    /// record).
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[tokio::test]
+    async fn an_own_monitor_whose_delivery_record_meets_a_held_write_lock_writes_nothing() {
+        use ah_notification_routing::MonitorPresence;
+        use sqlx::Connection as _;
+
+        const ORG: &str = "org-locked";
+        const SESSION: &str = "ses-locked";
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("daemon.sqlite");
+        let store = daemon_database(&path, ORG, SESSION).await;
+        let appended = append_three_events(&store, ORG, SESSION).await;
+        let target = ResolvedAgentSession {
+            session_id: SESSION.to_string(),
+            org_id: ORG.to_string(),
+            status: "running".to_string(),
+            lifecycle: SessionLifecycle::Live,
+        };
+        // The monitor's own writable pool, with a busy timeout short enough
+        // that every record gives up within the stream's bound. The database
+        // is in WAL mode (`NotificationStore`), so its reads go on under the
+        // held write lock and only the records fail.
+        let monitor_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(false)
+                    .busy_timeout(Duration::from_millis(20)),
+            )
+            .await
+            .expect("monitor pool");
+        let queue = AgentEventQueue::new(monitor_pool.clone(), AdmissionAllowlist::new());
+        let presence = OwnReaderPresence::new(MonitorPresence::new(monitor_pool), &target);
+
+        let mut holder = sqlx::sqlite::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(false),
+        )
+        .await
+        .expect("lock holder connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut holder)
+            .await
+            .expect("take the write lock");
+        assert_eq!(
+            presence.record_delivery(appended[2]).await,
+            DeliveryRecord::Unconfirmed,
+            "a record that failed on a held lock is not confirmed"
+        );
+        assert_an_unconfirmed_monitor_writes_nothing(&queue, &presence, &target).await;
+        sqlx::query("ROLLBACK")
+            .execute(&mut holder)
+            .await
+            .expect("release the write lock");
+        holder.close().await.expect("close the lock holder");
+
+        assert_the_note_delivers_every_event(&path, &target, &appended).await;
+    }
+
+    /// A session with three queued events, read by its own monitor through a
+    /// monitor endpoint that refuses every request (so every delivery record
+    /// is [`DeliveryRecord::Unconfirmed`]). The endpoint and the directory
+    /// holding the database must outlive the stream.
+    #[cfg(unix)]
+    struct RefusedMonitorFixture {
+        _directory: tempfile::TempDir,
+        endpoint: crate::notification_drain::NotificationDrainEndpoint,
+        target: ResolvedAgentSession,
+        queue: AgentEventQueue,
+        appended: Vec<EventId>,
+    }
+
+    #[cfg(unix)]
+    impl RefusedMonitorFixture {
+        const ORG: &str = "org-refused";
+        const SESSION: &str = "ses-refused";
+
+        async fn new() -> Self {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let path = directory.path().join("daemon.sqlite");
+            let store = daemon_database(&path, Self::ORG, Self::SESSION).await;
+            let appended = append_three_events(&store, Self::ORG, Self::SESSION).await;
+            // Scoped to an organization the session is not recorded in, the
+            // endpoint refuses every monitor request.
+            let endpoint = crate::notification_drain::NotificationDrainEndpoint::bind(
+                crate::notification_drain::NotificationDrainScope::new(
+                    Self::SESSION,
+                    "org-not-recording-it",
+                    path.clone(),
+                    crate::notification_drain::DrainReader::Monitor,
+                ),
+            )
+            .expect("bind the monitor endpoint");
+            let target = ResolvedAgentSession {
+                session_id: Self::SESSION.to_string(),
+                org_id: Self::ORG.to_string(),
+                status: "running".to_string(),
+                lifecycle: SessionLifecycle::Live,
+            };
+            let queue =
+                AgentEventQueue::new(read_only_pool(&path).await, AdmissionAllowlist::new());
+            Self {
+                _directory: directory,
+                endpoint,
+                target,
+                queue,
+                appended,
+            }
+        }
+
+        async fn presence(&self) -> OwnReaderPresence {
+            let pool = read_only_pool(&self._directory.path().join("daemon.sqlite")).await;
+            OwnReaderPresence::new(
+                ah_notification_routing::MonitorPresence::new(pool),
+                &self.target,
+            )
+            .through_endpoint(self.endpoint.socket_path().to_path_buf())
+        }
+
+        /// Stream with `policy` for at most `bound`, as the session goes
+        /// through `lifecycles`.
+        async fn stream(
+            &self,
+            lifecycles: &[SessionLifecycle],
+            policy: &UnconfirmedRecordPolicy,
+            bound: Duration,
+        ) -> (Result<Result<()>, tokio::time::error::Elapsed>, Vec<u8>) {
+            let presence = self.presence().await;
+            let records = ScriptedRecords::new(Self::ORG, Self::SESSION, lifecycles);
+            let mut out = Vec::new();
+            let streamed = tokio::time::timeout(
+                bound,
+                stream_from(
+                    &QueueSource::Database {
+                        queue: &self.queue,
+                        records: &records,
+                    },
+                    &self.target,
+                    NO_EVENT_SEEN,
+                    &mut out,
+                    Duration::from_millis(1),
+                    Some(&presence),
+                    policy,
+                ),
+            )
+            .await;
+            (streamed, out)
+        }
+    }
+
+    /// Once the session has ended, a monitor whose delivery records stay
+    /// unconfirmed gives up after the grace (30 s in production, a few
+    /// milliseconds here) with an error naming the range of events it
+    /// abandoned, and writes none of them; it keeps asking until then.
+    ///
+    /// Fails if the monitor gives up at once, never gives up on an ended
+    /// session, writes the events unrecorded, or names no range.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_sessions_monitor_gives_up_on_unconfirmed_events_naming_them() {
+        let fixture = RefusedMonitorFixture::new().await;
+        let grace = Duration::from_millis(150);
+        let policy = UnconfirmedRecordPolicy {
+            grace_after_end: grace,
+            warning_interval: Duration::from_secs(3600),
+        };
+        let started = std::time::Instant::now();
+        let (streamed, out) = fixture
+            .stream(&[SessionLifecycle::Ended], &policy, Duration::from_secs(30))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            out.is_empty(),
+            "the monitor wrote {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let error = streamed
+            .expect("an ended session's monitor gives up within its grace")
+            .expect_err("giving up is an error");
+        let message = format!("{error:#}");
+        let range = format!("after {NO_EVENT_SEEN} through {}", fixture.appended[2]);
+        assert!(
+            message.contains(&range) && message.contains(RefusedMonitorFixture::SESSION),
+            "the error names the session and the abandoned range ({range}): {message}"
+        );
+        assert!(
+            elapsed >= grace,
+            "the monitor gave up after {elapsed:?}, before its {grace:?} grace"
+        );
+        assert!(
+            !message.contains("(1 attempts)"),
+            "the monitor asked again before giving up: {message}"
+        );
+    }
+
+    /// The warnings of a run of unconfirmed records: the first at once, then
+    /// at most one per interval, counting the attempts since the previous
+    /// one; the run's end is reported once it was warned about; and an ended
+    /// session's run gives up after the grace.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn a_run_of_unconfirmed_records_is_warned_about_once_per_interval() {
+        let policy = UnconfirmedRecordPolicy {
+            grace_after_end: Duration::from_secs(30),
+            warning_interval: Duration::from_secs(60),
+        };
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut run = UnconfirmedRun::default();
+        assert_eq!(
+            run.unconfirmed(at(0), false, &policy),
+            UnconfirmedStep::Warn {
+                withheld_for: Duration::ZERO,
+                attempts: 1,
+                attempts_since_warning: 1,
+            }
+        );
+        for secs in 1..60 {
+            assert_eq!(
+                run.unconfirmed(at(secs), false, &policy),
+                UnconfirmedStep::Retry
+            );
+        }
+        assert_eq!(
+            run.unconfirmed(at(60), false, &policy),
+            UnconfirmedStep::Warn {
+                withheld_for: Duration::from_secs(60),
+                attempts: 61,
+                attempts_since_warning: 60,
+            }
+        );
+        assert_eq!(
+            run.unconfirmed(at(61), false, &policy),
+            UnconfirmedStep::Retry
+        );
+        assert_eq!(
+            run.recorded(at(62)),
+            Some((62, Duration::from_secs(62))),
+            "the end of a warned-about run is reported"
+        );
+        assert_eq!(
+            run.unconfirmed(at(63), false, &policy),
+            UnconfirmedStep::Warn {
+                withheld_for: Duration::ZERO,
+                attempts: 1,
+                attempts_since_warning: 1,
+            },
+            "a confirmed record starts a new run"
+        );
+
+        // Once the session has ended, the grace counts from the first record
+        // answered after the end.
+        let mut ended = UnconfirmedRun::default();
+        assert!(matches!(
+            ended.unconfirmed(at(0), false, &policy),
+            UnconfirmedStep::Warn { .. }
+        ));
+        assert_eq!(
+            ended.unconfirmed(at(10), true, &policy),
+            UnconfirmedStep::Retry
+        );
+        assert_eq!(
+            ended.unconfirmed(at(39), true, &policy),
+            UnconfirmedStep::Retry
+        );
+        assert_eq!(
+            ended.unconfirmed(at(40), true, &policy),
+            UnconfirmedStep::GiveUp { attempts: 4 }
+        );
+    }
+
+    /// While a live session's delivery records stay unconfirmed, the monitor
+    /// says so at `warn` repeatedly — not only on the first failure — and
+    /// otherwise logs each retry at `debug`.
+    ///
+    /// Fails if a persistent failure is warned about only once (the rest at
+    /// `debug`), or if every retry is a warning.
+    ///
+    /// The log is captured by a thread-scoped subscriber, and `tracing`
+    /// caches whether a callsite is enabled across every subscriber in the
+    /// process: beside other tests' subscribers (a plain `cargo test` runs
+    /// them all in one process) a scoped one can miss events. So the body runs
+    /// in a child copy of the test binary that runs this test alone.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed() {
+        const TEST_PATH: &str = "agent::monitor::tests::a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed";
+        const CHILD_ENV: &str = "AH_CLI_MONITOR_WARNING_TEST_ALONE";
+        if std::env::var(CHILD_ENV).as_deref() != Ok(TEST_PATH) {
+            let output =
+                tokio::process::Command::new(std::env::current_exe().expect("current_exe"))
+                    .args(["--exact", TEST_PATH, "--nocapture", "--test-threads=1"])
+                    .env(CHILD_ENV, TEST_PATH)
+                    .output()
+                    .await
+                    .expect("run the test alone in a child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the test failed alone (status {:?}):\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        #[derive(Clone, Default)]
+        struct CapturedLog(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("captured log").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
+            type Writer = Self;
+            fn make_writer(&self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let fixture = RefusedMonitorFixture::new().await;
+        let policy = UnconfirmedRecordPolicy {
+            grace_after_end: Duration::from_secs(30),
+            warning_interval: Duration::from_secs(1),
+        };
+        let captured = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let (streamed, out) = fixture
+            .stream(
+                &[SessionLifecycle::Live],
+                &policy,
+                Duration::from_millis(3500),
+            )
+            .await;
+        drop(guard);
+        assert!(
+            streamed.is_err(),
+            "a live session's monitor keeps asking: {streamed:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "the monitor wrote {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let log =
+            String::from_utf8(captured.0.lock().expect("captured log").clone()).expect("utf-8");
+        let warnings = log
+            .lines()
+            .filter(|line| {
+                line.contains("WARN") && line.contains("the delivery record is not confirmed")
+            })
+            .count();
+        let retries = log
+            .lines()
+            .filter(|line| {
+                line.contains("DEBUG") && line.contains("the delivery record was not confirmed")
+            })
+            .count();
+        assert!(
+            warnings >= 2,
+            "a persistent failure is warned about more than once ({warnings} warnings, {retries} quiet retries):\n{log}"
+        );
+        assert!(
+            retries > warnings,
+            "retries within an interval stay at debug ({warnings} warnings, {retries} quiet retries)"
+        );
+    }
+
     /// A daemon database as `ah-server` keeps it — the local schema (the
     /// `sessions` record a drain endpoint resolves) and the notification
     /// store — holding `session` in `org`.
@@ -1545,7 +2713,8 @@ mod tests {
     }
 
     /// The database as a monitor inside a static sandbox sees it: readable,
-    /// every write refused.
+    /// every write refused. Used only by the Unix-only drain-endpoint tests.
+    #[cfg(unix)]
     async fn read_only_pool(path: &Path) -> sqlx::SqlitePool {
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(path)
@@ -1575,6 +2744,10 @@ mod tests {
     /// Fails if a monitor handed an endpoint records through its read-only
     /// database instead (the control's duplicate), or if the endpoint does not
     /// record the session's monitor rows.
+    ///
+    /// Unix-only: it binds a `notification_drain::NotificationDrainEndpoint`,
+    /// which exists only on Unix, so the Windows test build did not compile.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sandboxed_own_monitor_records_its_deliveries_through_its_endpoint() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;
@@ -1753,6 +2926,25 @@ mod tests {
         );
     }
 
+    /// A process environment holding exactly `pairs`, as the `variable`
+    /// lookup the endpoint resolution reads.
+    fn environment(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        move |name| pairs.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+    }
+
+    /// The monitor endpoint a launch hands down, absolute on the platform the
+    /// tests run on ([`ah_test_paths::platform_absolute`]): an endpoint is
+    /// taken only when absolute
+    /// ([`crate::notification_drain::inherited_endpoint_for`]), and on
+    /// Windows a rooted path without a drive is not.
+    fn monitor_socket() -> String {
+        ah_test_paths::platform_absolute("/run/ah/mon-x/drain.sock")
+    }
+
     /// The session's own monitor records through the monitor endpoint its
     /// launch handed the agent for exactly its session, and through the
     /// database otherwise; a monitor watching another session records nothing.
@@ -1780,31 +2972,24 @@ mod tests {
             status: "running".to_string(),
             lifecycle: SessionLifecycle::Live,
         };
-        let environment = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
-            }
-        };
+        let socket = monitor_socket();
         let handed = own_reader_presence(
             &target,
             pool.clone(),
             environment(&[
                 (ENV_SESSION_ID, "ses_own"),
-                (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                 (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
             ]),
         )
         .expect("the session's own monitor records its presence");
-        assert_eq!(
-            handed.endpoint,
-            Some(PathBuf::from("/run/ah/mon-x/drain.sock"))
-        );
+        assert_eq!(handed.endpoint, Some(PathBuf::from(&socket)));
         let elsewhere = own_reader_presence(
             &target,
             pool.clone(),
             environment(&[
                 (ENV_SESSION_ID, "ses_own"),
-                (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                 (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_other"),
             ]),
         )
@@ -1819,12 +3004,172 @@ mod tests {
                 pool,
                 environment(&[
                     (ENV_SESSION_ID, "ses_supervisor"),
-                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
                     (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
                 ]),
             )
             .is_none(),
             "a monitor watching another session records nothing"
         );
+    }
+
+    /// The session's own monitor **reads** through the monitor endpoint its
+    /// launch handed it for exactly its session — every sandbox hides the
+    /// daemon database — and through the database otherwise: with no
+    /// endpoint, with one scoped to another session, and when it watches a
+    /// session other than its own.
+    ///
+    /// Fails if a sandboxed own monitor ignores its endpoint (it would open
+    /// the hidden database and fail), or reads another session's queue
+    /// through an endpoint not scoped to it.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn the_own_monitor_reads_through_the_endpoint_handed_for_its_session() {
+        use crate::notification_drain::{
+            ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_MONITOR_SOCKET,
+        };
+        let socket = monitor_socket();
+        assert_eq!(
+            own_monitor_read_endpoint(
+                "ses_own",
+                environment(&[
+                    (ENV_SESSION_ID, "ses_own"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
+                ]),
+            ),
+            Some(PathBuf::from(&socket))
+        );
+        assert_eq!(
+            own_monitor_read_endpoint(
+                "ses_own",
+                environment(&[
+                    (ENV_SESSION_ID, "ses_own"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_other"),
+                ]),
+            ),
+            None,
+            "an endpoint scoped to another session is not read"
+        );
+        assert_eq!(
+            own_monitor_read_endpoint(
+                "ses_child",
+                environment(&[
+                    (ENV_SESSION_ID, "ses_own"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, socket.as_str()),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
+                ]),
+            ),
+            None,
+            "a monitor watching another session reads that session's queue, not its own endpoint"
+        );
+        assert_eq!(
+            own_monitor_read_endpoint("ses_own", environment(&[(ENV_SESSION_ID, "ses_own")])),
+            None,
+            "no endpoint, the database"
+        );
+        // A rooted path without a drive is relative on Windows, so it names
+        // no endpoint there.
+        #[cfg(windows)]
+        assert_eq!(
+            own_monitor_read_endpoint(
+                "ses_own",
+                environment(&[
+                    (ENV_SESSION_ID, "ses_own"),
+                    (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/ah/mon-x/drain.sock"),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses_own"),
+                ]),
+            ),
+            None,
+            "a drive-relative endpoint is not taken"
+        );
+    }
+
+    /// How a sandbox hides the daemon database is told apart from a database
+    /// this process can read and from one that does not exist: the Linux
+    /// sandbox's `/dev/null` bind is not a regular file, and a path whose
+    /// metadata cannot be read for permission (Seatbelt's deny) is denied.
+    #[cfg(unix)]
+    #[test]
+    fn a_hidden_daemon_database_is_told_apart_from_a_missing_or_readable_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let readable = dir.path().join("daemon.sqlite");
+        std::fs::write(&readable, b"").expect("write");
+        assert_eq!(database_hidden_here(&readable), None, "a readable database");
+        assert_eq!(
+            database_hidden_here(&dir.path().join("missing.sqlite")),
+            None,
+            "a missing database is reported as missing, not as hidden"
+        );
+        assert_eq!(
+            database_hidden_here(Path::new("/dev/null")),
+            Some(HiddenDatabase::NotARegularFile),
+            "the Linux sandbox's /dev/null bind"
+        );
+        let sealed = dir.path().join("sealed");
+        std::fs::create_dir(&sealed).expect("mkdir");
+        std::fs::write(sealed.join("daemon.sqlite"), b"").expect("write");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let denied = database_hidden_here(&sealed.join("daemon.sqlite"));
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(denied, Some(HiddenDatabase::ReadDenied), "a denied read");
+    }
+
+    /// A monitor that cannot read a hidden daemon database says why, and what
+    /// route it lacks, instead of failing on SQLite's I/O error: following
+    /// another session from inside a sandbox is refused (the monitor endpoint
+    /// serves only the launch's own session), and the session's own monitor
+    /// names the endpoint its launch did not hand it, or the one nothing
+    /// serves.
+    #[test]
+    fn a_monitor_refused_by_a_hidden_database_names_the_route_it_lacks() {
+        let database = Path::new("/home/u/.local/share/agent-harbor/daemon.sqlite");
+        let other = refusal_for_hidden_database(
+            "ses_child",
+            database,
+            HiddenDatabase::NotARegularFile,
+            MonitorReader::OtherSession,
+        )
+        .to_string();
+        assert!(
+            other.contains("cannot follow session `ses_child` from inside this sandbox"),
+            "{other}"
+        );
+        assert!(other.contains("this agent's own queue"), "{other}");
+        assert!(other.contains(&database.display().to_string()), "{other}");
+
+        let own = refusal_for_hidden_database(
+            "ses_own",
+            database,
+            HiddenDatabase::ReadDenied,
+            MonitorReader::Own { endpoint: None },
+        )
+        .to_string();
+        assert!(
+            own.contains("handed this monitor no monitor endpoint"),
+            "{own}"
+        );
+        assert!(own.contains("AH_NOTIFICATION_MONITOR_SOCKET"), "{own}");
+        assert!(own.contains("reading it is denied here"), "{own}");
+
+        let dead = refusal_for_hidden_database(
+            "ses_own",
+            database,
+            HiddenDatabase::NotARegularFile,
+            MonitorReader::Own {
+                endpoint: Some(Path::new("/run/ah/mon-x/drain.sock")),
+            },
+        )
+        .to_string();
+        assert!(
+            dead.contains("nothing listens on the monitor endpoint"),
+            "{dead}"
+        );
+        assert!(dead.contains("/run/ah/mon-x/drain.sock"), "{dead}");
     }
 }

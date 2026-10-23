@@ -91,7 +91,12 @@ fn insulate(command: &mut Command) {
         .env_remove("AH_BRANCH_EPHEMERAL_OWNER")
         .env_remove("AH_BRANCH_PRE_CREATE")
         .env_remove("AH_BRANCH_POST_CREATE")
-        .env_remove("AH_BRANCH_TRUST_REPO_HOOKS");
+        .env_remove("AH_BRANCH_TRUST_REPO_HOOKS")
+        // The suite runner turns on the hook library's debug log
+        // (`scripts/run-test-suite.sh`). Request capture is on by default, so
+        // the launched agent carries the capture shim, and that log would land
+        // in the fake agent's `$(… 2>&1)` observations.
+        .env_remove("STACKABLE_HOOKS_LOG");
 }
 
 fn run_ah(args: &[&str]) -> Output {
@@ -673,7 +678,7 @@ fn branch_exec_list_shows_git_branch_name_and_path() {
 /// **retire the branch anyway** and exit 0 — leaving the worktree on disk with
 /// no `ah` command left that could reclaim it, because `delete` then refused a
 /// branch that "was already deleted"
-/// (`issues/2026-10-07-branch-rm-retires-a-worktree-branch-without-reclaiming-it.md`).
+/// (issue `2026-10-07-branch-rm-retires-a-worktree-branch-without-reclaiming-it`, fixed in `55faa2ff58`).
 #[test]
 fn branch_rm_reclaims_a_git_worktree_branch() {
     let mut log = FailureLog::new(SUITE, "rm-reclaims-worktree");

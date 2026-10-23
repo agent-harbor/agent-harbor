@@ -1,0 +1,1445 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah credentials status` (milestone AL4 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`;
+//! `specs/Account-Limits-Dashboard.md` § CLI; `specs/CLI/credentials.md`).
+//!
+//! Every test runs the real `ah` binary in a daemon namespace of its own
+//! (`common/private_daemon.rs`: `AH_HOME`, the pid file, the sockets and the
+//! daemon database all under one temporary directory, plus `HOME` and the XDG
+//! directories, so nothing of the developer's own daemon, registry or
+//! configuration is read or touched). Against a daemon, the command finds no
+//! running daemon and starts one through the real auto-daemonization path,
+//! mints its GUI token over the real control socket and reads the real REST
+//! API and SSE stream; the daemon is stopped when the test ends.
+//!
+//! The daemon database is created and migrated by the test, and windows are
+//! written with the real `AccountLimitStore` through the test's own
+//! connection, which stands in for the `llm-api-proxy` process: the proxy's
+//! sink (a) writes the same rows into the same file from another process.
+//!
+//! The offline test sets `AH_DAEMON_INPROC`, the existing switch that makes
+//! the production spawner refuse to start a daemon, so "no daemon can be
+//! reached" is real and immediate rather than a two-minute start timeout.
+//!
+//! # Mocks
+//!
+//! None. Every account, device and credential is an invented fixture, and the
+//! "secrets" in the registry's credential files are marker strings that exist
+//! only to be searched for in the output.
+
+#![cfg(unix)]
+
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use ah_account_limits::{
+    LimitProvider, LimitSource, ObservationId, ResetBasis, WindowKind, WindowObservation,
+    WindowStatus, WindowValues,
+};
+use ah_credentials::{
+    Account, AgentSoftware, CredentialKind, CredentialsConfig, types::AccountRegistry,
+};
+use ah_local_db::{AccountLimitStore, DEFAULT_TENANT_ID, Database, PoolConfig};
+use ah_rest_api_contract::AccountLimitsList;
+use private_daemon::PrivateDaemon;
+use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// How long one `ah credentials status` may take. It may start the daemon,
+/// which opens and checks its database and binds its sockets; under a loaded
+/// test host that has taken tens of seconds (`daemon_rest.rs`).
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
+/// How long a watch may take to print its next line. The SQLite change
+/// watcher polls once a second.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The marker "secrets" in the registry's credential files.
+const SECRET_MARKERS: [&str; 3] = [
+    "sk-ant-oat01-AL4MARKER-claude-work-a-access-5e1f",
+    "sk-ant-ort01-AL4MARKER-claude-work-a-refresh-77b0",
+    "AL4MARKER-codex-work-b-tokens-c0de",
+];
+
+/// The marker "secrets" of the AL4b display accounts ([`seed_display_registry`]).
+const DISPLAY_MARKERS: [&str; 3] = [
+    "sk-ant-oat01-AL4MARKER-claude-setup-c-setup-token-9a1b",
+    "sk-ant-api03-AL4MARKER-claude-ci-key-api-key-3c4d",
+    "AL4MARKER-grok-web-session-cookie-5e6f",
+];
+
+/// The device the "proxy" observes from.
+const PROXY_DEVICE: &str = "dev-al4-proxy-fixture";
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+/// A daemon namespace with a registry and a seeded daemon database.
+struct Fixture {
+    daemon: PrivateDaemon,
+    /// The test's own connection to the daemon database: the "proxy".
+    proxy_db: Database,
+    /// Keeps the directory alive; dropped after `daemon` stops the daemon.
+    _root: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new(prefix: &str) -> Self {
+        // Short, under /tmp: the control socket path must fit `SUN_LEN`.
+        let root = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in("/tmp")
+            .expect("create the namespace directory");
+        let home = root.path().to_path_buf();
+        for dir in ["h", "xdg-config", "xdg-state", "xdg-data", "xdg-cache"] {
+            std::fs::create_dir_all(home.join(dir)).expect("create a home directory");
+        }
+        seed_registry(&home).await;
+        let proxy_db =
+            Database::open_sqlite_path(&home.join("daemon.sqlite"), &PoolConfig::default())
+                .await
+                .expect("create and migrate the daemon database");
+        Self {
+            daemon: PrivateDaemon::new(&home),
+            proxy_db,
+            _root: root,
+        }
+    }
+
+    fn home(&self) -> &Path {
+        self.daemon.home()
+    }
+
+    /// `ah credentials status <args>` in this namespace.
+    fn command(&self, args: &[&str]) -> tokio::process::Command {
+        self.ah_command(&["credentials", "status"], args, None)
+    }
+
+    /// `ah <prefix> <args>` in this namespace. With `usage_provider`, the
+    /// daemon the command starts sends its Anthropic usage calls there
+    /// (`AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL`, read only by the
+    /// `test-support` build these tests spawn, and only for a loopback URL).
+    fn ah_command(
+        &self,
+        prefix: &[&str],
+        args: &[&str],
+        usage_provider: Option<&str>,
+    ) -> tokio::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+        self.daemon.configure(&mut command);
+        let home = self.home();
+        if let Some(url) = usage_provider {
+            command.env("AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL", url);
+        } else {
+            command.env_remove("AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL");
+        }
+        command
+            .env("HOME", home.join("h"))
+            .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+            .env("XDG_STATE_HOME", home.join("xdg-state"))
+            .env("XDG_DATA_HOME", home.join("xdg-data"))
+            .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+            .env_remove("RUST_LOG")
+            .args(prefix)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        command
+    }
+
+    /// Run `ah credentials status <args>` to completion.
+    async fn run(&self, args: &[&str], log: &mut TestLog) -> Run {
+        self.run_command(self.command(args), args, log).await
+    }
+
+    async fn run_command(
+        &self,
+        mut command: tokio::process::Command,
+        args: &[&str],
+        log: &mut TestLog,
+    ) -> Run {
+        let child = command.spawn().expect("spawn ah");
+        let output = tokio::time::timeout(COMMAND_TIMEOUT, child.wait_with_output())
+            .await
+            .unwrap_or_else(|_| panic!("`ah credentials status {args:?}` did not finish"))
+            .expect("wait for ah");
+        let run = Run {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        log.record(&format!("status {args:?}"), &run);
+        run
+    }
+
+    /// Write a window as the proxy would.
+    async fn record(&self, window: Window<'_>) {
+        AccountLimitStore::new(self.proxy_db.pool())
+            .record_observation(DEFAULT_TENANT_ID, &observation(&window), None, now_ms())
+            .await
+            .expect("record a window from the proxy connection");
+    }
+
+    /// The seeded state of the daemon-backed and offline tests, at `now`:
+    ///
+    /// - `claude:work-a`: a 5-hour window at 72 % (fresh), and a weekly
+    ///   window limited for another 22 minutes (held), so the account is
+    ///   available "in 22m";
+    /// - `codex:work-b`: a 5-hour window that reset an hour ago and was last
+    ///   seen before that (rolled over).
+    async fn seed_windows(&self, now: i64) {
+        self.record(Window {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: 72.0,
+            reset_at_ms: now + HOUR_MS + 12 * MINUTE_MS,
+            observed_at_ms: now - 3 * MINUTE_MS,
+        })
+        .await;
+        self.record(Window {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Weekly,
+            status: WindowStatus::Limited,
+            used_percent: 100.0,
+            reset_at_ms: now + 22 * MINUTE_MS,
+            observed_at_ms: now - 5 * MINUTE_MS,
+        })
+        .await;
+        self.record(Window {
+            account_id: "codex:work-b",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: 40.0,
+            reset_at_ms: now - HOUR_MS,
+            observed_at_ms: now - 6 * HOUR_MS,
+        })
+        .await;
+    }
+}
+
+/// The registry: two accounts whose credential files hold the markers.
+async fn seed_registry(home: &Path) {
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(home.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let work_a = Account::new("work-a".to_string(), AgentSoftware::Claude);
+    let work_b = Account::new("work-b".to_string(), AgentSoftware::Codex);
+    let mut registry = AccountRegistry::new();
+    registry.add_account(work_a.clone());
+    registry.add_account(work_b.clone());
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the fixture registry");
+    let files = [
+        (
+            &work_a,
+            serde_json::json!({ "claudeAiOauth": {
+                "accessToken": SECRET_MARKERS[0],
+                "refreshToken": SECRET_MARKERS[1],
+                // Epoch milliseconds, as Claude Code stores it: a real
+                // access token lives hours, so the badge reads "6h left".
+                "expiresAt": now_ms() + 6 * HOUR_MS + 30 * MINUTE_MS
+            }}),
+        ),
+        (
+            &work_b,
+            serde_json::json!({ "tokens": {
+                "id_token": SECRET_MARKERS[2],
+                "access_token": SECRET_MARKERS[2],
+                "refresh_token": SECRET_MARKERS[2]
+            }}),
+        ),
+    ];
+    for (account, data) in files {
+        ah_credentials::storage::write_account_credentials(
+            &credentials,
+            account,
+            &data,
+            None,
+            None,
+        )
+        .await
+        .expect("write fixture credentials");
+    }
+}
+
+/// The accounts the AL4b display tests add to the registry, one of each
+/// credential kind the badges name, with invented marker "secrets":
+///
+/// - `claude:setup-c`: a Claude setup token expiring in 355 days and 1 hour,
+///   with a TOTP and a passkey enrolled (factor sidecars only; no seed);
+/// - `claude:ci-key`: an Anthropic API key, whose limit provider
+///   (`anthropic-api`) is not the one `claude` implies;
+/// - `grok:web`: a browser session whose cookie expires in 9 days and 1 hour.
+///
+/// None of them has an observation, so each is "no data yet".
+async fn seed_display_registry(home: &Path, now: i64) {
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(home.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&credentials)
+        .await
+        .expect("read the fixture registry");
+    let mut setup = Account::new("setup-c".to_string(), AgentSoftware::Claude);
+    setup.credential_kind = Some(CredentialKind::LongLivedIssuedToken);
+    let mut key = Account::new("ci-key".to_string(), AgentSoftware::Claude);
+    key.credential_kind = Some(CredentialKind::StaticKey);
+    let mut web = Account::new("web".to_string(), AgentSoftware::Grok);
+    web.credential_kind = Some(CredentialKind::BrowserSession);
+    for account in [&setup, &key, &web] {
+        registry.add_account(account.clone());
+    }
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the fixture registry");
+    let setup_expiry = now + 355 * DAY_MS + HOUR_MS;
+    let cookie_expiry_seconds = (now + 9 * DAY_MS + HOUR_MS) / 1000;
+    let files = [
+        (
+            &setup,
+            serde_json::json!({
+                "CLAUDE_CODE_OAUTH_TOKEN": DISPLAY_MARKERS[0],
+                "expires_at": setup_expiry,
+            }),
+        ),
+        (
+            &key,
+            serde_json::json!({ "ANTHROPIC_API_KEY": DISPLAY_MARKERS[1] }),
+        ),
+        (
+            &web,
+            serde_json::json!({ "cookies": [{
+                "name": "session", "value": DISPLAY_MARKERS[2],
+                "domain": ".grok.example", "expires": cookie_expiry_seconds
+            }]}),
+        ),
+    ];
+    for (account, data) in files {
+        ah_credentials::storage::write_account_credentials(
+            &credentials,
+            account,
+            &data,
+            None,
+            None,
+        )
+        .await
+        .expect("write fixture credentials");
+    }
+    // The factor sidecars AL6 reads (`keys/{account}/two-factor/*.meta.json`);
+    // no sealed seed is written, and none is needed to list a factor.
+    let factors = credentials.keys_dir().expect("keys dir").join("setup-c").join("two-factor");
+    std::fs::create_dir_all(&factors).expect("create the factor directory");
+    for (label, kind) in [("phone", "totp"), ("desk-key", "passkey")] {
+        let meta = serde_json::json!({
+            "kind": kind, "label": label, "enrolled_at": "2026-09-01T00:00:00Z"
+        });
+        std::fs::write(
+            factors.join(format!("{label}.meta.json")),
+            serde_json::to_vec(&meta).expect("encode a sidecar"),
+        )
+        .expect("write a factor sidecar");
+    }
+}
+
+struct Window<'a> {
+    account_id: &'a str,
+    agent: &'a str,
+    provider: LimitProvider,
+    kind: WindowKind,
+    status: WindowStatus,
+    used_percent: f64,
+    reset_at_ms: i64,
+    observed_at_ms: i64,
+}
+
+fn observation(window: &Window<'_>) -> WindowObservation {
+    WindowObservation {
+        values: WindowValues {
+            account_id: window.account_id.into(),
+            agent: window.agent.into(),
+            limit_provider: window.provider,
+            window_kind: window.kind,
+            scope: String::new(),
+            label: None,
+            used_percent: Some(window.used_percent),
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: window.status,
+            reset_at_ms: Some(window.reset_at_ms),
+            window_seconds: None,
+            observed_at_ms: window.observed_at_ms,
+            source: LimitSource::ProxyHeader,
+            source_detail: Some("anthropic-ratelimit-unified".into()),
+            device_id: PROXY_DEVICE.into(),
+            observation_id: ObservationId::generate(window.observed_at_ms),
+        },
+        observed_at_raw_ms: window.observed_at_ms,
+        reset_basis: ResetBasis::Absolute,
+    }
+}
+
+/// One finished run of the command.
+struct Run {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// The full output of a test, in a file of its own, named on failure.
+struct TestLog {
+    path: PathBuf,
+    text: String,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/credentials_status");
+        std::fs::create_dir_all(&dir).expect("create the log directory");
+        Self {
+            path: dir.join(format!("{name}-{}.log", std::process::id())),
+            text: String::new(),
+        }
+    }
+
+    fn record(&mut self, label: &str, run: &Run) {
+        self.note(&format!(
+            "[{label}] success={}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
+            run.success, run.stdout, run.stderr
+        ));
+    }
+
+    fn note(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.text.push('\n');
+        let _ = std::fs::write(&self.path, &self.text);
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            tracing::error!(path = %self.path.display(), size, "credentials_status test log");
+        }
+    }
+}
+
+/// The table row of `account_id`.
+fn row<'a>(table: &'a str, account_id: &str) -> &'a str {
+    table
+        .lines()
+        .find(|line| line.starts_with(account_id))
+        .unwrap_or_else(|| panic!("no row for {account_id} in\n{table}"))
+}
+
+/// The `in <duration>` of a row: a held window's wait.
+fn assert_waits_minutes(row: &str) {
+    let words: Vec<&str> = row.split_whitespace().collect();
+    let at = words
+        .iter()
+        .position(|word| *word == "in")
+        .unwrap_or_else(|| panic!("no wait in {row}"));
+    let minutes = words
+        .get(at + 1)
+        .and_then(|word| word.strip_suffix('m'))
+        .and_then(|minutes| minutes.parse::<i64>().ok())
+        .unwrap_or_else(|| panic!("no minutes after `in` in {row}"));
+    assert!((15..=22).contains(&minutes), "a 22-minute hold: {row}");
+}
+
+fn assert_no_secret(label: &str, text: &str) {
+    for marker in SECRET_MARKERS {
+        assert!(
+            !text.contains(marker),
+            "{label} printed a stored credential"
+        );
+    }
+    assert!(
+        !text.contains("AL4MARKER"),
+        "{label} printed part of a stored credential"
+    );
+}
+
+/// The GUI token the command minted would be 43 base64url characters; no such
+/// word may appear (the account and window values are all shorter or contain
+/// other characters).
+fn assert_no_token_shaped_word(label: &str, text: &str) {
+    let token_shaped = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|word| word.len() == 43);
+    assert!(
+        !token_shaped,
+        "{label} printed something shaped like a UI token"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// The real `ah` against a daemon it starts: the table has the spec's columns,
+/// a held window's account waits "in <duration>", a rolled-over window says it
+/// was not observed since its reset, and `--json` is the REST list shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_table_and_json_against_daemon() {
+    let mut log = TestLog::new("table_and_json");
+    let fixture = Fixture::new("ah-al4-t-").await;
+    fixture.seed_windows(now_ms()).await;
+
+    let table = fixture.run(&[], &mut log).await;
+    assert!(
+        table.success,
+        "the table run failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        !table.stderr.contains(status_note()),
+        "a running daemon is not the offline fallback"
+    );
+    assert!(
+        fixture.daemon.pid_file().exists(),
+        "the command started the daemon"
+    );
+    let header = table.stdout.lines().next().expect("a header");
+    for column in ["ACCOUNT", "5H", "WEEKLY", "AVAILABLE", "CREDENTIAL"] {
+        assert!(header.contains(column), "column {column} in {header}");
+    }
+    let work_a = row(&table.stdout, "claude:work-a");
+    assert!(
+        work_a.contains("72% ↺1h"),
+        "the fresh 5-hour window: {work_a}"
+    );
+    assert!(
+        work_a.contains("100% ↺"),
+        "the held weekly window: {work_a}"
+    );
+    assert_waits_minutes(work_a);
+    let work_b = row(&table.stdout, "codex:work-b");
+    assert!(
+        work_b.contains("(not observed since)") && work_b.contains("reset "),
+        "the rolled-over window: {work_b}"
+    );
+
+    let json = fixture.run(&["--json"], &mut log).await;
+    assert!(
+        json.success,
+        "the JSON run failed; see {}",
+        log.path.display()
+    );
+    let list: AccountLimitsList =
+        serde_json::from_str(&json.stdout).expect("--json prints the REST list shape");
+    let work_a = list
+        .accounts
+        .iter()
+        .find(|account| account.account_id == "claude:work-a")
+        .expect("claude:work-a is listed");
+    assert_eq!(work_a.availability.state, "at");
+    assert!(
+        work_a
+            .windows
+            .iter()
+            .any(|window| window.window_kind == "weekly" && window.freshness == "held"),
+        "the weekly window is held"
+    );
+    let work_b = list
+        .accounts
+        .iter()
+        .find(|account| account.account_id == "codex:work-b")
+        .expect("codex:work-b is listed");
+    assert_eq!(work_b.windows[0].freshness, "rolled_over");
+    assert_eq!(
+        work_b.windows[0].used_percent,
+        Some(0.0),
+        "presumed 0 after the reset"
+    );
+
+    // One account, by its registry name, and the filters.
+    let one = fixture.run(&["work-b", "--json"], &mut log).await;
+    assert!(
+        one.success,
+        "the one-account run failed; see {}",
+        log.path.display()
+    );
+    let one: AccountLimitsList = serde_json::from_str(&one.stdout).expect("JSON");
+    let ids: Vec<&str> = one.accounts.iter().map(|account| account.account_id.as_str()).collect();
+    assert_eq!(ids, ["codex:work-b"]);
+    let filtered = fixture.run(&["--agent", "claude", "--json"], &mut log).await;
+    let filtered: AccountLimitsList = serde_json::from_str(&filtered.stdout).expect("JSON");
+    assert!(filtered.accounts.iter().all(|account| account.agent == "claude"));
+    assert!(!filtered.accounts.is_empty());
+    let unknown = fixture.run(&["no-such-account"], &mut log).await;
+    assert!(!unknown.success, "an unknown account is an error");
+}
+
+/// `--watch --json` prints the snapshot, then one line for each observation
+/// recorded while it runs (written from another process's connection, as the
+/// proxy writes them), and exits with status 0 on SIGINT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_watch_emits_ndjson_on_updates() {
+    let mut log = TestLog::new("watch");
+    let fixture = Fixture::new("ah-al4-w-").await;
+    fixture.seed_windows(now_ms()).await;
+
+    let mut child = fixture.command(&["--watch", "--json"]).spawn().expect("spawn the watch");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+
+    let snapshot = next_json_line(&mut lines, &mut log).await;
+    assert_eq!(snapshot["event"], "snapshot");
+    let list: AccountLimitsList =
+        serde_json::from_value(snapshot["data"].clone()).expect("the snapshot is the list");
+    assert!(list.accounts.iter().any(|account| account.account_id == "claude:work-a"));
+
+    // Two observations, one at a time, each a line of its own.
+    let now = now_ms();
+    fixture
+        .record(Window {
+            account_id: "codex:work-b",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: 12.0,
+            reset_at_ms: now + 4 * HOUR_MS,
+            observed_at_ms: now,
+        })
+        .await;
+    let first = next_json_line(&mut lines, &mut log).await;
+    assert_eq!(first["event"], "window_updated", "{first}");
+    assert_eq!(first["data"]["account_id"], "codex:work-b");
+    assert_eq!(first["data"]["window"]["used_percent"], 12.0);
+    assert_eq!(first["data"]["window"]["freshness"], "fresh");
+
+    let now = now_ms();
+    fixture
+        .record(Window {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Warning,
+            used_percent: 91.0,
+            reset_at_ms: now + HOUR_MS,
+            observed_at_ms: now,
+        })
+        .await;
+    let second = next_json_line(&mut lines, &mut log).await;
+    assert_eq!(second["event"], "window_updated", "{second}");
+    assert_eq!(second["data"]["account_id"], "claude:work-a");
+    assert_eq!(second["data"]["window"]["used_percent"], 91.0);
+
+    let pid = child.id().expect("the watch's pid") as libc::pid_t;
+    // SAFETY: `pid` is this test's own child, still running (it just printed).
+    let sent = unsafe { libc::kill(pid, libc::SIGINT) };
+    assert_eq!(sent, 0, "send SIGINT");
+    let status = tokio::time::timeout(EVENT_TIMEOUT, child.wait())
+        .await
+        .expect("the watch exits after SIGINT")
+        .expect("wait for the watch");
+    assert!(
+        status.success(),
+        "SIGINT ends the watch cleanly, not by the signal: {status:?}"
+    );
+    let rest = tokio::time::timeout(EVENT_TIMEOUT, lines.next_line())
+        .await
+        .expect("stdout closes")
+        .expect("read stdout");
+    assert_eq!(rest, None, "nothing after the two updates");
+}
+
+/// With no daemon reachable, the command prints the stored windows and the
+/// "daemon not running" note, starts no daemon, and exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_offline_reads_stored_state() {
+    let mut log = TestLog::new("offline");
+    let fixture = Fixture::new("ah-al4-o-").await;
+    fixture.seed_windows(now_ms()).await;
+
+    let offline = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command.env("AH_DAEMON_INPROC", "1");
+        command
+    };
+    let table = fixture.run_command(offline(&[]), &[], &mut log).await;
+    assert!(
+        table.success,
+        "the offline run exits 0; see {}",
+        log.path.display()
+    );
+    assert!(table.stderr.contains(status_note()), "the note is printed");
+    assert!(!fixture.daemon.pid_file().exists(), "no daemon was started");
+    let work_a = row(&table.stdout, "claude:work-a");
+    assert!(work_a.contains("72% ↺1h"), "{work_a}");
+    assert_waits_minutes(work_a);
+    let work_b = row(&table.stdout, "codex:work-b");
+    assert!(work_b.contains("(not observed since)"), "{work_b}");
+
+    let json = fixture.run_command(offline(&["--json"]), &["--json"], &mut log).await;
+    assert!(json.success, "the offline JSON run exits 0");
+    assert!(json.stderr.contains(status_note()));
+    let list: AccountLimitsList =
+        serde_json::from_str(&json.stdout).expect("offline --json is the same list shape");
+    let ids: Vec<&str> = list.accounts.iter().map(|account| account.account_id.as_str()).collect();
+    assert!(
+        ids.contains(&"claude:work-a") && ids.contains(&"codex:work-b"),
+        "{ids:?}"
+    );
+
+    // The fallback only reads: the database is unchanged by it.
+    let windows = AccountLimitStore::new(fixture.proxy_db.pool())
+        .latest_windows(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("read the windows back");
+    assert_eq!(windows.len(), 3);
+
+    // A database a daemon last opened before the account limits store
+    // existed is not migrated by the reader: the command says why it has
+    // nothing to show, and the file gains no table.
+    let old = fixture.home().join("old.sqlite");
+    {
+        use sqlx::ConnectOptions as _;
+        let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&old)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .expect("create an old-schema database");
+        sqlx::query("CREATE TABLE tasks (id TEXT PRIMARY KEY)")
+            .execute(&mut connection)
+            .await
+            .expect("create a table of the old schema");
+    }
+    let mut command = offline(&[]);
+    command.env("AH_DAEMON_DB_PATH", &old);
+    let refused = fixture.run_command(command, &["(old schema)"], &mut log).await;
+    assert!(!refused.success, "an old schema is an error");
+    assert!(
+        refused.stderr.contains("has no account limits store yet"),
+        "the error says why: {}",
+        refused.stderr
+    );
+    let mut connection = {
+        use sqlx::ConnectOptions as _;
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&old)
+            .connect()
+            .await
+            .expect("reopen the old-schema database")
+    };
+    let (tables,) =
+        sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")
+            .fetch_one(&mut connection)
+            .await
+            .expect("count the tables");
+    assert_eq!(tables, 1, "the reader created or migrated nothing");
+}
+
+/// With registry credential files holding marker secrets, the table, the JSON
+/// and the watch's NDJSON contain no marker and nothing shaped like the GUI
+/// token the command minted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_output_contains_no_secret_bytes() {
+    let mut log = TestLog::new("no_secret");
+    let fixture = Fixture::new("ah-al4-s-").await;
+    fixture.seed_windows(now_ms()).await;
+
+    for args in [&[][..], &["--json"][..], &["work-a", "--json"][..]] {
+        let run = fixture.run(args, &mut log).await;
+        assert!(run.success, "{args:?} failed; see {}", log.path.display());
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            let label = format!("status {args:?} {stream}");
+            assert_no_secret(&label, text);
+            assert_no_token_shaped_word(&label, text);
+        }
+    }
+
+    let mut child = fixture.command(&["--watch", "--json"]).spawn().expect("spawn the watch");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let mut printed = String::new();
+    let snapshot = tokio::time::timeout(COMMAND_TIMEOUT, lines.next_line())
+        .await
+        .expect("the snapshot in time")
+        .expect("read")
+        .expect("a snapshot line");
+    printed.push_str(&snapshot);
+    let now = now_ms();
+    fixture
+        .record(Window {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: 30.0,
+            reset_at_ms: now + HOUR_MS,
+            observed_at_ms: now,
+        })
+        .await;
+    let update = tokio::time::timeout(EVENT_TIMEOUT, lines.next_line())
+        .await
+        .expect("the update in time")
+        .expect("read")
+        .expect("an update line");
+    printed.push('\n');
+    printed.push_str(&update);
+    log.note(&format!("watch output:\n{printed}"));
+    let pid = child.id().expect("the watch's pid") as libc::pid_t;
+    // SAFETY: `pid` is this test's own child, still running.
+    unsafe { libc::kill(pid, libc::SIGINT) };
+    let _ = tokio::time::timeout(EVENT_TIMEOUT, child.wait()).await;
+    assert!(update.contains("window_updated"), "{update}");
+    assert_no_secret("the watch's NDJSON", &printed);
+    assert_no_token_shaped_word("the watch's NDJSON", &printed);
+}
+
+/// No run leaves a live UI token behind. Each run mints a connection-bound
+/// GUI token, and the daemon revokes it when the run's control connection
+/// closes: after an ordinary run, and after a watch killed with SIGKILL
+/// (which runs no cleanup of its own). The daemon's audit log reports the
+/// number of outstanding UI secrets after each revocation, and it is 0 every
+/// time; a 12-hour token per run would make it grow by one per run (and a
+/// script polling every 10 seconds would reach the daemon's cap of 4096, and
+/// lock the WebUI and the GUI out, in about 11 hours).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_leaves_no_live_ui_token_behind() {
+    let mut log = TestLog::new("no_token_left");
+    let fixture = Fixture::new("ah-al4-k-").await;
+    fixture.seed_windows(now_ms()).await;
+    let daemon_log = fixture.daemon.log_file();
+
+    for run in 1..=3 {
+        let json = fixture.run(&["--json"], &mut log).await;
+        assert!(json.success, "run {run} failed; see {}", log.path.display());
+        let revoked = wait_for_revocations(&daemon_log, run, &mut log).await;
+        assert_eq!(
+            outstanding_after(&revoked[run - 1]),
+            0,
+            "run {run} left a live UI secret: {}",
+            revoked[run - 1]
+        );
+    }
+
+    // A watch killed outright: only the kernel closes its connection.
+    let mut child = fixture.command(&["--watch", "--json"]).spawn().expect("spawn the watch");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let snapshot = next_json_line(&mut lines, &mut log).await;
+    assert_eq!(snapshot["event"], "snapshot");
+    child.start_kill().expect("SIGKILL the watch");
+    let _ = tokio::time::timeout(EVENT_TIMEOUT, child.wait()).await;
+    let revoked = wait_for_revocations(&daemon_log, 4, &mut log).await;
+    assert_eq!(
+        outstanding_after(&revoked[3]),
+        0,
+        "the killed watch left a live UI secret: {}",
+        revoked[3]
+    );
+
+    let text = std::fs::read_to_string(&daemon_log).expect("read the daemon log");
+    let minted = text.lines().filter(|line| line.contains("ui_credential_minted")).count();
+    assert_eq!(minted, 4, "one token per run, each revoked");
+}
+
+// ---------------------------------------------------------------------------
+// AL4b: the display revision
+// ---------------------------------------------------------------------------
+
+/// The fields every account of `--json` carried before AL4b. None may be
+/// renamed or removed (the WebUI and the Electron app read them).
+const AL4_ACCOUNT_FIELDS: [&str; 11] = [
+    "account_id",
+    "agent",
+    "name",
+    "limit_provider",
+    "plan_tier",
+    "signed_in",
+    "availability",
+    "windows",
+    "credentials",
+    "collectors",
+    "no_limit_source",
+];
+
+/// A namespace with the AL4 registry and windows plus the AL4b display
+/// accounts, once the daemon has derived every account's credential facts
+/// (AL6 runs at daemon start and on every registry change; the command
+/// starts the daemon, so the first runs may come before the facts).
+async fn display_fixture(prefix: &str, log: &mut TestLog) -> (Fixture, serde_json::Value) {
+    let fixture = Fixture::new(prefix).await;
+    let now = now_ms();
+    seed_display_registry(fixture.home(), now).await;
+    fixture.seed_windows(now).await;
+    let deadline = tokio::time::Instant::now() + COMMAND_TIMEOUT;
+    loop {
+        let run = fixture.run(&["--json"], log).await;
+        assert!(run.success, "--json failed; see {}", log.path.display());
+        let list: serde_json::Value = serde_json::from_str(&run.stdout).expect("JSON");
+        let ready = list["accounts"].as_array().is_some_and(|accounts| {
+            accounts.len() == 5
+                && accounts.iter().all(|account| {
+                    account["credentials"].as_array().is_some_and(|facts| !facts.is_empty())
+                })
+                && accounts.iter().any(|account| {
+                    account["account_id"] == "claude:setup-c"
+                        && account["credential_summary"]["hard"]["factor_count"] == 2
+                })
+        });
+        if ready {
+            return (fixture, list);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "the daemon never derived the fixture's credential facts; see {}",
+                log.path.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn account_json<'a>(list: &'a serde_json::Value, account_id: &str) -> &'a serde_json::Value {
+    list["accounts"]
+        .as_array()
+        .and_then(|accounts| accounts.iter().find(|account| account["account_id"] == account_id))
+        .unwrap_or_else(|| panic!("no {account_id} in {list}"))
+}
+
+/// The real `ah` against a daemon it starts (AL4b): the table has no
+/// PROVIDER column, names a differing provider inline, hides PLAN when no
+/// account has a tier, prints the credential badge and the SESSION · 2FA badge
+/// derived from the real registry and factor sidecars, tells "no data yet"
+/// from "no limit source", ends with the footer, and keeps `--provider`
+/// working; `--json` keeps every AL4 field and adds `credential_summary`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
+    let mut log = TestLog::new("al4b_table");
+    let (fixture, list) = display_fixture("ah-al4b-t-", &mut log).await;
+
+    let table = fixture.run(&[], &mut log).await;
+    assert!(
+        table.success,
+        "the table run failed; see {}",
+        log.path.display()
+    );
+    let header = table.stdout.lines().next().expect("a header");
+    let columns: Vec<&str> = header.split_whitespace().collect();
+    assert_eq!(
+        columns,
+        [
+            "ACCOUNT",
+            "5H",
+            "WEEKLY",
+            "OTHER",
+            "AVAILABLE",
+            "CREDENTIAL",
+            "SESSION",
+            "·",
+            "2FA",
+            "AGE"
+        ],
+        "no PROVIDER, and no PLAN while no account has a tier"
+    );
+
+    let setup = row(&table.stdout, "claude:setup-c ");
+    assert!(setup.contains("setup token · 355d left"), "{setup}");
+    assert!(setup.contains("none · TOTP+passkey"), "{setup}");
+    assert!(
+        setup.contains("no data yet") && setup.contains('—'),
+        "{setup}"
+    );
+    assert!(!setup.contains("unknown"), "{setup}");
+    let key = row(&table.stdout, "claude:ci-key (anthropic-api) ");
+    assert!(key.contains("API key · no expiry"), "{key}");
+    let web = row(&table.stdout, "grok:web ");
+    assert!(web.contains("session · 9d left"), "{web}");
+    assert!(web.contains("9d · none"), "{web}");
+    // The subscription login: a Claude OAuth access token whose `expiresAt`
+    // (epoch milliseconds) is 6h30m ahead.
+    let work_a = row(&table.stdout, "claude:work-a ");
+    assert!(work_a.contains("OAuth access · 6h left"), "{work_a}");
+    assert!(work_a.contains("72% ↺1h"), "{work_a}");
+    assert!(
+        !work_a.contains("anthropic"),
+        "the implied provider is not repeated: {work_a}"
+    );
+    assert!(
+        table
+            .stdout
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with("— no data yet: run a prompt")),
+        "the footer ends the table:\n{}",
+        table.stdout
+    );
+    assert_no_secret("the AL4b table", &table.stdout);
+    for marker in DISPLAY_MARKERS {
+        assert!(
+            !table.stdout.contains(marker),
+            "the table printed a stored credential"
+        );
+    }
+
+    // --json: every AL4 field, unchanged in kind, plus the summary.
+    for account in list["accounts"].as_array().expect("accounts") {
+        let object = account.as_object().expect("an account object");
+        for field in AL4_ACCOUNT_FIELDS {
+            assert!(object.contains_key(field), "{field} in {account}");
+        }
+        let extra: Vec<&String> = object
+            .keys()
+            .filter(|key| !AL4_ACCOUNT_FIELDS.contains(&key.as_str()))
+            .collect();
+        assert_eq!(extra, ["credential_summary"], "only additions: {account}");
+        assert!(account["no_limit_source"].is_boolean());
+        assert!(account["limit_provider"].is_string());
+    }
+    let parsed: AccountLimitsList =
+        serde_json::from_value(list.clone()).expect("--json is still the REST list shape");
+    assert_eq!(parsed.accounts.len(), 5);
+    let setup = account_json(&list, "claude:setup-c");
+    assert_eq!(
+        setup["credential_summary"]["agent_credential"]["kind"],
+        "setup_token"
+    );
+    assert_eq!(
+        setup["credential_summary"]["agent_credential"]["label"],
+        "setup token"
+    );
+    assert_eq!(
+        setup["credential_summary"]["hard"]["factor_kinds"],
+        serde_json::json!(["totp", "passkey"])
+    );
+    assert_eq!(setup["credential_summary"]["soft"]["present"], false);
+    assert_eq!(setup["no_limit_source"], false);
+    let key = account_json(&list, "claude:ci-key");
+    assert_eq!(key["limit_provider"], "anthropic-api");
+    assert_eq!(
+        key["credential_summary"]["agent_credential"]["kind"],
+        "api_key"
+    );
+    let web = account_json(&list, "grok:web");
+    assert_eq!(
+        web["credential_summary"]["agent_credential"]["kind"],
+        "browser_session"
+    );
+    assert_eq!(web["credential_summary"]["soft"]["present"], true);
+    assert!(web["credential_summary"]["soft"]["expires_at_ms"].is_i64());
+    let work_a = account_json(&list, "claude:work-a");
+    assert_eq!(
+        work_a["credential_summary"]["agent_credential"]["kind"],
+        "oauth"
+    );
+    let json_text = serde_json::to_string(&list).expect("encode");
+    assert_no_secret("the AL4b JSON", &json_text);
+
+    // --provider still filters on the limit provider, in the table and JSON.
+    let api = fixture.run(&["--provider", "anthropic-api"], &mut log).await;
+    assert!(api.success, "--provider failed; see {}", log.path.display());
+    let rows: Vec<&str> =
+        api.stdout.lines().skip(1).filter(|line| !line.starts_with('—')).collect();
+    assert_eq!(rows.len(), 1, "{}", api.stdout);
+    assert!(
+        rows[0].starts_with("claude:ci-key (anthropic-api) "),
+        "{}",
+        api.stdout
+    );
+    let chatgpt = fixture.run(&["--provider", "openai-chatgpt", "--json"], &mut log).await;
+    let chatgpt: AccountLimitsList = serde_json::from_str(&chatgpt.stdout).expect("JSON");
+    let ids: Vec<&str> =
+        chatgpt.accounts.iter().map(|account| account.account_id.as_str()).collect();
+    assert_eq!(ids, ["codex:work-b"]);
+
+    log.note(&format!("AL4B SAMPLE TABLE\n{}", table.stdout));
+}
+
+/// `ah credentials status <account>` prints the single-account view: the
+/// agent credential's kind and expiries, the soft session, the hard factors
+/// by kind and label, the plan, and the windows or "no data yet".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_single_account_view_breaks_down_credentials() {
+    let mut log = TestLog::new("al4b_detail");
+    let (fixture, _) = display_fixture("ah-al4b-d-", &mut log).await;
+
+    let setup = fixture.run(&["setup-c"], &mut log).await;
+    assert!(
+        setup.success,
+        "the setup-c view failed; see {}",
+        log.path.display()
+    );
+    let text = &setup.stdout;
+    assert!(text.starts_with("claude:setup-c\n"), "{text}");
+    for line in [
+        "  Limit provider     anthropic\n",
+        "  Plan               not reported yet\n",
+        "  Available          no data yet\n",
+        "  Agent credential   setup token · 355d left\n",
+        "    kind             setup token (long-lived-issued-token)\n",
+        "    access token     -\n",
+        "  Soft credential    no browser session\n",
+        "  Hard credentials   TOTP+passkey enrolled\n",
+        "    passkey          \"desk-key\", enrolled 2026-09-01\n",
+        "    TOTP             \"phone\", enrolled 2026-09-01\n",
+        "  Windows            no data yet\n",
+    ] {
+        assert!(text.contains(line), "{line:?} in\n{text}");
+    }
+    assert!(text.contains("    issued token     in 355d"), "{text}");
+    assert!(text.contains("— no data yet: run a prompt"), "{text}");
+    assert!(!text.contains("ACCOUNT "), "not the table: {text}");
+
+    let web = fixture.run(&["grok:web"], &mut log).await;
+    assert!(
+        web.success,
+        "the grok:web view failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        web.stdout.contains("  Agent credential   session · 9d left\n"),
+        "{}",
+        web.stdout
+    );
+    assert!(
+        web.stdout.contains("  Soft credential    browser session, expires in 9d"),
+        "{}",
+        web.stdout
+    );
+    assert!(
+        web.stdout.contains("  Hard credentials   none enrolled\n"),
+        "{}",
+        web.stdout
+    );
+
+    let work_a = fixture.run(&["claude:work-a"], &mut log).await;
+    assert!(work_a.success);
+    assert!(
+        work_a.stdout.contains("  Agent credential   OAuth access · 6h left\n")
+            && work_a.stdout.contains("    access token     in 6h"),
+        "{}",
+        work_a.stdout
+    );
+    assert!(
+        work_a.stdout.contains("    refresh token    not stated\n"),
+        "{}",
+        work_a.stdout
+    );
+    assert!(
+        work_a.stdout.contains("    5h               72% ↺1h"),
+        "{}",
+        work_a.stdout
+    );
+
+    // --json with ACCOUNT stays the list shape.
+    let json = fixture.run(&["setup-c", "--json"], &mut log).await;
+    let one: AccountLimitsList = serde_json::from_str(&json.stdout).expect("JSON");
+    assert_eq!(one.accounts.len(), 1);
+    assert!(one.accounts[0].credential_summary.is_some());
+
+    for run in [&setup, &web, &work_a, &json] {
+        assert_no_secret("the single-account view", &run.stdout);
+        assert_no_secret("the single-account view's stderr", &run.stderr);
+        for marker in DISPLAY_MARKERS {
+            assert!(!run.stdout.contains(marker), "printed a stored credential");
+        }
+    }
+    log.note(&format!(
+        "AL4B SAMPLE DETAIL\n{}\n{}\n{}",
+        setup.stdout, web.stdout, work_a.stdout
+    ));
+}
+
+/// The daemon log's `ui_credential_revoked` audit lines, once there are at
+/// least `count`.
+async fn wait_for_revocations(path: &Path, count: usize, log: &mut TestLog) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let revoked: Vec<String> = text
+            .lines()
+            .filter(|line| line.contains("ui_credential_revoked"))
+            .map(str::to_string)
+            .collect();
+        if revoked.len() >= count {
+            return revoked;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            log.note(&format!("daemon log:\n{text}"));
+            panic!(
+                "{} of {count} revocations in the daemon log; see {}",
+                revoked.len(),
+                log.path.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The `outstanding` field of a `ui_credential_revoked` audit line, in either
+/// of the log's formats (`outstanding=0` or `"outstanding":0`), with or
+/// without the ANSI styling the log's text format puts around `=`.
+fn outstanding_after(line: &str) -> u64 {
+    let at = line.find("outstanding").unwrap_or_else(|| panic!("no count in {line}"));
+    let rest = &line[at + "outstanding".len()..];
+    let mut chars = rest.chars().peekable();
+    let mut value = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Skip a CSI sequence: ESC [ parameters final-byte.
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else if c.is_ascii_digit() {
+            value.push(c);
+            while let Some(c) = chars.next_if(char::is_ascii_digit) {
+                value.push(c);
+            }
+            break;
+        } else if !matches!(c, '=' | '"' | ':' | ' ') {
+            break;
+        }
+    }
+    value.parse().unwrap_or_else(|_| panic!("no count in {line:?}"))
+}
+
+/// The watch's next stdout line, parsed as one JSON object.
+async fn next_json_line(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    log: &mut TestLog,
+) -> serde_json::Value {
+    let line = tokio::time::timeout(COMMAND_TIMEOUT, lines.next_line())
+        .await
+        .expect("the watch printed its next line in time")
+        .expect("read the watch's stdout")
+        .expect("the watch is still running");
+    log.note(&format!("watch line: {line}"));
+    serde_json::from_str(&line).expect("each line is one JSON object")
+}
+
+/// The note, as the command prints it.
+fn status_note() -> &'static str {
+    "daemon not running; showing stored observations"
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// `ah-cred-test-server` as `api.anthropic.com`, on loopback: the provider
+/// the daemon's Anthropic usage collector calls in the refresh test (no real
+/// accounts in CI, external determinism, blast radius on the operator's
+/// accounts). Its answer is the fixture body with resets moved into the
+/// future, so the windows are current.
+struct UsageProvider {
+    state: ah_cred_test_server::AppState,
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UsageProvider {
+    async fn start() -> Self {
+        let state =
+            ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+        let (address, task) = ah_cred_test_server::serve(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            state.clone(),
+        )
+        .await
+        .expect("serve the usage fixture");
+        let mut body = ah_cred_test_server::usage::anthropic_usage_body();
+        let in_two_hours = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let in_three_days = (chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339();
+        body["five_hour"]["resets_at"] = in_two_hours.into();
+        for key in ["seven_day", "seven_day_opus", "seven_day_sonnet"] {
+            body[key]["resets_at"] = in_three_days.clone().into();
+        }
+        state.set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+            ah_cred_test_server::usage::UsageFixture::Anthropic,
+            ah_cred_test_server::usage::UsageReply::json(body),
+        ));
+        Self {
+            state,
+            url: format!("http://{address}"),
+            task,
+        }
+    }
+
+    fn calls(&self) -> u64 {
+        self.state.usage_calls().get("anthropic").copied().unwrap_or(0)
+    }
+}
+
+impl Drop for UsageProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// `refresh-usage <account>` triggers one manual refresh through the daemon it
+/// starts, with `refresh-enabled` off (no configuration sets it), and returns
+/// (`--once` accepted and ignored): the provider is called once and the table
+/// shows the provider's windows with AGE "api". `status --refresh` then
+/// prints the refreshed windows for every account, and says plainly that the
+/// Codex account has no refresh source yet instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_refresh_usage_alias_runs_one_manual_pass() {
+    let mut log = TestLog::new("refresh_usage_alias");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al11-r-").await;
+    let alias_args = ["work-a", "--once", "--timeout-seconds", "90"];
+    let alias = fixture
+        .run_command(
+            fixture.ah_command(
+                &["credentials", "refresh-usage"],
+                &alias_args,
+                Some(&provider.url),
+            ),
+            &alias_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        alias.success,
+        "refresh-usage failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(provider.calls(), 1, "one manual refresh, one provider call");
+    assert!(
+        alias.stderr.contains("refresh claude:work-a: refreshed from the provider API"),
+        "the refresh is reported: {}",
+        alias.stderr
+    );
+    // One ACCOUNT prints the single-account view: each window with its
+    // source and age.
+    let view = &alias.stdout;
+    assert!(
+        view.contains("31% ↺"),
+        "the provider's 5-hour reading: {view}"
+    );
+    assert!(
+        view.contains("58% ↺"),
+        "the provider's weekly reading: {view}"
+    );
+    assert!(
+        view.contains("(api, "),
+        "the windows come from the API: {view}"
+    );
+    assert!(
+        !alias.stdout.contains("codex:work-b"),
+        "the alias refreshed and showed only the named account"
+    );
+
+    // The operator's command: the table, AGE "api".
+    let table_args = ["--refresh", "--provider", "anthropic"];
+    let table = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &table_args, Some(&provider.url)),
+            &table_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        table.success,
+        "status --refresh --provider anthropic failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(provider.calls(), 2, "refreshed again");
+    let work_a = row(&table.stdout, "claude:work-a");
+    assert!(work_a.contains("31% ↺"), "5H: {work_a}");
+    assert!(work_a.contains("58% ↺"), "WEEKLY: {work_a}");
+    assert!(
+        work_a.trim_end().ends_with(" api"),
+        "AGE reads api: {work_a}"
+    );
+    assert!(
+        !table.stdout.contains("codex:work-b"),
+        "--provider narrows the refresh and the table"
+    );
+
+    let refresh_args = ["--refresh", "--json", "--timeout-seconds", "90"];
+    let all = fixture
+        .run_command(
+            fixture.ah_command(
+                &["credentials", "status"],
+                &refresh_args,
+                Some(&provider.url),
+            ),
+            &refresh_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        all.success,
+        "status --refresh failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(
+        provider.calls(),
+        3,
+        "the Claude account was refreshed again"
+    );
+    assert!(
+        all.stderr.contains("refresh codex:work-b: no refresh source yet"),
+        "an account without a collector is reported, not an error: {}",
+        all.stderr
+    );
+    let list: AccountLimitsList =
+        serde_json::from_str(&all.stdout).expect("--json prints the list alone on stdout");
+    let work_a = list
+        .accounts
+        .iter()
+        .find(|account| account.account_id == "claude:work-a")
+        .expect("claude:work-a is listed");
+    let five_hour = work_a
+        .windows
+        .iter()
+        .find(|window| window.window_kind == "rolling_5h")
+        .expect("a 5-hour window");
+    assert_eq!(five_hour.source, "provider_api");
+    assert_eq!(five_hour.used_percent, Some(31.0));
+    assert!(
+        work_a
+            .windows
+            .iter()
+            .any(|window| window.window_kind == "weekly" && window.scope == "opus"),
+        "the per-model weekly window"
+    );
+
+    // Unattended refresh stays off: no further call over a few ticks' worth
+    // of the scheduler's polling.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(provider.calls(), 3, "no unattended call");
+    for run in [&alias, &table, &all] {
+        assert_no_secret("refresh", &run.stdout);
+        assert_no_secret("refresh", &run.stderr);
+        assert_no_token_shaped_word("refresh", &run.stdout);
+    }
+}

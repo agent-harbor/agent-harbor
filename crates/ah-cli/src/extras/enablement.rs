@@ -1,0 +1,363 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah extensions enable|disable <NAME> [--scope] [--clear]` — write or clear
+//! one scope's `extensions.<NAME>.enabled` key and nothing else
+//! (`specs/CLI/extensions.md` §"Planned Changes: Enabled Practices";
+//! Enabled-Practices EP1).
+//!
+//! Unlike `add` and `remove`, these commands install, verify and purge
+//! nothing, never touch the `[extensions] default` list, and never touch the
+//! admin disabled state. Before writing they refuse:
+//!
+//! - `enable` of an Extension that is neither installed nor built in;
+//! - a name the `[extensions]` section reserves (`default`, `trust`);
+//! - a key a more foundational layer **pins** — a pin masks the key out of
+//!   every layer above it, so a value written at the target scope could never
+//!   take effect — naming the pinning scope as `ah config --explain` does;
+//! - a write that would make the final enablement-resolution step fail (two
+//!   providers of an exclusive slot, a provider missing a contract option, a
+//!   missing `depends_on` Extension, an effective `conflicts` Extension),
+//!   naming every involved key's origin. A failure the configuration already
+//!   had before the write is not the write's doing and does not refuse it, so
+//!   the commands can be used to repair a broken configuration one key at a
+//!   time.
+//!
+//! A refused command leaves the scope file byte-for-byte unchanged: the
+//! post-write resolution is computed in memory from the current resolution's
+//! provenance, and the file is written only after every check passes, through
+//! the compare-and-swap configuration writer.
+#![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
+
+use anyhow::{Context, Result};
+use clap::Args;
+use config_core::Scope;
+use serde_json::{Value as J, json};
+
+use ah_extras::enablement::{FinalStepFailures, check_final_step, describe_enablement_origin};
+use ah_extras::fragment;
+use ah_extras::manage::ExtrasScope;
+use ah_extras::store::ExtensionStore;
+
+use crate::config::ConfigResult;
+use crate::extras_resolve::{configured_effective_names, resolution_store, scope_describer};
+
+use super::commands::ScopeArg;
+
+/// Arguments shared by `ah extensions enable` and `ah extensions disable`.
+#[derive(Debug, Clone, Args)]
+pub struct EnablementArgs {
+    /// The Extension whose enablement key to write.
+    pub name: String,
+    /// The configuration scope to write (default: user).
+    #[arg(long, value_enum, default_value_t = ScopeArg::User)]
+    pub scope: ScopeArg,
+    /// Remove the key at the scope instead of writing it, so the value is
+    /// inherited from lower-precedence scopes or the built-in default.
+    #[arg(long)]
+    pub clear: bool,
+}
+
+/// Why `ah extensions enable|disable` refused, as a typed error so callers and
+/// tests can tell the refusals apart.
+#[derive(Debug)]
+pub enum EnablementRefusal {
+    /// `enable` of an Extension that is neither installed nor built in.
+    NotInstalled(String),
+    /// A name reserved by the `[extensions]` section, or not one key segment.
+    InvalidName(String),
+    /// A more foundational layer pins the key.
+    Pinned {
+        /// `extensions.<name>.enabled`.
+        key: String,
+        /// The pinning layer, described with its location.
+        pinned_by: String,
+        /// The target layer, described with its location.
+        target: String,
+    },
+    /// The write would make the final enablement-resolution step fail.
+    WouldNotResolve(FinalStepFailures),
+}
+
+impl std::fmt::Display for EnablementRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnablementRefusal::NotInstalled(name) => write!(
+                f,
+                "Extension '{name}' is not installed and is not a built-in; install it with \
+                 `ah extensions add {name} --from <path>` or `ah extensions install {name}`"
+            ),
+            EnablementRefusal::InvalidName(message) => f.write_str(message),
+            EnablementRefusal::Pinned {
+                key,
+                pinned_by,
+                target,
+            } => write!(
+                f,
+                "refusing to write {key} at the {target}: it is pinned by the {pinned_by}, so \
+                 no value at a scope above it can take effect (see `ah config {key} --explain`)"
+            ),
+            EnablementRefusal::WouldNotResolve(failures) => write!(
+                f,
+                "refusing the write: Extension enablement would not resolve after it: \
+                 {failures}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EnablementRefusal {}
+
+/// The outcome of an accepted write, for rendering.
+struct Written {
+    key: String,
+    scope: ExtrasScope,
+    path: std::path::PathBuf,
+    value: Option<bool>,
+    effective: Option<bool>,
+    effective_origin: String,
+}
+
+impl EnablementArgs {
+    /// Execute `enable` (`enabled = true`) or `disable` (`enabled = false`).
+    pub fn run(&self, config: &ConfigResult, enabled: bool, json_output: bool) -> Result<()> {
+        let written = self.apply(config, enabled)?;
+        let verb = match (written.value, enabled) {
+            (None, _) => "Cleared",
+            (Some(_), true) => "Enabled",
+            (Some(_), false) => "Disabled",
+        };
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "extension": self.name,
+                    "key": written.key,
+                    "scope": written.scope.as_str(),
+                    "path": written.path.display().to_string(),
+                    "value": written.value,
+                    "cleared": written.value.is_none(),
+                    "effective": written.effective,
+                    "effectiveOrigin": written.effective_origin,
+                }))?
+            );
+        } else {
+            match written.value {
+                Some(value) => println!(
+                    "{verb} '{}': {} = {value} at the {} scope ({}).",
+                    self.name,
+                    written.key,
+                    written.scope.as_str(),
+                    written.path.display()
+                ),
+                None => println!(
+                    "{verb} {} at the {} scope ({}).",
+                    written.key,
+                    written.scope.as_str(),
+                    written.path.display()
+                ),
+            }
+            println!(
+                "  effective: {} ({})",
+                written
+                    .effective
+                    .map(|b| if b { "enabled" } else { "disabled" })
+                    .unwrap_or("not enabled"),
+                written.effective_origin
+            );
+        }
+        Ok(())
+    }
+
+    /// Check, then write. Every refusal happens before the file is touched.
+    fn apply(&self, config: &ConfigResult, enabled: bool) -> Result<Written> {
+        let name = self.name.as_str();
+        if ah_config_types::extensions::is_reserved_extension_name(name) {
+            return Err(EnablementRefusal::InvalidName(format!(
+                "'{name}' is a reserved [extensions] key, not an Extension name (reserved: {})",
+                ah_config_types::extensions::RESERVED_EXTENSION_NAMES.join(", ")
+            ))
+            .into());
+        }
+        if name.is_empty() || name.contains('.') {
+            return Err(EnablementRefusal::InvalidName(format!(
+                "'{name}' is not an Extension name: it must be one non-empty configuration key \
+                 segment (no '.')"
+            ))
+            .into());
+        }
+
+        let store = resolution_store(config);
+        if enabled && !self.clear && store.extension_dir(name).is_none() {
+            return Err(EnablementRefusal::NotInstalled(name.to_string()).into());
+        }
+
+        let scope: ExtrasScope = self.scope.into();
+        let target_scope = scope.config_scope();
+        let path = scope.config_path(&config.paths)?;
+        let key = fragment::enabled_key(name);
+        let describe = scope_describer(config);
+
+        // A pin set by a layer below the target masks the key out of the
+        // target, so the write could never take effect. A pin at the target is
+        // that layer's own and leaves its value writable.
+        if let Some(pinning) = config.provenance.pinned_by.get(&key).copied() {
+            if pinning < target_scope {
+                return Err(EnablementRefusal::Pinned {
+                    key,
+                    pinned_by: describe(pinning),
+                    target: describe(target_scope),
+                }
+                .into());
+            }
+        }
+
+        // The resolution after the write, computed in memory, against the one
+        // before it: only a failure the write introduces refuses it.
+        let new_value = (!self.clear).then_some(enabled);
+        let (merged, provenance) =
+            simulate_enabled_write(config, &key, target_scope, new_value.map(J::Bool));
+        let manifest_of = |n: &str| -> Option<ah_extras::ExtraManifest> {
+            let dir = store.extension_dir(n)?;
+            ah_extras::load_extra(&dir).ok().map(|extra| extra.manifest)
+        };
+        let before: std::collections::BTreeSet<String> = check_final_step(
+            &configured_effective_names(&config.resolved_json, &config.provenance, &store),
+            manifest_of,
+            |_| String::new(),
+        )
+        .err()
+        .map(|failures| failures.0.iter().map(|f| f.subject()).collect())
+        .unwrap_or_default();
+        if let Err(failures) = check_final_step(
+            &configured_effective_names(&merged, &provenance, &store),
+            manifest_of,
+            |n| describe_enablement_origin(n, &provenance, &[], &[], &describe),
+        ) {
+            let introduced: Vec<_> = failures
+                .0
+                .into_iter()
+                .filter(|failure| !before.contains(&failure.subject()))
+                .collect();
+            if !introduced.is_empty() {
+                return Err(
+                    EnablementRefusal::WouldNotResolve(FinalStepFailures(introduced)).into(),
+                );
+            }
+        }
+
+        // Every check passed: write (or clear) the one key.
+        let options = config_core::writer::CasOptions::default();
+        match new_value {
+            Some(value) => {
+                config_core::writer::write_config_key_cas(
+                    &path,
+                    &key,
+                    toml::Value::Boolean(value),
+                    &options,
+                )
+                .with_context(|| format!("write {key} to {}", path.display()))?;
+            }
+            None => {
+                if path.exists() {
+                    let remove = |base: &str| -> Result<String> {
+                        let mut document = if base.trim().is_empty() {
+                            toml::Value::Table(Default::default())
+                        } else {
+                            base.parse::<toml::Value>().with_context(|| {
+                                format!("failed to parse config '{}'", path.display())
+                            })?
+                        };
+                        config_core::writer::remove_toml_dotted(&mut document, &key)?;
+                        prune_empty_extension_table(&mut document, name);
+                        toml::to_string_pretty(&document).with_context(|| {
+                            format!("failed to serialize config '{}'", path.display())
+                        })
+                    };
+                    config_core::writer::commit_patch_cas(&path, &remove, &options)
+                        .with_context(|| format!("clear {key} in {}", path.display()))?;
+                }
+            }
+        }
+
+        let effective = merged.pointer(&format!("/extensions/{name}/enabled")).and_then(J::as_bool);
+        Ok(Written {
+            key,
+            scope,
+            path,
+            value: new_value,
+            effective,
+            effective_origin: describe_enablement_origin(name, &provenance, &[], &[], &describe),
+        })
+    }
+}
+
+/// Drop `[extensions.<name>]` when clearing its last key left it empty, and
+/// `[extensions]` when that left it empty too, so `--clear` restores the file's
+/// shape rather than leaving empty tables behind.
+fn prune_empty_extension_table(document: &mut toml::Value, name: &str) {
+    let Some(section) = document.get_mut("extensions").and_then(toml::Value::as_table_mut) else {
+        return;
+    };
+    if section.get(name).and_then(toml::Value::as_table).is_some_and(|t| t.is_empty()) {
+        section.remove(name);
+    }
+    if section.is_empty() {
+        if let Some(root) = document.as_table_mut() {
+            root.remove("extensions");
+        }
+    }
+}
+
+/// The merged document and provenance `config` would resolve to if the layer
+/// at `target` set `key` to `value` (`None`: removed it), every other layer
+/// unchanged.
+///
+/// The provenance already holds every layer's unmasked value of `key`
+/// (`changes`), so the new winner is the highest of those with the target's
+/// entry replaced. A pin below the target is refused before this is reached;
+/// a pin at or above the target already masks every layer above the pinning
+/// one out of `changes`, so the highest remaining entry is still the winner.
+fn simulate_enabled_write(
+    config: &ConfigResult,
+    key: &str,
+    target: Scope,
+    value: Option<J>,
+) -> (J, config_core::provenance::Provenance) {
+    let mut provenance = config.provenance.clone();
+    let mut history: Vec<(Scope, J)> = provenance
+        .changes
+        .get(key)
+        .map(|entries| entries.iter().filter(|(scope, _)| *scope != target).cloned().collect())
+        .unwrap_or_default();
+    if let Some(value) = value {
+        history.push((target, value));
+    }
+    // Stable: two entries of one scope keep their merge order.
+    history.sort_by_key(|(scope, _)| *scope);
+
+    let mut merged = config.resolved_json.clone();
+    let name = key
+        .strip_prefix("extensions.")
+        .and_then(|rest| rest.strip_suffix(".enabled"))
+        .expect("an enablement key");
+    match history.last().cloned() {
+        Some((scope, winning)) => {
+            fragment::per_extra_entry(&mut merged, name).insert("enabled".to_string(), winning);
+            provenance.winner.insert(key.to_string(), scope);
+            provenance.changes.insert(key.to_string(), history);
+        }
+        None => {
+            if let Some(entry) = merged
+                .get_mut("extensions")
+                .and_then(|e| e.get_mut(name))
+                .and_then(J::as_object_mut)
+            {
+                entry.remove("enabled");
+            }
+            provenance.winner.remove(key);
+            provenance.changes.remove(key);
+        }
+    }
+    (merged, provenance)
+}

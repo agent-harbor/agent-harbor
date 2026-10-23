@@ -374,7 +374,7 @@ impl World {
     /// has no writer, precisely because a repository may never persist approvals.
     fn commit_repository(&self, value: serde_json::Value) -> R {
         let mut loaded = self.repo_store.load()?;
-        loaded.fragment.document["extras"][EXTRA] = value;
+        loaded.fragment.document["extensions"][EXTRA] = value;
         self.repo_store.commit(loaded.generation, &loaded.fragment)?;
         Ok(())
     }
@@ -852,7 +852,7 @@ fn the_projection_is_derived_from_the_persisted_record_not_the_signed_request() 
         //      is byte-identical to the call above.
         let mut loaded = world.owner_store.load()?;
         let row =
-            &mut loaded.fragment.document["extras"][EXTRA]["parts"]["mcp-server"]["figma-mcp"];
+            &mut loaded.fragment.document["extensions"][EXTRA]["parts"]["mcp-server"]["figma-mcp"];
         row["effective"] = json!([]);
         row["missing-required"] = serde_json::to_value([network()])?;
         world.owner_store.commit(loaded.generation, &loaded.fragment)?;
@@ -871,7 +871,7 @@ fn the_projection_is_derived_from_the_persisted_record_not_the_signed_request() 
         //      record that was edited: refuse rather than guess which half to
         //      believe.
         let mut loaded = world.owner_store.load()?;
-        loaded.fragment.document["extras"][EXTRA]["parts"]["mcp-server"]["figma-mcp"]["missing-required"] =
+        loaded.fragment.document["extensions"][EXTRA]["parts"]["mcp-server"]["figma-mcp"]["missing-required"] =
             json!([]);
         world.owner_store.commit(loaded.generation, &loaded.fragment)?;
         let broken = broker.project(EXTRA);
@@ -885,7 +885,7 @@ fn the_projection_is_derived_from_the_persisted_record_not_the_signed_request() 
         //      the point: the projection never gets as far as deriving authority
         //      from a row it does not fully understand.
         let mut loaded = world.owner_store.load()?;
-        loaded.fragment.document["extras"][EXTRA]["parts"]["mcp-server"]["figma-mcp"]["surprise"] =
+        loaded.fragment.document["extensions"][EXTRA]["parts"]["mcp-server"]["figma-mcp"]["surprise"] =
             json!(true);
         world.owner_store.commit(loaded.generation, &loaded.fragment)?;
         let surprising = broker.project(EXTRA);
@@ -1183,7 +1183,7 @@ fn a_part_the_repository_deselected_at_install_time_still_projects_the_extra() {
             World::installed_with(|_, envelope| Some(envelope.requested().clone()), &selection)?;
 
         let document = world.owner_document()?;
-        let row = document["extras"][EXTRA]["parts"]["credential"]["figma-token"].clone();
+        let row = document["extensions"][EXTRA]["parts"]["credential"]["figma-token"].clone();
         writeln!(
             log,
             "deselected row: {}",
@@ -1240,7 +1240,7 @@ fn a_part_the_repository_deselected_at_install_time_still_projects_the_extra() {
         // so this is not a hole in the consistency rule.
         let mut loaded = world.owner_store.load()?;
         let edited =
-            &mut loaded.fragment.document["extras"][EXTRA]["parts"]["mcp-server"]["figma-mcp"];
+            &mut loaded.fragment.document["extensions"][EXTRA]["parts"]["mcp-server"]["figma-mcp"];
         edited["effective"] = json!([]);
         edited["missing-required"] = json!([]);
         world.owner_store.commit(loaded.generation, &loaded.fragment)?;

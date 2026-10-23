@@ -52,6 +52,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
     let app_state = AppState {
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
+        chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),
@@ -85,6 +86,8 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         pdf_renderer: None,
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        ui_auth: Default::default(),
+        data_access: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
         side_effects: Default::default(),

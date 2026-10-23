@@ -935,6 +935,11 @@ impl AgentExecutor for CursorAgent {
         // native-TUI harness instead pre-seeds cursor's `.workspace-trusted` marker
         // in the workspace's `.cursor/` dir (see the harness's
         // `write_cursor_native_tui_config`), which cursor honors without a flag.
+
+        // The operator's arguments after `--`, verbatim, ahead of the
+        // positional prompt below.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         if !typed_prompt_mode {
             if let Some(prompt) = &config.prompt {
                 if !prompt.is_empty() {
@@ -966,6 +971,14 @@ impl AgentExecutor for CursorAgent {
         }
 
         debug!("Cursor CLI command prepared successfully");
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Cursor,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -1270,11 +1283,27 @@ impl CursorAgent {
     pub fn extract_all_cursor_auth_data(
         db_path: &Path,
     ) -> AgentResult<std::collections::HashMap<String, String>> {
-        use rusqlite::Connection;
-
-        let conn = Connection::open(db_path).map_err(|e| {
-            AgentError::Other(anyhow::anyhow!("Failed to open Cursor database: {}", e))
-        })?;
+        // Cursor's state database is a foreign file: open it read-only with
+        // the untrusted-database hardening (`ah-foreign-sqlite`). A
+        // read-write open would also have created an empty database at a
+        // missing path.
+        //
+        // The lookup reads only `ItemTable`, while a long-used profile's
+        // store is hundreds of megabytes of `cursorDiskKV` chat state. The
+        // scan is therefore bounded to `ItemTable` (`quick_check` of the
+        // schema table and of `ItemTable`, which must be a plain table):
+        // every page this connection parses is checked, and the rest of the
+        // file is never read. The whole-file scan cost ~75 ms on a synthetic
+        // 200 MB store with a warm cache, the bounded one ~0.1 ms (spec
+        // § "SDS2 spike results", `examples/quick_check_cost.rs` in
+        // `ah-foreign-sqlite`).
+        let conn = ah_foreign_sqlite::open_foreign_sqlite(
+            db_path,
+            ah_foreign_sqlite::ForeignOpenOptions::new()
+                .without_side_files()
+                .checking_tables(&["ItemTable"]),
+        )
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("Failed to open Cursor database: {}", e)))?;
 
         let mut stmt = conn
             .prepare("SELECT key, value FROM ItemTable WHERE key LIKE 'cursorAuth/%'")
@@ -1305,11 +1334,17 @@ impl CursorAgent {
         db_path: &Path,
         credentials: &std::collections::HashMap<String, String>,
     ) -> AgentResult<()> {
-        use rusqlite::Connection;
-
-        let conn = Connection::open(db_path).map_err(|e| {
-            AgentError::Other(anyhow::anyhow!("Failed to open target database: {}", e))
-        })?;
+        // The target is a copy of the template in the agent's home, a
+        // directory the agent itself writes, so it is treated as foreign:
+        // opened read-write with the untrusted-database hardening, which runs
+        // `quick_check` before the first insert and refuses a planted trigger
+        // on `ItemTable` that would call a function that is not innocuous
+        // with the credentials in hand. It does not create a missing file.
+        let conn = ah_foreign_sqlite::open_foreign_sqlite_read_write(
+            db_path,
+            ah_foreign_sqlite::ForeignWriteOptions::new(),
+        )
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("Failed to open target database: {}", e)))?;
 
         let mut stmt = conn
             .prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)")
@@ -1342,8 +1377,18 @@ impl CursorAgent {
                 "HOME not set; cannot locate Cursor database"
             ))
         })?;
+        Self::cursor_login_token_for_home(&home)
+    }
 
-        let db_path = Self::cursor_db_path_for_home(&home);
+    /// The token [`Self::check_cursor_login_status`] returns, read from the
+    /// Cursor database under `home`.
+    ///
+    /// The debug logs name the keys found and which kind of token was chosen,
+    /// with its length at most. No part of a token is ever logged: a prefix
+    /// and a suffix together narrow a bearer token enough to matter, and a
+    /// debug log is routinely attached to bug reports.
+    fn cursor_login_token_for_home(home: &Path) -> AgentResult<Option<String>> {
+        let db_path = Self::cursor_db_path_for_home(home);
         if !db_path.exists() {
             return Ok(None);
         }
@@ -1365,28 +1410,86 @@ impl CursorAgent {
         // Try different token types in order of preference
         // 1. Look for an API key first (if it exists)
         if let Some(api_key) = all_data.get("cursorAuth/apiKey") {
-            debug!("Found API key in database");
+            debug!(length = api_key.len(), "Found API key in database");
             return Ok(Some(api_key.clone()));
         }
 
         // 2. Try access token (what we were using before)
         if let Some(access_token) = all_data.get("cursorAuth/accessToken") {
             debug!(
-                "Found access token in database: {}...{}",
-                &access_token[..20],
-                &access_token[access_token.len() - 20..]
+                length = access_token.len(),
+                "Found access token in database"
             );
             return Ok(Some(access_token.clone()));
         }
 
         // 3. Check if there's a refresh token that might work
         if let Some(refresh_token) = all_data.get("cursorAuth/refreshToken") {
-            debug!("Found refresh token in database");
+            debug!(
+                length = refresh_token.len(),
+                "Found refresh token in database"
+            );
             return Ok(Some(refresh_token.clone()));
         }
 
         debug!("No suitable token found in cursorAuth data");
         Ok(None)
+    }
+}
+
+/// Info.plist of the Cursor app bundle at its standard macOS install location.
+const CURSOR_APP_INFO_PLIST: &str = "/Applications/Cursor.app/Contents/Info.plist";
+
+/// The Cursor GUI version the launcher was last verified against (see
+/// `specs/Cursor-Launcher.md`). [`CursorGuiAgent::detect_version`] reports it
+/// when the installed bundle's version cannot be read, so that callers always
+/// get a version rather than an error for a GUI agent that may be installed
+/// somewhere non-standard.
+const CURSOR_GUI_FALLBACK_VERSION: &str = "3.11.19";
+
+/// The version reported when the Cursor bundle's own version is unavailable.
+fn cursor_gui_fallback_version() -> AgentVersion {
+    AgentVersion {
+        version: CURSOR_GUI_FALLBACK_VERSION.to_string(),
+        commit: None,
+        release_date: None,
+    }
+}
+
+/// Reads the Cursor GUI version from an app bundle's `Info.plist`.
+///
+/// The version is the bundle's `CFBundleShortVersionString` (the
+/// user-visible release number, e.g. `3.14.7`), read with macOS's
+/// `defaults read <plist> <key>`. See
+/// <https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleshortversionstring>.
+///
+/// Falls back to [`CURSOR_GUI_FALLBACK_VERSION`] when the plist does not
+/// exist, `defaults` is unavailable or fails (e.g. the key is missing), or the
+/// value is blank. The path is a parameter so tests can point it at a
+/// synthetic bundle instead of whatever Cursor the host has installed.
+fn cursor_gui_version_from_info_plist(plist_path: &Path) -> AgentVersion {
+    if !plist_path.exists() {
+        return cursor_gui_fallback_version();
+    }
+    let Ok(output) = std::process::Command::new("defaults")
+        .arg("read")
+        .arg(plist_path)
+        .arg("CFBundleShortVersionString")
+        .output()
+    else {
+        return cursor_gui_fallback_version();
+    };
+    if !output.status.success() {
+        return cursor_gui_fallback_version();
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if version.is_empty() {
+        return cursor_gui_fallback_version();
+    }
+    AgentVersion {
+        version,
+        commit: None,
+        release_date: None,
     }
 }
 
@@ -1560,34 +1663,14 @@ impl AgentExecutor for CursorGuiAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        // Only macOS ships the `defaults` tool and the `/Applications` bundle
+        // layout; elsewhere the launcher reports the verified version.
         if cfg!(target_os = "macos") {
-            let plist_path = Path::new("/Applications/Cursor.app/Contents/Info.plist");
-            if plist_path.exists() {
-                if let Ok(output) = std::process::Command::new("defaults")
-                    .arg("read")
-                    .arg(plist_path)
-                    .arg("CFBundleShortVersionString")
-                    .output()
-                {
-                    if output.status.success() {
-                        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        if !version.is_empty() {
-                            return Ok(AgentVersion {
-                                version,
-                                commit: None,
-                                release_date: None,
-                            });
-                        }
-                    }
-                }
-            }
+            return Ok(cursor_gui_version_from_info_plist(Path::new(
+                CURSOR_APP_INFO_PLIST,
+            )));
         }
-        // Fallback
-        Ok(AgentVersion {
-            version: "3.11.19".to_string(),
-            commit: None,
-            release_date: None,
-        })
+        Ok(cursor_gui_fallback_version())
     }
 
     async fn prepare_launch(
@@ -1994,6 +2077,7 @@ mod tests {
     /// the on-screen "Run this command?" approval dialog renders. `--print` is also
     /// omitted (interactive TUI), and the mock-endpoint/auth flags are unaffected.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_cursor_interactive_tui_typed_prompt_omits_positional() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
@@ -2034,6 +2118,7 @@ mod tests {
     /// non-interactive launch keeps `--print` AND the positional prompt, so the
     /// cursor `--print` marker cell is unaffected.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_cursor_print_marker_keeps_positional_with_typed_flag() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
@@ -2222,6 +2307,244 @@ mod tests {
         // Should return appropriate response when database doesn't exist
         assert_eq!(auth_method, "Unknown");
         assert_eq!(auth_source, "Database not found");
+    }
+
+    /// SDS2: Cursor's state database is opened with the untrusted-database
+    /// hardening: a valid store yields its `cursorAuth` rows through a
+    /// read-only connection, and a file that is not a database is refused by
+    /// `quick_check` before any query.
+    #[test]
+    fn test_extract_cursor_auth_data_uses_hardened_open() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let valid = temp.path().join("state.vscdb");
+        {
+            let conn = rusqlite::Connection::open(&valid).expect("create fixture");
+            conn.execute_batch(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO ItemTable VALUES ('cursorAuth/fixtureKey', 'invented-value');
+                 INSERT INTO ItemTable VALUES ('other/key', 'ignored');",
+            )
+            .expect("populate fixture");
+        }
+        let rows = CursorAgent::extract_all_cursor_auth_data(&valid).expect("valid store");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows.get("cursorAuth/fixtureKey").map(String::as_str),
+            Some("invented-value")
+        );
+
+        let invalid = temp.path().join("invalid.vscdb");
+        std::fs::write(&invalid, b"invented non-database bytes ".repeat(300)).expect("write");
+        let error = CursorAgent::extract_all_cursor_auth_data(&invalid)
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
+
+        // The scan is bounded to `ItemTable`, so an `ItemTable` that is a
+        // view over another (unchecked) table must be refused rather than
+        // read: a view's own `quick_check` checks nothing.
+        let view = temp.path().join("view.vscdb");
+        rusqlite::Connection::open(&view)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE cursorDiskKV (key TEXT, value TEXT);
+                     INSERT INTO cursorDiskKV VALUES ('cursorAuth/fixtureKey', 'invented');
+                     CREATE VIEW ItemTable AS SELECT key, value FROM cursorDiskKV;",
+                )
+            })
+            .expect("create view fixture");
+        let error = CursorAgent::extract_all_cursor_auth_data(&view)
+            .expect_err("an ItemTable view must be refused");
+        assert!(
+            error.to_string().contains("no table named ItemTable"),
+            "{error}"
+        );
+    }
+
+    /// The IDE's `state.vscdb` belongs to the running Cursor IDE: the
+    /// credential lookup creates and writes no file beside it
+    /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
+    #[test]
+    fn test_extract_cursor_auth_data_creates_and_writes_no_file_beside_the_store() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let store = temp.path().join("state.vscdb");
+        rusqlite::Connection::open(&store)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);
+                     INSERT INTO ItemTable VALUES ('cursorAuth/fixtureKey', 'invented-value');",
+                )
+            })
+            .expect("create fixture");
+        crate::test_support::assert_reads_leave_store_untouched(
+            "cursor_ide_credentials",
+            &store,
+            |store| {
+                let rows = CursorAgent::extract_all_cursor_auth_data(store).expect("valid store");
+                assert_eq!(rows.len(), 1);
+            },
+        );
+    }
+
+    /// The Cursor token lookup logs no part of the token it returns, at any
+    /// level. It used to log the first and last 20 characters of the access
+    /// token at debug level (and panicked on a token shorter than 20 bytes).
+    /// Each token kind is looked up from an invented `state.vscdb` under a
+    /// temporary home with every event captured at TRACE; the log must name
+    /// the kind found and its length (so the capture is not vacuous) and must
+    /// contain no 4-character window of the token.
+    #[test]
+    fn test_cursor_token_lookup_never_logs_token_material() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct SharedLog(Arc<Mutex<Vec<u8>>>);
+        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+        impl<'a> MakeWriter<'a> for SharedLog {
+            type Writer = SharedLogWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                SharedLogWriter(Arc::clone(&self.0))
+            }
+        }
+        impl io::Write for SharedLogWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().expect("log lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Invented tokens. The short one is under 20 bytes, which the old
+        // prefix/suffix slicing could not handle.
+        let cases = [
+            (
+                "cursorAuth/accessToken",
+                "Qx7Vb2Lm9Rt4Wk8Np3Hs6Jd1Fg5Zc0YuEa7Ti2Ob4Kw9Mn3P",
+                "Found access token in database",
+            ),
+            (
+                "cursorAuth/accessToken",
+                "Zk3Qw8Yv",
+                "Found access token in database",
+            ),
+            (
+                "cursorAuth/apiKey",
+                "Hm4Rx9Tq2Lw7Vb5Nc8Jp1Fz6Gd3Ks0Ye",
+                "Found API key in database",
+            ),
+            (
+                "cursorAuth/refreshToken",
+                "Wd6Pq1Zn8Bx3Kt5Mv9Rc2Lh7Gy4Js0Fa",
+                "Found refresh token in database",
+            ),
+        ];
+        for (key, token, message) in cases {
+            let home = tempfile::TempDir::new().expect("temp home");
+            let db_path = CursorAgent::cursor_db_path_for_home(home.path());
+            std::fs::create_dir_all(db_path.parent().expect("parent")).expect("dirs");
+            let conn = rusqlite::Connection::open(&db_path).expect("create fixture");
+            conn.execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+                .expect("schema");
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                [key, token],
+            )
+            .expect("insert invented token");
+            drop(conn);
+
+            let logs = SharedLog::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(logs.clone())
+                .without_time()
+                .with_ansi(false)
+                .finish();
+            let found = tracing::subscriber::with_default(subscriber, || {
+                CursorAgent::cursor_login_token_for_home(home.path())
+            })
+            .expect("lookup");
+            assert_eq!(
+                found.as_deref(),
+                Some(token),
+                "{key}: the token is returned"
+            );
+
+            let log =
+                String::from_utf8(logs.0.lock().expect("log lock").clone()).expect("utf-8 log");
+            assert!(log.contains(message), "{key}: the lookup was logged");
+            assert!(
+                log.contains(&format!("length={}", token.len())),
+                "{key}: the token's length is logged"
+            );
+            let window = 4.min(token.len());
+            let leaked = (0..=token.len() - window)
+                .filter(|start| log.contains(&token[*start..*start + window]))
+                .count();
+            // The count only: the assertion message must not echo the token.
+            assert_eq!(leaked, 0, "{key}: {leaked} token windows appear in the log");
+        }
+    }
+
+    /// SDS2: the credential copy writes into the target `state.vscdb` through
+    /// the hardened read-write open. A valid target receives the rows; a
+    /// target whose `ItemTable` carries a planted trigger that calls
+    /// `sqlcipher_export()` is refused before any credential is written,
+    /// which a plain open would not do (see
+    /// [`crate::test_support::plant_unsafe_trigger`]); a missing target is an
+    /// error and is not created.
+    #[test]
+    fn test_populate_database_with_credentials_uses_hardened_read_write_open() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let schema = "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)";
+        let credentials: std::collections::HashMap<String, String> = [(
+            "cursorAuth/fixtureKey".to_string(),
+            "invented-value".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let item_count = |path: &Path| -> i64 {
+            rusqlite::Connection::open(path)
+                .expect("open")
+                .query_row("SELECT count(*) FROM ItemTable", [], |row| row.get(0))
+                .expect("count")
+        };
+
+        let valid = temp.path().join("valid.vscdb");
+        rusqlite::Connection::open(&valid)
+            .and_then(|conn| conn.execute_batch(schema))
+            .expect("create fixture");
+        CursorAgent::populate_database_with_credentials(&valid, &credentials)
+            .expect("a valid target is written");
+        let value: String = rusqlite::Connection::open(&valid)
+            .expect("open")
+            .query_row(
+                "SELECT value FROM ItemTable WHERE key = 'cursorAuth/fixtureKey'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the written row");
+        assert_eq!(value, "invented-value");
+
+        let planted = temp.path().join("planted.vscdb");
+        rusqlite::Connection::open(&planted)
+            .and_then(|conn| conn.execute_batch(schema))
+            .expect("create planted fixture");
+        crate::test_support::plant_unsafe_trigger(&planted, "ItemTable", "INSERT");
+        let error = CursorAgent::populate_database_with_credentials(&planted, &credentials)
+            .expect_err("the planted trigger must be refused");
+        assert!(
+            error.to_string().contains("unsafe use of sqlcipher_export"),
+            "{error}"
+        );
+        assert_eq!(item_count(&planted), 0, "no credential was written");
+
+        let missing = temp.path().join("missing.vscdb");
+        CursorAgent::populate_database_with_credentials(&missing, &credentials)
+            .expect_err("a missing target must be an error");
+        assert!(!missing.exists(), "a missing target must not be created");
     }
 
     /// Verifies successful status with session token from database.
@@ -2498,11 +2821,146 @@ mod tests {
         assert_eq!(agent.name(), "cursor-gui");
         assert!(agent.supports_skills());
 
+        // Host integration: the version must be the installed bundle's own
+        // `CFBundleShortVersionString`, cross-checked with `plutil` (a reader
+        // independent of the `defaults` tool the agent uses), or the verified
+        // fallback when no readable bundle is installed. Never a pinned host
+        // version: Cursor auto-updates.
         let version = agent.detect_version().await.unwrap();
-        assert_eq!(version.version, "3.11.19");
+        assert_eq!(version.commit, None);
+        assert_eq!(version.release_date, None);
+        let installed = if cfg!(target_os = "macos") {
+            plutil_bundle_short_version(Path::new(CURSOR_APP_INFO_PLIST))
+        } else {
+            None
+        };
+        match installed {
+            Some(expected) => {
+                assert_eq!(
+                    version.version, expected,
+                    "detected version must match {CURSOR_APP_INFO_PLIST}"
+                );
+                assert_dotted_numeric(&version.version);
+            }
+            None => assert_eq!(version.version, CURSOR_GUI_FALLBACK_VERSION),
+        }
+    }
+
+    /// `CFBundleShortVersionString` of `plist` as read by `plutil`, or `None`
+    /// when the file or key is absent. Used as an independent oracle for the
+    /// `defaults`-based reader under test. `plutil` ships with every macOS
+    /// install, so failing to run it panics rather than silently turning the
+    /// host check into a fallback check. `-extract <key> raw` prints the bare
+    /// value: see `man plutil`.
+    fn plutil_bundle_short_version(plist: &Path) -> Option<String> {
+        if !plist.exists() {
+            return None;
+        }
+        let output = std::process::Command::new("plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+            .arg(plist)
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run plutil on {}: {e}", plist.display()));
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !value.is_empty()).then_some(value)
+    }
+
+    /// Asserts `version` is a release number like `3.14.7`: two or more
+    /// dot-separated, non-empty, all-digit components.
+    fn assert_dotted_numeric(version: &str) {
+        let parts: Vec<&str> = version.split('.').collect();
+        assert!(
+            parts.len() >= 2
+                && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+            "not a dotted numeric release version: {version:?}"
+        );
+    }
+
+    /// Writes a synthetic app-bundle `Info.plist` (XML property list) into a
+    /// fresh temp dir. `short_version` of `None` omits the
+    /// `CFBundleShortVersionString` key altogether.
+    fn synthetic_info_plist(short_version: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let contents_dir = dir.path().join("Cursor.app/Contents");
+        std::fs::create_dir_all(&contents_dir).expect("create bundle dirs");
+        // The XML property-list format:
+        // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/PropertyLists/UnderstandXMLPlist/UnderstandXMLPlist.html
+        let version_entry = short_version
+            .map(|v| format!("<key>CFBundleShortVersionString</key><string>{v}</string>"))
+            .unwrap_or_default();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleIdentifier</key><string>com.example.synthetic-cursor</string>
+{version_entry}
+</dict>
+</plist>
+"#
+        );
+        let path = contents_dir.join("Info.plist");
+        std::fs::write(&path, plist).expect("write Info.plist");
+        (dir, path)
+    }
+
+    /// The bundle reader returns exactly the fixture's
+    /// `CFBundleShortVersionString`, independent of the host's Cursor. A
+    /// version that differs from the fallback proves it was read, not
+    /// defaulted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_cursor_gui_version_from_synthetic_info_plist() {
+        let (_dir, plist) = synthetic_info_plist(Some("9.87.654"));
+        assert_ne!("9.87.654", CURSOR_GUI_FALLBACK_VERSION);
+        let version = cursor_gui_version_from_info_plist(&plist);
+        assert_eq!(version.version, "9.87.654", "fixture: {}", plist.display());
+        assert_eq!(version.commit, None);
+        assert_eq!(version.release_date, None);
+    }
+
+    /// A bundle whose `Info.plist` has no `CFBundleShortVersionString` falls
+    /// back to the verified version instead of erroring.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_cursor_gui_version_falls_back_without_short_version_key() {
+        let (_dir, plist) = synthetic_info_plist(None);
+        let version = cursor_gui_version_from_info_plist(&plist);
+        assert_eq!(
+            version.version,
+            CURSOR_GUI_FALLBACK_VERSION,
+            "fixture: {}",
+            plist.display()
+        );
+    }
+
+    /// A blank `CFBundleShortVersionString` is not reported as a version.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_cursor_gui_version_falls_back_on_blank_short_version() {
+        let (_dir, plist) = synthetic_info_plist(Some("   "));
+        let version = cursor_gui_version_from_info_plist(&plist);
+        assert_eq!(
+            version.version,
+            CURSOR_GUI_FALLBACK_VERSION,
+            "fixture: {}",
+            plist.display()
+        );
+    }
+
+    /// A missing bundle falls back to the verified version on every platform.
+    #[test]
+    fn test_cursor_gui_version_falls_back_without_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let version =
+            cursor_gui_version_from_info_plist(&dir.path().join("Cursor.app/Contents/Info.plist"));
+        assert_eq!(version.version, CURSOR_GUI_FALLBACK_VERSION);
+        assert_eq!(version.commit, None);
+        assert_eq!(version.release_date, None);
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cursor_gui_agent_prepare_launch() {
         let agent = CursorGuiAgent::new();
         let home = PathBuf::from("/home/user");

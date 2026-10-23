@@ -123,6 +123,36 @@ pub fn executable_file_name(name: &str) -> String {
     }
 }
 
+/// `unix_path`, a rooted Unix path such as `/var/lib/ah/daemon.sqlite`, as a
+/// fixture path that is **absolute on the platform the test runs on**: itself
+/// on Unix, and the same path on drive `C:` (`C:/var/lib/ah/daemon.sqlite`)
+/// on Windows. Nothing is created or resolved; the path is only text.
+///
+/// Code that accepts only absolute paths (a daemon database or an endpoint
+/// handed into a sandbox) rightly refuses `/var/lib/ah/daemon.sqlite` on
+/// Windows, where a rooted path without a drive resolves against the current
+/// drive and is not absolute
+/// (<https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#fully-qualified-and-relative-paths>).
+/// A test that writes its inputs through this asserts the same behaviour on
+/// every OS. Forward slashes are kept (Windows accepts them as separators),
+/// so an expected string differs from its Unix spelling by the drive alone.
+///
+/// # Panics
+///
+/// When `unix_path` is not rooted (does not start with `/`): a relative
+/// fixture is already relative everywhere and needs no translation.
+pub fn platform_absolute(unix_path: &str) -> String {
+    assert!(
+        unix_path.starts_with('/'),
+        "platform_absolute takes a rooted Unix path, got {unix_path:?}"
+    );
+    if cfg!(windows) {
+        format!("C:{unix_path}")
+    } else {
+        unix_path.to_string()
+    }
+}
+
 /// The on-disk file name of a cdylib target, with the platform prefix/suffix.
 ///
 /// `stem` is the *crate* name with underscores as Cargo emits it — for the
@@ -372,6 +402,30 @@ mod tests {
 
     #[cfg(not(unix))]
     fn make_executable(_path: &Path) {}
+
+    /// A translated fixture is absolute here and keeps its Unix spelling but
+    /// for the drive.
+    #[test]
+    fn platform_absolute_paths_are_absolute_on_this_platform() {
+        let path = platform_absolute("/var/lib/ah home/daemon.sqlite");
+        assert!(Path::new(&path).is_absolute(), "{path}");
+        assert!(path.ends_with("/var/lib/ah home/daemon.sqlite"), "{path}");
+        if cfg!(windows) {
+            assert_eq!(path, "C:/var/lib/ah home/daemon.sqlite");
+            assert!(
+                !Path::new("/var/lib/ah home/daemon.sqlite").is_absolute(),
+                "the untranslated path is drive-relative on Windows"
+            );
+        } else {
+            assert_eq!(path, "/var/lib/ah home/daemon.sqlite");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "rooted Unix path")]
+    fn platform_absolute_refuses_a_relative_fixture() {
+        platform_absolute("daemon.sqlite");
+    }
 
     fn touch_exe(dir: &Path, name: &str) -> PathBuf {
         fs::create_dir_all(dir).unwrap();

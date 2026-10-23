@@ -385,6 +385,27 @@ mod schema {
         pub adapter_requests_per_minute: Option<u64>,
         /// A dedicated catch-all mailbox the server polls over IMAP (self-hosted).
         pub imap: Option<InboundEmailImap>,
+        /// Deployment-defined login sender profiles, added to the built-in
+        /// `claude`, `openai`, `cursor`, `google-forwarding-confirmation`,
+        /// `yahoo-forwarding-confirmation` and `proton-forwarding-confirmation`
+        /// (which cannot be redefined);
+        /// default none.
+        pub login_sender_profiles: Option<Vec<InboundEmailLoginSenderProfile>>,
+        /// How many login mailboxes one user may set up (1 to 1000); default 50.
+        pub max_login_mailboxes_per_user: Option<u64>,
+    }
+
+    /// A deployment-defined login sender profile for schema generation
+    /// (mirrors `ah_config_types::inbound_email::LoginSenderProfileConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct InboundEmailLoginSenderProfile {
+        /// Profile name a pending login names (lowercase, `[a-z0-9]` joined by `-`).
+        pub name: String,
+        /// Authenticated (DKIM signing) sender domains the profile accepts.
+        pub sender_domains: Vec<String>,
+        /// A substring the login mail's subject must contain.
+        pub subject_contains: Option<String>,
     }
 
     /// The header naming the original envelope recipient of a message in the
@@ -423,6 +444,130 @@ mod schema {
         pub poll_interval_seconds: Option<u64>,
     }
 
+    /// Where the history master key may be kept
+    /// (mirrors `ah_config_types::history::HistoryKeyStorage`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HistoryKeyStorage {
+        OsStore,
+        File,
+    }
+
+    /// Minimal history section for schema generation
+    /// (mirrors `ah_config_types::history::HistoryConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct History {
+        /// Where the chat history master key may be kept: "os-store" (default;
+        /// the OS credential store, a 0600 key file only on Linux without a
+        /// Secret Service) or "file" (a 0600 key file; Linux only).
+        pub key_storage: Option<HistoryKeyStorage>,
+    }
+
+    /// What a human UI needs to read a source's content
+    /// (mirrors `ah_config_types::data_sources::HumanAccess`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HumanAccess {
+        Open,
+        StepUp,
+        Locked,
+    }
+
+    /// A step-up method (mirrors `ah_config_types::data_sources::StepUpMethod`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum StepUpMethod {
+        OsUserPresence,
+        Passkey,
+        HistoryPassphrase,
+    }
+
+    /// A byte count (mirrors `ah_config_types::data_sources::ByteCount`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(untagged)]
+    pub enum ByteCount {
+        Bytes(u64),
+        Text(String),
+    }
+
+    /// Minimal read budget for schema generation
+    /// (mirrors `ah_config_types::data_sources::ReadBudgetConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ReadBudget {
+        /// Session transcripts fetched per hour.
+        pub sessions_per_hour: Option<u64>,
+        /// Search and list results carrying content snippets per hour.
+        pub snippets_per_hour: Option<u64>,
+        /// Content bytes served per hour (`"2MiB"` or a bare integer).
+        pub bytes_per_hour: Option<ByteCount>,
+    }
+
+    /// Minimal data-source access section for schema generation
+    /// (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct DataSourceAccess {
+        /// `open` (default), `step-up` or `locked`.
+        pub human_access: Option<HumanAccess>,
+        /// Mask secrets in content responses (default `true`).
+        pub masking: Option<bool>,
+        /// The per-principal read budget.
+        pub read_budget: Option<ReadBudget>,
+    }
+
+    /// Minimal step-up section for schema generation
+    /// (mirrors `ah_config_types::data_sources::StepUpConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct StepUp {
+        /// The methods a user may step up with (default: all three).
+        pub methods: Option<Vec<StepUpMethod>>,
+        /// How long a step-up grant lasts (default `15m`, between `1m` and `12h`).
+        pub lifetime: Option<String>,
+    }
+
+    /// Minimal remote LLM proxy section for schema generation
+    /// (mirrors `ah_config_types::llm_proxy::LlmProxyConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct LlmProxy {
+        /// The remote LLM proxy's https:// origin (`llm-api-proxy serve-remote`).
+        /// Setting it turns remote mode on for agent launches.
+        #[schemars(regex(pattern = r"^https://[^/?#@\s]+/?$"))]
+        pub url: Option<String>,
+        /// The Agent Harbor server that issues this device's proxy token and
+        /// vouches for the proxy's CA fingerprint: a [servers.<name>] catalog name
+        /// or a server URL. Default: the server `ah login` resolves.
+        #[schemars(length(min = 1))]
+        pub server: Option<String>,
+        /// Optional pin of the proxy CA certificate's fingerprint (hex SHA-256 of
+        /// its DER encoding); it must agree with the fingerprint the server reports.
+        #[schemars(regex(pattern = r"^[0-9A-Fa-f]{64}$"))]
+        pub ca_sha256: Option<String>,
+        /// Allow requesting a device or service proxy token from a server whose
+        /// URL is plain http:// to a non-loopback host (default false).
+        pub allow_plain_http: Option<bool>,
+        /// Agents (names as --agent takes them) that launch directly with the
+        /// device's own login even when remote mode is on (default none).
+        pub direct_agents: Option<Vec<String>>,
+        /// What a remote-mode launch does when the proxy has no account for the
+        /// agent (remote_proxy_no_account): fail (default) or direct.
+        pub unserved_agents: Option<LlmProxyUnservedAgents>,
+    }
+
+    /// `llm-proxy.unserved-agents` values (mirrors
+    /// `ah_config_types::llm_proxy::UnservedAgents`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum LlmProxyUnservedAgents {
+        /// The launch fails.
+        Fail,
+        /// The launch falls back to a direct launch, announced on stderr.
+        Direct,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -445,6 +590,13 @@ mod schema {
         pub sharing: Option<Sharing>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
+        pub history: Option<History>,
+        #[serde(rename = "data-sources")]
+        pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
+        #[serde(rename = "step-up")]
+        pub step_up: Option<StepUp>,
+        #[serde(rename = "llm-proxy")]
+        pub llm_proxy: Option<LlmProxy>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }

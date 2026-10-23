@@ -1,0 +1,43 @@
+#+TITLE: Verify Linux packages downloads the whole 11 GB artifact to check three files
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor v0.6.16 release run 39737446693 (tag fa112aba76b); release.yml at e500fafa82d
+  :area: .github/workflows/release.yml (verify-linux-packages, "Download Linux artifacts")
+  :END:
+
+* Observed
+
+  =verify-linux-packages= tests three files: the agent-harbor-fs .deb and .rpm,
+  and the AppImage. To get them it downloads the whole =linux-packages=
+  artifact, which in v0.6.16 held 21 files and 10,916,943,454 bytes.
+
+  In both attempts the download used up most of the job's 60-minute limit.
+  - *Attempt 1* (job 119946092079, high-mem-server-agent-harbor-002): the
+    download ran 16 minutes and reported success, but only 4 files (about
+    3.9 GB) reached =dist/=. "Find package files" then failed with
+    "agent-harbor-fs .deb package not found in dist/".
+  - *Rerun* (job 120330282194, high-mem-server-agent-harbor-001): the download
+    ran from 08:59:30Z to 09:55:46Z, 56 minutes, and this time brought back
+    every file. The job hit "The job has exceeded the maximum execution time
+    of 1h0m0s" in its first container check, "Verify .deb package
+    (Ubuntu 24.04)".
+
+  The publish job does not depend on this job, so v0.6.16 was published with
+  its container checks never having run.
+
+* Expected
+
+  The job downloads only what it verifies, so the download costs minutes on
+  any runner and the 60-minute budget goes to the container checks.
+
+* Suggested direction
+
+  - Upload the three verified files as their own small artifact from
+    =build-linux=, and download only that artifact here.
+  - Alternatively, give the job a budget that covers a full download on the
+    slowest pool.
+  - Consider making =publish= wait for this job, as it already waits for
+    =verify-electron-linux= through =build-and-upload-repos=.

@@ -87,7 +87,7 @@ struct GemMessage {
 ///
 /// ```rust
 /// use ah_agents::gemini_session::GeminiSessionWriter;
-/// use ah_core::AgentType;
+/// use ah_core::{AgentSessionWriter, AgentType};
 ///
 /// let writer = GeminiSessionWriter::new();
 /// assert_eq!(writer.agent_type(), AgentType::Gemini);

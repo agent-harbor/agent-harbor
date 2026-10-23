@@ -115,8 +115,16 @@ OPTIONS
   --all                       Request the full unbounded session list
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
+  --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
   --remote-server <NAME|URL>  Target remote server
 ```
+
+Every REST-backed `ah session` command accepts `--server <NAME|URL>`. The value
+is resolved exactly as `ah login --server` resolves it and authenticated with
+the session `ah login` stored for that server (renewed when it has expired or is
+refused) or else the catalog entry's API key; an explicit `--api-key` /
+`--bearer-token` wins (Self-Hosted-Fleet.md §3.5). A server that answers `401`
+fails the command with a message naming `ah login`.
 
 Under auto-daemonization, `ah session` commands (`list`, `view`, `attach`, `stop`, `prompt`, `diff`, `timeline`) connect to the local resident daemon via its local control socket (`control_sock`). If the daemon is not running, it is auto-spawned on demand.
 
@@ -194,19 +202,51 @@ parent UUID is not abbreviated. `ah session join` does not resolve prefixes: its
 ### ah session attach
 
 ```text
-ah session attach <SESSION_ID> [--read-only] [--server <URL>]
+ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
+                               [--split <none|horizontal|vertical|auto>]
+                               [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+                               [--connect-timeout <DURATION>]
+ah session attach --running [--executor <ID>] [--server <NAME|URL>]
+                            [--split <MODE>] [--multiplexer <MULTIPLEXER>]
+                            [--read-only] [--backlog <screen|N|none>]
 
 OPTIONS
   --read-only            Watch without typing. Enforced on the machine running
                          the session, not merely in this client.
-  --server <URL>         Origin to ask about fleet sessions. Defaults to the
-                         configured / logged-in server.
+  --server <NAME|URL>    Server to ask about fleet sessions: a [servers.<name>]
+                         catalog name or a URL. Defaults to the configured /
+                         logged-in server. Its stored session or catalog API
+                         key authenticates the lookup and the WebSocket upgrade.
   --backlog <screen|N|none>
                          How much of the current screen to repaint before live
                          output resumes. Default `screen`.
   --token <TOKEN>        Capability token, when the id names a session shared
-                         from outside your fleet. Alias: `--st`.
+                         from outside your fleet. Alias: `--st`. Not accepted
+                         with --split or --running (see PLACEMENT).
+  --split <MODE>         Open the attachment in the terminal multiplexer
+                         instead of this terminal: `none` in a new full window
+                         named after the session, `horizontal` / `vertical` /
+                         `auto` as a split of the current window. See
+                         PLACEMENT.
+  --title <TITLE>        With --split: the title of a window opened by
+                         `--split none` (default `ah-attach-<SESSION_ID>`).
+  --multiplexer <MULTIPLEXER>
+                         With --split or --running: where to place it (`tmux`,
+                         `zellij`, `screen`, `wezterm`, `kitty`, …). Default:
+                         the configured `terminal-multiplexer` (or the TUI's
+                         `multiplexer`; `auto` counts as unset), else the
+                         multiplexer this command runs in.
+  --running              Open a placement for every running session of the
+                         server that has none yet. Idempotent. `--split`
+                         defaults to `none` here.
+  --executor <ID>        With --running: only sessions placed on this executor.
+  --connect-timeout <DURATION>
+                         How long the first connection to the server keeps
+                         being retried while it fails transiently (see FIRST
+                         CONNECTION): `30s`, `2m`, `500ms`, or seconds; `0`
+                         tries once. Default 30s; also read from
+                         AH_ATTACH_CONNECT_TIMEOUT.
 
 DESCRIPTION
   Attach your terminal to a running session's live terminal, wherever that
@@ -250,7 +290,86 @@ BEHAVIOR
     truncated screen; detaching may grow it back.
   - `--read-only` attaches without the ability to send input. Read-only is
     enforced on the machine running the session, not merely in your client.
-  - A dropped network connection detaches; it never kills the session.
+  - A dropped network connection detaches; it never kills the session. The
+    client reconnects by itself, with backoff capped at 30 s, also across a
+    restart of the server, and the reattach repaints the screen.
+
+FIRST CONNECTION
+  Reaching a fleet session takes two requests before anything is on the
+  screen: the server is asked whether it has the session, then the terminal
+  WebSocket is opened. While either fails in a way that may pass by itself,
+  it is retried with capped exponential backoff (200 ms doubling to 2 s),
+  under one deadline for both (--connect-timeout, default 30 s); each attempt
+  is bounded at 10 s. Transient means:
+
+  - nothing is listening yet (connection refused), or the connection was
+    reset, aborted or timed out — a server still starting, or a machine so
+    loaded that the first loopback handshake misses;
+  - a `5xx` answer, e.g. `503` from a server or proxy that is starting.
+
+  An answer is final and fails at once with its own message: `401` (naming
+  `ah login` and `api_key_file`, after one renewal of a stored session),
+  `403`, `404` for a session the server does not have, a credential that
+  cannot be produced, a malformed URL or a TLS failure. When the deadline
+  passes the last failure is reported, with the attempt count. This matters
+  most for an attachment placed in a multiplexer pane (PLACEMENT), which
+  runs where nobody may be looking: an attach that gave up on its first
+  attempt left a pane — or, on GNU screen, no window at all — with no
+  attachment in it. Whatever ends an attach with an error is also written
+  to the log (`AH_LOG_FILE`, or the configured log file).
+
+ATTACH IS NOT A LOG VIEWER
+  Attach connects to the PTY the agent runs under: the agent's own full-screen
+  TUI is repainted in your terminal and your keystrokes drive it.
+  `ah session logs --follow` and `ah session watch` stream a read-only text
+  feed of the session instead; they cannot show or drive a full-screen TUI.
+
+PLACEMENT (--split, --running)
+  With --split the attachment opens in your terminal multiplexer instead of
+  this terminal, through the same SplitMode placement the TUI dashboard's
+  session launcher uses: `none` opens a new full window named after the
+  session (--title overrides), the natural choice for a full-screen agent TUI;
+  `horizontal` puts a new pane below the current one, `vertical` and `auto`
+  beside it. A split asked for outside any pane of that multiplexer opens a
+  window instead and says so. Inside tmux the placement goes to the server and
+  session you are in, not to Agent Harbor's dashboard server.
+
+  The new window or pane runs the plain form, `ah session attach [--server
+  <NAME|URL>] [--read-only] [--backlog …] <SESSION_ID>`, with the server you
+  named (or the default this command would have used). It never receives a
+  credential, on its command line or in its environment: it authenticates as
+  any `ah` you start does (the session `ah login` stored, or the catalog
+  entry's `api_key_file`). It uses the default first-connection deadline
+  (FIRST CONNECTION), or AH_ATTACH_CONNECT_TIMEOUT where the multiplexer
+  passes it on. For that reason --api-key, --bearer-token and
+  --token are refused with --split and --running.
+
+  A pane already attached to the session is focused instead of duplicated. It
+  is recognised by a marker the multiplexer keeps on the pane, and only a
+  live pane counts (one whose attach has exited does not block a new one):
+
+  - tmux: the pane user option `@ah_attach_session`, set on every placement;
+  - zellij (0.44 or later): the pane's name, `ah_attach_session=<SESSION_ID>`,
+    set on every placement; the tab of a `none` placement keeps its own name
+    (`ah-attach-<SESSION_ID>` or --title). Only the zellij session the
+    command runs in is searched;
+  - GNU screen: a split's window is titled `ah_attach_session=<SESSION_ID>`; a
+    `none` window keeps the title it was opened with and is recognised by it,
+    so --title must be given again to find a window opened with --title;
+  - every other backend (WezTerm, kitty, …) has no pane markers: a `none`
+    placement is recognised by its window title, but a split pane is not
+    recognised again. Placing a split there succeeds and prints a warning
+    that placing the same session again opens another pane; use `--split
+    none` where that matters.
+
+  On zellij and GNU screen the window opened by `none` runs the attach
+  itself (it is not an idle shell the attach is typed into).
+
+  --running opens one placement (default: a window) for every running session
+  of the server, or of one executor with --executor, that has none yet, and
+  leaves the others alone — so running it again after a reboot restores one
+  window per running session, and running it later opens only the sessions
+  started since.
 
 AUTHORIZATION
   Read-write attachment requires the `executor.attach_terminal` permission,
@@ -390,10 +509,153 @@ ARGS
 OPTIONS
   --price-table <PATH>    Price with this table (TOML) instead of the one
                           built into the binary
-  --accounts-file <PATH>  The credentials registry (accounts.toml) to read
-                          plan-usage telemetry from; defaults to the
+  --accounts-file <PATH>  The credentials registry (accounts.toml) whose
+                          accounts the report lists; defaults to the
                           configured registry
+  --limits-db <PATH>      The daemon database whose account limits store
+                          holds the plan usage (each account's weekly
+                          window, else its 5-hour window); defaults to the
+                          daemon database
   --json                  (global) Print the report as JSON
+```
+
+### ah session migrate
+
+Specified by [Native-Session-Migration.md](../Native-Session-Migration.md) R5.
+User guide:
+[Migrating a session to another agent](../../docs/guides/migrating-sessions.md).
+
+```text
+ah session migrate <SOURCE> --to <AGENT> [OPTIONS]
+
+DESCRIPTION
+  Convert a native session for another agent and install it where that agent
+  resumes it. The source is resolved like `ah session-file convert` resolves
+  it (an AntiGravity conversation ID, conversations/<id>.db, brain/<id>/ or a
+  transcript, preferring transcript_full.jsonl). The session ID and working
+  directory come from the source, never from the directory the command runs
+  in.
+
+  For Claude Code the session is installed at
+  $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl (CLAUDE_CONFIG_DIR
+  defaults to ~/.claude). <slug> encodes the canonical working directory:
+  every character other than an ASCII letter or digit becomes `-`, and a slug
+  over 200 characters is truncated and suffixed with a hash, as Claude Code
+  does. The file is written atomically. An existing session with the same ID
+  anywhere in the store is never overwritten (Claude Code resolves
+  `--resume <id>` across projects); the command fails and suggests
+  --session-id.
+
+  The session is stamped with the installed `claude --version` (the first
+  claude on PATH, which the printed resume command runs) unless
+  --target-version is given; when the version cannot be determined the
+  command fails naming --target-version.
+
+  Prints the installed path, the fidelity report (event counts, lossy input,
+  where the session ID and working directory came from, that tool names are
+  the source agent's), the live-state and live-source reports, and the exact
+  resume command (`cd '<cwd>' && claude --resume <session-id>`, quoted for a
+  POSIX shell), followed by the re-arm prompt when there is one.
+
+  Live state (R7). The source's still-active scheduled and background work
+  is listed, one line per item, and in JSON as fidelity.live_state[] (kind:
+  recurring_cron, one_shot_wait or background_command; schedule, prompt,
+  source_task_id, disposition: rearm or dropped; also command,
+  timer_condition, source_step_index and status_from: database or
+  transcript). For AntiGravity an item is live while the step that started
+  it is RUNNING and no later `manage_task` kill names its task; the status
+  is read from the conversation database's steps.status, falling back to
+  the transcript without a database. An empty list means checked, nothing
+  live; null means not checked (a source agent with no extractor). For
+  Claude Code, recurring crons are re-armed and the rest is dropped: one
+  prompt says the session was migrated, asks for CronCreate with the same
+  cron expression and prompt (noting the 7-day expiry of recurring jobs),
+  and lists what was dropped. It is appended to the resume command as one
+  quoted argument (`claude --resume <id> '<prompt>'`), reported as
+  rearm_prompt, and written to --rearm-prompt-file. It is never put into the
+  session file, and Claude Code's scheduled_tasks.json is never written.
+  Nothing live, no prompt.
+
+  Live source (R6). Before installing, the command checks whether a running
+  agent still holds the source: for AntiGravity, an agy process of the
+  caller's whose arguments name the conversation, or a presence lock
+  (<data root>/presence/<id>.lock) that another process holds with flock
+  (queried without taking the lock). A lock file nobody holds is reported
+  as stale and does not count. When the
+  source is live the output warns that the copy is a fork of a live
+  conversation, that history added to the source afterwards will not reach
+  the copy, and that the source should be stopped before the copy is used
+  for anything but reading. The source is never stopped.
+
+  Verification (R5, --verify). Before installing, the installed claude (the
+  first on PATH) resumes the exact bytes to be installed with
+  `claude -p --resume <id> --fork-session --no-session-persistence <probe>`,
+  run in the session's working directory from a temporary copy of the store
+  (a temporary CLAUDE_CONFIG_DIR and HOME), so the operator's Claude Code
+  state is neither read nor changed. Its model endpoint is a loopback
+  endpoint in ah that answers every request with a fixed reply, and every
+  proxy variable points at a blocking proxy in ah that refuses any other
+  destination (loopback is exempt through NO_PROXY). The child gets a
+  cleared environment with a dummy API key and, when its --help lists
+  them, the flags --setting-sources "", --settings carrying the endpoint and
+  the proxy, --bare and --strict-mcp-config (a claude that lists neither
+  the --settings nor the --setting-sources flag is not run).
+  Administrator-managed Claude Code settings cannot be switched off, so
+  verification refuses to run when the managed settings files (or, on macOS,
+  the managed preferences) set model routing, credentials or proxies in env,
+  or cannot be read. The session verifies when claude exits successfully and
+  a request it sent carries the session's first and last message, each
+  starting a text of the request other than the probe (the result does not
+  depend on any model answer). "No conversation found", a failure, a request
+  refused by the blocking proxy, no request at all, or a request missing
+  either message fails the command and installs nothing. With --dry-run the
+  planned bytes are verified and nothing is installed. After a real install the
+  installed file is read back and must equal the verified bytes.
+
+  With --json the same data is one JSON object (the `ah session-file
+  convert` result plus installed_path, resume_command, dry_run, installed,
+  rearm_prompt, rearm_prompt_file {path, written}, live_source {live,
+  holders, stale_presence_locks, warning} and verification: null without
+  --verify, else {verified, claude_binary, claude_version, command,
+  markers {first_message, last_message, message_count}, loaded {requests,
+  history_messages}, method}).
+
+  Only claude-code is supported as an install target; use
+  `ah session-file convert` to write other formats to a file.
+
+ARGS
+  SOURCE   The session to migrate (native session file or AntiGravity
+           reference)
+
+OPTIONS
+  --to <AGENT>                 Target agent whose store receives the session
+  --from <AGENT>               Source native agent format (default: detected)
+  --session-id <ID>            Session ID for the installed session (default:
+                               the source's own; a fresh UUID when it is not one)
+  --cwd <DIR>                  Working directory (default: the one the source
+                               records)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --agy-data-dir <DIR>         Also search this AntiGravity data root
+                               (repeatable)
+  --require-full               Refuse an AntiGravity conversation without
+                               transcript_full.jsonl
+  --dry-run                    Print the path, resume command and report;
+                               write nothing (not the re-arm prompt file
+                               either)
+  --verify                     Before installing, check that the installed
+                               claude resumes the session with its whole
+                               history (non-interactive, nothing persisted,
+                               model requests answered by ah on a loopback
+                               port, other destinations refused; may cost
+                               model tokens only when managed settings ah
+                               cannot read route claude elsewhere). Failure
+                               installs nothing. Works with --dry-run
+  --rearm-prompt-file <PATH>   Also write the re-arm prompt to this file
+                               (not written with --dry-run, or when there is
+                               nothing to re-arm or drop)
+  --target-version <VERSION>   Agent version to stamp instead of the installed
+                               one
+  --json                       (global) Print the result as JSON
 ```
 
 ### ah session logs
@@ -526,10 +788,11 @@ BEHAVIOR:
 ### ah session-file
 
 ```text
-ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--json]
-ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--events] [--json]
+ah session-file list <PATH> [--agent <AGENT>] [--json]
+ah session-file inspect <PATH> [--agent <AGENT>] [--events] [--json]
 ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode|grok> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
 ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
+ah session-file audit [--agents <AGENT,...>] [--root <DIR>] [--jobs <N>] [--file-timeout-secs <SECS>] [--json]
 ```
 
 DESCRIPTION
@@ -542,6 +805,98 @@ target format through the existing per-agent `AgentSessionWriter`
 implementations. `inspect-ahr` decodes an Agent Harbor `.ahr` recording by
 path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
+
+`AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
+`gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
+`windsurf` and `zed`. Copilot, Cursor, Copilot Chat, Windsurf and Zed are
+read-only formats: they are sources of `convert`, never targets. A `zed`
+source is Zed's `threads/threads.db` or its legacy LMDB store
+`threads/threads-db.1.mdb/data.mdb`, each of which holds many threads (the
+most recently updated thread with messages is read), or a text thread
+`conversations/<title> - <n>.zed.json`
+([docs/research/Zed-Agent-Thread-Format.md](../../docs/research/Zed-Agent-Thread-Format.md)).
+A `copilot-chat` source is a VS Code (or
+Insiders) chat session, `User/workspaceStorage/<window>/chatSessions/<id>.json`
+or its `.jsonl` log, or `User/globalStorage/emptyWindowChatSessions/<id>.json`;
+discovery lists a session once, its log before its flat file
+([docs/research/VSCode-Copilot-Chat-Session-Format.md](../../docs/research/VSCode-Copilot-Chat-Session-Format.md)).
+It is not the Copilot CLI's `copilot` format. A `windsurf` source is a Cascade,
+`~/.codeium/windsurf/cascade/<id>.pb`
+([docs/research/Windsurf-Session-Format.md](../../docs/research/Windsurf-Session-Format.md)). A Cursor
+source is a CLI conversation store (`~/.cursor/chats/<hash>/<id>/store.db`),
+an agent transcript (`~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`),
+or the IDE's `Cursor/User/globalStorage/state.vscdb`, whose most recently
+updated conversation with messages is read
+([docs/research/Cursor-Session-File-Format.md](../../docs/research/Cursor-Session-File-Format.md)).
+Discovery lists a conversation's transcript only when no readable store of the
+conversation is among the files found.
+
+For an AntiGravity source, `inspect` and `convert` also report the
+conversation's still-active scheduled and background work (`live_state`; see
+[`ah session migrate`](#ah-session-migrate) for the rules). `convert` gives
+each item its disposition for the target (`rearm` only for recurring crons
+going to Claude Code); `inspect` has no target and leaves it null.
+
+`convert` is a file-to-file primitive. To install a converted session where
+the target agent resumes it, use [`ah session migrate`](#ah-session-migrate).
+`--target-version` defaults, for a Claude Code (Codex) target, to the
+installed `claude --version` (`codex --version`); there is no fixed
+placeholder version.
+
+`audit` dry-runs the import of
+[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §6 over every native
+session on the machine: it discovers the stores of every supported format,
+and for each session runs the parse, provenance, AHR conversion and
+index-text phases, counting the failures of each. It is read-only and
+prints only aggregates and structural signatures, never session content,
+file names or working directories. Options:
+
+- `--agents`: only these formats (comma-separated or repeated); default all.
+- `--root <DIR>`: read the stores under `DIR`, laid out as a home directory
+  (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's;
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`,
+  `XDG_DATA_HOME`, `LOCALAPPDATA` and Cursor's `CURSOR_CONFIG_DIR`,
+  `XDG_CONFIG_HOME`, `CURSOR_DATA_DIR` and `APPDATA` (which also place the VS
+  Code and Zed stores) are then ignored, and the Windows
+  per-user directories take their default places under `DIR`
+  (`%LOCALAPPDATA%` is `DIR\AppData\Local`, `%APPDATA%` is
+  `DIR\AppData\Roaming`).
+- `--jobs <N>` (default 4): sessions read at once, each in its own worker
+  process, so that a converter panic costs one session even in builds that
+  abort on panic.
+- `--file-timeout-secs <SECS>` (default 600): a session whose read and
+  conversion take longer is counted as a timeout.
+- `--json`: the report as one JSON document (schema
+  `ah.session-file-audit.v1`).
+
+Without `--root`, OpenCode's stores are read from `$XDG_DATA_HOME/opencode`
+when `XDG_DATA_HOME` is set, from `~/.local/share/opencode` (OpenCode's
+default on every platform), and on Windows also from
+`%LOCALAPPDATA%\opencode`, where OpenCode writes under the conventional
+`XDG_DATA_HOME=%LOCALAPPDATA%`, even when the audit runs without that setting
+(from a service, say); a directory reached twice is read once. A store that
+OpenCode wrote under some other `XDG_DATA_HOME` (a per-project value set by
+direnv, say) is read by running the audit with `XDG_DATA_HOME` set to that
+value.
+
+The report gives, per agent and agent version, sessions (and empty ones),
+files, bytes, records, the failures of each phase (refused sessions, rejected
+or malformed records, panics, conversion failures, timeouts, AHR event-count
+mismatches, provenance and index-text failures), and the records the AHR does
+not account for (`unknown`, `no-event`, `orphan-tool-result`), with the
+structural signature of each class. Records a converter deliberately does
+not convert are counted apart as `ignored`, each class under the
+converter's documented reason (`reason=<name>`), so that `unknown` is only
+what no converter recognises and `no-event` only what may have been lost.
+Agent Harbor's own test sessions found in
+the real stores are counted apart, files written within the last 60 seconds
+are left out as `active`, and every file under a store directory is counted
+by extension (an extension outside a fixed list of common ones as `<other>`).
+Store files that are no sessions (Claude Code's workflow journal, Grok's
+search index, Gemini CLI's project marker) are left out as
+`not-a-session:<what it is>`, and a Grok session directory with only a
+`summary.json` counts as a session, empty when the summary counts no message
+(Fleet-Session-Archive.md §6). The exit status is 0 whatever the audit finds.
 
 SUPPORTED NATIVE FORMATS
 `claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is

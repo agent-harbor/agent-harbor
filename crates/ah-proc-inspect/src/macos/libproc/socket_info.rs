@@ -102,16 +102,42 @@ fn type_from_raw(raw: i32) -> SocketType {
     }
 }
 
-/// Format an Internet endpoint, or `None` for the unspecified one.
-fn endpoint(vflag: u8, addr: &ffi::in_sockinfo_addr, port_raw: i32) -> Option<String> {
+/// Format an Internet endpoint of a socket of address family `family`, or
+/// `None` for the unspecified one.
+///
+/// `insi_vflag` says which half of the address union the kernel filled, and
+/// for an `AF_INET6` socket it can carry **both** bits: a dual-stack socket
+/// (`IPV6_V6ONLY` off, the macOS default) bound to `::` is `INI_IPV4 |
+/// INI_IPV6`, with the address in the IPv6 half. Reading the IPv4 half
+/// first, as the bits alone suggest, renders such a listener on `[::]:8080`
+/// as `0.0.0.0:8080` — an IPv4-only socket it is not. So the family decides
+/// the notation, and the bits only which half to read:
+///
+/// - an `AF_INET` socket is IPv4;
+/// - an `AF_INET6` socket is IPv6: the IPv6 half when `INI_IPV6` is set,
+///   otherwise (a dual-stack socket that connected to, or accepted from, an
+///   IPv4 peer, which XNU stores as plain IPv4) the IPv4 half as the
+///   IPv4-mapped address the application itself sees (`[::ffff:a.b.c.d]`).
+///
+/// XNU: `fill_ininfo` in `bsd/kern/proc_info.c`; the dual-stack `inp_vflag`
+/// in `tcp6_usr_bind` / `tcp6_usr_connect` (`bsd/netinet/tcp_usrreq.c`).
+fn endpoint(family: i32, vflag: u8, addr: &ffi::in_sockinfo_addr, port_raw: i32) -> Option<String> {
     // The port is stored in network byte order in the low 16 bits.
     let port = u16::from_be(port_raw as u16);
-    // SAFETY: both union members are plain byte data; reading either is
-    // defined, and `insi_vflag` says which one the kernel filled.
-    let ip = if vflag & ffi::INI_IPV4 != 0 {
-        IpAddr::V4(Ipv4Addr::from(unsafe { addr.ina_46.i46a_addr4 }))
+    // SAFETY (both reads): the union members are plain byte data; reading
+    // either is defined, and `insi_vflag` says which one the kernel filled.
+    let v4 = || Ipv4Addr::from(unsafe { addr.ina_46.i46a_addr4 });
+    let v6 = || Ipv6Addr::from(unsafe { addr.ina_6 });
+    let ip = if family == libc::AF_INET6 {
+        if vflag & ffi::INI_IPV6 != 0 {
+            IpAddr::V6(v6())
+        } else {
+            IpAddr::V6(v4().to_ipv6_mapped())
+        }
+    } else if vflag & ffi::INI_IPV4 != 0 || family == libc::AF_INET {
+        IpAddr::V4(v4())
     } else {
-        IpAddr::V6(Ipv6Addr::from(unsafe { addr.ina_6 }))
+        IpAddr::V6(v6())
     };
     if ip.is_unspecified() && port == 0 {
         return None;
@@ -155,14 +181,34 @@ pub(crate) fn decode(info: &ffi::socket_fdinfo) -> MacSocketInfo {
             socket.tcp_state = Some(socket_state_from_tsi(tcp.tcpsi_state));
             socket.tcp_state_raw = Some(tcp.tcpsi_state);
             let ini = &tcp.tcpsi_ini;
-            socket.local = endpoint(ini.insi_vflag, &ini.insi_laddr, ini.insi_lport);
-            socket.remote = endpoint(ini.insi_vflag, &ini.insi_faddr, ini.insi_fport);
+            socket.local = endpoint(
+                psi.soi_family,
+                ini.insi_vflag,
+                &ini.insi_laddr,
+                ini.insi_lport,
+            );
+            socket.remote = endpoint(
+                psi.soi_family,
+                ini.insi_vflag,
+                &ini.insi_faddr,
+                ini.insi_fport,
+            );
         }
         ffi::SOCKINFO_IN => {
             // SAFETY: `soi_kind == SOCKINFO_IN` means `pri_in` is valid.
             let ini = unsafe { psi.soi_proto.pri_in };
-            socket.local = endpoint(ini.insi_vflag, &ini.insi_laddr, ini.insi_lport);
-            socket.remote = endpoint(ini.insi_vflag, &ini.insi_faddr, ini.insi_fport);
+            socket.local = endpoint(
+                psi.soi_family,
+                ini.insi_vflag,
+                &ini.insi_laddr,
+                ini.insi_lport,
+            );
+            socket.remote = endpoint(
+                psi.soi_family,
+                ini.insi_vflag,
+                &ini.insi_faddr,
+                ini.insi_fport,
+            );
         }
         ffi::SOCKINFO_UN => {
             // SAFETY: the raw member covers the whole union.
@@ -223,17 +269,60 @@ mod tests {
         };
         let port = i32::from(8080u16.to_be());
         assert_eq!(
-            endpoint(ffi::INI_IPV4, &v4, port).as_deref(),
+            endpoint(libc::AF_INET, ffi::INI_IPV4, &v4, port).as_deref(),
             Some("127.0.0.1:8080")
         );
         let unspecified = ffi::in_sockinfo_addr { ina_6: [0; 16] };
-        assert_eq!(endpoint(ffi::INI_IPV6, &unspecified, 0), None);
+        assert_eq!(
+            endpoint(libc::AF_INET6, ffi::INI_IPV6, &unspecified, 0),
+            None
+        );
         let mut loopback6 = [0u8; 16];
         loopback6[15] = 1;
         let v6 = ffi::in_sockinfo_addr { ina_6: loopback6 };
         assert_eq!(
-            endpoint(ffi::INI_IPV6, &v6, i32::from(443u16.to_be())).as_deref(),
+            endpoint(
+                libc::AF_INET6,
+                ffi::INI_IPV6,
+                &v6,
+                i32::from(443u16.to_be())
+            )
+            .as_deref(),
             Some("[::1]:443")
+        );
+    }
+
+    /// A dual-stack `AF_INET6` socket carries both version bits; it is
+    /// rendered in IPv6 notation from the IPv6 half, never as the IPv4 its
+    /// first bit suggests — and a dual-stack socket talking to an IPv4 peer
+    /// (XNU stores the peer as plain IPv4) as the IPv4-mapped address.
+    #[test]
+    fn dual_stack_sockets_render_as_ipv6() {
+        let unspecified = ffi::in_sockinfo_addr { ina_6: [0; 16] };
+        let port = i32::from(8080u16.to_be());
+        assert_eq!(
+            endpoint(
+                libc::AF_INET6,
+                ffi::INI_IPV4 | ffi::INI_IPV6,
+                &unspecified,
+                port
+            )
+            .as_deref(),
+            Some("[::]:8080")
+        );
+        let peer = ffi::in_sockinfo_addr {
+            ina_46: ffi::in4in6_addr {
+                i46a_pad32: [0; 3],
+                i46a_addr4: [192, 168, 1, 7],
+            },
+        };
+        assert_eq!(
+            endpoint(libc::AF_INET6, ffi::INI_IPV4, &peer, port).as_deref(),
+            Some("[::ffff:192.168.1.7]:8080")
+        );
+        assert_eq!(
+            endpoint(libc::AF_INET, ffi::INI_IPV4, &peer, port).as_deref(),
+            Some("192.168.1.7:8080")
         );
     }
 

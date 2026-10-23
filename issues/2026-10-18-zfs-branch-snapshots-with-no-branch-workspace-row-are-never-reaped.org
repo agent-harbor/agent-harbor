@@ -1,0 +1,219 @@
+#+TITLE: ZFS branch snapshots and clones that no =branch_workspaces= row names are never reaped, and on a home dataset each one pins every later deletion
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-18
+  :observed_in: a development host running a local build of `agents` (exact build not recorded); source read at `agents` @ 78c5910ed9
+  :area: `crates/ah-cli/src/rest_branch_cmd.rs` (`ah branch create`), `crates/ah-fs-snapshots/src/zfs.rs` (workspace allocation), `crates/ah-fs-snapshots/src/reconciler.rs`, `crates/ah-cli/src/gc.rs` (`ah gc zfs-snapshots`), `crates/ah-local-db/src/branch_workspaces.rs`
+  :END:
+
+* Observed
+
+  On a development host whose checkouts live on the home dataset
+  (=<pool>/<home-dataset>=), each ZFS branch is a snapshot of the *whole*
+  dataset plus a clone of it:
+
+  #+begin_example
+  <pool>/<home-dataset>@ah_snapshot_branch-<uuid>          # origin snapshot
+  <pool>/<home-dataset>-ah_branch_branch-<uuid>            # clone, mounted under /tmp/ah-zfs-clones/
+  #+end_example
+
+  Six such snapshot+clone pairs, created over two days, had these properties:
+
+  - no row in the daemon database's =branch_workspaces= table referenced any of
+    them;
+  - no process had a cwd, open file or mapping under any of their clone
+    mountpoints;
+  - each snapshot was taken of the whole home dataset, so it held on to
+    everything deleted from the dataset after it was taken.
+
+  Together with the shared cargo-target root (also on the home dataset), they
+  filled the pool to 0 bytes free twice in one day. Agents on the host then
+  failed with =ENOSPC=. That included Claude Code failing to write its
+  credential file, so sessions lost their login as well as their work.
+
+  Deleting files does not help while the snapshots exist. The space moves from
+  =usedbydataset= to =usedbysnapshots=. Each snapshot is the origin of its
+  clone, so it cannot be destroyed without destroying the clone too (the same
+  =snapshot has dependent clones= refusal recorded in
+  [[file:2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org][2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org]]).
+
+  Not checked on the host: whether the six had rows in the =resource_intents=
+  ledger, which =ah:lifecycle= / lease values they carried, and which code path
+  created them (an interactive =ah branch create=, or a session-owned workspace
+  launched with =AH_BRANCH_EPHEMERAL_OWNER=). The code analysis below shows
+  that each of those cases can leave a pair with no =branch_workspaces= row
+  and no automatic reaper.
+
+* Expected
+
+  [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]]:
+
+  - § 2, *R1 — Persist intent before allocation*: "The branch record, and a
+    per-resource intent row ... are committed to durable storage before the
+    provider's create call is issued."
+  - § 4, *The reconciler / reaper*: runs "on startup" and "periodically"; an
+    "owner gone/abandoned past the salvage window" resource is reaped; an
+    AH-owned resource with no matching row is quarantined, must survive two
+    scans and a minimum age, and is then deleted.
+  - § 6, *Branch lifetime*: the reaper produces cleanup candidates
+    ("quarantined orphans past their age guard, reclaimable leaked
+    resources") and surfaces them.
+
+  A snapshot+clone pair that no branch row names, that nothing uses, and that
+  is days old is the "reclaimable leaked resource" of § 6. Today nothing finds
+  it.
+
+  The free-space guard (item 3 below) is not specified. Proposed: see
+  "Suggested direction".
+
+* Evidence (code, at 78c5910ed9)
+
+** Where the pair is created
+
+  - =ah branch create= (local): =BranchCreateArgs::run_local= in
+    =crates/ah-cli/src/rest_branch_cmd.rs= mints =branch-<uuid>= with
+    =crate::agent::branch::new_branch_owner_id()= (=crates/ah-cli/src/agent/branch.rs=)
+    and calls =WorkspacePrepareArgs::prepare_with_persistent_zfs_intent= (or
+    =prepare_with_zfs_intent= when =AH_BRANCH_EPHEMERAL_OWNER= is set).
+  - =ZfsProvider::plan_writable_workspace= (=crates/ah-fs-snapshots/src/zfs.rs=)
+    names the snapshot =<dataset>@ah_snapshot_<branch>= and the clone
+    =<dataset>-ah_branch_<branch>= through =plan_snapshot_name= /
+    =plan_clone_name= (=crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs=).
+    The dataset is whatever dataset contains the workspace root. On a host
+    whose checkouts are in =$HOME=, that is the whole home dataset.
+  - =ZfsProvider::allocate_workspace_plan= issues =snapshot_zfs_owned= and
+    then =clone_zfs_owned= through the privileged daemon. The daemon mounts
+    the clone under =/tmp/ah-zfs-clones= (=DEFAULT_ZFS_MOUNT_ROOT= in
+    =crates/ah-fs-snapshots-daemon/src/server.rs=, and the default mount root
+    in =crates/ah-fs-snapshots-daemon/src/operations.rs=).
+
+** The two ledgers, and which one is written first
+
+  - =resource_intents= *is* written before the snapshot.
+    =ZfsProvider::allocate_plan_after_intent_with_kind= wraps the allocation in
+    =allocate_zfs_after_intent= (=crates/ah-fs-snapshots/src/zfs_write_ahead.rs=),
+    which commits the intent before the callback runs. R1 holds for this
+    ledger.
+  - =branch_workspaces= (the locator that =ah branch exec= / =enter= resolve)
+    is written by =record_branch_workspace=, which =run_local= calls only
+    *after* the allocation and *after* the post-create hook has run. A crash,
+    kill or =ENOSPC= anywhere in that window (the post-create hook can run for
+    minutes) leaves a live pair with an intent row but no locator. The
+    in-process failure paths call =cleanup_created_branch=. A dead process
+    runs no cleanup.
+  - Session-owned branches (=AH_BRANCH_EPHEMERAL_OWNER=, set by
+    =crates/ah-core/src/local_task_manager.rs=,
+    =crates/ah-core/src/workspace_prep.rs= and
+    =crates/ah-rest-server/src/executor.rs=) never get a =branch_workspaces=
+    row by design ("every internal launcher marks its workspace session-owned
+    and tears it down itself"). If the launcher dies, only its non-persistent
+    intent and the heartbeat remain.
+
+** Why nothing reaps them
+
+  - A user branch's intent kind is =persistent-workspace-closure=.
+    =decide_zfs_intent_lease= (=crates/ah-fs-snapshots/src/reconciler.rs=)
+    returns =Renew= or =Hold= for every persistent kind until the intent is
+    explicitly moved to =Terminating=. Owner death and lease expiry are never
+    authority. The reconciler therefore never reclaims a persistent branch
+    whose =branch_workspaces= row was never written, even though nothing can
+    address that branch by name. It is visible only in =ah branch list= /
+    =ah branch resources= (=ledger_branch_listings=), and only an explicit
+    =ah branch rm <id>= removes it.
+  - Session-owned (non-persistent) intents are reclaimable by the
+    reconciler. However, no periodic reconciler pass runs on the host. See
+    [[file:2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org][2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org]].
+  - =ah gc zfs-snapshots= (=GcZfsSnapshotsArgs=, =partition_zfs_gc_resources=
+    in =crates/ah-cli/src/gc.rs=) selects by ZFS user properties alone
+    (=ah:lifecycle=ephemeral-workspace=, expired =ah:lease-expires=, age). It
+    does not consult =branch_workspaces= or =resource_intents=, and it runs
+    only when someone runs it. Every ZFS workspace, persistent ones included,
+    is stamped =ephemeral-workspace= (=ZfsProvider::planned_identity=). While
+    the reconciler renews a persistent branch's lease, the lease protects it.
+    Without a reconciler, a persistent branch's lease (24 h,
+    =DEFAULT_LEASE_TTL_SECS=) lapses and =gc= would select it like any other
+    clone. Either way, the decision does not depend on whether a branch row
+    names the resource.
+
+** No free-space check before snapshotting
+
+  =allocate_workspace_plan= issues the snapshot without looking at pool free
+  space. The only space-related code is =snapshot_out_of_space_hint=, which
+  explains a =refreservation= failure *after* ZFS refuses. A branch snapshot
+  of the home dataset is cheap when it is taken. What it costs is everything
+  deleted from the dataset for as long as the branch lives. On a pool that is
+  already nearly full, that is enough to fill it.
+
+* Suggested direction
+
+  1. *Write the branch record before the snapshot.* Have =run_local= record
+     the =branch_workspaces= row (or an equivalent durable branch record)
+     before =allocate_workspace_plan= runs. It would carry the planned
+     snapshot and clone names and a =creating= state, and be set to =live=
+     once the post-create hook succeeds. A crash between snapshot creation and
+     the final write then leaves a row that the reaper can see and act on.
+     Session-owned workspaces need the same: a durable record that names the
+     planned pair and its owner. Trade-off: =ah branch exec= / =enter= and
+     the name-uniqueness index must ignore =creating= rows (an existing
+     =is_live= filter covers part of this). =ah branch list= must show them
+     as incomplete rather than usable. This overlaps with the "creating" state
+     reported in
+     [[file:2026-10-13-a-failed-zfs-branch-create-leaves-a-creating-ledger-entry.org][2026-10-13-a-failed-zfs-branch-create-leaves-a-creating-ledger-entry.org]].
+  2. *Reap =ah_snapshot_branch-*= / =-ah_branch_branch-*= pairs that no
+     branch record names.* Run this in the periodic pass that § 4 requires.
+     Join the substrate inventory against =branch_workspaces= (live or
+     =creating= within a TTL) and =resource_intents=. A pair is a candidate
+     only if all of the following hold:
+     - its =ah:owner= is this deployment;
+     - no branch record names it, or its record has been =creating= for
+       longer than a grace period;
+     - the clone is not mounted into any live process's mount namespace and
+       no process has a cwd, open fd or mapping under the clone mountpoint
+       (=/proc/*/{cwd,fd,maps,mountinfo}=);
+     - it is older than a grace period (hours, not the 72 h of the host
+       timer), and it has been seen in at least two scans (§ 4 quarantine).
+     Destroy the clone, then the snapshot, and surface the action as a § 6
+     cleanup candidate. Whether a *persistent* branch with a row and no live
+     use should also be reaped is a separate retention-policy decision. This
+     item concerns only pairs that nothing can address.
+  3. *Check free space before taking a branch snapshot.* Not specified.
+     Proposed: before =snapshot_zfs_owned=, read the pool's and the dataset's
+     =available= value. Below a configurable floor (absolute, or a percentage
+     of pool size), refuse with a message that names the floor, the current
+     value and the existing branches/snapshots on the dataset that hold the
+     most space. Between the floor and a warning threshold, warn and proceed.
+     Trade-off: refusing turns a pool that would have filled into a failed
+     branch create, which is the better failure. The floor must not block
+     =ah branch rm= or reaping.
+
+  Per AGENTS.md, a fix ships with regression tests. Candidates: a fake-ZFS
+  test in which the create process is killed between the snapshot and
+  =record_branch_workspace=, followed by a reconcile pass that must find and
+  reap the pair; and a test in which a low =available= value must refuse the
+  snapshot.
+
+* Related
+
+  - [[file:2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org][2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org]]:
+    covers *retained* SnapshotRef snapshots
+    (=ah_snapshot_retained-snapshot-*=, =ah:lifecycle=retained-snapshot=)
+    that have an owner tag and an expiring lease, so =ah gc= can already
+    identify them and only scheduling is missing. This issue covers *branch*
+    origin snapshots that have a dependent clone, cannot be destroyed alone,
+    and are leaked because no branch record names them. Scheduling =ah gc=
+    does not cover that case.
+  - [[file:2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org][2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org]]:
+    the other half of the same disk-full events. That issue covers unbounded
+    build output on the home dataset and the delay before freed space returns
+    (it also notes branch clones blocking reclaim). This issue covers the
+    branch pairs themselves leaking. Fixing either one alone still lets the
+    pool fill: the snapshots pin the build output, and the build output is
+    what makes each snapshot expensive.
+  - [[file:2026-10-13-a-failed-zfs-branch-create-leaves-a-creating-ledger-entry.org][2026-10-13-a-failed-zfs-branch-create-leaves-a-creating-ledger-entry.org]]:
+    a branch create that fails *before* the snapshot exists. This issue covers
+    the opposite case, where the snapshot and clone exist and the branch row
+    does not.
+  - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] §§ 2, 4, 6.
+  - [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] (ZFS provider, temporary-resource patterns).

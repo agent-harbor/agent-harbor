@@ -396,6 +396,93 @@ pub fn send_key_sequence(pty_fd: RawFd, keys: &[SpecialKey]) -> Result<(), KeySe
     Ok(())
 }
 
+/// One segment of a [`KeySequence`]: literal text the user typed, or a
+/// special key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeySegment {
+    /// Literal UTF-8 text, written to the terminal verbatim.
+    Text(String),
+    /// A control/special key, written as its [`key_to_bytes`] representation.
+    Special(SpecialKey),
+}
+
+/// An ordered sequence of keystrokes for a backgrounded process's terminal.
+///
+/// This is the writable counterpart of [`crate::PtySnapshot`]
+/// (`specs/Agent-Anti-Halting.md` § "Interactive Process Background
+/// Management"): `ah agent send-keys` renders one from its flags — literal
+/// text plus `--enter` / `--ctrl-c` / `--ctrl-d` / `--ctrl-z` / `--escape` /
+/// `--tab` — and [`BackgroundProcessManager::send_keys`](crate::BackgroundProcessManager::send_keys)
+/// writes [`Self::to_bytes`] to the taken-over process's PTY master. Keeping
+/// the rendering here means the CLI and the manager cannot disagree about what
+/// `"y" --enter` means on the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeySequence {
+    segments: Vec<KeySegment>,
+}
+
+impl KeySequence {
+    /// An empty sequence.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A sequence of a single literal text segment.
+    #[must_use]
+    pub fn from_text(text: impl Into<String>) -> Self {
+        Self::new().text(text)
+    }
+
+    /// Append literal text.
+    #[must_use]
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        if !text.is_empty() {
+            self.segments.push(KeySegment::Text(text));
+        }
+        self
+    }
+
+    /// Append a special key.
+    #[must_use]
+    pub fn key(mut self, key: SpecialKey) -> Self {
+        self.segments.push(KeySegment::Special(key));
+        self
+    }
+
+    /// Append Enter.
+    #[must_use]
+    pub fn enter(self) -> Self {
+        self.key(SpecialKey::Enter)
+    }
+
+    /// The raw bytes to write to a PTY master, in order.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for segment in &self.segments {
+            match segment {
+                KeySegment::Text(text) => bytes.extend_from_slice(text.as_bytes()),
+                KeySegment::Special(key) => bytes.extend_from_slice(key_to_bytes(*key)),
+            }
+        }
+        bytes
+    }
+
+    /// Whether the sequence would write nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.to_bytes().is_empty()
+    }
+
+    /// The segments, in order.
+    #[must_use]
+    pub fn segments(&self) -> &[KeySegment] {
+        &self.segments
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
