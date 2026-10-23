@@ -126,10 +126,15 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         "  sandbox-isolation:\n",
         "  sandbox-isolation:\n" + PUSH_GATE_LINE,
     ),
+    # Anchored on the job key alone, as `sandbox-isolation` above is: the
+    # `runs-on` line used to be part of this fixture, and when `lint` gained
+    # the `bare-metal` capacity label the fixture stopped matching, so the
+    # harness raised instead of testing that an `if:`-gated `lint` is
+    # rejected. The labels are a capacity decision and will change again.
     "lint-off-push": (
         CI,
-        "  lint:\n    runs-on: [self-hosted, linux, x64]\n",
-        "  lint:\n" + PUSH_GATE_LINE + "    runs-on: [self-hosted, linux, x64]\n",
+        "  lint:\n",
+        "  lint:\n" + PUSH_GATE_LINE,
     ),
     # -- the gate's result handling --
     "gate-ignores-sandbox-isolation": (
