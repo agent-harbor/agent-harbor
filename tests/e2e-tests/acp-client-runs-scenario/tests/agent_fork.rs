@@ -1525,6 +1525,7 @@ fn parent_record(id: &str, work: &std::path::Path) -> SessionRecord {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
         },
         id,
         chrono::Utc::now().to_rfc3339(),
@@ -1692,6 +1693,318 @@ async fn e2e_agent_fork_session_identity() -> Result<()> {
         .await?;
         host.shutdown(Duration::from_secs(10)).await?;
         Ok(())
+    }
+    .await;
+    conclude(run, result).await
+}
+
+// ---------------------------------------------------------------------------
+// e2e_fork_inherits_parent_priority_then_diverges
+// ---------------------------------------------------------------------------
+
+/// A real REST server on its own database, as `ah server` runs it, with
+/// read-only dependencies: it records sessions but executes none, so the only
+/// agent in the test is the real Claude Code the scenario proxy serves.
+struct PriorityServer {
+    base_url: String,
+    database_path: std::path::PathBuf,
+    http: reqwest::Client,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl PriorityServer {
+    async fn start(dir: &std::path::Path) -> Result<Self> {
+        let database_path = dir.join("rest.sqlite");
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            database_path: database_path.to_string_lossy().to_string(),
+            recordings_dir: Some(dir.join("recordings")),
+            api_key: None,
+            enable_cors: true,
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await?;
+        let (state, _abort_handles) = deps.into_state_with_abort_handles();
+        let server = ah_rest_server::Server::with_state(config, state).await?;
+        let bound = server.bind().await?;
+        let base_url = format!("http://{}", bound.local_addr());
+        let handle = tokio::spawn(async move {
+            if let Err(error) = bound.serve().await {
+                tracing::error!("REST server stopped: {error:#}");
+            }
+        });
+        let http = reqwest::Client::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let healthy = http
+                .get(format!("{base_url}/api/v1/healthz"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success());
+            if healthy {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "the REST server never became healthy"
+            );
+            // Polling a socket that is coming up; readiness, not the
+            // interval, is what is waited for.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(Self {
+            base_url,
+            database_path,
+            http,
+            handle,
+        })
+    }
+
+    fn client(&self) -> Result<ah_rest_client::RestClient> {
+        Ok(ah_rest_client::RestClient::from_url(
+            &self.base_url,
+            ah_rest_client::AuthConfig::default(),
+        )?)
+    }
+
+    /// Register the agent's session with the server at `priority`, in the
+    /// workspace the agent actually ran in.
+    async fn create_session(
+        &self,
+        work: &std::path::Path,
+        priority: ah_domain_types::SessionPriority,
+    ) -> Result<String> {
+        use ah_rest_api_contract::*;
+        let request = CreateTaskRequest {
+            execution_profile: None,
+            budget: None,
+            org_id: None,
+            project_id: None,
+            prompt: "PARENT-TURN-1".to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some(work.to_string_lossy().to_string()),
+            working_copy_mode: Some("in_place".to_string()),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: ah_domain_types::AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: CLAUDE_MODEL.to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: OutputConfig::default(),
+            task_executor: None,
+            extras: None,
+            manager: None,
+            labels: std::collections::HashMap::new(),
+            webhooks: Vec::new(),
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+            requires: Vec::new(),
+            origin: None,
+            sub_session_launch: None,
+            priority: Some(priority),
+        };
+        let created = self.client()?.create_task(&request).await?;
+        created.session_ids.first().cloned().context("a task has a root session")
+    }
+
+    /// `POST /sessions/{id}/branch` from a fresh snapshot of the parent's
+    /// workspace: the REST fork path, as `ah session branch` takes it.
+    async fn branch(&self, parent: &str) -> Result<String> {
+        let snapshot = self
+            .client()?
+            .create_snapshot(&ah_rest_api_contract::CreateSnapshotRequest {
+                workspace_path: None,
+                session_id: Some(parent.to_string()),
+                branch_id: None,
+                name: Some("priority-fork-point".to_string()),
+            })
+            .await?;
+        let response = self
+            .http
+            .post(format!("{}/api/v1/sessions/{parent}/branch", self.base_url))
+            .json(&serde_json::json!({ "snapshotId": snapshot.id, "name": "priority-fork" }))
+            .send()
+            .await?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await?;
+        ensure!(status.is_success(), "branch refused {status}: {body}");
+        body["id"]
+            .as_str()
+            .map(str::to_string)
+            .context("the branch response names the child")
+    }
+
+    async fn priority(&self, session: &str) -> Result<String> {
+        let response = self
+            .http
+            .get(format!("{}/api/v1/sessions/{session}", self.base_url))
+            .send()
+            .await?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await?;
+        ensure!(status.is_success(), "GET {session} {status}: {body}");
+        body["priority"]
+            .as_str()
+            .map(str::to_string)
+            .context("sessions carry a priority")
+    }
+
+    async fn set_priority(&self, session: &str, level: &str) -> Result<()> {
+        let response = self
+            .http
+            .patch(format!("{}/api/v1/sessions/{session}", self.base_url))
+            .json(&serde_json::json!({ "priority": level }))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        ensure!(
+            status.is_success(),
+            "PATCH {session} -> {level}: {status} {body}"
+        );
+        Ok(())
+    }
+
+    async fn stop(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
+}
+
+/// A real agent session at `high` is forked; the fork starts at `high`;
+/// changing either afterwards leaves the other unchanged.
+///
+/// The parent is a real Claude Code conversation behind the scenario proxy,
+/// registered with a real REST server whose workspace is the one the agent ran
+/// in. It is forked two ways, both production paths: through the REST fork
+/// (`POST /sessions/{id}/branch`), and by the agent's own process fork
+/// (`ForkMechanism::ClaudeResumeForkSession`) recorded in the server's ledger
+/// with `short_lived_fork_record`, as `e2e_agent_fork_session_identity` records
+/// it. Every level is read back over REST.
+///
+/// @tag e2e
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#lifecycle
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_fork_inherits_parent_priority_then_diverges() -> Result<()> {
+    use ah_domain_types::SessionPriority;
+    init_logging();
+    let run = ForkRun::start("priority", HarnessAgent::ClaudeCode).await?;
+    let result = async {
+        let (claude, native_parent) = claude_parent(&run).await?;
+        let server = PriorityServer::start(run.dir()).await?;
+        let outcome = async {
+            let parent = server.create_session(&run.work, SessionPriority::High).await?;
+            ensure!(
+                server.priority(&parent).await? == "high",
+                "the parent starts at high"
+            );
+
+            // The REST fork inherits the parent's level at creation.
+            let branch = server.branch(&parent).await?;
+            ensure!(branch != parent, "the fork is its own session");
+            ensure!(
+                server.priority(&branch).await? == "high",
+                "the REST fork starts at high"
+            );
+
+            // The agent's own process fork, recorded against the parent's row.
+            let database = Database::open_sqlite_path(
+                &server.database_path,
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await?;
+            let tenant = TenantContext::default();
+            let store = SessionStore::new(database.pool(), &tenant);
+            let parent_row = store.get(&parent).await?.context("the parent's ledger row")?;
+            ensure!(parent_row.priority == SessionPriority::High);
+            let credential = fork_key("proc_fork_1");
+            let fork = claude
+                .fork_spec(&native_parent, &credential, "FORK-QUESTION-id1: who?", None)
+                .run()
+                .await?;
+            ensure!(fork.fork_native_session_id.as_deref() != Some(native_parent.as_str()));
+            let identity = ForkIdentity {
+                fork_session_id: "ah-fork-priority-1".into(),
+                parent_session_id: parent.clone(),
+                mechanism: ForkMechanism::ClaudeResumeForkSession,
+                native_session_id: fork.fork_native_session_id.clone(),
+                proxy_session: ProxySessionKey::Credential(credential.clone()),
+            };
+            let fork_row = short_lived_fork_record(
+                &parent_row,
+                &identity.fork_session_id,
+                chrono::Utc::now().to_rfc3339(),
+                &ShortLivedForkDetails {
+                    mechanism: identity.mechanism.stable_name().to_string(),
+                    native_session_id: identity.native_session_id.clone(),
+                    proxy_session_key: Some(identity.proxy_session.value().to_string()),
+                },
+            );
+            store.insert(&fork_row).await?;
+            let agent_fork = identity.fork_session_id.as_str();
+            ensure!(
+                server.priority(agent_fork).await? == "high",
+                "the agent's own fork starts at high"
+            );
+
+            // Diverge: changing a fork leaves the parent alone...
+            server.set_priority(&branch, "low").await?;
+            ensure!(server.priority(&branch).await? == "low");
+            ensure!(
+                server.priority(&parent).await? == "high",
+                "a fork's change stays in the fork"
+            );
+            ensure!(server.priority(agent_fork).await? == "high");
+            // ...and changing the parent leaves both forks alone.
+            server.set_priority(&parent, "urgent").await?;
+            ensure!(server.priority(&parent).await? == "urgent");
+            ensure!(
+                server.priority(&branch).await? == "low",
+                "the REST fork keeps its own level"
+            );
+            ensure!(
+                server.priority(agent_fork).await? == "high",
+                "the agent fork keeps the level it inherited"
+            );
+            server.set_priority(agent_fork, "normal").await?;
+            ensure!(server.priority(agent_fork).await? == "normal");
+            ensure!(server.priority(&parent).await? == "urgent");
+            Ok(())
+        }
+        .await;
+        server.stop().await;
+        outcome
     }
     .await;
     conclude(run, result).await

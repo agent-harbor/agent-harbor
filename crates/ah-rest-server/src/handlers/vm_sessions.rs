@@ -1640,6 +1640,7 @@ async fn record_vm_session_state(
                         events: format!("/api/v1/sessions/{session_id}/events"),
                         logs: format!("/api/v1/sessions/{session_id}/logs"),
                     },
+                    priority: Default::default(),
                 },
                 logs: Vec::new(),
                 events,

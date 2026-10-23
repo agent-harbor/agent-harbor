@@ -1,4 +1,4 @@
-3036
+3040
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -1319,6 +1319,7 @@ linkify
 linkpath
 linting
 lipo
+listable
 listallpids
 listfattr
 listpids
@@ -2309,6 +2310,7 @@ sighandler
 SIGKILL
 signtool
 SIGPIPE
+SIGSEGV
 SIGSTOP
 Sigstore
 SIGSYS
@@ -2684,6 +2686,7 @@ unalias
 unallowed
 unasserted
 unattend
+unboosted
 unbuilt
 uncollectible
 unconfigured
@@ -2741,6 +2744,7 @@ unshares
 unshelve
 unshimmed
 UNSPEC
+unstored
 unsynchronized
 unticked
 Untimed

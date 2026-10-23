@@ -317,6 +317,8 @@ impl AgentStartArgs {
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            adopted_session_row: None,
+            launch_stop_signals: None,
             no_record: true,
             no_monitoring: false,
             no_viewer: true,
@@ -325,6 +327,7 @@ impl AgentStartArgs {
             sudo_run_as: None,
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
+            priority: None,
         }
     }
 }

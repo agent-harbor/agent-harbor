@@ -1497,6 +1497,7 @@ mod tests {
                 effective_allowed_providers: None,
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
+                priority: Default::default(),
             })
             .await
             .expect("session");

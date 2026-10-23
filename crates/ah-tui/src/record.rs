@@ -1202,6 +1202,7 @@ mod session_metadata_tests {
             hooks_available: false,
             no_monitoring: false,
             task_manager_socket: None,
+            daemon_unreachable_after: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -3130,6 +3131,17 @@ pub struct RecordArgs {
     #[arg(long, value_name = "PATH")]
     pub task_manager_socket: Option<String>,
 
+    /// How long an attempt to start the local daemon took that already failed
+    /// in this process — set by an in-process caller, never a flag.
+    ///
+    /// A recorded foreground launch starts the daemon before it registers its
+    /// session row; when that fails, this recorder's daemon client starts
+    /// inside the failure's backoff window instead of repeating the same
+    /// discovery before the first event
+    /// (`ah_server::recorder::DaemonSessionClient::defer_discovery_after_failure`).
+    #[arg(skip)]
+    pub daemon_unreachable_after: Option<std::time::Duration>,
+
     /// Enable passthrough mode (shim-launched); exposes session socket for followers
     #[arg(long, default_value_t = false)]
     pub passthrough: bool,
@@ -3329,17 +3341,48 @@ fn daemon_control_socket_path_for_recording() -> PathBuf {
         .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
-fn open_daemon_session_client(session_id: &str) -> ah_server::recorder::DaemonSessionClient {
+/// The daemon discovery a recorder that reports to the local daemon runs
+/// ([`ah_server::recorder::DaemonSessionClient`]): its PID file, control
+/// socket and the `daemon serve` command it starts one with, accepting any
+/// daemon payload that is running (a recorder never replaces a daemon).
+///
+/// For a command the recorder records that must reach the same daemon
+/// before the recorder's first event does — `ah agent start` registering the
+/// session row it runs in — without racing the recorder's own start: both
+/// discoveries take the same per-PID-file spawn lock, so one starts the daemon
+/// and the other joins it.
+#[must_use]
+pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptions {
+    let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
+    ah_server::client::EnsureDaemonOptions {
+        pid_file_path: daemon_pid_file_path_for_recording(),
+        control_sock_path: daemon_control_socket_path_for_recording(),
+        spawn_args,
+        spawn_env,
+        expected_version: None,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+    }
+}
+
+fn open_daemon_session_client(
+    session_id: &str,
+    daemon_unreachable_after: Option<std::time::Duration>,
+) -> ah_server::recorder::DaemonSessionClient {
     let pid_file_path = daemon_pid_file_path_for_recording();
     let control_sock_path = daemon_control_socket_path_for_recording();
     let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
-    ah_server::recorder::DaemonSessionClient::open(
+    let mut client = ah_server::recorder::DaemonSessionClient::open(
         session_id.to_string(),
         pid_file_path,
         control_sock_path,
         spawn_args,
         spawn_env,
-    )
+    );
+    if let Some(cost) = daemon_unreachable_after {
+        client.defer_discovery_after_failure(cost);
+    }
+    client
 }
 
 async fn send_daemon_session_event_best_effort(
@@ -3369,17 +3412,28 @@ struct PassthroughSessionEventForwarder {
 const PASSTHROUGH_EVENT_FORWARDER_CAPACITY: usize = 512;
 
 impl PassthroughSessionEventForwarder {
-    async fn start(task_manager_socket: &str, session_id: &str) -> Result<Self> {
+    async fn start(
+        task_manager_socket: &str,
+        session_id: &str,
+        daemon_unreachable_after: Option<std::time::Duration>,
+    ) -> Result<Self> {
         let prefer_direct = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
             .ok()
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-        Self::start_with_mode(task_manager_socket, session_id, prefer_direct).await
+        Self::start_with_mode(
+            task_manager_socket,
+            session_id,
+            prefer_direct,
+            daemon_unreachable_after,
+        )
+        .await
     }
 
     async fn start_with_mode(
         task_manager_socket: &str,
         session_id: &str,
         prefer_direct: bool,
+        daemon_unreachable_after: Option<std::time::Duration>,
     ) -> Result<Self> {
         let (sender, mut receiver) =
             mpsc::channel::<SessionEvent>(PASSTHROUGH_EVENT_FORWARDER_CAPACITY);
@@ -3421,7 +3475,7 @@ impl PassthroughSessionEventForwarder {
                 }
             })
         } else {
-            let mut client = open_daemon_session_client(session_id);
+            let mut client = open_daemon_session_client(session_id, daemon_unreachable_after);
             let session_id = session_id.to_owned();
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
@@ -5028,6 +5082,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             PassthroughSessionEventForwarder::start(
                 socket,
                 args.session_id.as_deref().unwrap_or("unknown"),
+                args.daemon_unreachable_after,
             )
             .await?,
         ),
@@ -6209,6 +6264,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let session_id = args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
         Some(DaemonEventForwarder::new(open_daemon_session_client(
             &session_id,
+            args.daemon_unreachable_after,
         )))
     } else {
         None
@@ -12478,6 +12534,7 @@ mod passthrough_session_event_forwarder_tests {
             socket_path.to_str().expect("UTF-8 test socket path"),
             session_id,
             true,
+            None,
         )
         .await?;
         let mut stream = listener.accept().await?;

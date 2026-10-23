@@ -1565,6 +1565,11 @@ OPTIONS
   --output-dir <PATH>           Directory for recordings and artifacts
   --follow                      Monitor execution and emit notifications on completion
   --mcp-config <PATH>           Path to MCP configuration file (JSON format, see MCP Configuration section)
+  --priority <urgent|high|normal|low>
+                                 Priority of the session this launch creates.
+                                 Precedence: --priority > AH_PRIORITY >
+                                 [inbox] default-priority > normal. See
+                                 [Inbox-Prioritization.md](../Inbox-Prioritization.md).
 ```
 
 BEHAVIOR:
@@ -1971,6 +1976,115 @@ For detailed agent-specific MCP configuration patterns and troubleshooting, see:
 - Ensures provider and sandbox compatibility
 - Provides clear error messages for configuration conflicts
 - Graceful cleanup of workspaces and sandbox resources
+
+#### Signals and exit status
+
+What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
+`SIGHUP`, `SIGINT`), and what it exits with.
+
+- **Plain launch.** On Unix the launch replaces itself with the agent
+  (`exec`), so the agent is the process its caller started. It receives every
+  signal sent to that process or its process group, and its exit status is the
+  launch's.
+- **Launch with an adopted session row.** A launch that registered its own
+  session row (an unrecorded launch under `ah agent record` that reports to
+  the local daemon, with no row yet; see
+  [Inbox-Prioritization.md](../Inbox-Prioritization.md#lifecycle)) must
+  outlive its agent to settle that row. It spawns the agent and waits for it
+  instead, and keeps what a caller observes under `exec`:
+  - **Stop signals are handled from before the row is written.** A stop
+    signal that arrives before the agent is spawned (while the agent's
+    `--version` is probed, say) settles the row `stopped` and ends the launch
+    by that signal. There is no agent to forward it to. If the registration
+    fails, the handling still ends the launch by such a signal, as the
+    default action would have. A launch that re-runs itself (the `--sandbox`
+    relaunch, a branch-view re-run, below) takes the handling over first,
+    whether or not the row was registered, so that the re-run's own handling
+    stops the scope or tears down the view before the launch ends.
+  - **A signal inherited as ignored stays ignored.** A signal the launch was
+    started with ignored (`nohup`'s `SIGHUP`) is not handled, and the agent
+    inherits it ignored.
+  - **Each stop signal reaches the agent exactly once.** The launch forwards a
+    signal it receives unless the agent received it too. The agent receives
+    by itself a signal the terminal generates (Ctrl-C, sent to the foreground
+    process group the agent shares; a hangup unless the launch leads its
+    session), and a stop the recorder's command supervisor sends to every
+    process of the recorded tree. On Linux the supervisor marks those
+    (`si_code` `SI_QUEUE` with `ah_proc_contain::walk::TREE_SIGNAL`). macOS
+    has no queued signals, so there the supervisor names itself to its
+    command in `AH_TREE_SIGNAL_SENDER`, and a `kill(2)` whose sender
+    (`si_pid`) is that supervisor is read as tree-wide. The launch reads the
+    variable when it installs its handling and removes it before the agent
+    starts: it never reaches the agent, the agent's tools, or a launch the
+    agent makes. Anything else is forwarded, including `kill <launch pid>`.
+    The rule is the one every forwarding launcher follows
+    (`ah_proc_contain::walk::command_received_forwarded_signal`). A
+    process-group kill sent with `kill(2)` from outside the group has the
+    same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
+    agent receives it twice. On macOS, where the origin of a terminal's signal
+    is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
+    `SIGHUP` are forwarded.
+  - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
+    session and forwards the terminal's hangup, it also sends the agent the
+    `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
+    to handle it. Darwin sends no such `SIGCONT`.
+  - **The launch does not die by these signals while the agent runs.** After
+    `SIGTERM` or `SIGHUP` it settles the row `stopped` when the agent exits or
+    1 s after the signal, whichever comes first, because whoever sent it may
+    follow up with `SIGKILL` (the recorder's supervisor gives its tree 2 s).
+    It kills an agent that is still running 10 s after the signal. After
+    `SIGINT` the run is `stopped` only if the agent then exits
+    unsuccessfully. An agent that treats Ctrl-C as "cancel the turn" and
+    later succeeds ends `completed`. An operator's `stopped`, `stopping` or
+    `cancelled`, written while the launch runs (`ah session stop`), is kept
+    with its end time.
+  - **The launch ends as its agent did.** It exits with the agent's exit
+    code, or dies by the signal that killed the agent (reset to its default
+    action, unblocked and raised), whichever signal the launch received, so a
+    parent sees a signal death as under `exec`. That includes a signal whose
+    default action dumps core (`SIGSEGV`, `SIGABRT`, `SIGQUIT`, …). The launch
+    dumps no core of its own: just before it raises such a signal it lowers
+    its own soft `RLIMIT_CORE` to 1 byte (0 when the hard limit is 0). On
+    Linux a limit of exactly 1 makes the kernel skip a piped `core_pattern`
+    handler (a crash reporter), which a limit of 0 does not, and no core
+    file is that small. On macOS any limit below the process's size
+    prevents the dump. The agent's own core dump, made when the agent died,
+    is unaffected; the parent sees the signal without the core flag. Under
+    `ah agent record` the command supervisor reports a signal death as
+    `128 + N`, and the recorder reports a non-zero code as
+    `Process exited with non-zero status: N` and exits 1 itself.
+  - **The agent dies with the launch.** On Linux the agent is spawned with
+    `PR_SET_PDEATHSIG` (`SIGKILL`), checked against the launch having already
+    exited, so killing the launch outright (`SIGKILL`) kills the agent, as
+    under `exec`. macOS has no parent-death signal: there the agent outlives
+    a launch killed outright, until the recorder's supervisor retires the
+    tree.
+  - `SIGKILL` of the launch cannot be handled. The row then stays `running`
+    until the next daemon's startup sweep reads it as `stopped`.
+  - **A launch that re-runs itself** finds, in the re-run, the row already
+    written, so the re-run does not adopt it. The launch that registered the
+    row settles it from how the re-run ended and then ends as the re-run did
+    (by the rule above). The run is `stopped` when a stop signal reached the
+    launch before the re-run ended, unless it was a `SIGINT` and the re-run
+    then succeeded. Otherwise it is `completed` for exit 0 and `failed` for
+    any other end, including a re-run that died by a signal of its own.
+    There are two such launches:
+    - **A `--sandbox` launch on Linux** relaunches itself into a user-owned
+      systemd scope and waits for the relaunch. On a stop signal it stops
+      the whole scope with that signal (then `SIGKILL` after 250 ms) and
+      ends by it. Inside the scope the sandbox does not forward signals by
+      this rule: a tree-wide stop reaches the sandboxed agent from the
+      supervisor and again from the scope stop.
+    - **A launch in a path-preserving branch view** (a `cow-overlay` ZFS or
+      Btrfs clone: the launch's own isolated working copy, `--branch`, or a
+      branch it inherited) re-runs itself inside the view. A stop signal it
+      receives while the re-run runs is forwarded to the re-run and counts
+      as a stop although the agent then exits with a code of its own (an
+      agent that traps `SIGTERM`). One received before the re-run started
+      means the re-run is not started at all.
+  - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its
+    Seatbelt profile, leaves the row to the startup sweep
+    (`issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org`).
 
 **Examples:**
 

@@ -1185,7 +1185,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::LinkSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => None,
+        | SessionEvent::SessionAccountSwitched(_)
+        | SessionEvent::PriorityChanged(_) => None,
     }
 }
 

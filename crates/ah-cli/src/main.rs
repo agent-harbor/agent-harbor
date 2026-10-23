@@ -642,7 +642,14 @@ async fn run() -> Result<()> {
                         unsafe { std::env::set_var("AH_NET_CONFIG_JSON", json) };
                     }
                 }
-                args.run().await
+                // `--priority` of the command itself (the launchers resolve
+                // their own): validated before any side effect, and reported
+                // when this launch has no session record to store it on.
+                let adopted = args.settle_local_session_priority().await?;
+                adopted.hand_to(&mut args);
+                let result = args.run().await;
+                adopted.settle(&result).await;
+                result
             }
             AgentCommands::Models(ref args) => {
                 let mut args = args.clone();

@@ -175,8 +175,105 @@ fn combine_sandbox_execution_and_cgroup_cleanup<T>(
 /// argv, environment, current directory, standard streams, signals, and
 /// command status. The private marker is consumed by the inner invocation, so
 /// it cannot recurse and is never inherited by the sandboxed workload.
+///
+/// A process that relaunches itself does not return from here: it exits with
+/// the relaunched command's status ([`DelegatedRelaunchEnd::exit`]). A caller
+/// that must act on how the relaunch ended first uses
+/// [`acquire_delegated_scope`].
 #[cfg(target_os = "linux")]
 pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
+    match acquire_delegated_scope(None)? {
+        DelegatedScope::Entered(root) => Ok(root),
+        DelegatedScope::Relaunched(end) => end.exit(),
+    }
+}
+
+/// Whether [`acquire_delegated_scope`] will relaunch this process into a new
+/// scope rather than enter the one it already runs in.
+#[cfg(target_os = "linux")]
+pub(crate) fn relaunches_into_delegated_scope() -> bool {
+    std::env::var_os(DELEGATED_SCOPE_ENV).is_none()
+}
+
+/// What [`acquire_delegated_scope`] did.
+#[cfg(target_os = "linux")]
+pub(crate) enum DelegatedScope {
+    /// This process runs in its delegated scope, whose root this is.
+    Entered(PathBuf),
+    /// This process relaunched itself into a scope, and the relaunch has
+    /// ended; the process ends as it did ([`DelegatedRelaunchEnd::exit`]).
+    Relaunched(DelegatedRelaunchEnd),
+}
+
+/// How a relaunch into a delegated scope ended, and what this process must
+/// reproduce (`relaunch_in_delegated_scope`).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelaunchEnded {
+    /// The relaunched command exited with this code.
+    Exited(i32),
+    /// It died by this signal without this process being told to stop.
+    Signalled(libc::c_int),
+    /// This process received this stop signal and terminated the scope with
+    /// it.
+    Stopped(libc::c_int),
+}
+
+/// The end of a relaunch, with this process's delegation signal handlers,
+/// which stay registered until it exits ([`Self::exit`]).
+#[cfg(target_os = "linux")]
+pub(crate) struct DelegatedRelaunchEnd {
+    pub(crate) ended: RelaunchEnded,
+    handlers: Vec<signal_hook::SigId>,
+}
+
+#[cfg(target_os = "linux")]
+impl DelegatedRelaunchEnd {
+    /// How the relaunch ended, as the rule every re-run site settles a
+    /// session row by reads it (`crate::agent::launch_wait::RerunOutcome`):
+    /// its wait status — the relaunched command's code or signal, or for a
+    /// stop the signal this process terminated the scope with — and that stop
+    /// signal.
+    pub(crate) fn outcome(&self) -> crate::agent::launch_wait::RerunOutcome {
+        use std::os::unix::process::ExitStatusExt as _;
+        let (status, stop_signal) = match self.ended {
+            RelaunchEnded::Exited(code) => (std::process::ExitStatus::from_raw(code << 8), None),
+            RelaunchEnded::Signalled(signal) => (std::process::ExitStatus::from_raw(signal), None),
+            RelaunchEnded::Stopped(signal) => {
+                (std::process::ExitStatus::from_raw(signal), Some(signal))
+            }
+        };
+        crate::agent::launch_wait::RerunOutcome {
+            status,
+            stop_signal,
+        }
+    }
+
+    /// End this process as the relaunch did ([`Self::outcome`]): with its
+    /// exit code, or by its signal (the relaunched command's, or the stop
+    /// signal this process was sent) under the default action, a core-dumping
+    /// one without a core of this process's own
+    /// (`crate::agent::launch_wait::exit_like`).
+    pub(crate) fn exit(self) -> ! {
+        let status = self.outcome().status;
+        for handler in self.handlers {
+            signal_hook::low_level::unregister(handler);
+        }
+        crate::agent::launch_wait::exit_like(status)
+    }
+}
+
+/// [`acquire_delegated_cgroup_root`], returning how a relaunch ended instead
+/// of exiting like it. `early` holds stop signals this process received
+/// before the relaunch installed its own handlers (a launch with an adopted
+/// session row handles them from before it registered the row); one waiting
+/// there is acted on as if it had arrived during the relaunch.
+#[cfg(target_os = "linux")]
+pub(crate) fn acquire_delegated_scope(
+    early: Option<
+        &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::launch_wait::ReceivedSignal>,
+    >,
+) -> Result<DelegatedScope> {
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
             std::env::remove_var(DELEGATED_SCOPE_ENV);
@@ -184,7 +281,7 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
         }
-        None => return relaunch_in_delegated_scope(),
+        None => return relaunch_in_delegated_scope(early).map(DelegatedScope::Relaunched),
     };
 
     validate_scope_leaf(&expected_scope)?;
@@ -194,11 +291,11 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
             anyhow::anyhow!("cgroup {} has no delegated parent", current.display())
         })?;
         require_scope_leaf(root, &expected_scope)?;
-        return Ok(root.to_path_buf());
+        return Ok(DelegatedScope::Entered(root.to_path_buf()));
     }
 
     require_scope_leaf(&current, &expected_scope)?;
-    move_only_self_to_supervisor(&current)
+    move_only_self_to_supervisor(&current).map(DelegatedScope::Entered)
 }
 
 /// Let a launcher that this process re-runs (inside a path-preserving branch
@@ -252,7 +349,11 @@ fn systemd_run_needs_expand_environment_off(systemd_run: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn relaunch_in_delegated_scope() -> Result<PathBuf> {
+fn relaunch_in_delegated_scope(
+    mut early: Option<
+        &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::launch_wait::ReceivedSignal>,
+    >,
+) -> Result<DelegatedRelaunchEnd> {
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use std::os::unix::process::ExitStatusExt as _;
     use std::sync::Arc;
@@ -316,7 +417,12 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
         })?;
 
     loop {
-        let signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;
+        let mut signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;
+        if signal == 0 {
+            if let Some(Ok(received)) = early.as_mut().map(|early| early.try_recv()) {
+                signal = received.signal;
+            }
+        }
         if signal != 0 {
             terminate_delegated_scope(&systemctl, &scope_leaf, signal)?;
 
@@ -331,12 +437,10 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
                 child.kill().context("failed to stop delegated systemd-run client")?;
                 child.wait().context("failed to reap delegated systemd-run client")?;
             }
-            for &handler in &signal_handlers {
-                signal_hook::low_level::unregister(handler);
-            }
-            signal_hook::low_level::emulate_default_handler(signal)
-                .with_context(|| format!("failed to reproduce signal {signal}"))?;
-            unreachable!("terminating default signal handler returned");
+            return Ok(DelegatedRelaunchEnd {
+                ended: RelaunchEnded::Stopped(signal),
+                handlers: signal_handlers,
+            });
         }
 
         if let Some(status) = child.try_wait().context("failed to wait for systemd-run")? {
@@ -349,16 +453,19 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
             } else {
                 wait_for_delegated_scope_collection(&systemctl, &scope_leaf)?;
             }
+            let ended = match (status.code(), status.signal()) {
+                (Some(code), _) => Some(RelaunchEnded::Exited(code)),
+                (None, Some(signal)) => Some(RelaunchEnded::Signalled(signal)),
+                (None, None) => None,
+            };
+            if let Some(ended) = ended {
+                return Ok(DelegatedRelaunchEnd {
+                    ended,
+                    handlers: signal_handlers,
+                });
+            }
             for &handler in &signal_handlers {
                 signal_hook::low_level::unregister(handler);
-            }
-            if let Some(code) = status.code() {
-                std::process::exit(code);
-            }
-            if let Some(signal) = status.signal() {
-                signal_hook::low_level::emulate_default_handler(signal)
-                    .with_context(|| format!("failed to reproduce systemd-run signal {signal}"))?;
-                unreachable!("terminating default signal handler returned");
             }
             return Err(anyhow::anyhow!(
                 "systemd-run returned an unclassifiable process status {status}"
@@ -7950,6 +8057,69 @@ mod tests {
     use clap::Parser;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    /// How the Linux `--sandbox` relaunch ended reads, for the session row
+    /// its launch registered, by the rule every re-run site shares
+    /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
+    /// code or signal is the wait status the launch ends by, and only a stop
+    /// this launch was sent (and terminated the scope with) is a stop — the
+    /// relaunched copy dying by a signal of its own is `failed`.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_sandbox_relaunch_reads_as_a_rerun_outcome() {
+        use crate::session_priority::AdoptedRunEnd;
+        use std::os::unix::process::ExitStatusExt as _;
+        for (ended, signal, code, stop, end) in [
+            (
+                RelaunchEnded::Exited(0),
+                None,
+                Some(0),
+                None,
+                AdoptedRunEnd::Succeeded,
+            ),
+            (
+                RelaunchEnded::Exited(3),
+                None,
+                Some(3),
+                None,
+                AdoptedRunEnd::Failed,
+            ),
+            (
+                RelaunchEnded::Signalled(libc::SIGKILL),
+                Some(libc::SIGKILL),
+                None,
+                None,
+                AdoptedRunEnd::Failed,
+            ),
+            (
+                RelaunchEnded::Stopped(libc::SIGTERM),
+                Some(libc::SIGTERM),
+                None,
+                Some(libc::SIGTERM),
+                AdoptedRunEnd::Stopped,
+            ),
+        ] {
+            let outcome = DelegatedRelaunchEnd {
+                ended,
+                handlers: Vec::new(),
+            }
+            .outcome();
+            assert_eq!(
+                (
+                    outcome.status.signal(),
+                    outcome.status.code(),
+                    outcome.stop_signal
+                ),
+                (signal, code, stop),
+                "{ended:?}"
+            );
+            assert_eq!(outcome.run_end(), end, "{ended:?}");
+        }
+    }
 
     struct FailureLog(PathBuf);
 

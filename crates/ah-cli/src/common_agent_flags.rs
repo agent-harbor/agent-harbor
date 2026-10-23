@@ -425,6 +425,13 @@ pub struct CommonAgentFlags {
     )]
     pub auto_answer: Option<Vec<AutoAnswerCategory>>,
 
+    /// Priority of the session this launch creates: urgent, high, normal or
+    /// low. Precedence-participating like `--auto-answer` (no clap default):
+    /// `--priority` > `AH_PRIORITY` > `[inbox] default-priority`; `normal` when
+    /// none is set. See `specs/Inbox-Prioritization.md`.
+    #[arg(long = "priority", value_enum, value_name = "LEVEL")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
+
     /// Add an Extra to the effective set for this launch, as
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
@@ -765,6 +772,7 @@ impl CommonAgentFlags {
             session_id: std::env::var("AH_SESSION_ID").ok(),
             task_executor: self.task_executor,
             auto_answer: self.auto_answer,
+            priority: self.priority,
             nodejs_interpreter: "auto".to_string(),
             with_desktop: self.desktop,
             allow_desktop_sharing: self.allow_desktop_sharing,
@@ -778,6 +786,8 @@ impl CommonAgentFlags {
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            adopted_session_row: None,
+            launch_stop_signals: None,
             no_record: self.no_record,
             no_monitoring: self.no_monitoring,
             no_viewer: self.no_viewer,
@@ -2079,6 +2089,7 @@ mod tests {
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
+            priority: None,
         }
     }
 

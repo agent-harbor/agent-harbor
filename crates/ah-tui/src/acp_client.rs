@@ -504,6 +504,9 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             event.kind(),
             serde_json::to_string(event).unwrap_or_default()
         )),
+        CoreSessionEvent::PriorityChanged { from, to, by, .. } => {
+            Some(format!("[priority] {from} -> {to} (by {by})"))
+        }
     }
 }
 
@@ -1222,13 +1225,15 @@ pub(crate) fn task_event_to_activity_row(
                 answer: None,
             },
         )),
-        // Plan, turn complete, and LLM request events don't map to activity rows
-        // currently; the account badge and wait-out countdown of account
+        // Plan, turn complete, LLM request and priority events don't map to
+        // activity rows currently (a priority change re-sorts lists; it is not
+        // agent activity); the account badge and wait-out countdown of account
         // events are session-header state, not activity rows (RAR6).
         CoreSessionEvent::Plan { .. }
         | CoreSessionEvent::TurnComplete { .. }
         | CoreSessionEvent::LlmRequest { .. }
-        | CoreSessionEvent::SessionAccount { .. } => None,
+        | CoreSessionEvent::SessionAccount { .. }
+        | CoreSessionEvent::PriorityChanged { .. } => None,
     }
 }
 
@@ -1474,6 +1479,9 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
             event,
             ts.timestamp_millis() as u64,
         )),
+        CoreSessionEvent::PriorityChanged { from, to, by, ts } => Some(
+            SessionEvent::priority_changed(*from, *to, by, ts.timestamp_millis() as u64),
+        ),
     }
 }
 

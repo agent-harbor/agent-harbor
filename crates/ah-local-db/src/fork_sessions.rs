@@ -46,7 +46,7 @@ pub struct ShortLivedForkDetails {
 ///
 /// The fork inherits what makes it the same work in the same place (task,
 /// project, repository, workspace, agent, runtime, working directory, role,
-/// agent configuration) and none of the parent's lifecycle (status, PID,
+/// agent configuration, priority) and none of the parent's lifecycle (status, PID,
 /// multiplexer pane, end time, snapshots). It starts `running`; its owner
 /// updates the status when the fork exits or is released.
 pub fn short_lived_fork_record(
@@ -96,6 +96,10 @@ pub fn short_lived_fork_record(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        // A fork inherits its parent's priority at creation and is independent
+        // afterwards (`specs/Inbox-Prioritization.md`, Session Priority →
+        // Lifecycle).
+        priority: parent.priority,
     };
     // The fork runs in the parent's working directory over the parent's
     // repositories with the parent's transcript, so it inherits the parent's
@@ -171,6 +175,7 @@ mod tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
         }
     }
 

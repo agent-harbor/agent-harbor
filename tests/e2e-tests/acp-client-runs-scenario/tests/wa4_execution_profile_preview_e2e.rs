@@ -578,6 +578,7 @@ async fn scenario(
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: Some(parent_session),
+            priority: None,
             sub_session_supervisor: None,
         },
     )

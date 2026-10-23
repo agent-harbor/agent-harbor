@@ -1511,6 +1511,22 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
+    ///
+    /// The server records a `priority_changed` timeline event when the level
+    /// actually changes. Returns the session as the server now has it.
+    pub async fn update_session_priority(
+        &self,
+        session_id: &str,
+        priority: ah_domain_types::SessionPriority,
+    ) -> RestClientResult<SessionView> {
+        let url = format!("/api/v1/sessions/{}", session_id);
+        let request = UpdateSessionRequest {
+            priority: Some(priority),
+        };
+        self.patch(&url, &request).await
+    }
+
     /// Stop a session
     pub async fn stop_session(
         &self,
@@ -2241,6 +2257,7 @@ impl RestClient {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

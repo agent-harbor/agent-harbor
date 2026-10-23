@@ -167,6 +167,24 @@ applied after configuration is merged and the execution engine resolved.
 
 **Subsystem Config Type**: `ManagerConfig`
 
+### 4b-inbox. Inbox Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`
+
+Configuration keys (under the `[inbox]` section):
+
+- `inbox.default-priority` (enum string: `urgent`|`high`|`normal`|`low`) - Priority of a session created without one. Forks and child sessions inherit their parent's level instead.
+  - **CLI**: `--priority <level>` on `ah task`, `ah agent start`, `ah session new` and the direct launchers · **Env**: `AH_PRIORITY` · **REST**: `priority` on `CreateTaskRequest`
+  - **Default**: `normal`, applied after merge.
+  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Session Priority")
+
+Precedence: CLI flag > `AH_PRIORITY` env > config file (repo-user/repo/user/system).
+Declared as `Option<SessionPriority>` in clap (no `default_value`). The schema types the
+value as a string; `crate::session_priority` in `ah-cli` validates every layer and names
+the layer that holds an invalid level.
+
+**Subsystem Config Type**: `InboxConfig`
+
 ### 4c. Extensions Configuration (ah-config-types, ah-cli, ah-extensions crates)
 
 **Primary Crates**: `ah-config-types`, `ah-cli`, `ah-extensions`

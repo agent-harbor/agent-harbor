@@ -2188,6 +2188,7 @@ fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTas
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 

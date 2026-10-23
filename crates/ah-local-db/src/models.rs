@@ -668,7 +668,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -764,7 +764,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -907,6 +907,11 @@ pub struct SessionRecord {
     /// code is in the session's transcript, which a fork or resume inherits.
     #[serde(default)]
     pub history_exposed_repositories: Vec<String>,
+    /// The session's user-set priority (`specs/Inbox-Prioritization.md`,
+    /// Session Priority). Stored as its lower-case spelling; rows written
+    /// before the column existed read as `normal`.
+    #[serde(default)]
+    pub priority: ah_domain_types::SessionPriority,
 }
 
 impl SessionRecord {
@@ -956,6 +961,7 @@ impl SessionRecord {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: ah_domain_types::SessionPriority::default(),
         }
     }
 
@@ -1742,7 +1748,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority
             FROM sessions
             LIMIT 0
             "#,
@@ -1811,7 +1817,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority
             FROM sessions WHERE
             "#,
         );
@@ -2055,9 +2061,9 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories
+                history_exposed_repositories, priority
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2107,7 +2113,8 @@ impl SessionStore {
                 effective_allowed_accounts = CASE WHEN excluded.associated_account IS NULL
                     THEN sessions.effective_allowed_accounts ELSE excluded.effective_allowed_accounts END,
                 history_exposed_repositories = CASE WHEN excluded.associated_account IS NULL
-                    THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END
+                    THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END,
+                priority = excluded.priority
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -2157,6 +2164,7 @@ impl SessionStore {
                 record.effective_allowed_accounts.as_deref(),
             )?)
             .bind(encode_json_list(&record.history_exposed_repositories)?)
+            .bind(record.priority.as_str())
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
@@ -2184,7 +2192,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2215,7 +2223,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2284,6 +2292,20 @@ impl SessionStore {
                 row.try_get("history_exposed_repositories")?,
                 "history_exposed_repositories",
             )?,
+            priority: Self::priority_from_row(row)?,
+        })
+    }
+
+    /// Decode the `priority` column. The column's CHECK constraint admits only
+    /// the four levels, so a value that does not parse means the row was
+    /// written around the schema; that is reported, not silently read as
+    /// `normal`.
+    fn priority_from_row(
+        row: &sqlx::any::AnyRow,
+    ) -> crate::Result<ah_domain_types::SessionPriority> {
+        let raw: String = row.try_get("priority")?;
+        raw.parse().map_err(|error: ah_domain_types::ParseSessionPriorityError| {
+            crate::Error::Generic(format!("invalid sessions.priority value: {error}"))
         })
     }
 
@@ -2394,6 +2416,33 @@ impl SessionStore {
         to: &str,
     ) -> crate::Result<bool> {
         self.compare_and_set_status(session_id, &[from], to).await
+    }
+
+    /// Set a session's priority, touching no other column.
+    ///
+    /// The one writer of a priority **change** (`PATCH /api/v1/sessions/{id}`):
+    /// a full-row [`Self::update`] built from an older copy of the session
+    /// must not be able to undo it, so the REST store carries the stored level
+    /// over in its full-row writes and changes it only here. Returns whether a
+    /// row of this tenant was updated.
+    pub async fn update_priority(
+        &self,
+        session_id: &str,
+        priority: ah_domain_types::SessionPriority,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET priority = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let result = sqlx::query(&sql)
+            .bind(priority.as_str())
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Mark persisted `running` sessions for this tenant as stopped.
@@ -2710,7 +2759,8 @@ impl SessionStore {
                 base_snapshot_id = ?, head_snapshot_id = ?,
                 starting_point_selection_kind = ?,
                 starting_point_artifact_identity = ?,
-                starting_point_fallback_reason = ?
+                starting_point_fallback_reason = ?,
+                priority = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2746,6 +2796,7 @@ impl SessionStore {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
+            .bind(record.priority.as_str())
             .bind(&record.id)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
@@ -2817,7 +2868,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -2864,7 +2915,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
@@ -16614,5 +16665,151 @@ mod session_account_affinity_tests {
         let drained = store.live_account_session_counts().await.expect("live counts");
         assert_eq!(drained.get("corp-account-1").copied().unwrap_or(0), 0);
         assert_eq!(select_one(&accounts, &drained), "corp-account-1");
+    }
+}
+
+/// Session priority persistence (`specs/Inbox-Prioritization.md`, Session
+/// Priority → Lifecycle: "Priority is stored on the session record and
+/// survives daemon restarts and session resumes").
+#[cfg(test)]
+mod session_priority_tests {
+    use super::*;
+    use crate::migrations::{SQLITE_MIGRATOR, run_sqlite_migrations};
+    use crate::{Database, PoolConfig, TenantContext};
+    use ah_domain_types::SessionPriority;
+    use sqlx::migrate::Migrator;
+    use sqlx::{ConnectOptions, Connection};
+    use std::borrow::Cow;
+
+    /// The migration that added `sessions.priority`.
+    const PRIORITY_MIGRATION_VERSION: i64 = 20261017000001;
+
+    fn record(id: &str, priority: SessionPriority) -> SessionRecord {
+        let mut record = SessionRecord::new(id, "running", "2026-10-14T09:00:00Z");
+        record.priority = priority;
+        record
+    }
+
+    async fn priority_of(store: &SessionStore, id: &str) -> SessionPriority {
+        store.get(id).await.expect("read session").expect("session row exists").priority
+    }
+
+    /// Priority written on create and on update reads back; a row inserted
+    /// with the pre-migration schema and then migrated reads as `normal`.
+    /// Negative control: updating another column of the session leaves its
+    /// priority unchanged.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#lifecycle
+    #[tokio::test]
+    async fn test_session_priority_round_trips_through_local_db() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+
+        // Written on create: every level survives the round trip, so the
+        // column is not silently collapsing to its default.
+        for (index, level) in SessionPriority::ALL.into_iter().enumerate() {
+            let id = format!("created-{index}");
+            store.insert(&record(&id, level)).await.expect("insert session");
+            assert_eq!(priority_of(&store, &id).await, level, "create {level}");
+        }
+
+        // Written on update.
+        let mut session = store.get("created-0").await.expect("read").expect("row");
+        assert_eq!(session.priority, SessionPriority::Urgent);
+        session.priority = SessionPriority::Low;
+        store.update(&session).await.expect("update priority");
+        assert_eq!(priority_of(&store, "created-0").await, SessionPriority::Low);
+
+        // Negative control: a status-only update and a full-row update that
+        // changes other columns leave the priority as it was.
+        store
+            .update_status("created-0", "completed", Some("2026-10-14T10:00:00Z"))
+            .await
+            .expect("update status");
+        assert_eq!(priority_of(&store, "created-0").await, SessionPriority::Low);
+        let mut session = store.get("created-0").await.expect("read").expect("row");
+        assert_eq!(
+            session.status, "completed",
+            "vacuity: the status update landed"
+        );
+        session.workspace_path = Some("/work/elsewhere".to_string());
+        session.role = Some("reviewer".to_string());
+        store.update(&session).await.expect("update other columns");
+        let reread = store.get("created-0").await.expect("read").expect("row");
+        assert_eq!(reread.workspace_path.as_deref(), Some("/work/elsewhere"));
+        assert_eq!(reread.priority, SessionPriority::Low);
+        // And the neighbouring rows were not touched by either update.
+        assert_eq!(
+            priority_of(&store, "created-1").await,
+            SessionPriority::High
+        );
+
+        // The CHECK constraint keeps a level the domain does not know out of
+        // the table.
+        let refused = sqlx::query(
+            "INSERT INTO sessions (id, status, started_at, priority) \
+             VALUES ('bad', 'running', '2026-10-14T09:00:00Z', 'critical')",
+        )
+        .execute(db.pool())
+        .await;
+        assert!(
+            refused.is_err(),
+            "an unknown level must be refused by the schema"
+        );
+
+        // Pre-migration row: apply every migration before the priority one,
+        // insert a session the way an older binary did, then open the file
+        // with the current binary, which applies the rest.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pre-priority.sqlite");
+        let before = Migrator {
+            migrations: Cow::Owned(
+                SQLITE_MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < PRIORITY_MIGRATION_VERSION)
+                    .cloned()
+                    .collect(),
+            ),
+            ..Migrator::DEFAULT
+        };
+        let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .expect("open sqlite file");
+        run_sqlite_migrations(&mut connection, &before)
+            .await
+            .expect("apply the migrations before the priority column");
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('sessions')")
+                .fetch_all(&mut connection)
+                .await
+                .expect("read sessions columns");
+        assert!(
+            !columns.iter().any(|column| column == "priority"),
+            "vacuity: the pre-migration schema has no priority column: {columns:?}"
+        );
+        sqlx::query(
+            "INSERT INTO sessions (id, status, started_at) \
+             VALUES ('legacy', 'completed', '2026-10-01T00:00:00Z')",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("insert a pre-migration session");
+        connection.close().await.expect("close");
+
+        let upgraded = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open and migrate the pre-priority database");
+        let store = SessionStore::new(upgraded.pool(), &tenant);
+        let legacy = store.get("legacy").await.expect("read").expect("legacy row survives");
+        assert_eq!(
+            legacy.status, "completed",
+            "vacuity: it is the row inserted above"
+        );
+        assert_eq!(legacy.priority, SessionPriority::Normal);
     }
 }

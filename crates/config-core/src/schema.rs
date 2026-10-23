@@ -103,6 +103,11 @@ pub struct SchemaRoot {
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 
+    /// Inbox ordering (`[inbox]`): `default-priority`, the level of a session
+    /// created without one. See `specs/Inbox-Prioritization.md` §Configuration.
+    #[serde(default)]
+    pub inbox: Option<ah_config_types::inbox::InboxConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.

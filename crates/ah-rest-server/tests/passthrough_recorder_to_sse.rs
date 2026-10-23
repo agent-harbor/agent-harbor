@@ -377,6 +377,7 @@ impl PassthroughRecorderTestHarness {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         let session_ids =

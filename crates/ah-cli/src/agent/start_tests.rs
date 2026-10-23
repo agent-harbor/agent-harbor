@@ -6721,6 +6721,8 @@ async fn test_mcp_config_tilde_expansion() {
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -6729,6 +6731,7 @@ async fn test_mcp_config_tilde_expansion() {
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
     };
 
     let result = args
@@ -6845,6 +6848,8 @@ async fn test_mcp_config_absolute_path() {
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -6853,6 +6858,7 @@ async fn test_mcp_config_absolute_path() {
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
     };
 
     let result = args
@@ -7347,6 +7353,88 @@ fn test_nodejs_interpreter_helpers() {
         Some(std::path::Path::new("/usr/bin/node"))
     );
     assert_eq!(NodejsInterpreter::Auto.as_path(), None);
+}
+
+/// A launch whose session-row registration **failed** still installed its
+/// stop-signal handling before it tried, and that handling acts on a stop
+/// signal by itself (ending the launch by it) until it is taken over. A
+/// launch that re-runs itself — the `--sandbox` relaunch, a branch-view
+/// re-run — takes it over first (`AgentStartArgs::take_launch_stop_signals`),
+/// so that its own handling stops the scope or tears down the view before the
+/// launch ends. It used to reach the handling only through the row, so with
+/// no row the watcher kept acting and a `SIGTERM` killed the launch halfway.
+///
+/// Through the real handoff (`LaunchAdoption::after_registration` with no
+/// row, `hand_to`), a real `SIGTERM` to this process: the re-run site gets the
+/// handling, the signal arrives in its receiver, and this process lives.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_its_re_run() {
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from(["cmd", "--agent", "claude"]).args;
+    let pending = crate::agent::launch_wait::PendingStopSignals::install().expect("install");
+    let adoption = crate::session_priority::LaunchAdoption::after_registration(Some(pending), None);
+    adoption.hand_to(&mut args);
+    assert!(
+        args.adopted_session_row.is_none(),
+        "vacuity: the registration failed, so there is no row"
+    );
+    let mut taken = args
+        .take_launch_stop_signals()
+        .await
+        .expect("the re-run site takes the handling over with no row");
+    assert!(
+        args.take_launch_stop_signals().await.is_none(),
+        "handed over once"
+    );
+    // SAFETY: a plain signal to this process (nextest runs each test in one
+    // of its own), whose stop signals are handled.
+    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+    let received = tokio::time::timeout(std::time::Duration::from_secs(10), taken.signals.recv())
+        .await
+        .expect("a record in time")
+        .expect("the listener runs");
+    assert_eq!(
+        received.signal,
+        libc::SIGTERM,
+        "the re-run site has the signal; the watcher did not end the launch"
+    );
+}
+
+/// The command supervisor's pid a launch is named on macOS
+/// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`) is read when the launch
+/// installs its stop-signal handling and scrubbed before the agent starts: an
+/// agent, its tools, or an `ah` launch the agent makes that inherited it would
+/// read every `kill(2)` from that pid as a tree-wide stop and swallow it.
+/// Through the production scrub, with the value the supervisor exports.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts() {
+    let _sender = EnvVarGuard::set(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV, "4242");
+    assert_eq!(
+        ah_proc_contain::walk::tree_signal_sender(),
+        Some(4242),
+        "vacuity: the launch reads the supervisor it runs under"
+    );
+    scrub_internal_env_vars();
+    assert_eq!(
+        std::env::var_os(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+        None,
+        "the supervisor's pid does not reach the agent"
+    );
 }
 
 /// DS-159: `run()` scrubs AH-internal environment variables so they don't
@@ -9917,6 +10005,8 @@ fn vm_orch_test_args(
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -9925,6 +10015,7 @@ fn vm_orch_test_args(
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
     }
 }
 

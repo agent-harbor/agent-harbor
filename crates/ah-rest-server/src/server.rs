@@ -1411,7 +1411,12 @@ impl Server {
                 "/sessions/:id/configuration",
                 get(handlers::workspaces::get_session_configuration),
             )
-            .route("/sessions/:id", put(handlers::sessions::update_session))
+            // `PATCH` is the contract (`specs/REST-Service/API.md`); `PUT` stays an
+            // alias of the same partial update for clients that sent it before.
+            .route(
+                "/sessions/:id",
+                patch(handlers::sessions::update_session).put(handlers::sessions::update_session),
+            )
             .route("/sessions/:id", delete(handlers::sessions::delete_session))
             // Configurable Sudo Broker (M6): list a session's pending sudo
             // approvals and resolve one with a Decision (+ optional transient

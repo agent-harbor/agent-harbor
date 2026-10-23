@@ -503,6 +503,7 @@ fn sample_task_request(session_count: usize) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 

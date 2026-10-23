@@ -2708,6 +2708,17 @@ pub struct CreateTaskRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub execution_profile: Option<crate::execution_profiles::LaunchExecutionProfile>,
+
+    /// The priority of the sessions this task creates
+    /// (`specs/Inbox-Prioritization.md`, Session Priority).
+    ///
+    /// `None` means the caller did not choose one: a session started by
+    /// another session (`parentSessionId`) then inherits its parent's level,
+    /// and any other session starts at `normal`. The CLI always sends the level
+    /// it resolved from `--priority`, `AH_PRIORITY` and `[inbox]
+    /// default-priority`. An unknown level is rejected when the body is parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
 }
 
 impl CreateTaskRequest {
@@ -3082,6 +3093,11 @@ pub struct Session {
     /// Bounded metadata reconstructed from the durable session events.
     #[serde(flatten, default)]
     pub activity: SessionActivity,
+    /// The session's user-set priority (`specs/Inbox-Prioritization.md`,
+    /// Session Priority). Always serialized; a payload from an older server
+    /// that omits it reads as `normal`.
+    #[serde(default)]
+    pub priority: ah_domain_types::SessionPriority,
     pub links: SessionLinks,
 }
 
@@ -3109,6 +3125,21 @@ pub struct SessionActivity {
     /// Agent Harbor's annotations on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_outcome: Option<String>,
+}
+
+/// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
+/// change. Today that is only the priority.
+///
+/// Unknown fields are refused rather than ignored, so a client that believes
+/// it changed something the server does not support is told so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSessionRequest {
+    /// The new priority. Recorded as a `priority_changed` timeline event and
+    /// broadcast over SSE when it differs from the current level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
@@ -4672,6 +4703,34 @@ pub struct SessionResumedEvent {
     pub timestamp: u64,
 }
 
+/// Session event: the session's user-set priority changed
+/// (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).
+///
+/// Persisted on the timeline and broadcast over SSE so every open view
+/// (dashboard, inbox, TUI) re-sorts without polling. Emitted only for an
+/// actual change: setting a session to the level it already has records
+/// nothing.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPriorityChangedEvent {
+    /// The level before the change.
+    pub from: ah_domain_types::SessionPriority,
+    /// The level after the change.
+    pub to: ah_domain_types::SessionPriority,
+    /// Who changed it: the authenticated user id, or the surface (`user`)
+    /// when the request carried no user identity. UTF-8 encoded for SSZ
+    /// compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub by: Vec<u8>,
+    /// Unix timestamp in milliseconds.
+    pub timestamp: u64,
+}
+
 /// Session-lifecycle event: a **roster transition** for a session participant
 /// (Multi-Participant-Sessions M0). Emitted when a participant joins (first
 /// delivery or drive-grant open), is refreshed active, goes idle, or leaves.
@@ -5376,6 +5435,10 @@ pub enum SessionEvent {
     /// Session-lifecycle: the session was re-bound to another account
     /// (`RAR4` resume/migration fallbacks, `RAR5` runtime switching).
     SessionAccountSwitched(SessionAccountSwitchedEvent),
+    /// The session's user-set priority changed. Appended last so the SSZ
+    /// union indices of every earlier variant are unchanged. See
+    /// `specs/Inbox-Prioritization.md`.
+    PriorityChanged(SessionPriorityChangedEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -5487,7 +5550,23 @@ impl SessionEvent {
             SessionEvent::SessionWaitingForRateLimitReset(event) => event.timestamp,
             SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
             SessionEvent::SessionAccountSwitched(event) => event.timestamp,
+            SessionEvent::PriorityChanged(event) => event.timestamp,
         }
+    }
+
+    /// Create a priority-changed event (`specs/Inbox-Prioritization.md`).
+    pub fn priority_changed(
+        from: ah_domain_types::SessionPriority,
+        to: ah_domain_types::SessionPriority,
+        by: &str,
+        timestamp: u64,
+    ) -> Self {
+        Self::PriorityChanged(SessionPriorityChangedEvent {
+            from,
+            to,
+            by: by.as_bytes().to_vec(),
+            timestamp,
+        })
     }
 
     /// Create a link-spans (click-to-open source map) event.

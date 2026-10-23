@@ -360,6 +360,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 
@@ -572,6 +573,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionWaitingForRateLimitReset(_) => "SessionWaitingForRateLimitReset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "SessionRateLimitWaitCompleted",
         SessionEvent::SessionAccountSwitched(_) => "SessionAccountSwitched",
+        SessionEvent::PriorityChanged(_) => "PriorityChanged",
     }
 }
 

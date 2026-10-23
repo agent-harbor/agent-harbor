@@ -452,6 +452,7 @@ impl RestHarness {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
         self.session_store
             .create_session(&request)

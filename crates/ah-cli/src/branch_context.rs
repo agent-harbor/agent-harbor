@@ -1001,26 +1001,12 @@ pub fn inherited_branch_view() -> Option<BranchView> {
 ///
 /// A signal death is re-raised on ourselves rather than turned into an exit
 /// code, so the caller's shell reports "Terminated"/"Killed" for a command run
-/// through `ah branch exec` exactly as it would for the command run directly.
-#[cfg(unix)]
+/// through `ah branch exec` exactly as it would for the command run directly
+/// — a core-dumping signal too, without a core dump of this process's own.
+/// The one rule every Agent Harbor launcher that stands in for its command
+/// ends by: `crate::agent::launch_wait::exit_like`.
 pub fn exit_like(status: std::process::ExitStatus) -> ! {
-    use std::os::unix::process::ExitStatusExt;
-
-    if let Some(signal) = status.signal() {
-        // Restore the default disposition first: re-raising a signal we are
-        // ignoring or handling would not kill us, and we would then report a
-        // success we did not have.
-        unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-            libc::raise(signal);
-        }
-    }
-    std::process::exit(status.code().unwrap_or(1))
-}
-
-#[cfg(not(unix))]
-pub fn exit_like(status: std::process::ExitStatus) -> ! {
-    std::process::exit(status.code().unwrap_or(1))
+    crate::agent::launch_wait::exit_like(status)
 }
 
 /// Run `argv` inside the branch at the recorded provider cwd and never come back.
@@ -1132,8 +1118,10 @@ impl std::error::Error for SpawnFailure {
 }
 
 /// Run the launcher that called this — the running `ah`, with this process's
-/// own arguments — inside the path-preserving view of a branch, and return its
-/// exit status.
+/// own arguments — inside the path-preserving view of a branch, and return how
+/// it ended: its exit status, and the stop signal this process received before
+/// it ended, which the caller settles a session row it registered by
+/// (`crate::agent::launch_wait::RerunOutcome`).
 ///
 /// This is how `ah <agent> --branch` (and an agent launch whose prepared
 /// workspace is a clone) puts the *whole* launch inside the view: the re-run
@@ -1160,13 +1148,13 @@ impl std::error::Error for SpawnFailure {
 /// launch is not started at all and is reported as killed by that signal, and
 /// one that arrives after the agent exited cuts the leftovers' `SIGTERM` grace
 /// short instead of killing this process.
-pub async fn reexec_in_bound_view(
+pub(crate) async fn reexec_in_bound_view(
     branch_id: &str,
     exec_path: &Path,
     source_path: &Path,
     args: Vec<OsString>,
     hold: &TerminationHold,
-) -> Result<std::process::ExitStatus> {
+) -> Result<crate::agent::launch_wait::RerunOutcome> {
     let mut argv: Vec<OsString> = vec![OsString::from("/proc/self/exe")];
     argv.extend(args);
     // The re-run is started to die with this process, but it `exec`s the agent
@@ -1190,7 +1178,10 @@ pub async fn reexec_in_bound_view(
                 signal,
                 "termination requested before the branch view started"
             );
-            return Ok(std::os::unix::process::ExitStatusExt::from_raw(signal));
+            return Ok(crate::agent::launch_wait::RerunOutcome {
+                status: std::os::unix::process::ExitStatusExt::from_raw(signal),
+                stop_signal: Some(signal),
+            });
         }
         let leftovers = leftovers::SessionLeftovers::adopt();
         let status = run_in_bound_view(
@@ -1211,6 +1202,15 @@ pub async fn reexec_in_bound_view(
             },
         )
         .await;
+        // Whether this process was told to stop before the session ended: a
+        // signal received while `sandbox-core` forwarded it to the re-run
+        // (`termination_signal_received_while_forwarding`; the re-run's own
+        // status does not say so — an agent that traps `SIGTERM` exits with a
+        // code of its own), else one the hold recorded before the forwarding
+        // started or after it ended. Read now, before the leftovers' teardown,
+        // during which a signal only makes the teardown hurry.
+        let stop_signal = sandbox_core::process::termination_signal_received_while_forwarding()
+            .or_else(|| hold.requested());
         let remaining = leftovers.stop(hold).await;
         if !remaining.is_empty() {
             // A user-facing report (`specs/Logging-Guidelines.md`, "CLI user
@@ -1223,7 +1223,10 @@ pub async fn reexec_in_bound_view(
                 );
             }
         }
-        status
+        status.map(|status| crate::agent::launch_wait::RerunOutcome {
+            status,
+            stop_signal,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1237,6 +1240,10 @@ pub async fn reexec_in_bound_view(
             &mut |_| {},
         )
         .await
+        .map(|status| crate::agent::launch_wait::RerunOutcome {
+            status,
+            stop_signal: None,
+        })
     }
 }
 

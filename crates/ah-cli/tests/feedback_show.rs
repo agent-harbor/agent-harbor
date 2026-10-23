@@ -78,6 +78,7 @@ impl Drop for TestLog {
 fn task_request(workspace: &Path) -> CreateTaskRequest {
     CreateTaskRequest {
         execution_profile: None,
+        priority: None,
         budget: None,
         org_id: None,
         project_id: None,

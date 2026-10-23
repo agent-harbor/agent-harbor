@@ -158,8 +158,10 @@ resolved contract and the input gives the original parameters.
   and `fromSnapshot`. The caller keeps `prompt`, `org_id`, `project_id`,
   `labels`, `origin`, `webhooks`, `output`, `statistics`, `llmProvider` (it
   carries a secret; profiles carry references), `contextFiles`,
-  `taskContextFiles`, `withDesktop`, `allowDesktopSharing`, `parentSessionId`
-  and the envelope's `supervisor`. `sub_session_launch` is still refused from a
+  `taskContextFiles`, `withDesktop`, `allowDesktopSharing`, `parentSessionId`,
+  `priority` (how the caller ranks the work, not how it runs;
+  [Inbox-Prioritization.md](Inbox-Prioritization.md)) and the envelope's
+  `supervisor`. `sub_session_launch` is still refused from a
   tenant of a multi-tenant deployment (`refused-for-tenant`). An empty
   `agents` list (the request field is required) names no agent and sets no
   profile field; a contract that names no agent rebuilds `agents: []`. The

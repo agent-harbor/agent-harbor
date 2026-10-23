@@ -21,6 +21,7 @@ pub mod extensions;
 pub use extensions as extras;
 pub mod fleetctl;
 pub mod inbound_email;
+pub mod inbox;
 pub mod llm_policy;
 pub mod llm_provider;
 pub mod milestones;

@@ -863,6 +863,23 @@ pub async fn spawn_sub_session(
     Ok((StatusCode::CREATED, Json(info)))
 }
 
+/// The priority of the session that spawns a sub-session, when it exists.
+async fn spawner_session_priority(
+    state: &AppState,
+    spawner_id: &str,
+) -> ServerResult<Option<ah_domain_types::SessionPriority>> {
+    Ok(state
+        .session_store
+        .get_session(spawner_id)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to read spawning session {spawner_id} for its priority: {error:#}"
+            ))
+        })?
+        .map(|spawner| spawner.session.priority))
+}
+
 /// Create a sub-session inside the task's envelope.
 ///
 /// Extracted from [`spawn_sub_session`] because the task-graph scheduler
@@ -877,9 +894,14 @@ pub(crate) async fn create_sub_session(
     task_id: &str,
     request: SpawnSubSessionRequest,
 ) -> ServerResult<TaskSessionInfo> {
-    create_sub_session_admitted(state, tenant_ctx, task_id, request)
-        .await
-        .map(|(info, _)| info)
+    // Boxed, as the task-graph scheduler's call is (`operations.rs`): the
+    // admission future is large, and held inline it grows the spawn handler's
+    // future past a test thread's stack in a debug build.
+    Box::pin(create_sub_session_admitted(
+        state, tenant_ctx, task_id, request,
+    ))
+    .await
+    .map(|(info, _)| info)
 }
 
 /// [`create_sub_session`], also answering the execution contract the session
@@ -1373,6 +1395,21 @@ pub(crate) async fn create_sub_session_admitted(
         .await?
     };
 
+    // A sub-session is a child session, so it starts at the priority of the
+    // session that spawned it (`specs/Inbox-Prioritization.md`, Session
+    // Priority → Lifecycle): the first named parent, else the session it
+    // continues, else the task's first session. Independent afterwards.
+    let spawner_id = request.parent_session_ids.first().or(request.continues_from.as_ref());
+    // Boxed: the store's read is a large future, and held inline it grows the
+    // whole spawn handler's future past a test thread's stack.
+    let spawner_priority = match spawner_id {
+        Some(spawner_id) => Box::pin(spawner_session_priority(&state, spawner_id)).await?,
+        None => None,
+    };
+    let priority = spawner_priority
+        .or_else(|| template.map(|session| session.priority))
+        .unwrap_or_default();
+
     let session = Session {
         id: session_id.clone(),
         org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
@@ -1432,6 +1469,7 @@ pub(crate) async fn create_sub_session_admitted(
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
+        priority,
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -3122,6 +3160,8 @@ async fn record_ask_session(
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
+        // An ask is work done for the task: it sorts with the task's sessions.
+        priority: template.map(|session| session.priority).unwrap_or_default(),
     };
 
     let launch_params = TaskLaunchParamsRecord {

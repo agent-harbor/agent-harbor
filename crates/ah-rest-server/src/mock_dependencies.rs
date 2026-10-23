@@ -852,6 +852,7 @@ impl SessionStore for ScenarioSessionStore {
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
+                    priority: request.priority.unwrap_or_default(),
                 };
 
                 let internal_session = InternalSession {
