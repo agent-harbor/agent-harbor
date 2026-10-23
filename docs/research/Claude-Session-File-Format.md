@@ -441,6 +441,14 @@ executor had already started is aborted in flight). The assistant record of
 the call is removed, and the result of its tool is written afterwards, so
 no file can hold the call.
 
+eli-pc's store (FSA2w, 2026-10-23) holds five more of the same shape, in
+sub-agent transcripts of 2.1.220 (two, in one file) and 2.1.263 (three, in
+three files): each result is in the middle of its file, its `parentUuid`
+equals its `sourceToolAssistantUUID`, and that record is in no file under
+the store's `projects` directory (structure only, computed in place). This
+is consistent with the same removal of an abandoned attempt in 2.1.263, and
+the audit counts all five as `result-call-outside-file`, not as orphans.
+
 So a result whose call is in no record of the read, and whose
 `sourceToolAssistantUUID` names a record the file does not hold, says that
 its call is outside this file: `call_location` `outside-this-file` and
