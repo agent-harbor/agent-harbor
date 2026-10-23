@@ -1445,6 +1445,15 @@
       through =scripts/with-ephemeral-postgres.sh=, 20 passed. The
       falsifying mutations named above (the lease check, which turns both
       lease tests red, and the sink's refusal branch) were verified red.
+      Rerun after merging origin/agents 0420c5d7d0 (same commands): =llm-api-proxy=
+      904 run, 903 passed, 1 skipped, the same known flake failing once;
+      =ah-core= 734, =ah-server= 84, =ah-rest-server= 1351 and the PostgreSQL
+      leg 20 passed; =ah-cli= 393 run, 391 passed: =credentials_status='s
+      =e2e_credentials_status_output_contains_no_secret_bytes= and
+      =e2e_credentials_status_watch_emits_ndjson_on_updates= timed out
+      waiting for an SSE line at a host load average near 70, and the whole
+      =credentials_status= binary then passed 7 of 7 (the first one also
+      twice alone). The same tests passed in the run above.
 
 *** Outstanding Tasks
     - [ ] The NEEDS-LIVE step below.
