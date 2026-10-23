@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m blocked 2026-10-23 (m4 audit clean at de9d1f84a; the m1/m3 re-audits and the first m1-mini audit wait for the operator to restore SSH from m4, see FSA2m "Open item"); FSA2w (eli-pc) continues elsewhere; FSA3 continues on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
+:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m blocked 2026-10-23 (m4 audit clean at de9d1f84a; the m1/m3 re-audits and the first m1-mini audit wait for the operator to restore SSH from m4, see FSA2m "Open item"); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 continues on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
 :last_updated: 2026-10-23
 :current_milestone: FSA3
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
@@ -1166,6 +1166,12 @@ signature says =call=absent= (no record that produced a call holds its ID:
 another file) or =call=unread-block= (one does: the reader skipped the
 block), and =parentUuid-chain=broken= where it applies. The remote reruns
 settle which cause the fleet's ~120 records have.
+(Note 2026-10-23: "another file" was this round's reading. The =call=absent=
+results found later, on m4 (FSA2m) and eli-pc (FSA2w), are in sub-agent
+transcripts whose call record is in no file of the store; since
+=de9d1f84a= a Claude Code result whose =sourceToolAssistantUUID= names a
+record its file does not hold is counted as =result-call-outside-file=
+(=call=outside-file=), not as an orphan.)
 
 *Fixtures and tests.* Synthetic, in
 =crates/ah-cli/tests/fixtures/claude-code/=:
@@ -2047,6 +2053,11 @@ No =call=absent= and no =call=unread-block= result remains on the fleet:
 every Claude Code orphan of pass 1 was =call=already-paired=, 113 records
 (2.1.220 and 2.1.280: high-mem-server 95, gpu-server-002 14, gpu-server-001
 2, arch 2).
+(Note 2026-10-23: true of the eight Linux hosts only. m4 had 6 =call=absent=
+results (2.1.170, 2.1.220) and eli-pc 5 (2.1.220, 2.1.263), each in a
+sub-agent transcript and naming a call record that is in no file of the
+store; since =de9d1f84a= they are =result-call-outside-file=, and the m4
+and eli-pc audits count no orphan. See FSA2m's residual class.)
 On gpu-server-002 (structure only), 17 of its 18 repeated results repeat an
 earlier record whole (same =uuid= and =parentUuid=), appended again
 thousands of lines later, in 4 of them with the call record repeated too;
@@ -2893,26 +2904,331 @@ m1, m3 and m1-mini reports show zero failures and no =unknown=,
 
 ** FSA2w: Converter fixes from the Windows stores
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA1
 :complexity: medium
 :requires: os.windows
 :END:
 
 *** Deliverables
-- [ ] Audit on eli-pc (=D:\ah\fsa-win=), covering:
+- [x] Audit on eli-pc (=C:\ah\fsa-win=; the plan said =D:\ah\fsa-win=, but
+  D: has only 8 GB free), covering:
   - Windows path forms in cwd fields;
   - =C:\Users\…= store roots;
   - CRLF line endings;
   - project-directory slugs (=M--m-…=).
-- [ ] Fixtures and fixes for each new failure class, as in FSA2. Zero
+
+  Done: a first audit (2026-10-21) and a closing audit (2026-10-23) of
+  every agent's stores on eli-pc (Implementation Details). Path forms are
+  classes W2, W3a, W3b, W6 and C1 (=ah_core::path_forms=); store roots are
+  W1 (OpenCode under =XDG_DATA_HOME= set to =%LOCALAPPDATA%=); the other agents'
+  stores, under the =C:\Users\…= home, were found and read without a fix.
+  No store file uses
+  CRLF (0 of the 3,490 JSONL files of the Claude Code, Codex, Copilot and
+  AntiGravity CLI stores on 2026-10-23, none BOM-prefixed either);
+  BOM-prefixed files are W5. The 30 Claude Code project directories are all
+  drive slugs (=C--…=, =D--…=, =M--m-…=) and read without failure: the
+  cwd comes from the records, not from the slug.
+- [x] Fixtures and fixes for each new failure class, as in FSA2. Zero
   failures on eli-pc.
+
+  Met. Every class below has a synthetic fixture and a test that failed
+  before its fix (for the =call=absent= results, FSA2m's). The closing audit at =0ac805a7c= has zero failures of
+  every kind and no =unknown=, =no-event= or orphan record.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-agents
   file: Justfile
   description: New Windows-signature fixtures pass on eli-pc
-  status: pending
+  status: passing 2026-10-23; 1641 of 1641 passed (3 skipped by the profile) at 0ac805a7c, run as the recipe's native equivalent (eli-pc's repro is 0.1.3, older than the 0.1.4 repro.nim needs, so just cannot start)
+- test_name: just test-rust-package-focused ah-cli --test session_file_audit
+  file: Justfile
+  description: The audit's Windows coverage on eli-pc: the OpenCode store where XDG_DATA_HOME puts it, BOM-prefixed session files, crashed workers and a crashed parent leave no crash dump, an AntiGravity cwd from the prompt history
+  status: passing 2026-10-23; 20 of 20 passed at 0ac805a7c, run as the recipe's native equivalent (as above)
+
+*** Implementation Details
+
+**** How the audits ran on Windows
+
+- *Build.* eli-pc's =repro= is 0.1.3 and =repro.nim= needs 0.1.4, so =just=
+  cannot start. Everything was built and tested natively instead, with the
+  recipes' commands: the host's =cargo= (rustup, MSVC toolchain) inside
+  Visual Studio 2022 Build Tools' =vcvars64.bat=; a native Windows Perl in
+  =PERL= for the vendored OpenSSL build (=c34e6994c=); =LIBCLANG_PATH=
+  for =winfsp-sys='s =bindgen= in the full =test-rust-package= recipe;
+  =scripts/run-test-suite.sh= and =rust-test-binary-env.sh= as the recipe
+  runs them, without the ephemeral Postgres (no =*_pg= suite is in the
+  packages run here).
+- *Audit.* =cargo build --release -p ah-cli --bin ah=, then =start /low /b
+  /wait ah session-file audit --json --jobs 2= (idle priority class) in the
+  host's normal environment, which sets =XDG_DATA_HOME= to
+  =%LOCALAPPDATA%=. A second run with =--agents opencode= and
+  =XDG_DATA_HOME= set to the direnv-specific data home reaches the third
+  OpenCode store (W1). Reports are kept outside the repository under
+  =%LOCALAPPDATA%\fsa-corpus\audit\=: =eli-pc-2026-10-21.json= (first),
+  =eli-pc-fsa2w-final.json= (first closing pass, before =f46686d79=),
+  =eli-pc-fsa2w-closing.json= and =eli-pc-fsa2w-closing-direnv.json=
+  (closing). Every key and value of the closing reports was checked for
+  =/=, =\=, =~= and quotes: none.
+- *Read-only.* Each closing run was bracketed by a listing (size and
+  modification time) of every store root and of =C:\Dumps= (WER
+  =LocalDumps= is set on this host). =C:\Dumps= was identical, and the
+  stores held the same 52,025 files: one live Claude Code transcript grew,
+  and eight others kept their size with their modification time one hour
+  (to within 2 ms) later, the hourly touch of the running Claude Code sessions
+  (the earlier closing pass's snapshots show the same pattern).
+- *Crash behaviour.* Git Bash hands its children =SEM_NOGPFAULTERRORBOX=, so
+  a crash started from it never reaches WER. Tests of WER behaviour start
+  =ah= with =CREATE_DEFAULT_ERROR_MODE= (W4).
+
+**** eli-pc (first audit, 2026-10-21)
+
+A release build of =agents= as of the claim (ah 0.6.15), 28 min.
+
+Totals: 2043 sessions (0 empty) in 2043 files, 16695 MiB, 10680269 records; failures 16942; records the AHR does not account for: unknown 618821, no-event 8798947, orphan tool results 4; index text 5152524 tokens, 61896 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.211 | 1 | 0 | 0 | 9 | 0 | 0 | 7 | 0 | 0 |
+| claude-code | 2.1.220 | 509 | 0 | 754.9 | 305575 | 1 | 0 | 65832 | 112 | 3 |
+| claude-code | 2.1.263 | 358 | 0 | 636.2 | 279611 | 0 | 0 | 109283 | 906 | 0 |
+| claude-code | 2.1.272 | 1 | 0 | 0.1 | 16 | 0 | 0 | 14 | 0 | 0 |
+| claude-code | 2.1.280 | 649 | 0 | 2175.5 | 538302 | 3 | 0 | 156795 | 0 | 0 |
+| codex | 0.130.0 | 50 | 0 | 2645.1 | 1108560 | 0 | 0 | 82993 | 861709 | 0 |
+| codex | 0.131.0 | 6 | 0 | 19.3 | 7782 | 0 | 0 | 315 | 3132 | 0 |
+| codex | 0.143.0 | 2 | 0 | 29.3 | 23270 | 0 | 0 | 30 | 22772 | 0 |
+| codex | 0.144.1 | 184 | 0 | 3352.8 | 2764472 | 0 | 12521 | 106910 | 2465273 | 0 |
+| codex | 0.153.4 | 259 | 0 | 6989.6 | 5579442 | 0 | 4417 | 96632 | 5440829 | 0 |
+| codex | 0.162.1 | 2 | 0 | 0.1 | 22 | 0 | 0 | 2 | 16 | 0 |
+| anti-gravity | unrecorded | 22 | 0 | 92.4 | 73208 | 0 | 0 | 8 | 4198 | 1 |
+
+Excluded: claude-code temporary-cwd 12, codex temporary-cwd 60, goose temporary-cwd 220, opencode temporary-cwd 3, copilot temporary-cwd 24. Not read: claude-code active 7.
+
+OpenCode's store under =XDG_DATA_HOME= set to =%LOCALAPPDATA%= was not discovered
+(1129 sessions: 242 audited when reached by hand, 887 temporary-cwd); W1
+below. Every failure of this run is an FSA1 class: the 16,938 rejected
+records are class 1 (Codex =inter_agent_communication_metadata=), the
+four refusals class 2/3 (=read:no-events=), the Claude Code orphans class
+8 and the AntiGravity one M9.
+
+**** eli-pc (closing audit, 2026-10-23)
+
+=ah= built from =0ac805a7c= (ah 0.6.16), 7 min; exit 0, empty stderr.
+
+Totals: 2329 sessions (3 empty) in 2089 files, 16841 MiB, 10719684 records; failures 0; records the AHR does not account for: unknown 0, no-event 0, orphan tool results 0; index text 5417944 tokens, 95749 URLs.
+
+| agent | version | sessions | empty | MiB | records | parse-fail | rec-fail | unknown | no-event | orphan |
+|---+---+---+---+---+---+---+---+---+---+---|
+| claude-code | 2.1.211 | 1 | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
+| claude-code | 2.1.220 | 509 | 0 | 756 | 306449 | 0 | 0 | 0 | 0 | 0 |
+| claude-code | 2.1.263 | 358 | 0 | 636.7 | 279915 | 0 | 0 | 0 | 0 | 0 |
+| claude-code | 2.1.272 | 1 | 0 | 0.1 | 16 | 0 | 0 | 0 | 0 | 0 |
+| claude-code | 2.1.280 | 693 | 2 | 2306.1 | 575763 | 0 | 0 | 0 | 0 | 0 |
+| codex | 0.130.0 | 50 | 0 | 2645.1 | 1108560 | 0 | 0 | 0 | 0 | 0 |
+| codex | 0.131.0 | 6 | 0 | 19.3 | 7782 | 0 | 0 | 0 | 0 | 0 |
+| codex | 0.143.0 | 2 | 0 | 29.3 | 23270 | 0 | 0 | 0 | 0 | 0 |
+| codex | 0.144.1 | 184 | 0 | 3352.8 | 2764472 | 0 | 0 | 0 | 0 | 0 |
+| codex | 0.153.4 | 259 | 0 | 6989.6 | 5579442 | 0 | 0 | 0 | 0 | 0 |
+| codex | 0.162.1 | 2 | 0 | 0.1 | 22 | 0 | 0 | 0 | 0 | 0 |
+| opencode | 1.15.4 | 187 | 0 | 6.7 | 608 | 0 | 0 | 0 | 0 | 0 |
+| opencode | 1.18.31 | 55 | 1 | 6.7 | 168 | 0 | 0 | 0 | 0 | 0 |
+| anti-gravity | unrecorded | 22 | 0 | 92.4 | 73208 | 0 | 0 | 0 | 0 | 0 |
+
+Excluded: claude-code temporary-cwd 12, codex temporary-cwd 60, goose temporary-cwd 220, opencode temporary-cwd 890, copilot temporary-cwd 24; none had a failure. Not read: claude-code active 2, grok not-a-session:search-index 1, gemini not-a-session:project-root-marker 5.
+
+- Panics, conversion failures, timeouts, AHR count mismatches, provenance
+  and index-text failures, lossy inputs and unaccounted sessions: 0.
+- Every record is accounted for: 1,870,486 converted, 8,849,193 ignored
+  under a documented reason, and 5 =result-call-outside-file= (Claude Code
+  2.1.220 2, 2.1.263 3; FSA2m's residual class, =de9d1f84a=).
+- Provenance: no session without timestamps; 3 AntiGravity sessions
+  without a cwd (neither their database nor =agy='s prompt history names
+  one; not a failure).
+- The direnv OpenCode store (=--agents opencode=, its =XDG_DATA_HOME=):
+  271 sessions (30 empty), 776 records, all converted, 0 failures, 3830
+  temporary-cwd. It also reads the =%LOCALAPPDATA%= store (W1's Windows
+  candidate), so the store of its own adds 29 sessions, all without
+  messages, and 2940 temporary-cwd.
+
+**** Before and after
+
+The stores grow between runs. FSA2's and FSA2m's fixes (FSA1 classes 1–11,
+M9, the residual class) account for the Codex and Claude Code reductions;
+the classes below are FSA2w's own. =rec-fail= are rejected or malformed
+records; the first audit's build had no =ignored= kind, and did not find
+OpenCode's store.
+
+| run | sessions | empty | records | parse-fail | rec-fail | panics | conv-fail | timeouts | unknown | no-event | orphan | without timestamps | without cwd |
+|-+-+-+-+-+-+-+-+-+-+-+-+-+-|
+| first (2026-10-21) | 2043 | 0 | 10680269 | 4 | 16938 | 0 | 0 | 0 | 618821 | 8798947 | 4 | 22 | 5 |
+| first closing pass (2026-10-23, before =f46686d79=) | 2322 | 2 | 10645297 | 1 | 0 | 0 | 0 | 0 | 64 | 0 | 5 | 0 | 5 |
+| closing (=0ac805a7c=) | 2329 | 3 | 10719684 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
+
+**** Failure classes found on eli-pc, and their fixes
+
+Each was reduced to its structural signature, recreated as a synthetic
+fixture, failed first, then fixed; the commit messages record each revert
+proof. Classes found on Windows but not in the audit's numbers (W4, C1, T1)
+came from the audit's own behaviour or from running the suites on eli-pc.
+
+- *W1: OpenCode's store not discovered.* Signature: =opencode.db= under
+  =XDG_DATA_HOME= set to =%LOCALAPPDATA%= (1129 sessions) unseen; discovery and
+  =infer_agent_type_from_path= assumed =~/.local/share/opencode=. Root
+  cause: OpenCode keeps its data in =$XDG_DATA_HOME/opencode= on every OS.
+  Fix (=575a573da=): =ah_core::agent_paths::opencode_data_dir= (writers) and
+  =opencode_data_dir_candidates= (readers: a rooted =XDG_DATA_HOME=,
+  =~/.local/share=, and on Windows =%LOCALAPPDATA%=); discovery reads each
+  distinct directory once; any data directory named =opencode= is
+  recognised. =aaa64022e= first made the audit's integration fixtures
+  platform-correct (two of its tests failed on Windows before any FSA2w
+  change). Tests: =opencode_stores_are_read_where_opencode_keeps_them=,
+  =opencode_store_dirs_follow_where_opencode_keeps_its_data=,
+  =a_store_directory_reached_twice_is_read_once=, four =agent_paths= tests.
+- *Path forms* (=eeedbb402=, =ah_core::path_forms=): pure string work that
+  reads every OS's path forms on any host (=strip_windows_verbatim_prefix=,
+  =is_absolute_in_any_form=, =same_cwd= with case-insensitive drive letters
+  only, =file_uri_to_path_any_form=). =std::path::Path= parses the host's
+  form only. The fixes below build on it.
+  - *W3a* (=2e9820d61=): the pollution filter missed =\\?\C:\Windows\Temp=
+    cwds (the "drive" became =//?/c=). =normalize= strips the verbatim
+    prefix first. Test:
+    =temporary_roots_are_matched_by_component_not_by_prefix_text=.
+  - *W3b* (=a22ea28f9=): AgentHarborFS Windows test-drive branch cwds
+    (=T:\branches\<16 hex>[@<letter>]\…=, or the drive =AH_WIN_TEST_DRIVE=
+    names) are =TestDatasetCwd=; only that branch shape counts. Tests:
+    =windows_test_drive_branch_cwds_are_pollution=,
+    =a_configured_windows_test_drive_is_a_test_drive_too=.
+  - *W2* (=ba320c0d7=): OpenCode's =X:/…= cwds did not match the recorder's
+    =X:\…= when =canonicalize= fails (WinFsp volumes); identity counted the
+    two spellings as two workspaces. Lexical =same_cwd= fallback that also
+    requires the directory to exist. Tests:
+    =opencode_forward_slash_cwd_matches_the_native_windows_recorder_cwd=,
+    =one_directory_recorded_in_two_spellings_is_one_workspace=.
+  - *W6* (=a32943ad1=): a recorded cwd's absoluteness was judged by the host
+    (a Windows cwd is relative on Linux, =/home/…= on Windows), and
+    AntiGravity's =file:///x:/…= URIs went through =Url::to_file_path=
+    (host-parsed; a debug-build panic on =file:///D:=). Both now read the
+    form they were written in. Tests:
+    =recorded_cwds_are_absolute_by_the_form_they_were_written_in=,
+    =a_posix_cwd_read_on_windows_is_missing_even_if_the_current_drive_has_it=,
+    =workspace_uris_keep_the_path_form_they_were_written_in=,
+    =file_uris_are_percent_decoded_to_paths=.
+  - *C1* (=fd080fe75=): Cursor's and Copilot Chat's workspace URIs went
+    through =to_file_path= too: three =cursor_session= tests and
+    =cursor_stores_are_discovered_once_and_every_record_is_accounted= failed
+    on Windows. They read through the shared host-independent decoder; the
+    Copilot Chat cwd assertions are no longer =#[cfg(unix)]=. Tests: those
+    four, e.g. =conversation_ids_and_workspace_rules=.
+- *W5: a UTF-8 BOM at the start of a JSONL file* (=2e9666fd2=). Refused
+  =read:first-line-not-json-object=, first record malformed (Windows
+  PowerShell 5.1's =Out-File= / =Set-Content -Encoding UTF8= writes one).
+  =session_watchers::jsonl_record_text= drops one BOM at byte offset 0
+  only, keeping offsets; every record splitter uses it, and Goose's
+  legacy-import check strips it. Test:
+  =files_with_a_leading_utf8_bom_convert_and_audit_without_failures= and
+  parser, scan and sniff unit tests.
+- *P1: sessions without timestamps* (=2f04b74cc=). 241 of 242 OpenCode
+  sessions: provenance read only RFC 3339 strings. Each format's time
+  fields now have their declared encoding (epoch seconds or milliseconds),
+  SQLite store rows carry their times to the worker, and Grok's
+  =summary.json= is read (a regular file of at most 1 MiB). Tests:
+  =every_formats_recorded_times_are_read=, =store_row_times_are_timestamps=,
+  =grok_sessions_take_their_times_from_the_summary_beside_them=,
+  =store_sessions_take_their_times_from_the_job=.
+- *W4: crashed audit processes left full memory dumps* (privacy). With
+  =LocalDumps= set, a crashed worker left a full dump of the sessions it
+  had read and an =AppCrash= report; the report said only
+  =worker-exited:code--1073741819=. =1c6190307=: =JobObjectConfig=
+  gains =die_on_unhandled_exception=. =e82d4d150=: on Windows a worker sets
+  =SetErrorMode(… SEM_NOGPFAULTERRORBOX …)= and an unhandled-exception
+  filter that terminates before WER, ends an aborting panic without
+  failing fast, and runs in its own job object
+  (=DIE_ON_UNHANDLED_EXCEPTION | KILL_ON_JOB_CLOSE=); the report names how
+  a worker died. =389c8282b=: the parent takes the same guards before
+  discovery opens any store. Tests:
+  =worker_crashes_are_classified_and_leave_no_crash_dump=,
+  =parent_crash_while_planning_leaves_no_crash_dump=,
+  =worker_guards_keep_windows_error_reporting_away=,
+  =windows_exit_codes_name_how_the_worker_died=,
+  =audit_parent_keeps_crash_dumps_away_and_still_reports_errors=,
+  =die_on_unhandled_exception_is_set_only_when_requested=. The unguarded
+  proof run left 4 dumps and 4 reports; it is not rerun, as unguarded runs
+  make WER rotate the host's other dumps out of =C:\Dumps=.
+- *Claude Code 2.1.280 records* (=f46686d79=; first closing pass). One
+  =read:no-events= refusal (a metadata-only transcript with an
+  =agent-setting=) and 64 =unknown=: =agent-setting= 54, =continued-in=
+  4, =system/model_refusal_no_fallback= 5, =attachment/thinking_stripped=
+  1 (2.1.220–2.1.280). =agent-setting= and =continued-in= are
+  =session-metadata= (=continued-in= is the forward link, named in FSA3's
+  deliverable), =model_refusal_no_fallback= a =ui-notice=,
+  =thinking_stripped= =runtime-state=. Tests:
+  =class10_every_record_not_converted_names_its_reason= (fixture lines),
+  =fsa2w_metadata_only_transcript_with_an_agent_setting_is_recognized=,
+  =fsa2w_a_metadata_only_transcript_with_an_agent_setting_is_an_empty_session=.
+- *AntiGravity sessions without a cwd* (=5bec55c42=; first closing pass).
+  5 of 22, of which 2 have one consistent workspace in =agy='s
+  =history.jsonl= while the database names none. =agy_session::history=
+  takes it from the entries of that conversation only when they all agree,
+  bounded at 64 MiB. Tests: =agy_workspace_falls_back_to_the_prompt_history=,
+  =agy_prompt_history_that_disagrees_gives_no_workspace=,
+  =antigravity_workspace_recorded_only_in_the_prompt_history_is_a_cwd=,
+  =data_root_of_conversation_path_reads_the_layout=. Effect: 5 → 3.
+- *Claude Code =call=absent= orphans* (=0ac805a7c=, docs; first closing
+  pass). 5 results in sub-agent transcripts of 2.1.220 and 2.1.263 whose
+  =sourceToolAssistantUUID= names a record in no file of the store:
+  FSA2m's residual class, already fixed upstream by =de9d1f84a=
+  (=result-call-outside-file=); FSA2w's own test asserting an orphan was
+  dropped in the rebase. The Claude research doc records the eli-pc case.
+- *T1* (=e16544b8f=, test only): an intent-profile test fed a POSIX-rooted
+  path, which is relative to the current drive on Windows; it now uses
+  =ah_test_paths::platform_absolute=
+  (=intent_profiles_resolve_paths_and_refuse_nested_names=).
+
+**** The Windows test baseline
+
+Verifying on eli-pc needed the suites to build and pass on native Windows
+first. These landed on =agents= with FSA2w:
+- =ah-agents=: =2b2d04f70= (an exit watch follows only the process it
+  started on), =13cd320c3= (AntiGravity presence lock probed
+  exclusively), =cc7883e00= (POSIX-absolute test paths get a drive),
+  =0040702df= (NTFS tunnelling in the inode-reuse test), =635433fce= (the
+  inherited model choice from the resolved launcher home).
+- =ah-cli=, =llm-api-proxy=, =sandbox-fs=: =a55132f6d= (Windows test
+  targets build), =cdd9c28e9= (a drive or UNC prefix is part of an
+  absolute path), =87fb6d6e1= (canonical paths without =\\?\=),
+  =ca51f514c= (a hard-linked cache file counted once), =66ff2a17a= (mock
+  data to =python3= as base64, past PowerShell 5.1's quoting),
+  =bfd94631c= (whole-CLI Clap tests on the stack =ah= parses on),
+  =a21c23dd7= (platform-correct inputs).
+- Tests wrote the real user config on Windows: =7f3d69db4= (config-core
+  tests out of the real =%APPDATA%=), =5aa97d50f= (an =AH_HOME= per
+  =ah-tui= test process), =732fd5dd4= (=default-agents= saved as the array
+  the schema defines).
+- B1, the =ah-background-proc= cfg for Windows clippy, landed upstream as
+  =d338c2064= from another session.
+
+**** Observations for other milestones
+
+- Codex's =state_5.sqlite= records thread cwds as UNC =\\server\share\…=
+  where the rollouts record drive letters. The converters read the
+  rollouts; FSA3 and FSA6 must not take provenance from that index.
+- OpenCode records Windows cwds as =X:/…=; =path_forms::same_cwd= matches
+  them to native spellings (W2).
+
+*** Key Source Files
+- crates/ah-core/src/path_forms.rs - every OS's path forms read on any host; file URIs (W2, W3a, W6, C1)
+- crates/ah-core/src/agent_paths.rs - where OpenCode keeps its data (W1)
+- crates/ah-cli/src/session_file_audit/discovery.rs - OpenCode store candidates, store row times (W1, P1)
+- crates/ah-cli/src/session_file_audit/phases.rs - recorded times per format (P1)
+- crates/ah-cli/src/session_file_audit/crash_dumps.rs - crash-dump guards for workers and parent (W4)
+- crates/ah-sandbox-windows/src/job_object.rs - =die_on_unhandled_exception= (W4)
+- crates/ah-agents/src/session_pollution.rs - verbatim prefix, Windows test-drive branches (W3a, W3b)
+- crates/ah-agents/src/session_identity.rs - cwd absoluteness by form, two spellings one workspace, the prompt-history cwd (W2, W6, AntiGravity)
+- crates/ah-agents/src/session_watchers/recorder_ingest.rs - native cwd matching (W2)
+- crates/ah-agents/src/session_watchers/mod.rs - =jsonl_record_text= (W5)
+- crates/ah-agents/src/agy_session/history.rs - =agy='s prompt history (AntiGravity cwd)
+- crates/ah-agents/src/session_watchers/claude_code.rs - the 2.1.280 record reasons
+- crates/ah-cli/tests/session_file_audit.rs - the audit's Windows integration tests
 
 ** FSA3: Faithful import to AHR
 :PROPERTIES:
@@ -2942,6 +3258,10 @@ m1, m3 and m1-mini reports show zero failures and no =unknown=,
   A forked Claude Code transcript names its parent in a =fork-context-ref=
   record (=parentSessionId=), which the converter ignores as
   =session-metadata=; the parent link reads it from the raw record.
+  Claude Code 2.1.280's =continued-in= record (=continuedInSessionId=,
+  FSA2w) is the forward link of the same kind: the session that continued
+  this one. It is ignored and carried raw the same way, so the import can
+  link the two sessions from it.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_import_fidelity

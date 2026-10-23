@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M1 (offline provider-dialect capture against a local server) and M3 (adapter, echo provider) in parallel; the only early operator step is the M9 live capture, which blocks nothing before M9
-  :last_updated: 2026-10-22
-  :current_milestone: M1
-  :executive_summary: M0 done: spec from the 1.4.8 binary (no account used); native TUI + MSP host, no ACP; M1-M15 planned, offline-first
+  :next_steps: M2 (scenario mock speaks the captured dialect) and M3 (adapter, echo provider) in parallel; the only early operator step is the M9 live capture, which blocks nothing before M9
+  :last_updated: 2026-10-23
+  :current_milestone: M2
+  :executive_summary: M0 done; M1 done offline (catalog + /v1/responses dialect + request_user_input fixture), reviewed; M2-M15 planned
   :END:
 
 * Introduction
@@ -173,7 +173,7 @@
 
 ** M1: Offline Capture of Muse's Provider Requests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
@@ -194,23 +194,44 @@
 
    *Fallback (NEEDS-LIVE, only if no accepted catalog can be derived
    offline):* the operator runs the M9 live-capture block early and this
-   milestone consumes its catalog body.
+   milestone consumes its catalog body. *Not needed:* the catalog was derived
+   offline.
+
+   *Implementation note (2026-10-22; reviewed 2026-10-23).* Harness:
+   =scripts/muse_capture_server.py= (=serve= / =extract= / =capture=). The
+   catalog is an OpenAI-style list whose rows are visible only with
+   =metadata["muse-code"]= and default-eligible only with a =release_date=
+   (found from the binary's parse errors, its normalized catalog cache under
+   =$XDG_DATA_HOME/muse/model-catalog/= and the =TbhMetadata= field strings).
+   Inference is =POST /v1/responses= (streamed); a standard Responses SSE stream
+   completes both =exec= and =serve= turns. All tools sit in one =namespace=
+   tool =muse=; =request_user_input= is declared under
+   =exec --user-input-auto-resolve= and under =serve= with
+   =userInputDialogs: true=, =request_user_input_async= in neither. Details:
+   the spec's "Provider wire shape". Side changes: =agent-requests/muse/1.4.8=
+   allowlisted in =scripts/check-agent-archive-coverage.py= until M12 adds the
+   rolling window; =TMPDIR= is set inside the synthetic HOME because the request
+   names the shell-sandbox temp root. For M2: =serve= has no
+   =--disable-reminders=, so reminder children send their own
+   =/v1/responses= calls (=x-tbh-agent-role: reminder:*=) that the mock must
+   answer; function-call items inside the =muse= namespace are still to be
+   settled there.
 
 *** Deliverables
-    - [ ] A capture harness (=scripts/muse_capture_server.py= or a test-server mode of =llm-api-proxy=) that logs method, path, redacted headers and body
-    - [ ] =agent-requests/muse/1.4.8/tools.json= and =request.json= from the real binary's request: invented prompt text, no workspace paths or host names
-    - [ ] =agent-requests/muse/1.4.8/models.json=: a minimal catalog the binary accepts, with the field set the binary requires
-    - [ ] Spec updated: catalog schema, inference path, request shape, accepted response dialect (marked "accepted by the binary", not "Meta's real stream"); Q1a and Q2 closed
-    - [ ] A redaction test asserting no =authorization=, cookie, account id, e-mail or absolute home path survives in =agent-requests/muse/=
+    - [X] A capture harness (=scripts/muse_capture_server.py= or a test-server mode of =llm-api-proxy=) that logs method, path, redacted headers and body
+    - [X] =agent-requests/muse/1.4.8/tools.json= and =request.json= from the real binary's request: invented prompt text, no workspace paths or host names
+    - [X] =agent-requests/muse/1.4.8/models.json=: a minimal catalog the binary accepts, with the field set the binary requires
+    - [X] Spec updated: catalog schema, inference path, request shape, accepted response dialect (marked "accepted by the binary", not "Meta's real stream"); Q1a and Q2 closed
+    - [X] A redaction test asserting no =authorization=, cookie, account id, e-mail or absolute home path survives in =agent-requests/muse/=
 
 *** Verification
     - test_name: test_muse_agent_request_fixtures_are_redacted
       description: Every file under agent-requests/muse/ parses as JSON and contains no bearer token, cookie, e-mail address, account identifier or absolute home path
-      status: pending
+      status: passing 2026-10-23 (just test-rust-package-focused llm-api-proxy test_muse, and in the whole-crate just test-rust-package llm-api-proxy: 875 passed, 1 skipped (Linux-only TPWI test); review mutations each fail it: a planted Bearer token, /Users/<name> path, e-mail, /var/folders/ path, account_id key, and a tools.json that drifts from request.json)
       file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
     - test_name: test_muse_capture_harness_records_first_inference_request
       description: The real muse exec, pointed at the capture harness with the minimal catalog, gets past catalog resolution and sends exactly one inference request whose tools array includes request_user_input
-      status: pending
+      status: passing 2026-10-23 (real muse 1.4.8 on PATH; skips through ci_skip_tracker with a recorded reason when muse is absent; review mutations each fail it: a dropped tools.json tool, an unredacted authorization header, a different reply text, and an AH_MUSE_BINARY that does not exist)
       file: crates/llm-api-proxy/tests/scenario_tests.rs
       allowed_mocks: LLM endpoint only (local capture server); the real muse binary runs
 

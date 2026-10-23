@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The spec (specs/Breakage-Ingestion-API.md) and this plan are drafted and reviewed, and await the developer's confirmation of the goals BI-AREQ1..BI-AREQ10 and decisions on the Open Questions (ingest origin, operator token issuance, Sybil resistance, PRD role mapping, DO_NOT_TRACK, GUI opt-in, registry-closed field paths, occurrence precision). Nothing is implemented. Start with BI1, which needs no network and no platform change.
+  :next_steps: BI1 is implemented (crates/ah-breakage-report, on agents); BI1b (field path builder, event builder, fingerprint, hourly aggregation) is implemented in the same crate on top of agents @ 8c5fd14e2, reviewed. The goals BI-AREQ1..BI-AREQ10 and the Open Questions (ingest origin, operator token issuance, Sybil resistance, PRD role mapping, DO_NOT_TRACK, GUI opt-in, registry-closed field paths, occurrence precision) still await the developer. Next are BI2 (ingest service, platform) and BI5 (client runtime), which can proceed in parallel.
   :last_updated: 2026-10-23
-  :current_milestone: BI1
-  :executive_summary: Planned: opt-in, payload-free breakage reports (contract in agent-harbor, ingest + triage in platform); no code yet.
+  :current_milestone: BI2
+  :executive_summary: Opt-in, payload-free breakage reports (contract in agent-harbor, ingest + triage in platform). BI1 done: the contract crate's closed types, registry, validator and detectors DS1-DS8. BI1b done: FieldPath with client-side collapsing, the validating event builder, the shape fingerprint and group key (golden vectors), the bounded hourly aggregator. BI2-BI7 planned.
   :END:
 
 * Introduction
@@ -72,14 +72,14 @@
 
 ** BI1: Report contract crate: closed types, registry, validator and detectors
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Goal
     A new pure crate, =crates/ah-breakage-report=, holds the closed v1
-    types, the registry, =validate_report= and the detectors DS1-DS7: the
+    types, the registry, =validate_report= and the detectors DS1-DS8: the
     enforcement both sides share. Accepted when:
 
     - every forbidden fixture class is refused with its reason code, and
@@ -90,42 +90,68 @@
       nor =ah-credentials=.
 
 *** Deliverables
-    - [ ] Crate =crates/ah-breakage-report= (workspace member and workspace dependency) with features =default= (pure), =utoipa=, =test-registry= and an empty =client= feature that BI5 fills. Dependencies as in spec § Placement; =ah-domain-types= for =secret_patterns::contains_secret=.
-    - [ ] =schema.rs=: =BreakageReportV1=, =ChangedField=, =ClientInfo=, the =ErrorClass=, =Expected=, =Observed=, =Component= and =OsFamily= enums, all =deny_unknown_fields=, with =utoipa::ToSchema= behind the feature. No report id; =occurrences= restricted to 1, 10, 100, 1000.
-    - [ ] =registry.rs=: =SubsystemSpec=, =SurfaceSpec=, the =account-limits= entry of spec § Account limits handoff, and =breakage-selftest= behind =cfg(any(test, feature = "test-registry"))=; a checked-in snapshot that fails on removal or rename.
-    - [ ] =validate.rs=: =validate_report(bytes) -> Result<ValidatedReport, Rejection>= with the steps of spec § Allow-list validation; =Rejection= carries the reason code and a JSON pointer (the enclosing object for =unknown_field=), never the value and never a =serde_json= message; =ValidatedReport= has private fields.
-    - [ ] =detectors.rs=: DS1-DS7 as pure functions over a segment and a whole path.
-    - [ ] The fixture corpus: forbidden-class fixtures generated in the test, and the accepted-path corpus taken from the =ah-account-limits= parsers' expected members and the header table.
+    - [x] Crate =crates/ah-breakage-report= (workspace member and workspace dependency) with features =default= (pure), =utoipa=, =test-registry= and an empty =client= feature that BI5 fills. Dependencies as in spec § Placement; =ah-domain-types= for =secret_patterns::contains_secret=.
+    - [x] =schema.rs=: =BreakageReportV1=, =ChangedField=, =ClientInfo=, the =ErrorClass=, =Expected=, =Observed=, =Component= and =OsFamily= enums, all =deny_unknown_fields=, with =utoipa::ToSchema= behind the feature. No report id; =occurrences= restricted to 1, 10, 100, 1000.
+    - [x] =registry.rs=: =SubsystemSpec=, =SurfaceSpec=, the =account-limits= entry of spec § Account limits handoff, and =breakage-selftest= behind =cfg(any(test, feature = "test-registry"))=; a checked-in snapshot that fails on removal or rename.
+    - [x] =validate.rs=: =validate_report(bytes) -> Result<ValidatedReport, Rejection>= with the steps of spec § Allow-list validation; =Rejection= carries the reason code and a JSON pointer (the enclosing object for =unknown_field=), never the value and never a =serde_json= message; =ValidatedReport= has private fields.
+    - [x] =detectors.rs=: DS1-DS8 as pure functions over a segment and a whole path.
+    - [x] The fixture corpus: forbidden-class fixtures generated in the test, and the accepted-path corpus taken from the =ah-account-limits= parsers' expected members and the header table.
+    - [x] =field_path.rs=: the field path grammar (identifier bound raised from 48 to 64 bytes: four header-table names are longer than 48; see the spec's measurements).
+    - [x] Spec reconciled with the code (spec § Field paths, § Allow-list validation, § Disguised data detectors): DS1-DS4 refined and DS8 (letter noise) added after the first corpus run refused about 87 % of random tokens; repeated JSON members are =malformed_json=; single-identifier paths enforced on =proxy_header= and =agent_output=; the =tokio= path through =ah-domain-types= documented in § Placement.
 
 *** Verification
     - test_name: test_bi1_report_v1_round_trips_and_refuses_unknown_fields
       file: crates/ah-breakage-report/tests/schema.rs
       description: The spec's example report deserializes, validates and re-serializes byte-identically; an unknown member at the top level, in client and in a changed field is refused as unknown_field with the pointer of the enclosing object, and the Rejection never contains the unknown member's name.
-      status: pending
+      status: passing (2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
     - test_name: test_bi1_validator_refuses_each_forbidden_class
       file: crates/ah-breakage-report/tests/privacy.rs
       description: A synthetic API key, a JWT-shaped string, a cookie-shaped string, an email split across segments, an IPv4 address, a URL with a query string, an HTML fragment, a pasted JSON body, an unknown top-level and an unknown nested field, a report_id member, an occurrences of 12 and a version with a four-digit component are each refused with their reason code (secret_detected, host_like_path, dynamic_segment, invalid_charset, unknown_field, occurrences_out_of_range, …). The Rejection's Display and Debug contain none of the fixture's markers.
-      status: pending
+      status: passing (2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
       vacuity_guard: The same reports with the offending value replaced by an allowed identifier validate successfully.
     - test_name: test_bi1_detectors_accept_every_known_parser_path
       file: crates/ah-breakage-report/tests/corpus.rs
-      description: Every expected member path of the anthropic.oauth_usage, openai_chatgpt.wham_usage and google_code_assist.retrieve_user_quota parsers, and every header name of the header table in crates/ah-account-limits/src/headers.rs, passes DS1-DS7.
-      status: pending
+      description: Every expected member path of the anthropic.oauth_usage, openai_chatgpt.wham_usage and google_code_assist.retrieve_user_quota parsers, and every header name of the header table in crates/ah-account-limits/src/headers.rs, passes DS1-DS8 (and, for header names, the single lower-case identifier rule of proxy_header).
+      status: passing (2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
     - test_name: test_bi1_detectors_refuse_random_token_corpus
       file: crates/ah-breakage-report/tests/corpus.rs
       description: 10,000 generated tokens (lengths 8-64; base16, base32, base62, base64url) placed as path segments are refused at a rate of at least 99.9 %; the measured rate is written to the test log.
-      status: pending
+      status: passing (refused 9,998/10,000 = 99.98 %; detectors alone 7,168/7,170 grammar-valid tokens = 99.97 %; 2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
     - test_name: test_bi1_registry_matches_snapshot
       file: crates/ah-breakage-report/tests/registry.rs
       description: Every registry id matches its grammar; the registry is a superset of the checked-in snapshot (append-only); breakage-selftest is absent without the test-registry feature.
-      status: pending
+      status: passing (default features and with test-registry; 2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
     - test_name: test_bi1_default_features_reach_no_network_or_credentials
       file: crates/ah-breakage-report/tests/dependency_closure.rs
-      description: cargo metadata for the default features shows no reqwest, tokio or ah-credentials in the normal dependency closure (the pattern of crates/ah-account-limits/tests/dependency_closure.rs).
-      status: pending
+      description: cargo metadata for the default features shows no ah-credentials (or crate depending on it) and no HTTP stack (reqwest, hyper, h2, axum, ureq, rustls, native-tls) in the normal dependency closure (the pattern of crates/ah-account-limits/tests/dependency_closure.rs). tokio is in the closure only through ah-domain-types -> ah-automation-pacing, as it already is for ah-account-limits; the test pins that this crate adds no other path, and test_bi1_sources_name_no_io_or_network_api pins that the sources name no I/O or network API.
+      status: passing (2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
+    - test_name: test_bi1_parse_failures_map_to_reason_codes_without_messages
+      file: crates/ah-breakage-report/tests/schema.rs
+      description: Missing members, wrong JSON types (null and 1.0 included), unknown enum values, other schema versions, repeated members, trailing bytes, non-UTF-8, non-JSON and oversized bodies each get their reason code and pointer, and no refusal echoes the input.
+      status: passing (2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
+    - test_name: test_bi1_field_rules_registry_and_consistency
+      file: crates/ah-breakage-report/tests/schema.rs
+      description: Every step-3 to step-5 rule refuses with its reason and pointer (lengths, grammars, order, registry tuple, consistency, the inclusive window bounds); breakage-selftest is unregistered without the test-registry feature.
+      status: passing (2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
+    - test_name: test_bi1_registry_account_limits_entry_matches_the_model
+      file: crates/ah-breakage-report/tests/registry.rs
+      description: The account-limits entry equals the model: providers are LimitProvider values with has_limit_source, collection paths the LimitSource values that observe a surface, surfaces UsageEndpoint::surface for proxy_body and provider_api with variant v1.
+      status: passing (2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
+    - test_name: test_bi1_sources_name_no_io_or_network_api
+      file: crates/ah-breakage-report/tests/dependency_closure.rs
+      description: No source file of the crate names std::fs, std::net, std::process, std::env, tokio, reqwest, println!, eprintln! or tracing.
+      status: passing (2026-10-23, the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
+    - test_name: test_bi1_validator_is_total_and_never_echoes_on_arbitrary_input
+      file: crates/ah-breakage-report/tests/privacy.rs
+      description: 23,000 seeded inputs (random bytes up to 9,000 long, byte-level mutations of the canonical example, random strings with control bytes, quotes and non-ASCII in every string member) never panic the validator, and every refusal's pointer is built from schema member names and indexes only.
+      status: passing (the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
+    - test_name: validate::tests::single_name_paths_on_proxy_header_and_agent_output
+      file: crates/ah-breakage-report/src/validate.rs
+      description: The step-5 single-name rule on proxy_header (one lower-case identifier) and agent_output (one identifier), called directly because no surface is registered on either collection path yet, so validate_report refuses such reports at step 4 first.
+      status: passing (the BI1 change on top of agents @ 0ac805a7c, the parent of the commit that lands it; scripts/run-test-suite.sh scripts/rust-test-binary-env.sh cargo nextest run -p ah-breakage-report --profile single, default features and --features test-registry: 29 passed each; re-run passing at agents @ 0420c5d7d with just test-rust-package-focused ah-breakage-report inside nix develop, default and --features test-registry)
     - test_name: just test-rust-package ah-breakage-report
       description: The crate's tests.
-      status: pending
+      status: passing (at agents @ 0420c5d7d, where BI1 landed: just test-rust-package-focused ah-breakage-report inside nix develop, 29 passed with default features and 29 with --features test-registry; cargo clippy --all-targets --all-features -D warnings clean. First measured on the BI1 change on top of agents @ 0ac805a7c with the recipe's own command run outside just, because nix develop then hung behind other builds on the host; that gap is closed by the run at 0420c5d7d)
 
 *** Modules to Study & Entry Points
     - =crates/ah-account-limits/src/bodies.rs= (=UsageEndpoint::surface=, =UsageBodyError::Drift=, the per-endpoint parsers whose expected members form the accepted corpus); =src/headers.rs= (the header table); =src/model.rs= (=LimitSource=, =LimitProvider::has_limit_source=).
@@ -135,7 +161,7 @@
 
 ** BI1b: Field path builder, fingerprint and aggregation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: BI1
    :complexity: medium
    :END:
@@ -147,27 +173,32 @@
     validator refuses, and aggregation is bounded and deterministic.
 
 *** Deliverables
-    - [ ] =path.rs=: =FieldPath= with =push_key=, =push_dynamic=, =push_array= and no constructor from an arbitrary string; collapsing per spec § Field paths.
-    - [ ] =builder.rs=: =BreakageEvent= and its builder (expected members only).
-    - [ ] =fingerprint.rs=: =shape_fingerprint= and =group_key=.
-    - [ ] =aggregate.rs=: the hour-window aggregator with the 32-key and 256-report bounds, power-of-ten rounding and an injected clock.
+    - [x] =path.rs=: =FieldPath= with =push_key=, =push_dynamic=, =push_array= and no constructor from an arbitrary string (=push_key= takes =&'static str=, so a key read out of a response does not compile; a =compile_fail= doctest pins it); collapsing per spec § Field paths. Beyond the per-segment rule, a key that makes the whole path trip a detector (DS5 across segments, DS6, DS7, DS1 over the path) also becomes =*=, then earlier named segments from the nearest backwards; a push beyond 8 segments or 160 bytes is dropped (=is_truncated=). Spec § Field paths rule 2 records this.
+    - [x] =builder.rs=: =BreakageEvent= (private fields) and its builder (expected members only: =ChangedField::expected(path, …).observed(…)= yields a =FieldChange= whose path is a =FieldPath=). =build()= sorts and merges collapsed duplicates deterministically, keeps at most 16 fields, drops a =component_version= that does not fit or is off =agent_output=, and runs the real =validate_report_at= over a probe report, refusing the event (=BuildError::Refused=) rather than emitting it. Spec § Builder records this.
+    - [x] =fingerprint.rs=: =shape_fingerprint= and =group_key= over a =ValidatedReport=, and =event_shape_fingerprint= / =event_group_key= over a built event; nothing over unvalidated input. Spec § Grouping now states that each canonical line ends in =\n= and gives the pinned values.
+    - [x] =aggregate.rs=: the hour-window aggregator with the 32-key and 256-report bounds, power-of-ten rounding and an injected clock (=Clock=, =SystemClock=); =ReportingClient= grammar-checks the client fields; every report is validated when its window closes (a window over 7 days old is counted as =refused_at_close= and dropped); queue-full drops are kept for the local log (=take_dropped=). The 0-10 minute random delay and sending stay with BI5.
+    - [x] =sha2= (workspace 0.10, already in Cargo.lock) added to the default dependencies; =test_bi1_default_features_reach_no_network_or_credentials= now also requires it in the closure, and the source scan covers the four new files.
 
 *** Verification
     - test_name: test_bi1b_builder_output_always_validates
       file: crates/ah-breakage-report/tests/builder.rs
       description: A property test builds events from arbitrary parser-side inputs (keys, dynamic markers, array positions, error classes) and asserts the resulting report always passes validate_report; keys failing the grammar or a detector come out as *.
-      status: pending
+      status: passing (5,000 seeded cases: 4,118 built, 882 refused only for a root path, 33,201 keys collapsed to *, 1,242 paths truncated, every aggregated report accepted by validate_report with the system clock; 2026-10-23, the BI1b change on top of agents @ 8c5fd14e2, the parent of the commit that lands it; nix develop --command just test-rust-package-focused ah-breakage-report, 48 passed, and the same with --features test-registry, 48 passed)
+    - test_name: test_bi1b_builder_refuses_arbitrary_tuples_rather_than_emitting_them
+      file: crates/ah-breakage-report/tests/builder.rs
+      description: Registered tuples with members replaced by other registry ids or arbitrary keys, any error class and component versions inside and outside the grammar: the builder either refuses the event or every report aggregated from it passes validate_report.
+      status: passing (3,000 cases: 175 built, 2,825 refused; 2026-10-23, the BI1b change on top of agents @ 8c5fd14e2, the parent of the commit that lands it; nix develop --command just test-rust-package-focused ah-breakage-report, 48 passed, and the same with --features test-registry, 48 passed)
     - test_name: test_bi1b_shape_fingerprint_and_group_key_are_canonical
       file: crates/ah-breakage-report/tests/fingerprint.rs
       description: The fingerprint depends only on the sorted changed fields, not on client fields or occurrences; pinned vectors for the spec's example and the empty list.
-      status: pending
+      status: passing (example fingerprint 43f5cd0e8ed0b58a6379379381184972, empty list e4b7cf5404ae65f74f960034ac7d800c, group keys pinned too, all computed independently with shasum -a 256; 2026-10-23, the BI1b change on top of agents @ 8c5fd14e2, the parent of the commit that lands it; nix develop --command just test-rust-package-focused ah-breakage-report, 48 passed, and the same with --features test-registry, 48 passed)
     - test_name: test_bi1b_aggregation_is_bounded_per_hour
       file: crates/ah-breakage-report/tests/aggregate.rs
       description: 1,000 identical events in one hour yield one report with occurrences 1000, and 12 yield 10; a 33rd distinct key in an hour is counted as overflow and dropped; the 257th unsent report drops the oldest; an injected clock crosses the hour; two runs over the same events produce byte-identical reports.
-      status: pending
+      status: passing (2026-10-23, the BI1b change on top of agents @ 8c5fd14e2, the parent of the commit that lands it; nix develop --command just test-rust-package-focused ah-breakage-report, 48 passed, and the same with --features test-registry, 48 passed)
     - test_name: just test-rust-package ah-breakage-report
       description: The crate's tests.
-      status: pending
+      status: passing (just test-rust-package-focused ah-breakage-report, the same nextest run without the helper-binary pre-builds this crate does not use: 48 passed with default features and 48 with --features test-registry; cargo clippy --locked -p ah-breakage-report --all-targets -D warnings clean with default and with --all-features; cargo fmt -p ah-breakage-report --check clean; cargo doc -D warnings clean; the builder.rs doctest and the path.rs compile_fail doctest (a String key does not compile; positive control: a literal key makes it fail) passed through scripts/run-test-suite.sh with the Nix store cargo test --doc, since nextest runs no doctests; 2026-10-23, the BI1b change on top of agents @ 8c5fd14e2, the parent of the commit that lands it, cargo 1.94.1 and cargo-nextest 0.9.143 from nix develop)
 
 *** Modules to Study & Entry Points
     - The BI1 types and =validate_report=.
