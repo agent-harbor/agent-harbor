@@ -31,6 +31,11 @@
 //!   store path. Record type values and field names that are plain
 //!   identifiers are reported by design (they are the format's schema), so
 //!   the marker is not planted there.
+//! - `worker_crashes_are_classified_and_leave_no_crash_dump` crashes workers
+//!   the ways a converter or the C code under it can (a hardware fault, a
+//!   stack overflow, an abort, and on Windows a fault after the worker's own
+//!   guards are gone): each costs its session only, is reported with how
+//!   the worker died, and leaves no crash dump of the worker's memory.
 //!
 //! Fixtures are synthetic, written here from each format's documented record
 //! shapes (the watchers' module docs in `crates/ah-agents/src/session_watchers/`);
@@ -74,6 +79,9 @@ const SOURCE_SESSION: &str = "0b0e2f8e-9999-4999-8999-000000000009";
 
 const PANIC_TRIGGER: &str = "AUDITPANICTRIGGER";
 const ABORT_TRIGGER: &str = "AUDITABORTTRIGGER";
+const SEGFAULT_TRIGGER: &str = "AUDITSEGFAULTTRIGGER";
+const STACK_TRIGGER: &str = "AUDITSTACKOVERFLOWTRIGGER";
+const UNGUARDED_TRIGGER: &str = "AUDITUNGUARDEDTRIGGER";
 
 /// How long one `ah` run may take before the test fails.
 const AH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -156,6 +164,18 @@ impl Fixture {
             .env_remove("AH_SESSION_AUDIT_FAULT");
         if let Some(fault) = fault {
             command.env("AH_SESSION_AUDIT_FAULT", fault);
+        }
+        // Started the way a PowerShell or Explorer user starts it, with the
+        // default error mode: a child inherits its parent's, and Git Bash
+        // (which runs the test recipes) starts its children with Windows
+        // Error Reporting already off (`SEM_NOGPFAULTERRORBOX`), which
+        // would hide a worker that leaves a crash dump.
+        // https://learn.microsoft.com/windows/win32/procthread/process-creation-flags
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_DEFAULT_ERROR_MODE);
         }
         let output = run_bounded(command, AH_TIMEOUT);
         log.note(&format!("ah {}", args.join(" ")));
@@ -1082,6 +1102,235 @@ fn planted_faults_are_counted_per_file_and_never_leak_content() {
         "text report names the abort's class"
     );
     // The aborted worker's scratch files went with the audit's.
+    let leftovers: Vec<_> = std::fs::read_dir(fixture.process_tmp())
+        .expect("read the process temporary directory")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "the audit left {leftovers:?} behind");
+}
+
+/// Files that Windows Error Reporting wrote for an `ah.exe` crash: dumps in
+/// every folder `LocalDumps` names (HKLM, as documented, and HKCU, which
+/// this Windows also reads; globally or for `ah.exe`) and in its default
+/// `%LOCALAPPDATA%\CrashDumps`, and the reports queued or archived under
+/// `%ProgramData%` and `%LOCALAPPDATA%`
+/// (https://learn.microsoft.com/windows/win32/wer/collecting-user-mode-dumps).
+/// Names only; a dump is never opened.
+#[cfg(windows)]
+fn wer_entries_for_ah() -> std::collections::BTreeSet<PathBuf> {
+    let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let mut dump_dirs: Vec<PathBuf> = env_dir("LOCALAPPDATA")
+        .map(|local| local.join("CrashDumps"))
+        .into_iter()
+        .collect();
+    for hive in ["HKLM", "HKCU"] {
+        for app in ["", r"\ah.exe"] {
+            let key = format!(
+                r"{hive}\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps{app}"
+            );
+            if let Some(folder) = registry_string(&key, "DumpFolder") {
+                dump_dirs.push(PathBuf::from(folder));
+            }
+        }
+    }
+    let mut report_dirs = Vec::new();
+    for root in [env_dir("ProgramData"), env_dir("LOCALAPPDATA")].into_iter().flatten() {
+        for queue in ["ReportQueue", "ReportArchive"] {
+            report_dirs.push(root.join("Microsoft").join("Windows").join("WER").join(queue));
+        }
+    }
+    let names = |dir: &Path| -> Vec<(PathBuf, String)> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        (entry.path(), name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for dir in &dump_dirs {
+        // `<image>.<pid>.dmp`.
+        found.extend(
+            names(dir)
+                .into_iter()
+                .filter(|(_, name)| name.starts_with("ah.exe."))
+                .map(|(path, _)| path),
+        );
+    }
+    for dir in &report_dirs {
+        // `AppCrash_<image>_<hash>_<id>`, the image name cut short.
+        found.extend(
+            names(dir)
+                .into_iter()
+                .filter(|(_, name)| name.contains("_ah.exe_"))
+                .map(|(path, _)| path),
+        );
+    }
+    found
+}
+
+/// A string value of a registry key, `%VARIABLES%` expanded; `None` when
+/// the key or the value is missing. Read with `reg query`, whose value
+/// lines are `    <name>    <type>    <data>`.
+#[cfg(windows)]
+fn registry_string(key: &str, value: &str) -> Option<String> {
+    let output = Command::new("reg").args(["query", key, "/v", value]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let data = text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix(value)?;
+        ["REG_EXPAND_SZ", "REG_SZ"]
+            .iter()
+            .find_map(|kind| rest.trim_start().strip_prefix(kind))
+            .map(|data| data.trim().to_string())
+    })?;
+    // `%NAME%` expansion, as WER does for REG_EXPAND_SZ; an unknown or
+    // unpaired `%` is kept as written.
+    let mut expanded = String::new();
+    let mut rest = data.as_str();
+    while let Some(start) = rest.find('%') {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%').map(|end| (&after[..end], &after[end + 1..])) {
+            Some((name, tail)) if std::env::var(name).is_ok() => {
+                expanded.push_str(&std::env::var(name).unwrap_or_default());
+                rest = tail;
+            }
+            _ => {
+                expanded.push('%');
+                rest = after;
+            }
+        }
+    }
+    expanded.push_str(rest);
+    Some(expanded)
+}
+
+/// W4 (FSA2w, eli-pc): a worker that dies of a crash, not a panic, must not
+/// leave its memory (the sessions it read) in a crash dump, and must be
+/// reported as precisely as the platform allows. Before the fix, a Windows
+/// worker had no guard at all: each of these crashes went to Windows Error
+/// Reporting, which on a host with `LocalDumps` set wrote a full memory
+/// dump of the worker, and the report said only `code--1073741819`.
+///
+/// Each crash is planted in its own Claude Code session, between two clean
+/// ones; the audit must count all six, the four crashes as dead workers
+/// (`worker-exited:<class>`), the clean ones without a failure, and leave
+/// nothing in the temporary directory. On Windows the classes say which
+/// guard ended the worker: `fault-*` is the worker's exception filter (so
+/// WER never saw the exception), `fast-fail` an abort (stopped by the
+/// worker's error mode, the only guard a fail-fast honours), and
+/// `exception-access-violation` the parent's job object, after the worker
+/// lost its own guards. And no WER dump or report naming `ah.exe` may
+/// appear. That last check is only as strong as the host's WER
+/// configuration (on eli-pc, `LocalDumps` writes full dumps to `C:\Dumps`);
+/// the classes prove the mechanism on every host. On Unix the workers die
+/// by signal with core dumps off, as before.
+#[test]
+fn worker_crashes_are_classified_and_leave_no_crash_dump() {
+    let mut log = FailureLog::new("session_file_audit", "worker_crashes");
+    let mut fixture = Fixture::new();
+    let session = |n: u32| {
+        format!(".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000001{n:02}.jsonl")
+    };
+    let crash = |trigger: &str| {
+        vec![
+            json!({"type": "user", "message": {"role": "user", "content": format!("{trigger} {SECRET}")}})
+                .to_string(),
+        ]
+    };
+    fixture.add_claude(&session(1), "/work/proj", &[]);
+    fixture.add_claude(&session(2), "/work/proj", &crash(SEGFAULT_TRIGGER));
+    fixture.add_claude(&session(3), "/work/proj", &crash(STACK_TRIGGER));
+    fixture.add_claude(&session(4), "/work/proj", &crash(ABORT_TRIGGER));
+    fixture.add_claude(&session(5), "/work/proj", &crash(UNGUARDED_TRIGGER));
+    fixture.add_claude(&session(6), "/work/proj", &[]);
+    fixture.settle();
+
+    #[cfg(windows)]
+    let wer_before = wer_entries_for_ah();
+    let fault = format!(
+        "segfault:{SEGFAULT_TRIGGER};stack-overflow:{STACK_TRIGGER};abort:{ABORT_TRIGGER};unguarded-segfault:{UNGUARDED_TRIGGER}"
+    );
+    let (output, report) = fixture.audit_json(&mut log, Some(&fault));
+    assert_no_content(&output, "audit --json with crashing workers", &fixture.root);
+    // First, as it is the point: no dump of a worker.
+    #[cfg(windows)]
+    {
+        // WER writes a dump before the crashed process may end, and the
+        // parent waited for each worker's end; this covers a report queued
+        // a moment later. Another `ah.exe` crashing on this host meanwhile
+        // would fail this check too: the names say which process it was.
+        std::thread::sleep(Duration::from_secs(3));
+        let appeared: Vec<_> = wer_entries_for_ah().difference(&wer_before).cloned().collect();
+        log.note(&format!(
+            "WER entries for ah.exe that appeared: {appeared:?}"
+        ));
+        assert!(
+            appeared.is_empty(),
+            "Windows Error Reporting kept a crashed worker: {appeared:?}; see the test log"
+        );
+    }
+
+    let claude = agent_counts(&report, "claude-code");
+    assert_eq!(
+        claude["sessions"], 6,
+        "every session audited despite four dead workers; see the test log"
+    );
+    assert_eq!(
+        claude["panics"], 4,
+        "each crash costs its own session only; see the test log"
+    );
+    assert_eq!(
+        report["failures"], 4,
+        "the clean sessions around the crashes have no failure; see the test log"
+    );
+
+    let mut dead: std::collections::BTreeMap<String, u64> = Default::default();
+    for class in report["classes"].as_array().expect("classes") {
+        if class["kind"] == "panic" {
+            let signature = class["signature"].as_str().unwrap_or_default().to_string();
+            *dead.entry(signature).or_default() += class["sessions"].as_u64().unwrap_or_default();
+        }
+    }
+    log.note(&format!("dead-worker classes: {dead:?}"));
+    #[cfg(windows)]
+    let expected: std::collections::BTreeMap<String, u64> = [
+        "worker-exited:fault-access-violation",
+        "worker-exited:fault-stack-overflow",
+        "worker-exited:fast-fail",
+        "worker-exited:exception-access-violation",
+    ]
+    .into_iter()
+    .map(|signature| (signature.to_string(), 1))
+    .collect();
+    #[cfg(unix)]
+    let expected: std::collections::BTreeMap<String, u64> = {
+        // The Rust runtime's stack-overflow handler reports the overflow and
+        // aborts (SIGABRT); a thread without its guard page dies of the
+        // SIGSEGV itself. Either is a signal, with no core.
+        let stack = if dead.get("worker-exited:signal-6") == Some(&2) {
+            6
+        } else {
+            11
+        };
+        let mut expected = std::collections::BTreeMap::new();
+        for signal in [11, stack, 6, 11] {
+            *expected.entry(format!("worker-exited:signal-{signal}")).or_default() += 1;
+        }
+        expected
+    };
+    assert_eq!(dead, expected, "how each worker died; see the test log");
+
+    // A dead worker's scratch files went with the audit's.
     let leftovers: Vec<_> = std::fs::read_dir(fixture.process_tmp())
         .expect("read the process temporary directory")
         .flatten()

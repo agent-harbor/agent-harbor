@@ -916,22 +916,37 @@ fn io_class(error: &std::io::Error) -> String {
     format!("io:{:?}", error.kind())
 }
 
-/// A test-only way to make the audit of one file panic or abort, compiled
-/// into every build and inert unless `AH_SESSION_AUDIT_FAULT` is set.
+/// A test-only way to make the audit of one file panic, abort or crash,
+/// compiled into every build and inert unless `AH_SESSION_AUDIT_FAULT` is
+/// set.
 ///
 /// `ah session-file audit` promises that a panicking converter costs one
 /// file, not the run. No input is known that makes a converter panic (each
 /// one found is fixed, FSA2), so the integration test
 /// `crates/ah-cli/tests/session_file_audit.rs` plants one: it sets
-/// `AH_SESSION_AUDIT_FAULT` to `panic:<marker>` or `abort:<marker>`, and the audit of a
-/// file containing `<marker>` panics, or aborts its worker process as a
-/// `panic = "abort"` release build does, the way a converter bug would. The
-/// panic message deliberately quotes the record, as a real slicing panic
-/// would, so the test also proves that panic messages never reach a report.
+/// `AH_SESSION_AUDIT_FAULT` to `<mode>:<marker>`, and the audit of a file
+/// containing `<marker>` fails the way a converter bug would:
+///
+/// - `panic`: panics. The panic message deliberately quotes the record, as a
+///   real slicing panic would, so the test also proves that panic messages
+///   never reach a report.
+/// - `abort`: aborts the worker process (a fail-fast on Windows), as an
+///   allocation failure or a panic while panicking does.
+/// - `segfault`: writes through an invalid pointer, as a fault in C code
+///   (SQLite, SQLCipher) would: `SIGSEGV`, or an access violation on
+///   Windows.
+/// - `stack-overflow`: recurses until the stack overflows.
+/// - `unguarded-segfault`: first takes away the worker's own guards against
+///   Windows Error Reporting (its error mode and exception filter, see
+///   `crash_dumps`), then faults, to show that the parent's job object
+///   alone keeps WER away; elsewhere it is `segfault`.
+///
+/// Every crash mode is reported as a dead worker, and none may leave a core
+/// dump or a WER dump of the worker's memory.
 pub(crate) mod fault_injection {
     use std::path::Path;
 
-    /// `panic:<marker>` or `abort:<marker>`, several separated by `;`.
+    /// `<mode>:<marker>`, several separated by `;`.
     pub(crate) const FAULT_ENV: &str = "AH_SESSION_AUDIT_FAULT";
 
     pub(crate) fn inject_if_requested(path: &Path) {
@@ -955,8 +970,43 @@ pub(crate) mod fault_injection {
             match mode {
                 "panic" => panic!("injected session-file audit fault on record {line}"),
                 "abort" => std::process::abort(),
+                "segfault" => write_through_an_invalid_pointer(),
+                "stack-overflow" => {
+                    std::hint::black_box(overflow_the_stack(0));
+                }
+                "unguarded-segfault" => {
+                    #[cfg(windows)]
+                    super::super::crash_dumps::drop_in_process_guards();
+                    write_through_an_invalid_pointer();
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// Fault the way invalid memory access in C code does.
+    fn write_through_an_invalid_pointer() {
+        // Not null: the standard library's debug assertions would catch a
+        // null pointer and abort before the write. Address 16 is in the
+        // first page, which no platform maps.
+        let invalid = std::ptr::without_provenance_mut::<u8>(16);
+        // SAFETY: none; this is undefined behaviour on purpose, and the
+        // process dies of it (SIGSEGV, or an access violation), which is
+        // what the test checks. Reached only when the test sets
+        // `AH_SESSION_AUDIT_FAULT`.
+        unsafe { std::ptr::write_volatile(invalid, 0) };
+    }
+
+    /// Recurse with a frame the optimiser cannot drop until the stack
+    /// overflows. `black_box(true)` keeps the recursion conditional to the
+    /// compiler, so it is neither a loop nor `unconditional_recursion`.
+    #[inline(never)]
+    fn overflow_the_stack(depth: u64) -> u64 {
+        let frame = std::hint::black_box([depth; 64]);
+        if std::hint::black_box(true) {
+            overflow_the_stack(depth + 1).wrapping_add(frame[(depth % 64) as usize])
+        } else {
+            frame[0]
         }
     }
 }

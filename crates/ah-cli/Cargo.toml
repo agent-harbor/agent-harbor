@@ -139,6 +139,13 @@ windows-sys = { version = "0.60", features = [
   # call `DefineDosDeviceW` (which, unhooked, would reach the logon-session
   # device map rather than the sandbox's private one).
   "Win32_System_LibraryLoader",
+  # `ah session-file audit`'s worker processes keep Windows Error
+  # Reporting from dumping their memory (the sessions they read) when they
+  # die: `SetErrorMode` and `SetUnhandledExceptionFilter`, whose
+  # `EXCEPTION_POINTERS` argument needs `Win32_System_Kernel`. See
+  # `src/session_file_audit/crash_dumps.rs`.
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
 ] }
 
 # Windows-only test helper used by
