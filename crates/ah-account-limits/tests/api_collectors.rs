@@ -4,12 +4,15 @@
 //! The rank-2 provider API collectors against their fixture provider
 //! (`specs/Account-Limits-Dashboard.md` § Rank 2). Milestone AL10 brought
 //! `anthropic.oauth_usage` so the scheduler has a real collector; milestone
-//! AL12 (Claude slice) names its tests here; the ChatGPT and Gemini
-//! collectors and their legs are milestone AL12b.
+//! AL12 (Claude slice) names its tests here; milestone AL12b adds the
+//! `openai_chatgpt.wham_usage` and `google_code_assist.retrieve_user_quota`
+//! legs (the tests suffixed `_chatgpt_and_gemini` and the two `e2e_` tests
+//! that name them).
 //!
 //! # Mocks
 //!
-//! `ah-cred-test-server` replaces `api.anthropic.com`: tests must not call a
+//! `ah-cred-test-server` replaces `api.anthropic.com`, `chatgpt.com` and
+//! `cloudcode-pa.googleapis.com`: tests must not call a
 //! real provider (no real accounts in CI, external determinism, and blast
 //! radius on the operator's accounts). The collector, its HTTP client and the
 //! body parser are the production code. Account names and tokens are invented.
@@ -19,11 +22,18 @@ use std::time::Duration;
 
 use ah_account_limits::{
     AccountHeaders, AccountLimitCollector, AccountRef, AnthropicOauthUsageCollector,
-    CollectContext, CollectError, LimitProvider, LimitSource, WindowKind,
-    api_collectors::{ANTHROPIC_OAUTH_BETA, ANTHROPIC_OAUTH_USAGE_CLIENT_HEADERS},
+    ChatgptWhamUsageCollector, CollectContext, CollectError, GoogleCodeAssistQuotaCollector,
+    LimitProvider, LimitSource, SignedInState, WindowKind,
+    api_collectors::{
+        ANTHROPIC_OAUTH_BETA, ANTHROPIC_OAUTH_USAGE_CLIENT_HEADERS,
+        CHATGPT_WHAM_USAGE_CLIENT_HEADERS, CODE_ASSIST_CLIENT_HEADERS,
+    },
     model::CredentialKindFact,
 };
-use ah_cred_test_server::usage::{RecordedHeader, UsageFixture, UsageReply, UsageScript};
+use ah_cred_test_server::usage::{
+    GEMINI_QUOTA_GET_CALLS, GOOGLE_OAUTH_TOKEN_CALLS, OPENAI_OAUTH_TOKEN_CALLS, RecordedHeader,
+    UsageFixture, UsageReply, UsageScript,
+};
 use ah_cred_test_server::{AppState, ServerConfig};
 use ah_domain_types::AgentSoftware;
 
@@ -54,7 +64,19 @@ impl Fixture {
     }
 
     fn calls(&self) -> u64 {
-        self.state.usage_calls().get("anthropic").copied().unwrap_or(0)
+        self.calls_of("anthropic")
+    }
+
+    /// The calls counted under `key` (a usage fixture or a token endpoint).
+    fn calls_of(&self, key: &str) -> u64 {
+        self.state.usage_calls().get(key).copied().unwrap_or(0)
+    }
+
+    /// The headers of `fixture`'s last request.
+    fn headers_of(&self, fixture: UsageFixture) -> Vec<RecordedHeader> {
+        self.state
+            .usage_request_headers(fixture)
+            .unwrap_or_else(|| panic!("the fixture recorded no {fixture:?} request"))
     }
 
     fn last_headers(&self) -> Vec<RecordedHeader> {
@@ -80,6 +102,7 @@ fn account(kind: CredentialKindFact, expires_at_ms: Option<i64>) -> AccountRef {
         headers: AccountHeaders::new([("authorization".to_string(), format!("Bearer {TOKEN}"))]),
         access_expires_at_ms: expires_at_ms,
         oauth_scopes: None,
+        google_cloud_project: None,
     }
 }
 
@@ -306,4 +329,443 @@ async fn test_anthropic_oauth_usage_collector_honours_the_usage_scope() {
         "no body text in an error: {text}"
     );
     assert_eq!(fixture.calls(), 1, "one call");
+}
+
+// ---------------------------------------------------------------------------
+// openai_chatgpt.wham_usage and google_code_assist.retrieve_user_quota
+// (milestone AL12b)
+// ---------------------------------------------------------------------------
+
+/// Invented access tokens of the ChatGPT and Gemini legs, searched for in
+/// every error's text.
+const CHATGPT_TOKEN: &str = "eyJAL12BMARKER-chatgpt-access-44d0";
+const GEMINI_TOKEN: &str = "ya29.AL12BMARKER-gemini-access-55e1";
+/// An invented ChatGPT account id.
+const CHATGPT_ACCOUNT_ID: &str = "acct-fixture-al12b-0001";
+
+fn chatgpt_account(expires_at_ms: Option<i64>) -> AccountRef {
+    AccountRef {
+        account_id: "codex:work-c".into(),
+        agent: AgentSoftware::Codex,
+        account_name: "work-c".into(),
+        limit_provider: LimitProvider::OpenAiChatgpt,
+        credential_kind: Some(CredentialKindFact::RotatingToken),
+        headers: AccountHeaders::new([
+            (
+                "authorization".to_string(),
+                format!("Bearer {CHATGPT_TOKEN}"),
+            ),
+            (
+                "chatgpt-account-id".to_string(),
+                CHATGPT_ACCOUNT_ID.to_string(),
+            ),
+        ]),
+        access_expires_at_ms: expires_at_ms,
+        oauth_scopes: None,
+        google_cloud_project: None,
+    }
+}
+
+fn gemini_account(expires_at_ms: Option<i64>, project: Option<&str>) -> AccountRef {
+    AccountRef {
+        account_id: "gemini:work-g".into(),
+        agent: AgentSoftware::Gemini,
+        account_name: "work-g".into(),
+        limit_provider: LimitProvider::GoogleCodeAssist,
+        credential_kind: Some(CredentialKindFact::LongLivedIssuedToken),
+        headers: AccountHeaders::new([(
+            "authorization".to_string(),
+            format!("Bearer {GEMINI_TOKEN}"),
+        )]),
+        access_expires_at_ms: expires_at_ms,
+        oauth_scopes: None,
+        google_cloud_project: project.map(str::to_string),
+    }
+}
+
+/// The value of header `name` in a recorded request: `None` when absent,
+/// `Some(None)` when present without a kept value.
+fn header_value(headers: &[RecordedHeader], name: &str) -> Option<Option<String>> {
+    headers
+        .iter()
+        .find(|header| header.name == name)
+        .map(|header| header.value.clone())
+}
+
+/// The request carried the fixed `client` headers with their values, the
+/// bearer, and no other header that can carry a credential; `extra` names
+/// the other account-bound headers expected.
+fn assert_sends_only(headers: &[RecordedHeader], client: &[(&str, &str)], extra: &[&str]) {
+    for (name, expected) in client {
+        assert_eq!(
+            header_value(headers, name),
+            Some(Some(expected.to_string())),
+            "{name}: {headers:?}"
+        );
+    }
+    assert!(
+        header_value(headers, "authorization").is_some(),
+        "the bearer is presented: {headers:?}"
+    );
+    let known: Vec<&str> = client
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(extra.iter().copied())
+        .chain(["authorization", "host", "accept-encoding", "content-length"])
+        .collect();
+    let unexpected: Vec<&RecordedHeader> =
+        headers.iter().filter(|header| !known.contains(&header.name.as_str())).collect();
+    assert!(unexpected.is_empty(), "unexpected headers: {unexpected:?}");
+    for credential_bearing in [
+        "cookie",
+        "x-api-key",
+        "x-goog-api-key",
+        "proxy-authorization",
+    ] {
+        assert_eq!(
+            header_value(headers, credential_bearing),
+            None,
+            "{credential_bearing}"
+        );
+    }
+}
+
+/// Against the fixture, the `wham/usage` body's `rate_limit` primary and
+/// secondary windows, its additional limit and its credits map to
+/// `rolling_5h`, `weekly`, `rolling_5h/codex_other` and `credits`, as
+/// `provider_api` observations of this device with `source_detail`
+/// `/backend-api/wham/usage`. The request carries the bearer,
+/// `ChatGPT-Account-Id` and Codex's fixed headers, nothing else that can
+/// carry a credential. `plan_type` lands in the credential facts as the plan
+/// tier. A login whose reference names no account id is not supported and
+/// makes no call.
+#[tokio::test]
+async fn e2e_chatgpt_wham_usage_collector_produces_windows() {
+    let fixture = Fixture::start().await;
+    let collector = ChatgptWhamUsageCollector::with_base_url(&fixture.url);
+    let login = chatgpt_account(Some(NOW_MS + 3_600_000));
+    assert_eq!(collector.host(&login), "127.0.0.1");
+    assert!(collector.supports(&login));
+
+    let collected = collector.collect(&login, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("chatgpt"), 1, "one call per collection");
+    let window = |kind: WindowKind, scope: &str| {
+        collected
+            .windows
+            .iter()
+            .find(|window| window.values.window_kind == kind && window.values.scope == scope)
+            .unwrap_or_else(|| panic!("a {kind:?}/{scope} window in {:?}", collected.windows))
+    };
+    // The fixture's Unix-second resets (`chatgpt_usage_body`).
+    for (kind, scope, used, reset_ms) in [
+        (WindowKind::Rolling5h, "", 23.0, 1_793_000_000_000),
+        (WindowKind::Weekly, "", 47.0, 1_793_259_200_000),
+        (WindowKind::Rolling5h, "codex_other", 8.0, 1_793_003_600_000),
+    ] {
+        let window = window(kind, scope);
+        assert_eq!(window.values.used_percent, Some(used), "{kind:?}/{scope}");
+        assert_eq!(
+            window.values.reset_at_ms,
+            Some(reset_ms),
+            "{kind:?}/{scope}"
+        );
+    }
+    assert_eq!(
+        window(WindowKind::Rolling5h, "codex_other").values.label.as_deref(),
+        Some("Codex Other")
+    );
+    let credits = window(WindowKind::Credits, "");
+    assert_eq!(credits.values.limit_value, Some(12.5));
+    assert_eq!(credits.values.unit.as_deref(), Some("credits"));
+    assert_eq!(collected.windows.len(), 4, "{:?}", collected.windows);
+    for window in &collected.windows {
+        assert_eq!(window.values.source, LimitSource::ProviderApi);
+        assert_eq!(window.values.account_id, "codex:work-c");
+        assert_eq!(window.values.agent, "codex");
+        assert_eq!(window.values.limit_provider, LimitProvider::OpenAiChatgpt);
+        assert_eq!(window.values.device_id, "dev-al12-collector");
+        assert_eq!(window.values.observed_at_ms, NOW_MS);
+        assert_eq!(
+            window.values.source_detail.as_deref(),
+            Some("/backend-api/wham/usage")
+        );
+    }
+
+    let facts = collected.facts.expect("plan_type lands in the credential facts");
+    assert_eq!(facts.plan_tier.as_deref(), Some("pro"));
+    assert_eq!(facts.account_id, "codex:work-c");
+    assert_eq!(facts.device_id, "dev-al12-collector");
+    assert_eq!(facts.source, LimitSource::ProviderApi);
+    assert_eq!(facts.signed_in, SignedInState::SignedIn);
+
+    let headers = fixture.headers_of(UsageFixture::Chatgpt);
+    assert_eq!(
+        header_value(&headers, "chatgpt-account-id"),
+        Some(Some(CHATGPT_ACCOUNT_ID.to_string())),
+        "ChatGPT-Account-Id is sent"
+    );
+    assert_sends_only(
+        &headers,
+        CHATGPT_WHAM_USAGE_CLIENT_HEADERS,
+        &["chatgpt-account-id"],
+    );
+
+    // No account id, no call: the backend would pick a workspace by itself.
+    let mut without_id = chatgpt_account(Some(NOW_MS + 3_600_000));
+    without_id.headers = AccountHeaders::new([(
+        "authorization".to_string(),
+        format!("Bearer {CHATGPT_TOKEN}"),
+    )]);
+    assert!(!collector.supports(&without_id));
+    assert_eq!(
+        collector.collect(&without_id, &ctx()).await,
+        Err(CollectError::Unsupported)
+    );
+    // Neither is an API key (`openai-api`).
+    let key = AccountRef {
+        limit_provider: LimitProvider::OpenAiApi,
+        ..chatgpt_account(None)
+    };
+    assert!(!collector.supports(&key));
+    assert_eq!(fixture.calls_of("chatgpt"), 1, "no further call");
+    assert_eq!(fixture.calls_of(OPENAI_OAUTH_TOKEN_CALLS), 0);
+}
+
+/// Against the fixture, `loadCodeAssist` resolves the project and the tier,
+/// then one `retrieveUserQuota` POST names that project; each bucket
+/// becomes an `other` window scoped `<modelId>/<tokenType>` with
+/// `used_percent = (1 - remainingFraction) * 100` and `reset_at = resetTime`,
+/// and `currentTier.id` (or `paidTier.id`) is the plan tier. The requests
+/// carry the bearer and Gemini CLI's fixed headers only. A configured project
+/// is named in `loadCodeAssist` and used when the service names none.
+/// Negative control: the retired cookie `GET` of the quota path is never
+/// issued (the fixture counts it).
+#[tokio::test]
+async fn e2e_gemini_retrieve_user_quota_collector_produces_bucket_windows() {
+    let fixture = Fixture::start().await;
+    let collector = GoogleCodeAssistQuotaCollector::with_base_url(&fixture.url);
+    let login = gemini_account(Some(NOW_MS + 3_600_000), None);
+    assert_eq!(collector.host(&login), "127.0.0.1");
+    assert!(collector.supports(&login));
+
+    let collected = collector.collect(&login, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("gemini_load_code_assist"), 1);
+    assert_eq!(fixture.calls_of("gemini"), 1, "one quota call");
+    assert_eq!(
+        fixture.calls_of(GEMINI_QUOTA_GET_CALLS),
+        0,
+        "the retired GET of the quota path is never issued"
+    );
+    assert_eq!(
+        fixture.state.usage_request_body(UsageFixture::GeminiLoadCodeAssist),
+        Some(
+            serde_json::json!({"metadata": {"ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}})
+        ),
+        "loadCodeAssist as Gemini CLI sends it without a configured project"
+    );
+    assert_eq!(
+        fixture.state.usage_request_body(UsageFixture::Gemini),
+        Some(serde_json::json!({"project": "fixture-project-al8"})),
+        "retrieveUserQuota names the project loadCodeAssist returned"
+    );
+
+    // 2026-10-23T00:00:00Z, the fixture buckets' resetTime.
+    let reset_ms = 1_792_713_600_000;
+    assert_eq!(collected.windows.len(), 2, "{:?}", collected.windows);
+    for (scope, remaining_fraction) in [
+        ("gemini-2.5-pro/REQUESTS", 0.8),
+        ("gemini-2.5-flash/REQUESTS", 0.35),
+    ] {
+        let window = collected
+            .windows
+            .iter()
+            .find(|window| window.values.scope == scope)
+            .unwrap_or_else(|| panic!("a {scope} window in {:?}", collected.windows));
+        assert_eq!(window.values.window_kind, WindowKind::Other);
+        let used = window.values.used_percent.expect("a used percentage");
+        let expected = (1.0 - remaining_fraction) * 100.0;
+        assert!(
+            (used - expected).abs() < 1e-9,
+            "{scope}: {used} vs {expected}"
+        );
+        assert_eq!(window.values.reset_at_ms, Some(reset_ms), "{scope}");
+        assert_eq!(window.values.source, LimitSource::ProviderApi);
+        assert_eq!(
+            window.values.limit_provider,
+            LimitProvider::GoogleCodeAssist
+        );
+        assert_eq!(window.values.account_id, "gemini:work-g");
+        assert_eq!(
+            window.values.source_detail.as_deref(),
+            Some("/v1internal:retrieveUserQuota")
+        );
+    }
+    let facts = collected.facts.expect("the tier lands in the credential facts");
+    assert_eq!(facts.plan_tier.as_deref(), Some("standard-tier"));
+    for fixture_of in [UsageFixture::GeminiLoadCodeAssist, UsageFixture::Gemini] {
+        assert_sends_only(
+            &fixture.headers_of(fixture_of),
+            CODE_ASSIST_CLIENT_HEADERS,
+            &[],
+        );
+    }
+
+    // A paid tier wins over the current one (Gemini CLI's `setupUser`), and
+    // a configured project is named in loadCodeAssist and used when the
+    // service names none.
+    let mut setup = ah_cred_test_server::usage::gemini_load_code_assist_body();
+    setup["paidTier"] = serde_json::json!({"id": "g1-pro-tier", "name": "Fixture Pro"});
+    setup["cloudaicompanionProject"] = serde_json::Value::Null;
+    fixture.state.set_usage_script(
+        UsageScript::default().with(UsageFixture::GeminiLoadCodeAssist, UsageReply::json(setup)),
+    );
+    let configured = gemini_account(Some(NOW_MS + 3_600_000), Some("fixture-project-own"));
+    let collected = collector.collect(&configured, &ctx()).await.expect("a 200 collects");
+    assert_eq!(
+        collected.facts.and_then(|facts| facts.plan_tier).as_deref(),
+        Some("g1-pro-tier")
+    );
+    assert_eq!(
+        fixture.state.usage_request_body(UsageFixture::GeminiLoadCodeAssist),
+        Some(
+            serde_json::json!({"cloudaicompanionProject": "fixture-project-own",
+            "metadata": {"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED",
+                "pluginType": "GEMINI", "duetProject": "fixture-project-own"}})
+        )
+    );
+    assert_eq!(
+        fixture.state.usage_request_body(UsageFixture::Gemini),
+        Some(serde_json::json!({"project": "fixture-project-own"}))
+    );
+
+    // Neither the service nor the login names a project: Gemini CLI refuses
+    // to start; the collector makes no quota call.
+    let no_project = gemini_account(Some(NOW_MS + 3_600_000), None);
+    assert_eq!(
+        collector.collect(&no_project, &ctx()).await,
+        Err(CollectError::Unsupported)
+    );
+    // Not onboarded: Gemini CLI would onboard the account; a collector never
+    // does, and makes no quota call.
+    fixture.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::GeminiLoadCodeAssist,
+        UsageReply::json(serde_json::json!({"allowedTiers": [{"id": "free-tier"}]})),
+    ));
+    assert_eq!(
+        collector.collect(&login, &ctx()).await,
+        Err(CollectError::Unsupported)
+    );
+    assert_eq!(fixture.calls_of("gemini_load_code_assist"), 1);
+    assert_eq!(
+        fixture.calls_of("gemini"),
+        0,
+        "no quota call without a setup"
+    );
+    // A Gemini API key and Antigravity are not this collector's.
+    let key = AccountRef {
+        limit_provider: LimitProvider::GoogleApi,
+        ..gemini_account(None, None)
+    };
+    let agy = AccountRef {
+        agent: AgentSoftware::AntiGravity,
+        ..gemini_account(None, None)
+    };
+    assert!(!collector.supports(&key));
+    assert!(!collector.supports(&agy));
+    assert_eq!(fixture.calls_of(GEMINI_QUOTA_GET_CALLS), 0);
+    assert_eq!(fixture.calls_of(GOOGLE_OAUTH_TOKEN_CALLS), 0);
+}
+
+/// One scripted failure of the ChatGPT and Gemini legs and the error it must
+/// map to.
+fn scripted_failures(surface: &'static str) -> Vec<(UsageReply, CollectError)> {
+    vec![
+        (UsageReply::unauthorized(), CollectError::Invalid),
+        (UsageReply::forbidden(), CollectError::NoUsageScope),
+        (
+            UsageReply::throttled(120),
+            CollectError::Throttled {
+                retry_after: Some(Duration::from_secs(120)),
+            },
+        ),
+        (UsageReply::drifted(), CollectError::Drift { surface }),
+    ]
+}
+
+/// No error carries the credential or body text.
+fn assert_no_leak(error: &CollectError) {
+    let text = format!("{error} {error:?}");
+    for secret in [CHATGPT_TOKEN, GEMINI_TOKEN, CHATGPT_ACCOUNT_ID] {
+        assert!(!text.contains(secret), "no credential in an error: {text}");
+    }
+    assert!(
+        !text.contains("Fixture") && !text.contains("usage_v2"),
+        "no body text in an error: {text}"
+    );
+}
+
+/// The ChatGPT and Gemini legs of the mapping test: the scripted 401, 403,
+/// 429 with `Retry-After` and drifted bodies map to `Invalid`,
+/// `NoUsageScope`, `Throttled` and `Drift` (for Gemini both at
+/// `loadCodeAssist`, which then makes no quota call, and at
+/// `retrieveUserQuota`), one call each; no error carries body text or the
+/// credential. An expired access token makes no call at all.
+#[tokio::test]
+async fn test_api_collectors_map_401_429_and_drift_chatgpt_and_gemini() {
+    let fixture = Fixture::start().await;
+    let chatgpt = ChatgptWhamUsageCollector::with_base_url(&fixture.url);
+    let gemini = GoogleCodeAssistQuotaCollector::with_base_url(&fixture.url);
+    let chatgpt_login = chatgpt_account(Some(NOW_MS + 3_600_000));
+    let gemini_login = gemini_account(Some(NOW_MS + 3_600_000), None);
+
+    for (reply, expected) in scripted_failures("openai_chatgpt.wham_usage") {
+        fixture
+            .state
+            .set_usage_script(UsageScript::default().with(UsageFixture::Chatgpt, reply));
+        let error = chatgpt.collect(&chatgpt_login, &ctx()).await.expect_err("scripted");
+        assert_eq!(error, expected);
+        assert_no_leak(&error);
+        assert_eq!(fixture.calls_of("chatgpt"), 1, "one call per collection");
+    }
+
+    let surface = "google_code_assist.retrieve_user_quota";
+    // The quota RPC fails after a good loadCodeAssist.
+    for (reply, expected) in scripted_failures(surface) {
+        fixture
+            .state
+            .set_usage_script(UsageScript::default().with(UsageFixture::Gemini, reply));
+        let error = gemini.collect(&gemini_login, &ctx()).await.expect_err("scripted");
+        assert_eq!(error, expected);
+        assert_no_leak(&error);
+        assert_eq!(fixture.calls_of("gemini_load_code_assist"), 1);
+        assert_eq!(fixture.calls_of("gemini"), 1, "one quota call");
+    }
+    // loadCodeAssist itself fails: the same mapping, and no quota call.
+    for (reply, expected) in scripted_failures(surface) {
+        fixture.state.set_usage_script(
+            UsageScript::default().with(UsageFixture::GeminiLoadCodeAssist, reply),
+        );
+        let error = gemini.collect(&gemini_login, &ctx()).await.expect_err("scripted");
+        assert_eq!(error, expected);
+        assert_no_leak(&error);
+        assert_eq!(fixture.calls_of("gemini_load_code_assist"), 1);
+        assert_eq!(fixture.calls_of("gemini"), 0, "no quota call");
+    }
+
+    // An expired access token: no call to any endpoint.
+    fixture.state.set_usage_script(UsageScript::default());
+    assert_eq!(
+        chatgpt.collect(&chatgpt_account(Some(NOW_MS - 1)), &ctx()).await,
+        Err(CollectError::CredentialExpiredAwaitingAgentRefresh)
+    );
+    assert_eq!(
+        gemini.collect(&gemini_account(Some(NOW_MS - 1), None), &ctx()).await,
+        Err(CollectError::CredentialExpiredAwaitingAgentRefresh)
+    );
+    assert!(
+        fixture.state.usage_calls().is_empty(),
+        "no call at all: {:?}",
+        fixture.state.usage_calls()
+    );
 }

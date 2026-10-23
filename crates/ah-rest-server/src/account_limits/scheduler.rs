@@ -1169,14 +1169,49 @@ impl AccountLimitsScheduler {
                 Err(error) => warn!(%error, "account limits: a collected window was not recorded"),
             }
         }
-        if let Some(facts) = &collected.facts {
-            if let Err(error) =
-                store.upsert_credential_facts(&self.deps.org_id, facts, now_ms).await
-            {
-                warn!(%error, "account limits: collected credential facts were not recorded");
+        if let Some(collected_facts) = &collected.facts {
+            if let Some(facts) = self.merge_collected_facts(collected_facts, now_ms).await {
+                if let Err(error) =
+                    store.upsert_credential_facts(&self.deps.org_id, &facts, now_ms).await
+                {
+                    warn!(%error, "account limits: collected credential facts were not recorded");
+                }
             }
         }
         recorded
+    }
+
+    /// What a collector's facts change in this device's stored facts of the
+    /// account: the plan tier, the one fact a usage answer states (ChatGPT's
+    /// `plan_type`, Code Assist's tier; milestone AL12b). Every other fact
+    /// (the expiries, the verification, the factors) is the stored row's,
+    /// derived from local metadata (AL6), so that a collection never blanks
+    /// it. Without a stored row the collector's facts are taken whole; with
+    /// one that already states the same plan, nothing is written (`None`),
+    /// so a routine collection does not announce a credentials change.
+    async fn merge_collected_facts(
+        &self,
+        collected: &CredentialFacts,
+        now_ms: i64,
+    ) -> Option<CredentialFacts> {
+        let stored = self
+            .store()
+            .credential_facts(&self.deps.org_id, Some(&collected.account_id))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|facts| facts.device_id == collected.device_id);
+        let Some(mut facts) = stored else {
+            return Some(collected.clone());
+        };
+        if collected.plan_tier.is_none() || collected.plan_tier == facts.plan_tier {
+            return None;
+        }
+        facts.plan_tier = collected.plan_tier.clone();
+        facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
+        facts.source = collected.source;
+        facts.observation_id = ObservationId::generate(facts.observed_at_ms);
+        Some(facts)
     }
 
     /// Record `signed_in` in this device's credential facts of `account`,
@@ -1609,6 +1644,7 @@ mod tests {
                 headers: AccountHeaders::default(),
                 access_expires_at_ms: None,
                 oauth_scopes: None,
+                google_cloud_project: None,
             },
             credential_generation: 1,
             credential_changed_at_ms: None,

@@ -219,160 +219,28 @@ const ahBrowserUsage = (() => {
     return '';
   }
 
-  function readPath(root, path) {
-    let current = root;
-    for (const segment of path) {
-      if (typeof current !== 'object' || current === null || Array.isArray(current)) {
-        return undefined;
-      }
-      current = current[segment];
-    }
-    return current;
-  }
-
-  function firstNumber(root, paths) {
-    for (const path of paths) {
-      const value = parseNumber(readPath(root, path));
-      if (value !== null) return value;
-    }
-    return null;
-  }
-
-  function firstString(root, paths) {
-    for (const path of paths) {
-      const value = readPath(root, path);
-      if (typeof value === 'string' && value.trim() !== '') return value;
-    }
-    return null;
-  }
-
-  async function geminiUsage() {
-    const response = await browser.fetch(
-      new URL('/v1internal:retrieveUserQuota', baseUrl).toString(),
-      {
-        credentials: 'include',
-        headers: { accept: 'application/json,text/plain,*/*' },
-      },
+  // Gemini has no browser usage source. The page this runtime once fetched
+  // (a cookie-authenticated GET of /v1internal:retrieveUserQuota on
+  // gemini.google.com) is not an API Google serves: the real RPC is a POST
+  // to cloudcode-pa.googleapis.com with the Gemini CLI login's OAuth token
+  // (third-party/gemini-cli/packages/core/src/code_assist/server.ts). The
+  // daemon's `google_code_assist.retrieve_user_quota` collector makes that
+  // call (specs/Account-Limits-Dashboard.md, milestone AL12b), so this
+  // runtime refuses the service without a request.
+  function geminiUsageUnavailable() {
+    const error = new Error(
+      'Gemini has no browser usage source; the google-code-assist provider API collector ' +
+        'reads its quota (ah credentials status --refresh --provider google-code-assist)',
     );
-    if (response.status < 200 || response.status >= 300) {
-      throw usageError('gemini', 'api', 'Gemini quota API returned a non-success status', {
-        status: response.status,
-      });
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(
-        String(response.body || '')
-          .trim()
-          .replace(/^\)\]\}'\s*/, ''),
-      );
-    } catch (error) {
-      throw usageError('gemini', 'api', 'Gemini quota API returned invalid JSON', {
-        error: error?.message || String(error),
-      });
-    }
-    const root =
-      parsed && typeof parsed === 'object' && parsed.quota && typeof parsed.quota === 'object'
-        ? parsed.quota
-        : parsed;
-    if (!root || typeof root !== 'object' || Array.isArray(root)) {
-      throw usageError('gemini', 'api', 'Gemini quota API body is not an object');
-    }
-    const used = firstNumber(root, [
-      ['messages_used'],
-      ['messagesUsed'],
-      ['usage', 'messages_used'],
-      ['usage', 'messagesUsed'],
-      ['usage', 'used'],
-      ['current'],
-      ['used'],
-    ]);
-    const limit = firstNumber(root, [
-      ['messages_limit'],
-      ['messagesLimit'],
-      ['usage', 'messages_limit'],
-      ['usage', 'messagesLimit'],
-      ['usage', 'limit'],
-      ['limit'],
-    ]);
-    const seconds = firstNumber(root, [
-      ['window_seconds'],
-      ['windowSeconds'],
-      ['usage', 'window_seconds'],
-      ['usage', 'windowSeconds'],
-      ['resetWindowSeconds'],
-    ]);
-    if (used === null || seconds === null) {
-      throw usageError('gemini', 'api', 'Gemini quota API is missing usage/window fields', {
-        keys: Object.keys(root),
-      });
-    }
-    const resetAt = firstString(root, [
-      ['window_reset_at'],
-      ['windowResetAt'],
-      ['resetAt'],
-      ['usage', 'window_reset_at'],
-      ['usage', 'windowResetAt'],
-    ]);
-    const tier = firstString(root, [['tier'], ['plan'], ['subscription', 'tier']]) || undefined;
-    const rawBreakdown =
-      root.model_breakdown ||
-      root.modelBreakdown ||
-      root.usage?.model_breakdown ||
-      root.usage?.modelBreakdown;
-    const breakdown = Array.isArray(rawBreakdown)
-      ? rawBreakdown.map((entry, index) => {
-          if (!entry || typeof entry !== 'object') {
-            throw usageError(
-              'gemini',
-              'api',
-              'Gemini quota model_breakdown entry is not an object',
-              { index },
-            );
-          }
-          const model =
-            typeof entry.model === 'string'
-              ? entry.model
-              : typeof entry.name === 'string'
-                ? entry.name
-                : null;
-          if (!model) {
-            throw usageError(
-              'gemini',
-              'api',
-              'Gemini quota model_breakdown entry is missing model',
-              { index, keys: Object.keys(entry) },
-            );
-          }
-          const messagesUsed = parseNumber(entry.messages_used ?? entry.messagesUsed ?? entry.used);
-          if (messagesUsed === null) {
-            throw usageError(
-              'gemini',
-              'api',
-              'Gemini quota model_breakdown entry is missing usage',
-              { index, model },
-            );
-          }
-          return {
-            model,
-            messages_used: messagesUsed,
-            messages_limit: parseNumber(entry.messages_limit ?? entry.messagesLimit ?? entry.limit),
-            window_seconds: parseNumber(entry.window_seconds ?? entry.windowSeconds) ?? undefined,
-            window_reset_at: entry.window_reset_at || entry.windowResetAt || null,
-          };
-        })
-      : [];
-
-    return buildRecord('gemini', used, limit, seconds, resetAt, breakdown, tier, {
-      source_kind: 'authenticated_fetch',
-      source_path: '/v1internal:retrieveUserQuota',
-    });
+    error.code = 'USAGE_SOURCE_UNAVAILABLE';
+    error.details = { provider: 'gemini', surface: 'api' };
+    return error;
   }
 
   return Object.freeze({
     async getUsageInfo() {
       if (service === 'claude') return claudeUsage();
-      if (service === 'gemini') return geminiUsage();
+      if (service === 'gemini') throw geminiUsageUnavailable();
       throw usageError(service || 'unknown', 'api', `unsupported usage service: ${service}`);
     },
   });

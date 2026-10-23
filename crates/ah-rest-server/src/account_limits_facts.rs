@@ -36,6 +36,10 @@
 //! invalid (milestone AL10), that verdict replaces the derived `signed_in`
 //! until the account's credential files change or a collector succeeds
 //! again, so the periodic recomputation does not undo it.
+//!
+//! **A reported plan.** A plan tier a provider API collector recorded
+//! (milestone AL12b) is kept while the local metadata names none and the
+//! credential's kind is unchanged (`keep_reported_plan`).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
@@ -99,6 +103,7 @@ pub async fn recompute_credential_facts(
         if let Some(verdict) = collector_verdict(registry, &collectors, &facts.account_id) {
             facts.signed_in = verdict;
         }
+        keep_reported_plan(&mut facts, &stored_rows);
         let facts = &facts;
         let unchanged = stored_rows.iter().any(|stored| {
             stored.account_id == facts.account_id
@@ -113,6 +118,30 @@ pub async fn recompute_credential_facts(
         }
     }
     Ok(report)
+}
+
+/// Keep the plan tier this device's stored row states when the local
+/// metadata names none and the credential is of the same kind (milestone
+/// AL12b). A provider API collector records the plan its usage answer names
+/// (ChatGPT's `plan_type`, the Code Assist tier), which the stored credential
+/// of a Gemini login never states; without this, the next recomputation would
+/// blank it until the following collection. A plan the metadata does name
+/// (Claude's `subscriptionType`, a Codex id token's plan) is taken as derived.
+fn keep_reported_plan(
+    derived: &mut ah_account_limits::CredentialFacts,
+    stored_rows: &[ah_account_limits::CredentialFacts],
+) {
+    if derived.plan_tier.is_some() {
+        return;
+    }
+    derived.plan_tier = stored_rows
+        .iter()
+        .find(|stored| {
+            stored.account_id == derived.account_id
+                && stored.device_id == derived.device_id
+                && stored.credential_kind == derived.credential_kind
+        })
+        .and_then(|stored| stored.plan_tier.clone());
 }
 
 /// A refresh collector's verdict on `account_id`'s sign-in state (milestone

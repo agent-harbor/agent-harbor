@@ -18,9 +18,11 @@
 //!   operator's accounts), and scripting 429s, drift and sign-out from one
 //!   place is what makes every rule testable (duration reduction with the
 //!   injected clock).
-//! * Where a real collector is wanted (the signed-out test's invalid leg),
-//!   `ah-cred-test-server` replaces `api.anthropic.com` and the production
-//!   `AnthropicOauthUsageCollector` calls it.
+//! * Where a real collector is wanted (the signed-out test's invalid leg,
+//!   the never-refresh tests), `ah-cred-test-server` replaces
+//!   `api.anthropic.com`, `chatgpt.com` and `cloudcode-pa.googleapis.com`
+//!   (and the providers' token endpoints, which only count calls), and the
+//!   production collectors call it.
 //! * The account source is the production `RegistryAccountSource` over an
 //!   invented registry, except in the tests that need many accounts on one
 //!   host, which list invented `AccountRef`s directly.
@@ -36,9 +38,10 @@ use std::time::Duration;
 
 use ah_account_limits::{
     AccountHeaders, AccountLimitCollector, AccountRef, AnthropicOauthUsageCollector,
-    CollectContext, CollectError, CollectedLimits, CollectorId, CollectorOutcome, CollectorRank,
-    LimitProvider, LimitSource, ObservationId, ResetBasis, SignedInState, WindowKind,
-    WindowObservation, WindowStatus, WindowValues, model::CredentialKindFact,
+    ChatgptWhamUsageCollector, CollectContext, CollectError, CollectedLimits, CollectorId,
+    CollectorOutcome, CollectorRank, GoogleCodeAssistQuotaCollector, LimitProvider, LimitSource,
+    ObservationId, ResetBasis, SignedInState, WindowKind, WindowObservation, WindowStatus,
+    WindowValues, model::CredentialKindFact,
 };
 use ah_config_types::account_limits::AccountLimitsSettings;
 use ah_credentials::{Account, AgentSoftware, CredentialsConfig, types::AccountRegistry};
@@ -227,6 +230,7 @@ fn fixed_account(name: &str) -> ScheduledAccount {
             headers: AccountHeaders::default(),
             access_expires_at_ms: None,
             oauth_scopes: None,
+            google_cloud_project: None,
         },
         credential_generation: 7,
         credential_changed_at_ms: None,
@@ -1556,4 +1560,202 @@ async fn test_manual_refresh_dedupes_posts_for_a_running_refresh() {
     );
     manual_refresh_finished(&mut events, &next.refresh_id).await;
     assert_eq!(collector.calls.load(Ordering::SeqCst), 2);
+}
+
+/// An unsigned JWS whose claims are `claims`: the shape of a Codex access
+/// token, whose `exp` claim is its expiry (AL6). The signature part is a
+/// placeholder; nothing verifies it.
+fn unsigned_jwt(claims: serde_json::Value) -> String {
+    use base64::Engine as _;
+    let encode = |value: &serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+    };
+    format!(
+        "{}.{}.fixture-signature",
+        encode(&serde_json::json!({"alg": "none"})),
+        encode(&claims)
+    )
+}
+
+/// Milestone AL12b, the ChatGPT and Gemini legs of
+/// `test_api_collectors_never_use_refresh_tokens`. `account_ref_for`, the
+/// builder the daemon runtime uses, builds the `AccountRef` of a stored Codex
+/// ChatGPT login and of a stored Gemini CLI login, each with an access token
+/// that expired an hour before the test clock's now and a valid refresh
+/// token. Neither reference holds the refresh token; both production
+/// collectors answer `CredentialExpiredAwaitingAgentRefresh` without a
+/// request; a manual refresh of each is refused `AwaitingAgentRefresh` and a
+/// tick calls nothing; the fixture's usage endpoints and its OpenAI and
+/// Google token endpoints record zero calls (the counters are proven to count
+/// at the end); and both credential files are byte-identical afterwards.
+#[tokio::test]
+async fn test_api_collectors_never_use_refresh_tokens_chatgpt_and_gemini() {
+    use ah_cred_test_server::usage::{GOOGLE_OAUTH_TOKEN_CALLS, OPENAI_OAUTH_TOKEN_CALLS};
+    const CODEX_REFRESH: &str = "AL12BMARKER-scheduler-codex-refresh-9c8b";
+    const GEMINI_ACCESS: &str = "ya29.AL12BMARKER-scheduler-gemini-access-7d6e";
+    const GEMINI_REFRESH: &str = "1//AL12BMARKER-scheduler-gemini-refresh-5f4a";
+
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let base_url = format!("http://{address}");
+
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let codex = Account::new("work-c".to_string(), AgentSoftware::Codex);
+    let gemini = Account::new("work-g".to_string(), AgentSoftware::Gemini);
+    let mut accounts = AccountRegistry::new();
+    accounts.add_account(codex.clone());
+    accounts.add_account(gemini.clone());
+    ah_credentials::storage::save_registry(&registry, &accounts)
+        .await
+        .expect("write the fixture registry");
+    // Each access token expired an hour before the test clock's now; each
+    // refresh token is good.
+    let expired_ms = NOW - HOUR;
+    let codex_access = unsigned_jwt(serde_json::json!({ "exp": expired_ms / 1000 }));
+    let credentials = [
+        (
+            &codex,
+            serde_json::json!({ "auth_mode": "chatgpt", "tokens": {
+                "access_token": codex_access,
+                "refresh_token": CODEX_REFRESH,
+                "account_id": "acct-fixture-al12b-scheduler",
+            }}),
+        ),
+        (
+            &gemini,
+            serde_json::json!({ "oauth_creds.json": {
+                "access_token": GEMINI_ACCESS,
+                "refresh_token": GEMINI_REFRESH,
+                "token_type": "Bearer",
+                "expiry_date": expired_ms,
+            }}),
+        ),
+    ];
+    let mut before = Vec::new();
+    for (account, payload) in &credentials {
+        ah_credentials::storage::write_account_credentials(&registry, account, payload, None, None)
+            .await
+            .expect("write the fixture credential");
+        let path = ah_credentials::storage::credential_file_path(
+            &registry,
+            &account.name,
+            &account.agent,
+            false,
+        )
+        .expect("the credential path");
+        let bytes = std::fs::read(&path).expect("read the stored credential");
+        before.push((path, bytes));
+    }
+
+    let chatgpt_collector = Arc::new(ChatgptWhamUsageCollector::with_base_url(&base_url));
+    let gemini_collector = Arc::new(GoogleCodeAssistQuotaCollector::with_base_url(&base_url));
+    let ctx = CollectContext {
+        device_id: DEVICE.into(),
+        now_ms: NOW,
+    };
+    for (account, refresh_token, collector) in [
+        (
+            &codex,
+            CODEX_REFRESH,
+            chatgpt_collector.clone() as Arc<dyn AccountLimitCollector>,
+        ),
+        (
+            &gemini,
+            GEMINI_REFRESH,
+            gemini_collector.clone() as Arc<dyn AccountLimitCollector>,
+        ),
+    ] {
+        let reference = ah_credentials::account_limits::account_ref_for(&registry, account)
+            .await
+            .expect("a reference");
+        assert_eq!(
+            reference.access_expires_at_ms,
+            Some(expired_ms),
+            "{}",
+            account.name
+        );
+        assert!(
+            reference.headers.iter().all(|(_, value)| !value.contains(refresh_token)),
+            "{}: the refresh token is never in the reference",
+            account.name
+        );
+        assert!(collector.supports(&reference), "{}", account.name);
+        assert_eq!(
+            collector.collect(&reference, &ctx).await,
+            Err(CollectError::CredentialExpiredAwaitingAgentRefresh),
+            "{}",
+            account.name
+        );
+    }
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![chatgpt_collector, gemini_collector],
+    );
+    for account_id in ["codex:work-c", "gemini:work-g"] {
+        assert_eq!(
+            scheduler.refresh_account(account_id).await,
+            ManualRefreshOutcome::Refused(RefreshRefusal::AwaitingAgentRefresh),
+            "{account_id}: a manual refresh says the agent must refresh the credential"
+        );
+    }
+    harness.advance(HOUR);
+    scheduler.tick().await;
+
+    let calls = provider_state.usage_calls();
+    for key in [
+        "chatgpt",
+        "gemini",
+        "gemini_load_code_assist",
+        OPENAI_OAUTH_TOKEN_CALLS,
+        GOOGLE_OAUTH_TOKEN_CALLS,
+    ] {
+        assert_eq!(
+            calls.get(key).copied().unwrap_or(0),
+            0,
+            "no call under {key}"
+        );
+    }
+    for (path, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(path).expect("read the stored credential"),
+            bytes,
+            "the stored credential {} is untouched",
+            path.display()
+        );
+    }
+
+    // Positive control: each token endpoint's counter counts, under the key
+    // read above, so the zeros are evidence and not a misnamed key or a route
+    // the fixture does not serve.
+    let client = reqwest::Client::new();
+    for (path, key) in [
+        ("/oauth/token", OPENAI_OAUTH_TOKEN_CALLS),
+        ("/token", GOOGLE_OAUTH_TOKEN_CALLS),
+    ] {
+        let control = client
+            .post(format!("{base_url}{path}"))
+            .body("grant_type=refresh_token")
+            .send()
+            .await
+            .expect("reach the fixture token endpoint");
+        assert_eq!(control.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            provider_state.usage_calls().get(key).copied(),
+            Some(1),
+            "the token endpoint {path} counts a call"
+        );
+    }
+    provider.abort();
 }

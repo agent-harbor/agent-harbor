@@ -16,7 +16,11 @@
 //! * `POST /v1internal:retrieveUserQuota` (Gemini Code Assist;
 //!   `RetrieveUserQuotaResponse` in
 //!   `third-party/gemini-cli/packages/core/src/code_assist/types.ts`) —
-//!   [`gemini_quota_body`].
+//!   [`gemini_quota_body`];
+//! * `POST /v1internal:loadCodeAssist` (Gemini Code Assist, the call that
+//!   resolves the project and tier before `retrieveUserQuota`;
+//!   `LoadCodeAssistResponse` in the same `types.ts`) —
+//!   [`gemini_load_code_assist_body`] (milestone AL12b).
 //!
 //! A request without a bearer credential is answered 401, as the providers
 //! answer it. Otherwise each endpoint answers its scripted [`UsageReply`]
@@ -26,10 +30,17 @@
 //! calls are counted (`GET /api/usage/calls`), so tests can assert pacing,
 //! and the headers of its last request are kept by name (values only for the
 //! fixed, non-secret client headers, [`RECORDED_HEADER_VALUES`]), so tests
-//! can assert what a collector sends. `POST /v1/oauth/token`, the Anthropic
-//! token endpoint, only counts its calls ([`ANTHROPIC_OAUTH_TOKEN_CALLS`]):
-//! a collector must never refresh a credential (milestone AL12).
-//! Presented credentials are only checked for presence, never stored, logged
+//! can assert what a collector sends; the Gemini endpoints also keep their
+//! last request body (a project id and fixed client metadata, never a
+//! credential). The providers' token endpoints only count their calls: `POST
+//! /v1/oauth/token` (Anthropic, [`ANTHROPIC_OAUTH_TOKEN_CALLS`], milestone
+//! AL12), `POST /oauth/token` (OpenAI, [`OPENAI_OAUTH_TOKEN_CALLS`]) and `POST
+//! /token` (Google, [`GOOGLE_OAUTH_TOKEN_CALLS`], milestone AL12b): a
+//! collector must never refresh a credential. A `GET` of
+//! `/v1internal:retrieveUserQuota`, the request shape the retired Gemini
+//! browser collector made, is answered 405 and counted
+//! ([`GEMINI_QUOTA_GET_CALLS`]), so a test can show that nothing issues it any
+//! more. Presented credentials are only checked for presence, never stored, logged
 //! or echoed.
 //!
 //! The fixture bodies carry invented identifiers ([`USAGE_BODY_MARKERS`]) in
@@ -59,6 +70,8 @@ pub enum UsageFixture {
     Chatgpt,
     /// `POST /v1internal:retrieveUserQuota`.
     Gemini,
+    /// `POST /v1internal:loadCodeAssist`.
+    GeminiLoadCodeAssist,
 }
 
 impl UsageFixture {
@@ -68,6 +81,7 @@ impl UsageFixture {
             UsageFixture::Anthropic => "anthropic",
             UsageFixture::Chatgpt => "chatgpt",
             UsageFixture::Gemini => "gemini",
+            UsageFixture::GeminiLoadCodeAssist => "gemini_load_code_assist",
         }
     }
 
@@ -77,6 +91,7 @@ impl UsageFixture {
             UsageFixture::Anthropic => anthropic_usage_body(),
             UsageFixture::Chatgpt => chatgpt_usage_body(),
             UsageFixture::Gemini => gemini_quota_body(),
+            UsageFixture::GeminiLoadCodeAssist => gemini_load_code_assist_body(),
         })
     }
 }
@@ -183,6 +198,7 @@ pub(crate) struct UsageState {
     pub(crate) script: UsageScript,
     pub(crate) calls: BTreeMap<String, u64>,
     pub(crate) last_headers: BTreeMap<String, Vec<RecordedHeader>>,
+    pub(crate) last_bodies: BTreeMap<String, Value>,
 }
 
 /// The key the Anthropic OAuth token endpoint (`POST /v1/oauth/token`, the
@@ -192,6 +208,24 @@ pub(crate) struct UsageState {
 /// (`specs/Account-Limits-Dashboard.md` § Collectors).
 pub const ANTHROPIC_OAUTH_TOKEN_CALLS: &str = "anthropic_oauth_token";
 
+/// The key the OpenAI OAuth token endpoint (`POST /oauth/token`; Codex
+/// refreshes against `https://auth.openai.com/oauth/token`,
+/// `REFRESH_TOKEN_URL` in `third-party/codex/codex-rs/login/src/auth/manager.rs`)
+/// counts its calls under. A collector must never call it (milestone AL12b).
+pub const OPENAI_OAUTH_TOKEN_CALLS: &str = "openai_oauth_token";
+
+/// The key the Google OAuth token endpoint (`POST /token`; Gemini CLI's
+/// `google-auth-library` client refreshes against
+/// `https://oauth2.googleapis.com/token`) counts its calls under. A collector
+/// must never call it (milestone AL12b).
+pub const GOOGLE_OAUTH_TOKEN_CALLS: &str = "google_oauth_token";
+
+/// The key a `GET /v1internal:retrieveUserQuota` is counted under: the
+/// cookie-authenticated `GET` the retired Gemini browser collector issued
+/// (closed by milestone AL12b). The real RPC is a `POST`; nothing may issue
+/// the `GET` any more.
+pub const GEMINI_QUOTA_GET_CALLS: &str = "gemini_quota_get";
+
 /// The request headers whose values the fixture keeps: fixed, non-secret
 /// client headers. Every other header is recorded by name only, so a
 /// presented credential is never stored.
@@ -199,6 +233,9 @@ pub const RECORDED_HEADER_VALUES: &[&str] = &[
     "accept",
     "anthropic-beta",
     "anthropic-version",
+    // An account identifier, not a credential (Codex prints it in its
+    // backend client's `Debug`); the fixtures' values are invented.
+    "chatgpt-account-id",
     "content-type",
     "user-agent",
 ];
@@ -308,6 +345,25 @@ pub fn gemini_quota_body() -> Value {
     })
 }
 
+/// An invented `loadCodeAssist` body of an onboarded account: its current
+/// tier and the Code Assist project `retrieveUserQuota` is then called for.
+/// The project is one of the [`USAGE_BODY_MARKERS`]: a collector uses it for
+/// the next call only and stores it nowhere.
+pub fn gemini_load_code_assist_body() -> Value {
+    json!({
+        "currentTier": {
+            "id": "standard-tier",
+            "name": "Gemini Code Assist",
+            "description": "Fixture tier.",
+            "userDefinedCloudaicompanionProject": false,
+            "hasOnboardedPreviously": true
+        },
+        "allowedTiers": [{"id": "standard-tier", "isDefault": true}],
+        "cloudaicompanionProject": "fixture-project-al8",
+        "paidTier": null
+    })
+}
+
 fn has_bearer(headers: &HeaderMap) -> bool {
     headers
         .get(header::AUTHORIZATION)
@@ -322,12 +378,24 @@ fn gzip(body: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-fn respond(state: &AppState, fixture: UsageFixture, headers: &HeaderMap) -> Response {
+fn respond(
+    state: &AppState,
+    fixture: UsageFixture,
+    headers: &HeaderMap,
+    body: Option<&[u8]>,
+) -> Response {
     let reply = state.with_usage(|usage| {
         *usage.calls.entry(fixture.as_str().to_string()).or_default() += 1;
         usage
             .last_headers
             .insert(fixture.as_str().to_string(), recorded_headers(headers));
+        if let Some(body) = body {
+            // A JSON body is kept parsed; anything else as a string, so that
+            // a test sees it was not JSON.
+            let recorded = serde_json::from_slice(body)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
+            usage.last_bodies.insert(fixture.as_str().to_string(), recorded);
+        }
         usage.script.replies.get(&fixture).cloned()
     });
     let reply = if has_bearer(headers) {
@@ -364,30 +432,87 @@ fn respond(state: &AppState, fixture: UsageFixture, headers: &HeaderMap) -> Resp
 }
 
 pub(crate) async fn anthropic_usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    respond(&state, UsageFixture::Anthropic, &headers)
+    respond(&state, UsageFixture::Anthropic, &headers, None)
 }
 
 pub(crate) async fn chatgpt_usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    respond(&state, UsageFixture::Chatgpt, &headers)
+    respond(&state, UsageFixture::Chatgpt, &headers, None)
 }
 
-pub(crate) async fn gemini_quota(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    respond(&state, UsageFixture::Gemini, &headers)
+/// The Code Assist RPC a `/v1internal:<method>` path names.
+fn code_assist_method(uri: &axum::http::Uri) -> Option<UsageFixture> {
+    match uri.path() {
+        "/v1internal:retrieveUserQuota" => Some(UsageFixture::Gemini),
+        "/v1internal:loadCodeAssist" => Some(UsageFixture::GeminiLoadCodeAssist),
+        _ => None,
+    }
 }
 
-/// `POST /v1/oauth/token`: the Anthropic OAuth token endpoint. It only counts
-/// its calls ([`ANTHROPIC_OAUTH_TOKEN_CALLS`]) and refuses every grant, so a
-/// test can prove that nothing refreshed a credential against it.
-pub(crate) async fn anthropic_oauth_token(State(state): State<AppState>) -> Response {
+/// `POST /v1internal:retrieveUserQuota` and `POST /v1internal:loadCodeAssist`;
+/// any other method is 404.
+pub(crate) async fn code_assist_rpc(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    match code_assist_method(&uri) {
+        Some(fixture) => respond(&state, fixture, &headers, Some(&body)),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// A `GET` of a Code Assist RPC. For `/v1internal:retrieveUserQuota` it is
+/// the retired browser collector's request shape: counted under
+/// [`GEMINI_QUOTA_GET_CALLS`] and refused, as the real `POST`-only RPC
+/// refuses it. Every other `GET` is refused uncounted.
+pub(crate) async fn code_assist_rpc_get(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    if code_assist_method(&uri) == Some(UsageFixture::Gemini) {
+        count_call(&state, GEMINI_QUOTA_GET_CALLS);
+    }
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
+fn count_call(state: &AppState, key: &str) {
     state.with_usage(|usage| {
-        *usage.calls.entry(ANTHROPIC_OAUTH_TOKEN_CALLS.to_string()).or_default() += 1;
+        *usage.calls.entry(key.to_string()).or_default() += 1;
     });
+}
+
+/// A token endpoint's answer: every grant refused, so that nothing can
+/// refresh against the fixture even by mistake.
+fn refuse_grant() -> Response {
     (
         StatusCode::BAD_REQUEST,
         axum::Json(json!({"error": "invalid_grant",
             "error_description": "Fixture token endpoint refuses every grant."})),
     )
         .into_response()
+}
+
+/// `POST /v1/oauth/token`: the Anthropic OAuth token endpoint. It only counts
+/// its calls ([`ANTHROPIC_OAUTH_TOKEN_CALLS`]) and refuses every grant, so a
+/// test can prove that nothing refreshed a credential against it.
+pub(crate) async fn anthropic_oauth_token(State(state): State<AppState>) -> Response {
+    count_call(&state, ANTHROPIC_OAUTH_TOKEN_CALLS);
+    refuse_grant()
+}
+
+/// `POST /oauth/token`: the OpenAI OAuth token endpoint. It only counts its
+/// calls ([`OPENAI_OAUTH_TOKEN_CALLS`]) and refuses every grant.
+pub(crate) async fn openai_oauth_token(State(state): State<AppState>) -> Response {
+    count_call(&state, OPENAI_OAUTH_TOKEN_CALLS);
+    refuse_grant()
+}
+
+/// `POST /token`: the Google OAuth token endpoint. It only counts its calls
+/// ([`GOOGLE_OAUTH_TOKEN_CALLS`]) and refuses every grant.
+pub(crate) async fn google_oauth_token(State(state): State<AppState>) -> Response {
+    count_call(&state, GOOGLE_OAUTH_TOKEN_CALLS);
+    refuse_grant()
 }
 
 pub(crate) async fn set_script(

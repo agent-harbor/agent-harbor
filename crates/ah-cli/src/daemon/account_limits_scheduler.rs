@@ -25,8 +25,10 @@
 //! * the accounts of the registry this daemon's configuration names, each
 //!   with the `AccountRef` `ah_credentials::account_limits::account_ref_for`
 //!   builds (never a refresh token);
-//! * the collectors: `anthropic.oauth_usage` today (milestone AL12 adds the
-//!   others; AL13 the browser collector);
+//! * the rank-2 collectors (`collectors()`): `anthropic.oauth_usage`
+//!   (milestones AL10/AL12), `openai_chatgpt.wham_usage` and
+//!   `google_code_assist.retrieve_user_quota` (AL12b); AL13 adds the browser
+//!   collector;
 //! * the daemon database, this host's device id, the system clock and a
 //!   random jitter.
 //!
@@ -89,10 +91,40 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
         }),
         accounts: Arc::new(RegistryAccountSource::new(registry)),
         sessions: Arc::new(DatabaseSessionActivity::new(database, org_id)),
-        collectors: vec![Arc::new(
-            ah_account_limits::AnthropicOauthUsageCollector::for_daemon(),
-        )],
+        collectors: collectors(),
         clock: Arc::new(SystemClock),
         jitter: Arc::new(RandomJitter),
     }))
+}
+
+/// The collectors a device daemon runs, for unattended refresh and the
+/// manual refresh alike (REST, `ah credentials status --refresh` and the
+/// WebUI's Refresh button all reach this scheduler). Each calls its
+/// provider's origin; only the `test-support` build the `ah-cli` tests spawn
+/// honours a loopback override (`ah_account_limits::api_collectors`).
+fn collectors() -> Vec<Arc<dyn ah_account_limits::AccountLimitCollector>> {
+    vec![
+        Arc::new(ah_account_limits::AnthropicOauthUsageCollector::for_daemon()),
+        Arc::new(ah_account_limits::ChatgptWhamUsageCollector::for_daemon()),
+        Arc::new(ah_account_limits::GoogleCodeAssistQuotaCollector::for_daemon()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Milestone AL12b: the daemon registers the three rank-2 collectors.
+    #[test]
+    fn the_daemon_registers_every_provider_api_collector() {
+        let ids: Vec<&str> = collectors().iter().map(|collector| collector.id().as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "anthropic.oauth_usage",
+                "openai_chatgpt.wham_usage",
+                "google_code_assist.retrieve_user_quota",
+            ]
+        );
+    }
 }

@@ -19,7 +19,7 @@
   "Current state" section first. It lists what exists today, and it records
   four defects filed while planning:
 
-  - =issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org=
+  - =issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org= (resolved by AL12b and deleted, 2026-10-23)
   - =issues/2026-10-21-usage-observations-merge-the-5-hour-and-weekly-windows-into-one-record.org=
   - =issues/2026-10-21-the-production-credentials-rest-api-serves-an-always-empty-in-memory-provider.org=
   - =issues/2026-10-21-cli-credentials-spec-omits-refresh-usage.org= (resolved by AL11 and deleted, 2026-10-23)
@@ -2481,7 +2481,7 @@
 
 ** AL12b: Provider API collectors: ChatGPT/Codex and Gemini
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL12
    :complexity: large
    :END:
@@ -2503,49 +2503,194 @@
     milestone also fixes the Gemini endpoint issue. Split out of AL12 on
     2026-10-23 (see AL11 Status).
 
+
+*** Status
+    Partially completed (2026-10-23). Both collectors, their fixtures, the
+    registration and the Gemini issue fix are in; every automated
+    verification passes under cargo nextest. The just-recipe leg waits on
+    the snapshot daemon, and the live step (below) on the batched re-pin.
+
+    - *Collectors.* =ChatgptWhamUsageCollector= and
+      =GoogleCodeAssistQuotaCollector= in
+      =crates/ah-account-limits/src/api_collectors.rs=, beside the Claude
+      one and sharing its HTTP path (=CollectorHttp=, =send=: no redirects,
+      the 20 s timeout, the 1 MiB body bound, the status mapping), so all
+      three map 401 to =Invalid=, 403 to =NoUsageScope= (non-destructive, as
+      AL12's review fix), 429 and a 503 with =Retry-After= to =Throttled=,
+      and an unknown body to =Drift=. Each answers
+      =CredentialExpiredAwaitingAgentRefresh= for an expired access token
+      before any request. The windows come from AL8's parsers
+      (=UsageEndpoint::parse=); =parse_chatgpt_wham_plan_type= was added to
+      =bodies.rs=.
+    - *Client headers (cited in the constants' docs).* ChatGPT:
+      =CHATGPT_WHAM_USAGE_CLIENT_HEADERS= = =user-agent: codex-cli= (the
+      fixed fallback of Codex's backend =Client::headers=,
+      =third-party/codex/codex-rs/backend-client/src/client.rs=; the
+      configured agent string carries the OS and version and is not a fixed
+      value) and =accept: application/json=; the bearer and
+      =ChatGPT-Account-Id= are the =AccountRef='s. Gemini:
+      =CODE_ASSIST_CLIENT_HEADERS= = =content-type: application/json=
+      (=CodeAssistServer.requestPost=,
+      =third-party/gemini-cli/packages/core/src/code_assist/server.ts=) and
+      =accept=; the =loadCodeAssist= body is =setupUser='s (=metadata=
+      ={ideType: IDE_UNSPECIFIED, platform: PLATFORM_UNSPECIFIED,
+      pluginType: GEMINI}=, plus =cloudaicompanionProject= and
+      =duetProject= when a project is configured), and =retrieveUserQuota=
+      gets ={project}= as =refreshUserQuota= sends it. Kept in
+      =ah-account-limits= (the dependency-closure rule).
+    - *Which accounts.* ChatGPT: limit provider =openai-chatgpt= with a
+      bearer *and* a ChatGPT account id (the backend picks the workspace by
+      it, and Codex always sends it when its login has one); an API key is
+      =openai-api= and has no usage API. Gemini: limit provider
+      =google-code-assist= and agent =gemini= (Antigravity's quota RPC is
+      unconfirmed); a Gemini API key is =google-api=. The collector never
+      onboards: an account with no =currentTier= is =Unsupported=, as is
+      one whose service names no project and whose login configures none
+      (Gemini CLI's =ProjectIdRequiredError=). A =loadCodeAssist= body with
+      none of the response's members is =Drift=.
+    - *AccountRef (ah-credentials, minimal).*
+      =crates/ah-credentials/src/account_limits/account_ref.rs= only, plus
+      =jwt_claims= made =pub(super)= in =facts.rs=: a Gemini CLI login
+      (=oauth_creds.json.access_token=, multi-file or bare) yields an
+      =authorization= bearer (=provider_headers= maps Gemini to API keys
+      only and is not touched, so the proxy is unchanged); a Codex login
+      that stores no account id gets it from the id token's
+      =https://api.openai.com/auth.chatgpt_account_id= claim; a new
+      =AccountRef::google_cloud_project= carries a stored
+      =GOOGLE_CLOUD_PROJECT= / =GOOGLE_CLOUD_PROJECT_ID= (the variables
+      Gemini CLI reads). No refresh token is copied (tested).
+    - *Plan tier.* ChatGPT =plan_type= and the Code Assist tier
+      (=paidTier.id=, else =currentTier.id=, =setupUser='s order) come back
+      as =CollectedLimits::facts= (=source provider_api=). The scheduler
+      (=merge_collected_facts= in =ah-rest-server='s scheduler) now changes
+      only the plan tier of this device's stored facts instead of upserting
+      the collector's row whole, and writes nothing when the plan is
+      unchanged; the AL6 recomputation (=keep_reported_plan= in
+      =account_limits_facts.rs=) keeps a stored plan while the metadata
+      names none and the credential kind is unchanged. AL4b's PLAN column
+      shows it (the CLI e2e asserts =pro= and =standard-tier=).
+    - *Registration.* =collectors()= in
+      =crates/ah-cli/src/daemon/account_limits_scheduler.rs= registers the
+      three collectors; the manual refresh (REST, CLI =--refresh=, the
+      WebUI button) runs on the same scheduler, so it picks them up. Their
+      base URLs are overridable only in a =test-support= build, for loopback
+      URLs (=AH_ACCOUNT_LIMITS_TEST_CHATGPT_BASE_URL=,
+      =AH_ACCOUNT_LIMITS_TEST_GEMINI_BASE_URL=); the CLI tests set or remove
+      all three overrides together, so no test daemon can reach a real
+      provider.
+    - *"No refresh source" messages.* =no_refresh_source= in
+      =crates/ah-cli/src/credentials/status.rs= names the reason per
+      account: an API key (=anthropic-api=, =openai-api=) has no usage API;
+      a Gemini API key reports no limits; a ChatGPT login without its
+      account id; a Gemini login with no Code Assist tier or project; a
+      Claude login without =user:profile=; the setup-token text is AL12's.
+    - *Gemini issue (closed by deletion).*
+      =issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org=
+      is deleted. The cookie =GET= was removed, not repointed (no
+      gemini.google.com quota API is known): =geminiUsage= and its helpers
+      left =crates/ah-cli/src/browser_usage_runtime.js=, which now throws
+      =USAGE_SOURCE_UNAVAILABLE= for =gemini= with no request;
+      =electron-app/.../adapters/gemini/usage.ts= is deleted and the
+      =GeminiAdapter= falls back to the base adapter's fail-closed
+      =getUsageInfo=; =ah credentials refresh-usage --fixture-json= skips
+      Gemini accounts with the reason and the =--provider
+      google-code-assist= command. The spec's Current state, Implementation
+      Status and Provider sources rows, and AH-Browser M5's entries, say so.
+    - *Fixtures.* =ah-cred-test-server/src/usage.rs=: =POST
+      /v1internal:loadCodeAssist= (=UsageFixture::GeminiLoadCodeAssist=,
+      scriptable like the others), the last request body of the Code Assist
+      RPCs, =chatgpt-account-id= among the recorded header values, =POST
+      /oauth/token= (OpenAI) and =POST /token= (Google) that only count
+      calls, and a =GET= of the quota path counted under
+      =gemini_quota_get= (the negative control). The router reads a =:= in
+      a path as a parameter, so one route, =/v1internal:rpc=, dispatches
+      the Code Assist methods by path.
+    - *Weak spots.* The ChatGPT =User-Agent= and the Gemini request bodies
+      are read from the client sources, not observed on the wire; the live
+      step confirms them. After the AL6 recomputation rewrites a row, the
+      plan's source reads "the stored credential or registry telemetry"
+      rather than "the provider API". The =loadCodeAssist= parser lives in
+      =api_collectors.rs=, not =bodies.rs=; AL24 must give it variants too.
+      =loadCodeAssist= is called on every collection (two calls per
+      collection, one per-host-cap slot). The "no refresh source" texts are
+      inferred from the limit provider, so with =provider_api= disabled in
+      =collectors= they still name the credential's reason.
+
 *** Deliverables
-    - [ ] Fixture endpoints for ChatGPT and Gemini in =crates/ah-cred-test-server/src/usage.rs= (they already answer, script and count; add =loadCodeAssist= and the token endpoints the legs need).
-    - [ ] Two collectors reusing AL8's body parsers, with base URLs overridable for tests only. Their fixed client headers are constants beside the collectors, cited to the client source (as AL12's).
-    - [ ] Fix issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org: remove or repoint the cookie GET in =browser_usage_runtime.js= and =adapters/gemini/usage.ts=. Close the issue.
+    - [x] Fixture endpoints for ChatGPT and Gemini in =crates/ah-cred-test-server/src/usage.rs= (they already answered, scripted and counted; added =loadCodeAssist=, the OpenAI and Google token endpoints and the retired-=GET= counter).
+    - [x] Two collectors reusing AL8's body parsers, with base URLs overridable for tests only. Their fixed client headers are constants beside the collectors (=CHATGPT_WHAM_USAGE_CLIENT_HEADERS=, =CODE_ASSIST_CLIENT_HEADERS=), cited to the client source (as AL12's).
+    - [x] Fixed issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org: removed the cookie GET in =browser_usage_runtime.js= and =adapters/gemini/usage.ts= (no served endpoint to repoint to). The issue is closed by deletion.
 
 *** Verification
     - test_name: e2e_chatgpt_wham_usage_collector_produces_windows
       file: crates/ah-account-limits/tests/api_collectors.rs
-      description: Primary, secondary, additional_rate_limits and credits map to windows. ChatGPT-Account-Id is sent. plan_type lands in the credential facts.
-      status: pending
+      description: Primary, secondary, additional_rate_limits and credits map to rolling_5h, weekly, rolling_5h/codex_other and credits (provider_api, source_detail /backend-api/wham/usage). ChatGPT-Account-Id is sent with Codex's fixed headers and no other credential-bearing header. plan_type lands in the credential facts. A reference without an account id, or an API key, is unsupported and makes no call.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run inside scripts/nix-env.sh -p ah-account-limits -p ah-cred-test-server: 103 of 103; red when supports() stops requiring the account id, and when the plan facts are dropped)
+      allowed_mocks: ah-cred-test-server replaces chatgpt.com (no real accounts in CI, external determinism).
     - test_name: e2e_gemini_retrieve_user_quota_collector_produces_bucket_windows
       file: crates/ah-account-limits/tests/api_collectors.rs
-      description: loadCodeAssist then a retrieveUserQuota POST with {project}. Each bucket becomes a window with used_percent = (1 - remainingFraction) * 100 and reset_at = resetTime. currentTier becomes the plan tier.
-      status: pending
-      negative_control: A GET to the old gemini.google.com path is never issued (fixture call log).
+      description: loadCodeAssist (Gemini CLI's body) then a retrieveUserQuota POST with {project} from loadCodeAssist. Each bucket becomes an other/<modelId>/<tokenType> window with used_percent = (1 - remainingFraction) * 100 and reset_at = resetTime. currentTier (or paidTier) becomes the plan tier. A configured project is named and used when the service names none; not onboarded or no project is Unsupported with no quota call.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run inside scripts/nix-env.sh -p ah-account-limits -p ah-cred-test-server: 103 of 103; red when the quota RPC is sent as a GET, when loadCodeAssist's answer is ignored, and when the plan facts are dropped)
+      negative_control: A GET of the quota path (the retired gemini.google.com request shape) is never issued: the fixture counts it under gemini_quota_get, and usage_fixtures_count_token_calls_and_the_retired_quota_get proves the counter counts.
+      allowed_mocks: ah-cred-test-server replaces cloudcode-pa.googleapis.com.
     - test_name: test_api_collectors_never_use_refresh_tokens_chatgpt_and_gemini
       file: crates/ah-rest-server/tests/account_limits_scheduler.rs
-      description: The ChatGPT and Gemini legs of AL12's test (expired access token, valid refresh token: CredentialExpiredAwaitingAgentRefresh, zero token-endpoint calls, byte-identical credential file).
-      status: pending
+      description: The ChatGPT and Gemini legs of AL12's test. account_ref_for builds both references from a fixture registry (expired access token, valid refresh token) with no refresh token in them; both collectors return CredentialExpiredAwaitingAgentRefresh; a manual refresh of each is refused AwaitingAgentRefresh and a tick calls nothing; the usage endpoints and the OpenAI and Google token endpoints record zero calls, then a positive control proves each token counter counts; both credential files are byte-identical.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run inside scripts/nix-env.sh -p ah-credentials -p ah-rest-server, selection test(account_limits) | binary(account_limits_api) | binary(account_limits_scheduler) | test(account_ref): 60 of 60; red when the collectors ignore access_expired, and when they post to /oauth/token and /token on an expired token)
+      allowed_mocks: ah-cred-test-server replaces the providers and their token endpoints.
     - test_name: test_api_collectors_map_401_429_and_drift_chatgpt_and_gemini
       file: crates/ah-account-limits/tests/api_collectors.rs
-      description: The ChatGPT and Gemini legs: the scripted 401, 429 + Retry-After and drifted bodies map to Invalid, Throttled{retry_after} and Drift. Error values contain no body text.
-      status: pending
+      description: The ChatGPT and Gemini legs: the scripted 401, 403, 429 + Retry-After and drifted bodies map to Invalid, NoUsageScope, Throttled{retry_after} and Drift, one call each (for Gemini at retrieveUserQuota and at loadCodeAssist, which then makes no quota call). Error values contain no body text and no credential. An expired access token makes no call at all.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run inside scripts/nix-env.sh -p ah-account-limits: 103 of 103 with the fixture server's; red when 403 maps to Invalid)
+      allowed_mocks: ah-cred-test-server replaces the providers.
+    - test_name: e2e_manual_refresh_reaches_the_chatgpt_and_gemini_fixtures
+      file: crates/ah-cli/tests/credentials_status.rs
+      description: Added. The real ah against the daemon it starts, collectors pointed at the fixture: status --refresh --provider openai-chatgpt calls wham/usage once for the login with an account id, explains the one without, and the table shows 23 %/47 %, PLAN pro and AGE api; --provider google-code-assist calls loadCodeAssist and retrieveUserQuota once each and --json lists the buckets as provider_api windows with plan standard-tier; no token endpoint and no retired GET is called, and status --json passes the operator's leak count (0 lines matching bearer|sk-|ya29|eyJ).
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run inside scripts/nix-env.sh -p ah-cli, selection binary(credentials_status) | binary(credentials_commands) | binary(cli_doc_flag_parity) and the new unit tests: 60 of 61, the failure being the known cli_doc_flag_parity fix-proxy-trust one)
+      allowed_mocks: ah-cred-test-server replaces the providers.
+    - test_name: account_ref_carries_the_chatgpt_account_id
+      file: crates/ah-credentials/src/account_limits/account_ref.rs
+      description: Added. A Codex login's reference carries its ChatGPT account id, stored or from the id token claim, never the refresh token; an API key carries none.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run inside scripts/nix-env.sh, the ah-credentials/ah-rest-server selection above: 60 of 60)
+    - test_name: account_ref_carries_a_gemini_login_and_its_project
+      file: crates/ah-credentials/src/account_limits/account_ref.rs
+      description: Added. A Gemini CLI OAuth login (multi-file or bare) yields its bearer, access expiry and configured project, never the refresh token, as google-code-assist; a Gemini API key keeps its API-key headers and google-api.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run inside scripts/nix-env.sh, the ah-credentials/ah-rest-server selection above: 60 of 60)
+    - test_name: e2e_usage_gemini_adapter_makes_no_quota_request
+      file: crates/ah-cli/tests/browser_instance.rs
+      description: Added (replaces e2e_usage_gemini_adapter_returns_window, which passed only because its fixture served the request shape the adapter made). ah browser run-script --service gemini fails with USAGE_SOURCE_UNAVAILABLE and the fixture origin sees no request for the quota path. Its Electron twin of the same name in electron-app/src/main/browser-automation/adapters/__tests__/usage-adapters.test.ts asserts the adapter rejects with NotImplemented and requests no quota path.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run inside scripts/nix-env.sh -p ah-cli, in the selection above; the Electron Playwright file passes 3 of 3)
     - test_name: just test-rust-package ah-account-limits api_collectors
       description: The collector tests.
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; the tests pass under cargo nextest, above)
+
+    Also run (2026-10-23): ah-cred-test-server's mock_server (with the new usage_fixtures_count_token_calls_and_the_retired_quota_get), the dependency_closure test, the ah-cli unit tests no_refresh_source_names_the_reason_for_each_kind_of_account, gemini_accounts_have_no_browser_usage_source, the_browser_usage_runtime_makes_no_gemini_quota_request and the_daemon_registers_every_provider_api_collector; eslint on the touched JS/TS; tsc --noEmit for electron-app reports only two pre-existing errors in chat-history-gemini.test.ts, a file this milestone does not touch.
 
 *** Manual steps required
-    NEEDS-LIVE (the operator, on their workstation, with their own accounts):
+    NEEDS-LIVE (the operator, on their workstation, with their own accounts,
+    after the batched re-pin; unattended refresh may stay off):
 
-    1. =ah credentials status --refresh --provider openai-chatgpt= and
-       =--provider google-code-assist= (unattended refresh may stay off).
-    2. Success looks like this:
-       - every Codex account matches Codex =/status=;
-       - every Gemini account shows its buckets, matching Gemini CLI =/stats= (or =/model=);
-       - AGE reads "api".
-    3. Run =ah credentials status --json | grep -ciE 'bearer|sk-|ya29|eyJ'=. It must print =0= (a count, so that a match never prints the secret itself).
-    4. Record any parser drift as an issue with the response shape (values replaced), never the response itself. Once AL22 (opt-in breakage telemetry, [[file:../specs/Breakage-Ingestion-API.md][Breakage-Ingestion-API.md]]) lands, an opted-in installation reports parser drift automatically; this manual record is then needed only where reporting is off.
+    1. =ah credentials status --refresh --provider openai-chatgpt=. Every
+       Codex account's 5H and WEEKLY match Codex =/status= within 1 point,
+       and their resets within a minute; PLAN shows the ChatGPT plan; AGE
+       reads "api".
+    2. =ah credentials status --refresh --provider google-code-assist=.
+       Every Gemini account shows its buckets (=ah credentials status
+       <account>= or =--json=), matching Gemini CLI =/stats= (or =/model=);
+       PLAN shows the Code Assist tier; AGE reads "api". Report whether the
+       buckets' resets fall on a daily boundary (the window kind stays
+       =other= until that is known).
+    3. Run =ah credentials status --json | grep -ciE 'bearer|sk-|ya29|eyJ'=.
+       It must print =0= (a count, so that a match never prints the secret
+       itself).
+    4. Record any parser drift as an issue with the response shape (values
+       replaced), never the response itself. Once AL22 lands, an opted-in
+       installation reports parser drift automatically.
 
 *** Modules to Study & Entry Points
-    - =third-party/codex/codex-rs/backend-client/src/client/rate_limit_resets.rs= (path styles), =codex-backend-openapi-models/src/models/rate_limit_status_payload.rs=.
-    - =third-party/gemini-cli/packages/core/src/code_assist/server.ts= =retrieveUserQuota=, =loadCodeAssist=; =config/config.ts= =refreshUserQuotaIfStale=.
-    - =crates/ah-credentials/src/provider_headers.rs= (account-bound headers); =crates/ah-credentials/src/health.rs= (how stored credentials are read for probes).
+    - =crates/ah-account-limits/src/api_collectors.rs= (the three collectors); =crates/ah-account-limits/src/bodies.rs=.
+    - =crates/ah-credentials/src/account_limits/account_ref.rs=; =crates/ah-rest-server/src/account_limits/scheduler.rs= (=merge_collected_facts=); =crates/ah-rest-server/src/account_limits_facts.rs= (=keep_reported_plan=).
+    - =third-party/codex/codex-rs/backend-client/src/client.rs= (=Client::headers=), =client/rate_limit_resets.rs=; =third-party/gemini-cli/packages/core/src/code_assist/server.ts=, =setup.ts=, =config/config.ts= =refreshUserQuota=.
 
 ** AL19: Agent-screen collector: the agents' own usage screens, headless
    :PROPERTIES:

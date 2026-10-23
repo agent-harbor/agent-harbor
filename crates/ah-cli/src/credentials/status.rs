@@ -1060,6 +1060,47 @@ fn is_setup_token(account: Option<&AccountLimits>) -> bool {
     })
 }
 
+/// Why no collector could refresh `account` (`no_collector`), in plain
+/// words: what the account's credential is and where its limits come from
+/// instead (`specs/Account-Limits-Dashboard.md` § Provider sources; the
+/// collectors' conditions are in `ah_account_limits::api_collectors`).
+fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
+    if is_setup_token(account) {
+        return "no refresh source: a Claude setup token cannot read the usage API (Claude Code \
+                itself never calls it with one); its limits appear when the proxy carries the \
+                account's traffic";
+    }
+    let Some(account) = account else {
+        return "no refresh source yet for this account";
+    };
+    match (account.limit_provider.as_str(), account.agent.as_str()) {
+        ("anthropic-api" | "openai-api", _) => {
+            "no refresh source: an API key has no usage API; its rate limits appear when the \
+             proxy carries the account's traffic"
+        }
+        ("google-api", _) => "no refresh source: a Gemini API key reports no usage limits",
+        ("anthropic", _) => {
+            "no refresh source: this Claude login may not read the usage API (it lacks the \
+             user:profile scope, or the provider refused it); its limits appear when the proxy \
+             carries the account's traffic"
+        }
+        ("openai-chatgpt", _) => {
+            "no refresh source: the usage API needs the ChatGPT account id, which this stored \
+             login does not name, or the provider refused it the usage API; its limits appear \
+             when the proxy carries the account's traffic"
+        }
+        ("google-code-assist", "gemini") => {
+            "no refresh source: Code Assist names no tier or project for this login (Gemini \
+             CLI sets the account up on its first run), or the provider refused it the quota \
+             API"
+        }
+        ("google-code-assist", _) => {
+            "no refresh source yet: this agent's quota API is not confirmed"
+        }
+        _ => "no refresh source yet for this account",
+    }
+}
+
 /// How one account's refresh went.
 fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_ms: i64) -> String {
     use ah_rest_api_contract::refresh_reason as reason;
@@ -1084,11 +1125,7 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
     };
     match outcome {
         reason::OK => format!("refreshed from the provider API ({windows} windows)"),
-        reason::NO_COLLECTOR if is_setup_token(account) => "no refresh source: a Claude setup \
-             token cannot read the usage API (Claude Code itself never calls it with one); its \
-             limits appear when the proxy carries the account's traffic"
-            .to_string(),
-        reason::NO_COLLECTOR => "no refresh source yet for this account".to_string(),
+        reason::NO_COLLECTOR => no_refresh_source(account).to_string(),
         reason::AWAITING_AGENT_REFRESH => "the access token has expired; it is renewed the next \
              time the agent runs with this account (a refresh never renews a credential)"
             .to_string(),
@@ -2193,6 +2230,36 @@ mod tests {
             },
             ..account(Vec::new())
         }
+    }
+
+    /// Milestone AL12b: an account no collector can refresh is told why in
+    /// terms of its credential: API keys have no usage API, a Gemini key no
+    /// limits at all, a ChatGPT login needs its account id, a Gemini login
+    /// needs a Code Assist setup; only an agent with no collector at all is
+    /// "no refresh source yet".
+    #[test]
+    fn no_refresh_source_names_the_reason_for_each_kind_of_account() {
+        let phrase = |agent: &str, provider: &str| {
+            let account = bare(agent, "work-a", provider);
+            no_refresh_source(Some(&account))
+        };
+        assert!(phrase("codex", "openai-api").contains("an API key has no usage API"));
+        assert!(phrase("claude", "anthropic-api").contains("an API key has no usage API"));
+        assert!(
+            phrase("gemini", "google-api").contains("a Gemini API key reports no usage limits")
+        );
+        assert!(phrase("codex", "openai-chatgpt").contains("ChatGPT account id"));
+        assert!(phrase("gemini", "google-code-assist").contains("Code Assist names no tier"));
+        assert!(phrase("agy", "google-code-assist").contains("not confirmed"));
+        assert!(phrase("claude", "anthropic").contains("user:profile"));
+        assert_eq!(
+            phrase("copilot", "github-copilot"),
+            "no refresh source yet for this account"
+        );
+        assert_eq!(
+            no_refresh_source(None),
+            "no refresh source yet for this account"
+        );
     }
 
     fn facts(kind: Option<&str>) -> AccountCredentialFacts {

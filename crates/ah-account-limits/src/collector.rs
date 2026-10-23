@@ -159,6 +159,13 @@ pub struct AccountRef {
     /// when it does not. A collector whose endpoint requires a scope does not
     /// call with a credential known to lack it.
     pub oauth_scopes: Option<Vec<String>>,
+    /// The Google Cloud project a Gemini CLI login is configured to use
+    /// (Gemini CLI reads it from `GOOGLE_CLOUD_PROJECT` or
+    /// `GOOGLE_CLOUD_PROJECT_ID`), when the stored credential states one;
+    /// `None` otherwise. An identifier, not a credential: the Code Assist
+    /// collector names it in `loadCodeAssist` and falls back to it when the
+    /// service names no project of its own.
+    pub google_cloud_project: Option<String>,
 }
 
 impl AccountRef {
@@ -328,6 +335,7 @@ mod tests {
             headers,
             access_expires_at_ms: Some(1_000),
             oauth_scopes: None,
+            google_cloud_project: None,
         };
         let printed = format!("{account:?}");
         assert!(

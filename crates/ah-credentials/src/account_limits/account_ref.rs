@@ -6,17 +6,22 @@
 //!
 //! The scheduler and the manual-refresh path read the registry here and pass
 //! the collector only what one call needs: the account's identity, its limit
-//! provider, the account-bound request headers ([`provider_headers`]) and
-//! the access credential's expiry. The stored payload is parsed in memory,
+//! provider, the account-bound request headers ([`provider_headers`], plus
+//! the two a collector needs and the proxy does not: a Gemini CLI login's
+//! bearer and a ChatGPT account id read from the id token; milestone AL12b),
+//! the access credential's expiry, the OAuth scopes and a Gemini login's
+//! configured Google Cloud project. The stored payload is parsed in memory,
 //! its raw bytes are wiped when dropped, and the refresh token is never
 //! copied anywhere: a collector has nothing to refresh with.
 
+use ah_account_limits::api_collectors::CHATGPT_ACCOUNT_ID_HEADER;
 use ah_account_limits::{AccountHeaders, AccountRef, account_id, limit_provider_for};
+use ah_domain_types::AgentSoftware;
 
 use super::credential_shape_from_stored;
-use super::facts::{MAX_CREDENTIAL_BYTES, StoredCredentialMetadata, kind_fact};
+use super::facts::{MAX_CREDENTIAL_BYTES, StoredCredentialMetadata, jwt_claims, kind_fact};
 use crate::config::CredentialsConfig;
-use crate::provider_headers::{credential_info_from_stored, provider_headers};
+use crate::provider_headers::{credential_info_from_stored, json_string_at, provider_headers};
 use crate::types::Account;
 
 /// Why no [`AccountRef`] can be built for an account. None of these is an
@@ -69,12 +74,27 @@ pub async fn account_ref_for(
     let payload: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| AccountRefUnavailable::Unreadable)?;
 
-    let (provider_kind, info) = credential_info_from_stored(account.agent, &payload)
-        .ok_or(AccountRefUnavailable::NoPresentableCredential)?;
+    let headers = match credential_info_from_stored(account.agent, &payload) {
+        Some((provider_kind, info)) => {
+            let mut headers = provider_headers(provider_kind.name(), &info);
+            // A ChatGPT login whose payload does not store its account id
+            // still names it in its id token, as Codex reads it.
+            if account.agent == AgentSoftware::Codex
+                && info.is_oauth()
+                && !headers.contains_key(CHATGPT_ACCOUNT_ID_HEADER)
+            {
+                if let Some(account_id) = chatgpt_account_id_claim(&payload) {
+                    headers.insert(CHATGPT_ACCOUNT_ID_HEADER.to_string(), account_id);
+                }
+            }
+            headers.into_iter().collect()
+        }
+        None => gemini_oauth_headers(account.agent, &payload)
+            .ok_or(AccountRefUnavailable::NoPresentableCredential)?,
+    };
     let shape = credential_shape_from_stored(account.agent, &payload);
     let stored = StoredCredentialMetadata::from_payload(account.agent, &payload);
     let credential_kind = account.credential_kind.or(stored.kind).map(kind_fact);
-    let headers = AccountHeaders::new(provider_headers(provider_kind.name(), &info));
 
     Ok(AccountRef {
         account_id: account_id(account.agent, &account.name),
@@ -82,10 +102,62 @@ pub async fn account_ref_for(
         account_name: account.name.clone(),
         limit_provider: limit_provider_for(account.agent, shape),
         credential_kind,
-        headers,
+        headers: AccountHeaders::new(headers),
         access_expires_at_ms: stored.access_expires_at.map(|at| at.timestamp_millis()),
         oauth_scopes: oauth_scopes(&payload),
+        google_cloud_project: google_cloud_project(account.agent, &payload),
     })
+}
+
+/// The bearer header of a Gemini CLI Google OAuth login (the access token of
+/// `oauth_creds.json`, under that name in a multi-file payload or at the top
+/// of a bare one), for the Code Assist collector. Only the access token:
+/// `refresh_token` stays in the payload. `provider_headers`' Gemini mapping
+/// presents API keys alone (the proxy's Gemini route takes no OAuth token),
+/// so this mapping is the collector's and is not added there.
+fn gemini_oauth_headers(
+    agent: AgentSoftware,
+    payload: &serde_json::Value,
+) -> Option<Vec<(String, String)>> {
+    if agent != AgentSoftware::Gemini {
+        return None;
+    }
+    let token = json_string_at(payload, &["oauth_creds.json", "access_token"])
+        .or_else(|| json_string_at(payload, &["access_token"]))
+        .filter(|token| !token.trim().is_empty())?;
+    Some(vec![(
+        "authorization".to_string(),
+        format!("Bearer {token}"),
+    )])
+}
+
+/// The ChatGPT account id an OpenAI id token names
+/// (`https://api.openai.com/auth.chatgpt_account_id`, the claim Codex reads
+/// into `IdTokenInfo::chatgpt_account_id`), from `tokens.id_token`. The token
+/// is decoded, not verified: the id only selects the workspace whose limits
+/// are read, with the account's own bearer.
+fn chatgpt_account_id_claim(payload: &serde_json::Value) -> Option<String> {
+    let id_token = json_string_at(payload, &["tokens", "id_token"])?;
+    let claims = jwt_claims(&id_token)?;
+    let account_id = claims.get("https://api.openai.com/auth")?.get("chatgpt_account_id")?;
+    let account_id = account_id.as_str()?.trim();
+    (!account_id.is_empty()).then(|| account_id.to_string())
+}
+
+/// The Google Cloud project a Gemini payload states for Gemini CLI, under the
+/// names of the environment variables Gemini CLI reads it from
+/// (`GOOGLE_CLOUD_PROJECT`, then `GOOGLE_CLOUD_PROJECT_ID`; `setupUser` in
+/// `third-party/gemini-cli/packages/core/src/code_assist/setup.ts`); `None`
+/// for another agent or a payload that states none.
+fn google_cloud_project(agent: AgentSoftware, payload: &serde_json::Value) -> Option<String> {
+    if agent != AgentSoftware::Gemini {
+        return None;
+    }
+    ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        .into_iter()
+        .filter_map(|name| json_string_at(payload, &[name]))
+        .map(|project| project.trim().to_string())
+        .find(|project| !project.is_empty())
 }
 
 /// The OAuth scopes a Claude Code login states (`claudeAiOauth.scopes`, a list
@@ -221,5 +293,161 @@ mod tests {
             let reference = account_ref_for(&config, &account).await.expect("a reference");
             assert_eq!(reference.oauth_scopes, expected, "{name}");
         }
+    }
+
+    /// An unsigned JWS whose claims are `claims` (`jwt_claims` decodes
+    /// without verifying; the signature part is a placeholder).
+    fn unsigned_jwt(claims: serde_json::Value) -> String {
+        use base64::Engine as _;
+        let encode = |value: &serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        format!(
+            "{}.{}.fixture-signature",
+            encode(&serde_json::json!({"alg": "none"})),
+            encode(&claims)
+        )
+    }
+
+    /// Milestone AL12b, ChatGPT: a Codex login's reference carries its
+    /// ChatGPT account id, stored or read from the id token's
+    /// `https://api.openai.com/auth.chatgpt_account_id` claim, beside the
+    /// bearer, and never the refresh token. An API key carries neither.
+    #[tokio::test]
+    async fn account_ref_carries_the_chatgpt_account_id() {
+        const CODEX_ACCESS: &str = "AL12BMARKER-codex-access-6d21";
+        const CODEX_REFRESH: &str = "AL12BMARKER-codex-refresh-0f3e";
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let id_token = unsigned_jwt(serde_json::json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-fixture-from-claim",
+                "chatgpt_plan_type": "pro"
+            }
+        }));
+        for (name, payload, expected) in [
+            (
+                "stored",
+                serde_json::json!({"auth_mode": "chatgpt", "tokens": {
+                    "access_token": CODEX_ACCESS, "refresh_token": CODEX_REFRESH,
+                    "account_id": "acct-fixture-stored", "id_token": id_token}}),
+                Some("acct-fixture-stored"),
+            ),
+            (
+                "claimed",
+                serde_json::json!({"auth_mode": "chatgpt", "tokens": {
+                    "access_token": CODEX_ACCESS, "refresh_token": CODEX_REFRESH,
+                    "id_token": id_token}}),
+                Some("acct-fixture-from-claim"),
+            ),
+            (
+                "opaque-id-token",
+                serde_json::json!({"auth_mode": "chatgpt", "tokens": {
+                    "access_token": CODEX_ACCESS, "refresh_token": CODEX_REFRESH,
+                    "id_token": "not-a-jwt"}}),
+                None,
+            ),
+            (
+                "api-key",
+                serde_json::json!({"OPENAI_API_KEY": "sk-AL12BMARKER-key", "tokens": {
+                    "id_token": id_token}}),
+                None,
+            ),
+        ] {
+            let account = Account::new(name.to_string(), AgentSoftware::Codex);
+            crate::storage::write_account_credentials(&config, &account, &payload, None, None)
+                .await
+                .expect("write the fixture credential");
+            let reference = account_ref_for(&config, &account).await.expect("a reference");
+            assert_eq!(
+                reference.headers.get(CHATGPT_ACCOUNT_ID_HEADER),
+                expected,
+                "{name}"
+            );
+            assert!(
+                reference.headers.iter().all(|(_, value)| !value.contains(CODEX_REFRESH)),
+                "{name}: the refresh token is never copied"
+            );
+            assert_eq!(reference.google_cloud_project, None, "{name}");
+        }
+    }
+
+    /// Milestone AL12b, Gemini: a Gemini CLI OAuth login (multi-file or bare
+    /// `oauth_creds.json`) yields its bearer, its access expiry and its
+    /// configured project, never the refresh token, with the limit provider
+    /// `google-code-assist`; a Gemini API key keeps its API-key headers and
+    /// `google-api`.
+    #[tokio::test]
+    async fn account_ref_carries_a_gemini_login_and_its_project() {
+        const GEMINI_ACCESS: &str = "ya29.AL12BMARKER-gemini-access-11aa";
+        const GEMINI_REFRESH: &str = "1//AL12BMARKER-gemini-refresh-22bb";
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let expires_at_ms = 1_900_000_000_000_i64;
+        let creds = serde_json::json!({
+            "access_token": GEMINI_ACCESS,
+            "refresh_token": GEMINI_REFRESH,
+            "token_type": "Bearer",
+            "expiry_date": expires_at_ms,
+        });
+        for (name, payload, project) in [
+            (
+                "multi-file",
+                serde_json::json!({"oauth_creds.json": creds.clone(),
+                                   "GOOGLE_CLOUD_PROJECT": " fixture-project-gc "}),
+                Some("fixture-project-gc"),
+            ),
+            (
+                "bare",
+                {
+                    let mut bare = creds.clone();
+                    bare["GOOGLE_CLOUD_PROJECT_ID"] = "fixture-project-id".into();
+                    bare
+                },
+                Some("fixture-project-id"),
+            ),
+            ("no-project", creds.clone(), None),
+        ] {
+            let account = Account::new(name.to_string(), AgentSoftware::Gemini);
+            crate::storage::write_account_credentials(&config, &account, &payload, None, None)
+                .await
+                .expect("write the fixture credential");
+            let reference = account_ref_for(&config, &account).await.expect("a reference");
+            assert_eq!(
+                reference.limit_provider,
+                LimitProvider::GoogleCodeAssist,
+                "{name}"
+            );
+            assert_eq!(
+                reference.headers.get("authorization"),
+                Some(format!("Bearer {GEMINI_ACCESS}").as_str()),
+                "{name}"
+            );
+            assert_eq!(
+                reference.access_expires_at_ms,
+                Some(expires_at_ms),
+                "{name}"
+            );
+            assert_eq!(reference.google_cloud_project.as_deref(), project, "{name}");
+            assert!(
+                reference.headers.iter().all(|(_, value)| !value.contains(GEMINI_REFRESH)),
+                "{name}: the refresh token is never copied"
+            );
+        }
+
+        let key = Account::new("api-key".to_string(), AgentSoftware::Gemini);
+        crate::storage::write_account_credentials(
+            &config,
+            &key,
+            &serde_json::json!({"GEMINI_API_KEY": "AIza-AL12BMARKER-key"}),
+            None,
+            None,
+        )
+        .await
+        .expect("write the fixture credential");
+        let reference = account_ref_for(&config, &key).await.expect("a reference");
+        assert_eq!(reference.limit_provider, LimitProvider::GoogleApi);
+        assert_eq!(reference.headers.get("authorization"), None);
+        assert!(reference.headers.get("x-goog-api-key").is_some());
     }
 }
