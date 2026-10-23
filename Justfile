@@ -8238,6 +8238,12 @@ computer-use-linux-substrate:
 computer-use-linux-pointer:
     tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
 
+# Arguments go to the script (--sessions, --with-native, --evidence).
+# GuiAssert GS13 consumer leg: Linux computer-use scenarios on the GuiAssert substrate
+[positional-arguments]
+computer-use-guiassert-parity-linux *args:
+    tests/computer-use/parity_linux_guiassert_substrate.sh "$@"
+
 # Run the unified E2E test
 [positional-arguments]
 test-unified-e2e *args:

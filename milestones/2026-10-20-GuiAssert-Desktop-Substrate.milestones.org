@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: Run just test-guiassert-binding itself to close GA4 (reviewed; operator sudo is needed for the snapshot daemon), then tick the GS8 consumer follow-up in GuiAssert's ledger. Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), and run just test-guiassert-binding itself once this worktree's snapshot daemon can be started (operator sudo). GA1 keeps its open lint-milestone-files task.
+:next_steps: GuiAssert GS13 (Linux parity evidence) is implemented and reviewed (GuiAssert cf8ebcb), in_progress until its consumer leg is green; that leg, tests/computer-use/parity_linux_guiassert_substrate.sh, measured the GA5a inputs listed under GA5a. Run just test-guiassert-binding itself to close GA4 (reviewed; operator sudo is needed for the snapshot daemon); the GS8 consumer follow-up is ticked in GuiAssert's ledger. Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), and run just test-guiassert-binding itself once this worktree's snapshot daemon can be started (operator sudo). GA1 keeps its open lint-milestone-files task.
 :last_updated: 2026-10-23
 :current_milestone: GA4
 :executive_summary: GuiAssert Nix packaging verified complete; the binding and its fixture contract tests are reviewed and green, with session, recording-start/stop, capture-pass and script routing still open; GA4 (vision verbs, archive change and window detection, X11 scroll units) is implemented and reviewed, awaiting only a run of its gate recipe; native stays default.
@@ -348,13 +348,14 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
   operator sudo on the companion host).
 - [ ] macOS: run the gate on the macOS CI leg (the X11 scroll test is
   Linux-only; the vision tests run there too).
-- [ ] Tick the consumer follow-up in GuiAssert's ledger (GS8 Deviations,
+- [x] Tick the consumer follow-up in GuiAssert's ledger (GS8 Deviations,
   review 2026-10-23) when this lands; GuiAssert changes go through its own
-  milestones.
+  milestones. (Ticked 2026-10-23 with GuiAssert GS13, naming 565099f99a.)
 
 ** GA5a: Default flip on Linux
 :PROPERTIES:
 :status: planned
+:status_note: Not started. Its parity input exists: GuiAssert GS13 (implemented and reviewed 2026-10-23, GuiAssert cf8ebcb; in_progress until this leg is green) passes all nine restated scenarios in private linux-sway and linux-xvfb sessions, and this repository's consumer leg, tests/computer-use/parity_linux_guiassert_substrate.sh, ran the Linux e2e scenarios through ah desktop with AH_DESKTOP_SUBSTRATE=guiassert against fixtures/computer-use/gtk/fixture.py in GuiAssert sessions (2026-10-23, at agents 2b417dd984 with the pinned guiassert of GuiAssert dfff95f): per session 7 of 8 scenario rows pass, the form row fails at desktop focus on GTK 4, and 25 gaps are recorded (Outstanding Tasks). Re-measured at review (agents ad6fe9586f, after the review fixes): 8 of 9 rows per session with the new teardown row A9, the form row still failing only at desktop focus. Evidence: GuiAssert tests/parity/evidence/linux-consumer-substrate.json.
 :depends_on: GA3
 :external_prereqs: GuiAssert/GS13
 :requires: os.linux desktop.automation
@@ -377,6 +378,27 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 - test_name: e2e_linux_desktop_substrate_default_is_guiassert
   description: With no selection set, a Linux ah desktop tree runs through guiassert; with --substrate native it runs through the native provider.
   status: pending
+- test_name: just computer-use-guiassert-parity-linux
+  file: Justfile
+  description: GS13's consumer leg (tests/computer-use/parity_linux_guiassert_substrate.sh). The Linux e2e scenarios through ah desktop with AH_DESKTOP_SUBSTRATE=guiassert against Agent Harbor's GTK 4 fixture in linux-sway and linux-xvfb sessions started with the pinned guiassert (session new is not routed yet); every effect read back through the tree, the file or ffprobe, a negative control per scenario; native e2e assertions that do not hold on the substrate recorded as gaps, unrouted verbs as gap rows checked to be refused; --with-native runs the native e2e scripts unchanged, each in a private runtime directory, for comparison. Needs no AgentHarborFS, snapshot, branch or database.
+  status: failing 2026-10-23 on one row (A3; x86_64-linux, inside nix develop): linux-sway and linux-xvfb each A0 launch and tree contract, A1 click/scroll/drag, A2 find, A4 doctor, A5 OCR of a canvas, A6 screenshot and recording, A7 timer dialog and (since the review) A9 session teardown pass; A3 form fails at desktop focus (GTK 4); A8 fallback trace n/a; G1–G10 gaps (re-measured at review on agents ad6fe9586f: the same, 9/11 checks in A3). Native, same host: doctor pass; zero-touch and click/scroll/drag fail at their cleanup check only, intermittently (at review each passed in one of two runs); find, form, wait, fallback skip (no Appium); OCR and screenshot/recording fail.
+  falsifying_mutation: against a guiassert built with a click 40 px off, no enabled state, the last typed character dropped, OCR boxes 2000 px off, a screenshot width one pixel off and a filterless wait: A1, A2, A5 and A6 red and A3 one more check red; with dialog roles mapped to window and tree-read left out of capabilities: A7 and A4 red (2026-10-23, GuiAssert reverted). Re-applied at review: a guiassert with no enabled state and dialog roles mapped to window turned A2 and A7 red on linux-xvfb.
+
+*** Outstanding Tasks
+
+- [ ] Close the GS13 consumer-leg inputs before the flip (GuiAssert ledger,
+  GS13 Outstanding Tasks, "Inputs to GS15"): route session new/list/info/kill,
+  record-start/record-stop, capture-pass, run-script and --cadence/--motion
+  (GA3); decide the GTK 4 =focus <path>= fallback (GTK 4 nodes offer no AT-SPI
+  focus, so element-action focus is exit 5 / tree-failed); send a capture target
+  for =ah desktop ocr= with no --region or --app (guiassert ocr needs
+  --display, --window or --region); map or restate the AT-SPI role names, the
+  desktop-root tree, the doctor feature names and the reasonCode rule, and the
+  native-only provider / launch_method fields the e2e scripts assert.
+- [ ] The native suite is not green on the companion host either (cleanup of
+  portal and gvfs daemons in zero-touch and click/scroll/drag, no Appium for
+  four scripts, unconfigured sway in OCR and screenshot/recording): the GA5a
+  gate compares against the substrate rows.
 
 ** GA5b: Default flip on macOS
 :PROPERTIES:
