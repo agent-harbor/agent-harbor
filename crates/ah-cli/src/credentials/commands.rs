@@ -96,6 +96,14 @@ pub enum CredentialCommands {
         #[command(flatten)]
         cdp: crate::credentials::cdp_consent::CdpMintSettings,
     },
+    /// Log in to a provider in a real browser and seal what the login yields
+    /// (Credential-Automation M2): `codex`, `grok`, `gemini`, `copilot` or
+    /// `cursor`. Runs the provider's login adapter in Chromium, typing the
+    /// account's password and, when a TOTP factor is enrolled in the vault, its
+    /// second factor. Google (`gemini`) is escalation-first: it types nothing and
+    /// asks you to sign in yourself in the window it opens. See
+    /// `specs/Credential-Automation.md` and `specs/CLI/credentials.md`.
+    Login(crate::credentials::login::LoginArgs),
     /// Survey this machine's personal browser profiles (read-only): per
     /// profile, its directory, display name, signed-in email, and the
     /// AI-provider and web-mail sessions it holds. Never reads cookie values,
@@ -932,6 +940,10 @@ impl CredentialsArgs {
                 )
                 .await?;
                 Ok(())
+            }
+            CredentialCommands::Login(login_args) => {
+                crate::credentials::login::run_login(&credentials_config, login_args, self.json)
+                    .await
             }
             CredentialCommands::Scan {
                 browsers,
