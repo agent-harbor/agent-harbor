@@ -1215,6 +1215,7 @@ fn fenced_execute_agent(operation_id: &str, shard: &str, epoch: i64) -> FencedPu
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: Vec::new(),
         },
     }

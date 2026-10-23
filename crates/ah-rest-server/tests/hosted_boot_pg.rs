@@ -2738,6 +2738,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             credential_files,
             credential_env,
             credential_reference,
+            credential_projection,
             output_files,
         } => {
             assert_eq!(delivered_session.as_deref(), Some(session_id.as_str()));
@@ -2753,6 +2754,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             // A native task carries no credential, so its command references
             // no grant.
             assert!(credential_reference.is_none());
+            assert!(credential_projection.is_none());
             assert!(output_files.is_empty());
         }
         other => panic!("hosted BYO command delivered wrong request: {other:?}"),

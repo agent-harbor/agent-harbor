@@ -64,6 +64,9 @@ pub struct BridgeReport {
     pub unchanged: Vec<String>,
     /// Pulled objects written into the registry.
     pub materialized: Vec<String>,
+    /// Local entries removed because another device deleted the account
+    /// (a deletion tombstone, Self-Hosted-Fleet G9c).
+    pub removed: Vec<String>,
     /// Pulled objects not applied because the local entry is newer.
     pub kept_local: Vec<String>,
     /// Entries skipped, each with the reason.
@@ -84,6 +87,7 @@ impl BridgeReport {
         self.sealed.extend(other.sealed);
         self.unchanged.extend(other.unchanged);
         self.materialized.extend(other.materialized);
+        self.removed.extend(other.removed);
         self.kept_local.extend(other.kept_local);
         self.skipped.extend(other.skipped);
         self.warnings.extend(other.warnings);
@@ -275,6 +279,12 @@ pub async fn reconcile_registry_into_vault_except(
 ) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
     let registry = load_registry(config).await.context("load the credential registry")?;
+    // Removals made while the vault was locked become tombstones now.
+    for label in apply_pending_removals(vault, config).await? {
+        report.warnings.push(format!(
+            "{label}: sealed the removal recorded while the vault was locked"
+        ));
+    }
     let this_device = ah_credentials::held::this_host_device_id(config);
     for account in &registry.accounts {
         // One credential per pass of this block, so its outcome (and tier) is
@@ -312,6 +322,22 @@ pub async fn reconcile_registry_into_vault_except(
                 }
                 one.skipped.push(format!("{label}: held by the LLM proxy; never synced"));
                 break 'item;
+            }
+            // The account was removed on another device and this copy predates
+            // the removal: sealing it would resurrect it. `pull` retires it. A
+            // copy created after the removal (the name was re-added) seals over
+            // the tombstone as usual.
+            let id = registry_object_id(&account.name, &account.agent);
+            if let Some(existing) = open_payload(vault, &id)? {
+                if let Some(deleted_at) = existing.deleted_at.filter(|_| existing.tombstone) {
+                    if account.created <= deleted_at {
+                        one.skipped.push(format!(
+                            "{label}: removed on another device; not sealed (run `ah credentials \
+                             pull` to retire this copy)"
+                        ));
+                        break 'item;
+                    }
+                }
             }
             let path =
                 credential_file_path(config, &account.name, &account.agent, account.encrypted);
@@ -545,6 +571,14 @@ async fn materialize_one(
     let registry = load_registry(config).await.context("load the credential registry")?;
     let local = registry.find_account_by_name_and_agent(&meta.name, &meta.agent).cloned();
 
+    // A deletion tombstone (Self-Hosted-Fleet G9c): the operator removed the
+    // account on another device. It is never materialized as a credential; it
+    // removes this device's copy, unless that copy was created after the
+    // removal (the name was re-added here).
+    if remote.is_deletion() {
+        return apply_deletion(config, &remote, local.as_ref(), label).await;
+    }
+
     // A holder tombstone (`specs/Remote-LLM-Proxy.md` § Sync of held logins)
     // is never materialized: it retires the local copies of the account on
     // every device except the holder.
@@ -661,6 +695,348 @@ async fn materialize_one(
     }
     report.materialized.push(label);
     Ok(report)
+}
+
+// =============================================================================
+// Deleting an account across devices (Self-Hosted-Fleet G9c)
+// =============================================================================
+
+/// File, under the credentials directory, that records removals made while the
+/// vault could not be unlocked. It holds account metadata (the registry's own
+/// non-secret fields) and the removal time, never a credential.
+const PENDING_REMOVALS_FILE: &str = "pending-removals.json";
+
+/// One removal waiting for an unlocked vault to be sealed as a tombstone.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PendingRemoval {
+    account: Account,
+    deleted_at: DateTime<Utc>,
+}
+
+/// What recording an account's removal in the vault did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalSync {
+    /// The account was never sealed into the vault (no other device can hold
+    /// it from this one), so there is nothing to propagate.
+    NotSynced,
+    /// A deletion tombstone is sealed; the next push uploads it and a pull on
+    /// another device removes its copy.
+    Tombstoned,
+    /// The vault could not be unlocked here; the removal is recorded and is
+    /// sealed by the next unlocked `push`/`sync` or background sync pass. The
+    /// string says why.
+    Pending(String),
+    /// A holder tombstone (a proxy host holds this login) already stands for
+    /// the account and is kept: custody outranks a plain removal.
+    HolderKept,
+}
+
+impl RemovalSync {
+    /// A stable machine word (`--json`) and a sentence for the operator.
+    pub fn describe(&self) -> (&'static str, String) {
+        match self {
+            Self::NotSynced => (
+                "not-synced",
+                "This account was never synced, so no other device holds it from here.".to_string(),
+            ),
+            Self::Tombstoned => (
+                "tombstoned",
+                "Recorded the removal in the vault; the next push or background sync removes the \
+                 account on your other devices."
+                    .to_string(),
+            ),
+            Self::Pending(reason) => (
+                "pending",
+                format!("The removal is recorded but not yet in the vault: {reason}."),
+            ),
+            Self::HolderKept => (
+                "holder-kept",
+                "The LLM proxy host holds this login, and its custody record is kept.".to_string(),
+            ),
+        }
+    }
+}
+
+fn pending_removals_path(config: &CredentialsConfig) -> Result<std::path::PathBuf> {
+    Ok(config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?
+        .join(PENDING_REMOVALS_FILE))
+}
+
+fn read_pending_removals(config: &CredentialsConfig) -> Result<Vec<PendingRemoval>> {
+    let path = pending_removals_path(config)?;
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse the pending removals {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("read the pending removals {}", path.display())),
+    }
+}
+
+fn write_pending_removals(config: &CredentialsConfig, pending: &[PendingRemoval]) -> Result<()> {
+    let path = pending_removals_path(config)?;
+    if pending.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+        };
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(pending).context("encode the pending removals")?;
+    // Written next to its destination and renamed, so a crash leaves the old
+    // ledger rather than half a new one.
+    let tmp = path.with_extension("json.tmp");
+    // A leftover temp file from a crash could carry looser permissions.
+    let _ = std::fs::remove_file(&tmp);
+    // Owner-only from the first byte (not chmod after the write): the ledger is
+    // account metadata, but it is not for other users of the machine.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write as _;
+        let mut file = options.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        file.write_all(&bytes).with_context(|| format!("write {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).with_context(|| format!("replace {}", path.display()))
+}
+
+/// Seal the deletion tombstone of `account` into the (unlocked) vault. A
+/// holder tombstone already standing for the account is kept; a deletion
+/// tombstone already standing is left alone (no version churn).
+fn seal_deletion_tombstone(
+    vault: &mut Vault,
+    account: &Account,
+    deleted_at: DateTime<Utc>,
+) -> Result<RemovalSync> {
+    let id = registry_object_id(&account.name, &account.agent);
+    if let Some(existing) = open_payload(vault, &id)? {
+        if existing.tombstone && !existing.is_deletion() {
+            return Ok(RemovalSync::HolderKept);
+        }
+        if existing.is_deletion() {
+            return Ok(RemovalSync::Tombstoned);
+        }
+    }
+    let tombstone = RegistryVaultPayload::deletion_tombstone(account, deleted_at);
+    vault
+        .seal_registry_credential(
+            &account.name,
+            account.agent.cli_arg(),
+            &tombstone.to_bytes()?,
+        )
+        .context("seal a deletion tombstone")?;
+    Ok(RemovalSync::Tombstoned)
+}
+
+/// Record, in the vault, that the operator removed `account` from this
+/// device's registry: the other half of `ah credentials remove`.
+///
+/// Only an account this vault already sealed (a live object under its id, or
+/// one the sync ledger knows) gets a tombstone: an account the sync policy
+/// never sealed (a rotating login that was not opted in, a refused
+/// device-bound session) has nothing to propagate, and a skipped or refused
+/// credential never becomes a deletion. With the vault locked and no
+/// non-interactive unlock available the removal is recorded in the pending
+/// ledger instead, so a locked vault cannot lose it
+/// ([`apply_pending_removals`]).
+pub async fn sync_removal(config: &CredentialsConfig, account: &Account) -> Result<RemovalSync> {
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let mut vault = Vault::open(&credentials_dir);
+    if !vault.is_initialized() {
+        return Ok(RemovalSync::NotSynced);
+    }
+    let id = registry_object_id(&account.name, &account.agent);
+    if !vault.read_sync_state()?.objects.contains_key(&id) {
+        return Ok(RemovalSync::NotSynced);
+    }
+    let deleted_at = Utc::now();
+    let unlocked =
+        vault_unlock::try_unlock_vault(&mut vault, None, vault_unlock::PromptPolicy::IfTerminal);
+    if !matches!(unlocked, Ok(Some(_))) {
+        let mut pending = read_pending_removals(config)?;
+        pending.retain(|p| !(p.account.name == account.name && p.account.agent == account.agent));
+        pending.push(PendingRemoval {
+            account: account.clone(),
+            deleted_at,
+        });
+        write_pending_removals(config, &pending)?;
+        return Ok(RemovalSync::Pending(
+            "the vault is locked; unlock it (`ah credentials unlock`) and the next push or \
+             background sync seals the removal"
+                .to_string(),
+        ));
+    }
+    let outcome = seal_deletion_tombstone(&mut vault, account, deleted_at)?;
+    vault.lock();
+    Ok(outcome)
+}
+
+/// Seal the removals recorded while the vault was locked. Called with an
+/// unlocked `vault` at the start of a push reconcile and of a background sync
+/// pass. Returns the labels sealed. A removal whose name was re-added since is
+/// dropped from the ledger without a tombstone (the account is back).
+pub async fn apply_pending_removals(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+) -> Result<Vec<String>> {
+    let pending = read_pending_removals(config)?;
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let registry = load_registry(config).await.context("load the credential registry")?;
+    let mut applied = Vec::new();
+    for removal in &pending {
+        let readded = registry
+            .find_account_by_name_and_agent(&removal.account.name, &removal.account.agent)
+            .is_some_and(|current| current.created > removal.deleted_at);
+        if !readded {
+            seal_deletion_tombstone(vault, &removal.account, removal.deleted_at)?;
+            applied.push(account_label(&removal.account.name, &removal.account.agent));
+        }
+    }
+    write_pending_removals(config, &[])?;
+    Ok(applied)
+}
+
+/// Remove `account` from this device's registry and delete its credential
+/// files. Used by a pull that applies another device's deletion tombstone;
+/// `ah credentials remove` removes the registry entry through its own registry
+/// handle and shares [`remove_credential_files`].
+pub async fn remove_local_account(config: &CredentialsConfig, account: &Account) -> Result<()> {
+    let mut registry = load_registry(config).await.context("load the credential registry")?;
+    registry.remove_account_by_name_and_agent(&account.name, &account.agent);
+    save_registry(config, &registry).await.context("save the credential registry")?;
+    remove_credential_files(config, account).await
+}
+
+/// Delete `account`'s credential files (both the plain and the encrypted
+/// variant) and its key directory once empty.
+pub async fn remove_credential_files(config: &CredentialsConfig, account: &Account) -> Result<()> {
+    for encrypted in [true, false] {
+        let path = credential_file_path(config, &account.name, &account.agent, encrypted)?;
+        if path.exists() {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        if let Some(parent) = path.parent() {
+            // Only succeeds when the account's directory is empty.
+            let _ = tokio::fs::remove_dir(parent).await;
+        }
+    }
+    Ok(())
+}
+
+/// Apply a pulled deletion tombstone to this device's copy of the account.
+///
+/// The copy is removed unless it is held by the LLM proxy or retired (custody
+/// outranks a removal), or was created after the removal (the name was re-added
+/// here, which the next push seals over the tombstone). No local copy is
+/// already the outcome and is reported unchanged.
+async fn apply_deletion(
+    config: &CredentialsConfig,
+    tombstone: &RegistryVaultPayload,
+    local: Option<&Account>,
+    label: String,
+) -> Result<BridgeReport> {
+    let mut report = BridgeReport::default();
+    let Some(deleted_at) = tombstone.deleted_at else {
+        return Ok(report);
+    };
+    match local {
+        None => report.unchanged.push(label),
+        Some(local)
+            if local.holder.is_some() || local.status == ah_credentials::AccountStatus::Retired =>
+        {
+            report.skipped.push(format!(
+                "{label}: removed on another device, but this entry is held by the LLM proxy or \
+                 retired; it is kept (`ah credentials remove` it to confirm)"
+            ));
+        }
+        Some(local) if local.created > deleted_at => report.kept_local.push(label),
+        Some(local) => {
+            remove_local_account(config, local)
+                .await
+                .with_context(|| format!("remove {label}, deleted on another device"))?;
+            report.removed.push(label);
+        }
+    }
+    Ok(report)
+}
+
+// =============================================================================
+// Encrypted-at-rest accounts launch through the unlocked vault (G9b)
+// =============================================================================
+
+/// Read an account's credential for a launch.
+///
+/// A plaintext registry entry is read as always. An entry the registry records
+/// as **encrypted at rest** cannot be read without its passphrase, and a launch
+/// has none. The vault holds the same credential sealed under the UMK, so the
+/// launch reads it from there when the vault can be unlocked without a prompt
+/// (`AH_VAULT_PASSPHRASE`, the passphrase file or the OS keystore). When it
+/// cannot, the error names the remedy instead of the bare "passphrase
+/// required". Nothing here prints or logs a credential.
+pub async fn read_account_credentials_for_launch(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<serde_json::Value> {
+    if account.encrypted {
+        match read_through_vault(config, account) {
+            Ok(Some(credential)) => return Ok(credential),
+            Ok(None) => {}
+            Err(reason) => {
+                // The registry read below fails with the plain reason; add
+                // why the vault could not stand in for the passphrase.
+                let error = match read_account_credentials(config, account, None).await {
+                    Ok(credential) => return Ok(credential),
+                    Err(error) => error,
+                };
+                // Keep the typed error in the chain: the launch classifies it.
+                return Err(anyhow::Error::new(error).context(format!(
+                    "the vault could not provide it either ({reason}); unlock the vault \
+                     (`ah credentials unlock`, or set AH_VAULT_PASSPHRASE) and launch again"
+                )));
+            }
+        }
+    }
+    Ok(read_account_credentials(config, account, None).await?)
+}
+
+/// The credential of `account` from the vault object that holds it. `Ok(None)`
+/// when this device has no vault or the vault holds no live copy (the registry
+/// read then reports its own error); `Err(reason)` when the vault exists but
+/// cannot be unlocked here without a prompt.
+fn read_through_vault(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> std::result::Result<Option<serde_json::Value>, String> {
+    let credentials_dir = config.storage_dir().map_err(|e| e.to_string())?;
+    let mut vault = Vault::open(&credentials_dir);
+    if !vault.is_initialized() {
+        return Ok(None);
+    }
+    let id = registry_object_id(&account.name, &account.agent);
+    if vault.read_object(&id).map_err(|e| e.to_string())?.is_none() {
+        return Ok(None);
+    }
+    match vault_unlock::try_unlock_vault(&mut vault, None, vault_unlock::PromptPolicy::Never) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err("the vault is locked".to_string()),
+        Err(e) => return Err(format!("{e:#}")),
+    }
+    let payload = open_payload(&mut vault, &id).map_err(|e| format!("{e:#}"))?;
+    vault.lock();
+    Ok(payload.filter(|p| !p.tombstone).map(|p| p.credential))
 }
 
 fn local_key_file_present(config: &CredentialsConfig, account: &Account) -> bool {
