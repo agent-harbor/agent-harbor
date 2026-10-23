@@ -855,7 +855,9 @@ pub const NO_REFRESH_OFFLINE: &str =
 
 /// How long `--refresh` keeps asking a daemon whose refresh scheduler is not
 /// installed yet (`503`): a daemon the command has just started binds its
-/// REST listener before its scheduler runs.
+/// REST listener before its scheduler runs. One grace for the whole command,
+/// never longer than `--timeout-seconds`, so a daemon that never installs a
+/// scheduler costs it once, not once per account.
 const SCHEDULER_STARTUP_GRACE: Duration = Duration::from_secs(20);
 
 /// How one account's manual refresh ended, as the command saw it.
@@ -893,14 +895,18 @@ enum PostAnswer {
 }
 
 impl DaemonConnection {
-    /// `POST /api/v1/account-limits/{account_id}/refresh`.
-    async fn post_refresh(&self, account_id: &str) -> Result<PostAnswer> {
+    /// `POST /api/v1/account-limits/{account_id}/refresh`, repeated on a
+    /// `503` until `startup_grace_until`.
+    async fn post_refresh(
+        &self,
+        account_id: &str,
+        startup_grace_until: tokio::time::Instant,
+    ) -> Result<PostAnswer> {
         let mut url = self.url("", &AccountLimitsQuery::default())?;
         url.path_segments_mut()
             .map_err(|()| anyhow!("the daemon's REST address cannot take a path"))?
             .push(account_id)
             .push("refresh");
-        let deadline = tokio::time::Instant::now() + SCHEDULER_STARTUP_GRACE;
         loop {
             let response = self
                 .http
@@ -924,7 +930,7 @@ impl DaemonConnection {
                     return Ok(PostAnswer::Ended(RefreshResult::refused(refused)));
                 }
                 reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    if tokio::time::Instant::now() < deadline =>
+                    if tokio::time::Instant::now() < startup_grace_until =>
                 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -942,23 +948,43 @@ impl DaemonConnection {
 
 /// Refresh every account of `list` through the daemon and wait (at most
 /// `timeout`) for each one's `refresh_finished`. The event stream is opened
-/// before the first POST, so no event can be missed.
+/// before the first POST, so no event can be missed. Everything, the POSTs
+/// and their `503` retries included, ends by `timeout`: an account whose POST
+/// could not be made in time is reported as failed.
 async fn refresh_accounts(
     connection: &DaemonConnection,
     list: &AccountLimitsList,
     timeout: Duration,
 ) -> Result<Vec<(String, RefreshResult)>> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut events = connection.events(&AccountLimitsQuery::default()).await?;
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout;
+    let startup_grace_until = (started + SCHEDULER_STARTUP_GRACE).min(deadline);
+    let mut events =
+        tokio::time::timeout_at(deadline, connection.events(&AccountLimitsQuery::default()))
+            .await
+            .map_err(|_| anyhow!("the daemon's event stream did not open within the timeout"))??;
     let mut results: Vec<(String, RefreshResult)> = Vec::new();
     // `(refresh_id, account_id)` still awaiting their `refresh_finished`.
     let mut waiting: BTreeSet<(String, String)> = BTreeSet::new();
     for account in &list.accounts {
-        match connection.post_refresh(&account.account_id).await? {
-            PostAnswer::Accepted(refresh_id) => {
-                waiting.insert((refresh_id, account.account_id.clone()));
-            }
-            PostAnswer::Ended(result) => results.push((account.account_id.clone(), result)),
+        let posted = tokio::time::timeout_at(
+            deadline,
+            connection.post_refresh(&account.account_id, startup_grace_until),
+        )
+        .await;
+        match posted {
+            Ok(answer) => match answer? {
+                PostAnswer::Accepted(refresh_id) => {
+                    waiting.insert((refresh_id, account.account_id.clone()));
+                }
+                PostAnswer::Ended(result) => results.push((account.account_id.clone(), result)),
+            },
+            Err(_elapsed) => results.push((
+                account.account_id.clone(),
+                RefreshResult::Failed(
+                    "the timeout passed before the daemon took the request".to_string(),
+                ),
+            )),
         }
     }
     let mut parser = SseParser::default();
@@ -3019,5 +3045,84 @@ claude:work-a
             !apply_window_update(&mut list, &unknown),
             "an unknown account is re-read"
         );
+    }
+
+    /// `--refresh` against a daemon whose scheduler never installs (every
+    /// refresh POST answers `503`) ends within `--timeout-seconds`, however
+    /// many accounts it lists: the startup grace is shared and bounded by the
+    /// timeout, not granted again per account.
+    ///
+    /// Mock justification: an axum listener stands in for the daemon because
+    /// the case is a daemon that keeps answering `503`, which a real device
+    /// daemon does only for the seconds before its scheduler starts; the
+    /// client code under test (`refresh_accounts`, `post_refresh`, the SSE
+    /// subscription) is the production code.
+    #[tokio::test]
+    async fn refresh_against_a_daemon_without_a_scheduler_ends_by_the_timeout() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let posts = Arc::new(AtomicUsize::new(0));
+        let counted = posts.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/account-limits/events",
+                axum::routing::get(|| async {
+                    axum::response::sse::Sse::new(futures::stream::pending::<
+                        Result<axum::response::sse::Event, std::convert::Infallible>,
+                    >())
+                }),
+            )
+            .route(
+                "/api/v1/account-limits/:account_id/refresh",
+                axum::routing::post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (control, _peer) = tokio::io::duplex(64);
+        let connection = DaemonConnection {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{address}"),
+            token: UiToken("invented-ui-token".to_string()),
+            _control: Box::new(control),
+        };
+        let list = AccountLimitsList {
+            accounts: ["work-a", "work-b", "work-c"]
+                .into_iter()
+                .map(|name| bare("claude", name, "anthropic"))
+                .collect(),
+            ..sample_list()
+        };
+
+        let timeout = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let results = tokio::time::timeout(
+            Duration::from_secs(15),
+            refresh_accounts(&connection, &list, timeout),
+        )
+        .await
+        .expect("the refresh ends by its timeout, not after a grace per account")
+        .expect("a report");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(
+            results.iter().all(|(_, result)| matches!(result, RefreshResult::Failed(_))),
+            "{results:?}"
+        );
+        assert!(
+            posts.load(Ordering::SeqCst) >= 1,
+            "the POST was retried on 503"
+        );
+        server.abort();
     }
 }
