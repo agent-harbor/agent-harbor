@@ -112,6 +112,14 @@ impl SplitMix64 {
     }
 }
 
+/// `key` as a `&'static str`, for tests that stand a generated key in for a
+/// parser's member name. `FieldPath::push_key` takes only `&'static str`, so
+/// that production code cannot pass a key read out of a response; tests
+/// leak their (small, bounded) generated keys instead of weakening that API.
+pub fn leak_key(key: String) -> &'static str {
+    Box::leak(key.into_boxed_str())
+}
+
 /// Alphabets of the random-token corpus.
 pub const BASE16: &[u8] = b"0123456789abcdef";
 /// RFC 4648 §6.
