@@ -2500,6 +2500,22 @@ impl Server {
                     put(handlers::vault_objects::put_object)
                         .get(handlers::vault_objects::get_object),
                 )
+                // Blind device-enrollment relay (Self-Hosted-Fleet M7, G2): the
+                // joiner's request and the approver's grant, both opaque.
+                .route(
+                    "/vault/enrollments",
+                    post(handlers::vault_enrollments::post_request)
+                        .get(handlers::vault_enrollments::list_requests),
+                )
+                .route(
+                    "/vault/enrollments/:id",
+                    get(handlers::vault_enrollments::get_request)
+                        .delete(handlers::vault_enrollments::delete_request),
+                )
+                .route(
+                    "/vault/enrollments/:id/grant",
+                    put(handlers::vault_enrollments::put_grant),
+                )
                 // Remote LLM proxy: open server only (`llm_proxy_routes`).
                 .merge(llm_proxy_routes())
                 // Account limits dashboard: open server only, like the proxy's
