@@ -70,6 +70,23 @@ use serde::Deserialize as _;
 /// by this.
 const TURN_ABORTED_DESCRIPTION: &str = "Codex turn_aborted";
 
+/// How many bytes the watcher reads from a live rollout at a time. A record
+/// larger than this (Codex writes multi-megabyte `item_completed` command
+/// outputs) reaches the parser over many reads, which is why its framing must
+/// cost no more than the bytes it is given (see
+/// `IncrementalJsonlParser::parse_new_content`).
+const READ_CHUNK_BYTES: usize = 8192;
+
+/// How many bytes the watcher reads at a time from a rollout declared
+/// complete ([`SessionFileWatcher::prepare_complete_read`]). Every read is a
+/// seek and a read on tokio's blocking pool; at 8 KiB a 467 MB rollout took
+/// some 57,000 of each. Reading a synthetic rollout of that shape 1 MiB at a
+/// time cut the import audit's time for it by about 15% and its system time
+/// by half. A finished file has no writer to keep up with, so it is read in
+/// larger pieces; a live tail keeps [`READ_CHUNK_BYTES`], so that a short
+/// append still reaches the parser in one small read.
+const COMPLETE_READ_CHUNK_BYTES: usize = 1 << 20;
+
 /// Why a Codex rollout record deliberately projects to no event.
 ///
 /// Every variant is a decision recorded in
@@ -567,11 +584,13 @@ impl InjectedFragment {
     }
 }
 
-/// How a watch loop reads its file: where it starts, and the test-only
+/// How a watch loop reads its file: where it starts, how many bytes it reads
+/// at a time ([`CodexSessionWatcher::read_chunk_bytes`]), and the test-only
 /// pause before each read ([`CodexSessionWatcher::read_pause`]).
 #[derive(Debug, Clone, Copy)]
 struct WatchMode {
     start_from_end: bool,
+    read_chunk_bytes: usize,
     read_pause: Duration,
 }
 
@@ -599,6 +618,9 @@ pub struct CodexSessionWatcher {
     /// one-shot read does not depend on how fast the watcher runs (a starved
     /// watcher on a loaded host). Always zero outside those tests.
     read_pause: Duration,
+    /// Bytes per read: [`READ_CHUNK_BYTES`] for a live tail, and
+    /// [`COMPLETE_READ_CHUNK_BYTES`] once the source is declared complete.
+    read_chunk_bytes: usize,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -620,6 +642,7 @@ impl CodexSessionWatcher {
             offset: Arc::new(AtomicU64::new(0)),
             parse_failures: EntryParseFailures::new(),
             read_pause: Duration::ZERO,
+            read_chunk_bytes: READ_CHUNK_BYTES,
             shutdown_tx: None,
         }
     }
@@ -1758,10 +1781,11 @@ impl CodexSessionWatcher {
     ) {
         let WatchMode {
             start_from_end,
+            read_chunk_bytes,
             read_pause,
         } = mode;
         let mut parser = CodexSessionEventParser::new(0);
-        let mut buffer = vec![0u8; 8192];
+        let mut buffer = vec![0u8; read_chunk_bytes];
 
         // Wait for file to exist
         let mut file = loop {
@@ -1950,6 +1974,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
         let offset = self.offset.clone();
         let parse_failures = self.parse_failures.clone();
         let read_pause = self.read_pause;
+        let read_chunk_bytes = self.read_chunk_bytes;
 
         tokio::spawn(async move {
             Self::watch_loop(
@@ -1961,6 +1986,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
                 shutdown_rx,
                 WatchMode {
                     start_from_end,
+                    read_chunk_bytes,
                     read_pause,
                 },
             )
@@ -1998,6 +2024,13 @@ impl SessionFileWatcher for CodexSessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    /// A complete rollout is read [`COMPLETE_READ_CHUNK_BYTES`] at a time.
+    /// Only the number of reads changes: the framing yields the same records
+    /// whatever the read boundaries are.
+    fn prepare_complete_read(&mut self) {
+        self.read_chunk_bytes = COMPLETE_READ_CHUNK_BYTES;
     }
 
     fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
@@ -4157,5 +4190,257 @@ mod tests {
         }
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// Write a synthetic Codex 0.157 rollout of the shape that timed out in
+    /// the FSA2m audit: tens of thousands of ordinary records around a few
+    /// `event_msg/item_completed` records of a `CommandExecution` whose
+    /// captured output makes each one a megabyte or more. Every string is
+    /// generated; nothing comes from a real session. Returns the file's
+    /// bytes, as the watcher would read them back.
+    fn write_rollout_with_huge_item_completed_records(
+        path: &std::path::Path,
+        ordinary_groups: usize,
+        huge_records: usize,
+        huge_output_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        use serde_json::json;
+        let mut bytes = Vec::new();
+        let mut push = |record: serde_json::Value| -> Result<()> {
+            serde_json::to_writer(&mut bytes, &record)?;
+            bytes.push(b'\n');
+            Ok(())
+        };
+        push(json!({
+            "timestamp": "2026-09-01T00:00:00.000Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "01a0e525-0000-7000-8000-000000000001",
+                "timestamp": "2026-09-01T00:00:00.000Z",
+                "cwd": "/workspace/synthetic",
+                "originator": "codex_cli_rs",
+                "cli_version": "0.157.1"
+            }
+        }))?;
+        // A filler output with a multi-byte character, so that read boundaries
+        // also fall inside code points.
+        let huge_output = "synthetic output line é\n".repeat(huge_output_bytes / 25 + 1);
+        let huge_every = (ordinary_groups / huge_records.max(1)).max(1);
+        for group in 0..ordinary_groups {
+            let call_id = format!("call_{group}");
+            push(json!({
+                "timestamp": "2026-09-01T00:00:01.000Z",
+                "type": "response_item",
+                "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Synthetic plan."}]}
+            }))?;
+            push(json!({
+                "timestamp": "2026-09-01T00:00:02.000Z",
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call", "call_id": call_id, "name": "apply_patch", "input": "synthetic patch"}
+            }))?;
+            push(json!({
+                "timestamp": "2026-09-01T00:00:03.000Z",
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call_output", "call_id": call_id, "output": "synthetic result"}
+            }))?;
+            push(json!({
+                "timestamp": "2026-09-01T00:00:04.000Z",
+                "type": "event_msg",
+                "payload": {"type": "token_count", "info": null, "rate_limits": null}
+            }))?;
+            let output = if group % huge_every == 0 && group / huge_every < huge_records {
+                huge_output.as_str()
+            } else {
+                "ok\n"
+            };
+            push(json!({
+                "timestamp": "2026-09-01T00:00:05.000Z",
+                "ordinal": group,
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": "thread-synthetic",
+                    "turn_id": "turn-synthetic",
+                    "started_at_ms": 0,
+                    "completed_at_ms": 1,
+                    "item": {
+                        "type": "CommandExecution",
+                        "id": format!("item_{group}"),
+                        "command": ["bash", "-lc", "synthetic"],
+                        "cwd": "/workspace/synthetic",
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": output,
+                        "formatted_output": output,
+                        "stdout": output,
+                        "stderr": ""
+                    }
+                }
+            }))?;
+        }
+        std::fs::write(path, &bytes)
+            .with_context(|| format!("write synthetic rollout {}", path.display()))?;
+        Ok(bytes)
+    }
+
+    /// What a comparison of two reads of one rollout looks at in an event:
+    /// where its record starts, which part of the record it is, and what it
+    /// projects to.
+    type EventShape = (u64, u32, String);
+
+    /// The [`EventShape`] of `event`.
+    fn event_shape(event: &SessionFileEvent) -> EventShape {
+        (
+            event.file_offset,
+            event.record_part,
+            format!("{:?}", event.entry_type),
+        )
+    }
+
+    /// [`event_shape`] of every event of every record a parser yielded, with
+    /// a record that failed to parse kept as its error.
+    fn summarize_parse_results(
+        results: &[SessionWatcherResult<Vec<SessionFileEvent>>],
+    ) -> Vec<Result<Vec<EventShape>, String>> {
+        results
+            .iter()
+            .map(|result| match result {
+                Ok(events) => Ok(events.iter().map(event_shape).collect()),
+                Err(error) => Err(error.to_string()),
+            })
+            .collect()
+    }
+
+    /// FSA2m: the one Codex rollout the audit timed out on (467 MB, Codex
+    /// 0.157.1) holds `item_completed` records of up to 2.4 MB. The watcher
+    /// reads [`READ_CHUNK_BYTES`] at a time, and the JSONL framing searched
+    /// the whole buffered partial record for its newline again on every
+    /// read, so one record of `L` bytes cost `L² / (2 × 8 KiB)` bytes of
+    /// scanning: 6.4 GB for that file, 13.7 times its size. The framing's
+    /// work must be bounded by the bytes it is given, whatever the records'
+    /// sizes; the chunked parse must also still equal a whole-buffer parse.
+    #[test]
+    fn huge_records_read_in_chunks_are_framed_in_linear_time() -> Result<()> {
+        let log = PersistentTestLog::new("huge-records-linear-framing")?;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("rollout-synthetic.jsonl");
+        let bytes = write_rollout_with_huge_item_completed_records(&path, 2_000, 4, 1 << 20)?;
+        // Read back from the file, as the watcher does.
+        let read_back = std::fs::read(&path)?;
+        anyhow::ensure!(
+            read_back == bytes,
+            "rollout read back differs; {}",
+            log.hint()
+        );
+
+        let mut chunked = CodexSessionEventParser::new(0);
+        let mut chunked_results = Vec::new();
+        for chunk in read_back.chunks(READ_CHUNK_BYTES) {
+            chunked_results.extend(chunked.parse_new_content(chunk));
+        }
+        let mut whole = CodexSessionEventParser::new(0);
+        let whole_results = whole.parse_new_content(&read_back);
+
+        let scanned = chunked.jsonl.newline_scan_bytes();
+        let input = read_back.len() as u64;
+        log.note(format!(
+            "input_bytes={input} newline_scan_bytes={scanned} ratio={:.2} \
+             records={} chunk={READ_CHUNK_BYTES}",
+            scanned as f64 / input as f64,
+            chunked_results.len()
+        ))?;
+        anyhow::ensure!(
+            scanned <= 2 * input,
+            "framing scanned {scanned} bytes for {input} bytes of input (more than twice); {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            chunked.offset() == input && !chunked.has_partial_record(),
+            "chunked parse did not consume the whole rollout; {}",
+            log.hint()
+        );
+        anyhow::ensure!(
+            chunked_results.len() == 1 + 5 * 2_000
+                && summarize_parse_results(&chunked_results)
+                    == summarize_parse_results(&whole_results),
+            "chunked and whole-buffer parses differ ({} vs {} records); {}",
+            chunked_results.len(),
+            whole_results.len(),
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// FSA2m: a rollout declared complete is read
+    /// [`COMPLETE_READ_CHUNK_BYTES`] at a time, a live one
+    /// [`READ_CHUNK_BYTES`] at a time, and the larger reads change nothing
+    /// but their number. The one-shot read of a rollout with records larger
+    /// than a read (so that read boundaries fall inside records and inside
+    /// multi-byte characters) yields the same events as the live framing fed
+    /// 8 KiB at a time.
+    #[tokio::test]
+    async fn a_complete_rollout_is_read_in_large_chunks_with_the_same_events() -> Result<()> {
+        let log = PersistentTestLog::new("complete-read-large-chunks")?;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("rollout-synthetic.jsonl");
+        let bytes = write_rollout_with_huge_item_completed_records(&path, 300, 3, 1 << 20)?;
+        anyhow::ensure!(
+            bytes.len() > 4 * COMPLETE_READ_CHUNK_BYTES,
+            "the rollout must span several complete-file reads; {}",
+            log.hint()
+        );
+
+        let mut watcher = CodexSessionWatcher::new(path.clone());
+        anyhow::ensure!(
+            watcher.read_chunk_bytes == READ_CHUNK_BYTES,
+            "a live watcher reads {} bytes at a time; {}",
+            watcher.read_chunk_bytes,
+            log.hint()
+        );
+        let events = timeout(
+            Duration::from_secs(120),
+            crate::session_watchers::read_complete_session_file(&mut watcher),
+        )
+        .await
+        .context("one-shot read timed out")??;
+        anyhow::ensure!(
+            watcher.read_chunk_bytes == COMPLETE_READ_CHUNK_BYTES,
+            "a complete read reads {} bytes at a time; {}",
+            watcher.read_chunk_bytes,
+            log.hint()
+        );
+
+        let mut live = CodexSessionEventParser::new(0);
+        let mut expected = Vec::new();
+        for chunk in bytes.chunks(READ_CHUNK_BYTES) {
+            for parsed in live.parse_new_content(chunk) {
+                expected.extend(parsed.map_err(|error| anyhow::anyhow!("{error}"))?);
+            }
+        }
+        expected.extend(live.release_held_header());
+
+        let actual: Vec<_> = events.iter().map(event_shape).collect();
+        let expected: Vec<_> = expected.iter().map(event_shape).collect();
+        log.note(format!(
+            "input_bytes={} events={} expected={}",
+            bytes.len(),
+            actual.len(),
+            expected.len()
+        ))?;
+        anyhow::ensure!(
+            !actual.is_empty() && actual == expected,
+            "the complete read yielded {} events, the 8 KiB framing {}; {}",
+            actual.len(),
+            expected.len(),
+            log.hint()
+        );
+        anyhow::ensure!(
+            watcher.current_offset() == bytes.len() as u64,
+            "the complete read stopped at {} of {} bytes; {}",
+            watcher.current_offset(),
+            bytes.len(),
+            log.hint()
+        );
+        Ok(())
     }
 }
