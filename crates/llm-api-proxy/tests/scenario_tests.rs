@@ -2,6 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Unit tests for scenario playback and tool profiles
+//!
+//! Mocks: `test_muse_capture_harness_records_first_inference_request` (Muse
+//! campaign M1) runs the REAL `muse` binary. The only stand-in is the LLM
+//! endpoint — `scripts/muse_capture_server.py`, a local server that serves the
+//! model catalog and a canned Responses stream and records every request.
+//! Justification: Muse's real endpoint (`api.meta.ai`) needs a Meta account and
+//! the network, and what the test is about is exactly what the binary SENDS to
+//! that endpoint, which only a server under the test's control can observe.
+//! Muse's catalog parsing, request construction, stream parsing and run
+//! lifecycle all execute for real.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -3591,4 +3601,378 @@ expect:
         tool_use["name"], "PowerShell",
         "proxy must emit the declared `PowerShell`, not the POSIX profile default `Bash`"
     );
+}
+
+// ── Muse Code: offline capture of the provider request (Muse M1) ────────────
+//
+// See the file header for why the LLM endpoint is the only stand-in. The
+// launch mirrors `scripts/muse_capture_server.py capture` (which generated the
+// committed `agent-requests/muse/1.4.8/` fixtures), so a drift between what the
+// binary sends today and what was committed fails here.
+
+/// The model id served by `agent-requests/muse/1.4.8/models.json`.
+const MUSE_CAPTURE_MODEL: &str = "muse-test";
+/// The text of the harness's canned Responses stream (`--reply-text`).
+const MUSE_CAPTURE_REPLY: &str = "OK";
+/// The Muse version the committed fixtures were captured from.
+const MUSE_FIXTURE_VERSION: &str = "1.4.8";
+
+/// Repository root (the crate lives at `<root>/crates/llm-api-proxy`).
+fn muse_repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crate is nested under <root>/crates/llm-api-proxy")
+        .to_path_buf()
+}
+
+/// The real `muse` binary: `AH_MUSE_BINARY` when set (the convention the
+/// other real-agent matrices use for pinned installs), otherwise `PATH`.
+fn muse_binary() -> Option<std::path::PathBuf> {
+    match std::env::var_os("AH_MUSE_BINARY") {
+        Some(pinned) if !pinned.is_empty() => Some(pinned.into()),
+        _ => which::which("muse").ok(),
+    }
+}
+
+/// A per-test log file that holds the full output; a failure names it instead
+/// of printing it.
+struct MuseCaptureLog {
+    path: std::path::PathBuf,
+}
+
+impl MuseCaptureLog {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join("llm-api-proxy-muse-capture-logs");
+        std::fs::create_dir_all(&dir).expect("create the test log directory");
+        let path = dir.join(format!("{test}-{}.log", std::process::id()));
+        std::fs::write(&path, "").expect("create the test log");
+        Self { path }
+    }
+
+    fn record(&self, section: &str, text: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .expect("open the test log");
+        let _ = writeln!(file, "── {section} ──\n{text}");
+    }
+
+    #[track_caller]
+    fn fail(&self, message: &str) -> ! {
+        self.record("FAILURE", message);
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        panic!(
+            "{message} (full log: {}, {size} bytes)",
+            self.path.display()
+        );
+    }
+}
+
+/// Kills the capture server when the test ends, however it ends.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start `scripts/muse_capture_server.py serve` on a free port and return it
+/// with that port.
+fn start_muse_capture_server(
+    log: &MuseCaptureLog,
+    capture_log: &std::path::Path,
+) -> (KillOnDrop, u16) {
+    use std::io::BufRead as _;
+
+    let root = muse_repo_root();
+    let python = which::which("python3").unwrap_or_else(|_| {
+        log.fail("python3 is not on PATH; the Muse capture harness is a Python script")
+    });
+    let child = std::process::Command::new(python)
+        .arg(root.join("scripts/muse_capture_server.py"))
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--reply-text",
+            MUSE_CAPTURE_REPLY,
+            "--catalog",
+        ])
+        .arg(root.join("agent-requests/muse").join(MUSE_FIXTURE_VERSION).join("models.json"))
+        .arg("--log")
+        .arg(capture_log)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| log.fail(&format!("cannot start the capture harness: {e}")));
+    let mut server = KillOnDrop(child);
+
+    // The harness prints `listening 127.0.0.1:<port>` once it is bound.
+    let mut line = String::new();
+    let stdout = server.0.stdout.take().expect("piped stdout");
+    let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+    let port = line
+        .trim()
+        .strip_prefix("listening 127.0.0.1:")
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or_else(|| {
+            let stderr = kill_and_drain_stderr(&mut server.0);
+            log.fail(&format!(
+                "capture harness did not start: {line:?}\n{stderr}"
+            ))
+        });
+    (server, port)
+}
+
+/// Kill a child and return what it wrote to its (piped) stderr, for a failure
+/// message.
+fn kill_and_drain_stderr(child: &mut std::process::Child) -> String {
+    use std::io::Read as _;
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut text);
+    }
+    text
+}
+
+/// Run one isolated `muse exec` against the harness and return its exit
+/// status, stdout and stderr.
+///
+/// Isolation (none of it optional — the capture must never reach `api.meta.ai`
+/// or the operator's own Muse login): the environment is cleared except for
+/// `PATH`; `HOME`, the XDG roots, `TMPDIR`, `CODEX_HOME` and
+/// `CLAUDE_CONFIG_DIR` all point inside a throwaway synthetic HOME; the
+/// credential is an invented `META_API_KEY` (which beats any stored login) with
+/// the file credential backend, so the macOS Keychain is not consulted;
+/// telemetry is off; and `--base-url` sends the catalog and inference requests
+/// to the harness.
+fn run_muse_exec_against_harness(
+    muse: &std::path::Path,
+    home: &std::path::Path,
+    port: u16,
+    log: &MuseCaptureLog,
+) -> (std::process::ExitStatus, String, String) {
+    let workspace = home.join("ws");
+    std::fs::create_dir_all(&workspace).expect("create the synthetic workspace");
+    std::fs::create_dir_all(home.join("tmp")).expect("create the synthetic TMPDIR");
+    let stdout_path = home.join("muse-stdout.jsonl");
+    let stderr_path = home.join("muse-stderr.txt");
+
+    let mut command = std::process::Command::new(muse);
+    command
+        .args(["exec", "--base-url"])
+        .arg(format!("http://127.0.0.1:{port}/v1"))
+        .args([
+            "--json",
+            "--approval-mode",
+            "never",
+            "--approval-judge",
+            "off",
+            "--disable-reminders",
+            "--no-foreign-personal-context",
+            "--user-input-auto-resolve",
+            "--max-model-steps",
+            "1",
+            "Reply with the single word OK",
+        ])
+        .current_dir(&workspace)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("TMPDIR", home.join("tmp"))
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("TBH_CREDENTIAL_BACKEND", "file")
+        .env("TBH_DISABLE_TELEMETRY", "1")
+        .env("META_API_KEY", "test-invalid-key")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("TERM", "dumb")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
+        .stderr(std::fs::File::create(&stderr_path).expect("stderr file"));
+    if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+        command.env("SYSTEMROOT", system_root);
+    }
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|e| log.fail(&format!("cannot start {}: {e}", muse.display())));
+
+    // `muse exec` against a local server finishes in seconds; the bound only
+    // turns a hang into a failure with a log instead of a stuck test run.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                log.record(
+                    "muse stderr",
+                    &std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+                );
+                log.fail("muse exec did not finish within 180 s");
+            }
+            Err(e) => log.fail(&format!("waiting for muse exec: {e}")),
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    (status, stdout, stderr)
+}
+
+/// The Muse M1 verification test
+/// `test_muse_capture_harness_records_first_inference_request`.
+///
+/// The real `muse exec`, pointed at the capture harness serving the minimal
+/// catalog (`agent-requests/muse/1.4.8/models.json`), gets past catalog
+/// resolution and sends exactly one inference request — `POST /v1/responses`
+/// for the catalog's model, streamed — whose tools include
+/// `request_user_input`; the canned Responses stream completes the run. On
+/// the fixture's version the captured tool set must equal the committed
+/// `tools.json`.
+///
+/// Skips (recorded through `ci_skip_tracker`, never silently) when `muse` is
+/// not installed: the binary is not in the dev shell until the Muse campaign's
+/// M12.
+///
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_capture_harness_records_first_inference_request() {
+    use llm_api_proxy::scenario::canonical_tool_definitions;
+    use llm_api_proxy::scenario::question_tools::fixture_declares_question_tool;
+    use serde_json::Value;
+
+    let Some(muse) = muse_binary() else {
+        ci_skip_tracker::skip_void!(
+            "`muse` (Muse Code) is not on PATH and AH_MUSE_BINARY is unset; this test runs the \
+             real binary against the local capture harness. Install it (llm-agents `muse-code`); \
+             it joins the dev shell in milestones/Muse-Build-Integration.milestones.org M12."
+        );
+    };
+    let log = MuseCaptureLog::new("test_muse_capture_harness_records_first_inference_request");
+    let version = std::process::Command::new(&muse)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|e| log.fail(&format!("`{} --version` failed: {e}", muse.display())));
+    log.record("muse --version", &version);
+
+    let scratch = tempfile::TempDir::new().expect("temp dir");
+    let home = scratch.path().join("home");
+    let capture_log = scratch.path().join("capture.jsonl");
+    let (_server, port) = start_muse_capture_server(&log, &capture_log);
+    let (status, stdout, stderr) = run_muse_exec_against_harness(&muse, &home, port, &log);
+    let captured = std::fs::read_to_string(&capture_log).unwrap_or_default();
+    log.record("muse stdout", &stdout);
+    log.record("muse stderr", &stderr);
+    log.record("capture log", &captured);
+
+    if !status.success() {
+        log.fail(&format!(
+            "muse exec exited with {status}; last stderr line: {:?}",
+            stderr.lines().last()
+        ));
+    }
+
+    // The run completed with the harness's reply: the catalog was accepted and
+    // so was the canned Responses stream.
+    let terminal = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|record| {
+            record["payload_type"].as_str().is_some_and(|t| t.starts_with("run.terminal."))
+        })
+        .unwrap_or_else(|| log.fail("muse exec --json emitted no run.terminal.* record"));
+    if terminal["payload_type"] != "run.terminal.completed"
+        || terminal["payload"]["text"] != MUSE_CAPTURE_REPLY
+    {
+        log.fail(&format!("unexpected terminal record: {terminal}"));
+    }
+
+    // Exactly one catalog fetch and one inference request, nothing else (no
+    // telemetry, no config fetch, no reminder children).
+    let requests: Vec<Value> = captured
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|e| log.fail(&format!("bad log line: {e}")))
+        })
+        .collect();
+    let routes: Vec<String> = requests
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}",
+                r["method"].as_str().unwrap_or("?"),
+                r["path"].as_str().unwrap_or("?")
+            )
+        })
+        .collect();
+    if routes != ["GET /muse-code/models", "POST /v1/responses"] {
+        log.fail(&format!(
+            "expected one catalog fetch then one inference request, got {routes:?}"
+        ));
+    }
+    let inference = &requests[1];
+
+    // Bearer auth was sent (the invented key) and the harness redacted it.
+    if inference["headers"]["authorization"] != "<redacted>"
+        || captured.contains("test-invalid-key")
+    {
+        log.fail("the inference request's authorization header was not captured redacted");
+    }
+    if inference["headers"]["x-client-id"] != "tbh:exec" {
+        log.fail(&format!(
+            "x-client-id: {}",
+            inference["headers"]["x-client-id"]
+        ));
+    }
+
+    let body = &inference["body"];
+    if body["model"] != MUSE_CAPTURE_MODEL || body["stream"] != true {
+        log.fail(&format!(
+            "model/stream: {} / {}",
+            body["model"], body["stream"]
+        ));
+    }
+    let tools = canonical_tool_definitions(body)
+        .unwrap_or_else(|| log.fail("the inference request declares no tools"));
+    if !fixture_declares_question_tool(&tools, "request_user_input") {
+        log.fail("the inference request's tools do not include request_user_input");
+    }
+
+    // On the version the fixtures were captured from, the binary must still
+    // send exactly the committed tool set.
+    if version.starts_with(&format!("Muse Code {MUSE_FIXTURE_VERSION} ")) {
+        let committed_path = muse_repo_root()
+            .join("agent-requests/muse")
+            .join(MUSE_FIXTURE_VERSION)
+            .join(AGENT_REQUEST_FIXTURE_FILE);
+        let committed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&committed_path).expect("tools.json"))
+                .expect("tools.json parses");
+        if committed != tools {
+            log.fail(
+                "the captured tool set differs from agent-requests/muse/1.4.8/tools.json; \
+                 regenerate with `scripts/muse_capture_server.py capture` and review the diff",
+            );
+        }
+    } else {
+        log.record(
+            "tools.json comparison",
+            "skipped: installed muse is not the fixture version",
+        );
+    }
 }

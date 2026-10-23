@@ -387,7 +387,7 @@ DESCRIPTION
   such a store before anything is acquired (the proxy cannot open an encrypted entry). With
   `--json`, the output adds `"held": true`. Never retire a Codex copy with `codex logout`:
   it revokes the login at the provider
-  ([Remote-LLM-Proxy.md § How a login reaches the proxy host](../Remote-LLM-Proxy.md#how-a-login-reaches-the-proxy-host)).
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § How a login reaches the proxy host](../Remote-LLM-Proxy-Held-Login-Custody.md#how-a-login-reaches-the-proxy-host)).
 
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
@@ -528,7 +528,7 @@ OUTPUT
   beyond it is a placeholder or a timestamp in the wrong unit and reads
   "expiry implausible", never a countdown such as "26733d left". The
   single-account view prints the stored time either way. A held login prints its custody state instead ("held, access ok
-  52m"; Remote-LLM-Proxy.md).
+  52m"; [Remote-LLM-Proxy-Held-Logins.md § Failure behaviour of held logins](../Remote-LLM-Proxy-Held-Logins.md#failure-behaviour-of-held-logins)).
 
   SESSION · 2FA is the soft browser session and the hard credentials
   (Credential-Automation.md § The Soft and Hard Credential Model), the two
@@ -875,7 +875,7 @@ DESCRIPTION
   that does not rotate, so it syncs by default.
 
   Logins held by the remote LLM proxy
-  ([Remote-LLM-Proxy.md § Sync of held logins](../Remote-LLM-Proxy.md#sync-of-held-logins)):
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](../Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)):
 
   - `push` never uploads a held or retired account. When the server's proxy registration
     (`GET /api/v1/llm-proxy/registration`) names a proxy store of this device's vault, `push`
@@ -1206,7 +1206,7 @@ DESCRIPTION
   [sync / push / pull](#ah-credentials-sync--push--pull); `list` shows `held` (with the state
   of its last refresh) and `retired` accounts and `status` a held login's state in the
   CREDENTIAL column
-  ([Remote-LLM-Proxy.md § Planned Changes](../Remote-LLM-Proxy.md#planned-changes)).
+  ([Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)).
 
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`

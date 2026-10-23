@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Held rotating logins on the remote proxy (`specs/Remote-LLM-Proxy.md`
+//! Held rotating logins on the remote proxy (`specs/Remote-LLM-Proxy-Held-Logins.md`
 //! § Planned Changes, "Single-holder ownership of rotating logins",
 //! § Verification items 1-3, and the Q10 refusal that stays for logins this
 //! host does not hold).

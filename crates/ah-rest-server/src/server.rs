@@ -3852,9 +3852,13 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/events",
             get(handlers::account_limits::account_limits_events),
         )
+        // `POST /account-limits/observations:batch` (AL15) shares the
+        // `{account_id}` pattern: an account id always holds `:`, so the
+        // ingest's segment names no account (see the handler).
         .route(
             "/account-limits/:account_id",
-            get(handlers::account_limits::get_account_limits),
+            get(handlers::account_limits::get_account_limits)
+                .post(handlers::account_limits::post_account_limits_item),
         )
 }
 

@@ -185,15 +185,16 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorStateRow, ImportReport, LatestChange, LatestWindowRow,
-    LimitObservationRow, RecordOutcome, WindowKey,
+    AccountLimitStore, CollectorStateRow, DeviceIngestProgress, ImportReport, LatestChange,
+    LatestWindowRow, LimitObservationRow, RecordOutcome, WindowKey,
 };
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
-    ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
+    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LlmProxyStore, NewProxyToken,
+    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
+    SERVICE_TOKEN_SCOPES,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types

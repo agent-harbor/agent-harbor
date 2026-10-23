@@ -92,6 +92,37 @@ pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
 const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
 
+/// The account limits ingest route (`POST`, milestone AL15): devices and
+/// proxies post their limit observations here
+/// (`specs/Account-Limits-Dashboard.md` § REST API).
+pub const OBSERVATIONS_BATCH_PATH: &str = "/api/v1/account-limits/observations:batch";
+
+/// Whether a `method` request to `path` is the account limits ingest. It
+/// lies under the `account-limits` data endpoint, but it writes rather than
+/// reads, and admits its own callers ([`authorize_observations_ingest`]):
+/// a session capability token is checked against the session's ledger, not
+/// against a data-source grant, and a UI credential is refused.
+pub fn is_observations_ingest(method: &Method, path: &str) -> bool {
+    *method == Method::POST && path == OBSERVATIONS_BATCH_PATH
+}
+
+/// Who posted to the ingest route, as [`authorize_observations_ingest`]
+/// admitted it. The handler (`handlers::account_limits`) finishes the
+/// authorization: it checks the session's ledger, authenticates a proxy
+/// service token and its scope, and takes the device from the credential.
+#[derive(Clone, Debug)]
+pub enum IngestCaller {
+    /// A session capability token whose signature, scope and expiry the
+    /// daemon's issuer verified (a proxy's sink (b), milestone AL2c).
+    Session(crate::sdk_auth::SessionCapabilityClaims),
+    /// `Authorization: Bearer ahps_…`: a remote proxy's service token, not
+    /// yet authenticated (the handler looks it up and checks its
+    /// `account-limits:write` scope).
+    ProxyService,
+    /// Another REST credential, which the tenant middleware validates.
+    RestCredential,
+}
+
 /// The data sources a `method` request to a REST path serves, when it is a
 /// data endpoint.
 ///
@@ -122,6 +153,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
+    if is_observations_ingest(method, path) {
+        // A data endpoint that requires no read grant: its writes are
+        // authorized per account by `authorize_observations_ingest` and the
+        // handler.
+        return Some(&[]);
+    }
     let read = matches!(*method, Method::GET | Method::HEAD);
     TREES
         .iter()
@@ -638,6 +675,12 @@ pub async fn data_endpoint_auth_middleware(
         return next.run(req).await;
     };
 
+    if is_observations_ingest(req.method(), &path)
+        && matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+    {
+        return authorize_observations_ingest(&state, req, next).await;
+    }
+
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         // A multi-tenant deployment has its own authentication, which never
         // falls back to tenant zero; the local credentials mean nothing there.
@@ -654,6 +697,10 @@ pub async fn data_endpoint_auth_middleware(
         }
         req.extensions_mut().insert(DataPrincipal::RestCredential);
         return next.run(req).await;
+    }
+
+    if is_observations_ingest(req.method(), &path) {
+        return authorize_observations_ingest(&state, req, next).await;
     }
 
     let resolved =
@@ -687,6 +734,138 @@ pub async fn data_endpoint_auth_middleware(
                 response.headers_mut().insert(
                     header::WWW_AUTHENTICATE,
                     HeaderValue::from_static("AhSessionToken, AhUiToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
+/// Admit a request to the account limits ingest route
+/// ([`is_observations_ingest`]; `specs/Account-Limits-Dashboard.md`
+/// § REST API, "Access control"). It accepts:
+///
+/// * on a single-user daemon, a **session capability token** whose
+///   signature, scope and expiry verify. Whether its session may write each
+///   account is the handler's check (the session's ledger, or the token's
+///   `limit_accounts` when the daemon holds no row for the session), so a
+///   token minted for a direct launch's capture wrapper, whose session has
+///   no row, gets this far;
+/// * a **proxy service token** (`Bearer ahps_…`), which the handler
+///   authenticates and whose `account-limits:write` scope it checks;
+/// * another **REST credential**, validated by the tenant middleware, when
+///   REST authentication is configured (or always on a multi-tenant server).
+///
+/// A UI credential (GUI token or WebUI cookie) and an SDK token are refused:
+/// the route is a device's or a proxy's, not a human's read credential.
+async fn authorize_observations_ingest(state: &AppState, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    let bearer_service_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| {
+            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
+        });
+    let admitted: Result<IngestCaller, ServerError> = match presented_credential(req.headers()) {
+        Presented::SessionToken(_) if multi_tenant => Err(ServerError::DataAuthRequired(
+            "local daemon credentials are not accepted by a multi-tenant deployment".to_string(),
+        )),
+        Presented::SessionToken(token) => state
+            .sdk_tokens
+            .validate_session_capability(token)
+            .map(IngestCaller::Session)
+            .map_err(|error| ServerError::DataAuthRequired(error.to_string())),
+        Presented::RestCredential if bearer_service_token => Ok(IngestCaller::ProxyService),
+        Presented::RestCredential => {
+            if multi_tenant
+                || crate::auth::AuthConfig::from_server_config(&state.config).requires_auth()
+            {
+                Ok(IngestCaller::RestCredential)
+            } else {
+                Err(ServerError::DataAuthRequired(
+                    "this daemon has no REST authentication configured, so an ApiKey or Bearer \
+                     credential cannot be verified"
+                        .to_string(),
+                ))
+            }
+        }
+        Presented::UiToken(_) | Presented::SdkToken(_) => Err(ServerError::Forbidden(
+            "the account limits ingest accepts a device's, a proxy's or a session's \
+             credential, not a UI or SDK token"
+                .to_string(),
+        )),
+        Presented::UnknownScheme => Err(ServerError::DataAuthRequired(
+            "unsupported Authorization scheme for the account limits ingest".to_string(),
+        )),
+        Presented::None => Err(if ui_session_cookie(req.headers()).is_some() {
+            ServerError::Forbidden(
+                "the WebUI session cookie cannot post limit observations".to_string(),
+            )
+        } else {
+            ServerError::DataAuthRequired(
+                "the account limits ingest requires a session, proxy or device credential"
+                    .to_string(),
+            )
+        }),
+    };
+    match admitted {
+        Ok(caller) => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "account_limits_ingest_auth",
+                path = %path,
+                caller = match &caller {
+                    IngestCaller::Session(_) => "session",
+                    IngestCaller::ProxyService => "proxy-service",
+                    IngestCaller::RestCredential => "rest-credential",
+                },
+                session_id = match &caller {
+                    IngestCaller::Session(claims) => claims.sid.as_str(),
+                    _ => "",
+                },
+                "admitted an account limits ingest request"
+            );
+            match &caller {
+                // This layer verified the token; the tenant middleware must not
+                // fall back to anything else for it.
+                IngestCaller::Session(claims) => insert_single_user_context(
+                    &mut req,
+                    &DataPrincipal::AgentSession {
+                        session_id: claims.sid.clone(),
+                        sources: claims.sources.clone(),
+                    },
+                ),
+                // The handler authenticates the service token and takes its
+                // organization from it; no user resolver would accept it.
+                IngestCaller::ProxyService => {
+                    req.extensions_mut().insert(TenantContext::default());
+                    req.extensions_mut().insert(TeamContext::new(TenantContext::default(), None));
+                    req.extensions_mut().insert(RequestPrincipal::default());
+                    req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
+                }
+                IngestCaller::RestCredential => {
+                    req.extensions_mut().insert(DataPrincipal::RestCredential);
+                }
+            }
+            req.extensions_mut().insert(caller);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "account_limits_ingest_refused",
+                path = %path,
+                reason = %error,
+                "refused an account limits ingest request"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken, Bearer"),
                 );
             }
             response
@@ -1034,6 +1213,34 @@ mod tests {
             data_endpoint_sources(&Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
             Some(ACCOUNT_LIMITS_SOURCES)
         );
+    }
+
+    /// Account-Limits-Dashboard AL15: the ingest is a data endpoint that
+    /// requires no read grant (the handler authorizes each account), for
+    /// `POST` on its exact path only; the rest of the tree keeps its source.
+    #[test]
+    fn the_observations_ingest_requires_no_read_grant_and_only_for_its_post() {
+        assert!(is_observations_ingest(
+            &Method::POST,
+            OBSERVATIONS_BATCH_PATH
+        ));
+        assert_eq!(
+            data_endpoint_sources(&Method::POST, OBSERVATIONS_BATCH_PATH),
+            Some(&[][..])
+        );
+        for (method, path) in [
+            (Method::GET, OBSERVATIONS_BATCH_PATH),
+            (Method::POST, "/api/v1/account-limits/observations%3Abatch"),
+            (Method::POST, "/api/v1/account-limits/observations:batch/x"),
+            (Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
+        ] {
+            assert!(!is_observations_ingest(&method, path), "{method} {path}");
+            assert_eq!(
+                data_endpoint_sources(&method, path),
+                Some(ACCOUNT_LIMITS_SOURCES),
+                "{method} {path}"
+            );
+        }
     }
 
     /// Account-Limits-Dashboard AL7: the credentials reads serve the registry's

@@ -196,6 +196,22 @@ session path. The cwd association is recorded inside the trajectory instead:
 the conversation database's `trajectory_metadata_blob` (see below), and
 `history.jsonl` carries a `workspace` field per prompt.
 
+`history.jsonl` holds one JSON object per prompt: `display` (the prompt),
+`timestamp` (milliseconds since the Unix epoch), `workspace` (the directory,
+in the form of the OS `agy` ran on: a drive path such as `C:\w\p` on
+Windows) and, in the releases on eli-pc (2026-10), `conversationId`; some
+entries also carry a `type`. On eli-pc all 87 entries name a drive-path
+workspace and 79 a `conversationId` (key names and value types only). The
+database does not always record the workspace: two `antigravity-cli`
+conversations there have a `trajectory_metadata_blob` with neither field 1.1
+nor field 7, and no project in the registry, yet every history entry of
+theirs names one and the same workspace. The import's source identity
+therefore falls back to the history when the database names no workspace,
+matching entries by `conversationId` only and taking the workspace only
+when all of them agree (`agy_session::history`,
+`SourceIdentity::with_agy_prompt_history`; Native-Session-Migration.md R4).
+The recorder's ownership check reads the same lines with the same parser.
+
 Headless behavior differs from the GUI and has varied by release. In isolated
 `--print` runs, both `agy` 1.0.15 and 1.1.10 wrote the transcript but omitted
 `history.jsonl` and `cache/conversation_metadata.json`. They did write an exact

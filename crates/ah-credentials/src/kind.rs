@@ -294,7 +294,7 @@ impl CredentialKind {
     /// token and does not rotate.
     ///
     /// The remote LLM proxy refuses such credentials unless this host holds
-    /// them (`specs/Remote-LLM-Proxy.md` § Open Questions, "Subscription
+    /// them (`specs/Remote-LLM-Proxy-Held-Logins.md` § Decisions, "Subscription
     /// credentials"; held logins: [`crate::held`]): presenting one from a
     /// central host as well as from the device that refreshes it trips
     /// refresh-token reuse detection (RFC 9700 §4.14.2) and invalidates the

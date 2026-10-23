@@ -267,7 +267,7 @@ pub async fn reconcile_registry_into_vault(
 /// be checked).
 ///
 /// A held or retired account is never sealed
-/// (`specs/Remote-LLM-Proxy.md` § Sync of held logins). For an account this
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins). For an account this
 /// device holds, the vault object is made a holder tombstone if it is not
 /// one yet (custody taken while the vault was locked).
 pub async fn reconcile_registry_into_vault_except(
@@ -579,7 +579,7 @@ async fn materialize_one(
         return apply_deletion(config, &remote, local.as_ref(), label).await;
     }
 
-    // A holder tombstone (`specs/Remote-LLM-Proxy.md` § Sync of held logins)
+    // A holder tombstone (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins)
     // is never materialized: it retires the local copies of the account on
     // every device except the holder.
     if remote.tombstone {

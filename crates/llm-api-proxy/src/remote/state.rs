@@ -5,7 +5,7 @@
 //!
 //! The remote proxy keeps one CA for its whole life, because every device
 //! that uses it pins and caches that CA's certificate
-//! (`specs/Remote-LLM-Proxy.md` § Certificate distribution). The directory
+//! (`specs/Remote-LLM-Proxy-Trust.md` § Certificate distribution). The directory
 //! holds three files:
 //!
 //! | File | Mode | Contents |
@@ -48,7 +48,7 @@ pub const CA_COMMON_NAME: &str = "Agent Harbor Remote LLM Proxy CA";
 
 /// What the proxy reports about its CA: the body of
 /// `GET /.well-known/agent-harbor/proxy-ca.json` and the contents of
-/// `ca.json` (`specs/Remote-LLM-Proxy.md` § Certificate distribution).
+/// `ca.json` (`specs/Remote-LLM-Proxy-Trust.md` § Certificate distribution).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaMetadata {

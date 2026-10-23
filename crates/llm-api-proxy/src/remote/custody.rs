@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! What the proxy reports about its credential store
-//! (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host and
+//! (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host and
 //! § Sync of held logins).
 //!
 //! - [`mark_store`]: at `serve-remote` start, the store the proxy serves is

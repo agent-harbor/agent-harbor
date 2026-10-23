@@ -448,7 +448,7 @@ async fn read_token_file(path: &Path) -> Result<serde_json::Value, String> {
 /// from parts so the literal never appears in this repository (committing a
 /// secret, or a secret-shaped string, is forbidden). The secret itself is
 /// never hard-coded: it is scanned out of the installed agy binary at
-/// custody time (`specs/Remote-LLM-Proxy.md` § Google OAuth logins (agy),
+/// custody time (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy),
 /// decision Q32), because agy's login files do not carry it.
 const AGY_OAUTH_SECRET_PREFIX: &str = concat!("GOCS", "PX-");
 

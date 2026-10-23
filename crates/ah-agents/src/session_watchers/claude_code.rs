@@ -73,8 +73,10 @@ use crate::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
 /// ([`ClaudeCodeSessionWatcher::ignored_reason`] names why each is not
 /// converted). The list is what the import audit
 /// (`specs/Fleet-Session-Archive.md` §6) found in Claude Code 2.1.170–2.1.300
-/// transcripts on the fleet, plus `summary`, which older versions write; see
-/// `docs/research/Claude-Session-File-Format.md`, "Non-message records".
+/// transcripts on the fleet (`agent-setting` and `continued-in` first in
+/// eli-pc's 2.1.280 store, FSA2w), plus `summary`, which older versions
+/// write; see `docs/research/Claude-Session-File-Format.md`, "Non-message
+/// records".
 ///
 /// It lets a one-shot read tell a Claude Code transcript with nothing to
 /// convert from a file that is not a Claude Code transcript at all
@@ -89,6 +91,7 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "summary",
     "attachment",
     "agent-name",
+    "agent-setting",
     "ai-title",
     "api-request",
     "api-request-blob",
@@ -97,6 +100,7 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "artifact-comment-monitor",
     "atis-latch",
     "bridge-session",
+    "continued-in",
     "cost-state",
     "file-history-delta",
     "file-history-snapshot",
@@ -128,13 +132,22 @@ const CLAUDE_IGNORED_RECORD_TYPES: &[(&str, IgnoredRecordReason)] = &[
     ("summary", IgnoredRecordReason::SessionMetadata),
     ("ai-title", IgnoredRecordReason::SessionMetadata),
     ("agent-name", IgnoredRecordReason::SessionMetadata),
+    // The session's agent setting (`agentSetting`), "last wins" state beside
+    // `agent-name` in Claude Code 2.1.280's loader table.
+    ("agent-setting", IgnoredRecordReason::SessionMetadata),
     ("mode", IgnoredRecordReason::SessionMetadata),
     ("permission-mode", IgnoredRecordReason::SessionMetadata),
     ("cost-state", IgnoredRecordReason::SessionMetadata),
     ("atis-latch", IgnoredRecordReason::SessionMetadata),
     ("bridge-session", IgnoredRecordReason::SessionMetadata),
     ("history-suppression", IgnoredRecordReason::SessionMetadata),
+    // `fork-context-ref` names the session a fork came from
+    // (`parentSessionId`), `continued-in` the session this one was continued
+    // in (`continuedInSessionId`; 2.1.280's `/resume` then hides this one).
+    // Both are links between sessions, which the import carries with the
+    // session's parent links (Fleet-Session-Archive FSA3), not conversation.
     ("fork-context-ref", IgnoredRecordReason::SessionMetadata),
+    ("continued-in", IgnoredRecordReason::SessionMetadata),
     ("last-prompt", IgnoredRecordReason::SessionMetadata),
     // The artifact panel's bookkeeping (Claude Code 2.1.220): `frame-link`
     // links the session to an artifact it made ("accumulate" in the bundle's
@@ -176,6 +189,14 @@ const CLAUDE_UI_NOTICE_SUBTYPES: &[&str] = &[
     // retracted response it names (`retractedMessageUuids`) is still in the
     // file and converts as written.
     "model_refusal_fallback",
+    // The same warning when Claude Code did not retry (2.1.263, 2.1.280:
+    // `apiRefusalCategory`, `apiRefusalExplanation`, `originalModel`,
+    // `refusedUserMessageUuid`). Its `content` is a canned line (one text in
+    // all 12 on eli-pc); the refused response is an `assistant` record with
+    // `stop_reason` `refusal` earlier in the file, which converts as written.
+    // The AHR has no notice event to carry it (`SessionEntryType`), so it is
+    // a UI status line like its sibling.
+    "model_refusal_no_fallback",
 ];
 
 /// The `attachment` kinds (`attachment.type`) the reader knows and does not
@@ -240,6 +261,9 @@ const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
     ("silent_turn_reminder", IgnoredRecordReason::RuntimeState),
     ("total_tokens_reminder", IgnoredRecordReason::RuntimeState),
     ("thinking_drop", IgnoredRecordReason::RuntimeState),
+    // Like `thinking_drop`: earlier thinking was left out of the context
+    // sent to the model (`scope`, 2.1.263); the thinking records stay.
+    ("thinking_stripped", IgnoredRecordReason::RuntimeState),
     ("prompt_snapshot", IgnoredRecordReason::RuntimeState),
     ("batching_reminder_sent", IgnoredRecordReason::RuntimeState),
     ("ultrathink_effort", IgnoredRecordReason::RuntimeState),
@@ -1912,7 +1936,10 @@ mod tests {
     /// `attachment` kind the reader knows and does not convert (and a
     /// `pr-link` that converts, next to one without a URL), then the
     /// `queued_command` attachments it converts, a queued command and a user
-    /// record without text, and a last reply.
+    /// record without text, and a last reply; then the records decided after
+    /// that (`model_refusal_fallback` in FSA2 round F, and FSA2w's
+    /// `agent-setting`, `continued-in`, `model_refusal_no_fallback` and
+    /// `thinking_stripped`).
     const RECORDS_NOT_CONVERTED: &str =
         include_str!("../../tests/fixtures/claude-code/records-not-converted.jsonl");
 
@@ -2001,9 +2028,12 @@ mod tests {
             ("injected-context", 12),
             ("instructions", 10),
             ("queue-log", 1),
-            ("runtime-state", 14),
-            ("session-metadata", 12),
-            ("ui-notice", 11),
+            // FSA2w added `thinking_stripped` (runtime-state), `agent-setting`
+            // and `continued-in` (session-metadata) and
+            // `model_refusal_no_fallback` (ui-notice).
+            ("runtime-state", 15),
+            ("session-metadata", 14),
+            ("ui-notice", 12),
         ]
         .into_iter()
         .collect();

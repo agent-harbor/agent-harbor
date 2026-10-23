@@ -8761,7 +8761,7 @@
       },
       "LlmProxyHeldState": {
         "type": "string",
-        "description": "The refresh state of a held login\n(`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).",
+        "description": "The refresh state of a held login\n(`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins).",
         "enum": [
           "ok",
           "refreshing",
@@ -8939,7 +8939,7 @@
               "string",
               "null"
             ],
-            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
+            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
           },
           "vault_fingerprint": {
             "type": [
@@ -8995,7 +8995,7 @@
               "string",
               "null"
             ],
-            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
+            "description": "The vault device id of the credential store the proxy serves\n(`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host);\ndevices of the same vault hand their rotating logins over to it.\nAbsent when the store does not belong to an enrolled vault device."
           },
           "vault_fingerprint": {
             "type": [

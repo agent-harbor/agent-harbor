@@ -27,6 +27,11 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md) — supporting mechanisms.
 - [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md) — the vault (storage
   - cross-executor sync).
+- [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) — the fleet's remote LLM proxy, which presents the
+  proxy host's accounts ([§ Remote proxy accounts](#remote-proxy-accounts)). Its
+  [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered) requires credential
+  management, account selection and rollover for every provider and agent `ah` launches; the
+  [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
 - **Canonical per-agent detail** (each agent's native credential files, auth modes, headless token)
   lives in `specs/3rd-Party-Agents/<Agent>.md` §Credentials; the docs above are
   cross-cutting _views_ over those per-agent homes.
@@ -626,7 +631,7 @@ push` syncs it by default
    ([Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
    the proxy refreshes its access token itself, keeps it in memory and never
    rewrites the key file, whatever kind the account records
-   ([Remote-LLM-Proxy.md § Google OAuth logins (agy)](Remote-LLM-Proxy.md#-google-oauth-logins-agy),
+   ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
    decision Q32).
 
    ✓ **Held logins.** A Codex ChatGPT or `grok login` OIDC login
@@ -646,7 +651,7 @@ push` syncs it by default
    login is never projected into an AH-managed agent home and a local launch
    that selects it is refused (`credential_held_by_llm_proxy`). The design,
    decisions Q17-Q27 and the tests are in
-   [Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes).
+   [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md).
 
 5. **A credential is presented only to its own provider's hosts.** An
    Anthropic key is never sent to an OpenAI host, even for an agent that talks
@@ -670,15 +675,15 @@ On the device, a remote-mode launch holds only a placeholder
   format (a ChatGPT-mode Codex `auth.json`, a Grok OIDC entry) with a
   far-future expiry and the placeholder refresh token, written to a
   session-scoped config directory, and the agent is given no API key at all
-  ([Remote-LLM-Proxy.md § What the device's agent sees](Remote-LLM-Proxy.md#what-the-devices-agent-sees)).
+  ([Remote-LLM-Proxy-Placeholder-Logins.md § What the device's agent sees](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
   The placeholder is never imported or re-imported (`ah credentials import`
   refuses it; the managed-home and host-file re-imports skip it).
 - `--account NAME` is the capture session's account name (item 2 above). It
   is not resolved against the device's registry, so an account that exists
   only on the proxy host can be selected, and one the proxy host does not
-  have fails the launch before the agent starts. Because a repository LLM
-  policy is evaluated against the device's own accounts, a session whose
-  policy restricts providers or accounts is refused in remote mode.
+  have fails the launch before the agent starts. A session under a
+  repository LLM policy is served as described in
+  [§ Repository LLM policy in remote mode](#-repository-llm-policy-in-remote-mode).
 - Every provider credential variable the operator exported is removed from
   the agent's environment, for every agent, and the agent's own credential
   variables are set to the placeholder (for a held login they stay unset). This deliberately departs from step 2
@@ -691,6 +696,53 @@ On the device, a remote-mode launch holds only a placeholder
   relay on a named pipe, never to the agent.
 - A proxy, server or token failure fails the launch. The agent is never
   started against the provider directly.
+
+#### ☐ Repository LLM policy in remote mode
+
+_Serves: [RLP-AREQ6](Remote-LLM-Proxy.md#rlp-areq6-sessions-under-a-repository-llm-policy-are-served-in-remote-mode),
+`RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ6`, `RAR-AREQ8`._
+
+☐ Planned (gap G12 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps)). Until it
+is implemented, `ah agent start` refuses remote mode for a session whose
+policy (or persisted allow-lists) restricts providers or accounts
+(`refuse_policy_restricted`).
+
+A session under a repository LLM policy is served in remote mode, and the
+proxy host applies the policy to its own accounts:
+
+- **The capture-session request carries the effective policy.** The device
+  resolves the session's effective policy for its governed repositories
+  ([§ Intersection Over the Remaining Repository Set and History Taint](#intersection-over-the-remaining-repository-set-and-history-taint-)),
+  including the session's persisted allow-lists, and sends the allowed
+  providers, allowed accounts and preferred accounts with the capture-session
+  request. The policy is resolved from repository metadata and the user's
+  routing rules as for a local launch, so repositories still carry no
+  personal account labels (`RAR-AREQ2`).
+- **The proxy host selects within it.** The proxy host runs its account
+  selection (`select_assignments`, filtered by the policy as
+  `select_assignments_with_repo_policy` does locally) over its own accounts:
+  a provider is matched against each account's canonical provider, an
+  account against the policy's labels as in
+  [§ Per-Repository Governance Metadata](#per-repository-governance-metadata-and-declarative-routing-rules-).
+  A named `--account` outside the policy is refused and an excluded default
+  account is skipped, as `resolve_account` does locally. The capture-session
+  answer names the selected account, which the device records as the
+  session's associated account (`RAR-AREQ6`).
+- **Runtime switching and wait-out hold to it.** The proxy host's runtime
+  switching and wait-out (`RAR5`, which the remote proxy gains with gap G1)
+  never switch to an account the policy excludes; with no permitted
+  alternate the session waits out the limit (`RAR-AREQ8`).
+- **Auxiliary calls hold to it.** An auxiliary LLM call on repository
+  content that goes through the proxy (`ah review` reviewers, ask-expert)
+  opens its own capture session carrying its own effective policy and is
+  held to it the same way (`RAR-AREQ4`).
+- **Refusal only for an empty intersection.** When no account of the proxy
+  host for the agent satisfies the policy, the capture session is refused
+  with the policy error a local launch gives (no permitted account), and the
+  launch fails before the agent starts. This refusal is not
+  `remote_proxy_no_account`, so `llm-proxy.unserved-agents = "direct"` never
+  turns it into a direct launch.
 
 ### AH-Managed Agent Homes and Subscription Token Refresh
 

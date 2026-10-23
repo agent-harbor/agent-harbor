@@ -1,0 +1,316 @@
+# Remote LLM Proxy: Device Authentication and CA Trust
+
+> Part of the [Remote LLM Proxy](Remote-LLM-Proxy.md) specification: how devices authenticate to the proxy, how they
+> obtain and verify its CA, and how proxy CAs are trusted and their keys
+> kept.
+
+## Device authentication
+
+The proxy injects real credentials, so an unauthenticated proxy would be an
+open relay for the user's accounts. Every request must carry a **device proxy
+token**:
+
+- Issued by the Agent Harbor server to an enrolled device (`ah servers` /
+  `ah login`). Scoped to the proxy, revocable per device.
+- Sent as `Proxy-Authorization` for `CONNECT`, or as a header in base-URL mode.
+- The proxy rejects missing, expired or revoked tokens before any upstream
+  connection.
+
+**One token per device (decision Q28).** A device holds one device proxy
+token per vouching server, in its **device token store**
+(`$XDG_STATE_HOME/agent-harbor/llm-proxy/<server>/device-token.json`, mode
+`0600`, see [Configuration.md § `[llm-proxy]`](Configuration.md#llm-proxy-section)).
+`ah servers proxy register` issues the device's token into that store, and
+every launch in remote mode reads it from there:
+
+- A launch that finds a token for this server and device uses it and issues
+  nothing.
+- A launch that finds no token registers the device itself, with the same
+  request and into the same store, so a device that never ran `register`
+  still ends up with exactly one token. A token the store records as expired
+  (or within five minutes of expiry) is renewed the same way.
+- A token the proxy refuses (revoked with `ah servers proxy tokens revoke`, or
+  expired early on the server) fails the launch with a diagnostic that names
+  the token id and `ah servers proxy register`. It is **not** replaced
+  automatically: an automatic replacement would make revoking a token
+  meaningless, because the next launch would mint a new one over the same
+  user session. The refused token stays in the store, so every later launch
+  fails the same way until the operator registers again (or, for a revoked
+  device, until the device is allowed again and registered).
+- `register` replaces the stored token and revokes the token it replaces, so
+  re-registering never leaves a second active token behind.
+
+**Device tokens never cross a network in plain HTTP (decision Q29).** The
+token issue response carries the token value. `ah` refuses to request a
+device token (`register`, a launch's own registration) or a proxy service
+token (`service-token mint`) from a server URL that is plain `http://` to a
+host other than a loopback host (`localhost`, `127.0.0.0/8`, `::1`). The
+server refuses to issue either kind to a request that reached it in plain
+HTTP from a non-loopback peer address (`403` `llm_proxy_plain_http_refused`;
+the server itself never terminates TLS, so a request from a non-loopback
+peer crossed a network without it; a front end on the same host that
+reports `X-Forwarded-Proto: http` for a non-loopback client counts the same
+way). Both refusals can be lifted for a network the operator trusts to
+protect the traffic (a WireGuard or similar overlay) with one setting on each
+side, `llm-proxy.allow-plain-http = true`: in the device's configuration, and
+in the server's TOML file (`ah-rest-server --config`). The proxy's own
+introspection client keeps its stricter rule (`https://`, or `http://` to a
+loopback host, with no override), because it sends the service token and a
+device token in every request.
+
+## Certificate distribution
+
+The proxy publishes its CA **certificate** (never the key):
+
+```text
+GET /.well-known/agent-harbor/proxy-ca.pem     -> PEM certificate
+GET /.well-known/agent-harbor/proxy-ca.json    -> { sha256, not_after, name_constraints, rotated_at }
+```
+
+Devices fetch the certificate from the proxy and verify it against the
+fingerprint the Agent Harbor server reports for that proxy. The server reports
+it in an authenticated API response, over the device's existing server session.
+The fingerprint may also be pinned in configuration. A mismatch fails closed.
+Devices cache the verified certificate under Agent Harbor's state directory.
+Before each launch, a device fetches it again it when the cache is older than its
+`rotated_at` or the fingerprint changed.
+
+**Which name constraints a device accepts (decision Q30).** A proxy may be
+reachable under several public names (`serve-remote --public-name` repeated:
+a LAN name, an overlay name, an address), and its CA permits all of them. A
+device accepts the CA when, beyond the fingerprint check:
+
+- it is a CA with a critical name-constraints extension that permits at least
+  one DNS subtree and no subtree of another kind;
+- the host of the configured proxy URL is permitted: a DNS host equal to (or
+  under) a permitted DNS subtree, an IP host as a single-address permitted
+  iPAddress subtree;
+- every other permitted DNS subtree is an intercepted provider host (or a
+  name under one) or a public name the server's report declares
+  (`name_constraints.permitted_dns`), and has at least two labels (or is
+  `localhost`): a one-label subtree such as `internal` or `lan` would cover a
+  whole namespace;
+- no permitted DNS subtree other than an intercepted host is a parent domain
+  of one (`openai.com` above `auth.openai.com`): it would cover the
+  provider's other hosts, which the proxy never intercepts;
+- every permitted iPAddress subtree is a single address that is the URL's IP
+  host or that the report declares (`name_constraints.permitted_ip`);
+- each address family is either excluded as a whole (`0.0.0.0/0`, `::/0`) or
+  restricted to such single addresses.
+
+_Rationale._ The name constraint protects devices against a **leaked CA
+key**: whoever holds it can impersonate exactly the permitted names to the
+agents that trust the CA. The proxy's own public names are names of the
+proxy, which a leaked key can already impersonate under the URL host; adding
+the proxy's other names adds no host outside the operator's own service. The
+names a device accepts are the ones the server reports for the proxy (and
+`ah servers proxy status` shows to the operator), never ones only the served
+certificate claims, so a proxy cannot widen the set without that showing at
+the server. IP subtrees stay single addresses, because a subnet would cover
+other machines. A server that reported an unrelated name (another
+service's domain) would widen what a leaked key impersonates to that name;
+this is accepted because the server is already trusted to vouch for the CA
+itself, the agent's traffic to non-intercepted hosts never passes through the
+proxy (the relay tunnels it from the device), so exploiting the name also
+needs a position on the device's network path, and a provider's own domain,
+the valuable target, is refused as above. The relay (`raw-tls-mitm-launch --remote-proxy`), which
+receives a certificate `ah` already verified against the report and pins by
+fingerprint, re-checks the same structure with the certificate's own extra
+names as the declared ones.
+
+## ☐ CA trust and key custody
+
+_Serves: [RLP-AREQ2](Remote-LLM-Proxy.md#rlp-areq2-on-macos-installing-agent-harbor-makes-the-proxy-ca-trusted),
+[RLP-AREQ3](Remote-LLM-Proxy.md#rlp-areq3-no-other-application-can-obtain-a-proxy-ca-private-key),
+[RLP-AREQ4](Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)._
+
+☐ Planned. Today `serve-remote` keeps its CA key in the owner-only file
+`ca-key.pem` of its `--state-dir`, the local proxy writes a per-session CA
+and its key into the launch's output directory, and a macOS launch trusts a
+CA per process only, refusing the agents that ignore that (Q11).
+
+**The CAs.**
+
+- **The local proxy's CA.** On macOS the local capture proxy signs with one
+  persistent **device CA** instead of a CA per session, because only a
+  persistent CA can be trusted once, at installation. It is name-constrained
+  to the intercepted provider hosts, from the same source as the remote CA's
+  list, with no public names. On other platforms the local proxy keeps its
+  per-session CA and per-process trust, and the key reaches the proxy
+  process without a file another process can read (as the device token
+  reaches the relay).
+- **The remote proxy's CA on the proxy host.** Its key moves from
+  `ca-key.pem` into the OS secret store. `ca.pem` and `ca.json` stay in the
+  state directory: they are public and served as today.
+- **The remote proxy's CA on an enrolled device.** Only the certificate,
+  verified as in [§ Certificate distribution](#certificate-distribution).
+  It needs trust, not custody.
+
+**Key custody.** A CA key is an item of the OS secret store, kept under the
+policy of the chat-history master key
+([Encrypted-Chat-History-Database.md § Key storage](Encrypted-Chat-History-Database.md#key-storage)),
+under service `agent-harbor.llm-proxy-ca` and the CA's SHA-256 fingerprint
+as the account:
+
+- **macOS:** the login Keychain, with a trusted-application access list of
+  the signed Agent Harbor binaries that sign with the key (`ah` and
+  `llm-api-proxy`), so another same-user binary that asks gets a visible
+  prompt. Updates of ad-hoc-signed builds are asked again, bounded as for the
+  history key
+  ([Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates)).
+  No key file is written.
+- **Linux:** the Secret Service (`keyring_core`,
+  `dbus-secret-service-keyring-store`). An owner-only file is used only when
+  no Secret Service exists (connecting fails, as on a headless proxy host),
+  with a warning that any process of the user can read it, which `ah health`
+  repeats. The Secret Service does not bind an item to an application; the
+  separate-uid broker of
+  [Sensitive-Store-Key-Custody.md § Local custody](Sensitive-Store-Key-Custody.md#local-custody-per-os-app-binding)
+  is the way to close that gap.
+- **A key still in a file** (`ca-key.pem` of an earlier installation, on any
+  platform where the store is available): `serve-remote` keeps using it and
+  logs a warning naming `ah health fix-proxy-trust`. Nothing moves or deletes
+  it except that command, after the operator confirms (RLP-AREQ4).
+- **Rotation:** `serve-remote rotate-ca` stores the new key in the store
+  before it writes `ca.pem` and `ca.json`, and removes the old item after
+  the switch.
+- **Name constraints** are unchanged: no CA without a critical
+  name-constraints extension is created, trusted or accepted.
+
+**Trust on macOS.**
+
+- **At installation.** The installer's privileged step creates the device
+  CA (key straight into the Keychain) and adds its certificate to the System
+  keychain as a root trusted for SSL only
+  (`security add-trusted-cert -d -r trustRoot -p ssl`). On a device that is already enrolled with
+  `[llm-proxy]` configured, it also trusts the remote proxy's CA, after
+  verifying it against the server's fingerprint report. A device enrolled
+  later, or a remote CA rotated since, is brought up to date by the repair
+  command.
+- **Agent Harbor tracks what it trusted:** the fingerprints of the CAs it
+  added are recorded in its state directory, so the repair command removes
+  the trust of a CA it added that is no longer current (a rotated remote CA,
+  a replaced device CA) and never touches a certificate it did not add.
+- **A launch never changes trust settings.** It keeps the per-process trust
+  injection for every agent. For an agent that verifies only against the
+  system trust settings (Go agents such as `agy`, Q11), it checks that the
+  CA the agent will see is trusted; when it is not, the launch fails with a
+  diagnostic naming `ah health fix-proxy-trust`, instead of the refusal of
+  Q11.
+- **Linux** trust settings are never changed: per-process trust serves the
+  agents there (RLP-AREQ2 is a macOS requirement).
+
+**What `ah health` checks.** A **proxy trust** section, one entry per CA:
+the local device CA; the remote CA of the configured `[llm-proxy]` server;
+and, with `--proxy-state-dir`, the CA of a `serve-remote` state directory on
+this host. Each entry reports whether the CA is name-constrained, where its
+key is (OS store, file, missing; devices hold no remote key), and on macOS
+whether it is trusted for SSL, plus any stale CA Agent Harbor trusted. A
+failing entry makes the section a warning and names
+`ah health fix-proxy-trust`.
+
+**The repair command.** `ah health fix-proxy-trust`
+([CLI/repo.md](CLI/repo.md#ah-health-fix-proxy-trust)) makes those checks
+pass. For each failing check it prints what it will change and why, asks,
+and only then changes it:
+
+1. creates a missing device CA, with its key straight into the OS store;
+2. moves a key stored in a file into the OS store, reads it back and
+   compares it, and then asks separately before deleting the file. A
+   declined deletion keeps the file and is reported as still failing;
+3. on macOS, trusts each current CA and removes the trust of the stale ones
+   Agent Harbor added. These changes need administrator rights, obtained
+   through the macOS authorization prompt in a graphical session and through
+   `sudo` on a terminal without one.
+
+It never trusts a CA that lacks the name constraints or whose fingerprint
+differs from the server's report, and it never turns off certificate
+verification.
+
+## Decisions
+
+Resolved open questions of this part. The index of every decision
+(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+
+- **Go clients on macOS.** Go ignores `SSL_CERT_FILE` on macOS, so Go-based
+  agents need the CA in the user's login keychain trust settings or an
+  agent-specific option. Which agents are affected is tracked in
+  [3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md](3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md).
+
+  _Resolved (Q11):_ an affected agent (`agy`) fails the launch on macOS
+  with a diagnostic; a launch never modifies the keychain.
+
+  _Amended (2026-10-23, operator decision, RLP-AREQ2):_ installation, not
+  the launch, makes the proxy CAs trusted on macOS, so a Go agent there can
+  be served. A launch still never modifies the trust settings; an agent
+  whose CA is not trusted fails with a diagnostic naming
+  `ah health fix-proxy-trust`
+  ([§ CA trust and key custody](#-ca-trust-and-key-custody)). ☐ Planned;
+  the Q11 refusal stays until it is implemented.
+
+- **CA name constraints after an upgrade.**
+
+  _Resolved (Q26):_ the auth hosts join the intercepted set, so they join
+  the CA's name constraints. A proxy whose current CA predates that keeps
+  serving everything else and refuses a capture session for a held Codex or
+  Grok account with `remote_proxy_ca_rotation_required` until the operator
+  runs `serve-remote rotate-ca`. Such a CA routes neither auth host, and a
+  `CONNECT` to one is refused with the same code.
+
+  _Amended (Q32, 2026-10-22):_ the check is per host.
+  `oauth2.googleapis.com` and the identity host `www.googleapis.com` joined
+  the set after `auth.openai.com` and `auth.x.ai`, so a CA rotated for Q26
+  permits the first two and not these. Each such host the CA permits is
+  routed, each one it does not is refused (`CONNECT` and capture session
+  alike) with `remote_proxy_ca_rotation_required`, and a capture session is
+  refused only when its placeholder needs a host the CA does not permit: a
+  held Codex or grok account keeps working under a Q26 CA, and an agy Google
+  account needs the rotation.
+
+- **Which device token a launch uses.** A fleet deployment found that
+  `ah servers proxy register` issued a token that no launch read: launches
+  issued and cached their own, so every device held two tokens and revoking
+  the registered one changed nothing.
+
+  _Resolved (Q28, 2026-10-22):_ one token per device and vouching server, in
+  the device token store that launches already used
+  ([§ Device authentication](#device-authentication)). `register` (for this
+  device, without `--output`) writes the token there instead of printing it,
+  and revokes the token it replaces; `--output` and `--device-id` of another
+  device keep their behaviour (a file, or a value printed once, for use
+  elsewhere). A launch with an empty store registers the device itself; an
+  expired token is renewed; a token the proxy refuses fails the launch with a
+  diagnostic and is never replaced automatically (previously exactly one
+  replacement was issued), so revoking a token stops the device until it
+  registers again. Without `--server`, `ah servers proxy` uses
+  `llm-proxy.server` when it is set (the server launches use), else the
+  server `ah login` resolves. No flag is added.
+
+- **Device tokens over plain HTTP.** The issue response carries the token, so
+  a hub reached at `http://` over a network puts it on the wire in clear text.
+
+  _Resolved (Q29, 2026-10-22):_ refused on both sides unless the operator
+  allows it ([§ Device authentication](#device-authentication)): `ah` will not
+  request a device or service token from a non-loopback `http://` server, and
+  the server will not issue one over plain HTTP to a non-loopback peer. The
+  setting is a configuration key, not a flag, and the same key on both
+  sides: `llm-proxy.allow-plain-http` (device configuration; server TOML).
+  _Rationale._ The server has no TLS listener of its own, so "not TLS" on the
+  server means "a non-loopback peer, or a same-host front end that says the
+  client used `http`". Introspection is not refused by the server: the token
+  is in the request, so a refusal would come after it crossed; the proxy's
+  client already refuses a non-loopback `http://` server.
+
+- **A proxy with several public names.** `serve-remote` accepts several
+  `--public-name` values, but devices refused any CA permitting more than the
+  proxy URL's host, or permitting an IP address, so a proxy reachable under a
+  LAN name and an overlay name could not be used.
+
+  _Resolved (Q30, 2026-10-22):_ a device accepts a CA whose extra permitted
+  names are the public names the server's report declares, provided the URL
+  host is among the permitted names, every IP subtree is a single declared
+  address and no extra DNS subtree has fewer than two labels (except
+  `localhost`); an unconstrained CA is still refused
+  ([§ Certificate distribution](#certificate-distribution), with the
+  rationale). The auth hosts and LLM hosts stay permitted as intercepted
+  hosts.

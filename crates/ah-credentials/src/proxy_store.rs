@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The **proxy store** marker: which credential store a remote LLM proxy
-//! serves (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+//! serves (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host).
 //!
 //! `llm-api-proxy serve-remote` serves the registry its
 //! `--credentials-config` / `--credentials-dir` name. At start, when that

@@ -3,7 +3,7 @@
 
 //! The remote proxy's link to the Agent Harbor server (decisions Q1, Q3 and
 //! Q4 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`;
-//! `specs/Remote-LLM-Proxy.md` § Device authentication and § Certificate
+//! `specs/Remote-LLM-Proxy-Trust.md` § Device authentication and § Certificate
 //! distribution).
 //!
 //! - [`ServerIntrospectionVerifier`] implements [`DeviceTokenVerifier`] by
@@ -325,7 +325,7 @@ fn url_host_is_loopback(url: &reqwest::Url) -> bool {
 
 /// The registration body for a CA: its certificate's fingerprint and
 /// metadata, never the key, plus the custody fields of the store the proxy
-/// serves (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+/// serves (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
 pub fn registration_request(
     proxy_url: &str,
     metadata: &CaMetadata,
