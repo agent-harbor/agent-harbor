@@ -8550,7 +8550,8 @@ impl FsCore {
         let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
         let parent_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+        let parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
 
         // Permission check for parent directory w+x access
         self.ensure_parent_dir_allows_creation(pid, parent_id)?;
@@ -12244,7 +12245,8 @@ impl FsCore {
         let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
         let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+        let parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
 
         // Permission check for parent directory write+execute access
         if self.config.security.enforce_posix_permissions {
@@ -17275,6 +17277,34 @@ impl FsCore {
         }
     }
 
+    /// Resolve `dir`, a directory a branch-explicit call is about to make a
+    /// name in, copying it up first when only the lower layer has it.
+    ///
+    /// The plain entry points copy the parent up before they make anything
+    /// in it ([`Self::ensure_overlay_copy_up`]); the `*_in_branch` ones
+    /// resolved it in the branch's own nodes only, so on an overlay a create,
+    /// `mkdir`, link or rename into a directory the branch had not copied up
+    /// failed `NotFound` (`ENOENT` through a FUSE host's `/branches/<id>/`,
+    /// which every host started without `--config` overlays). The copy-up
+    /// runs only after the branch's own lookup failed, so a directory the
+    /// branch already has costs no second walk.
+    fn resolve_dir_for_new_name_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        dir: &Path,
+        user_opt: Option<User>,
+    ) -> FsResult<NodeId> {
+        match self.resolve_path_impl(branch, dir, user_opt.clone()) {
+            Ok((node_id, _)) => Ok(node_id),
+            Err(FsError::NotFound) => {
+                self.copy_up_lower_object_in_branch(branch, pid, dir)?;
+                self.resolve_path_impl(branch, dir, user_opt).map(|(node_id, _)| node_id)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Bind every handle of `branch` opened on the lower-layer directory at
     /// `path` while the branch had no node for it ([`NodeId`] 0) to
     /// `node_id`, the node the branch now has for it.
@@ -17348,8 +17378,12 @@ impl FsCore {
         let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
         let new_name = new.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (new_parent_id, _) =
-            self.resolve_path_impl(branch, new_parent_path, user_opt.clone())?;
+        let new_parent_id = self.resolve_dir_for_new_name_in_branch(
+            branch,
+            pid,
+            new_parent_path,
+            user_opt.clone(),
+        )?;
 
         // Permission checks
         self.check_dir_permissions(pid, old_parent_id, None)?;
@@ -17478,7 +17512,8 @@ impl FsCore {
         let parent_path = link.parent().ok_or(FsError::InvalidArgument)?;
         let link_name = link.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+        let parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
         self.check_dir_permissions(pid, parent_id, None)?;
 
         let node_id = self.allocate_node_id();
@@ -17865,7 +17900,8 @@ impl FsCore {
         let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
         let new_name = new.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
-        let (new_parent_id, _) = self.resolve_path_impl(branch, new_parent_path, user_opt)?;
+        let new_parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, new_parent_path, user_opt)?;
         self.check_dir_permissions(pid, new_parent_id, None)?;
         self.link_child_into_parent(branch, new_parent_id, new_name, old_node_id)?;
         self.increment_link_count(branch, old_node_id);
