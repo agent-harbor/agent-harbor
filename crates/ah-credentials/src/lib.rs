@@ -22,6 +22,7 @@ pub mod custody;
 pub mod email_imap_source;
 pub mod email_link;
 pub mod enrollment;
+pub mod enrollment_progress;
 pub mod error;
 pub mod forwarding_setup;
 pub mod google_login;

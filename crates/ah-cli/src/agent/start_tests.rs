@@ -14106,6 +14106,116 @@ fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
     );
 }
 
+/// Account Limits Dashboard AL2c: a sandboxed capture wrapper's limit-ingest
+/// listener crosses the Linux sandbox only as `AH_DAEMON_SESSION_URL` does
+/// (SDS5): with a slirp uplink, a loopback `http` URL is rewritten to the
+/// slirp host address and its port becomes a per-port exception, the token
+/// riding along unchanged; without an uplink, or for any other URL, both
+/// variables are dropped, so the wrapper records nothing rather than
+/// reaching a host it was not allowed to.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ingest_url_crosses_the_linux_sandbox_only_through_a_slirp_uplink() {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let token = "invented-ingest-token-al2c";
+    let env_with = |url: &str| {
+        vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(), url.to_string()),
+            (
+                ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+                token.to_string(),
+            ),
+        ]
+    };
+
+    let mut env = env_with("http://127.0.0.1:41733/api/v1");
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut env, true), Some(41733));
+    assert_eq!(
+        env,
+        vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(),
+                format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+            ),
+            (
+                ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+                token.to_string()
+            ),
+        ]
+    );
+
+    let only_path = vec![("PATH".to_string(), "/usr/bin".to_string())];
+    let mut env = env_with("http://127.0.0.1:41733/api/v1");
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut env, false), None);
+    assert_eq!(env, only_path, "no uplink: both variables are dropped");
+
+    for not_opened in [
+        "http://192.0.2.10:41733/api/v1",
+        "https://127.0.0.1:41733/api/v1",
+        "http://127.0.0.1/api/v1",
+        "not a url",
+    ] {
+        let mut env = env_with(not_opened);
+        assert_eq!(
+            carry_limit_ingest_into_sandbox(&mut env, true),
+            None,
+            "{not_opened}"
+        );
+        assert_eq!(env, only_path, "{not_opened}");
+    }
+
+    let mut untouched = only_path.clone();
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut untouched, true), None);
+    assert_eq!(
+        untouched, only_path,
+        "a launch that records nothing is unchanged"
+    );
+}
+
+/// Account Limits Dashboard AL2c, the default network posture: a default
+/// `ah claude` launch (no `--allow-network`) whose agent's LLM endpoint is
+/// its provider's default gets the restricted slirp uplink from the egress
+/// planner, so the ingest listener crosses as its per-port exception there
+/// too, not only under `--allow-network`. The plan is the one
+/// `sandbox_egress_plan` produces from the hosts `llm_endpoint_egress_hosts`
+/// derives, as the sandbox arm computes it. The integration test runs with
+/// `--allow-network` (a hermetic fixture provider cannot pass the default
+/// DNS allowlist), so this cell is what pins the default posture's half;
+/// that a per-port exception is reachable through the restricted uplink is
+/// `remote_llm_proxy_e2e.rs`'s `e2e_remote_proxy_works_under_default_linux_sandbox`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ingest_url_crosses_the_default_posture_sandbox() {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let hosts = llm_endpoint_egress_hosts(None, &[], AgentSoftware::Claude);
+    assert!(
+        !hosts.is_empty(),
+        "premise: the default provider host is known"
+    );
+    let plan = sandbox_egress_plan(false, false, &[], &hosts);
+    let mut env = vec![
+        (
+            ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(),
+            "http://127.0.0.1:41733/api/v1".to_string(),
+        ),
+        (
+            ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+            "invented-ingest-token-al2c".to_string(),
+        ),
+    ];
+    assert_eq!(
+        carry_limit_ingest_into_sandbox(&mut env, plan.allow_internet),
+        Some(41733),
+        "the default posture carries the listener as a per-port exception"
+    );
+    assert_eq!(
+        env[0].1,
+        format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+    );
+}
+
 /// Account Limits Dashboard AL2: `ah agent start` stamps this device's id on
 /// the `/prepare-session` binding of a stored-account launch the daemon
 /// registry tracks, so the proxy's passive limit recorder attributes the

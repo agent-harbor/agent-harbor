@@ -669,3 +669,108 @@ mod tests {
         );
     }
 }
+
+/// The most observations one `POST /account-limits/observations:batch` may
+/// carry (spec § Multi-device synchronization, "Batch payload").
+pub const ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH: usize = 500;
+
+/// Path of the ingest route, under `/api/v1` (milestone AL15).
+pub const ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH: &str = "/account-limits/observations:batch";
+
+/// `POST /account-limits/observations:batch`: window observations from a
+/// device or a proxy, in its `local_seq` order (milestone AL15).
+///
+/// The device that observed them is taken from the request's credential,
+/// never from the payload, so an element has no `device_id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitObservationsBatch {
+    /// The sender's clock when it sent the batch (Unix milliseconds); the
+    /// server estimates the sender's clock skew from it.
+    pub sent_at_ms: i64,
+    /// At most [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`] observations.
+    pub observations: Vec<AccountLimitObservationUpload>,
+}
+
+/// One window observation of a batch: the window fields of
+/// [`AccountLimitWindow`] as the observer recorded them, with its
+/// `observation_id`, `local_seq`, raw observation time and reset basis. It
+/// holds no token, cookie or response body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitObservationUpload {
+    /// The observation's ULID (26 Crockford base-32 characters); a replayed
+    /// id is stored once.
+    pub observation_id: String,
+    /// The sender's sequence number, strictly increasing per sender.
+    pub local_seq: i64,
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The agent's canonical spelling (`claude`, `codex`, …).
+    pub agent: String,
+    /// Who enforces the limit (`anthropic`, `openai-chatgpt`, …).
+    pub limit_provider: String,
+    /// `rolling_5h`, `weekly`, `daily`, `monthly`, `per_minute`, `credits`,
+    /// `overage` or `other`.
+    pub window_kind: String,
+    /// `""` for the account-wide window.
+    #[serde(default)]
+    pub scope: String,
+    /// The provider's name for the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Used share, 0-100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    /// Used amount in `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    /// The limit in `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_value: Option<f64>,
+    /// `messages`, `requests`, `tokens`, `credits`, `usd`, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// `ok`, `warning`, `limited` or `unknown`.
+    pub status: String,
+    /// Absolute reset time (Unix milliseconds) on the sender's clock when
+    /// `reset_basis` is `relative`, on the provider's otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+    /// Window length in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_seconds: Option<i64>,
+    /// When the sender observed it, on its own clock (Unix milliseconds).
+    pub observed_at_raw_ms: i64,
+    /// `absolute` or `relative`.
+    pub reset_basis: String,
+    /// `proxy_header`, `proxy_body`, `provider_api`, …
+    pub source: String,
+    /// Header family or endpoint path, never a query string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_detail: Option<String>,
+}
+
+/// Reply to `POST /account-limits/observations:batch`, sent only after the
+/// whole batch is committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitObservationsAck {
+    /// The highest `local_seq` of the batch; every observation at or below
+    /// it is stored (or was already). The sender drops them from its buffer.
+    pub acked_through_seq: i64,
+    /// The sender's current clock skew as the server estimates it (server
+    /// clock minus sender clock, smoothed, in milliseconds).
+    pub clock_skew_ms: i64,
+}
+
+/// Environment variable carrying the session listener's `…/api/v1` base URL
+/// to a sandboxed capture wrapper's limit recorder (sink (b), milestone
+/// AL2c). The wrapper removes it from its agent's environment.
+pub const ACCOUNT_LIMITS_INGEST_URL_ENV: &str = "AH_ACCOUNT_LIMITS_INGEST_URL";
+
+/// Environment variable carrying the session capability token a sandboxed
+/// capture wrapper posts its limit observations with (sink (b), milestone
+/// AL2c). Never on a command line; the wrapper removes it from its agent's
+/// environment.
+pub const ACCOUNT_LIMITS_INGEST_TOKEN_ENV: &str = "AH_ACCOUNT_LIMITS_INGEST_TOKEN";

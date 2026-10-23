@@ -18,7 +18,7 @@
 //! | `enroll: passkey`            | a [`PasskeyCeremony`] creates the credential at the provider origin (production: CDP virtual authenticator, [`crate::cdp_enrollment::CdpPasskeyCeremony`]) | `SoftTokenCredential` in [`VaultTwoFactorStore`] |
 //! | `enroll: totp`               | a [`TotpSetupCeremony`] reads the seed the provider's setup shows; it is sealed, then confirmed with a code from the sealed copy (production: [`crate::cdp_enrollment::CdpTotpSetup`]); or a pasted setup key is sealed | TOTP seed in [`VaultTwoFactorStore`]       |
 //! | `enroll: email_channel`      | a [`LoginMailboxRegistrar`] registers the account's login mailbox on the server that receives its login mail (production: the `ah credentials email-forwarding` client, M23) | the server's `login-<token>` [`crate::email_link::InboundAddress`] |
-//! | `purpose: mint_issued_token` | the [`SetupTokenMinter`] seam (M20 supplies the production mint)                                          | shared `LongLivedIssuedToken`              |
+//! | `purpose: mint_issued_token` | the [`SetupTokenMinter`] seam (`ah-cli`: the M20 CDP consent mint)                                        | shared `LongLivedIssuedToken`              |
 //!
 //! A requested factor whose driver input is absent, or whose ceremony fails,
 //! is a hard error: an enrollment is never silently partial, and the sidecar
@@ -34,6 +34,9 @@ use zeroize::Zeroizing;
 use ah_authenticator::{AuditSink, AuthenticatorService, FactorChallenge, NullAuditSink};
 
 use crate::config::CredentialsConfig;
+use crate::enrollment_progress::{
+    EnrollmentFactorKind, EnrollmentProgress, load_progress, persist_progress,
+};
 use crate::error::{Error, Result};
 use crate::login_driver::{CapturedCredential, ChallengeHook, LoginTransport, login_and_store};
 use crate::two_factor::{AutonomyLevel, ManagedPasskeyCredential, VaultTwoFactorStore};
@@ -413,7 +416,10 @@ pub trait LoginMailboxRegistrar: Send + Sync {
     async fn register(&self, account: &str) -> Result<RegisteredLoginMailbox>;
 }
 
-/// Setup-token mint seam (M20 supplies the production mint).
+/// Setup-token mint seam. The production mint is `CdpSetupTokenMinter` in
+/// `ah-cli` (M20 CDP consent mint); it stores the token itself, so only the
+/// non-secret metadata of the returned [`CapturedCredential`] is read (its
+/// `access_token` may be empty).
 #[async_trait]
 pub trait SetupTokenMinter: Send + Sync {
     /// Mint a fresh issued token for `account` and store it as the shared
@@ -591,8 +597,23 @@ pub async fn complete_login_enrollment(
 
     let mut remaining = intent.clone();
     let mut enrolled = Vec::new();
+    // The metadata-only progress record the WebUI's enrollment step reads. It
+    // is best-effort: a failure to write it must not turn an established
+    // credential into an error.
+    let mut progress = load_progress(dir, request_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| EnrollmentProgress::for_intent(&intent));
     for factor in &intent.enroll {
-        enrolled.push(enroll_factor(config, &account, *factor, inputs).await?);
+        let kind = EnrollmentFactorKind::from(*factor);
+        match enroll_factor(config, &account, *factor, inputs).await {
+            Ok(established) => enrolled.push(established),
+            Err(e) => {
+                note_progress(dir, &mut progress, kind, false);
+                return Err(e);
+            }
+        }
+        note_progress(dir, &mut progress, kind, true);
         // Record the progress: the established factor leaves the intent.
         if let Some(position) = remaining.enroll.iter().position(|f| f == factor) {
             remaining.enroll.remove(position);
@@ -600,7 +621,14 @@ pub async fn complete_login_enrollment(
         persist_intent(dir, &remaining)?;
     }
     if intent.purpose == EnrollPurpose::MintIssuedToken {
-        enrolled.push(mint_issued_token(config, &account, inputs).await?);
+        match mint_issued_token(config, &account, inputs).await {
+            Ok(established) => enrolled.push(established),
+            Err(e) => {
+                note_progress(dir, &mut progress, EnrollmentFactorKind::SetupToken, false);
+                return Err(e);
+            }
+        }
+        note_progress(dir, &mut progress, EnrollmentFactorKind::SetupToken, true);
     }
     discard_intent(dir, request_id)?;
     Ok(EnrollmentOutcome {
@@ -904,6 +932,28 @@ async fn mint_issued_token(
         expires_at: captured.expires_at,
         mint_count: captured.mint_count,
     })
+}
+
+/// Record `kind`'s outcome in the progress sidecar, best-effort (see
+/// [`complete_login_enrollment`]).
+fn note_progress(
+    dir: &Path,
+    progress: &mut EnrollmentProgress,
+    kind: EnrollmentFactorKind,
+    established: bool,
+) {
+    if established {
+        progress.mark_established(kind);
+    } else {
+        progress.mark_failed(kind);
+    }
+    if let Err(e) = persist_progress(dir, progress) {
+        tracing::warn!(
+            request_id = %progress.request_id,
+            error = %e,
+            "could not record the enrollment progress"
+        );
+    }
 }
 
 fn random_credential_id() -> Vec<u8> {

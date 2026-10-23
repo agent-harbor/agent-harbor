@@ -184,6 +184,7 @@ import type {
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
+  LoginEnrollmentStatusResponse,
   LoginCapabilitiesResponse,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
@@ -5809,6 +5810,23 @@ export class ApiClient {
    */
   async getLoginCapabilities(provider: string): Promise<LoginCapabilitiesResponse> {
     return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
+  }
+
+  /**
+   * Reads the enrollment step of a login request: which requested hard
+   * credentials (passkey / TOTP / email channel / setup-token) are pending,
+   * established or failed, and the command that runs them.
+   *
+   * Backed by `GET /api/v1/login-requests/{id}/enrollment`. Metadata only. The
+   * ceremonies are not started from the server: they run on the host that holds
+   * the account's browser profile and vault, in a window the developer sees, so
+   * the WebUI shows the returned `command` and polls this for progress. See
+   * `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.5.2.
+   *
+   * @param requestId - Login request id
+   */
+  async getLoginEnrollment(requestId: string): Promise<LoginEnrollmentStatusResponse> {
+    return this.request(`/login-requests/${requestId}/enrollment`);
   }
 
   /**

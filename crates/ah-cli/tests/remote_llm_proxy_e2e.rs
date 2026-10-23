@@ -451,6 +451,9 @@ impl Proxy {
         let stderr_path = self.work.join(format!("proxy-{}.stderr", self.runs));
         let child = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
             .arg("serve-remote")
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args(["--listen", &format!("127.0.0.1:{}", self.port)])
             .args(["--public-name", PUBLIC_NAME])
             .arg("--state-dir")
@@ -529,6 +532,7 @@ impl Proxy {
 
     fn rotate_ca(&self, log: &mut TestLog) {
         let output = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])

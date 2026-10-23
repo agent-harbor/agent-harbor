@@ -734,7 +734,7 @@ impl MintOutcome {
 
 /// The registry account that holds a pair's minted token. The imported
 /// `BrowserSession` account `<slug>` keeps its own credential.
-fn token_account_name(slug: &str) -> String {
+pub(crate) fn token_account_name(slug: &str) -> String {
     format!("{slug}-token")
 }
 

@@ -400,6 +400,9 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         use std::os::unix::fs::PermissionsExt as _;
         let refused = Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"))
             .arg("serve-remote")
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args([
                 "--listen",
                 "127.0.0.1:0",

@@ -78,8 +78,8 @@
 
   - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL2b
     (the same live run: its limit-recorder issue is resolved there for
-    =--no-sandbox= launches; a sandboxed launch records no limits yet, see
-    =issues/2026-10-23-a-sandboxed-launch-records-no-account-limits.org=).
+    =--no-sandbox= launches) and AL2c (a sandboxed launch records through
+    the daemon's ingest endpoint; its macOS live check waits on this issue).
   - =issues/2026-10-18-integration-test-codex-sandbox-cannot-exec-a-homebrew-codex-on-macos.org=
     (another macOS sandbox failure; it may or may not share a cause).
   - =specs/Sensitive-Data-Sources.md= SDS5 (daemon authentication and the
