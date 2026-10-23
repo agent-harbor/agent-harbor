@@ -31,7 +31,11 @@ env:
 jobs:
   gui-tests-x11:
     name: X11 GUI Tests (Xvfb)
-    runs-on: [self-hosted, linux, x64]
+    # Push to `dev` runs on the agent-harbor ah-sandbox pool (AH8 W3 trusted
+    # tenant; `[ah-sandbox]` alone is the sandbox runner's label). PRs, merge
+    # groups, dispatches and other branches keep the generic runners, so no
+    # PR content reaches a sandbox.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && fromJSON('["ah-sandbox"]') || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 45
     # Allow GUI tests to fail without blocking the workflow
     # These tests are experimental and may have environment-specific issues
@@ -123,7 +127,11 @@ jobs:
 
   pty-tests:
     name: PTY Tests (terminal-only multiplexers)
-    runs-on: [self-hosted, linux, x64]
+    # Push to `dev` runs on the agent-harbor ah-sandbox pool (AH8 W3 trusted
+    # tenant; `[ah-sandbox]` alone is the sandbox runner's label). PRs, merge
+    # groups, dispatches and other branches keep the generic runners, so no
+    # PR content reaches a sandbox.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && fromJSON('["ah-sandbox"]') || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 45
     # Allow PTY tests to fail without blocking the workflow
     # These tests require TTY environment and may have environment-specific issues
