@@ -892,6 +892,14 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub detach: bool,
 
+    /// Start the job's workspace as a writable branch of this starting point
+    /// instead of the current directory (implies `--via-daemon`; the same id
+    /// `ah task --from-snapshot` takes). The daemon needs a snapshot provider
+    /// that can branch (AgentHarborFS, ZFS, Btrfs).
+    #[arg(long = "from-snapshot", value_name = "STARTING_POINT_ID")]
+    #[serde(skip)]
+    pub from_snapshot: Option<String>,
+
     /// Job lifetime in seconds for `--via-daemon`/`--detach` (server default
     /// when omitted); the job is destroyed when it elapses.
     #[arg(long = "ttl", value_name = "SECONDS")]
@@ -8111,6 +8119,7 @@ mod tests {
             branch_id: None,
             via_daemon: false,
             detach: false,
+            from_snapshot: None,
             ttl: None,
             job_name: None,
             labels: Vec::new(),
