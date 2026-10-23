@@ -71,3 +71,29 @@ pub struct ListObjectsResponse {
     /// The caller's objects (ids + versions only).
     pub objects: Vec<ObjectSummary>,
 }
+
+/// One device-enrollment entry on the blind relay (`/api/v1/vault/enrollments`,
+/// Self-Hosted-Fleet M7). `request` and `grant` are opaque to the relay and to
+/// this crate: they are the `ah-vault` `EnrollmentRequest` and
+/// `EnrollmentGrant` documents, parsed by the caller.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollmentEntry {
+    /// The request id (the joining device's id).
+    pub request_id: String,
+    /// The joiner's enrollment request, verbatim.
+    pub request: serde_json::Value,
+    /// The approver's grant, verbatim, once approved.
+    #[serde(default)]
+    pub grant: Option<serde_json::Value>,
+    /// When the request was posted (Unix milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// Body for `GET /api/v1/vault/enrollments`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListEnrollmentsResponse {
+    /// The pending (not yet approved) requests, oldest first.
+    pub requests: Vec<EnrollmentEntry>,
+}

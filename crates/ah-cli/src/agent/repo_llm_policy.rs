@@ -271,7 +271,11 @@ pub async fn launch_policy_inputs(
     let Some(workspace) = ah_core::workspace::detect_workspace(start) else {
         return Ok(None);
     };
-    let root = workspace.root.clone();
+    // In the ordinary spelling, as every path this module compares
+    // ([`canonical`]): `detect_workspace` canonicalizes with
+    // `std::fs::canonicalize`, which spells a Windows root `\\?\C:\…`, and
+    // the root is reported as the session's (`LaunchRepoPolicy::session_root`).
+    let root = canonical(&workspace.root);
     let config_root = config_core::paths::discover_repo_root(start).unwrap_or(start.to_path_buf());
     let config = crate::config::load_config(Some(&config_root.to_string_lossy()), None, None)
         .context("loading the configuration that carries repository LLM policy")?;

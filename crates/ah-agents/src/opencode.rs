@@ -737,7 +737,16 @@ impl AgentExecutor for OpenCode {
             }
         }
 
-        if !non_interactive {
+        // The TUI's positional project directory. It is left out when the
+        // operator's arguments after `--` already hold a positional, such as a
+        // subcommand (`ah opencode -- run hi`, which the dotfiles `ai --ah-lite`
+        // wrapper passes for a one-shot prompt) or their own project path:
+        // appended after `run hi` it would become part of the message. The
+        // child's working directory and `$PWD` are the working copy either way
+        // (set above), which is where OpenCode starts without one.
+        let passthrough_has_positional =
+            config.passthrough_args.iter().any(|arg| !arg.starts_with('-'));
+        if !non_interactive && !passthrough_has_positional {
             cmd.arg(&config.working_dir);
         }
 
@@ -974,6 +983,47 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--model", "openai/gpt-4o"]));
         assert!(args.windows(2).any(|w| w == ["--", "write a file"]));
         assert!(!args.contains(&"--prompt".to_string()));
+    }
+
+    /// HL9: an interactive launch whose arguments after `--` are a one-shot
+    /// subcommand (`ah opencode -- run hi`, the dotfiles `ai --ah-lite`
+    /// form) ends with those arguments: the TUI's positional project
+    /// directory is not appended, where it would join the `run` message.
+    /// Without passthrough positionals the TUI still gets it.
+    ///
+    /// Fails with the project directory appended unconditionally.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn one_shot_passthrough_subcommand_ends_the_interactive_argv() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        let interactive = |passthrough: &[&str]| {
+            let mut config = test_config(home.path(), work.path());
+            config.prompt = None;
+            config.interactive = true;
+            config.output_config.non_interactive = false;
+            config.passthrough_args = passthrough.iter().map(|arg| (*arg).to_string()).collect();
+            config
+        };
+
+        let args = command_args(&agent.prepare_launch(interactive(&["run", "hi"])).await.unwrap());
+        assert!(
+            args.ends_with(&["run".to_string(), "hi".to_string()]),
+            "the one-shot arguments end the argv: {args:?}"
+        );
+        let work_dir = work.path().to_string_lossy().into_owned();
+        assert!(!args.contains(&work_dir), "no project directory: {args:?}");
+
+        let args =
+            command_args(&agent.prepare_launch(interactive(&["--print-logs"])).await.unwrap());
+        assert_eq!(
+            args.last(),
+            Some(&work_dir),
+            "the TUI keeps its project directory: {args:?}"
+        );
     }
 
     /// A custom `--llm-api` endpoint serving a bare model name (no `provider/`

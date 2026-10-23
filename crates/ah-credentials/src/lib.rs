@@ -35,6 +35,7 @@ pub mod login_mail_channel;
 pub mod login_mailboxes;
 pub mod login_sender_profiles;
 pub mod profile_safe;
+pub mod projection;
 pub mod provider_headers;
 pub mod proxy_store;
 pub mod references;

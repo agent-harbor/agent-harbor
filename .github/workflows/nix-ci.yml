@@ -510,10 +510,9 @@ jobs:
     needs:
       - generate-test-matrix
       - build-install-script
-    # `nixos`: docker-test.sh drives a Docker daemon, which only the
-    # persistent NixOS hosts carry today (ephemeral GPU-host images lack it);
-    # drop it once the ephemeral images ship Docker again.
-    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","nixos"]') }}
+    # docker-test.sh drives a Docker daemon; the generic ephemeral pools'
+    # golden image carries one (probed 2026-10-23), so no `nixos` label.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}

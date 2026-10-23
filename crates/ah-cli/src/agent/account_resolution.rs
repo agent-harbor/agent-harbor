@@ -524,8 +524,19 @@ async fn has_launch_readable_credential_file(
 
     match tokio::fs::metadata(&path).await {
         Ok(metadata) if metadata.is_file() => {
+            // A launch reads the registry without a passphrase, so an
+            // encrypted account would fail it ("Passphrase required for
+            // encrypted account"). An implicit choice skips it for the next
+            // account, or the environment / host login, rather than turn a
+            // launch that would have run into one that fails. An explicit
+            // `--account` never reaches this check and keeps its error.
             if account.encrypted {
-                return true;
+                info!(
+                    "Skipping {} account '{}' for {:?}: it is encrypted, and a launch cannot \
+                     read it without a passphrase",
+                    source, account.name, account.agent
+                );
+                return false;
             }
 
             match ah_credentials::storage::read_account_credentials(

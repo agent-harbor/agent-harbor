@@ -1672,18 +1672,29 @@ mod tests {
         assert_eq!(messages_endpoint("POST", "/v1/responses"), None);
     }
 
+    /// The absolute fixtures are absolute on the platform the test runs on
+    /// (`ah_test_paths::platform_absolute`): a rooted Unix path is not
+    /// absolute on Windows, where each case would be refused as relative
+    /// before the rule it exercises is reached.
     #[test]
     fn a_requested_ledger_path_is_confined_to_the_ledger_file() {
+        use ah_test_paths::platform_absolute as abs;
         let ledger = ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
-        assert!(check_requested_ledger_path(&Path::new("/tmp/capture/ses-1").join(ledger)).is_ok());
+        assert!(
+            check_requested_ledger_path(&Path::new(&abs("/tmp/capture/ses-1")).join(ledger))
+                .is_ok()
+        );
         for (path, reason) in [
             (
                 PathBuf::from("capture").join(ledger),
                 "not an absolute path",
             ),
-            (Path::new("/tmp/capture/../../etc").join(ledger), "`..`"),
-            (PathBuf::from("/home/user/.bashrc"), "is not named"),
-            (PathBuf::from("/"), "is not named"),
+            (
+                Path::new(&abs("/tmp/capture/../../etc")).join(ledger),
+                "`..`",
+            ),
+            (PathBuf::from(abs("/home/user/.bashrc")), "is not named"),
+            (PathBuf::from(abs("/")), "is not named"),
         ] {
             let error = check_requested_ledger_path(&path).unwrap_err();
             assert!(

@@ -391,6 +391,12 @@ ah agent start --agent codex --account ? task-789
 3. **Agent default**: Use most recently used active account for the agent type
 4. **Interactive selection**: Prompt user if multiple accounts exist and none specified
 
+A launch with `--home-isolation host` and no `--account` never reaches step 4,
+whatever its stdin is: it chooses among the agent's active accounts with the
+selection policy (`auto` unless another strategy is configured) or, with none,
+keeps the agent's own login. See
+[Stored accounts with the host HOME](#stored-accounts-with-the-host-home).
+
 **Note**: The `--agent` flag is required to specify which agent type to use. The `--account` flag selects a specific account within that agent type.
 
 ### Account Resolution
@@ -464,6 +470,120 @@ launch whose endpoint is set explicitly (`--llm-api`, `--llm-api-proxy-url`, or
 the agent's own base-URL variable) keeps that endpoint and is not wrapped
 unless capture is required
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
+
+### Stored accounts with the host HOME
+
+`--home-isolation host` runs the agent against the caller's real HOME. That HOME
+is never a credential target: Agent Harbor does not write a stored account's
+credential, a projection marker or anything else into `~/.claude`, `~/.codex`,
+`~/.grok` or the agent's other native paths. Host files remain import sources
+only, as in rule 4 of
+[AH-Managed Agent Homes](#ah-managed-agent-homes-and-subscription-token-refresh).
+
+**Without `--account`, a stored account is used when there is one.** The
+goal is that agents run on vault-managed credentials, so a host-home launch
+whose agent has active accounts in the registry uses one of them:
+
+- It is chosen exactly as for any other launch without `--account`
+  ([Account Resolution](#account-resolution)): a continuation's re-bound
+  account (its session affinity), then a task hint, then the configured default
+  account, then the
+  [Multi-Account Selection Policy](#multi-account-selection-policy) over the
+  active accounts. The prompting `default` strategy is replaced by `auto` for
+  this choice; a configured `round-robin` or `highest-limit` applies as
+  configured. The governed repositories' LLM policy narrows the candidates,
+  and when it leaves none the launch is refused with the policy error.
+- It is **never** chosen by prompting. The interactive "Select account" picker
+  of [Account Selection](#account-selection-in-ah-agent-start) does not run for
+  a host-home launch, whatever its stdin is. A wrapper commonly gives `ah` a
+  pseudo-terminal (the dotfiles `ai --ah-lite` launcher does), so a terminal on
+  stdin is no evidence that someone is there to answer; a scripted `-p` launch
+  used to stop at the picker until its timeout.
+- Only an account the launch can read is a candidate. An encrypted account
+  needs a passphrase a launch does not have, so it is skipped (logged) for the
+  next account, or for the host login when none is left, rather than turning a
+  launch that would have run into one that fails. An explicit `--account`
+  naming such an account keeps its error. An account known only to the
+  daemon's background vault sync is not in the registry and is never a
+  candidate.
+- The chosen account is projected exactly like an explicit `--account`
+  (below): nothing is written under the real HOME, and refreshes are
+  re-imported.
+
+When the agent has no active account in the registry, the agent keeps its own
+login, as it would run without Agent Harbor: its native files in the caller's
+HOME, its keyring, or the caller's exported variables. Agent Harbor adds none
+of its own; in particular the managed home's stored `claude setup-token` is not
+given to a host-home Claude launch. This fallback exists for agents whose
+logins still stay per host, which in practice means Codex and Grok when they
+have no registry account. The same fallback applies, whatever the registry
+holds, to an agent that has no host-home carrier yet (below) and to a
+sandboxed host-home launch, since neither can be given a projected account.
+With `--llm-api-proxy-url`, the proxy session uses whichever credential was
+chosen. When the agent keeps its host login and the session's governed
+repositories restrict LLM providers or accounts, the launch is refused with
+the policy error and asks for a permitted `--account`, because a host login
+cannot be attributed to a permitted account.
+
+**With `--account`, the account is projected without touching the HOME.**
+The credential travels in the agent's environment, or in an AH-owned config
+directory that holds only the auth file the agent reads:
+
+| Agent  | Account kind             | Carrier                                                                                                                                  |
+| ------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| claude | setup token              | `CLAUDE_CODE_OAUTH_TOKEN`                                                                                                                |
+| claude | claude.ai OAuth          | `ANTHROPIC_AUTH_TOKEN`, from the projected file named by `AH_CLAUDE_CREDENTIALS_JSON_FILE`                                               |
+| codex  | ChatGPT login or API key | `CODEX_HOME` naming a directory that holds only the account's `auth.json`; an API key also travels as `OPENAI_API_KEY` / `CODEX_API_KEY` |
+| grok   | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
+
+Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
+the projected config directory, so for that launch they do not see the
+caller's `~/.codex` or `~/.grok` configuration and sessions; anything they write
+there is discarded with the directory (see below). A Codex launch routed to a
+custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
+API-key home instead, and the account travels as the key or through the
+proxy. Other agents have no carrier yet: an explicit `--account` for one is
+refused with an error that names the agent, and without `--account` they keep
+their host login. A sandboxed launch with `--account` is refused too, because
+the projection directory is released only by a launcher that waits for its
+agent.
+
+The projected credential **takes precedence over ambient credentials.** Every
+other spelling of the agent's credential that the caller exported
+(`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY_FILE`,
+`CLAUDE_CODE_OAUTH_TOKEN`; `OPENAI_API_KEY`, `CODEX_API_KEY`,
+`OPENAI_API_KEY_FILE`; `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY`) is removed or
+blanked for the agent, so a resolved account stays tier 1 of
+[Credential Precedence](#credential-precedence-for-proxied-agent-sessions).
+Transparent request capture, on by default, then carries the projected
+credential to the provider unchanged: Codex with a projected `auth.json`
+counts as having its own authentication
+([LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication)).
+
+**The projection directory.** It is
+`$AH_HOME/host-home-credentials/<agent>-<account key>/` (directories 0700,
+files 0600), laid out like an AH-managed agent home: the native credential
+file at the agent's usual relative path and the projection marker. Concurrent
+launches of the same account share it, as concurrent isolated sessions share
+a managed home, so a token one of them refreshes is the one the others read
+next. Each launch registers its process there. A host-home launch with a
+projected account therefore always waits for its agent rather than replacing
+itself with it.
+
+**Token refreshes are re-imported, as for managed homes.** When the agent
+exits, a credential in the projection directory that is fresher than the
+registry copy, has the same shape and belongs to the same account (rule 3 of
+[AH-Managed Agent Homes](#ah-managed-agent-homes-and-subscription-token-refresh))
+is written back to the registry. The same comparison runs when a launch of
+the account starts while the directory exists, and when the LLM proxy reads
+the account. Claude's launch preflight refreshes an expired OAuth token into
+the projected file before the launch, and that refresh is re-imported the same
+way. Then the launch unregisters, and the last launch out deletes the
+directory. A launcher that dies without doing so (killed, or a crash) leaves
+its registration behind. The next host-home launch drops every registration
+whose process is gone, then re-imports and deletes each directory left
+without a live registration. A process that cannot be shown to be gone counts
+as live.
 
 ### Remote proxy accounts
 

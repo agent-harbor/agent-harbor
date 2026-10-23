@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-account-limits"
-description = "Pure model of the Agent Harbor account limits dashboard: window kinds, the merge key, freshness and availability"
+description = "Model of the Agent Harbor account limits dashboard: window kinds, the merge key, freshness, availability and the collector framework"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,17 +16,36 @@ repository.workspace = true
 # nor `ah-local-db` (which depends on this crate for the store's merge rule).
 # `tests/dependency_closure.rs` enforces the first rule over the whole
 # dependency closure.
+
+[features]
+# Honours `AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL` (a loopback fixture in
+# place of `api.anthropic.com`) in `AnthropicOauthUsageCollector::for_daemon`.
+# Only test builds enable it (`ah-cli`'s dev-dependency): a shipped daemon
+# sends an account's OAuth token to the provider's origin and nowhere else.
+test-support = []
+
 [dependencies]
 # `AgentSoftware`, the agent half of an account id and of `limit_provider_for`.
 ah-domain-types = { workspace = true }
+# The `AccountLimitCollector` trait (milestone AL10).
+async-trait = { workspace = true }
+# `Retry-After` as an HTTP-date (RFC 9110 §10.2.3).
+httpdate = "1"
+# The rank-2 provider API collectors' HTTPS calls.
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Deterministic observation ids for idempotent imports (`ObservationId::derived`).
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+# The loopback check of the collectors' test-only base-URL override.
+url = { workspace = true }
 # The 80 random bits of a fresh observation id (`ObservationId::generate`).
 uuid = { workspace = true }
 
 [dev-dependencies]
+# The collector tests' fixture provider and runtime (`tests/api_collectors.rs`).
+ah-cred-test-server = { path = "../ah-cred-test-server" }
 # The merge key's order-independence property test.
 proptest = "1.6"
+tokio = { workspace = true }

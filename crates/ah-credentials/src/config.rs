@@ -148,12 +148,20 @@ pub struct AutoVerifyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct UsageRefreshConfig {
-    /// Whether unattended browser usage refresh is enabled.
-    #[serde(default)]
+    /// Whether unattended browser usage refresh is enabled. Also accepts
+    /// `"true"`/`"false"`, which `ah config <key> <value>` writes (the
+    /// configuration schema, `ah_config_types::account_limits`, admits both).
+    #[serde(default, deserialize_with = "deserialize_flag")]
     pub enabled: bool,
 
-    /// Refresh interval in seconds. Defaults to 30 minutes.
-    #[serde(default = "UsageRefreshConfig::default_interval_seconds")]
+    /// Refresh interval in seconds. Defaults to 30 minutes. Also accepts the
+    /// configuration duration syntax as a string (`"1800"`, `"30m"`); a value
+    /// that is not a duration reads as the default rather than failing the
+    /// whole `[credentials]` section.
+    #[serde(
+        default = "UsageRefreshConfig::default_interval_seconds",
+        deserialize_with = "deserialize_interval_seconds"
+    )]
     pub interval_seconds: u64,
 }
 
@@ -170,6 +178,23 @@ impl UsageRefreshConfig {
     pub const fn default_interval_seconds() -> u64 {
         30 * 60
     }
+}
+
+/// `credentials.usage-refresh.enabled` as a boolean or its string spelling.
+fn deserialize_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    ah_config_types::account_limits::ConfigFlag::deserialize(deserializer).map(|flag| flag.value())
+}
+
+/// `credentials.usage-refresh.interval-seconds` as whole seconds or a duration
+/// string; an invalid string is the default interval.
+fn deserialize_interval_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let value = ah_config_types::account_limits::ConfigDurationValue::deserialize(deserializer)?;
+    Ok(value
+        .duration()
+        .map(|duration| duration.as_secs())
+        .unwrap_or_else(|_| UsageRefreshConfig::default_interval_seconds()))
 }
 
 /// Cryptography tuning options surfaced via config

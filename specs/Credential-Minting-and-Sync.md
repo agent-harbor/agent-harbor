@@ -57,7 +57,7 @@ are specified in [CLI/credentials.md](CLI/credentials.md).
 | 1:1 multi-profile browser import (`import --from-browser`)                                    | ✓      | M20 chunks 2-3: [`import_browser.rs`](../crates/ah-cli/src/credentials/import_browser.rs); vault object is the managed-profile `browser-profile` object carrying the session cookies; a separate `browser-session` SessionBundle object is not produced (see Sync Policy by Credential Tier) |
 | Sync policy by tier: device-bound refusal, enrolled hard-factor sync, per-credential outcomes | ✓      | M21: [`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs); tests `credentials_sync_policy_m21.rs`, `vault_objects_relay.rs`                                                                                                                                                   |
 | CDP-attached consent mint (`mint --browser-profile`, `import --mint-tokens`)                  | ◐      | [`cdp_mint.rs`](../crates/ah-credentials/src/cdp_mint.rs): hermetic against the mock provider; live consent page unverified (operator step)                                                                                                                                                  |
-| Daemon background sync materialization and encrypted-at-rest launch read                      | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                                                                                                                             |
+| Daemon background sync materialization, deletion tombstones and encrypted-at-rest launch read | ✓      | Self-Hosted-Fleet M7 (AH-M14): [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs) `run_background_pass`, [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs); tests `fleet_credentials_m7.rs`                                                                           |
 | Email-Channel inbound bridge + two-tier automated magic-link forwarding setup                 | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5)                                                        |
 | `LoginRequest` overdue `expiresAt` sweeper and resume guard                                   | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                                                                          |
 
@@ -104,8 +104,9 @@ DOM sequences, and email-forwarding setup playbooks) reside in the **open, non-c
    `keys/{account}/{agent}.enc` envelope of `ah-credentials/crypto.rs`:
    - `mint --encrypted` is **refused** before anything is minted, with an error naming the vault as
      the encrypted store. Falling back to the legacy envelope would silently write a weaker,
-     passphrase-only file, and no vault-sealed registry file format exists yet for the launch path to
-     read (Self-Hosted-Fleet.md AH-M14).
+     passphrase-only file, and the registry still has no vault-sealed file format (an
+     encrypted entry's credential is read from its vault object at launch instead,
+     Self-Hosted-Fleet.md § 3.6.4).
    - Re-minting into an account the registry records as encrypted at rest (a legacy `.enc`) is
      **refused** with the remedy (`ah credentials decrypt <account>` to move it to the plaintext
      launch file by explicit user action, or mint under a new name). A mint never rewrites or
@@ -437,6 +438,65 @@ Two local stores hold credentials on a device:
   since the last sync is preserved unless the pulled object is fresher (`last_refresh` → expiry →
   mtime).
 
+### Deleting an account across devices
+
+Removing an account on one device must remove it on the others, and no device
+may bring it back. A removal that only deleted the local registry entry would
+leave the sealed object in the vault and on the relay, and the next pull on any
+device (or the same one) would write the account back. So `ah credentials remove
+<ACCOUNT>` of an account this vault has sealed replaces the account's object
+(`object_id(account, agent)`) with a **deletion tombstone**:
+
+- **Format.** The same `ah-registry-credential/v1` envelope as a credential,
+  with `tombstone: true`, `credential: null`, no `holder`, the account metadata
+  (name, agent, aliases, kind; no secret) and `deleted_at` (RFC 3339, the
+  removal time on the removing device); `last_refresh` is `deleted_at`. It is
+  sealed under the UMK like any object, so the relay sees ciphertext and cannot
+  tell a tombstone from a credential. A holder tombstone
+  ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) is a different tombstone (it has a
+  `holder`, no `deleted_at`), and a removal never overwrites one: custody
+  outranks a removal.
+- **Which removals get one.** Only an account the vault already sealed (an object
+  under its id, or one the sync ledger knows). An account the sync policy never
+  sealed (a rotating login not opted in, a refused device-bound session) has
+  nothing to propagate: `remove` reports `not-synced` and seals nothing. A
+  skipped or refused credential in a push or pull report never becomes a
+  tombstone, a removal, or a deletion. The report of `remove` (`--json`
+  `vault_removal`) is `tombstoned`, `not-synced`, `pending` or `holder-kept`.
+- **A locked vault.** If the vault cannot be unlocked without a prompt, the
+  removal is written to `pending-removals.json` in the credentials directory
+  (registry metadata and the removal time, no credential) and sealed by the next
+  unlocked `push`, `sync` or background pass; a name re-added in the meantime
+  drops the pending entry.
+- **Applying one.** A pull (and the daemon's background pass) that installs a
+  deletion tombstone removes the local registry entry and its key files and
+  reports the credential `removed`. The local entry is kept instead when it is
+  held by the LLM proxy or retired (custody), or was **created after** the
+  removal (`created > deleted_at`: the operator re-added the name here), which
+  is reported `kept-local`. No local entry is already the outcome (`unchanged`).
+- **Conflicts.** `ah-vault-sync-client`'s resolver lets a deletion tombstone win
+  against any copy of the account created before `deleted_at`, however fresh
+  that copy's refresh; a copy created after it wins. A stale device that pushes
+  a copy it never saw removed therefore receives the tombstone.
+- **The push reconcile.** `push` never seals a registry entry over a deletion
+  tombstone when the entry was created before the removal (a restored backup, a
+  device that has not pulled): it is skipped with "removed on another device"
+  and a `pull` retires it. Re-adding the name (`mint`, `add`, `import`) creates
+  a new account whose seal supersedes the tombstone at the next version.
+- **Clocks.** `deleted_at` is the removing device's clock and `account.created` is
+  the clock of the device that created the account; the rules above compare the
+  two. A device whose clock is wrong by more than the age of the account (or by
+  more than the time between a removal and a re-add) can therefore make a
+  removal lose against a stale copy, or a re-created account lose against the
+  tombstone. Both are recoverable by hand (`remove` again, or re-add the name)
+  and neither exposes a credential; a logical clock per account is the follow-up
+  that removes the dependency.
+- **Retention.** A tombstone is kept for as long as its object is: nothing
+  expires it automatically. A device offline for longer than any expiry would
+  otherwise resurrect the account, and a tombstone is a few hundred bytes.
+  Re-adding the name replaces it; there is no garbage collection yet (tracked as
+  a follow-up with a per-device acknowledgement).
+
 ### Sync Policy by Credential Tier
 
 | Credential / Factor Kind                               | Tier      | Default Sync Behavior                 | Rationale & Invariants                                                                                                                                                                                                          |
@@ -486,7 +546,7 @@ Two local stores hold credentials on a device:
 - **One outcome per credential.** A `push` / `pull` pass reports, for every credential it
   looked at, its tier (`long-lived-issued-token`, `rotating-token`, `browser-session`,
   `hard-factor:<kind>`, `static-key`, ...), what happened (`synced`, `unchanged`, `materialized`,
-  `kept-local`, `skipped`, `refused`) and why, plus the dropped items of a refusal — see
+  `kept-local`, `removed`, `skipped`, `refused`) and why, plus the dropped items of a refusal — see
   [CLI/credentials.md](CLI/credentials.md#ah-credentials-sync--push--pull).
 - **Browser sessions travel inside the managed-profile object.** The dedicated
   `acct/<account>/<provider>:browser-session` `SessionBundle` object that earlier drafts named is
@@ -711,8 +771,9 @@ and [`milestones/2026-10-13-Self-Hosted-Fleet.milestones.org`](../milestones/202
   the `ah-vault` XChaCha20-Poly1305 stack (M22).
 - ☐ **Safari in the browser scan**: parse `Cookies.binarycookies` (Full Disk Access) so Safari
   sessions appear in `ah credentials scan --browsers`.
-- ☐ **AH-M14**: Daemon background vault-sync materialization into the local registry, reading
-  encrypted-at-rest registry accounts in `ah agent start`, and deletion tombstones.
+- ✓ **AH-M14 (Self-Hosted-Fleet M7)**: Daemon background vault-sync materialization into the local
+  registry, reading encrypted-at-rest registry accounts in `ah agent start` through the unlocked
+  vault, and deletion tombstones ([Self-Hosted-Fleet.md § 3.6](Self-Hosted-Fleet.md#36-credentials-on-every-executor)).
 - ✓ **M23 (CM5 broker wiring; Inbound Email M3B, 2026-10-18)**: the production login-mailbox
   entry point that registers, rotates and revokes an account's inbound login address, opens
   pending logins when a re-login starts and resolves them through `EmailLinkAuthenticator` over the

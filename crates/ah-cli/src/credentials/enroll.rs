@@ -482,9 +482,13 @@ mod tests {
 
     #[test]
     fn intent_profiles_resolve_paths_and_refuse_nested_names() {
+        // Absolute on this platform: a rooted `/x` is relative to the current
+        // drive on Windows, so it is spelled `C:/x` there
+        // (`ah_test_paths::platform_absolute`).
+        let absolute = ah_test_paths::platform_absolute("/profiles.example/claude-work");
         assert_eq!(
-            resolve_intent_profile("/profiles.example/claude-work").unwrap(),
-            PathBuf::from("/profiles.example/claude-work")
+            resolve_intent_profile(&absolute).unwrap(),
+            PathBuf::from(&absolute)
         );
         let home = dirs::home_dir().expect("home");
         assert_eq!(

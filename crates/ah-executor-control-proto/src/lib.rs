@@ -122,6 +122,45 @@ impl fmt::Debug for AgentCredentialEnv {
     }
 }
 
+/// The label key under which a client hands the server a
+/// [`SealedCredentialProjection`] when it creates a task
+/// (`POST /api/v1/tasks`, `labels`). The server removes it from the stored
+/// labels and carries it to the executor in the placed `ExecuteAgent`; it is
+/// never echoed back to clients.
+pub const CREDENTIAL_PROJECTION_LABEL: &str = "agentHarbor.credentialProjection";
+
+/// A credential sealed by the launching device for ONE enrolled vault device,
+/// the executor's (Self-Hosted-Fleet M7, `specs/Self-Hosted-Fleet.md` § 3.6
+/// "Launcher projection").
+///
+/// Everything in it is ciphertext or non-secret routing: the server that
+/// places the session, the relay and the durable command queue carry it
+/// verbatim and can neither read nor forge it, and only the addressed device,
+/// holding the vault's keys, opens it ([`ah_vault::Vault::open_projection`]).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealedCredentialProjection {
+    /// The vault device the envelope is addressed to (the executor host's).
+    pub device_id: String,
+    /// The launch context the envelope is bound to: an opaque, non-secret
+    /// per-launch identifier the sealing device chose.
+    pub context: String,
+    /// The sealed envelope, hex-encoded.
+    pub envelope: String,
+}
+
+impl fmt::Debug for SealedCredentialProjection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedCredentialProjection")
+            .field("device_id", &self.device_id)
+            .field("context", &self.context)
+            .field(
+                "envelope",
+                &format_args!("<sealed:{} bytes>", self.envelope.len()),
+            )
+            .finish()
+    }
+}
+
 /// The prefix of every `ExecuteAgent` `credential_reference`:
 /// the version of the reference format, followed by the base64url (no
 /// padding) encoding of 32 random bytes. The server stores only a hash of it.
@@ -346,6 +385,13 @@ pub enum PullRpcRequest {
         /// as the manager harness refuses.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credential_reference: Option<String>,
+        /// A credential sealed by the launching device for this executor's vault
+        /// device ([`SealedCredentialProjection`]). Unlike `credential_env` it
+        /// carries no credential value, so the server can relay it, durably,
+        /// without holding the credential; the executor opens it with its own
+        /// device key before the agent runs and the run never starts without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_projection: Option<Box<SealedCredentialProjection>>,
         /// Relative files to collect from the executor-side cwd after the
         /// agent exits. Used for coordinator-readable artifacts such as
         /// review reports produced in an isolated VM/devcontainer workspace.
@@ -1036,6 +1082,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: Some(format!("{CREDENTIAL_REFERENCE_PREFIX}opaque")),
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let json = serde_json::to_string(&request).expect("serialize");
@@ -1050,6 +1097,7 @@ mod tests {
             legacy,
             PullRpcRequest::ExecuteAgent {
                 credential_reference: None,
+                credential_projection: None,
                 ..
             }
         ));
@@ -1120,6 +1168,7 @@ mod tests {
                 credential_files: Vec::new(),
                 credential_env: Vec::new(),
                 credential_reference: None,
+                credential_projection: None,
                 output_files: Vec::new(),
             }
             .is_idempotent()

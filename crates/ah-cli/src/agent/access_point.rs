@@ -2452,7 +2452,38 @@ impl AccessPointArgs {
             executor_session_router: shared_executor_router,
             token_signing_key,
             recording_upload_tokens,
+            // `ah server start` is a server: it never runs the account limits
+            // refresh scheduler (AL10, spec § Refresh scheduler).
+            account_limits_scheduler: false,
         })
+    }
+
+    /// Whether this daemon-mode invocation (`--no-access-point-loop`) is the
+    /// per-user **device daemon**, which runs the account limits refresh
+    /// scheduler (AL10, `specs/Account-Limits-Dashboard.md` § Refresh
+    /// scheduler), rather than a hosted server role that reuses daemon mode.
+    ///
+    /// Daemon mode is shared by the auto-daemonization spawn targets (the
+    /// workstation daemon, with or without the VM-session fleet listener, and
+    /// the hot-upgrade successor) and by two server roles:
+    ///
+    /// * the OSS fleet hub (`nix/nixos-modules/ah-fleet-hub.nix`), which
+    ///   passes a durable `--db-path` and a durable fleet identity
+    ///   (`--server-ca-cert`, `--server-token-key`);
+    /// * `ah server executor-gateway`, which sets `--no-rest`, a PostgreSQL
+    ///   `--db-url` and an operator-managed identity.
+    ///
+    /// No auto-daemonization spawner passes any of those, so each marks a
+    /// server: a server never runs the scheduler, because it would poll the
+    /// accounts a second time and usually holds no account credentials.
+    fn is_device_daemon(&self) -> bool {
+        let identity = &self.fleet_identity;
+        self.db_url.is_none()
+            && self.db_path.is_none()
+            && !self.no_rest
+            && identity.mode == FleetServerIdentityMode::Dev
+            && identity.server_ca_cert.is_none()
+            && identity.server_token_key.is_none()
     }
 
     /// Build a [`crate::daemon::runtime::UnifiedServerConfig`] for the
@@ -2540,6 +2571,10 @@ impl AccessPointArgs {
             executor_session_router: shared_executor_router,
             token_signing_key,
             recording_upload_tokens,
+            // The auto-daemonization spawn target is the device daemon: it
+            // runs the account limits refresh scheduler (AL10). The server
+            // roles that reuse daemon mode do not.
+            account_limits_scheduler: self.is_device_daemon(),
         })
     }
 
@@ -7023,6 +7058,72 @@ mod tests {
         assert_eq!(unique_agent_prefix(&mut seen, "OpenCode"), "OpenCode-2");
         assert_eq!(unique_agent_prefix(&mut seen, "OpenCode"), "OpenCode-3");
         assert_eq!(unique_agent_prefix(&mut seen, "Goose"), "Goose");
+    }
+
+    /// AL10: of the invocations that share daemon mode
+    /// (`--no-access-point-loop`), only the auto-daemonization spawn targets
+    /// run the account limits refresh scheduler; the fleet hub and the
+    /// executor gateway are servers. The argument lists mirror the spawners
+    /// (`rest_cli.rs`, the VM-session launcher in `agent/start.rs`,
+    /// `daemon/upgrade.rs`) and `nix/nixos-modules/ah-fleet-hub.nix`.
+    #[test]
+    fn test_only_the_device_daemon_runs_the_account_limits_scheduler() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["test", "--no-access-point-loop"];
+            argv.extend_from_slice(args);
+            TestCli::parse_from(argv).args
+        };
+        let device_daemons: [&[&str]; 4] = [
+            &[],
+            &["--acp-uds", "/tmp/acp.sock"],
+            &[
+                "--fleet-listen",
+                "127.0.0.1:0",
+                "--rest-port",
+                "0",
+                "--acp-uds",
+                "/tmp/acp.sock",
+            ],
+            &[
+                "--daemon-child",
+                "--upgrade-from",
+                "/tmp/server.pid",
+                "--pid-file",
+                "/tmp/server.pid",
+                "--control-sock",
+                "/tmp/control.sock",
+            ],
+        ];
+        for args in device_daemons {
+            assert!(parse(args).is_device_daemon(), "a device daemon: {args:?}");
+        }
+        let fleet_hub = [
+            "--rest-host",
+            "0.0.0.0",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+            "--db-path",
+            "/var/lib/ah-fleet-hub/daemon.sqlite",
+            "--server-ca-cert",
+            "/var/lib/ah-fleet-hub/ca.pem",
+            "--server-ca-key",
+            "/var/lib/ah-fleet-hub/ca.key",
+            "--server-token-key",
+            "/var/lib/ah-fleet-hub/token.key",
+        ];
+        assert!(!parse(&fleet_hub).is_device_daemon(), "the fleet hub");
+        // Each server marker alone is enough.
+        let servers: [&[&str]; 6] = [
+            &["--db-path", "/srv/fleet.sqlite"],
+            &["--db-url", "postgres://gateway@db.example.invalid/fleet"],
+            &["--no-rest"],
+            &["--server-identity", "files"],
+            &["--server-ca-cert", "/srv/ca.pem"],
+            &["--server-token-key", "/srv/token.key"],
+        ];
+        for args in servers {
+            assert!(!parse(args).is_device_daemon(), "a server: {args:?}");
+        }
     }
 
     #[test]

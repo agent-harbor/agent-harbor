@@ -1299,7 +1299,9 @@ impl CursorAgent {
         // `ah-foreign-sqlite`).
         let conn = ah_foreign_sqlite::open_foreign_sqlite(
             db_path,
-            ah_foreign_sqlite::ForeignOpenOptions::new().checking_tables(&["ItemTable"]),
+            ah_foreign_sqlite::ForeignOpenOptions::new()
+                .without_side_files()
+                .checking_tables(&["ItemTable"]),
         )
         .map_err(|e| AgentError::Other(anyhow::anyhow!("Failed to open Cursor database: {}", e)))?;
 
@@ -2319,6 +2321,31 @@ mod tests {
         assert!(
             error.to_string().contains("no table named ItemTable"),
             "{error}"
+        );
+    }
+
+    /// The IDE's `state.vscdb` belongs to the running Cursor IDE: the
+    /// credential lookup creates and writes no file beside it
+    /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
+    #[test]
+    fn test_extract_cursor_auth_data_creates_and_writes_no_file_beside_the_store() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let store = temp.path().join("state.vscdb");
+        rusqlite::Connection::open(&store)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);
+                     INSERT INTO ItemTable VALUES ('cursorAuth/fixtureKey', 'invented-value');",
+                )
+            })
+            .expect("create fixture");
+        crate::test_support::assert_reads_leave_store_untouched(
+            "cursor_ide_credentials",
+            &store,
+            |store| {
+                let rows = CursorAgent::extract_all_cursor_auth_data(store).expect("valid store");
+                assert_eq!(rows.len(), 1);
+            },
         );
     }
 

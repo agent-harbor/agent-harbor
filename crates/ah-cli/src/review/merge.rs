@@ -2448,14 +2448,18 @@ mod tests {
         run_git_sync(&submodule, &["fetch", "-q", "origin"]);
         let published_sub_sha = rev_parse_sync(&submodule, "HEAD");
 
-        fs::write(
-            repo.join(".gitmodules"),
-            format!(
-                "[submodule \"sub\"]\n\tpath = sub\n\turl = {}\n",
-                submodule_remote.display()
+        // Written by `git config`, which escapes the value as the config
+        // syntax requires: a Windows path's backslashes written raw are
+        // escape sequences git refuses ("bad config line").
+        for (key, value) in [
+            ("submodule.sub.path", "sub"),
+            (
+                "submodule.sub.url",
+                submodule_remote.to_str().expect("submodule remote path"),
             ),
-        )
-        .expect("write .gitmodules");
+        ] {
+            run_git_sync(&repo, &["config", "--file", ".gitmodules", key, value]);
+        }
         run_git_sync(&repo, &["add", ".gitmodules"]);
         record_gitlink(&repo, &published_sub_sha);
         run_git_sync(&repo, &["commit", "-qm", "add sub submodule"]);

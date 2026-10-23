@@ -2740,11 +2740,17 @@ editor = "vim"
         let home = dir.path().join("home");
         let xdg = dir.path().join("xdg");
         let resolved = dir.path().join("dotfiles").join("config.toml");
+        // Every variable the per-platform default reads goes into the
+        // temporary directory, `APPDATA` included: on Windows that default is
+        // `%APPDATA%\agent-harbor\config.toml` unless a `$HOME/.config` file
+        // exists, so with `HOME` alone this test wrote the developer's real
+        // file (FSA2w, eli-pc).
         let saved: Vec<_> = [
             "AH_HOME",
             "AH_USER_CONFIG_LOCATION",
             "HOME",
             "XDG_CONFIG_HOME",
+            "APPDATA",
         ]
         .into_iter()
         .map(|key| (key, std::env::var_os(key)))
@@ -2752,9 +2758,16 @@ editor = "vim"
         std::env::remove_var("AH_HOME");
         std::env::set_var("HOME", &home);
         std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::set_var("APPDATA", dir.path().join("appdata"));
         std::env::set_var("AH_USER_CONFIG_LOCATION", &resolved);
 
         let left_behind = config_core::paths::platform_user_config_path();
+        // The guard: the file this test writes must be its own.
+        assert!(
+            left_behind.starts_with(dir.path()),
+            "the per-platform user file {} is outside the test's directory",
+            left_behind.display()
+        );
         std::fs::create_dir_all(left_behind.parent().unwrap()).unwrap();
         std::fs::write(&left_behind, "ui = \"tui\"\n").unwrap();
 
