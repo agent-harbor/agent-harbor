@@ -489,6 +489,10 @@ mod tests {
             candidates(Trigger::At, "", &cwd, 5).await.expect("at").is_empty(),
             "@ with an empty needle must stay quiet"
         );
+        // A bare `/` is the filesystem root only on Unix: Windows has a root
+        // per drive, and `ah_core::autocomplete::completion_prefix` completes
+        // only an absolute (drive-qualified) needle there.
+        #[cfg(unix)]
         assert!(
             !candidates(Trigger::Slash, "", &cwd, 5).await.expect("slash").is_empty(),
             "/ with an empty needle must list the filesystem root"
@@ -519,8 +523,10 @@ mod tests {
 
         let directory =
             items.iter().find(|item| item.kind == "directory").expect("directory candidate");
+        // Absolute on the platform the test runs on: `/…` on Unix, `C:/…` on
+        // Windows (the separators are always `/`).
         assert!(
-            directory.replacement.starts_with('/') && directory.replacement.ends_with('/'),
+            Path::new(&directory.replacement).is_absolute() && directory.replacement.ends_with('/'),
             "directory replacement should be absolute and end with `/`: {directory:?}"
         );
         let file = items.iter().find(|item| item.kind == "file").expect("file candidate");

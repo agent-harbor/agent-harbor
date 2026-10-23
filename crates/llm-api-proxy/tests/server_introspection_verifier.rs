@@ -921,6 +921,9 @@ async fn serve_remote_marks_its_store_and_registers_held_accounts() {
             && marker["vault_device"] == CUSTODY_DEVICE,
         format!("the marker names this host's vault device: {marker}"),
     );
+    // The mode is a Unix permission (`support::mode_of` is Unix-only); a
+    // Windows file has an ACL instead.
+    #[cfg(unix)]
     log.check(
         mode_of(&marker_path) & 0o777 == 0o600,
         "the marker is mode 0600",

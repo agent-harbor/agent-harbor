@@ -31,6 +31,11 @@
 //!   store path. Record type values and field names that are plain
 //!   identifiers are reported by design (they are the format's schema), so
 //!   the marker is not planted there.
+//! - `worker_crashes_are_classified_and_leave_no_crash_dump` crashes workers
+//!   the ways a converter or the C code under it can (a hardware fault, a
+//!   stack overflow, an abort, and on Windows a fault after the worker's own
+//!   guards are gone): each costs its session only, is reported with how
+//!   the worker died, and leaves no crash dump of the worker's memory.
 //!
 //! Fixtures are synthetic, written here from each format's documented record
 //! shapes (the watchers' module docs in `crates/ah-agents/src/session_watchers/`);
@@ -49,6 +54,8 @@
 //! the way any panic does in a `panic = "abort"` release build. Everything
 //! else is the production code path.
 
+#[path = "common/cursor_fixture.rs"]
+mod cursor_fixture;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -72,6 +79,9 @@ const SOURCE_SESSION: &str = "0b0e2f8e-9999-4999-8999-000000000009";
 
 const PANIC_TRIGGER: &str = "AUDITPANICTRIGGER";
 const ABORT_TRIGGER: &str = "AUDITABORTTRIGGER";
+const SEGFAULT_TRIGGER: &str = "AUDITSEGFAULTTRIGGER";
+const STACK_TRIGGER: &str = "AUDITSTACKOVERFLOWTRIGGER";
+const UNGUARDED_TRIGGER: &str = "AUDITUNGUARDEDTRIGGER";
 
 /// How long one `ah` run may take before the test fails.
 const AH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -154,6 +164,18 @@ impl Fixture {
             .env_remove("AH_SESSION_AUDIT_FAULT");
         if let Some(fault) = fault {
             command.env("AH_SESSION_AUDIT_FAULT", fault);
+        }
+        // Started the way a PowerShell or Explorer user starts it, with the
+        // default error mode: a child inherits its parent's, and Git Bash
+        // (which runs the test recipes) starts its children with Windows
+        // Error Reporting already off (`SEM_NOGPFAULTERRORBOX`), which
+        // would hide a worker that leaves a crash dump.
+        // https://learn.microsoft.com/windows/win32/procthread/process-creation-flags
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_DEFAULT_ERROR_MODE);
         }
         let output = run_bounded(command, AH_TIMEOUT);
         log.note(&format!("ah {}", args.join(" ")));
@@ -665,6 +687,27 @@ fn clean_store_reports_every_format_and_no_failures() {
             "{agent} produced AHR events"
         );
     }
+    // Every session whose records say when they were written has
+    // timestamps, the SQLite stores' from their rows (Goose's message
+    // `created_timestamp`, OpenCode's `time_created` / `time_updated`). The
+    // Grok and AntiGravity fixtures record no time (Grok keeps it in a
+    // `summary.json` this fixture does not write; `phases` and
+    // `session_audit` unit tests cover both).
+    for agent in [
+        "claude-code",
+        "codex",
+        "gemini",
+        "qwen",
+        "copilot",
+        "goose",
+        "opencode",
+    ] {
+        assert_eq!(
+            agent_counts(&report, agent)["sessions_without_timestamps"],
+            0,
+            "{agent} sessions without timestamps: {report:#}"
+        );
+    }
     let versions: Vec<(String, String)> = report["by_agent_version"]
         .as_array()
         .expect("rows")
@@ -1059,6 +1102,235 @@ fn planted_faults_are_counted_per_file_and_never_leak_content() {
         "text report names the abort's class"
     );
     // The aborted worker's scratch files went with the audit's.
+    let leftovers: Vec<_> = std::fs::read_dir(fixture.process_tmp())
+        .expect("read the process temporary directory")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "the audit left {leftovers:?} behind");
+}
+
+/// Files that Windows Error Reporting wrote for an `ah.exe` crash: dumps in
+/// every folder `LocalDumps` names (HKLM, as documented, and HKCU, which
+/// this Windows also reads; globally or for `ah.exe`) and in its default
+/// `%LOCALAPPDATA%\CrashDumps`, and the reports queued or archived under
+/// `%ProgramData%` and `%LOCALAPPDATA%`
+/// (https://learn.microsoft.com/windows/win32/wer/collecting-user-mode-dumps).
+/// Names only; a dump is never opened.
+#[cfg(windows)]
+fn wer_entries_for_ah() -> std::collections::BTreeSet<PathBuf> {
+    let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let mut dump_dirs: Vec<PathBuf> = env_dir("LOCALAPPDATA")
+        .map(|local| local.join("CrashDumps"))
+        .into_iter()
+        .collect();
+    for hive in ["HKLM", "HKCU"] {
+        for app in ["", r"\ah.exe"] {
+            let key = format!(
+                r"{hive}\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps{app}"
+            );
+            if let Some(folder) = registry_string(&key, "DumpFolder") {
+                dump_dirs.push(PathBuf::from(folder));
+            }
+        }
+    }
+    let mut report_dirs = Vec::new();
+    for root in [env_dir("ProgramData"), env_dir("LOCALAPPDATA")].into_iter().flatten() {
+        for queue in ["ReportQueue", "ReportArchive"] {
+            report_dirs.push(root.join("Microsoft").join("Windows").join("WER").join(queue));
+        }
+    }
+    let names = |dir: &Path| -> Vec<(PathBuf, String)> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        (entry.path(), name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for dir in &dump_dirs {
+        // `<image>.<pid>.dmp`.
+        found.extend(
+            names(dir)
+                .into_iter()
+                .filter(|(_, name)| name.starts_with("ah.exe."))
+                .map(|(path, _)| path),
+        );
+    }
+    for dir in &report_dirs {
+        // `AppCrash_<image>_<hash>_<id>`, the image name cut short.
+        found.extend(
+            names(dir)
+                .into_iter()
+                .filter(|(_, name)| name.contains("_ah.exe_"))
+                .map(|(path, _)| path),
+        );
+    }
+    found
+}
+
+/// A string value of a registry key, `%VARIABLES%` expanded; `None` when
+/// the key or the value is missing. Read with `reg query`, whose value
+/// lines are `    <name>    <type>    <data>`.
+#[cfg(windows)]
+fn registry_string(key: &str, value: &str) -> Option<String> {
+    let output = Command::new("reg").args(["query", key, "/v", value]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let data = text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix(value)?;
+        ["REG_EXPAND_SZ", "REG_SZ"]
+            .iter()
+            .find_map(|kind| rest.trim_start().strip_prefix(kind))
+            .map(|data| data.trim().to_string())
+    })?;
+    // `%NAME%` expansion, as WER does for REG_EXPAND_SZ; an unknown or
+    // unpaired `%` is kept as written.
+    let mut expanded = String::new();
+    let mut rest = data.as_str();
+    while let Some(start) = rest.find('%') {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%').map(|end| (&after[..end], &after[end + 1..])) {
+            Some((name, tail)) if std::env::var(name).is_ok() => {
+                expanded.push_str(&std::env::var(name).unwrap_or_default());
+                rest = tail;
+            }
+            _ => {
+                expanded.push('%');
+                rest = after;
+            }
+        }
+    }
+    expanded.push_str(rest);
+    Some(expanded)
+}
+
+/// W4 (FSA2w, eli-pc): a worker that dies of a crash, not a panic, must not
+/// leave its memory (the sessions it read) in a crash dump, and must be
+/// reported as precisely as the platform allows. Before the fix, a Windows
+/// worker had no guard at all: each of these crashes went to Windows Error
+/// Reporting, which on a host with `LocalDumps` set wrote a full memory
+/// dump of the worker, and the report said only `code--1073741819`.
+///
+/// Each crash is planted in its own Claude Code session, between two clean
+/// ones; the audit must count all six, the four crashes as dead workers
+/// (`worker-exited:<class>`), the clean ones without a failure, and leave
+/// nothing in the temporary directory. On Windows the classes say which
+/// guard ended the worker: `fault-*` is the worker's exception filter (so
+/// WER never saw the exception), `fast-fail` an abort (stopped by the
+/// worker's error mode, the only guard a fail-fast honours), and
+/// `exception-access-violation` the parent's job object, after the worker
+/// lost its own guards. And no WER dump or report naming `ah.exe` may
+/// appear. That last check is only as strong as the host's WER
+/// configuration (on eli-pc, `LocalDumps` writes full dumps to `C:\Dumps`);
+/// the classes prove the mechanism on every host. On Unix the workers die
+/// by signal with core dumps off, as before.
+#[test]
+fn worker_crashes_are_classified_and_leave_no_crash_dump() {
+    let mut log = FailureLog::new("session_file_audit", "worker_crashes");
+    let mut fixture = Fixture::new();
+    let session = |n: u32| {
+        format!(".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000001{n:02}.jsonl")
+    };
+    let crash = |trigger: &str| {
+        vec![
+            json!({"type": "user", "message": {"role": "user", "content": format!("{trigger} {SECRET}")}})
+                .to_string(),
+        ]
+    };
+    fixture.add_claude(&session(1), "/work/proj", &[]);
+    fixture.add_claude(&session(2), "/work/proj", &crash(SEGFAULT_TRIGGER));
+    fixture.add_claude(&session(3), "/work/proj", &crash(STACK_TRIGGER));
+    fixture.add_claude(&session(4), "/work/proj", &crash(ABORT_TRIGGER));
+    fixture.add_claude(&session(5), "/work/proj", &crash(UNGUARDED_TRIGGER));
+    fixture.add_claude(&session(6), "/work/proj", &[]);
+    fixture.settle();
+
+    #[cfg(windows)]
+    let wer_before = wer_entries_for_ah();
+    let fault = format!(
+        "segfault:{SEGFAULT_TRIGGER};stack-overflow:{STACK_TRIGGER};abort:{ABORT_TRIGGER};unguarded-segfault:{UNGUARDED_TRIGGER}"
+    );
+    let (output, report) = fixture.audit_json(&mut log, Some(&fault));
+    assert_no_content(&output, "audit --json with crashing workers", &fixture.root);
+    // First, as it is the point: no dump of a worker.
+    #[cfg(windows)]
+    {
+        // WER writes a dump before the crashed process may end, and the
+        // parent waited for each worker's end; this covers a report queued
+        // a moment later. Another `ah.exe` crashing on this host meanwhile
+        // would fail this check too: the names say which process it was.
+        std::thread::sleep(Duration::from_secs(3));
+        let appeared: Vec<_> = wer_entries_for_ah().difference(&wer_before).cloned().collect();
+        log.note(&format!(
+            "WER entries for ah.exe that appeared: {appeared:?}"
+        ));
+        assert!(
+            appeared.is_empty(),
+            "Windows Error Reporting kept a crashed worker: {appeared:?}; see the test log"
+        );
+    }
+
+    let claude = agent_counts(&report, "claude-code");
+    assert_eq!(
+        claude["sessions"], 6,
+        "every session audited despite four dead workers; see the test log"
+    );
+    assert_eq!(
+        claude["panics"], 4,
+        "each crash costs its own session only; see the test log"
+    );
+    assert_eq!(
+        report["failures"], 4,
+        "the clean sessions around the crashes have no failure; see the test log"
+    );
+
+    let mut dead: std::collections::BTreeMap<String, u64> = Default::default();
+    for class in report["classes"].as_array().expect("classes") {
+        if class["kind"] == "panic" {
+            let signature = class["signature"].as_str().unwrap_or_default().to_string();
+            *dead.entry(signature).or_default() += class["sessions"].as_u64().unwrap_or_default();
+        }
+    }
+    log.note(&format!("dead-worker classes: {dead:?}"));
+    #[cfg(windows)]
+    let expected: std::collections::BTreeMap<String, u64> = [
+        "worker-exited:fault-access-violation",
+        "worker-exited:fault-stack-overflow",
+        "worker-exited:fast-fail",
+        "worker-exited:exception-access-violation",
+    ]
+    .into_iter()
+    .map(|signature| (signature.to_string(), 1))
+    .collect();
+    #[cfg(unix)]
+    let expected: std::collections::BTreeMap<String, u64> = {
+        // The Rust runtime's stack-overflow handler reports the overflow and
+        // aborts (SIGABRT); a thread without its guard page dies of the
+        // SIGSEGV itself. Either is a signal, with no core.
+        let stack = if dead.get("worker-exited:signal-6") == Some(&2) {
+            6
+        } else {
+            11
+        };
+        let mut expected = std::collections::BTreeMap::new();
+        for signal in [11, stack, 6, 11] {
+            *expected.entry(format!("worker-exited:signal-{signal}")).or_default() += 1;
+        }
+        expected
+    };
+    assert_eq!(dead, expected, "how each worker died; see the test log");
+
+    // A dead worker's scratch files went with the audit's.
     let leftovers: Vec<_> = std::fs::read_dir(fixture.process_tmp())
         .expect("read the process temporary directory")
         .flatten()
@@ -2391,4 +2663,484 @@ fn opencode_file_parts_convert_as_attachments() {
     );
     assert_eq!(opencode["records"], 6, "{report:#}");
     assert_eq!(opencode["converted_records"], 6, "{report:#}");
+}
+
+/// FSA2m class M6, through the real audit: Cursor's three stores (the CLI's
+/// `chats/<md5>/<id>/store.db`, the agent transcripts, and the IDE's
+/// `state.vscdb`) are discovered, each conversation once (a transcript
+/// Cursor wrote from a store it holds is a duplicate copy), and every record
+/// of each is accounted for: converted, or ignored under its documented
+/// reason (Cursor's instructions, injected context, a compaction summary
+/// whose archived messages are read instead, encrypted-only reasoning, the
+/// sub-agent marker, a superseded message), with none unknown, lost or
+/// orphaned, and nothing of the content in the report. Before Cursor had a
+/// reader, `--agents cursor` was refused and none of these stores was read.
+#[test]
+fn cursor_stores_are_discovered_once_and_every_record_is_accounted() {
+    use cursor_fixture::{STORE_CWD, STORE_CWD_MD5, TRANSCRIPT_CWD, write_sample};
+    let mut log = FailureLog::new("session_file_audit", "cursor_stores");
+    let fixture = Fixture::new();
+    let sample = write_sample(
+        &fixture.root,
+        STORE_CWD,
+        STORE_CWD_MD5,
+        TRANSCRIPT_CWD,
+        SECRET,
+    );
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json_with(&mut log, &["--agents", "cursor"], None);
+    assert_no_content(&output, "audit --json of Cursor stores", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let cursor = agent_counts(&report, "cursor");
+    // The store, the transcript-only conversation, and the IDE's two
+    // conversations (the draft is empty).
+    assert_eq!(cursor["sessions"], 4, "{report:#}");
+    assert_eq!(cursor["empty_sessions"], 1, "{report:#}");
+    let records = sample.store_records + sample.transcript_records + sample.ide_records;
+    let ignored = sample.store_ignored + sample.transcript_ignored;
+    assert_eq!(cursor["records"], records, "{report:#}");
+    assert_eq!(cursor["converted_records"], records - ignored, "{report:#}");
+    assert_eq!(cursor["ignored_records"], ignored, "{report:#}");
+    for key in [
+        "parse_failures",
+        "record_parse_failures",
+        "unknown_records",
+        "no_event_records",
+        "orphan_tool_results",
+        "sessions_with_unaccounted_records",
+        "ahr_count_mismatches",
+        "conversion_failures",
+        "panics",
+        "timeouts",
+        "provenance_failures",
+        "index_failures",
+        "sessions_without_cwd",
+    ] {
+        assert_eq!(cursor[key], 0, "cursor {key}: {report:#}");
+    }
+    assert!(
+        cursor["index_urls"].as_u64().is_some_and(|urls| urls >= 1),
+        "the tool result's URL reaches the index text: {report:#}"
+    );
+    assert!(
+        report["skipped"]
+            .as_array()
+            .expect("skipped")
+            .contains(&json!({"agent": "cursor", "reason": "duplicate-copy", "files": 1})),
+        "the store's own transcript is a duplicate copy: {report:#}"
+    );
+    let mut reasons: Vec<String> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "cursor")
+        .map(|class| {
+            assert_eq!(class["kind"], "ignored", "only ignored classes: {report:#}");
+            class["signature"]
+                .as_str()
+                .and_then(|signature| signature.split(" reason=").nth(1))
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    reasons.sort();
+    reasons.dedup();
+    assert_eq!(
+        reasons,
+        [
+            "compaction-summary",
+            "injected-context",
+            "instructions",
+            "session-metadata",
+            "superseded",
+            "turn-boundary",
+            "unreadable-reasoning",
+        ],
+        "{report:#}"
+    );
+    log.note(&format!("store files: {}", report["store_files"]["cursor"]));
+}
+
+/// FSA2m class M7, through the real audit: the macOS IDE chat stores are
+/// discovered and accounted for. VS Code Copilot Chat sessions (a window's
+/// `chatSessions/<id>.json` and the `.jsonl` log beside it, one session; an
+/// empty-window session with no request) are read once each, every record
+/// converted, ignored under its documented reason, or (a response part of a
+/// kind the reader does not know) counted as unknown, and the editing state
+/// beside them counted as no session. A Windsurf Cascade
+/// (`~/.codeium/windsurf/cascade/<id>.pb`) converts as the AntiGravity
+/// trajectory it is, and the implicit trajectory is counted as no session.
+/// Zed's threads, which are not converted, are counted as skipped under
+/// `unsupported-format:<kind>` rather than not at all. Before this change,
+/// `--agents copilot-chat`, `windsurf` and `zed` were refused and none of
+/// these stores was read.
+#[test]
+fn ide_chat_stores_are_discovered_and_every_record_is_accounted() {
+    use ah_agents::agy_session::trajectory::fixture::{FixtureStep, step_type, write_protobuf};
+    use ah_agents::copilot_chat_session::fixture as copilot_chat;
+    use ah_agents::zed_session::fixture as zed;
+
+    let mut log = FailureLog::new("session_file_audit", "ide_chat_stores");
+    let fixture = Fixture::new();
+    let code = copilot_chat::user_dir(&fixture.root, "Code");
+    copilot_chat::write_workspace_session(&code, "w1", false);
+    copilot_chat::write_workspace_session(&code, "w1", true);
+    copilot_chat::write_editing_state(&code, "w1");
+    let insiders = copilot_chat::user_dir(&fixture.root, "Code - Insiders");
+    copilot_chat::write_empty_window_session(&insiders, "0c0ffee0-0000-4000-8000-000000000002");
+
+    let windsurf = fixture.root.join(".codeium/windsurf");
+    let cascade_id = "5f0c3a52-0000-4000-8000-0000000000aa";
+    let call = (
+        "call-1".to_string(),
+        "view_file".to_string(),
+        r#"{"AbsolutePath":"/synthetic/workspace/lib.rs"}"#.to_string(),
+    );
+    let steps = [
+        FixtureStep {
+            step_type: step_type::USER_INPUT,
+            status: 3,
+            source: 4,
+            created_at: 1_767_225_600,
+            user_query: Some(format!("Explain lib.rs {SECRET}")),
+            ..FixtureStep::default()
+        },
+        FixtureStep {
+            step_type: step_type::PLANNER_RESPONSE,
+            status: 3,
+            source: 2,
+            created_at: 1_767_225_601,
+            planner: Some(("Reading it.".to_string(), String::new(), vec![call.clone()])),
+            ..FixtureStep::default()
+        },
+        FixtureStep {
+            step_type: step_type::VIEW_FILE,
+            status: 3,
+            source: 2,
+            created_at: 1_767_225_602,
+            answers: Some(call),
+            view_file: Some((
+                "file:///synthetic/workspace/lib.rs".to_string(),
+                format!("fn helper() {{}} // {SECRET}"),
+            )),
+            ..FixtureStep::default()
+        },
+        FixtureStep {
+            step_type: step_type::EPHEMERAL_MESSAGE,
+            status: 3,
+            source: 5,
+            created_at: 1_767_225_603,
+            ephemeral: Some("Synthetic reminder".to_string()),
+            ..FixtureStep::default()
+        },
+    ];
+    write_protobuf(
+        &windsurf.join(format!("cascade/{cascade_id}.pb")),
+        cascade_id,
+        Some("file:///synthetic/workspace"),
+        &steps,
+    );
+    write_protobuf(
+        &windsurf.join(format!("implicit/{cascade_id}.pb")),
+        cascade_id,
+        None,
+        &steps,
+    );
+
+    // Zed: `threads.db` (a current thread, a plain-JSON legacy one and an
+    // empty one), the legacy LMDB store (a thread no Zed migrated, and the
+    // original of the legacy one, which `threads.db` holds), the abandoned
+    // bincode store, a text thread and an empty one.
+    let zed_threads = fixture.root.join("Library/Application Support/Zed/threads");
+    let zed_db = zed::write_threads_db(&zed_threads);
+    {
+        // The current thread carries the secret marker, which no report
+        // may show.
+        let mut thread = zed::db_thread();
+        thread["messages"][0]["User"]["content"][0]["Text"] =
+            serde_json::json!(format!("Rename the synthetic helper {SECRET}"));
+        let conn = rusqlite::Connection::open(&zed_db).expect("open threads.db");
+        conn.execute(
+            "UPDATE threads SET data = ?1 WHERE id = ?2",
+            rusqlite::params![zed::zstd_json(&thread), zed::THREAD_ID],
+        )
+        .expect("mark the Zed thread");
+    }
+    zed::write_lmdb_store(&zed_threads);
+    zed::write_lmdb(
+        &zed_threads.join("threads-db.0.mdb/data.mdb"),
+        4096,
+        Some("threads"),
+        &[(zed::bincode_key("bincode-thread"), vec![1, 2, 3])],
+    );
+    let conversations = fixture.root.join(".config/zed/conversations");
+    zed::write_text_thread(&conversations, "Synthetic - 1", &zed::text_thread());
+    zed::write_text_thread(
+        &conversations,
+        "Empty - 2",
+        &serde_json::json!({"id": null, "zed": "context", "version": "0.4.0", "text": "",
+                            "messages": [], "summary": "", "slash_command_output_sections": []}),
+    );
+    fixture.settle();
+
+    let (output, report) =
+        fixture.audit_json_with(&mut log, &["--agents", "copilot-chat,windsurf,zed"], None);
+    assert_no_content(&output, "audit --json of IDE chat stores", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    let skipped = report["skipped"].as_array().expect("skipped");
+    let skipped_files = |agent: &str, reason: &str| {
+        skipped
+            .iter()
+            .find(|row| row["agent"] == agent && row["reason"] == reason)
+            .and_then(|row| row["files"].as_u64())
+            .unwrap_or(0)
+    };
+    let zero_keys = [
+        "parse_failures",
+        "record_parse_failures",
+        "no_event_records",
+        "orphan_tool_results",
+        "sessions_with_unaccounted_records",
+        "ahr_count_mismatches",
+        "conversion_failures",
+        "panics",
+        "timeouts",
+        "provenance_failures",
+        "index_failures",
+        "sessions_without_cwd",
+    ];
+
+    // Copilot Chat: the log and the empty-window session; the flat copy of
+    // the logged session is a duplicate, the editing state no session.
+    let copilot = agent_counts(&report, "copilot-chat");
+    assert_eq!(copilot["sessions"], 2, "{report:#}");
+    assert_eq!(copilot["empty_sessions"], 1, "{report:#}");
+    // The session record; request 1: its request, two markdown runs, the
+    // reasoning, the tool call, `prepareToolInvocation`, `textEditGroup`,
+    // `codeblockUri`, `undoStop` and the references; request 2: its
+    // request, the tool call, the warning, the unknown part and the error.
+    assert_eq!(copilot["records"], 16, "{report:#}");
+    assert_eq!(copilot["converted_records"], 8, "{report:#}");
+    assert_eq!(copilot["ignored_records"], 7, "{report:#}");
+    assert_eq!(
+        copilot["unknown_records"], 1,
+        "a part of a kind the reader does not know is counted, not dropped: {report:#}"
+    );
+    // That unknown record leaves its session with an unaccounted record.
+    assert_eq!(
+        copilot["sessions_with_unaccounted_records"], 1,
+        "{report:#}"
+    );
+    for key in zero_keys.iter().filter(|key| **key != "sessions_with_unaccounted_records") {
+        assert_eq!(copilot[*key], 0, "copilot-chat {key}: {report:#}");
+    }
+    assert_eq!(
+        skipped_files("copilot-chat", "duplicate-copy"),
+        1,
+        "{report:#}"
+    );
+    assert_eq!(
+        skipped_files("copilot-chat", "not-a-session:chat-editing-state"),
+        2,
+        "{report:#}"
+    );
+
+    // Windsurf: the cascade converts, the implicit trajectory is no session.
+    let windsurf = agent_counts(&report, "windsurf");
+    assert_eq!(windsurf["sessions"], 1, "{report:#}");
+    assert_eq!(windsurf["records"], 4, "{report:#}");
+    assert_eq!(windsurf["converted_records"], 3, "{report:#}");
+    assert_eq!(windsurf["ignored_records"], 1, "{report:#}");
+    assert_eq!(windsurf["unknown_records"], 0, "{report:#}");
+    for key in zero_keys {
+        assert_eq!(windsurf[key], 0, "windsurf {key}: {report:#}");
+    }
+    assert_eq!(
+        skipped_files("windsurf", "not-a-session:implicit-trajectory"),
+        1,
+        "{report:#}"
+    );
+
+    // Zed: the current thread (13 records: its header, the user message,
+    // the agent message's thinking, redacted thinking, text, two tool calls
+    // and unknown part, the result whose call is in no message, the resume,
+    // the compaction, the second agent message and the unknown message),
+    // the legacy thread of `threads.db` and the LMDB thread no Zed migrated
+    // (7 each: header, system prompt, question, thinking, redacted thinking,
+    // answer, tool call) and the text thread (6: header, question, slash
+    // command output, thinking, answer, system note). The empty thread and
+    // text thread are empty sessions.
+    let zed_counts = agent_counts(&report, "zed");
+    assert_eq!(zed_counts["sessions"], 6, "{report:#}");
+    assert_eq!(zed_counts["empty_sessions"], 2, "{report:#}");
+    assert_eq!(zed_counts["records"], 33, "{report:#}");
+    // The result whose call is in no message is counted as an orphan tool
+    // result, not as converted.
+    assert_eq!(zed_counts["converted_records"], 21, "{report:#}");
+    assert_eq!(zed_counts["ignored_records"], 9, "{report:#}");
+    assert_eq!(
+        zed_counts["unknown_records"], 2,
+        "a message and a content variant the reader does not know are counted: {report:#}"
+    );
+    assert_eq!(
+        zed_counts["sessions_with_unaccounted_records"], 1,
+        "{report:#}"
+    );
+    assert_eq!(
+        zed_counts["orphan_tool_results"], 1,
+        "a result whose call is in no message is kept, and counted: {report:#}"
+    );
+    assert_eq!(
+        zed_counts["sessions_without_cwd"], 1,
+        "a text thread records no project: {report:#}"
+    );
+    for key in zero_keys.iter().filter(|key| {
+        !matches!(
+            **key,
+            "sessions_with_unaccounted_records" | "orphan_tool_results" | "sessions_without_cwd"
+        )
+    }) {
+        assert_eq!(zed_counts[*key], 0, "zed {key}: {report:#}");
+    }
+    assert_eq!(
+        skipped_files("zed", "duplicate-copy"),
+        1,
+        "the LMDB original of a migrated thread: {report:#}"
+    );
+    assert_eq!(
+        skipped_files("zed", "unsupported-format:zed-bincode-thread"),
+        1,
+        "{report:#}"
+    );
+    for gone in [
+        "unsupported-format:zed-agent-thread",
+        "unsupported-format:zed-lmdb-thread-store",
+        "unsupported-format:zed-text-thread",
+    ] {
+        assert_eq!(skipped_files("zed", gone), 0, "{gone}: {report:#}");
+    }
+
+    let mut reasons: Vec<String> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "copilot-chat" && class["kind"] == "ignored")
+        .filter_map(|class| {
+            class["signature"]
+                .as_str()
+                .and_then(|signature| signature.split(" reason=").nth(1))
+                .map(str::to_string)
+        })
+        .collect();
+    reasons.sort();
+    reasons.dedup();
+    assert_eq!(
+        reasons,
+        [
+            "applied-edit",
+            "error-notice",
+            "file-history",
+            "injected-context",
+            "ui-notice"
+        ],
+        "{report:#}"
+    );
+    let mut zed_reasons: Vec<String> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "zed" && class["kind"] == "ignored")
+        .filter_map(|class| {
+            class["signature"]
+                .as_str()
+                .and_then(|signature| signature.split(" reason=").nth(1))
+                .map(str::to_string)
+        })
+        .collect();
+    zed_reasons.sort();
+    zed_reasons.dedup();
+    assert_eq!(
+        zed_reasons,
+        [
+            "compaction-summary",
+            "injected-context",
+            "instructions",
+            "turn-boundary",
+            "unreadable-reasoning"
+        ],
+        "{report:#}"
+    );
+    log.note(&format!("store files: {}", report["store_files"]));
+}
+
+/// A Claude Code transcript and a Codex rollout that start with a UTF-8
+/// byte order mark, as Windows PowerShell 5.1 writes one when a file is
+/// rewritten with `Out-File` or `Set-Content -Encoding UTF8`
+/// (<https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding>),
+/// convert and audit like any other: every record converted, no failure.
+/// The BOM used to get each file refused as
+/// `read:first-line-not-json-object` and its first record counted
+/// malformed, since `str::trim` does not strip U+FEFF.
+#[test]
+fn files_with_a_leading_utf8_bom_convert_and_audit_without_failures() {
+    const BOM: &str = "\u{feff}";
+    let mut log = FailureLog::new("session_file_audit", "leading_bom");
+    let mut fixture = Fixture::new();
+    let claude = fixture.add_claude(
+        ".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000000b1.jsonl",
+        "/work/proj",
+        &[],
+    );
+    let content = std::fs::read_to_string(&claude).expect("read the Claude Code fixture");
+    std::fs::write(&claude, format!("{BOM}{content}")).expect("prefix a BOM");
+    *fixture.bytes.entry("claude-code").or_default() += BOM.len() as u64;
+    let id = "0b0e2f8e-2222-4222-8222-0000000000b2";
+    fixture.write(
+        "codex",
+        &format!(".codex/sessions/2026/10/01/rollout-2026-10-01T00-00-00-{id}.jsonl"),
+        &format!(
+            "{BOM}{}",
+            jsonl(&[
+                json!({"timestamp": "2026-10-01T00:00:00Z", "type": "session_meta",
+                       "payload": {"id": id, "cwd": "/work/proj",
+                                   "originator": "codex_cli_rs", "cli_version": CODEX_VERSION,
+                                   "timestamp": "2026-10-01T00:00:00Z"}}),
+                json!({"timestamp": "2026-10-01T00:00:01Z", "type": "response_item",
+                       "payload": {"type": "message", "role": "user",
+                                   "content": [{"type": "input_text", "text": format!("hi {SECRET}")}]}}),
+                json!({"timestamp": "2026-10-01T00:00:02Z", "type": "response_item",
+                       "payload": {"type": "message", "role": "assistant",
+                                   "content": [{"type": "output_text", "text": format!("done {SECRET}")}]}}),
+            ])
+        ),
+    );
+    fixture.settle();
+
+    let (output, report) =
+        fixture.audit_json_with(&mut log, &["--agents", "claude-code,codex"], None);
+    assert_no_content(&output, "audit --json of BOM-prefixed files", &fixture.root);
+    assert_eq!(report["failures"], 0, "{report:#}");
+    assert_eq!(report["classes"], json!([]), "{report:#}");
+    for (agent, lines) in [("claude-code", 4), ("codex", 3)] {
+        assert_eq!(fixture.lines[agent], lines, "{agent} fixture lines");
+        let counts = agent_counts(&report, agent);
+        assert_eq!(counts["sessions"], 1, "{agent}: {report:#}");
+        assert_eq!(counts["bytes"], fixture.bytes[agent], "{agent}: {report:#}");
+        assert_eq!(counts["records"], lines, "{agent}: {report:#}");
+        assert_eq!(counts["converted_records"], lines, "{agent}: {report:#}");
+        for key in [
+            "parse_failures",
+            "record_parse_failures",
+            "unknown_records",
+            "no_event_records",
+            "sessions_with_unaccounted_records",
+            "ahr_count_mismatches",
+            "conversion_failures",
+            "provenance_failures",
+            "sessions_without_timestamps",
+        ] {
+            assert_eq!(counts[key], 0, "{agent} {key}: {report:#}");
+        }
+    }
 }

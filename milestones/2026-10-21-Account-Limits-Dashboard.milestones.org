@@ -1214,7 +1214,7 @@
       status: passing (2026-10-23)
     - test_name: the_limit_recorder_is_given_the_projected_account_selected_or_named
       file: crates/ah-cli/src/agent/start_tests.rs
-      description: build_agent_config_projecting reports a selected (no --account) and a named Claude account, and a selected Codex account; nothing for --home-isolation host, for an implicit account without a readable credential (environment fallback), or for an environment-credential launch.
+      description: build_agent_config_projecting reports a selected (no --account) and a named Claude account, and a selected Codex account, and a --home-isolation host launch's account (projected into its AH-owned home since HL5); nothing for an implicit account without a readable credential (environment fallback), or for an environment-credential launch.
       status: passing (2026-10-23)
     - test_name: ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wrapper
       file: crates/ah-cli/tests/account_limits_capture_launch.rs
@@ -1247,7 +1247,7 @@
     - [ ] The NEEDS-LIVE step below.
     - [ ] =just test-rust-package ah-cli account_limits_capture_launch=: pending (not run: snapshot daemon restart pending operator sudo; the same test passes under cargo nextest, above).
     - [ ] Sandboxed launches (the =ah <agent>= default) record nothing until AL15's sink (b): issues/2026-10-23-a-sandboxed-launch-records-no-account-limits.org.
-    - Regression runs: see the 2026-10-23 entry below.
+    - Regression runs (2026-10-23, after merging origin/agents 5ebbe39c1f, cargo nextest inside =scripts/nix-env.sh=, =AH_TEST_RESOURCE_GUARD=1=): =ah-cli --lib --test account_limits_capture_launch --test monitor_bootstrap_harness= filtered to =agent_launchers::=, =agent::start=, =request_capture= and those two binaries, 355 run, 355 passed (the whole-CLI stack overflows no longer occur on this base); =llm-api-proxy= whole package, 896 run, 895 passed, 1 skipped, and the known flake =t_binding_without_a_resolved_directory_creates_nothing= failed once and passed on rerun; =ah-agents request_capture= 3 passed. =cargo clippy -p ah-cli -p llm-api-proxy --all-targets -D warnings= clean; prek passed at commit.
 
 *** Manual steps required
     NEEDS-LIVE (the operator, on the workstation, with a stored Claude account; nothing here prints a token; every launch is =--no-sandbox=, since a sandboxed launch records nothing yet):

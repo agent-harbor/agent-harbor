@@ -104,7 +104,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, SqliteStoreSession,
+    SessionWatcherError, SessionWatcherResult, SqliteStoreSession, recorded_time_span_ms,
 };
 
 // ============================================================================
@@ -642,6 +642,8 @@ pub struct OpenCodeSqliteSessionRow {
     /// The `version` column (the OpenCode version that created the session),
     /// when the store has it and it is not blank.
     pub version: Option<String>,
+    /// The `time_created` column (milliseconds since the Unix epoch).
+    pub time_created: Option<i64>,
     /// The `time_updated` column (milliseconds since the Unix epoch).
     pub time_updated: Option<i64>,
     /// How many `message` rows the store holds for the session.
@@ -1369,6 +1371,7 @@ impl OpenCodeSessionWatcher {
                 id: row.id,
                 cwd: row.cwd,
                 message_count: row.message_count,
+                recorded_times_ms: recorded_time_span_ms([row.time_created, row.time_updated]),
             })
             .collect())
     }
@@ -1383,13 +1386,14 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<Vec<OpenCodeSqliteSessionRow>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
-        // untrusted-database hardening, `quick_check` included.
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+        // untrusted-database hardening, `quick_check` included, and no file is created or written beside the store
+        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let directory_column = Self::sqlite_directory_column(&conn)?;
         let version_column = Self::sqlite_session_column_or_null(&conn, "version")?;
         let query = format!(
-            "SELECT id, {directory_column}, {version_column}, time_updated, \
+            "SELECT id, {directory_column}, {version_column}, time_created, time_updated, \
              (SELECT COUNT(*) FROM message WHERE message.session_id = session.id) \
              FROM session {SQLITE_SESSION_RECENCY_ORDER}"
         );
@@ -1401,8 +1405,9 @@ impl OpenCodeSessionWatcher {
                     id: row.get(0)?,
                     cwd: non_blank(row.get::<_, Option<String>>(1)?),
                     version: non_blank(row.get::<_, Option<String>>(2)?),
-                    time_updated: row.get::<_, Option<i64>>(3)?,
-                    message_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+                    time_created: row.get::<_, Option<i64>>(3)?,
+                    time_updated: row.get::<_, Option<i64>>(4)?,
+                    message_count: u64::try_from(row.get::<_, i64>(5)?).unwrap_or_default(),
                 })
             })
             .map_err(sqlite_error)?;
@@ -1437,8 +1442,9 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<Vec<OpenCodeSqliteSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
-        // untrusted-database hardening, `quick_check` included.
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+        // untrusted-database hardening, `quick_check` included, and no file is created or written beside the store
+        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let session_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
@@ -1479,9 +1485,14 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<SqliteScan> {
         // Reopened on every poll: the untrusted-database hardening applies,
         // without the whole-file `quick_check` an every-poll reopen cannot
-        // afford (`ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().polling())
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // afford (`ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`). No
+        // file is created or written beside the store
+        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        let conn = open_foreign_sqlite(
+            db_path,
+            ForeignOpenOptions::new().without_side_files().polling(),
+        )
+        .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
         let session_id = match pinned_session_id {
             Some(session_id) => session_id.to_owned(),
@@ -3783,6 +3794,18 @@ mod tests {
             .expect("count messages")
         };
         assert!(messages_of_first > 0, "the fixture session has messages");
+        let (created_of_first, updated_of_first) = Connection::open(&db_path)
+            .expect("open sqlite db")
+            .query_row(
+                "SELECT time_created, time_updated FROM session WHERE id = 'ses_sqlite'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .expect("read the session's times");
+        assert!(
+            0 < created_of_first && created_of_first < updated_of_first,
+            "the fixture session was updated after it was created"
+        );
 
         let sessions = OpenCodeSessionWatcher::list_sqlite_sessions(&db_path).expect("list");
         assert_eq!(
@@ -3792,11 +3815,14 @@ mod tests {
                     id: "ses_empty".to_string(),
                     cwd: Some("/work/empty".to_string()),
                     message_count: 0,
+                    // Its `time_created` and `time_updated`, earliest first.
+                    recorded_times_ms: vec![5, 50],
                 },
                 SqliteStoreSession {
                     id: "ses_sqlite".to_string(),
                     cwd: None,
                     message_count: messages_of_first as u64,
+                    recorded_times_ms: vec![created_of_first, updated_of_first],
                 },
             ]
         );
@@ -3811,6 +3837,40 @@ mod tests {
         assert_eq!(
             OpenCodeSessionWatcher::sqlite_session_by_id(&db_path, "ses_missing").expect("lookup"),
             None
+        );
+    }
+
+    /// OpenCode's store belongs to OpenCode: every read (the one-shot
+    /// selection and listing, and the watcher's poll) leaves its directory as
+    /// it was, creating no `-wal` or `-shm` and writing none
+    /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
+    #[test]
+    fn test_sqlite_reads_create_and_write_no_file_beside_the_store() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        crate::test_support::assert_reads_leave_store_untouched(
+            "opencode_sqlite_store",
+            &db_path,
+            |db_path| {
+                let session = OpenCodeSessionWatcher::select_sqlite_session(db_path)
+                    .expect("select the session");
+                assert_eq!(
+                    session.map(|session| session.id).as_deref(),
+                    Some("ses_sqlite")
+                );
+                let rows = OpenCodeSessionWatcher::list_sqlite_session_rows(db_path)
+                    .expect("list the sessions");
+                assert_eq!(rows.len(), 1);
+                let scan = OpenCodeSessionWatcher::read_latest_sqlite_events(
+                    db_path,
+                    Some("ses_sqlite"),
+                    &mut HashMap::new(),
+                    false,
+                    &mut 0,
+                )
+                .expect("poll the store");
+                assert!(!scan.events.is_empty(), "the poll read the session");
+            },
         );
     }
 

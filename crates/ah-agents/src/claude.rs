@@ -1143,8 +1143,25 @@ impl AgentExecutor for ClaudeAgent {
         // `config.api_key.is_none()`, and its token always comes from the
         // projected OAuth credentials, the helper was never handed an API key at
         // all; it could not have worked for any credential AH projects.
-        if config.api_key.is_none() && !has_auth_env_override {
+        //
+        // A projection named in this launch's own environment is the stored
+        // account `ah agent start` selected, and a selected account outranks a
+        // credential the caller merely has exported
+        // (`specs/Credentials-Management.md` § "Credential Precedence for
+        // Proxied Agent Sessions"): every other spelling is removed so
+        // Claude Code cannot prefer it. One named only in the inherited
+        // process environment keeps the operator-input precedence.
+        let selected_account_projection = config.env_vars.iter().any(|(key, value)| {
+            key == AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV && !value.trim().is_empty()
+        });
+        if config.api_key.is_none() && (selected_account_projection || !has_auth_env_override) {
             if let Some(token) = projected_claude_auth_token(&config).await? {
+                if selected_account_projection {
+                    let role = crate::llm_credentials::CLAUDE_API_KEY_ROLE;
+                    for name in role.vars.iter().chain(role.equivalents) {
+                        cmd.env_remove(name);
+                    }
+                }
                 cmd.env("ANTHROPIC_AUTH_TOKEN", token);
                 has_auth_env_override = true;
             }
@@ -1155,7 +1172,12 @@ impl AgentExecutor for ClaudeAgent {
         // token (never the developer's interactive `~/.claude` login — see
         // `prepare_session_claude_home`). A setup token is long-lived and
         // independent, so the agent cannot rotate the developer out.
-        if config.api_key.is_none() && !has_auth_env_override {
+        //
+        // Only the managed home: a host-home launch runs Claude Code with the
+        // caller's own login, as it would run without Agent Harbor, unless an
+        // account was selected for it (`specs/Credentials-Management.md`
+        // § "Stored accounts with the host HOME").
+        if using_custom_home && config.api_key.is_none() && !has_auth_env_override {
             if let Some(token) = stored_claude_setup_token() {
                 cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
                 has_auth_env_override = true;

@@ -1,0 +1,41 @@
+#+TITLE: The M23 real-browser forwarding tests fail when the Electron automation host exits under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 7d7486785e and 5a73abc796 (credential-automation); Linux workstation with a load average of 15-35 from other builds
+  :area: crates/ah-cli/tests/forwarding_setup_browser_m23.rs, the Electron automation host of the forwarding-setup browser
+  :END:
+
+* Observed
+
+  Run together with other browser suites, between one and five of the nine
+  tests of =forwarding_setup_browser_m23= fail, a different set each run
+  (=test_real_browser_backend_drives_mock_{gmail,owa,yahoo,fastmail}_end_to_end=,
+  =test_agent_harness_drives_custom_webmail_in_real_browser=,
+  =test_agent_interactive_through_llm_proxy_scenario_end_to_end=). The
+  failure is
+  =Gmail setup failed: browser: navigation failed: the automation host failed: the Electron automation host exited=.
+  Run on their own the nine tests pass (9 of 9, twice).
+
+* Expected
+
+  The tests pass regardless of what else runs, or report why the host
+  exited.
+
+* Evidence
+
+  Three runs of the five M23/M17 ah-cli suites gave 30/30, 27/30 and 25/30;
+  =--test forwarding_setup_browser_m23= alone gave 9/9. The failing tests
+  drive the Electron automation host, not the CDP enrollment browser of
+  Credential-Automation M17 that ran alongside them; the M17 tests passed in
+  every run.
+
+* To reproduce
+
+  #+begin_src sh
+  AH_TEST_RESOURCE_GUARD=1 direnv exec . cargo nextest run --no-fail-fast -p ah-cli \
+    --test forwarding_setup_browser_m23 --test credential_enrollment_m17 \
+    --test credentials_email_forwarding --test claude_email_login_m23 --test setup_agent_llm_m23
+  #+end_src

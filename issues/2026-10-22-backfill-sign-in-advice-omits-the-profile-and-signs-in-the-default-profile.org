@@ -1,0 +1,74 @@
+#+TITLE: The backfill's "not authenticated" advice omits the profile, so following it signs in the =default= profile
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 0c8507948d (code read; the operator saw the message ~20 times in =ah chat-history status= on 07c2485f07)
+  :area: electron-app/src/main/automation-rpc.ts (=requireAuthenticated=, =backfillRpcError=)
+  :END:
+
+* Observed
+
+  When a backfill sweep finds a profile signed out, the automation host
+  answers JSON-RPC =-32003= with the message
+
+  #+begin_example
+  Not authenticated with chatgpt. Run 'ah desktop login-session --service chatgpt' to sign in. (url=…, status=…)
+  #+end_example
+
+  built in =requireAuthenticated= (=automation-rpc.ts=) and, for a
+  listing that ends signed out, in =backfillRpcError= (same file).
+  The command it advises names no profile. =ah desktop login-session=
+  defaults =--profile= to =default= (=specs/CLI/desktop.md=, "ah desktop
+  login-session"), so a user who follows the advice for the swept profile
+  (=profile-15=, =claude-minted=, …) signs in the =default= profile instead,
+  and the next sweep of the swept profile is signed out again. The message
+  reaches the user through =ah chat-history backfill= (the sweep's error
+  line and =error= in =--json=), and, before HBR6, through the
+  =last_error= column that =ah chat-history status= prints.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md= §6.5 gives every remedy for a
+  signed-out sweep per profile (the staleness =refreshCommand= names
+  =--profile <name>=), and =specs/CLI/chat-history.md= § "ah chat-history
+  status" (planned) words the sign-in remedy as =ah desktop login-session
+  --service <p> --profile <profile>=. The host's advice should name the
+  swept profile in the same way: the host knows it (=profilePath= of the
+  request; the profile name is its last path component, validated by
+  =PROFILE_NAME_PATTERN=).
+
+* Suggested direction
+
+  - Build the advice from the request's profile name in both places, e.g.
+    =Run 'ah desktop login-session --service chatgpt --profile profile-15'=,
+    quoting the name when it needs it.
+  - The CLI decides the outcome from the error code, not the text (§6.5
+    "Wire contract"), so the change is safe for the CLI; check the
+    Electron tests that match the message.
+  - A test that a signed-out sweep of a named profile reports advice naming
+    that profile.
+  - =ah desktop login-session= runs only on Linux (=LoginSessionArgs::run=
+    bails elsewhere), so on macOS the advice names a command that cannot
+    run there; the planned status remedy (=specs/CLI/chat-history.md=,
+    "The sign-in remedy") falls back to =ah browser-profiles
+    import-cookies --profile <name>= off Linux, and the host advice could
+    do the same.
+
+* Evidence
+
+  - Code read at =0c8507948d=: both messages in =automation-rpc.ts=
+    (=requireAuthenticated=, =backfillRpcError=) interpolate only the
+    provider; =LoginSessionArgs= (=crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs=)
+    declares =--profile= with =default_value = "default"=.
+  - Measured by the operator, not here: =ah chat-history status= on
+    release =07c2485f07= printed this advice once per signed-out profile
+    (about 20 times), from the =last_error= column.
+
+* Related
+
+  - =milestones/2026-10-18-History-Backfill-Robustness.milestones.org=,
+    HBR7 (plans the fix together with the status redesign).
+  - =specs/CLI/chat-history.md= § "ah chat-history status" (planned):
+    the status no longer prints =last_error= in its default output.

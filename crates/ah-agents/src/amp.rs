@@ -613,7 +613,15 @@ impl AgentExecutor for AmpAgent {
             );
         }
 
-        if config.unrestricted {
+        // The operator's own `--dangerously-allow-all` after `--` is appended
+        // later; emitting ours as well would repeat the flag
+        // (specs/CLI/direct-launchers.md §"Permission posture").
+        if config.unrestricted
+            && !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::DANGEROUSLY_ALLOW_ALL,
+            )
+        {
             cmd.arg("--dangerously-allow-all");
         }
 

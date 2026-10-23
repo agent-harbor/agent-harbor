@@ -3415,9 +3415,11 @@ describe('the reviewer roster', () => {
         // Mis-filed: the named repository is reachable and has its own
         // `issues/`, and this file is not in it.
         let result = lint_at(&outer.join("issues"), ":observed_in: nested @ abc1234");
+        // The destination is a path, spelled with the platform's separator.
+        let destination = Path::new("nested").join("issues").display().to_string();
         assert!(
             result.warnings.iter().any(|w| {
-                w.message.contains("names 'nested'") && w.message.contains("nested/issues")
+                w.message.contains("names 'nested'") && w.message.contains(&destination)
             }),
             "a resolvable destination must be named, got {:?}",
             messages(&result),

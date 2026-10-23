@@ -231,8 +231,10 @@ mod tests {
         // nothing to stdout — which is indistinguishable from an MCP server that
         // ran and produced no result.
         use clap::Parser;
-        crate::Cli::try_parse_from(["ah", "desktop", "mcp-server", "--stdio"])
-            .expect("`ah desktop mcp-server --stdio` must parse");
+        crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from(["ah", "desktop", "mcp-server", "--stdio"])
+        })
+        .expect("`ah desktop mcp-server --stdio` must parse");
     }
 
     #[test]

@@ -874,6 +874,7 @@ dependencies = [
  "hex",
  "libc",
  "llm-api-proxy",
+ "md-5",
  "prost",
  "regex",
  "reqwest 0.12.28",
@@ -904,6 +905,7 @@ dependencies = [
  "vt100",
  "which 6.0.3",
  "windows 0.52.0",
+ "zstd",
 ]
 
 [[package]]
@@ -1217,6 +1219,7 @@ dependencies = [
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
+ "ah-authenticator",
  "ah-automation-sessions",
  "ah-background-proc",
  "ah-bot-manager",
@@ -1759,6 +1762,7 @@ dependencies = [
  "libc",
  "log",
  "mockall 0.12.1",
+ "percent-encoding",
  "proptest",
  "rand_core 0.6.4",
  "regex",
@@ -11924,6 +11928,7 @@ dependencies = [
  "ah-rest-server",
  "ah-scenario-format",
  "ah-static-inject",
+ "ah-test-paths",
  "aho-corasick",
  "amp-poc-backend",
  "anthropic-ai-sdk",

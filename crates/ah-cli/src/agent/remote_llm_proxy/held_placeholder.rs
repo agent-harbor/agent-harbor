@@ -118,6 +118,12 @@ fn command_env(command: &std::process::Command, name: &str) -> Option<std::ffi::
 /// The configuration directory the adapter prepared for `agent` in
 /// `prepared`: its `CODEX_HOME` / `GROK_HOME`, else the agent's default
 /// under the command's `HOME`.
+///
+/// Only called from the `#[cfg(unix)]` linking step of
+/// [`write_placeholder_home`] (see [`link_entries`]), so it is itself
+/// `#[cfg(unix)]`: on other platforms nothing is linked and the function
+/// would otherwise be dead code.
+#[cfg(unix)]
 fn prepared_config_dir(prepared: &std::process::Command, agent: AgentSoftware) -> Option<PathBuf> {
     let (var, default) = config_dir_of(agent)?;
     command_env(prepared, var)
@@ -236,12 +242,15 @@ fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     builder.create(dir).with_context(|| {
         format!(
             "create the session configuration directory {}",

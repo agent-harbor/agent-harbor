@@ -3484,11 +3484,13 @@ mod tests {
     /// @tag unit
     #[test]
     fn test_the_no_record_reexec_respects_a_two_word_subcommand() {
-        let (_program, args) = build_no_record_command_from_args_at(
-            vec!["ah".into(), "claude".into(), "--non-interactive".into()],
-            Some(OsString::from("/tmp/ah")),
-            1,
-        )
+        let (_program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec!["ah".into(), "claude".into(), "--non-interactive".into()],
+                Some(OsString::from("/tmp/ah")),
+                1,
+            )
+        })
         .expect("one-word subcommand");
         assert_eq!(
             args,
@@ -3499,16 +3501,18 @@ mod tests {
             ],
         );
 
-        let (_program, args) = build_no_record_command_from_args_at(
-            vec![
-                "ah".into(),
-                "session".into(),
-                "new".into(),
-                "--non-interactive".into(),
-            ],
-            Some(OsString::from("/tmp/ah")),
-            2,
-        )
+        let (_program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec![
+                    "ah".into(),
+                    "session".into(),
+                    "new".into(),
+                    "--non-interactive".into(),
+                ],
+                Some(OsString::from("/tmp/ah")),
+                2,
+            )
+        })
         .expect("two-word subcommand");
         assert_eq!(
             args,
@@ -3522,11 +3526,13 @@ mod tests {
         );
 
         // A depth longer than the argv cannot push the flag past the end.
-        let (_program, args) = build_no_record_command_from_args_at(
-            vec!["ah".into(), "claude".into()],
-            Some(OsString::from("/tmp/ah")),
-            9,
-        )
+        let (_program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec!["ah".into(), "claude".into()],
+                Some(OsString::from("/tmp/ah")),
+                9,
+            )
+        })
         .expect("clamped");
         assert_eq!(args, vec!["claude".to_string(), "--no-record".to_string()]);
     }
@@ -3534,14 +3540,20 @@ mod tests {
     /// Rebuild the recorder's `--no-record` re-exec argv for `argv` (with its
     /// `argv[0]`), and prove clap accepts the result as the real `ah` would.
     fn rebuilt_no_record_argv(argv: &[&str], subcommand_words: usize) -> Vec<String> {
-        let (_program, args) = build_no_record_command_from_args_at(
-            argv.iter().map(OsString::from).collect(),
-            Some(OsString::from("/tmp/ah")),
-            subcommand_words,
-        )
+        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let (_program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                argv,
+                Some(OsString::from("/tmp/ah")),
+                subcommand_words,
+            )
+        })
         .expect("rebuild the no-record argv");
-        let reparsed = std::iter::once("ah".to_string()).chain(args.iter().cloned());
-        if let Err(error) = <crate::Cli as clap::Parser>::try_parse_from(reparsed) {
+        let reparsed: Vec<String> =
+            std::iter::once("ah".to_string()).chain(args.iter().cloned()).collect();
+        if let Err(error) =
+            crate::on_ah_main_stack(move || <crate::Cli as clap::Parser>::try_parse_from(reparsed))
+        {
             panic!("clap must accept the rebuilt argv {args:?}: {error}");
         }
         args
@@ -3928,16 +3940,18 @@ mod tests {
             "verifies AH_BIN overrides the child program without becoming a subcommand\n",
         );
 
-        let (program, args) = build_no_record_command_from_args_at(
-            vec![
-                "/workspace/target/debug/ah".into(),
-                "codex".into(),
-                "--prompt-file".into(),
-                "/tmp/review.prompt.md".into(),
-            ],
-            Some(OsString::from("/tmp/ah-review/run/recording-daemon/ah")),
-            1,
-        )
+        let (program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec![
+                    "/workspace/target/debug/ah".into(),
+                    "codex".into(),
+                    "--prompt-file".into(),
+                    "/tmp/review.prompt.md".into(),
+                ],
+                Some(OsString::from("/tmp/ah-review/run/recording-daemon/ah")),
+                1,
+            )
+        })
         .expect("UTF-8 recursive command should be representable by RecordArgs");
 
         assert_eq!(
@@ -3971,11 +3985,13 @@ mod tests {
             .into_string()
             .expect("test executable path must be UTF-8");
 
-        let (program, args) = build_no_record_command_from_args_at(
-            vec!["ah-from-ambient-path".into(), "codex".into()],
-            None,
-            1,
-        )
+        let (program, args) = crate::on_ah_main_stack(move || {
+            build_no_record_command_from_args_at(
+                vec!["ah-from-ambient-path".into(), "codex".into()],
+                None,
+                1,
+            )
+        })
         .expect("current executable should be representable by RecordArgs");
 
         assert_eq!(program, expected, "{}", log_failure_hint(&log));

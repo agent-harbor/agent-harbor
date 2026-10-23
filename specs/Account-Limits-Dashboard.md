@@ -850,8 +850,9 @@ trait, with three implementations:
   stored account whose credential it projected into the agent's home, named
   or selected, with `--credential-account`, so that its observations are
   attributed to `<agent>:<account>`. A launch that projects no stored account
-  (environment credentials, `--home-isolation host`, or an implicit account
-  whose credential is unreadable), for which no daemon database exists or no
+  (environment credentials or the host login, or an implicit account whose
+  credential is unreadable; a `--home-isolation host` launch projects its
+  account into an AH-owned projection home and records it), for which no daemon database exists or no
   device id resolves, or whose wrapper runs in a sandbox, devcontainer or VM
   (where `daemon.sqlite` is hidden or absent) passes none of these options
   and records nothing rather than guess; a sandboxed launch records through
