@@ -20,6 +20,7 @@
 //! | `unknown`            | produced only `Unknown` events (the converter did not know it) |
 //! | `no-event`           | produced no event at all                                   |
 //! | `orphan-tool-result` | produced a tool result whose call no record of the file converted to; kept without its call |
+//! | `result-call-outside-file` | produced such a result, but the source names the record that held its call, and the file does not hold it; kept with that provenance |
 //! | `rejected`           | is JSON the converter failed to parse                      |
 //! | `malformed`          | is not valid JSON                                          |
 //! | `not-an-object`      | is valid JSON but not an object                            |
@@ -32,7 +33,10 @@
 //! AHR record with the reason documented. An `orphan-tool-result` reaches
 //! the AHR as a tool result without its call
 //! ([`ah_core::ObservedEventKind::tool_result_without_call`]); it is counted
-//! apart because a reader must find its call in another file. SQLite stores
+//! apart because a reader must find its call in another file, and nothing
+//! says where. A `result-call-outside-file` reaches the AHR the same way,
+//! and says where its call is ([`ah_core::CALL_OUTSIDE_THIS_FILE`]): it is
+//! explained, and counted apart from the orphans. SQLite stores
 //! and JSON documents have no lines; for them each parsed entry counts as a
 //! record.
 //!
@@ -106,6 +110,10 @@ pub(crate) enum RecordKind {
     /// to no event, or only to `Unknown` events that keep its raw line.
     Ignored,
     OrphanToolResult,
+    /// A tool result whose call is outside the file, in the record the
+    /// source names ([`ah_core::CALL_OUTSIDE_THIS_FILE`]): kept like an
+    /// orphan, but with its call's provenance.
+    ResultCallOutsideFile,
     Rejected,
     Malformed,
     NotAnObject,
@@ -122,6 +130,7 @@ impl RecordKind {
             Self::NoEvent => "no-event",
             Self::Ignored => "ignored",
             Self::OrphanToolResult => "orphan-tool-result",
+            Self::ResultCallOutsideFile => "result-call-outside-file",
             Self::Rejected => "rejected",
             Self::Malformed => "malformed",
             Self::NotAnObject => "not-an-object",
@@ -600,11 +609,13 @@ fn convert_to_ahr(session: &NativeSessionRead, scratch: &Path) -> anyhow::Result
     Ok((expected, read_back))
 }
 
-/// What one converter event amounts to.
-fn event_kind(event: &SessionFileEvent, orphan: bool) -> RecordKind {
-    match &event.entry_type {
-        SessionEntryType::Unknown { .. } => RecordKind::Unknown,
-        SessionEntryType::ToolResult { .. } if orphan => RecordKind::OrphanToolResult,
+/// What one converter event amounts to. `unpaired` is what became of it
+/// when it is a tool result that completed no call: an orphan, or a result
+/// whose call is outside the file.
+fn event_kind(event: &SessionFileEvent, unpaired: Option<RecordKind>) -> RecordKind {
+    match (&event.entry_type, unpaired) {
+        (SessionEntryType::Unknown { .. }, _) => RecordKind::Unknown,
+        (SessionEntryType::ToolResult { .. }, Some(kind)) => kind,
         _ => RecordKind::Converted,
     }
 }
@@ -613,13 +624,15 @@ fn event_kind(event: &SessionFileEvent, orphan: bool) -> RecordKind {
 /// reaches the timeline accounts for the record. An orphan tool result
 /// reaches it too, and outranks a converted event, so that the orphans a
 /// multi-block record holds (one of several results) are still counted
-/// apart (FSA2 round C2).
+/// apart (FSA2 round C2). A result whose call is outside the file ranks
+/// between the two: explained, but still counted apart.
 fn better(a: RecordKind, b: RecordKind) -> RecordKind {
     let rank = |kind| match kind {
         RecordKind::OrphanToolResult => 0,
-        RecordKind::Converted => 1,
-        RecordKind::Unknown => 2,
-        _ => 3,
+        RecordKind::ResultCallOutsideFile => 1,
+        RecordKind::Converted => 2,
+        RecordKind::Unknown => 3,
+        _ => 4,
     };
     if rank(b) < rank(a) { b } else { a }
 }
@@ -629,8 +642,18 @@ pub(crate) fn account_records(
     structure: Option<&JsonlStructure>,
     session: &NativeSessionRead,
 ) -> (BTreeMap<RecordKind, u64>, Vec<RecordClass>) {
-    let orphans: std::collections::HashSet<usize> =
-        session.orphan_tool_results.iter().copied().collect();
+    // What became of each tool result that completed no call.
+    let unpaired: HashMap<usize, RecordKind> = session
+        .orphan_tool_results
+        .iter()
+        .map(|index| (*index, RecordKind::OrphanToolResult))
+        .chain(
+            session
+                .results_with_call_outside_file
+                .iter()
+                .map(|index| (*index, RecordKind::ResultCallOutsideFile)),
+        )
+        .collect();
     let mut tally = ClassTally::default();
     match structure {
         Some(structure) => {
@@ -663,7 +686,7 @@ pub(crate) fn account_records(
                 let Some(raw) = event.raw_json.as_deref() else {
                     continue;
                 };
-                let kind = event_kind(event, orphans.contains(&index));
+                let kind = event_kind(event, unpaired.get(&index).copied());
                 let hash = structure::line_hash(raw);
                 if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
                     prompt_lines.insert(hash);
@@ -709,6 +732,15 @@ pub(crate) fn account_records(
                         // design: for a prompt's UI copy, also whether the
                         // prompt it copies converted before it.
                         let mut context = String::new();
+                        if kind == RecordKind::ResultCallOutsideFile {
+                            // The source names the record that held the call,
+                            // and the file does not hold it (FSA2m): another
+                            // transcript, or a record the agent removed.
+                            if broken[index] {
+                                context.push_str(" parentUuid-chain=broken");
+                            }
+                            context.push_str(" call=outside-file");
+                        }
                         if kind == RecordKind::OrphanToolResult {
                             // Where the call is (FSA2 class 8): converted, but
                             // it already took another result with its ID (a
@@ -785,7 +817,7 @@ pub(crate) fn account_records(
         }
         None => {
             for (index, event) in session.events.iter().enumerate() {
-                let kind = event_kind(event, orphans.contains(&index));
+                let kind = event_kind(event, unpaired.get(&index).copied());
                 if kind == RecordKind::Converted {
                     tally.add(kind, None);
                 } else {
@@ -956,13 +988,56 @@ fn io_class(error: &std::io::Error) -> String {
 ///
 /// Every crash mode is reported as a dead worker, and none may leave a core
 /// dump or a WER dump of the worker's memory.
+///
+/// Two more modes crash the *parent* instead, while it plans the audit
+/// ([`inject_while_planning_if_requested`], called by discovery for each
+/// session file it plans, so with the stores it listed in memory):
+///
+/// - `planning-segfault`: writes through an invalid pointer, as a fault in
+///   the SQLite code that lists a store's sessions would.
+/// - `planning-abort`: aborts the parent (a fail-fast on Windows).
+///
+/// The parent has no worker to report it, so the audit ends with the crash;
+/// it must still leave no core dump or WER dump of the parent's memory. The
+/// worker ignores these two modes, and the parent ignores the others.
 pub(crate) mod fault_injection {
     use std::path::Path;
 
     /// `<mode>:<marker>`, several separated by `;`.
     pub(crate) const FAULT_ENV: &str = "AH_SESSION_AUDIT_FAULT";
 
+    /// Worker side: run each worker mode whose marker `path` contains.
     pub(crate) fn inject_if_requested(path: &Path) {
+        for_each_requested(path, |mode, line| match mode {
+            "panic" => panic!("injected session-file audit fault on record {line}"),
+            "abort" => std::process::abort(),
+            "segfault" => write_through_an_invalid_pointer(),
+            "stack-overflow" => {
+                std::hint::black_box(overflow_the_stack(0));
+            }
+            "unguarded-segfault" => {
+                #[cfg(windows)]
+                super::super::crash_dumps::drop_in_process_guards();
+                write_through_an_invalid_pointer();
+            }
+            _ => {}
+        });
+    }
+
+    /// Parent side, during discovery: run each `planning-*` mode whose
+    /// marker `path` contains.
+    pub(crate) fn inject_while_planning_if_requested(path: &Path) {
+        for_each_requested(path, |mode, _line| match mode {
+            "planning-segfault" => write_through_an_invalid_pointer(),
+            "planning-abort" => std::process::abort(),
+            _ => {}
+        });
+    }
+
+    /// Call `fault(mode, line)` for each `<mode>:<marker>` directive of
+    /// [`FAULT_ENV`] whose marker is on a line of `path`, with the first
+    /// such line. Does nothing (reads no file) unless the variable is set.
+    fn for_each_requested(path: &Path, mut fault: impl FnMut(&str, &str)) {
         let Ok(spec) = std::env::var(FAULT_ENV) else {
             return;
         };
@@ -977,22 +1052,8 @@ pub(crate) mod fault_injection {
             if marker.is_empty() {
                 continue;
             }
-            let Some(line) = content.lines().find(|line| line.contains(marker)) else {
-                continue;
-            };
-            match mode {
-                "panic" => panic!("injected session-file audit fault on record {line}"),
-                "abort" => std::process::abort(),
-                "segfault" => write_through_an_invalid_pointer(),
-                "stack-overflow" => {
-                    std::hint::black_box(overflow_the_stack(0));
-                }
-                "unguarded-segfault" => {
-                    #[cfg(windows)]
-                    super::super::crash_dumps::drop_in_process_guards();
-                    write_through_an_invalid_pointer();
-                }
-                _ => {}
+            if let Some(line) = content.lines().find(|line| line.contains(marker)) {
+                fault(mode, line);
             }
         }
     }

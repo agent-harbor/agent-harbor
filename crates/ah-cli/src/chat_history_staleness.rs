@@ -281,7 +281,7 @@ pub(crate) fn assess(
 }
 
 /// Quote `value` for a POSIX shell command line when it needs it.
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     if !value.is_empty()
         && value.chars().all(|c| c.is_ascii_alphanumeric() || "@._-/:+=".contains(c))
     {
@@ -303,7 +303,7 @@ fn shell_quote(value: &str) -> String {
 }
 
 /// The import that refreshes `profile` from `source`.
-fn import_command(profile: &str, source: &SourceBrowserProfile) -> String {
+pub(crate) fn import_command(profile: &str, source: &SourceBrowserProfile) -> String {
     format!(
         "ah browser-profiles import-cookies --profile {} --from {}",
         shell_quote(profile),

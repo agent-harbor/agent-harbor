@@ -41,6 +41,13 @@ pub mod view;
 pub mod view_model;
 pub mod viewer;
 
+// The unit tests' own `AH_HOME`, as every ah-tui test binary has: the
+// Settings dialog's User scope must never resolve to the real user
+// configuration in a test.
+#[cfg(test)]
+#[path = "../tests/support/user_config_home.rs"]
+mod user_config_home;
+
 // Re-export input types for testing and advanced usage
 pub use view_model::input::{InputResult, InputState};
 

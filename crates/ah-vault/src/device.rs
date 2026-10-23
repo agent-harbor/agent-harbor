@@ -553,6 +553,48 @@ impl EnrollmentUpload {
     }
 }
 
+/// What an approving device hands a joining device so it can become a device
+/// of the vault (Self-Hosted-Fleet G2, `specs/Self-Hosted-Fleet.md` § 3.6): the
+/// [`EnrollmentUpload`] (the UMK wrapped to the joiner's device key, the
+/// inviter's signature over the joiner's keys, the identity public keys), the
+/// identity private keys wrapped under the UMK, and the device roster.
+///
+/// It is **ciphertext and public keys only**: the UMK is opened by the joiner's
+/// device private key, the identity keys by the UMK, and nothing in it is
+/// useful to the relay that carries it. The `ah-vault-enrollment-grant/v1`
+/// document on the relay is this struct as JSON.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnrollmentGrant {
+    /// Always [`ENROLLMENT_GRANT_FORMAT`].
+    pub format: String,
+    /// The joiner's roster entry and the vault identity public keys.
+    pub upload: EnrollmentUpload,
+    /// The identity X25519 private key wrapped under the UMK.
+    #[serde(with = "crate::hex::vec")]
+    pub wrapped_x25519_secret: Vec<u8>,
+    /// The identity Ed25519 signing seed wrapped under the UMK.
+    #[serde(with = "crate::hex::vec")]
+    pub wrapped_ed25519_seed: Vec<u8>,
+    /// The roster after the approval (it includes the joiner).
+    pub roster: DeviceRoster,
+}
+
+/// The `format` tag of an [`EnrollmentGrant`].
+pub const ENROLLMENT_GRANT_FORMAT: &str = "ah-vault-enrollment-grant/v1";
+
+impl EnrollmentGrant {
+    /// The fingerprint of the vault identity (not of a device): what a joining
+    /// device shows so the operator can compare it with `ah credentials device
+    /// list` on a device they trust, which defeats a relay that answers a
+    /// request with a vault of its own making.
+    pub fn vault_fingerprint(&self) -> Fingerprint {
+        Fingerprint::from_public_keys(
+            &self.upload.identity_x25519_public,
+            &self.upload.identity_ed25519_public,
+        )
+    }
+}
+
 // =============================================================================
 // Inviter signature over a new device key
 // =============================================================================

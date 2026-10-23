@@ -33,6 +33,8 @@ tokio = { workspace = true, features = ["full"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# Loopback redirect-URI validation (RFC 8252) in the vendor OAuth fixtures.
+url = { workspace = true }
 
 # Real WebAuthn relying-party verification (M3): the mock verifies genuine ES256
 # assertions produced by a CDP virtual authenticator / the soft-token signer, and

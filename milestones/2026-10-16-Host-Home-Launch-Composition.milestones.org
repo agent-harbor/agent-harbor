@@ -1031,37 +1031,104 @@
 
 ** HL9: Composition acceptance across the six agents
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: HL5 HL6 HL7 HL8
    :complexity: medium
    :END:
 
+   Operator priority (2026-10-23): fleet launches switch to
+   =ai --ah-lite <agent> -p hi= once that works on every host for the six
+   agents, so the non-interactive subset of this milestone was done first.
+   The rest is deferred, not dropped; the milestone stays open.
+
 *** Deliverables
-    - [ ] One parameterised e2e test drives the full flag set for each of the
+    - [-] One parameterised e2e test drives the full flag set for each of the
       six agents with stand-in agent binaries. It asserts that recording is on,
       the viewer status row is present when a terminal exists, capture is
       either on or truthfully degraded, the passthrough arguments arrive, and
       the credential is projected.
-    - [ ] specs/CLI/direct-launchers.md documents =--working-copy=,
+      - [X] Non-interactive subset: =host_home_launch_composition_matrix=
+        drives the wrapper's flag set with each agent's one-shot arguments as
+        the dotfiles =ai --ah-lite= wrapper passes them (claude and agy
+        =--dangerously-skip-permissions -p hi=, codex
+        =--dangerously-bypass-approvals-and-sandbox --search exec hi=, grok
+        =-p hi=, opencode =run hi=, amp =-x hi=) with stdin not a terminal,
+        without =--account= and, for an agent with a carrier, with it.
+      - [ ] DEFERRED: the viewer status row on a terminal (a TTY run of the
+        same matrix). It needs the interactive path, which HL7 also changes.
+    - [ ] DEFERRED: specs/CLI/direct-launchers.md documents =--working-copy=,
       =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer= for
       direct launchers.
+    - [X] Fixed the one defect the matrix exposed for a non-interactive
+      launch: an interactive OpenCode launch appended the TUI's positional
+      project directory after the arguments after =--=, so =ah opencode -- run
+      hi= ran =opencode run hi <workspace>= and the workspace path became part
+      of the message. The directory is now left out when the passthrough
+      arguments hold a positional (a subcommand or the operator's own path);
+      the child's working directory and =$PWD= are the working copy either
+      way.
 
 *** Verification
     - test_name: host_home_launch_composition_matrix
-      description: All six agents with the wrapper's flag set against stand-in binaries and local provider fixtures, in the new file crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs.
+      description: For claude, codex, grok, agy, opencode and amp, `ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host [--account <agent>-one] -- <one-shot args>` with stdin not a terminal, stand-in agents (`fake_agent_cli` through each binary override; Claude's sends one inference request through default capture to the local backend fixture), two stored accounts where the registry can hold the agent's accounts and the agent's own login in a temporary HOME. Asserts that the launch finishes without a prompt and succeeds, the agent runs with the caller's HOME in the working copy, its argv ends with the wrapper's arguments verbatim, the AHR has monitoring enabled, request capture is claimed only for an agent the capture wrapper ran (`AH_REQUEST_CAPTURE_ACTIVE=1`) and never reported off beside captured requests (Claude's request is captured), and the credential is the stored account through the agent's carrier (the named account with `--account`) or else the host login with no stored credential; the projection directory is gone afterwards.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-23 (non-interactive subset); fails with OpenCode's project directory appended unconditionally (opencode's argv ends with the workspace path)
+    - test_name: one_shot_passthrough_subcommand_ends_the_interactive_argv
+      description: An interactive OpenCode launch with `run hi` after `--` ends its argv with `run hi`; without passthrough positionals the TUI keeps its project directory.
+      file: crates/ah-agents/src/opencode.rs
+      status: passing 2026-10-23; fails with the project directory appended unconditionally
+    - test_name: viewer status row on a terminal
+      description: DEFERRED (TTY/viewer checks).
       status: pending
 
 *** Implementation Details
-    Run: =just test-rust-package ah-command-trace-e2e-tests host_home_launch_composition_matrix=.
-    The test goes in the file HL5 creates,
+    Run: =just test-rust-package ah-command-trace-e2e-tests host_home_launch_composition_matrix=
+    (after one full run, rebuild =ah= and use =just test-rust-package-focused
+    ah-command-trace-e2e-tests host_home_launch_composition_matrix=).
+    The test goes in the file HL5 created,
     =crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs=.
 
+    - The stand-in now also logs its argv (=FakeAgentCli::argv_log=, the last
+      invocation's) and =AH_REQUEST_CAPTURE_ACTIVE=, =OPENCODE_AUTH_CONTENT=
+      and =AMP_API_KEY=.
+    - Capture truthfulness: a stand-in that sends nothing (all but Claude's)
+      can still run under the wrapper, and HL3 then truthfully keeps the claim
+      (the recorder connected to the capture socket). The assertion is
+      therefore "claimed only when wrapped, never off beside captured
+      requests", not "claimed exactly when requests were captured" (the first
+      run, which asserted that, failed on codex with claim=true, requests=0).
+    - Checked against the installed CLIs: codex 0.162.1 parses
+      =--no-alt-screen --model … --dangerously-bypass-approvals-and-sandbox
+      --search exec …= and its =exec= inherits the root =--model= and bypass
+      (=SharedCliOptions::inherit_exec_root_options= in
+      third-party/codex); opencode 1.19.0 applies a top-level =--model= given
+      before =run= (an unknown provider then fails with
+      =ProviderModelNotFoundError=).
+    - Before HL6 the registry could not hold OpenCode or Amp accounts
+      (=AgentSoftware::supports_credentials=), so the matrix stores accounts
+      only where it can, and those two agents keep their host login; HL6
+      updates their expected carriers.
+    - Package suites (2026-10-23, =just test-rust-package <crate>= in the dev
+      shell, on 0ba789c602 plus HL9): ah-command-trace-e2e-tests 78/78,
+      ah-agents 1746/1748 (the two known =sandbox_integration= tests),
+      launcher-commands-e2e 34/39 (the five known =launcher_empty_start=
+      tests). Clippy (=-D warnings=, all targets) on ah-agents and
+      ah-command-trace-e2e-tests needed one fix outside this milestone:
+      upstream's =session_watchers/cursor.rs= (=7d4040ec50=) tripped
+      =clippy::unnecessary_lazy_evaluations= (=then_some= now). rustfmt is
+      clean.
+
 *** Key Source Files
-    - crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs - Provider fixtures and AHR helpers to reuse.
-    - specs/CLI/direct-launchers.md - Flag documentation.
+    - crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs - The matrix.
+    - crates/ah-command-trace-e2e-tests/tests/support/capture_ahr.rs - Provider fixtures and AHR helpers.
+    - crates/ah-agents/src/opencode.rs - Positional project directory.
+    - specs/CLI/direct-launchers.md - Flag documentation (deferred).
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - [ ] DEFERRED: the viewer status-row assertion with a terminal (needs the
+      interactive path; see HL7).
+    - [ ] DEFERRED: direct-launcher documentation of =--working-copy=,
+      =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer=.
 
 ** HL10: Credential materialization for synced vault objects and .enc accounts (placeholder)
    :PROPERTIES:
@@ -1113,6 +1180,15 @@
     - crates/ah-cli/src/credentials/vault_bridge.rs - Registry ⇄ vault bridge.
     - crates/ah-cli/src/daemon/vault_sync_startup.rs - Background sync.
     - crates/ah-credentials/src/storage.rs - Encrypted account read.
+
+    NOTE (2026-10-23, Self-Hosted-Fleet M7): the registry-read seam, the daemon
+    background materialization and deletion tombstones landed there
+    (=vault_bridge::read_account_credentials_for_launch=, =sync::run_background_pass=):
+    an =.enc= account now launches through the unlocked vault (=AH_VAULT_PASSPHRASE=,
+    passphrase file or OS keystore; a locked vault fails naming the remedy) and
+    daemon-synced accounts are written into the registry. What remains here is
+    the host-HOME half: re-check that a pulled account launches in host mode
+    once HL5 lands, and the =e2e_pulled_account_launches_with_host_home= test.
 
 *** Outstanding Tasks
     - [ ] Decide whether this blocks the wrapper's launches once HL5 lands.

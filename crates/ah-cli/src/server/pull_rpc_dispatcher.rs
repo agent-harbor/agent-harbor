@@ -23,8 +23,8 @@ use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, BranchDiffPayload,
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchesPayload,
     CredentialBundle, FencedPullRpcRequest, PullRpcError, PullRpcRequest, PullRpcResponse,
-    RpcFencing, SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload, SessionLogsPayload,
-    read_frame_bytes, read_message, write_message,
+    RpcFencing, SealedCredentialProjection, SessionDiffPathPayload, SessionDiffPayload,
+    SessionFilePayload, SessionLogsPayload, read_frame_bytes, read_message, write_message,
 };
 use ah_local_db::{
     AnyPool, CommandJournalStore, DeliveryDecision, EpochCheck, ExecutorEpochStore, JournalState,
@@ -275,6 +275,22 @@ pub trait CredentialRedeemer: Send + Sync {
         command_id: &str,
         reference: &str,
     ) -> Result<CredentialBundle, PullRpcError>;
+
+    /// Open a [`SealedCredentialProjection`] the launching device sealed for
+    /// this executor's vault device, returning the environment the agent is
+    /// given (Self-Hosted-Fleet M7, "Launcher projection"). The default opens
+    /// it with this host's own vault ([`VaultProjectionOpener::from_environment`]);
+    /// an implementation may open it elsewhere. Every failure is a
+    /// [`ah_executor_control_proto::CREDENTIALS_REFUSED_CODE`] error whose message
+    /// names the remedy and carries no credential.
+    async fn open_projection(
+        &self,
+        _command_id: &str,
+        agent: &str,
+        projection: &SealedCredentialProjection,
+    ) -> Result<Vec<AgentCredentialEnv>, PullRpcError> {
+        open_projection_with_environment_vault(agent, projection).await
+    }
 }
 
 /// The production [`CredentialRedeemer`]: the executor's own
@@ -388,42 +404,84 @@ impl CredentialRedeemer for ConnectionCredentialRedeemer {
     }
 }
 
+/// Open a sealed credential projection with THIS host's vault, off the async
+/// workers (the vault unlock is a memory-hard key derivation). The environment
+/// it yields is what the agent is given; a failure names the remedy.
+pub async fn open_projection_with_environment_vault(
+    agent: &str,
+    projection: &SealedCredentialProjection,
+) -> Result<Vec<AgentCredentialEnv>, PullRpcError> {
+    let agent = agent.to_string();
+    let projection = projection.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        crate::credentials::projection::VaultProjectionOpener::from_environment()
+            .open_blocking(&agent, &projection)
+    })
+    .await
+    .map_err(|_| PullRpcError::credentials_refused("opening the credential projection failed"))?;
+    opened
+        .map(|env| {
+            env.into_iter()
+                .map(|(name, value)| AgentCredentialEnv { name, value })
+                .collect()
+        })
+        .map_err(|error| PullRpcError::credentials_refused(error.to_string()))
+}
+
 /// Replace an `ExecuteAgent`'s credential reference by the credentials it
-/// redeems for, before the agent runs. A request without a reference is
-/// returned unchanged. The reference is never logged.
+/// redeems for, and open its sealed credential projection, before the agent
+/// runs. A request with neither is returned unchanged. Neither the reference
+/// nor any credential is logged.
 async fn redeem_execute_agent_credentials(
     mut request: PullRpcRequest,
     command_id: &str,
     redeemer: Option<&dyn CredentialRedeemer>,
 ) -> Result<PullRpcRequest, PullRpcError> {
     let PullRpcRequest::ExecuteAgent {
+        agent,
         credential_env,
         credential_files,
         credential_reference,
+        credential_projection,
         ..
     } = &mut request
     else {
         return Ok(request);
     };
-    let Some(reference) = credential_reference.take() else {
-        return Ok(request);
-    };
-    let redeemer = redeemer.ok_or_else(|| {
-        PullRpcError::credentials_refused(format!(
-            "command {command_id} references its credentials, and this executor has no \
-             connection to redeem them over"
-        ))
-    })?;
-    let bundle = redeemer.redeem(command_id, &reference).await?;
-    debug!(
-        component = "pull-rpc-dispatcher",
-        command_id = %command_id,
-        credential_env = bundle.credential_env.len(),
-        credential_files = bundle.credential_files.len(),
-        "redeemed the command's credential reference"
-    );
-    credential_env.extend(bundle.credential_env);
-    credential_files.extend(bundle.credential_files);
+    if let Some(reference) = credential_reference.take() {
+        let redeemer = redeemer.ok_or_else(|| {
+            PullRpcError::credentials_refused(format!(
+                "command {command_id} references its credentials, and this executor has no \
+                 connection to redeem them over"
+            ))
+        })?;
+        let bundle = redeemer.redeem(command_id, &reference).await?;
+        debug!(
+            component = "pull-rpc-dispatcher",
+            command_id = %command_id,
+            credential_env = bundle.credential_env.len(),
+            credential_files = bundle.credential_files.len(),
+            "redeemed the command's credential reference"
+        );
+        credential_env.extend(bundle.credential_env);
+        credential_files.extend(bundle.credential_files);
+    }
+    if let Some(projection) = credential_projection.take() {
+        let opened = match redeemer {
+            Some(redeemer) => redeemer.open_projection(command_id, agent, &projection).await?,
+            None => open_projection_with_environment_vault(agent, &projection).await?,
+        };
+        debug!(
+            component = "pull-rpc-dispatcher",
+            command_id = %command_id,
+            credential_env = opened.len(),
+            "opened the command's sealed credential projection"
+        );
+        // The projection's variables decide the credential the agent presents:
+        // they replace any same-named variable the request carried.
+        credential_env.retain(|existing| !opened.iter().any(|entry| entry.name == existing.name));
+        credential_env.extend(opened);
+    }
     Ok(request)
 }
 
@@ -934,6 +992,16 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             "execute_agent: the command references its credentials, which are redeemed only \
              for a fenced durable command",
         )),
+        // A sealed projection still here was never opened: like a reference, it
+        // is opened only for a fenced durable command, and the run never starts
+        // without the credential it carries.
+        PullRpcRequest::ExecuteAgent {
+            credential_projection: Some(_),
+            ..
+        } => PullRpcResponse::Error(PullRpcError::credentials_refused(
+            "execute_agent: the command carries a sealed credential projection, which is \
+             opened only for a fenced durable command",
+        )),
         PullRpcRequest::ExecuteAgent {
             session_id,
             agent,
@@ -946,6 +1014,7 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             credential_files,
             credential_env,
             credential_reference: None,
+            credential_projection: None,
             output_files,
         } => {
             let req = ExecuteAgentRequest {
@@ -1506,6 +1575,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: reference.map(str::to_string),
+            credential_projection: None,
             output_files: Vec::new(),
         }
     }
@@ -1854,6 +1924,7 @@ mod tests {
                 credential_files: Vec::new(),
                 credential_env: Vec::new(),
                 credential_reference: None,
+                credential_projection: None,
                 output_files: Vec::new(),
             },
         )
@@ -1890,6 +1961,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let peer_closed = async move {
@@ -1931,6 +2003,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let activity_for_task = activity.clone();

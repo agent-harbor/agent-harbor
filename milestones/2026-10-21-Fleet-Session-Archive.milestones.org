@@ -2254,6 +2254,83 @@ The browser cookie readers open browser profiles the same way; that is
 outside FSA2m and is recorded as
 =issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=.
 
+**** Residuals of the final m4 audit (2026-10-23)
+
+The audit built from =5ebbe39c1= (=fsa2m-after-m4.json=) had zero failures
+and three residual classes. Structure was surveyed in place (key paths and
+value kinds; booleans for cross-record checks), with the Claude Code 2.1.300
+bundle for semantics.
+
+*Claude Code records without a reason* (2,130 =unknown=, three sessions,
+2.1.198–2.1.280). Decided as ignored, the records still handed on as
+=Unknown= with their raw line:
+- =frame-link=, =artifact-autoreact-ledger=, =artifact-comment-monitor=:
+  the artifact panel's bookkeeping, session state beside the thread in the
+  bundle's record table: =session-metadata=. Also added to
+  =CLAUDE_RECORD_TYPES=.
+- =attachment/plan_mode=, =plan_mode_exit=: plan-mode reminders,
+  =runtime-state=.
+- =attachment/plan_file_reference=: the plan re-injected for the model after
+  a compaction; all nine references' plans are also in an =ExitPlanMode=
+  call of the same transcript, which converts: =injected-context=.
+- =attachment/diagnostics=: IDE or language-server diagnostics rendered for
+  the model: =injected-context=.
+
+*Claude Code tool results without their call* (6 =orphan-tool-result=,
+=call=absent=, 2.1.220 and 2.1.170, one per sub-agent transcript, mid-file).
+Each result's =parentUuid= equals its =sourceToolAssistantUUID=, and that
+record is in no file: not the sub-agent's, its siblings' or the parent
+session's. The bundle removes an abandoned streaming attempt's messages from
+the file (=tombstone=, =removeMessageByUuid=), and the tool's result is
+written after that, so the call is unrecoverable. Fix: a Claude Code result
+whose call is in no record of the read, and whose =sourceToolAssistantUUID=
+names a record the file does not hold, is kept with =call_location=
+=outside-this-file= and =call_record= in its =args=
+(=ObservedEventKind::with_call_outside_this_file=, =ah-core=); the audit
+counts it as =result-call-outside-file= (=call=outside-file=,
+=results_with_call_outside_file=), apart from the orphans. Class 8's
+sub-agent fixture (a fork's opening result) is now such a result too: FSA2
+never paired a result with a call in another file, and still does not. The
+file is read again for its records' IDs once, and only when a result has no
+call; that read must prove the record absent, so an I/O error, a line that
+is not JSON or a last line without its newline leaves the result an orphan
+(=ClaudeCodeSessionWatcher::transcript_record_uuids=). A result naming no
+call record, or one the file holds, stays an orphan too.
+
+*Qwen Code 0.10.5 =system/ui_telemetry=* (1 =no-event=,
+=position=after-last-read=). The file is newline-terminated and read to its
+end; the marker only says the session's last record yields no event, so
+there is no read gap. =QwenSessionWatcher::no_event_reason=: =ui_telemetry=
+is the new =telemetry= reason, =attribution_snapshot= =file-history=.
+
+Fixtures (synthetic):
+=crates/ah-agents/tests/fixtures/claude-code/fsa2m-artifact-plan-and-diagnostics-records.jsonl=,
+=crates/ah-cli/tests/fixtures/claude-code/subagent-result-of-a-retracted-call.jsonl=.
+Tests, each failing before its fix:
+=claude_code::tests::fsa2m_artifact_plan_and_diagnostics_records_name_their_reason=
+(all eight records =<none>=), =qwen::tests::fsa2m_system_records_without_an_event_name_their_reason=
+(=None= for =Telemetry=, with the reasons disabled),
+=session_file_cmd::tests::fsa2m_a_result_whose_call_record_is_outside_the_file_says_so=
+(=orphan_tool_results=[3]=),
+=session_file_cmd::tests::fsa2m_a_result_whose_call_record_is_not_provably_absent_stays_an_orphan=
+(the four negative variants above; mutants that claim any named record,
+fall back to =parentUuid= or accept an incompletely read file each fail it),
+=session_file_audit::fsa2m_residual_claude_and_qwen_records_are_accounted_for=
+(claude-code =unknown_records= 7). =ah_core=
+=a_result_whose_call_is_outside_its_file_says_where_it_is= pins the new
+API's shape (it could not compile before it); mutants that drop the
+location value check, the =call_record= or the "only a result without its
+call" guard each fail it. The class 8
+test =class8_a_result_whose_call_is_in_another_file_is_kept= now asserts the
+provenance instead of the orphan.
+
+Re-audit (=--agents claude-code,qwen=, =fsa2m-residuals-after-m4.json=): 0
+failures; claude-code 2,615 sessions, 973,522 records, 794,624 converted
+(793,869 before; the store grew by 2 sessions and 3,231 records), 178,892
+ignored, 0 =unknown=, 0 =no-event=, 0 orphans, 6
+=result-call-outside-file=, 0 unaccounted sessions; qwen 1 converted, 1
+ignored (=telemetry=), 0 =no-event=.
+
 ** FSA2w: Converter fixes from the Windows stores
 :PROPERTIES:
 :status: in_progress

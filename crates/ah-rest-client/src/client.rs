@@ -2050,6 +2050,15 @@ impl RestClient {
         Ok(response.items)
     }
 
+    /// `GET /api/v1/executors/{id}/features` — the features the executor
+    /// advertised, as the server returns them (`{"features": [...]}`).
+    pub async fn executor_features(
+        &self,
+        executor_id: &str,
+    ) -> RestClientResult<serde_json::Value> {
+        self.get(&format!("/api/v1/executors/{executor_id}/features")).await
+    }
+
     /// `GET /api/v1/executors` — the full discovery envelope.
     ///
     /// Distinct from [`Self::list_executors`], which throws away everything but

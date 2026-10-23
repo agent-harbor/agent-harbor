@@ -197,9 +197,10 @@ pub use remote_branches_enumerator::RemoteBranchesEnumerator;
 /// This module provides data structures for capturing and recording tool execution
 /// events when Agent Harbor acts as the ACP client (executing tools on behalf of agents).
 pub use observed_events::{
-    AgentType, FileModificationType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
-    SESSION_INFO_PR_NUMBER, SESSION_INFO_PR_REPOSITORY, SESSION_INFO_PR_URL, SessionMetadata,
-    TOOL_EXECUTION_ID_ARG, ToolResult, UNNAMED_TOOL,
+    AgentType, CALL_OUTSIDE_THIS_FILE, FileModificationType, ObservedEvent, ObservedEventKind,
+    ObservedEventTimeline, SESSION_INFO_PR_NUMBER, SESSION_INFO_PR_REPOSITORY, SESSION_INFO_PR_URL,
+    SessionMetadata, TOOL_CALL_LOCATION_ARG, TOOL_CALL_RECORD_ARG, TOOL_EXECUTION_ID_ARG,
+    ToolResult, UNNAMED_TOOL,
 };
 
 /// Expected events infrastructure for capturing tool_use blocks from LLM responses.

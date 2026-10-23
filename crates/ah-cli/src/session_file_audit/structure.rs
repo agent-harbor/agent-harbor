@@ -34,7 +34,8 @@ use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
     CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher, CopilotSessionWatcher,
     CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher,
-    GrokSessionWatcher, IgnoredRecordReason, ZedSessionWatcher, jsonl_record_text,
+    GrokSessionWatcher, IgnoredRecordReason, QwenSessionWatcher, ZedSessionWatcher,
+    jsonl_record_text,
 };
 use serde_json::Value;
 
@@ -408,8 +409,8 @@ pub(crate) struct LineRecord {
 /// Why `agent`'s converter deliberately does not convert `record`, as a
 /// fixed kebab-case name, or `None` when it converts the record or does not
 /// know it. The record either projects to no event (Codex:
-/// [`CodexNoEventReason`]; AntiGravity: [`AntiGravityNoEventReason`]; Grok
-/// and Copilot) or is handed on only as `Unknown` events that keep its raw
+/// [`CodexNoEventReason`]; AntiGravity: [`AntiGravityNoEventReason`]; Grok,
+/// Copilot and Qwen Code) or is handed on only as `Unknown` events that keep its raw
 /// line (Claude Code, Cursor, and Codex's turn, rollback and error markers:
 /// [`IgnoredRecordReason`]). With the reason, the audit counts the record as
 /// `ignored` rather than `unknown` or `no-event`, so that those two keep
@@ -444,6 +445,9 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
         }
         SessionFileAgent::Zed => {
             ZedSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::Qwen => {
+            QwenSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
         }
         _ => None,
     }

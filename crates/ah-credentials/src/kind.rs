@@ -248,7 +248,9 @@ impl CredentialKind {
             || obj
                 .get("token_kind")
                 .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("setup-token"))
+                .map(|s| {
+                    s.eq_ignore_ascii_case("setup-token") || s.eq_ignore_ascii_case("issued-token")
+                })
                 .unwrap_or(false);
         if looks_setup_token {
             return CredentialKind::LongLivedIssuedToken;
@@ -617,6 +619,26 @@ mod tests {
                 AgentSoftware::Claude,
                 json!({"CLAUDE_CODE_OAUTH_TOKEN": "fixture", "token_kind": "setup-token"}),
                 CredentialKind::LongLivedIssuedToken,
+            ),
+            (
+                "issued-token-marker",
+                AgentSoftware::Copilot,
+                json!({"COPILOT_GITHUB_TOKEN": "fixture", "token_kind": "issued-token"}),
+                CredentialKind::LongLivedIssuedToken,
+            ),
+            // The marker does not turn an unmarked or differently marked payload
+            // into a shared credential.
+            (
+                "serving-marker-is-not-issued",
+                AgentSoftware::Codex,
+                json!({"tokens": {"access_token": "a", "refresh_token": "r"}, "token_kind": "serving"}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "issued-token-prefix-is-not-the-marker",
+                AgentSoftware::Codex,
+                json!({"tokens": {"access_token": "a", "refresh_token": "r"}, "token_kind": "issued-token-x"}),
+                CredentialKind::RotatingToken,
             ),
             (
                 "empty-nested-refresh",

@@ -2064,7 +2064,17 @@ async fn advertised_features(
         features = ?merged.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
         "advertising executor features at Hello"
     );
-    merged.features
+    let mut features = merged.features;
+    // An executor that is a device of the user's vault says which one, so a
+    // launching device can seal a credential for it (Self-Hosted-Fleet M7,
+    // "Launcher projection"). Only the device id is advertised.
+    if let Some(vault_device) =
+        crate::credentials::projection::vault_device_feature(&Default::default())
+    {
+        features.retain(|f| f.name != vault_device.name);
+        features.push(vault_device);
+    }
+    features
 }
 
 async fn send_hello_and_await_ack(

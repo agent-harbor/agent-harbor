@@ -6481,6 +6481,53 @@ impl AgentStartArgs {
         })
     }
 
+    /// Seal `--account`'s credential for the executor `--executor` names and put
+    /// the envelope on `request` (Self-Hosted-Fleet M7, "Launcher projection").
+    ///
+    /// The executor must be a device of this user's vault and say so
+    /// ([`crate::credentials::projection::VAULT_DEVICE_FEATURE`]); the account
+    /// must be a Claude setup-token account. Either failing stops the launch
+    /// before a task exists, naming the remedy, rather than starting an agent
+    /// that has no credential.
+    async fn attach_credential_projection(
+        &self,
+        request: &mut CreateTaskRequest,
+        account: &str,
+        rest: &ah_rest_client::RestClient,
+    ) -> anyhow::Result<()> {
+        let executor_id = self
+            .executor
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--account on a remote start needs --executor <ID>: the credential is sealed \
+                     for that machine, and a server-chosen executor cannot be sealed for in advance"
+                )
+            })?;
+        let features = rest
+            .executor_features(executor_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&e)))
+            .with_context(|| format!("reading the features of executor {executor_id}"))?;
+        let device_id =
+            crate::credentials::projection::vault_device_from_features(executor_id, &features)?;
+        let credentials_config = self.load_credentials_config()?;
+        let projection = crate::credentials::projection::project_account(
+            &credentials_config,
+            account,
+            &device_id,
+            None,
+        )
+        .await?;
+        request.labels.insert(
+            ah_executor_control_proto::CREDENTIAL_PROJECTION_LABEL.to_string(),
+            serde_json::to_string(&projection).context("encode the credential projection")?,
+        );
+        Ok(())
+    }
+
     /// Create the task/session on the Direct API server and return the server's
     /// response.
     ///
@@ -6489,7 +6536,7 @@ impl AgentStartArgs {
     /// never touches the local daemon: no PID file is read or written, and
     /// `ah_server::ensure_daemon_running` is unreachable from here.
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
-        let request = self.build_direct_remote_task_request()?;
+        let mut request = self.build_direct_remote_task_request()?;
         // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
         // is resolved and authenticated by the resolver every REST-backed
         // command shares: the session `ah login` stored for it (renewed when
@@ -6503,6 +6550,13 @@ impl AgentStartArgs {
         let target = crate::rest_cli::RestTargetArgs::default()
             .client_for_server_in(base_url, &ctx)
             .with_context(|| format!("building Direct API REST client for {base_url}"))?;
+        // Self-Hosted-Fleet M7: an `--account` on a placed session is delivered to
+        // the executor by launcher projection, sealed for that machine, so the
+        // server relays ciphertext only.
+        if let Some(account) = self.account.as_deref() {
+            self.attach_credential_projection(&mut request, account, target.rest_client())
+                .await?;
+        }
         target
             .rest_client()
             .create_task(&request)
@@ -12643,10 +12697,15 @@ impl AgentStartArgs {
         credentials_config: &ah_credentials::CredentialsConfig,
         account: &ah_credentials::Account,
     ) -> anyhow::Result<StoredAccountCredentialMaterial> {
+        // An account the registry records as encrypted at rest has no passphrase
+        // at launch; the unlocked vault holds the same credential (G9b).
         let registry_credentials =
-            ah_credentials::storage::read_account_credentials(credentials_config, account, None)
-                .await
-                .context("Failed to read credentials from registry")?;
+            crate::credentials::vault_bridge::read_account_credentials_for_launch(
+                credentials_config,
+                account,
+            )
+            .await
+            .context("Failed to read credentials from registry")?;
         let registry_credential_path = ah_credentials::storage::credential_file_path(
             credentials_config,
             &account.name,

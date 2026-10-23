@@ -184,6 +184,46 @@ impl WrappedVault {
         })
     }
 
+    /// Build the local wrapped vault of a device that **joins** an existing
+    /// vault (Self-Hosted-Fleet G2): the UMK and the UMK-wrapped identity keys
+    /// come from an approving device, and the joining device protects the UMK
+    /// under its OWN passphrase with a fresh Secret Key and salt. The Secret
+    /// Key never leaves the device, so a joined device unlocks with a
+    /// passphrase of its own, exactly as the first device does.
+    ///
+    /// The identity keys are re-checked against the published public keys, so
+    /// a grant whose wrapped keys do not belong to that identity is rejected
+    /// here ([`VaultError::Malformed`]) instead of yielding a vault that
+    /// cannot open its objects.
+    pub fn join(
+        passphrase: &str,
+        umk: &SymmetricKey,
+        wrapped_x25519_secret: Vec<u8>,
+        wrapped_ed25519_seed: Vec<u8>,
+        x25519_public: [u8; 32],
+        ed25519_public: [u8; 32],
+    ) -> Result<(Self, UnlockedVault)> {
+        let mut secret_key = vec![0u8; SECRET_KEY_LEN];
+        OsRng.fill_bytes(&mut secret_key);
+        let mut salt = vec![0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let kdf = Argon2Params::recommended(salt);
+        let ruk = derive_root_unlock_key(passphrase.as_bytes(), &secret_key, &kdf)?;
+        let wrapped_umk = wrap_dek(&ruk, umk)?;
+        let wrapped = WrappedVault {
+            version: WRAPPED_VAULT_VERSION,
+            kdf,
+            secret_key,
+            wrapped_umk,
+            wrapped_x25519_secret,
+            wrapped_ed25519_seed,
+            x25519_public,
+            ed25519_public,
+        };
+        let unlocked = wrapped.unlock_with_umk(umk.clone())?;
+        Ok((wrapped, unlocked))
+    }
+
     /// The X25519 identity public key, for wrapping keys to this user.
     pub fn x25519_public(&self) -> RecipientPublicKey {
         RecipientPublicKey::from_bytes(self.x25519_public)

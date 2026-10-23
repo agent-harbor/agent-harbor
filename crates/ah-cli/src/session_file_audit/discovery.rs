@@ -554,6 +554,10 @@ fn plan_file(
     lossy: bool,
     context: &PlanContext<'_>,
 ) {
+    // Test-only, inert unless `AH_SESSION_AUDIT_FAULT` asks for it: crash
+    // the parent here, the way a fault in the store-listing code below
+    // would (`fault_injection`).
+    super::session_audit::fault_injection::inject_while_planning_if_requested(&path);
     let Ok(metadata) = std::fs::metadata(&path) else {
         plan.skip(agent, "vanished");
         return;
