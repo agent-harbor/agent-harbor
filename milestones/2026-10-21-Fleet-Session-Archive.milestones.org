@@ -3617,7 +3617,7 @@ Spec amendments (Fleet-Session-Archive.md):
 
 ** FSA4: Server: register imported sessions and upload their recordings
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA0
 :complexity: large
 :END:
