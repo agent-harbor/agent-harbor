@@ -232,8 +232,10 @@
     # (`ah desktop --substrate guiassert` / `AH_DESKTOP_SUBSTRATE=guiassert`).
     #
     # Locked to GuiAssert `agents` at or after 85b2dc3 (contract
-    # guiassert-desktop/1.0 frozen, with the fixture's failure injection and
-    # the `type --stdin` / `--value-stdin` secret inputs the binding relies on).
+    # guiassert-desktop/1.0 frozen, with the fixture's failure injection, the
+    # vision verbs and the `type --stdin` / `--value-stdin` secret inputs the
+    # binding relies on); GA4's X11 scroll test needs the `linux-xtest` input
+    # backend, so the lock is at dfff95f or later.
     guiassert = {
       url = "github:metacraft-labs/GuiAssert/agents";
       inputs.nixpkgs.follows = "nixpkgs";

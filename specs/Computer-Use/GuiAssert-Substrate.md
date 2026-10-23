@@ -1,13 +1,14 @@
-<!-- cspell:words guiassert GUIASSERT NDJSON AXDocument wlrctl wtype -->
+<!-- cspell:words guiassert GUIASSERT NDJSON AXDocument wlrctl wtype SSIM xtest unprobed -->
 
 # Computer Use — the GuiAssert Desktop Substrate
 
 > **Status:** 🚧 In Progress — this consumer specification matches the frozen
 > contract `guiassert-desktop/1.0`; the Nix packaging (GA2) and the binding
 > crate with its contract tests and the opt-in `--substrate guiassert` routing
-> (GA3) are implemented and await independent verification. Session lifecycle,
-> recording start/stop, capture passes, scripts and human cadence are not routed
-> yet. The native desktop backends remain the default on every platform.
+> (GA3) are implemented and await independent verification; the vision verbs and
+> the X11 scroll unit (GA4) are implemented and await verification. Session
+> lifecycle, recording start/stop, capture passes, scripts and human cadence are
+> not routed yet. The native desktop backends remain the default on every platform.
 > Execution: [2026-10-20-GuiAssert-Desktop-Substrate.milestones.org](../../milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org).
 
 This is a companion to [Computer-Use.md](Computer-Use.md). It specifies how
@@ -58,7 +59,7 @@ document is corrected.
 | `ah-desktop-guiassert` binding crate (CLI and serve transports)            | 🚧     | GA3: implemented; awaits verification                                                                                                        |
 | Contract tests against `guiassert-fixture` (`just test-guiassert-binding`) | 🚧     | GA3: implemented; awaits verification                                                                                                        |
 | Opt-in routing of the `ah desktop` verbs and the MCP tools                 | 🚧     | GA3: the verbs listed under [Routed in GA3](#routed-in-ga3); session lifecycle, `record-start`/`record-stop`, `capture-pass`, `run-script` ☐ |
-| Vision verbs (`vision-compare`, `vision-segment`, `vision-windows`)        | ☐      | GA4 (GuiAssert GS4 has landed)                                                                                                               |
+| Vision verbs (`vision-compare`, `vision-segment`, `vision-windows`)        | 🚧     | GA4: typed on both transports, consumed by `crates/ah-screen-activity`; awaits verification                                                  |
 | Default flip, per platform                                                 | ☐      | macOS after GS12, Linux after GS13, Windows after GS14 (GS15)                                                                                |
 | Removal of the duplicated native Rust backends                             | ☐      | Only after parity on every platform (GS16)                                                                                                   |
 
@@ -167,7 +168,7 @@ are.
 | `key <combo>` / `desktop_key`                                             | `key <combo>`                                                                                           | Agent Harbor's key names and modifier aliases are translated to GuiAssert's key table                                                                                                       |
 | `click <x> <y>` / `desktop_click` (`--button`, `--modifiers`)             | `click --at x,y [--button b] [--count N] [--modifiers m,…]`                                             | `--button double` → `--button left --count 2`                                                                                                                                               |
 | `desktop_mouse_move` (☐ MCP tool)                                         | `move --to x,y`                                                                                         |                                                                                                                                                                                             |
-| `scroll` / `desktop_scroll` (`--x`, `--y`, `--direction`, `--amount`)     | `scroll --at x,y --dx N --dy N --unit pixel`                                                            | `up`/`left` negate the amount on the matching axis                                                                                                                                          |
+| `scroll` / `desktop_scroll` (`--x`, `--y`, `--direction`, `--amount`)     | `scroll --at x,y --dx N --dy N --unit pixel`                                                            | `up`/`left` negate the amount on the matching axis; on a notch-only input backend, `--unit line` (see [Scroll units](#scroll-units))                                                        |
 | `drag` / `desktop_drag` (`--from`, `--to`)                                | `drag --from x,y --to x,y`                                                                              |                                                                                                                                                                                             |
 | `screenshot` / `desktop_screenshot` (`--region`, `--app`, `-o`)           | `screenshot --out <path> [--region x,y,w,h \| --window <id>]`                                           | `x1,y1,x2,y2` → `x,y,w,h`; `--app` resolves to a window through `windows`                                                                                                                   |
 | `record --duration` / `desktop_record`                                    | `record --out <path> --duration-ms N`                                                                   |                                                                                                                                                                                             |
@@ -175,7 +176,7 @@ are.
 | `ocr` / `desktop_ocr` (`--region`, `--app`)                               | `ocr (--region x,y,w,h \| --window <id> \| --display <id>) --out <path> --lang eng`                     | Tesseract `eng` stays the version-1 language ([Computer-Use.md § OCR Engine](Computer-Use.md#ocr-engine))                                                                                   |
 | `capture-pass`                                                            | `windows` (probe), `key` / `type` / `click` / `element-action` (steps), `screenshot --window` (capture) | The plan, settling rule, frame validation and manifest stay in Agent Harbor                                                                                                                 |
 | tree-then-OCR fallback (`VisualFallback`)                                 | `element` / `tree`, then `ocr`                                                                          | GuiAssert supplies both stages; the fallback decision stays in Agent Harbor                                                                                                                 |
-| screen-activity change detection and pixel window detection               | `vision-compare`, `vision-segment`, `vision-windows`                                                    | ☐ after GuiAssert GS4 ([Screen-Activity-Archive.md](../Screen-Activity-Archive.md))                                                                                                         |
+| screen-activity change detection and pixel window detection               | `vision-compare --tiles 4x4`, `vision-segment`, `vision-windows [--ocr]`                                | Session-less; the threshold and keyframe rule stay in Agent Harbor (see [Vision verbs](#vision-verbs))                                                                                      |
 
 ### Sessions
 
@@ -246,6 +247,60 @@ endpoint, `Session.vnc`), `login-session` and browser profiles, screen-reader
 speech capture (`sr-*`), `run-script` (it calls the verbs above), and the
 `internal-session-host` / `webdriver-run` helpers, which GuiAssert's own session
 host replaces when the substrate is selected.
+
+### Vision verbs
+
+GA4 types the three vision verbs on both transports:
+`GuiAssert::vision_compare` (`vision-compare <a> <b> [--tiles GXxGY]`),
+`vision_segment` (`vision-segment (<video> | --frames <dir>) [--fps F]
+[--scale-width W] [--threshold T]`) and `vision_windows`
+(`vision-windows <image> [--ocr]`). They touch no session, so the binding never
+sends `--session` with them, even from a session-bound handle (GuiAssert refuses
+it). Their running time grows with their input, so when neither the caller nor
+`AH_GUIASSERT_TIMEOUT_MS` sets a deadline they run under the binding's own
+`--timeout-ms` of 120 000. Image paths beginning with `-` are passed as `./-…`
+so GuiAssert does not read them as flags. Images of different sizes are
+GuiAssert's `bad-args` (it never resizes), which the binding reports as an
+invalid request.
+
+The Screen Activity Archive's layer-1 building blocks
+([Screen-Activity-Archive.md § Layer 1](../Screen-Activity-Archive.md#layer-1-capture-building-blocks))
+consume them through the binding, in `crates/ah-screen-activity`:
+
+- **Change detection** (`ChangeDetector`): a frame is a new state when
+  `1 - SSIM` of the most-changed cell of a 4x4 `vision-compare --tiles` grid,
+  against the last keyframe, exceeds the threshold (the rule `vision-segment`
+  applies between frames). A first frame and a frame whose size differs from
+  the keyframe's are new states without a comparison. The default threshold is
+  0.1, provisional until the archive's capture cost is measured; a recording
+  is split under the same threshold with `vision-segment` (`segment_states`).
+- **Pixel window detection** (`detect_windows`): `vision-windows`, with its
+  image-pixel boxes mapped to desktop coordinates through the capture's
+  `ImageRef` (`desktop = origin + image / scale`).
+
+The threshold, the keyframe rule and the coordinate mapping are Agent Harbor
+policy; every pixel computation is GuiAssert's. Agent Harbor has no native
+SSIM or window detection, so these building blocks need the GuiAssert binary
+whichever `--substrate` `ah desktop` itself uses, and the switch-over removes
+nothing from them.
+
+### Scroll units
+
+Agent Harbor's scroll amounts (`ah desktop scroll --amount`, `desktop_scroll`)
+are pixels, and the binding sends them as `scroll --unit pixel`. GuiAssert's
+`linux-xtest` input backend (any X11 session, Xvfb included) refuses that with
+exit 4 / `unsupported-option`, because the X core protocol scrolls by wheel
+notches only. Before the first pixel scroll for a session the binding therefore
+reads the input backend GuiAssert selected for it (`capabilities`, unprobed,
+`selected.input`) and remembers it for that session, forgetting it after a
+failed scroll. On a notch-only backend (`linux-xtest`) it sends the scroll as
+`--unit line`, converting at 15 logical pixels per notch: the conventional
+Wayland axis value of one wheel click, which GuiAssert's Wayland backends send
+per notch. Each axis rounds to the nearest notch and keeps its sign, and a
+non-zero amount is at least one notch. If the backend cannot be read, the
+scroll is sent unchanged and GuiAssert's own answer reaches the caller. The
+sign convention needs no translation: Agent Harbor negates the amount for `up`
+and `left`, and GuiAssert scrolls down and right for positive values.
 
 ### Coordinates
 
@@ -428,7 +483,9 @@ GuiAssert is provided by Nix, as gosti's `vm-harness` is:
   whose `flake.lock` entry pins the revision; following Agent Harbor's
   `nixpkgs`, with which both packages build), with a comment naming this
   specification and the lowest revision the binding supports (`85b2dc3`, the
-  frozen contract 1.0 with the fixture's failure injection);
+  frozen contract 1.0 with the fixture's failure injection and the vision
+  verbs; the X11 scroll test needs GuiAssert's `linux-xtest` backend, so it is
+  pinned at `dfff95f` or later);
 - the dev shell (`nix/devshell.nix`) puts both `guiassert` and
   `guiassert-fixture` on `PATH`;
 - the `agent-harbor` package (`nix/packages.nix`) adds `guiassert` to its
@@ -452,15 +509,20 @@ of GuiAssert: the only stand-in is GuiAssert's own sanctioned backend, below the
 CLI, serve and wire contract that the binding is responsible for. No display,
 no permission and no network are needed.
 
-| Test                                                      | What it proves                                                                                                                                                                                                                                                                                                   |
-| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `e2e_ah_drives_guiassert_fixture_over_cli`                | Every verb Agent Harbor uses, through the binding, each a separate `guiassert-fixture` process: session start/list/stop, launch, windows, tree, find, element action, type, key, click, scroll, drag, screenshot, OCR round-trip, recording                                                                      |
-| `e2e_ah_drives_guiassert_fixture_over_serve`              | The same scenario over `guiassert-fixture serve --stdio`, plus `hello`, cancellation of a delayed verb (exit 8), an owner-lifetime session stopped on shutdown, and per-session ordering of input                                                                                                                |
-| `test_ah_maps_every_guiassert_exit_code`                  | Exit codes 1–8 (each reason of the table), injected through the fixture and produced by it naturally, map to the error in the table above over both transports; the injected `message` is fixed text unrelated to every mapped error, so a binding that read it would fail                                       |
-| `test_ah_rejects_unsupported_guiassert_contract_major`    | A binary answering `contract-unsupported` (CLI) or `accepted: false` (serve) is reported as a contract mismatch and no verb runs                                                                                                                                                                                 |
-| `test_ah_never_puts_typed_text_in_guiassert_argv`         | On the CLI transport the spawned argv never contains the typed text; the envelope reports only its length                                                                                                                                                                                                        |
-| `test_ah_maps_ocr_boxes_to_desktop_coordinates`           | An OCR word box from a fixture capture with a non-zero `origin` and `scale` ≠ 1 maps to the fixture element's desktop bounds                                                                                                                                                                                     |
-| `test_ah_desktop_substrate_defaults_to_native` (`ah-cli`) | With no selection no `guiassert` process is spawned and `--substrate native` wins over the variable; an unknown value is a usage error; `guiassert` with the binary missing is a capability error, not a native fallback; a verb not routed yet is refused; with `guiassert` selected the verb really reaches it |
+| Test                                                       | What it proves                                                                                                                                                                                                                                                                                                   |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `e2e_ah_drives_guiassert_fixture_over_cli`                 | Every verb Agent Harbor uses, through the binding, each a separate `guiassert-fixture` process: session start/list/stop, launch, windows, tree, find, element action, type, key, click, scroll, drag, screenshot, OCR round-trip, recording                                                                      |
+| `e2e_ah_drives_guiassert_fixture_over_serve`               | The same scenario over `guiassert-fixture serve --stdio`, plus `hello`, cancellation of a delayed verb (exit 8), an owner-lifetime session stopped on shutdown, and per-session ordering of input                                                                                                                |
+| `test_ah_maps_every_guiassert_exit_code`                   | Exit codes 1–8 (each reason of the table), injected through the fixture and produced by it naturally, map to the error in the table above over both transports; the injected `message` is fixed text unrelated to every mapped error, so a binding that read it would fail                                       |
+| `test_ah_rejects_unsupported_guiassert_contract_major`     | A binary answering `contract-unsupported` (CLI) or `accepted: false` (serve) is reported as a contract mismatch and no verb runs                                                                                                                                                                                 |
+| `test_ah_never_puts_typed_text_in_guiassert_argv`          | On the CLI transport the spawned argv never contains the typed text; the envelope reports only its length                                                                                                                                                                                                        |
+| `test_ah_maps_ocr_boxes_to_desktop_coordinates`            | An OCR word box from a fixture capture with a non-zero `origin` and `scale` ≠ 1 maps to the fixture element's desktop bounds                                                                                                                                                                                     |
+| `test_ah_vision_compare_via_guiassert_fixture`             | Over both transports and from a session-bound handle: identical fixture frames compare with SSIM 1.0 (every tile too), a frame after the Submit click compares lower with its label's tile lowest, differently sized frames are an invalid request and a missing image is not-found                              |
+| `test_ah_vision_segment_and_windows_via_guiassert_fixture` | Over both transports: a two-state PNG frame sequence is two segments at the threshold Agent Harbor passes (one at a threshold above the change), and a two-window fixture frame yields the two window rectangles, with their titles under `--ocr`                                                                |
+| `test_ah_scroll_keeps_pixels_where_the_backend_takes_them` | On a backend that takes pixel scrolls the amount is sent as `--unit pixel`, unchanged, and the session's input backend is read once                                                                                                                                                                              |
+| `test_ah_scrolls_x11_sessions_in_wheel_notches` (Linux)    | On a private Xvfb with the real `guiassert` (`linux-xtest`), a pixel scroll is sent as notches and succeeds over both transports, while the same scroll in pixels is GuiAssert's exit 4                                                                                                                          |
+| `test_ah_screen_activity_*` (`ah-screen-activity`)         | Change detection (first, unchanged, label added, resized, unreadable frame), recording segmentation under the same threshold, and pixel window detection mapped to desktop coordinates through a capture's origin                                                                                                |
+| `test_ah_desktop_substrate_defaults_to_native` (`ah-cli`)  | With no selection no `guiassert` process is spawned and `--substrate native` wins over the variable; an unknown value is a usage error; `guiassert` with the binary missing is a capability error, not a native fallback; a verb not routed yet is refused; with `guiassert` selected the verb really reaches it |
 
 `just test-guiassert-binding` runs these with `AH_REQUIRE_GUIASSERT_FIXTURE=1`,
 which turns a missing `guiassert-fixture` into a **failure** instead of a
@@ -472,8 +534,11 @@ front of the real binary: an argv recorder (the CLI argv is observable on every
 Unix; Linux also reads the live process's `/proc/<pid>/cmdline`), and two
 rewriters that turn the binding's `--contract 1` and `hello` `contract: [1]`
 into major 2 so the real fixture gives its genuine `contract-unsupported` and
-`accepted: false` answers. The recipe runs through `scripts/run-test-suite.sh`
-like every nextest run, without the ephemeral Postgres `test-gosti-binding`
+`accepted: false` answers. The one test that needs a display,
+`test_ah_scrolls_x11_sessions_in_wheel_notches`, has no stand-in at all: it
+starts its own private `Xvfb` and drives the real `guiassert` on it (on Linux
+the variable also makes a missing `guiassert` or `Xvfb` a failure). The recipe
+runs through `scripts/run-test-suite.sh` like every nextest run, without the ephemeral Postgres `test-gosti-binding`
 uses: nothing here opens a database, mounts AgentHarborFS or takes a snapshot.
 
 ## Switch-over and the parity gate
