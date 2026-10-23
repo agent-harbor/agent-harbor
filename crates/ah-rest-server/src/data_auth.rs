@@ -71,6 +71,12 @@ pub const UI_SESSION_COOKIE: &str = "ah_ui_session";
 pub const SESSION_TOKEN_ENV: &str = "AH_SESSION_TOKEN";
 /// Environment variable naming the daemon's session listener (`…/api/v1`).
 pub const SESSION_URL_ENV: &str = "AH_DAEMON_SESSION_URL";
+/// SDS7: environment variable naming a launched session's granted data
+/// sources (a JSON array), for the launcher to expose the granted directory
+/// sources and hide the rest (`ah_cli::agent::data_source_grant`). Only
+/// sources the configuration offers to agents are listed, the same set the
+/// capability token names.
+pub const DATA_SOURCE_GRANT_ENV: &str = "AH_DATA_SOURCE_GRANT";
 /// The one-time login exchange (`GET …?code=`), the only UI-auth HTTP route.
 pub const UI_LOGIN_PATH: &str = "/api/v1/auth/ui-login";
 
@@ -1137,6 +1143,10 @@ pub async fn ui_login(
 pub struct SessionCapabilities {
     issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
     session_url: Option<String>,
+    /// SDS7: which sources the configuration offers to agent sessions
+    /// (`agent-access = "granted"`). A grant naming any other source is
+    /// dropped from the token.
+    policy: std::sync::Arc<ah_config_types::data_sources::DataAccessPolicy>,
 }
 
 impl std::fmt::Debug for SessionCapabilities {
@@ -1148,6 +1158,8 @@ impl std::fmt::Debug for SessionCapabilities {
 }
 
 impl SessionCapabilities {
+    /// Capabilities with the default data-source policy, which offers no
+    /// source to agents; see [`Self::with_data_access_policy`].
     pub fn new(
         issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
         session_listener: Option<std::net::SocketAddr>,
@@ -1155,20 +1167,61 @@ impl SessionCapabilities {
         Self {
             issuer,
             session_url: session_listener.map(|addr| format!("http://{addr}/api/v1")),
+            policy: std::sync::Arc::default(),
         }
     }
 
-    /// The environment entries for `session_id`.
-    ///
-    /// The granted sources are empty until SDS7 adds the execution profile's
-    /// `data-sources` grant: an unset grant grants nothing
-    /// (`specs/Sensitive-Data-Sources.md` § "Session availability").
-    pub fn environment(&self, session_id: &str) -> Result<Vec<(String, String)>, ServerError> {
-        let granted: Vec<String> = Vec::new();
+    /// The data-source policy that decides which granted sources a token may
+    /// list (the daemon's `[data-sources]` configuration).
+    pub fn with_data_access_policy(
+        mut self,
+        policy: ah_config_types::data_sources::DataAccessPolicy,
+    ) -> Self {
+        self.policy = std::sync::Arc::new(policy);
+        self
+    }
+
+    /// The sources a token for a launch granted `granted` lists: the launch's
+    /// grant (its execution contract's `data-sources`; an unset grant grants
+    /// nothing) restricted to the sources the configuration offers to agents
+    /// (`specs/Sensitive-Data-Sources.md` § "Session availability",
+    /// conditions 1 and 2), deduplicated, in grant order.
+    pub fn token_sources(&self, granted: &[String]) -> Vec<String> {
+        let mut sources: Vec<String> = Vec::new();
+        for source in granted {
+            if !self.policy.offers_to_agents(source) {
+                tracing::info!(
+                    source = %source,
+                    "a launch grants a data source the configuration does not offer to agents; \
+                     the session's token does not list it"
+                );
+                continue;
+            }
+            if !sources.contains(source) {
+                sources.push(source.clone());
+            }
+        }
+        sources
+    }
+
+    /// The environment entries for `session_id`, whose launch grants
+    /// `granted` (see [`Self::token_sources`]).
+    pub fn environment(
+        &self,
+        session_id: &str,
+        granted: &[String],
+    ) -> Result<Vec<(String, String)>, ServerError> {
+        let sources = self.token_sources(granted);
         let mut env = vec![(
             SESSION_TOKEN_ENV.to_string(),
-            self.issuer.mint_session_capability_token(session_id, &granted)?,
+            self.issuer.mint_session_capability_token(session_id, &sources)?,
         )];
+        env.push((
+            DATA_SOURCE_GRANT_ENV.to_string(),
+            serde_json::to_string(&sources).map_err(|error| {
+                ServerError::Internal(format!("encode the data-source grant: {error}"))
+            })?,
+        ));
         if let Some(url) = &self.session_url {
             env.push((SESSION_URL_ENV.to_string(), url.clone()));
         }
@@ -1458,28 +1511,70 @@ mod tests {
         );
     }
 
+    /// SDS7: the token lists the launch's `data-sources` grant, restricted to
+    /// the sources the configuration offers to agents; an unset grant and the
+    /// default policy grant nothing.
     #[test]
-    fn the_launch_environment_grants_nothing_until_sds7() {
+    fn the_launch_environment_lists_only_granted_and_offered_sources() {
+        use ah_config_types::data_sources::{DataAccessPolicy, SourceAgentPolicy};
         let issuer = std::sync::Arc::new(crate::sdk_auth::SdkTokenIssuer::with_secret(
             b"k".repeat(32),
         ));
-        let capabilities =
+        let token_sources = |capabilities: &SessionCapabilities, granted: &[String]| {
+            let env = capabilities.environment("ses-7", granted).expect("env");
+            let token = env
+                .iter()
+                .find(|(key, _)| key == SESSION_TOKEN_ENV)
+                .map(|(_, value)| value.clone())
+                .expect("token");
+            let claims = issuer.validate_session_capability(&token).expect("valid");
+            assert_eq!(claims.sid, "ses-7");
+            claims.sources
+        };
+        let grant: Vec<String> = vec![
+            "llm-chat-history".into(),
+            "email".into(),
+            "llm-chat-history".into(),
+            "session-history".into(),
+        ];
+        let default_policy =
             SessionCapabilities::new(issuer.clone(), Some("127.0.0.1:4242".parse().unwrap()));
-        let env = capabilities.environment("ses-7").expect("env");
-        let token = env
-            .iter()
-            .find(|(key, _)| key == SESSION_TOKEN_ENV)
-            .map(|(_, value)| value.clone())
-            .expect("token");
-        let claims = issuer.validate_session_capability(&token).expect("valid");
-        assert_eq!(claims.sid, "ses-7");
-        assert!(claims.sources.is_empty());
+        assert!(
+            token_sources(&default_policy, &grant).is_empty(),
+            "the default policy offers nothing"
+        );
+        let offered = default_policy.with_data_access_policy(
+            DataAccessPolicy::default()
+                .with_agent_policy("llm-chat-history", SourceAgentPolicy::granted())
+                .with_agent_policy("session-history", SourceAgentPolicy::granted()),
+        );
+        assert_eq!(
+            token_sources(&offered, &grant),
+            vec![
+                "llm-chat-history".to_string(),
+                "session-history".to_string()
+            ],
+            "email is not offered; duplicates collapse"
+        );
+        assert!(
+            token_sources(&offered, &[]).is_empty(),
+            "unset grants nothing"
+        );
+        let env = offered.environment("ses-7", &grant).expect("env");
+        assert!(
+            env.contains(&(
+                DATA_SOURCE_GRANT_ENV.to_string(),
+                r#"["llm-chat-history","session-history"]"#.to_string()
+            )),
+            "the launcher learns the same offered grant: {env:?}"
+        );
+        let env = offered.environment("ses-7", &[]).expect("env");
         assert!(env.contains(&(
             SESSION_URL_ENV.to_string(),
             "http://127.0.0.1:4242/api/v1".to_string()
         )));
-        let without_listener = SessionCapabilities::new(issuer, None);
-        let env = without_listener.environment("ses-7").expect("env");
+        let without_listener = SessionCapabilities::new(issuer.clone(), None);
+        let env = without_listener.environment("ses-7", &[]).expect("env");
         assert!(env.iter().all(|(key, _)| key != SESSION_URL_ENV));
     }
 }

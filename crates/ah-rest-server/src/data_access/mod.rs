@@ -407,6 +407,10 @@ impl DataAccess {
             policy,
             limit,
             grant: elevated_by.cloned(),
+            agent_session: match principal {
+                DataPrincipal::AgentSession { session_id, .. } => Some(session_id.clone()),
+                DataPrincipal::HumanUi { .. } | DataPrincipal::RestCredential => None,
+            },
         };
 
         if read.human && policy.human_access != HumanAccess::Open && read.grant.is_none() {
@@ -421,6 +425,9 @@ impl DataAccess {
         }
         if let Some(refusal) = self.budgets.exhausted(&read.key, limit, kind.touches(), now) {
             return Err(read.refuse_over_budget(refusal).await);
+        }
+        if let DataPrincipal::AgentSession { session_id, .. } = principal {
+            read.check_agent_governance(session_id).await?;
         }
         Ok(read)
     }
@@ -481,6 +488,8 @@ pub struct ContentRead<'a> {
     policy: SourceAccessPolicy,
     limit: ReadBudget,
     grant: Option<StepUpGrant>,
+    /// SDS7: the agent session reading, whose governing set the read joins.
+    agent_session: Option<String>,
 }
 
 impl ContentRead<'_> {
@@ -557,6 +566,110 @@ impl ContentRead<'_> {
         })
     }
 
+    /// SDS7: the governance each source of this read imposes on an agent
+    /// session: the source's own `allowed-providers` / `allowed-accounts`
+    /// combined with every partition's (the daemon cannot yet tell which
+    /// partition an item belongs to, so a read of a source is a read of all
+    /// of them; `DataAccessPolicy::read_policy`).
+    fn source_governance(&self) -> Vec<(String, ah_config_types::data_sources::SourceAgentPolicy)> {
+        self.sources
+            .iter()
+            .map(|source| (source.clone(), self.access.policy.read_policy(source)))
+            .collect()
+    }
+
+    /// The session-row store of this read's organization.
+    fn session_store(&self) -> Result<ah_local_db::SessionStore, ServerError> {
+        let tenant = ah_local_db::TenantId::new(self.org_id.clone())
+            .map(ah_local_db::TenantContext::new)
+            .map_err(|error| ServerError::Internal(format!("the read's organization: {error}")))?;
+        Ok(ah_local_db::SessionStore::for_database(self.db, &tenant))
+    }
+
+    /// SDS7, before any content is loaded: an agent session may read a source
+    /// only when the configuration offers it to agents (`agent-access =
+    /// "granted"`; the token's grant was checked by the data-auth layer), and
+    /// only when the session's LLM account satisfies the source's governance
+    /// and what it already read (`specs/Sensitive-Data-Sources.md` § "Session
+    /// availability", conditions 2 and 3). Each refusal is audited first.
+    ///
+    /// This is a check, not a write: [`Self::commit`] records the source in
+    /// the governing set, under the session row's lock, before the response
+    /// is served.
+    async fn check_agent_governance(&self, session_id: &str) -> Result<(), ServerError> {
+        let governance = self.source_governance();
+        if let Some((source, _)) = governance.iter().find(|(_, policy)| {
+            policy.agent_access != ah_config_types::data_sources::AgentAccess::Granted
+        }) {
+            self.audit_refusal("agent-access-never", Charge::default()).await?;
+            return Err(ServerError::DataSourceNotGranted(format!(
+                "{source} is not offered to agent sessions (its agent-access is \"never\"); the \
+                 user's configuration must set agent-access = \"granted\""
+            )));
+        }
+        let affinity = self
+            .session_store()?
+            .account_affinity(session_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(error = %error, "could not read the session's governing set");
+                ServerError::ServiceUnavailable(
+                    "the session's LLM governance could not be checked, so the read was not served"
+                        .to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                ServerError::ServiceUnavailable(
+                    "the session has no durable record to govern, so the read was not served"
+                        .to_string(),
+                )
+            })?;
+        let mut probe = affinity;
+        for (source, policy) in &governance {
+            if let Err(disjoint) = probe.govern_data_source(policy.governance(source)) {
+                self.audit_refusal(
+                    ah_domain_types::DISJOINT_DATA_SOURCE_POLICY_CODE,
+                    Charge::default(),
+                )
+                .await?;
+                return Err(ServerError::DisjointDataSourcePolicy(disjoint.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// SDS7: add every source of this read to the agent session's governing
+    /// set, under the session row's lock, before anything is served. A
+    /// refusal (the session's account changed since the check) is audited
+    /// and serves nothing; a failure to record serves nothing either, since
+    /// content whose governance is not recorded could later reach an account
+    /// the source excludes.
+    async fn record_agent_governance(&self, session_id: &str) -> Result<(), ServerError> {
+        let store = self.session_store()?;
+        for (source, policy) in self.source_governance() {
+            match store.record_data_source_read(session_id, &policy.governance(&source)).await {
+                Ok(_) => {}
+                Err(ah_local_db::Error::DataSourcePolicy(disjoint)) => {
+                    self.audit_refusal(
+                        ah_domain_types::DISJOINT_DATA_SOURCE_POLICY_CODE,
+                        Charge::default(),
+                    )
+                    .await?;
+                    return Err(ServerError::DisjointDataSourcePolicy(disjoint.to_string()));
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "could not record a data-source read in the session's governing set");
+                    return Err(ServerError::ServiceUnavailable(
+                        "the read could not be recorded in the session's governing set, so it was \
+                         not served"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn audit_refusal(&self, reason: &str, charge: Charge) -> Result<(), ServerError> {
         let detail = self.detail(charge, Vec::new(), 0, 0);
         self.audit(PolicyDecisionOutcome::Deny, reason, &detail).await
@@ -602,6 +715,13 @@ impl ContentRead<'_> {
         items: Vec<String>,
         masked: usize,
     ) -> Result<(), ServerError> {
+        // SDS7: the content joins the agent session's governing set before it
+        // is charged or served. If the charge then refuses, the session keeps
+        // a governing entry for content it never received: conservative, and
+        // it only narrows the session.
+        if let Some(session_id) = &self.agent_session {
+            self.record_agent_governance(session_id).await?;
+        }
         let now = Instant::now();
         let admitted = self.access.budgets.try_charge(
             &self.key,

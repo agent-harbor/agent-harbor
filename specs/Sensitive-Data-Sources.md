@@ -37,14 +37,14 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 
 ## Implementation Status
 
-| Component                                            | Status | Notes                                                                                                                                                                          |
-| ---------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Chat/session history store and REST endpoints        | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                            |
-| Data-source configuration and grants                 | ☐      | [Planned Changes](#planned-changes)                                                                                                                                            |
-| Composition with repository provider/account routing | ☐      | Depends on RAR4–RAR6                                                                                                                                                           |
-| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); mail and chat client stores are not yet                                                                                |
-| Daemon authentication, session capability tokens     | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                             |
-| Step-up, read budgets, masking, audit                | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6)) |
+| Component                                            | Status | Notes                                                                                                                                                                                               |
+| ---------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chat/session history store and REST endpoints        | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                 |
+| Data-source configuration and grants                 | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                       |
+| Composition with repository provider/account routing | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7)) |
+| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores are not yet                                                    |
+| Daemon authentication, session capability tokens     | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                  |
+| Step-up, read budgets, masking, audit                | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                      |
 
 ## Authoritative Requirements
 
@@ -513,9 +513,10 @@ granted sources (`sources`) and `exp` (30 days, the SDK ceiling). It expires
 with the session: a request is refused once the session record is missing or
 in a terminal status. The REST executor injects it into every session it
 launches locally, as `AH_SESSION_TOKEN`, together with
-`AH_DAEMON_SESSION_URL` (the session listener, below). Until SDS7 adds the
-`data-sources` grant, `sources` is empty, so a session token reaches no
-content; that is the "unset grant grants nothing" rule. Inside the agent's
+`AH_DAEMON_SESSION_URL` (the session listener, below). Since SDS7 `sources` is the
+session contract's `data-sources` grant restricted to the sources the
+configuration offers to agents; without a contract or grant it is empty, so
+the token reaches no content ("unset grant grants nothing"). Inside the agent's
 sandbox the token is carried explicitly, like `AH_SESSION_ID`.
 
 **UI credentials are minted only over the control socket.** Loopback TCP is
@@ -781,7 +782,9 @@ lifetime = "15m"                         # default 15m, from 1m to 12h
 The values above are the defaults. Another source name, a partition key, or a
 key of the full schema above that SDS7 adds (`agent-access`,
 `allowed-providers`, `allowed-accounts`) is a configuration error, not a
-policy silently ignored. Byte counts are a bare integer or digits with `B`,
+policy silently ignored. (SDS7 accepts them; see § "as implemented (SDS7)",
+which also moves the narrow-only rule onto `policy_floor` and makes the
+repository and workspace layers narrow-only at every trust tier.) Byte counts are a bare integer or digits with `B`,
 `KiB`, `MiB` or `GiB`. A layer of the untrusted tier (the repository's
 `.agents/config.toml` and `.agents/config.user.toml`) may only narrow each key:
 raise `human-access`, turn masking on, lower a budget, drop a method or shorten
@@ -988,6 +991,220 @@ accepted:
   targets but have not yet run on those platforms (pending CI and a manual
   check).
 
+### Data sources, grants and routing as implemented (SDS7)
+
+The decisions below settle what § "Configuration", § "Directory sources" and
+§ "Session availability" leave open. They are implemented in
+`crates/ah-config-types/src/data_sources.rs` (the schema and its
+resolution), `crates/ah-config-types/src/policy_floor.rs` (the
+security-critical keys and the narrow-only fold),
+`crates/ah-config-types/src/custom_llm_providers.rs` (custom providers),
+`crates/ah-domain-types/src/session_account.rs` (the governing set),
+`crates/ah-local-db` (its persistence and the row-level gates),
+`crates/ah-execution-profiles` (the `data-sources` grant),
+`crates/ah-rest-server/src/data_access/mod.rs` and `data_auth.rs` (the
+read path and the session token), `crates/llm-api-proxy` (the runtime
+switcher), `crates/ah-cli/src/agent/data_source_grant.rs` and `start.rs`
+(directory exposure at launch), and `crates/sandbox-fs` / `sandbox-core`
+(hiding on Linux).
+
+**Configuration.** `[data-sources.<source>]` accepts every key of the schema
+above. A source is a history kind (`llm-chat-history`, `session-history`,
+`messages`, `email`), a partition of one (`<kind>:<partition>`), or
+`directory:<name>` (lowercase letters, digits, `.`, `_`, `-`; no partition).
+`endpoint:<name>` is refused until SDS10, an unknown kind or key is an error,
+and so is a key that does not apply to the kind: `human-access`, `masking`
+and `read-budget` on a directory (the sandbox serves it, so its reads do not
+pass through the daemon), `path` and `writable` on anything else. Names are
+at most 256 characters, without whitespace or control characters.
+
+```toml
+[data-sources.llm-chat-history]
+agent-access = "granted"       # never (default) | granted
+allowed-providers = ["anthropic", "custom:home-llm"]
+allowed-accounts = ["claude:personal"]
+
+[data-sources."directory:finance"]
+path = "~/Documents/Finance"   # absolute or ~/…, no `..`
+agent-access = "granted"
+allowed-accounts = ["custom:home-llm"]
+writable = false               # default false
+
+[llm-providers.home-llm]
+base-url = "http://inference.local:18081/v1"   # http(s), no credentials, query or fragment
+api = "openai-compatible"                      # or anthropic-compatible
+```
+
+- **`agent-access` defaults to `never`.** The launch grant alone does not
+  offer a source to agents: an execution profile may come from a layer the
+  user does not own, so the user's own configuration must also set
+  `granted`. A source never offered to agents is refused even to a token
+  that lists it.
+- **Only the user's and the organization's layers widen.** Every key is a
+  security-critical key of `policy_floor` (`data-sources.*.agent-access`,
+  `allowed-providers`, `allowed-accounts`, `human-access`, `masking`,
+  `read-budget.{sessions,snippets,bytes}-per-hour`, `writable`, and
+  `step-up.methods` / `step-up.lifetime`), with `classify_key` mapping every
+  concrete `data-sources.<source>.<field>` onto them. The layers are folded
+  in precedence order by `policy_floor::narrow_layer` (moved out of
+  `DataAccessPolicy::from_layers`, which SDS6 left with its own copy of the
+  rule). A layer for which `policy_floor::data_source_layer_may_widen` is
+  false may only make a value stricter, and what it asks beyond that is
+  ignored and logged: that is every untrusted layer **and** every repository
+  or workspace layer (`repo`, `repo-user`, `db-repo`, `db-workspace`,
+  `workspace-file`, enrolled or not; `REPOSITORY_AND_WORKSPACE_SCOPE_TAGS`,
+  which a `config-core` test keeps equal to those scopes). This is stricter
+  than SDS6, under which the trusted database repository and workspace
+  layers could relax the human keys: no repository or workspace
+  administrator owns the user's history, mail or files. The folding is
+  sequential, not the launch floor's "winning scope against the strictest
+  trusted value", so a user's later relaxation of a system default stands,
+  and every narrow-only layer narrows, not only the last one.
+- **Provider and account lists intersect across all layers**, trusted or not,
+  in the vocabulary of `[repo.llm-policy]`: nobody widens a list an earlier
+  layer set, an absent list is unrestricted, and a narrow-only layer's extra
+  entries are reported.
+- **`path` is set only by a layer that may widen.** A repository that could
+  move a granted directory would choose what the session sees. A directory
+  without such a path is not defined (reported), so it is neither offered nor
+  hidden.
+- **A partition inherits its source's effective policy and may only narrow
+  it**, from every layer, the user's included. The daemon cannot yet tell
+  which partition a history item belongs to, so a read of a source is judged
+  by the source and all its configured partitions together (the strictest
+  `human-access` and budgets, the intersection of the lists): sound, and
+  coarser than per-item partitions, which arrive with SDS8's conversation
+  model.
+- A configuration that does not resolve still fails closed: history sources
+  at `human-access = "step-up"`, and no source offered to agents.
+
+**Custom providers.** A `[llm-providers.<id>]` entry is named `custom:<id>`
+in `allowed-providers` of both `[repo.llm-policy]` and `[data-sources]`, and,
+since a URL has no accounts of its own, also as its single account in
+`allowed-accounts`. Ids are 1 to 64 lowercase letters, digits and `-`, and
+cannot be a hosted provider's id. Only a layer that may widen defines one
+(the rule above for `path`); a repository or workspace layer's definition
+is ignored and reported. The routing resolver
+treats each defined provider as a configured account (`agent = "custom"`,
+`ConfiguredAccount::custom`), so a repository or a source that allows only
+`custom:home-llm` permits that account and no hosted account, not even one
+sharing the label. This settles the Open Question "Custom provider identity"
+here rather than in the routing campaign: the closed `UpstreamLlmProvider`
+enum is unchanged, and `custom:<id>` is the open extension next to it.
+**Not yet:** no launch path runs an agent against a custom provider, so the
+proxy's per-request provider check has no custom upstream to enforce; the
+`[[llm-provider]]` launch presets remain a separate, older feature.
+
+**The grant.** `data-sources` is an execution-profile grant field (merge rule
+`Intersect`, listed in `GRANT_FIELDS`, recorded in the sealed contract's
+`grants.dataSources`). Unlike `capabilities` it is **closed**: unset grants
+nothing, so a child of a parent with no grant can be granted nothing, and a
+contract holding a source the profile no longer grants (including a profile
+that no longer sets the field) is refused at dispatch. Every entry must be a
+data-source name. The executor mints the session token from the contract's
+grant restricted to the sources offered to agents
+(`SessionCapabilities::token_sources`), and passes the same list to the
+launcher as `AH_DATA_SOURCE_GRANT` (a JSON array); `ah agent start
+--data-source <source>` adds to it, and `--data-source-write
+directory:<name>` asks for write access to a granted, `writable = true`
+directory. An execution profile's grant cannot ask for write access yet,
+so the directories of a session the daemon launches are read-only. The
+launcher reads `AH_DATA_SOURCE_GRANT` and then removes it from the agent's
+environment with Agent Harbor's other launch inputs, so a nested launch
+never inherits the enclosing session's grant. The direct launchers
+(`ah claude`, …) take the grant only from the daemon so far.
+
+**The governing set.** A session row carries `governing_data_sources`
+(migration `20261022000200_session_governing_data_sources`, SQLite and
+PostgreSQL): for each source whose content entered the transcript, a
+**snapshot** of its `allowed-providers` and `allowed-accounts` at that time,
+so a later configuration change cannot let that content reach an account the
+source excluded then. `SessionAccountAffinity::permits` checks the repository
+policy and every entry; an entry restricting providers refuses an unknown
+provider, and a `custom:<id>` account token is satisfied only by that
+provider. A bare account token (`personal`) names that label under any
+agent software; a qualified one (`claude:personal`) names only that agent's
+account, as the launch resolver reads it. The row records a label and a
+provider, so the token's agent is checked through the provider its agent
+software reaches (`AgentSoftware::upstream_provider_id`, the table behind
+`provider_for_agent` too); an agent without a fixed provider (`opencode`)
+matches only an unknown provider. The set only grows:
+`SessionStore::record_data_source_read`, `record_account_affinity` (which
+keeps the row's entries whatever its caller read earlier) and
+`record_account_switch` change it under the row's lock, a lifecycle upsert
+never does, and a fork (`inherited_by_fork`,
+`resolve_fork_account_affinity`), a `switch-os` handoff and the proxy
+binding carry it. Once the set is not empty, a lifecycle upsert that
+carries a binding no longer rebinds the row either: only the two gated
+calls change the account from then on.
+
+- **Reading a source adds it** (`ContentRead`): before anything is loaded,
+  an agent session's read is refused with `403 data-source-not-granted` when
+  a source of the endpoint is not offered to agents, and with `403
+disjoint-data-source-policy` when the session's bound account (or its
+  provider) is outside the source's allowed set, when no account is bound and
+  the source restricts one, or when the source's sets do not meet what the
+  session already holds. Each refusal is audited. Before the response is
+  charged or served, every source joins the governing set under the row lock;
+  a refusal there (the account changed in between) is audited and serves
+  nothing, and so does a failure to record. If the budget charge then
+  refuses, the entry stays for content never received: conservative, it only
+  narrows. Human UIs are not governed (they hold no LLM account).
+- **Switches, bindings and forks stay inside it.** `record_account_switch`
+  refuses an account outside any entry with `ah_local_db::Error::
+DataSourcePolicy` and changes nothing, for every switcher (the proxy, the
+  resume fallback, `switch-os --allow-account-switch`), and
+  `record_account_affinity` refuses such a binding. Because a read and a
+  switch take the same row lock, they serialize: either the read lands first
+  and the switch is refused, or the switch lands first and the read is judged
+  against the new account. The proxy reads the row's governing set before
+  each switch decision, so it only considers allowed alternates (a far-off
+  limit with none left parks the session on its account); when the row
+  nonetheless refuses the switch, the proxy restores the previous credential,
+  marks the provider exhausted and fails the request closed. It does the same
+  when the governing set cannot be read before the decision, or the switch
+  cannot be written to the row: an account the row has not checked never
+  receives the request. A switch to another credential of the same account
+  is not a re-binding and is not affected.
+
+**Directory sources.** At launch (`ah agent start`), every configured
+directory the session is not granted is **hidden**, and a granted one is
+exposed at its path, read-only unless write was asked for and the source is
+`writable = true`:
+
+| Platform                             | Hidden                                                                                                               | Read-only                                                                                           | Read-write        |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ----------------- |
+| Linux (local sandbox, both postures) | `FilesystemConfig::hidden_paths`: empty tmpfs or `/dev/null`, like Agent Harbor's state; a failure aborts the launch | a read-only self bind (`readonly_bind_mounts`), so it stays read-only inside the writable workspace | a writable bind   |
+| macOS (Seatbelt)                     | `deny_read` rule                                                                                                     | outside the write carve-outs                                                                        | a write carve-out |
+| Windows                              | **not yet**                                                                                                          | —                                                                                                   | —                 |
+
+`ah sandbox run` grants nothing, so it hides every configured directory. A
+granted directory joins the governing set at launch (nothing observes which
+files the agent reads): its governance narrows the persisted policy the
+account resolution honours, a launch on an account outside it, or on ambient
+credentials while it restricts accounts or providers, fails closed with
+`disjoint-data-source-policy`, and the binding written to the row carries it.
+A launch that grants a directory is refused without the local sandbox
+(unsandboxed: every path is visible, so there is nothing to grant; a
+container or VM sees only what is shared into it) and on Windows, whose
+sandbox cannot hide the other directories yet. A granted directory that does
+not exist, is not configured with a path, or is not offered to agents is
+refused. Budgets, masking and per-read audit do not apply to directories, as
+§ "Directory sources" says; the launch and its governing set are what is
+recorded.
+
+**What SDS7 does not stop.** Known gaps:
+
+- **Windows directory hiding.** Directory sources are not hidden on Windows,
+  and a directory grant is refused there.
+- **Unsandboxed sessions** see every directory source, as they see Agent
+  Harbor's own state; only the grant is refused.
+- **Per-item partitions.** A read of a source is governed by all its
+  partitions together (above).
+- **Custom provider enforcement in the proxy** (above).
+- **A same-user process** can still read a directory source directly, and the
+  daemon's history key, as § "What SDS6 does not stop" records.
+
 ## Planned Changes
 
 - ✓ Fix the key-handling defects and hide Agent Harbor's state in all sandbox
@@ -999,8 +1216,9 @@ accepted:
   session (SDS5). Verified on Linux and on macOS CI.
 - ⚠ Step-up, read budgets, masking and audit (SDS6). Verified on Linux; the macOS
   and Windows user-presence prompts are pending CI.
-- ☐ Data-source configuration, the `data-sources` grant, and composition with
-  repository routing, including custom providers (SDS7).
+- ⚠ Data-source configuration, the `data-sources` grant, and composition with
+  repository routing, including custom providers (SDS7). Verified on Linux;
+  Windows does not hide directory sources yet.
 - ☐ The history conversation model, `ah history` CLI and `ah mcp history`
   server for agents, over the LLM-chat and session-history sources (SDS8).
 - ☐ History adapters for team chat, personal messaging, e-mail, and forums and
@@ -1015,7 +1233,9 @@ Milestones: [milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../mil
 - **Custom provider identity.** The routing model's provider vocabulary is a
   closed enum without self-hosted endpoints. SDS-AREQ3 needs `custom:<id>`
   providers there too. The routing campaign (RAR4–RAR6) must decide whether to
-  add it there or here.
+  add it there or here. Settled by SDS7: here, as `[llm-providers.<id>]` named
+  `custom:<id>` next to the closed enum
+  ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7)).
 - **Linux CLI step-up caching.** Without code-signature checks, a step-up grant
   held by a CLI client can be replayed by malware that reads the client's
   memory or token for the rest of the grant's lifetime. The proposal accepts

@@ -1926,6 +1926,7 @@ impl TaskCreateArgs {
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
                 priority: session_priority,
+                governing_data_sources: Vec::new(),
             };
 
             let tenant_ctx = ah_local_db::TenantContext::default();

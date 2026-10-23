@@ -903,13 +903,16 @@ fn as_list(value: Option<SecurityValue>) -> Option<Vec<String>> {
         SecurityValue::List(items) => Some(items),
         SecurityValue::Text(text) => Some(vec![text]),
         SecurityValue::Bool(_) => Some(Vec::new()),
+        // No repository policy key is a count; a mis-shaped value permits
+        // nothing.
+        SecurityValue::Count(_) => Some(Vec::new()),
     }
 }
 
 fn as_text(value: Option<SecurityValue>) -> Option<String> {
     match value? {
         SecurityValue::Text(text) => Some(text),
-        SecurityValue::List(_) | SecurityValue::Bool(_) => None,
+        SecurityValue::List(_) | SecurityValue::Bool(_) | SecurityValue::Count(_) => None,
     }
 }
 
@@ -1862,6 +1865,68 @@ interval-seconds = 900
             assert_eq!(policy.allowed_providers, strings(&["anthropic"]));
             // The untrusted classification never reached the subject.
             assert_eq!(policy.repositories[0].subject.classification, None);
+        }
+
+        /// SDS7: a custom (self-hosted) provider in the routing vocabulary. A
+        /// repository allowing only `custom:home-llm` (as a provider, or as an
+        /// account) permits the account that provider stands for and no hosted
+        /// account, including a hosted account that shares its label; without the
+        /// custom account configured the policy fails closed.
+        #[test]
+        fn test_custom_providers_route_like_hosted_ones() {
+            let accounts = crate::routing::with_custom_provider_accounts(
+                vec![
+                    ConfiguredAccount::new(
+                        "claude",
+                        "home-llm",
+                        Some(UpstreamLlmProvider::Anthropic),
+                    ),
+                    ConfiguredAccount::new(
+                        "claude",
+                        "personal-1",
+                        Some(UpstreamLlmProvider::Anthropic),
+                    ),
+                ],
+                ["home-llm"],
+            );
+            assert_eq!(
+                accounts.last().and_then(ConfiguredAccount::provider_token).as_deref(),
+                Some("custom:home-llm")
+            );
+            for policy in [
+                RepoLlmPolicyConfig {
+                    allowed_providers: Some(strings(&["custom:home-llm"])),
+                    ..RepoLlmPolicyConfig::default()
+                },
+                accounts_policy(&["custom:home-llm"]),
+            ] {
+                let repo = GovernedRepo::new("private-notes").with_layer(trusted("user"), policy);
+                let resolved =
+                    resolve_effective_repo_llm_policy(std::slice::from_ref(&repo), &[], &accounts)
+                        .expect("the custom account is permitted");
+                assert_eq!(
+                    resolved.permitted_accounts,
+                    vec![ConfiguredAccount::custom("home-llm")],
+                    "{resolved:?}"
+                );
+                assert!(resolved.permits_token("custom:home-llm"));
+                assert!(!resolved.permits_token("claude:home-llm"));
+                // Without the custom provider configured, nothing is permitted.
+                let without = resolve_effective_repo_llm_policy(&[repo], &[], &accounts[..2])
+                    .expect_err("fails closed");
+                assert_eq!(without.code(), DISJOINT_REPOSITORY_LLM_POLICY_CODE);
+            }
+            // Negative control: a hosted provider restriction does not admit it.
+            let hosted = GovernedRepo::new("api").with_layer(
+                untrusted("repo"),
+                RepoLlmPolicyConfig {
+                    allowed_providers: Some(strings(&["anthropic"])),
+                    ..RepoLlmPolicyConfig::default()
+                },
+            );
+            let resolved =
+                resolve_effective_repo_llm_policy(&[hosted], &[], &accounts).expect("resolves");
+            assert!(!resolved.permits(&ConfiguredAccount::custom("home-llm")));
         }
     }
 }

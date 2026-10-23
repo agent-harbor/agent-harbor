@@ -1527,6 +1527,7 @@ fn parent_record(id: &str, work: &std::path::Path) -> SessionRecord {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            governing_data_sources: Vec::new(),
         },
         id,
         chrono::Utc::now().to_rfc3339(),

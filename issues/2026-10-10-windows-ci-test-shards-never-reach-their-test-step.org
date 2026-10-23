@@ -111,3 +111,84 @@
     ephemeral =garm= runners.
   - =milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org=
     M3, whose Windows coverage depends on this lane.
+
+* Update 2026-10-22: without the JS steps, a cold job cannot finish one package's test build
+
+  The shards still end in the JS steps. Two probe runs that drop those steps
+  reach the Rust compile, but neither finishes compiling a single package's
+  tests within its timeout.
+
+** The JS steps, 2026-10-20 and 2026-10-21
+
+   - *Pull request #660, run 39436172315 (=CI=, 2026-10-20).* No
+     =Rust tests | windows-x64= shard got past the JS steps:
+
+     | Job                             | Runner               | Last step                                                         | How it ended                                 |
+     |---------------------------------+----------------------+-------------------------------------------------------------------+----------------------------------------------|
+     | Shard 3/3                       | =garm-fcohsedpbcbp=  | "Install JS dependencies" 16:43:01–19:05:47Z, then "Install Playwright browsers" until 20:31:02Z | cancelled at the 240-minute timeout          |
+     | Shard 2/3                       | =garm-jwvemhg9csd9=  | "Install JS dependencies" 18:53:13–22:40:57Z, then "Install Playwright browsers" until 22:44:15Z | cancelled at the 240-minute timeout          |
+     | Shard 1/3                       | =garm-pk8vgvmuvkbp=  | "Install JS dependencies" from 20:56:47Z                          | cancelled with the run at 23:00:53Z, after 144 minutes |
+     | Build Electron Windows packages | =garm-ovewhl9loc1i=  | "Install JS dependencies" 16:45:56–18:31:06Z                      | cancelled at the 120-minute timeout          |
+
+   - *Promotion run 39508842240 (=agents-to-dev-2026-10-14=, 2026-10-20 to
+     2026-10-21).* Same pattern. Shards 1/3 and 2/3 were cancelled in "Install
+     JS dependencies", shard 3/3 in "Install Playwright browsers", each after
+     about 241 minutes. "Build Electron Windows packages" was cancelled in
+     "Install JS dependencies" after 121 minutes.
+
+** The JS-free probe (workflow =SDS CI probe=, branch =sds-ci-probe=)
+
+   The probe runs only =just test-sqlcipher-compat= (SDS2) on a Windows
+   runner, without =yarn install= or Playwright.
+
+   - *Run 39533777883, job 119007219304 (2026-10-21), runner
+     =garm-g4yd28nhelj0=, 150-minute timeout.* The Cargo cache was cold:
+
+     #+begin_src text
+     05:26:22Z Cache not found for input keys: cargo-windows-v3-X64-d145fe6d…
+     05:28:38Z Installed Strawberry Perl 5.42.3.1 into C:\actions-runner\_work\_tool\strawberry-perl\5.42.3.1-6a081a811781c30a
+     05:28:57Z repro dev-env: preparing the environment for C:\actions-runner\_work\agent-harbor\agent-harbor
+     06:10:07Z repro dev-env: ready in 2470.4s (provider compiled, environment re-derived)
+     07:40:32Z ##[error]The operation was canceled.
+     #+end_src
+
+     The Perl install worked. =dev-exec= then spent 41 minutes deriving the
+     dev environment. The SQLCipher test build that followed printed nothing
+     for 90 minutes, until the timeout.
+   - *Run 39703993577, job 119579643208 (2026-10-22), runner
+     =garm-vjdudxrbqend=, 355-minute timeout.* This run split the build into
+     its own step, "Build the SQLCipher compatibility test binaries (SDS2)"
+     (=cargo nextest run --build-jobs 1 -p ah-local-db --profile single=, no
+     run). That step ran from 01:30:26Z to 07:04:50Z and was cancelled at the
+     job timeout. "Save Cargo build artifacts" never ran, so the next run
+     starts cold again. The job's log cannot be retrieved: the logs endpoint
+     answers =BlobNotFound= (HTTP 404).
+
+** What this adds
+
+   Removing the JS and Playwright steps is not enough. On the ephemeral
+   =garm= Windows runners, with a cold cache, a job reaches the compile but
+   cannot finish the test build of one package (=ah-local-db=, at
+   =--build-jobs 1=) in 5.5 hours. Because the build never finishes, the cache
+   is never saved, so the next run is cold as well.
+
+   Windows verification for two Sensitive Data Sources milestones is blocked
+   on this: SDS2 (the SQLCipher compatibility spike) and SDS6 (the Windows
+   user-presence prompt), in
+   =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org=.
+
+   Commands used, read-only:
+
+   #+begin_src sh
+   gh api "repos/agent-harbor/agent-harbor/actions/runs/39436172315/jobs?per_page=100"
+   gh api "repos/agent-harbor/agent-harbor/actions/runs/39508842240/jobs?per_page=100"
+   gh api repos/agent-harbor/agent-harbor/actions/jobs/119007219304       # steps
+   gh api repos/agent-harbor/agent-harbor/actions/jobs/119007219304/logs  # the log above
+   gh api repos/agent-harbor/agent-harbor/actions/jobs/119579643208       # steps
+   gh api repos/agent-harbor/agent-harbor/actions/jobs/119579643208/logs  # BlobNotFound
+   #+end_src
+
+   I did not establish why the build is this slow. It could be a cold
+   compile with a single build job, antivirus scanning of the target
+   directory, or the runner's disk. The step printed nothing, and the second
+   log is gone.

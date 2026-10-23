@@ -212,6 +212,25 @@ pub fn validate_contribution(
             }
         }
     }
+    // SDS7: every `data-sources` entry names a source the configuration
+    // vocabulary knows (`ah_config_types::data_sources::DataSourceName`), so a
+    // typo is a diagnostic rather than a grant that silently grants nothing.
+    if let Some(Value::Array(names)) = valid.get("data-sources") {
+        for item in names {
+            let problem = match item.as_str() {
+                None => Some("entries must be data source names".to_string()),
+                Some(name) => ah_config_types::data_sources::DataSourceName::parse(name).err(),
+            };
+            if let Some(problem) = problem {
+                out.push(FieldDiagnostic::error(
+                    "data-sources",
+                    DiagnosticCode::InvalidValue,
+                    problem,
+                    vec![origin.clone()],
+                ));
+            }
+        }
+    }
     for field in ["credential-refs", "repositories", "projects"] {
         if let Some(Value::Array(items)) = valid.get(field) {
             if items.iter().any(|item| item.as_str().is_none_or(|s| s.trim().is_empty())) {

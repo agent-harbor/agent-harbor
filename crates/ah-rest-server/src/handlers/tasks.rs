@@ -362,6 +362,7 @@ fn task_session_record(
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority,
+        governing_data_sources: Vec::new(),
     }
 }
 

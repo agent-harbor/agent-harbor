@@ -114,14 +114,27 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub history: Option<ah_config_types::history::HistoryConfig>,
 
-    /// `[data-sources.<kind>]`: how human UIs may read a sensitive data source
-    /// (`human-access`, `masking`, `read-budget`). See
-    /// `specs/Sensitive-Data-Sources.md` § "Configuration"; resolved, with
-    /// untrusted layers only narrowing, by
+    /// `[data-sources.<kind>[:<partition>]]`: a sensitive data source's policy
+    /// for agents (`agent-access`, `allowed-providers`, `allowed-accounts`) and
+    /// human UIs (`human-access`, `masking`, `read-budget`), and a directory
+    /// source's `path` and `writable`. See `specs/Sensitive-Data-Sources.md`
+    /// § "Configuration"; resolved, with repository and workspace layers only
+    /// narrowing, by
     /// `ah_config_types::data_sources::DataAccessPolicy::from_layers`.
     #[serde(default, rename = "data-sources")]
     pub data_sources: Option<
         std::collections::BTreeMap<String, ah_config_types::data_sources::DataSourceAccessConfig>,
+    >,
+
+    /// `[llm-providers.<id>]`: custom (self-hosted) LLM providers, named
+    /// `custom:<id>` in the routing vocabulary (SDS7). See
+    /// `ah_config_types::custom_llm_providers`.
+    #[serde(default, rename = "llm-providers")]
+    pub llm_providers: Option<
+        std::collections::BTreeMap<
+            String,
+            ah_config_types::custom_llm_providers::CustomLlmProviderConfig,
+        >,
     >,
 
     /// `[step-up]`: the step-up methods a user may confirm with and how long a

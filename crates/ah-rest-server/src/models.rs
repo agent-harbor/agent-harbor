@@ -2321,6 +2321,7 @@ impl DatabaseSessionStore {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: session.session.priority,
+            governing_data_sources: Vec::new(),
         })
     }
 
@@ -3631,6 +3632,7 @@ impl SessionStore for DatabaseSessionStore {
                         effective_allowed_accounts: None,
                         history_exposed_repositories: Vec::new(),
                         priority,
+                        governing_data_sources: Vec::new(),
                     };
                     let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
