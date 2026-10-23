@@ -1174,6 +1174,64 @@ finishes").
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
 
+#### ☐ Keeping the monitor armed: proxy re-arm after expiry
+
+Proposed (2026-10-23). The bootstrap arms the monitor once, but a watch can end
+while the session goes on. Claude Code's bounded `Monitor` variant
+(`tengu_breezy_crescent`, on by default) strips `persistent` and ends the watch at
+its timeout — 30 minutes at most, 10 in the `--print` runs observed — and a
+monitor can also die with its process. Today the fold's note asks the model to
+re-arm with `--since`, which is the reliance on the model's memory that the
+bootstrap exists to remove. A long-lived session — a
+[manager](Manager-Agent.md#visible-attachable-sessions) above all — would then be
+deaf after its first half hour. So the proxy **re-arms** the same way it armed:
+
+1. **Detect.** On a request of the session's own main loop (the candidate rules
+   above), the proxy looks for one of:
+   - the harness's end-of-watch notice for a monitor tool use whose id carries the
+     reserved prefix `toolu_agentharbor_monitor_` (Claude Code reports the task's
+     stop as a `<task-notification>` naming the task), or
+   - a stale presence record (§ "The command": no heartbeat for 30 seconds) for a
+     session whose latch already fired, with no monitor tool use of its own still
+     running.
+2. **Qualify** as for the bootstrap — verified version, the tool offered,
+   `tool_choice` allowing it, no structured-output constraint — plus one more
+   rule: the request starts a turn rather than continuing a tool loop. Its last
+   user turn carries no `tool_result` other than the end-of-watch notice, so the
+   re-arm never wedges a tool call into the middle of the agent's own work.
+   A request that does not qualify defers the re-arm to the next one that does.
+3. **Answer** with a synthetic re-arm turn: the same call as the bootstrap, with
+   `--since <the last event id the monitor delivered>`
+   (`monitor-delivered`), so nothing in the gap is lost or repeated. Its tool-use
+   id is `toolu_agentharbor_monitor_rearm_<n>`, so the fold, the ledger and
+   the `x-agent-harbor-synthesized: monitor-rearm` header treat it exactly as the
+   bootstrap's turn.
+4. **Bound it.** At most one re-arm per ended watch, never two within
+   `[notifications] monitor-rearm-min-interval` (default 5 minutes), and at most
+   `monitor-rearm-max` per session (default 200, enough for four days of 30-minute
+   watches). A re-arm whose monitor fails to record presence within 30 seconds is
+   counted, logged and not retried until the next ended-watch notice.
+
+Where the harness declares `persistent`, the bootstrap already asks for a
+session-length watch and re-arm fires only when the monitor dies.
+
+**Open question — a blocking wait instead of a watch.** An alternative to
+re-arming a watch is to make each wait finite on purpose:
+`ah agent monitor --until-event` started as a **background shell command**
+(Claude Code's `Bash` with `run_in_background`, and the equivalent in any agent
+whose background commands notify on exit) blocks until the next admitted event or
+batch, prints it, and exits. A background command has no expiry, and its exit is
+what wakes the agent, which then starts the next wait. In field use this replaced
+expiring watches for long-lived manager sessions. It reaches more agents than
+`Monitor` does, because "background command that notifies on exit" is a far more
+common facility than a stream watcher. Its cost is that the next wait is started
+by the model after every event rather than once per expiry. The proxy can re-arm
+it by the same rules, keyed on the command's completion notice. **Recommendation:**
+keep `Monitor` with proxy re-arm as the primary path where the capability record
+verifies it, and add `--until-event` with the same proxy re-arm as the fallback
+for agents whose record names a notifying background-command facility but no
+stream watcher.
+
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and

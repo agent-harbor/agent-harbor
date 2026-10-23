@@ -41,6 +41,104 @@ rebuilt at any time.
 - Replacing human architectural judgment. The Manager Agent advises; the user decides.
 - Provisioning infrastructure or deploying. The fleet manager handles fleet operations only through Agent Harbor's own commands (placement, session control, garbage collection, account selection) and routes anything that needs the operator's credentials or root access to the operator.
 
+## Authoritative Requirements: Fleet Management
+
+<!-- provenance: developer -->
+
+Stated by the operator on 2026-10-21 and 2026-10-23, and confirmed in review. They
+govern this section and the specs it links to; milestones refer to them by ID.
+
+### FM-AREQ1: One point of contact who turns requests into owned initiatives
+
+The operator asks one manager for new work. Before work starts, its specs are
+written and approved by the operator, a milestones plan exists that links to them,
+and a manager is assigned to drive the campaign to completion across all executors.
+
+### FM-AREQ2: Awareness of all work, and of duplicated or conflicting work
+
+That manager knows where every campaign stands, mostly from the plans and issues in
+the repositories rather than from session screens, well enough to spot duplicated
+work and conflicting plans or directions.
+
+### FM-AREQ3: Fleet-wide operational problems are solved proactively
+
+Problems that affect many sessions — disk space, the aftermath of outages, tooling
+upgrades, logged-out or exhausted accounts — are noticed and handled without the
+operator having to find them.
+
+### FM-AREQ4: Managers are visible and can be talked to
+
+Every manager is a session the operator can see and interact with, surfaced on the
+main dashboard, never a hidden sub-agent.
+
+### FM-AREQ5: Management can be reorganized freely
+
+The point-of-contact manager may merge sibling campaigns under one manager, retire
+managers, and start agents that build expertise in a domain and answer other
+agents' questions, whenever it sees the need.
+
+### FM-AREQ6: Capacity signals
+
+Agent Harbor signals when hosts are underutilized (free CPU or memory), when LLM
+accounts have quota to spare, and, when the backlog is large, which capacity is the
+bottleneck to grow: compute or tokens.
+
+### FM-AREQ7: Deep insight into sessions through the CLI
+
+Managers can obtain any session's logs, conversation and the diffs it produced
+through the CLI.
+
+### FM-AREQ8: Drafted and automatic answers on a timeline
+
+When a session waits for the operator, the operator is notified first. If the
+system is configured for drafting and the operator has not answered by
+`time-to-prepare-draft`, a manager prepares a draft the operator can send with one
+click. If it is configured for automatic answers and `time-to-answer` is reached,
+the manager answers on the operator's behalf. Drafting without automatic answers is
+a supported configuration. Which agent drafts — the campaign's manager or a fresh
+agent given the specs — is configurable.
+
+### FM-AREQ9: The inbox models the operator's memory of a session
+
+A session the operator interacted with recently is shown plainly: the agent's
+messages and its questions. Otherwise its executive summary is brought up to date
+and shown as well.
+
+### FM-AREQ10: Review in order of importance, extracted from milestones files
+
+Task details show what a campaign changed in this order: spec changes (a summary by
+default, the actual diff on request), the tests developed and which pass or fail,
+the implementation details, then the code. All of it is extracted from the
+milestones files, whose structure is defined in their spec, which implementation
+agents are told to maintain, and which the milestone review gates enforce.
+
+### FM-AREQ11: No LLM tokens spent to generate screens
+
+No surface spends LLM tokens to render a screen. (Non-negotiable constraint.)
+
+### FM-AREQ12: The inbox is navigation, not a screen
+
+The inbox is two buttons beside the notifications icon that move to the previous
+and next item's task-details or feedback-request page in inbox priority order; the
+useful screen area is not reduced by a modal.
+
+### FM-AREQ13: Two manager roles
+
+The point-of-contact manager also does what the Coordinator was specified to do,
+and there is no manager tier between it and the campaign managers that
+`ah implement` runs.
+
+### FM-AREQ14: A long-lived session's monitor stays armed
+
+When an agent's event monitor expires, Agent Harbor re-arms it without relying on
+the model, by the same proxy mechanism that armed it, if the agent offers no way to
+automate this.
+
+### FM-AREQ15: Specs describe the product, not one operator's fleet
+
+The specifications describe Agent Harbor's capabilities. Details of any particular
+operator's machines and tooling stay out of them.
+
 ## Manager Roles
 
 ☐ Proposed (2026-10-21). In field use, one manager spread over about forty sessions
@@ -159,7 +257,10 @@ plan, `@<plan-slug>`):
   any agent; `ah session attach --running` restores one window per manager after a
   reboot ([Self-Hosted-Fleet.md §3.5](Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement));
 - the operator's messages to it are ordinary turns, attributed per
-  [Multi-Participant Sessions](Multi-Participant-Sessions.md).
+  [Multi-Participant Sessions](Multi-Participant-Sessions.md);
+- its event monitor stays armed for the life of the session: the proxy re-arms a
+  watch that expired or died (FM-AREQ14;
+  [Agent-Notification-Channel.md → Keeping the monitor armed](Agent-Notification-Channel.md#-keeping-the-monitor-armed-proxy-re-arm-after-expiry)).
 
 A long-lived manager session is bounded like an accumulating
 [persistent agent](Persistent-Agents.md#bounding-an-accumulating-agent-compaction):
