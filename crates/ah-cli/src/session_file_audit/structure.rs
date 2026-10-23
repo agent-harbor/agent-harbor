@@ -32,8 +32,9 @@ use super::phases::RecordProvenance;
 use ah_agents::session_pollution::PollutionFacts;
 use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
-    CodexNoEventReason, CodexSessionWatcher, CopilotSessionWatcher, GeminiNoEventReason,
-    GeminiRecordReader, GeminiSessionWatcher, GrokSessionWatcher, IgnoredRecordReason,
+    CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher, CopilotSessionWatcher,
+    CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher,
+    GrokSessionWatcher, IgnoredRecordReason, ZedSessionWatcher, jsonl_record_text,
 };
 use serde_json::Value;
 
@@ -167,6 +168,8 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "sqlite-shm",
     "sqlite-wal",
     "pb",
+    // Zed's LMDB thread store (`threads-db.1.mdb/data.mdb`, `lock.mdb`).
+    "mdb",
     "ahr",
     "bak",
     "tmp",
@@ -246,10 +249,18 @@ fn version_pointers(agent: SessionFileAgent) -> &'static [&'static str] {
         SessionFileAgent::Opencode => &["/version"],
         // Gemini CLI, Grok, Goose and AntiGravity transcripts record no
         // agent version.
+        // Cursor's stores and transcripts record no agent version either,
+        // nor do VS Code's chat sessions (only their format's, `version`
+        // 3), Windsurf's trajectories or Zed's threads (only their
+        // format's, `version` 0.3.0).
         SessionFileAgent::Gemini
         | SessionFileAgent::Grok
         | SessionFileAgent::Goose
-        | SessionFileAgent::AntiGravity => &[],
+        | SessionFileAgent::AntiGravity
+        | SessionFileAgent::Cursor
+        | SessionFileAgent::CopilotChat
+        | SessionFileAgent::Windsurf
+        | SessionFileAgent::Zed => &[],
     }
 }
 
@@ -399,7 +410,7 @@ pub(crate) struct LineRecord {
 /// know it. The record either projects to no event (Codex:
 /// [`CodexNoEventReason`]; AntiGravity: [`AntiGravityNoEventReason`]; Grok
 /// and Copilot) or is handed on only as `Unknown` events that keep its raw
-/// line (Claude Code, and Codex's turn, rollback and error markers:
+/// line (Claude Code, Cursor, and Codex's turn, rollback and error markers:
 /// [`IgnoredRecordReason`]). With the reason, the audit counts the record as
 /// `ignored` rather than `unknown` or `no-event`, so that those two keep
 /// meaning "not recognised" and "lost" (FSA2 classes 1, 6, 7 and 10, FSA2m
@@ -411,7 +422,9 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
             .or_else(|| {
                 CodexSessionWatcher::carried_reason(record).map(IgnoredRecordReason::as_str)
             }),
-        SessionFileAgent::AntiGravity => {
+        // A Windsurf Cascade is an AntiGravity trajectory, rendered and
+        // converted by the same code.
+        SessionFileAgent::AntiGravity | SessionFileAgent::Windsurf => {
             AntiGravitySessionWatcher::no_event_reason(record).map(AntiGravityNoEventReason::as_str)
         }
         SessionFileAgent::ClaudeCode => {
@@ -422,6 +435,15 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
         }
         SessionFileAgent::Copilot => {
             CopilotSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::Cursor => {
+            CursorSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::CopilotChat => {
+            CopilotChatSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::Zed => {
+            ZedSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
         }
         _ => None,
     }
@@ -514,7 +536,9 @@ pub(crate) fn scan_jsonl(
         offset += read as u64;
         let unterminated = line.last() != Some(&b'\n');
         let text = String::from_utf8_lossy(&line);
-        let trimmed = text.trim();
+        // As the converters read it: a leading BOM is not part of the first
+        // record, so its hash is that of the converter's `raw_json`.
+        let trimmed = jsonl_record_text(&text, line_offset);
         if trimmed.is_empty() {
             continue;
         }
@@ -762,6 +786,30 @@ mod tests {
             structure.lines[0].hash,
             line_hash(r#"{"type":"user","version":"2.1.1","cwd":"/tmp/x"}"#)
         );
+    }
+
+    /// A file that starts with a UTF-8 byte order mark (Windows PowerShell
+    /// 5.1 writes one) has its first record read without it, at offset 0 and
+    /// with the converter's hash; a BOM later in the file is malformed.
+    #[test]
+    fn a_leading_bom_is_not_part_of_the_first_record() {
+        let first = r#"{"type":"user","version":"2.1.1"}"#;
+        let input = format!("\u{feff}{first}\n\u{feff}{first}\n{first}\n");
+        let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes()).expect("scan");
+        let kinds: Vec<_> = structure.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                LineKind::Object { signature: 0 },
+                LineKind::Malformed,
+                LineKind::Object { signature: 0 },
+            ]
+        );
+        let offsets: Vec<_> = structure.lines.iter().map(|line| line.offset).collect();
+        let line = first.len() as u64 + 4;
+        assert_eq!(offsets, vec![0, line, 2 * line]);
+        assert_eq!(structure.lines[0].hash, line_hash(first));
+        assert_eq!(structure.version.as_deref(), Some("2.1.1"));
     }
 
     #[test]

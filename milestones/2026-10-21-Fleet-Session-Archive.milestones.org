@@ -2197,6 +2197,63 @@ as milestones of their own.
   description: New macOS-signature fixtures pass on m4
   status: pending
 
+*** Implementation Details
+
+**** Side files left under =~/.cursor= on m4 (operator to decide on clean-up)
+
+During the M6 survey on 2026-10-22, before the Cursor reader existed in its
+final form, the implementation agent opened m4's Cursor CLI stores
+(=~/.cursor/chats/<workspace-hash>/<chat-id>/store.db=, WAL mode) with a plain
+SQLite read-only open. A read-only connection to a WAL database creates a
+missing =-wal= and =-shm= and writes the WAL index into an existing =-shm=
+(https://www.sqlite.org/wal.html#readonly). Nothing else was written: no
+=store.db= and no non-empty =-wal= changed (sizes and modification times
+checked on 2026-10-23 with =stat=). The rule forbids deleting anything under
+=~/.cursor=, so the files are still in place. =fc5daba13= stops every
+native-store reader from doing this (=ForeignOpenMode::NoSideFiles=, see
+=specs/Fleet-Session-Archive.md= §6 "Read-only on native stores").
+
+Created (12 stores: a 0-byte =store.db-wal= and a 32 KiB =store.db-shm=, both
+dated 2026-10-22; nothing was there before). Deleting both files of a pair
+restores the directory, because a 0-byte =-wal= holds no frames. Paths are
+relative to =~/.cursor/chats/=:
+
+- =115ed9eccb21e974dd26a85c26420fdc/16680c3c-2647-4ff9-be71-36467258d141/store.db-{wal,shm}=
+- =2b37db29235e4f3b3390565530c3f734/72f64678-286e-499f-898d-38d76f42d38a/store.db-{wal,shm}=
+- =2c4067c1fabb00961c641d5b248e8d3c/1b87fd23-3c03-4e99-aa00-cff1c1fadaf8/store.db-{wal,shm}=
+- =3e1500f6070f4973bd420b7fa0b788da/d8ebe20c-f3a8-40c4-99dc-b15a974bd5aa/store.db-{wal,shm}=
+- =3e1500f6070f4973bd420b7fa0b788da/fc0a7114-67d5-4e8d-8b4a-921d4291fbee/store.db-{wal,shm}=
+- =73f8abcfa2d37adbefff36aed367724f/6a7cbb9f-2e8b-461c-b841-9a0e229e0010/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/66c39173-da7f-4ffc-9e00-4803c6fee6c7/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/791d0b78-793c-4a6f-bf3c-a1a0f9b065f5/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/8fcc787b-4e78-43f9-a8e4-38fcd6990835/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/9d9ed8d9-5770-4617-8ad3-468bf013d6ca/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/b8532368-efa6-4d22-8461-d87ceb150643/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/fc28c0f9-fa17-498e-9dc9-e546bd01c90a/store.db-{wal,shm}=
+
+Rewritten (8 stores: Cursor's own =-wal= with frames, from the date shown, is
+unchanged; the 32 KiB =store.db-shm= WAL index beside it was rewritten on
+2026-10-22). The =-shm= is a rebuildable index (SQLite rebuilds it from the
+=-wal=), so these need no clean-up; deleting the =-shm= would be the only
+way to reset its time stamp. Paths relative to =~/.cursor/chats/=:
+
+- =08eb45b211805bd67844d42df6611544/6a785650-aceb-430c-9329-98d904951e86/store.db-shm= (=-wal= dated 2025-12-09)
+- =3e1500f6070f4973bd420b7fa0b788da/7cde274b-3f42-4198-b864-9135a10e479e/store.db-shm= (=-wal= dated 2026-01-27)
+- =81957d8c29b309c4c3ee5d19fb68fcca/8553d82e-8ec1-46cc-af7b-9ca1927e609a/store.db-shm= (=-wal= dated 2025-08-13)
+- =90cfde6336e23e2deb4ea81859a3cd2b/185f4cba-d4ed-41ac-93af-725c54ffe919/store.db-shm= (=-wal= dated 2025-08-13)
+- =9521201c2899c5cefe4700b7d6732f48/15222507-95a8-4b22-a58a-98c2bfe7290e/store.db-shm= (=-wal= dated 2025-10-27)
+- =a9a9c41711b184015a23893d714f0991/1c85d2cc-5a7c-4d4c-b6d4-1b02bd37d9b6/store.db-shm= (=-wal= dated 2025-11-11)
+- =d3172f8ddaa6daab671e03e5edaabe54/2d2f7f3e-9dfd-4b9c-80b6-c59b0c28b190/store.db-shm= (=-wal= dated 2025-08-26)
+- =d8cd3965ea09492007a7fa9d4cbae71f/8a5c3979-c2e4-4853-b846-4e3821a413c0/store.db-shm= (=-wal= dated 2025-10-20)
+
+The Cursor IDE's =state.vscdb-wal=/=-shm= under
+=~/Library/Application Support/Cursor/User/globalStorage/= belong to the
+running IDE and are not in either list.
+
+The browser cookie readers open browser profiles the same way; that is
+outside FSA2m and is recorded as
+=issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=.
+
 ** FSA2w: Converter fixes from the Windows stores
 :PROPERTIES:
 :status: in_progress

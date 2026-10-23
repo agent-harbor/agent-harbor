@@ -505,11 +505,16 @@ impl SpecRefineArgs {
     /// failed, and the operator's `--reviewers`, modality, profile and timeout
     /// never reached any review. The command is spelled here, from the parsed
     /// arguments, so it cannot drift from the flags it has to repeat.
+    ///
+    /// Paths are resolved with `dunce::canonicalize`, as every path this module
+    /// hands an agent is: on Windows `std::fs::canonicalize` spells them
+    /// `\\?\C:\…`, a form the agent would copy into its own commands.
     fn review_only_command(&self, project_name: &str) -> String {
-        let output_dir = self.output_dir.canonicalize().unwrap_or_else(|_| self.output_dir.clone());
+        let output_dir =
+            dunce::canonicalize(&self.output_dir).unwrap_or_else(|_| self.output_dir.clone());
         let mut parts = vec!["ah".to_string()];
         if let Some(repo) = &self.repo_flag {
-            let repo = Path::new(repo).canonicalize().unwrap_or_else(|_| PathBuf::from(repo));
+            let repo = dunce::canonicalize(repo).unwrap_or_else(|_| PathBuf::from(repo));
             parts.push(format!(
                 "--repo {}",
                 shell_words::quote(&repo.to_string_lossy())
@@ -560,7 +565,8 @@ impl SpecRefineArgs {
     /// `--output-dir` defaults to `specs`, so without it a campaign whose specs
     /// live elsewhere reads "ledger not found".
     fn status_command(&self, project_name: &str) -> String {
-        let output_dir = self.output_dir.canonicalize().unwrap_or_else(|_| self.output_dir.clone());
+        let output_dir =
+            dunce::canonicalize(&self.output_dir).unwrap_or_else(|_| self.output_dir.clone());
         format!(
             "ah spec status --project-name {} --output-dir {}",
             shell_words::quote(project_name),
@@ -739,11 +745,11 @@ impl SpecConsolidateArgs {
         let refine_args = self.to_refine_args(&project_name);
         let roster = refine_args.resolve_forwarded_reviewer_roster(&command, config).await?;
         let ledger_path = refine_args.bootstrap_refinement(&project_dir, None).await?;
-        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.clone());
+        let ledger_abs = dunce::canonicalize(&ledger_path).unwrap_or_else(|_| ledger_path.clone());
         let ledger_root = ledger_abs.parent().ok_or_else(|| {
             anyhow::anyhow!("invalid refinement ledger path: {}", ledger_abs.display())
         })?;
-        let project_abs = project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone());
+        let project_abs = dunce::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
         let repo_root = infer_refinement_repo_root(&project_dir)?;
 
         let mut args = vec!["consolidate".to_string()];
@@ -1576,8 +1582,10 @@ impl SpecRefineArgs {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("missing project name for the refinement campaign"))?;
         let repo_root = infer_refinement_repo_root(project_dir)?;
-        let project_abs = project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf());
-        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.to_path_buf());
+        let project_abs =
+            dunce::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        let ledger_abs =
+            dunce::canonicalize(ledger_path).unwrap_or_else(|_| ledger_path.to_path_buf());
         // The ledger root travels explicitly rather than being re-derived from
         // `--output-dir`: this side has already created the file, and the two
         // derivations must not be allowed to disagree about which ledger the
@@ -1667,8 +1675,9 @@ impl SpecRefineArgs {
             .ok_or_else(|| anyhow::anyhow!("missing project name for the refinement campaign"))?;
         let project_dir = self.output_dir.join(&project_name);
         let repo_root = infer_refinement_repo_root(&project_dir)?;
-        let workspace = repo_root.canonicalize().unwrap_or_else(|_| repo_root.clone());
-        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.to_path_buf());
+        let workspace = dunce::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+        let ledger_abs =
+            dunce::canonicalize(ledger_path).unwrap_or_else(|_| ledger_path.to_path_buf());
         // The ledger root travels explicitly rather than being re-derived from
         // `--output-dir`: this side has already created the file, and the two
         // derivations must not be allowed to disagree about which ledger the
@@ -1754,8 +1763,9 @@ impl SpecRefineArgs {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("missing project name for agentic refinement"))?;
         let repo_root = infer_refinement_repo_root(project_dir)?;
-        let workspace = repo_root.canonicalize().unwrap_or_else(|_| repo_root.clone());
-        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.to_path_buf());
+        let workspace = dunce::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+        let ledger_abs =
+            dunce::canonicalize(ledger_path).unwrap_or_else(|_| ledger_path.to_path_buf());
 
         let prompt = render_spec_refinement_driver_prompt(
             &repo_root,
@@ -8108,7 +8118,7 @@ write-off transition.\n";
         // (2) Deterministic stop: the invocation names the durable ledger, which
         //     is the substrate the four-signal gate is evaluated over. Without it
         //     the loop would have nothing authoritative to stop on.
-        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.clone());
+        let ledger_abs = dunce::canonicalize(&ledger_path).unwrap_or_else(|_| ledger_path.clone());
         let ledger_root = ledger_abs.parent().unwrap().to_string_lossy().to_string();
         assert!(
             exec_args.contains(&format!("--ledger-root={ledger_root}")),
@@ -8202,12 +8212,12 @@ write-off transition.\n";
             exec_args.contains(&"--rounds=3".to_string()),
             "{exec_args:?}"
         );
-        let project_abs = project_dir.canonicalize().unwrap_or_else(|_| project_dir.clone());
+        let project_abs = dunce::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
         assert!(
             exec_args.contains(&format!("--project-dir={}", project_abs.to_string_lossy())),
             "the guardrails read the project's documents, so the loop must be told where they are: {exec_args:?}"
         );
-        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.clone());
+        let ledger_abs = dunce::canonicalize(&ledger_path).unwrap_or_else(|_| ledger_path.clone());
         let ledger_root = ledger_abs.parent().unwrap().to_string_lossy().to_string();
         assert!(
             exec_args.contains(&format!("--ledger-root={ledger_root}")),
@@ -8944,14 +8954,22 @@ write-off transition.\n";
             .find_map(|arg| arg.strip_prefix("--guidance="))
             .expect("the campaign parameters travel as the supervisor's guidance");
 
-        let repo = tmp.path().canonicalize().unwrap();
-        let output_dir = tmp.path().join("specs").canonicalize().unwrap();
+        // The paths in their ordinary spelling, never Windows' `\\?\` verbatim
+        // form, and shell-quoted, as the supervisor runs the command through
+        // a shell: a Windows path's backslashes need the quotes, a temporary
+        // Unix path does not. Fails on Windows if the command carries the
+        // verbatim spelling `std::fs::canonicalize` returns there.
+        let quoted = |path: PathBuf| {
+            let path = dunce::canonicalize(path).unwrap().to_string_lossy().into_owned();
+            assert!(!path.starts_with(r"\\?\"), "{path}");
+            shell_words::quote(&path).into_owned()
+        };
+        let repo = quoted(tmp.path().to_path_buf());
+        let output_dir = quoted(tmp.path().join("specs"));
         let command = format!(
-            "ah --repo {} spec refine shared-vpn --project-name demo --output-dir {} \
-             --review-only --reviewers chatgpt,gemini:security --deep-think \
-             --browser-profile profile-1 --timeout 7200",
-            repo.display(),
-            output_dir.display()
+            "ah --repo {repo} spec refine shared-vpn --project-name demo --output-dir \
+             {output_dir} --review-only --reviewers chatgpt,gemini:security --deep-think \
+             --browser-profile profile-1 --timeout 7200"
         );
         assert!(
             guidance.contains(&command),
@@ -8960,8 +8978,7 @@ write-off transition.\n";
         assert!(guidance.contains("at most 3 review round(s)"), "{guidance}");
         assert!(
             guidance.contains(&format!(
-                "ah spec status --project-name demo --output-dir {}",
-                output_dir.display()
+                "ah spec status --project-name demo --output-dir {output_dir}"
             )),
             "{guidance}"
         );
@@ -9209,8 +9226,7 @@ write-off transition.\n";
         // (`ah-lib`'s own `--output-dir` → ledger derivation differs from the
         // native one by a directory level, which is exactly why this is not left
         // to be re-derived on the far side.)
-        let ledger_root = ledger_path
-            .canonicalize()
+        let ledger_root = dunce::canonicalize(&ledger_path)
             .unwrap_or_else(|_| ledger_path.clone())
             .parent()
             .unwrap()

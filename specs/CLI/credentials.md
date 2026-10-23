@@ -826,6 +826,38 @@ DESCRIPTION
   authorized executors. Never echoes a TOTP seed, generated code, or private key.
 ```
 
+### ah credentials enroll
+
+```text
+ah credentials enroll --request <REQUEST_ID> [--pages <FILE>] [--totp-key-stdin]
+                      [--browser <PATH>] [--headless] [--vault-passphrase <P>]
+                      [--server <NAME|URL>] [--slug <SLUG>] [--json]
+
+DESCRIPTION
+  Establish the hard credentials a completed Add-account login request asked for
+  (Credential-Automation M17; specs/Hard-Credential-Enrollment-and-Transfer.md § 1.5.1).
+  Completing the login on the server keeps the request's enrollment intent and names this
+  command; run it on the host that holds the account's Agent Browser Profile and vault.
+
+  passkey        A visible Chromium over the profile (<profile>/browsers/chromium) opens
+                 the provider's passkey page; a CDP virtual authenticator is installed only
+                 once the page is at the provider origin, the provider's own registration
+                 runs, and the new key is sealed as a SoftTokenCredential.
+  totp           The provider's authenticator-app setup: the seed (otpauth:// URI or setup
+                 key; SHA-1/6/30 only) is sealed first, then confirmed with a code from the
+                 sealed copy. --totp-key-stdin seals a pasted setup key instead (unconfirmed).
+  email_channel  Registers the account's login mailbox on --server, as
+                 `email-forwarding setup --mode manual` does, and prints the address once.
+
+  --pages is a JSON page contract with `passkey` {rp_id, origin, url, start?, success,
+  failure?, label?, timeout_seconds?} and `totp` {origin, url?, otpauth_uri?, setup_key?,
+  code_input, submit, success, failure?, label?, timeout_seconds?} members. --headless is
+  accepted only when every page is on a loopback mock. An intent that also asks for a
+  long-lived token mint is refused until M20. The intent is removed only when every
+  requested credential was established; on failure the command exits non-zero and keeps
+  the factors still missing for a retry. Never prints a seed, key or code.
+```
+
 ### ah credentials email-forwarding
 
 ```text

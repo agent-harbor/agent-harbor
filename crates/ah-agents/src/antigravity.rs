@@ -646,7 +646,16 @@ impl AgentExecutor for AntiGravityAgent {
         }
 
         let mut cmd = Command::new(&self.binary_path);
-        cmd.arg("--dangerously-skip-permissions");
+        // AH confines the process tree itself, so it always asks agy to skip
+        // its own permission prompts (specs/CLI/direct-launchers.md
+        // §"Permission posture"). An operator who already passed the same
+        // flag after `--` gets it once: the passthrough copy is appended later.
+        if !crate::passthrough_args::contains_option(
+            &config.passthrough_args,
+            &crate::passthrough_args::DANGEROUSLY_SKIP_PERMISSIONS,
+        ) {
+            cmd.arg("--dangerously-skip-permissions");
+        }
         // AH already confines this entire process tree according to the selected
         // sandbox profile. Disable AntiGravity's optional terminal containment
         // so there is one policy owner. Its internal command transport may still

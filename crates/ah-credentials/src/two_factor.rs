@@ -67,16 +67,23 @@ use crate::login_driver::{ChallengeHook, LoginChallenge};
 /// How unattended an account's logins may be — the "autonomy dial" the user (or
 /// org) sets per account or fleet-wide, trading convenience for granted trust
 /// (`specs/Credential-Automation.md` § "the autonomy dial").
+///
+/// Serialized kebab-case; the snake_case spelling of the REST contract's
+/// `LoginAutonomy` (`stored_factors`) is accepted on input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AutonomyLevel {
     /// Satisfy nothing unattended — raise a `LoginRequest` for every factor.
+    #[serde(alias = "human_always")]
     HumanAlways,
     /// AH may use stored factors: a TOTP seed or a WebAuthn soft-passkey.
+    #[serde(alias = "stored_factors")]
     StoredFactors,
     /// Additionally, AH may consume a scoped email OTP / magic link (M4).
+    #[serde(alias = "plus_email")]
     PlusEmail,
     /// Additionally, AH may consume an SMS OTP on an AH-controlled number.
+    #[serde(alias = "plus_sms")]
     PlusSms,
 }
 

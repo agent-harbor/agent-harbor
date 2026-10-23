@@ -236,6 +236,25 @@ pub mod codex;
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
 
+/// Cursor's native session stores (CLI `store.db`, agent transcripts, the IDE's
+/// `state.vscdb`), read as session records.
+pub mod cursor_session;
+
+/// GitHub Copilot Chat's sessions in VS Code (`chatSessions/<id>.json[l]`),
+/// read as session records.
+pub mod copilot_chat_session;
+
+/// Where VS Code and its forks keep their per-user state.
+pub mod vscode_user_dirs;
+
+/// Windsurf's Cascade conversations (`~/.codeium/windsurf/cascade/<id>.pb`),
+/// read as AntiGravity trajectories.
+pub mod windsurf_session;
+
+/// Zed's agent threads (`threads/threads.db`, the legacy LMDB store) and
+/// text threads, read as session records.
+pub mod zed_session;
+
 #[cfg(feature = "copilot-cli")]
 pub mod copilot;
 

@@ -753,12 +753,18 @@ dependencies = [
 name = "ah-account-limits"
 version = "0.6.16"
 dependencies = [
+ "ah-cred-test-server",
  "ah-domain-types",
+ "async-trait",
+ "httpdate",
  "proptest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 1.0.69",
+ "tokio",
+ "url",
  "uuid",
 ]
 
@@ -874,6 +880,7 @@ dependencies = [
  "hex",
  "libc",
  "llm-api-proxy",
+ "md-5",
  "prost",
  "regex",
  "reqwest 0.12.28",
@@ -904,6 +911,7 @@ dependencies = [
  "vt100",
  "which 6.0.3",
  "windows 0.52.0",
+ "zstd",
 ]
 
 [[package]]
@@ -1217,6 +1225,7 @@ dependencies = [
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
+ "ah-authenticator",
  "ah-automation-sessions",
  "ah-background-proc",
  "ah-bot-manager",
@@ -1759,6 +1768,7 @@ dependencies = [
  "libc",
  "log",
  "mockall 0.12.1",
+ "percent-encoding",
  "proptest",
  "rand_core 0.6.4",
  "regex",
@@ -11924,6 +11934,7 @@ dependencies = [
  "ah-rest-server",
  "ah-scenario-format",
  "ah-static-inject",
+ "ah-test-paths",
  "aho-corasick",
  "amp-poc-backend",
  "anthropic-ai-sdk",

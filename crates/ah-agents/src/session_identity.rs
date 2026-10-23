@@ -24,8 +24,13 @@
 //!   OpenCode SQLite: the selected `session` row's `directory`).
 //!   Otherwise a target whose store is keyed by working directory gets an
 //!   error naming `--cwd`. The process working directory is never consulted.
-//!   Several recorded workspaces are an error that lists them; a directory
-//!   that does not exist is an error unless `--allow-missing-cwd`.
+//!   Several recorded workspaces are an error that lists them (spellings of
+//!   one directory, `C:/w/p` and `C:\w\p`, are one workspace); a directory
+//!   that does not exist is an error unless `--allow-missing-cwd`. A recorded
+//!   directory is absolute or relative by the OS form it was written in
+//!   ([`ah_core::path_forms::is_absolute_in_any_form`]), not by the host's:
+//!   a Windows `C:\…` read on Linux is an absolute directory that is missing
+//!   there, not a relative one.
 //! - **Fidelity** (R8): [`FidelityReport`] carries what the text and JSON
 //!   results must always say.
 //!
@@ -38,6 +43,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ah_core::AgentType;
+use ah_core::path_forms;
 use serde::Serialize;
 
 use crate::agy_session::metadata::{AgyConversationMetadata, read_conversation_metadata};
@@ -180,6 +186,14 @@ impl TargetIdentityRules {
     ///   IDs must start with `ses` (opencode's `SessionID` schema) and are
     ///   generated as `ses_<12 hex><14 base62>`.
     /// - Goose: `sessions.db` rows record `working_dir`; lookup is by ID.
+    /// - Cursor: a read-only source (there is no Cursor writer); its ids are
+    ///   whatever Cursor recorded (UUIDs), and the cwd is recorded.
+    /// - VS Code Copilot Chat and Windsurf: read-only sources too; the session
+    ///   id is the file stem (`chatSessions/<id>.json[l]`, `cascade/<id>.pb`),
+    ///   and the workspace folder is recorded.
+    /// - Zed: a read-only source; the thread id is the store's (a UUID), and
+    ///   the first folder of the thread is recorded (a text thread records
+    ///   none).
     /// - AntiGravity: conversation IDs are UUIDs; the transcript writer
     ///   records no working directory.
     pub fn for_agent(agent: &AgentType) -> Self {
@@ -199,6 +213,10 @@ impl TargetIdentityRules {
             AgentType::AntiGravity => rules(SessionIdFormat::Uuid, false, CwdUse::Ignored),
             AgentType::Goose
             | AgentType::Copilot
+            | AgentType::Cursor
+            | AgentType::CopilotChat
+            | AgentType::Windsurf
+            | AgentType::Zed
             | AgentType::MockAgent
             | AgentType::Unknown(_) => rules(SessionIdFormat::Any, false, CwdUse::Recorded),
         }
@@ -306,6 +324,23 @@ impl SourceIdentity {
                 }
             }
         }
+        // A Cursor agent transcript records no working directory; its project
+        // directory and its tool calls' working directories name it
+        // (`cursor_session::paths::transcript_cwd`).
+        if *agent == AgentType::Cursor && identity.metadata_cwds.is_empty() {
+            let working_directories = events.iter().filter_map(|event| match &event.entry_type {
+                SessionEntryType::ToolUse { args, .. } => args
+                    .get("working_directory")
+                    .or_else(|| args.get("cwd"))
+                    .and_then(serde_json::Value::as_str),
+                _ => None,
+            });
+            if let Some((cwd, _)) =
+                crate::cursor_session::paths::transcript_cwd(path, working_directories)
+            {
+                identity.metadata_cwds.push(cwd);
+            }
+        }
         identity
     }
 
@@ -340,10 +375,7 @@ impl SourceIdentity {
             self.metadata_session_id = Some(id.to_string());
         }
         if let Some(directory) = &session.directory {
-            let directory = PathBuf::from(directory);
-            if !self.metadata_cwds.contains(&directory) {
-                self.metadata_cwds.push(directory);
-            }
+            self.add_metadata_cwd(PathBuf::from(directory));
         }
         if session.session_count > 1 {
             self.warnings.push(format!(
@@ -354,6 +386,16 @@ impl SourceIdentity {
             ));
         }
         self
+    }
+
+    /// Record `cwd` unless it is a spelling of a working directory already
+    /// recorded ([`path_forms::same_cwd`]): OpenCode writes a Windows
+    /// directory as `C:/w/p`, a session header may say `C:\w\p`, and one
+    /// directory is one workspace, not the "several workspaces" error.
+    fn add_metadata_cwd(&mut self, cwd: PathBuf) {
+        if !self.metadata_cwds.iter().any(|known| path_forms::same_cwd(known, &cwd)) {
+            self.metadata_cwds.push(cwd);
+        }
     }
 
     fn merge_agy_metadata(&mut self, metadata: AgyConversationMetadata) {
@@ -370,11 +412,7 @@ impl SourceIdentity {
         }
         for workspace in metadata.workspaces {
             match workspace.path {
-                Some(path) => {
-                    if !self.metadata_cwds.contains(&path) {
-                        self.metadata_cwds.push(path);
-                    }
-                }
+                Some(path) => self.add_metadata_cwd(path),
                 None => self.unusable_workspaces.push(workspace.uri),
             }
         }
@@ -400,6 +438,8 @@ fn line_identity(raw_json: Option<&str>) -> (Option<String>, Option<String>) {
 ///   `<id>.rollout.jsonl`.
 /// - Copilot (`session-state/<id>/events.jsonl`) and AHR recordings
 ///   (`<session-id>/events.ahr`): the parent directory.
+/// - Cursor: the `<id>` of `chats/<md5>/<id>/store.db`, or the stem of an
+///   agent transcript; none for the IDE's `state.vscdb`.
 /// - Gemini (`session-<timestamp>-<prefix>`) and Grok (`chat_history.jsonl`):
 ///   none; their IDs are only in the metadata.
 /// - Others: the file stem, unless generic.
@@ -430,6 +470,9 @@ pub fn path_session_id(agent: &AgentType, path: &Path) -> Option<String> {
                 .or_else(|| usable(stem).filter(|_| !stem.starts_with("rollout-")))
         }
         AgentType::Copilot => parent_name(),
+        // A CLI store's directory, a transcript's stem; the IDE store holds
+        // many conversations and names none.
+        AgentType::Cursor => crate::cursor_session::paths::conversation_id_from_path(path),
         AgentType::Gemini | AgentType::Grok => None,
         _ if stem == "events" && path.extension().is_some_and(|ext| ext == "ahr") => parent_name(),
         _ => usable(stem),
@@ -635,8 +678,16 @@ pub fn resolve_identity(
 
     // R4: working directory. The process cwd is never a candidate: a
     // relative recorded cwd would be resolved against it, so it is unusable.
-    let (absolute_cwds, relative_cwds): (Vec<PathBuf>, Vec<PathBuf>) =
-        source.metadata_cwds.iter().cloned().partition(|cwd| cwd.is_absolute());
+    // A recorded cwd is absolute by the form it was written in, not by this
+    // host's: a session is converted wherever it is imported or resumed
+    // (Fleet-Session-Archive.md), so `C:\w` read on Linux and `/home/u` read
+    // on Windows are absolute directories that may be missing here, not
+    // relative ones.
+    let (absolute_cwds, relative_cwds): (Vec<PathBuf>, Vec<PathBuf>) = source
+        .metadata_cwds
+        .iter()
+        .cloned()
+        .partition(|cwd| path_forms::is_absolute_in_any_form(cwd));
     let (cwd, cwd_source) = match &overrides.cwd {
         Some(flag) => (
             Some(std::path::absolute(flag).unwrap_or_else(|_| flag.clone())),
@@ -673,7 +724,11 @@ pub fn resolve_identity(
             }
         },
     };
-    let cwd_exists = cwd.as_deref().is_some_and(Path::is_dir);
+    // A directory absolute only in another OS's form (`C:\w` read on Linux,
+    // `/home/u` read on Windows) is missing on this host: `Path::is_dir`
+    // would resolve it against the process cwd (or, on Windows, the current
+    // drive), which is never used implicitly.
+    let cwd_exists = cwd.as_deref().is_some_and(|dir| dir.is_absolute() && dir.is_dir());
     if let (Some(dir), Some(from)) = (&cwd, cwd_source) {
         if !cwd_exists && rules.cwd != CwdUse::Ignored {
             if !overrides.allow_missing_cwd {
@@ -1374,6 +1429,136 @@ mod tests {
             assert_eq!(allowed.cwd.as_deref(), Some(gone.as_path()));
             assert!(!allowed.cwd_exists);
         }
+    }
+
+    /// An archived session is imported and resumed on any executor
+    /// (`specs/Fleet-Session-Archive.md`), so a recorded working directory is
+    /// absolute or relative by the form it was written in, not by the host
+    /// that reads it: a Windows `C:\…` on Linux and a `/home/…` on Windows
+    /// are absolute, missing directories rather than relative ones.
+    #[test]
+    fn recorded_cwds_are_absolute_by_the_form_they_were_written_in() {
+        for cwd in [
+            r"C:\w\p",
+            "C:/w/p",
+            r"\\server\share\p",
+            r"\\?\C:\w\p",
+            "/home/u/p",
+        ] {
+            let resolved = resolve_identity(
+                &source(Some(UUID_A), None, &[Path::new(cwd)]),
+                &IdentityOverrides {
+                    allow_missing_cwd: true,
+                    ..Default::default()
+                },
+                claude(),
+                "claude-code",
+            )
+            .unwrap_or_else(|err| panic!("{cwd}: {err}"));
+            assert_eq!(
+                (resolved.cwd.as_deref(), resolved.cwd_source),
+                (Some(Path::new(cwd)), Some(CwdSource::Metadata)),
+                "{cwd}"
+            );
+        }
+        // Relative in every form: resolving them would consult the process cwd
+        // (or, for `C:rel` and `\rel`, the current directory of a drive).
+        for cwd in ["some/rel", r"some\rel", "C:rel", r"\rel"] {
+            let err = resolve_identity(
+                &source(Some(UUID_A), None, &[Path::new(cwd)]),
+                &IdentityOverrides {
+                    allow_missing_cwd: true,
+                    ..Default::default()
+                },
+                claude(),
+                "claude-code",
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, IdentityError::NoWorkingDirectory { .. }),
+                "{cwd}: {err}"
+            );
+        }
+    }
+
+    /// A recorded directory that is absolute only in another OS's form is
+    /// missing on this host, even where the host would resolve it to an
+    /// existing directory: `/Users/u/Temp/x` read on Windows names
+    /// `<current drive>:\Users\u\Temp\x`, a directory the process's current
+    /// drive picked, which is never used implicitly.
+    #[cfg(windows)]
+    #[test]
+    fn a_posix_cwd_read_on_windows_is_missing_even_if_the_current_drive_has_it() {
+        use std::path::{Component, Prefix};
+
+        let (_temp, dir) = existing_dir();
+        let current = std::env::current_dir().unwrap();
+        let drive = |path: &Path| match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) => Some(letter.to_ascii_uppercase()),
+                _ => None,
+            },
+            _ => None,
+        };
+        // `/…` resolves against the current drive; the temporary directory
+        // must be on it for the POSIX spelling to name an existing directory.
+        let temp_drive = drive(&dir).expect("temp dir on a drive");
+        assert_eq!(drive(&current), Some(temp_drive), "{}", current.display());
+        let posix: String = dir
+            .components()
+            .skip(1)
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .filter(|part| part != "\\")
+            .fold(String::new(), |path, part| format!("{path}/{part}"));
+        assert!(Path::new(&posix).is_dir(), "{posix} resolves on this drive");
+
+        let src = source(Some(UUID_A), None, &[Path::new(&posix)]);
+        let err = resolve_identity(&src, &IdentityOverrides::default(), claude(), "claude-code")
+            .unwrap_err();
+        assert!(
+            matches!(err, IdentityError::MissingWorkingDirectory { .. }),
+            "{posix}: {err}"
+        );
+        let allowed = resolve_identity(
+            &src,
+            &IdentityOverrides {
+                allow_missing_cwd: true,
+                ..Default::default()
+            },
+            claude(),
+            "claude-code",
+        )
+        .unwrap();
+        assert_eq!(allowed.cwd.as_deref(), Some(Path::new(&posix)));
+        assert!(!allowed.cwd_exists);
+    }
+
+    /// OpenCode writes a Windows working directory with forward slashes; the
+    /// same directory recorded in another spelling is one workspace, not the
+    /// "several workspaces" error.
+    #[test]
+    fn one_directory_recorded_in_two_spellings_is_one_workspace() {
+        let session = OpenCodeSqliteSession {
+            id: "ses_0123456789abcdefghijklmnop".to_string(),
+            directory: Some("c:/w/p/".to_string()),
+            session_count: 1,
+        };
+        for recorded in [r"C:\w\p", r"\\?\C:\w\p"] {
+            let identity = source(None, None, &[Path::new(recorded)])
+                .with_opencode_session(Path::new("opencode.db"), &session);
+            assert_eq!(identity.metadata_cwds, vec![PathBuf::from(recorded)]);
+        }
+        // A different directory is still a second workspace.
+        let other = OpenCodeSqliteSession {
+            directory: Some("C:/w/q".to_string()),
+            ..session
+        };
+        let identity = source(None, None, &[Path::new(r"C:\w\p")])
+            .with_opencode_session(Path::new("opencode.db"), &other);
+        assert_eq!(
+            identity.metadata_cwds,
+            vec![PathBuf::from(r"C:\w\p"), PathBuf::from("C:/w/q")]
+        );
     }
 
     #[test]

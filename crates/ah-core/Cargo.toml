@@ -52,6 +52,9 @@ interprocess = { version = "2.0", features = ["tokio"] }
 lettre = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
+# Percent-decodes `file://` URIs a transcript records, host-independently
+# (`path_forms::file_uri_to_path_any_form`); already in the graph via `url`.
+percent-encoding = "2.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
 regex = "1.0"
 reqwest = { workspace = true }

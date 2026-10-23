@@ -52,6 +52,12 @@ const RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_RECORDED: Duration = Duration::fr
 const RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_STANDALONE: Duration = Duration::from_millis(500);
 const RAW_MITM_NOTIFICATION_SUBSCRIBER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `raw-tls-mitm-launch` waits, after its agent exits and its
+/// connections are drained, for the limit recorder's outstanding database writes
+/// (Account Limits Dashboard AL2b; [`llm_api_proxy::account_limits::AccountLimitRecorder::drain`]).
+/// A write normally takes milliseconds; the bound only keeps a locked or
+/// unreachable database from holding the agent's exit.
+const RAW_MITM_ACCOUNT_LIMITS_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Type alias for the optional expected event notification sender.
 /// When present, handlers will extract tool_use from LLM responses and
@@ -2508,6 +2514,7 @@ async fn run_raw_tls_mitm_launch(
     // `--account-credential` refuses the launch without side effects.
     let account_cache = build_account_cache_capture(&account_cache_args, &out_dir)?;
     let account_cache_ledger = account_cache.ledger.clone();
+    let account_limit_recorder = account_cache.limits.clone();
     let generated_ca = generate_ca("agent-harbor-raw-tls-mitm-launcher-ca")?;
     let (ca_cert_path, ca_key_path) = write_ca_to_dir(&generated_ca, &out_dir)?;
     #[cfg(unix)]
@@ -2933,6 +2940,22 @@ async fn run_raw_tls_mitm_launch(
             %error,
             "raw TLS MITM connection drain timed out; pending exchanges may be lost"
         );
+    }
+    // 2b. Wait, bounded, for the limit recorder's database writes (Account
+    //     Limits Dashboard AL2b). The connection handlers spawn them off the
+    //     response path, so the drained handlers above may have left the
+    //     last response's write running; a one-prompt session exits right
+    //     after that response and would otherwise lose it. The agent's exit
+    //     code is already fixed, and a write the bound cuts off is only
+    //     logged.
+    if let Some(recorder) = &account_limit_recorder {
+        if !recorder.drain(RAW_MITM_ACCOUNT_LIMITS_DRAIN_TIMEOUT).await {
+            tracing::warn!(
+                bound_ms = RAW_MITM_ACCOUNT_LIMITS_DRAIN_TIMEOUT.as_millis() as u64,
+                "account limit writes did not finish before the drain bound; the latest \
+                 limit observations may be lost"
+            );
+        }
     }
     if let Some((shutdown_handle, server_join)) = notification_server_handle {
         shutdown_handle.shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);

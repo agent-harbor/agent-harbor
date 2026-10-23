@@ -78,7 +78,7 @@ wait-out, which today read the merged snapshot.
 | Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet                                                      |
 | Passive recording of the agents' usage-call bodies      | ⚠     | AL8 implemented: `ah_account_limits::bodies` (the three body parsers, which AL12 reuses), recording in the MITM paths with `source = proxy_body` (`record_account_usage_body` in `mitm.rs`), and the usage fixtures in `ah-cred-test-server`. The live step is pending                                                                                                                              |
 | Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Refresh scheduler in the daemon                         | ☐      | AL10. Today: `ah credentials refresh-usage` loops in the foreground                                                                                                                                                                                                                                                                                                                                 |
+| Refresh scheduler in the daemon                         | ⚠     | AL10 implemented: `ah_rest_server::account_limits::scheduler` (opt-in, re-read every tick, adaptive jittered interval, `Retry-After` and backoff, the per-host cap, the signed-out stop), the collector framework in `ah-account-limits` with `anthropic.oauth_usage`, spawned by the daemon runtime only. The `just` recipe legs have not run yet                                                  |
 | Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                                                                                                                                                                                                                |
 | Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                                                                                                                 |
 | Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                                                                                                                         |
@@ -709,6 +709,10 @@ pub trait AccountLimitCollector: Send + Sync {
     fn id(&self) -> CollectorId; // e.g. "anthropic.oauth_usage"
     fn rank(&self) -> CollectorRank;
     fn supports(&self, account: &AccountRef) -> bool;
+    /// The host its calls go to, for the per-host cap.
+    fn host(&self, account: &AccountRef) -> String;
+    /// The windows a collection produces, for rule 5 (empty: never skipped).
+    fn expected_windows(&self, account: &AccountRef) -> Vec<(WindowKind, String)>;
     /// Never logs in, never prompts, never opens a visible window.
     async fn collect(&self, account: &AccountRef, ctx: &CollectContext)
         -> Result<CollectedLimits, CollectError>;
@@ -844,7 +848,21 @@ trait, with three implementations:
   (`Database::open_sqlite_path` in `rate_limit_wait.rs`). A MITM capture
   process has no session binding; its launcher passes the same three facts
   as `raw-tls-mitm-launch --account-limits-database`,
-  `--account-limits-device-id` and `--account-limits-agent`.
+  `--account-limits-device-id` and `--account-limits-agent`. Every
+  capture-wrapped launch on the host (the `ah <agent>` launchers and
+  `ah agent start`) enables the recorder this way (AL2b), and names the
+  stored account whose credential it projected into the agent's home, named
+  or selected, with `--credential-account`, so that its observations are
+  attributed to `<agent>:<account>`. A launch that projects no stored account
+  (environment credentials or the host login, or an implicit account whose
+  credential is unreadable; a `--home-isolation host` launch projects its
+  account into an AH-owned projection home and records it), for which no daemon database exists or no
+  device id resolves, or whose wrapper runs in a sandbox, devcontainer or VM
+  (where `daemon.sqlite` is hidden or absent) passes none of these options
+  and records nothing rather than guess; a sandboxed launch records through
+  sink (b) once AL15 lands. Before it exits, `raw-tls-mitm-launch` waits a
+  bounded time (2 s) for the recorder's outstanding writes, so the last
+  response of a one-prompt session is kept.
 - **(b) A bounded in-memory buffer (AL15).** Used when no database is known.
   The proxy flushes it to the daemon's
   `POST /api/v1/account-limits/observations:batch` on its loopback session
@@ -1010,7 +1028,11 @@ a second time. So it is not spawned beside `RateLimitWakeWorker` in
 (`crates/ah-cli/src/daemon/runtime.rs`) spawns it, next to the background
 credential-sync driver, and stops it on daemon exit in the same way. `ah
 server start` (`AccessPointArgs::run`, `crates/ah-cli/src/server/mod.rs`)
-never spawns it. Its interval driver follows `spawn_periodic_sync` in
+never spawns it. Neither do the server roles that reuse the daemon's
+`--no-access-point-loop` mode, the fleet hub and `ah server
+executor-gateway`: a durable fleet database, a durable or operator-managed
+fleet identity, or `--no-rest` marks a server
+(`AccessPointArgs::is_device_daemon`). Its interval driver follows `spawn_periodic_sync` in
 `crates/ah-server/src/vault_sync.rs`. The daemon runtime injects the
 collectors, including those that need the `ah` binary (the browser
 collector).
