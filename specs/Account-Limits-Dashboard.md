@@ -1099,7 +1099,10 @@ from other devices count):
   changes. It detects the change from the registry's modification time and
   the vault sync generation; it does not poll the provider to find out.
 - **Drift.** `Drift` records `last_outcome = drift`, backs off 6 h, and
-  surfaces as "collector needs update" on the dashboard.
+  surfaces as "collector needs update" on the dashboard. Once the opt-in
+  breakage telemetry entry of [Planned Changes](#planned-changes) lands, an
+  operator who has opted in also reports it, payload-free, through the
+  [Breakage Ingestion API](Breakage-Ingestion-API.md).
 
 **Manual refresh** (AL11: REST, CLI, the WebUI button) enqueues the account at the
 head of the queue. It is still subject to `backoff_until` and to the global
@@ -1916,3 +1919,19 @@ When the milestones complete, the following follow-ups apply:
 - The stale `x-codex-*-reset-after-seconds` wording in that spec and in the
   `limit_reset.rs` module documentation is updated to `-reset-at`, which
   Codex sends today.
+
+Backlog (enhancement, deferrable milestone AL22):
+
+- ☐ **Opt-in breakage telemetry (AL22).** Report collector drift (and the
+  persistent HTTP failures listed there) through the
+  [Breakage Ingestion API](Breakage-Ingestion-API.md), so maintainers see a
+  provider change fleet-wide instead of waiting for an operator to file it
+  by hand. The contract, the validator and the client outbox belong to that
+  spec (milestones BI1, BI1b, BI5 and BI5b); this campaign implements the
+  wiring against its § Account limits handoff: `DriftDetail` on `Drift`, a
+  typed status class on the HTTP failures, the scheduler, the proxy
+  recorder and the browser collector submitting to the daemon outbox, and
+  never forwarding the browser runtime's value-bearing `details`. Until
+  it lands, and on installations that have not opted in, parser drift is
+  still recorded by hand as an issue with the response shape (values
+  replaced).
