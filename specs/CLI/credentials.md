@@ -539,6 +539,16 @@ DESCRIPTION
   and no device revives a retired copy of it), and a later login under the same name
   replaces it.
 
+  An account this device's vault has sealed is also recorded as removed: a **deletion
+  tombstone** replaces its vault object, the next `push` (or background sync pass) uploads
+  it, and a `pull` on another device removes that device's copy and does not bring the
+  account back ([Deleting an account across
+  devices](../Credential-Minting-and-Sync.md#deleting-an-account-across-devices)). The
+  report says what happened to the vault side: `--json` `vault_removal` is `tombstoned`,
+  `not-synced` (the account was never sealed, so there is nothing to propagate),
+  `pending` (the vault could not be unlocked without a prompt; the removal is sealed by
+  the next unlocked push) or `holder-kept` (the proxy host's custody record stands).
+
 OPTIONS
   --service <NAME>              Remove the named service credential from the vault instead
   --force                       Remove the account even when its login mailbox cannot be revoked
@@ -604,11 +614,33 @@ DESCRIPTION
 ```text
 ah credentials device list
 ah credentials device rename <DEVICE_ID> <NAME>
+ah credentials device enroll [--server <NAME|URL>] [--device-name <NAME>] [--passphrase <P>]
+                             [--wait <SECONDS>] [--vault-fingerprint <FP>] [--no-pull]
+ah credentials device pending [--server <NAME|URL>]
+ah credentials device approve <FINGERPRINT> [--server <NAME|URL>] [--passphrase <P>]
 ah credentials device revoke <DEVICE_ID> [--passphrase <P>]
 
 DESCRIPTION
   Manage enrolled vault devices. `revoke` removes the device's wrapped UMK and rotates
   the UMK, requiring a passphrase.
+
+  `enroll` joins THIS host to the vault your other machines share (Self-Hosted-Fleet G2):
+  it posts a request to the server's blind enrollment relay, prints its fingerprint,
+  waits up to `--wait` seconds (default 900) for an approval, then joins, protects the
+  vault with a passphrase of this device's own (`--passphrase`, `AH_VAULT_PASSPHRASE` or a
+  prompt), unlocks it and pulls (`--no-pull` skips the pull). It needs `ah login` (or a
+  catalog server) and no vault on the host; a host that already has one is told to use
+  `ah credentials unlock`. `--vault-fingerprint` pins the vault the grant must come from
+  (`device list` shows it; at least 16 hex digits); a grant from another vault is refused
+  before anything is written.
+
+  `pending` lists the requests waiting for approval with their fingerprints.
+  `approve` runs on an enrolled device: it unlocks the vault and wraps its key to the
+  pending request whose fingerprint (at least the first 16 hex digits, as the joining
+  device shows it) the operator typed. A fingerprint that matches no request, or several,
+  approves nothing. There is no auto-approval.
+
+  `list` also prints the vault fingerprint (`vault_fingerprint` with `--json`).
 ```
 
 ### ah credentials unlock-method
@@ -726,11 +758,11 @@ DESCRIPTION
 
   **Per-credential outcomes.** Every credential a `push`, `pull` or `sync` pass looked at is
   accounted for with its tier, what happened and why. Text output prints a `per-credential
-  outcomes:` block, one line per credential (`synced`, `unchanged`, `materialized`, `kept-local`,
+  outcomes:` block, one line per credential (`synced`, `unchanged`, `materialized`, `kept-local`, `removed`,
   `skipped` with the reason, `REFUSED` followed by its dropped items). With `--json` the same data is
   `registry.outcomes[]`, each `{label, tier, status, reason?, dropped?[]}` (`label` is `name/agent`,
   `<profile>/browser-profile`, `<account>/2fa:<label>` or the object id of a service credential;
-  `status` is `synced|unchanged|materialized|kept-local|skipped|refused`; `dropped` items are
+  `status` is `synced|unchanged|materialized|kept-local|removed|skipped|refused`; `dropped` items are
   `{kind, what, reason}` naming a cookie or origin, never a value), and `registry.refused[]` lists the
   refusals as `label: reason`. A refusal is the policy working, not a failure: it does not make the
   command exit non-zero (a `skipped` browser profile or an unreadable factor store still does).

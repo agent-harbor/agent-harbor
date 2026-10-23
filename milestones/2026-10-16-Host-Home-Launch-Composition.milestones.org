@@ -873,5 +873,14 @@
     - crates/ah-cli/src/daemon/vault_sync_startup.rs - Background sync.
     - crates/ah-credentials/src/storage.rs - Encrypted account read.
 
+    NOTE (2026-10-23, Self-Hosted-Fleet M7): the registry-read seam, the daemon
+    background materialization and deletion tombstones landed there
+    (=vault_bridge::read_account_credentials_for_launch=, =sync::run_background_pass=):
+    an =.enc= account now launches through the unlocked vault (=AH_VAULT_PASSPHRASE=,
+    passphrase file or OS keystore; a locked vault fails naming the remedy) and
+    daemon-synced accounts are written into the registry. What remains here is
+    the host-HOME half: re-check that a pulled account launches in host mode
+    once HL5 lands, and the =e2e_pulled_account_launches_with_host_home= test.
+
 *** Outstanding Tasks
     - [ ] Decide whether this blocks the wrapper's launches once HL5 lands.
