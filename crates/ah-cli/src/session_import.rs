@@ -115,6 +115,7 @@ use ah_agents::session_watchers::{
     GrokSessionWatcher, OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType,
     SessionFileEvent,
 };
+use ah_core::{SESSION_INFO_PR_NUMBER, SESSION_INFO_PR_REPOSITORY, SESSION_INFO_PR_URL};
 use ah_recorder::format::{RecAgentEvent, Record, session_event_kind_tag};
 use ah_recorder::{AhrWriter, WriterConfig};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus};
@@ -460,6 +461,21 @@ struct SessionFields {
     git_branch: Option<String>,
     agent_version: Option<String>,
     model: Option<String>,
+    /// A pull request the session links (Claude Code `pr-link`): session
+    /// metadata the index keeps (Fleet-Session-Archive.md §4), under the
+    /// keys the session-file reader's `SessionInfo` uses
+    /// (`ah_core::SESSION_INFO_PR_*`). Not provenance: a session may link
+    /// several, and each is recorded where it appears.
+    pull_request: Option<LinkedPullRequest>,
+}
+
+/// A linked pull request: its URL, and its number and repository when the
+/// record names them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LinkedPullRequest {
+    url: String,
+    number: Option<u64>,
+    repository: Option<String>,
 }
 
 impl SessionFields {
@@ -485,6 +501,13 @@ impl SessionFields {
             agent_version: change(&mut self.agent_version, &observed.agent_version),
             model: change(&mut self.model, &observed.model),
             parent_relation: None,
+            pull_request: match &observed.pull_request {
+                Some(link) if self.pull_request.as_ref() != Some(link) => {
+                    self.pull_request = Some(link.clone());
+                    Some(link.clone())
+                }
+                _ => None,
+            },
         };
         if changes.parent_native_session_id.is_some() {
             if observed.parent_relation.is_some() {
@@ -518,11 +541,11 @@ impl SessionFields {
     }
 
     /// The fields as `(key, value)` pairs, in a fixed order.
-    fn entries(&self) -> Vec<(&'static str, String)> {
+    fn entries(&self) -> Vec<(&'static str, Value)> {
         let mut entries = Vec::new();
         let mut push = |key, value: &Option<String>| {
             if let Some(value) = value {
-                entries.push((key, value.clone()));
+                entries.push((key, json!(value)));
             }
         };
         push("native_session_id", &self.native_session_id);
@@ -538,8 +561,17 @@ impl SessionFields {
                     ParentRelation::SubAgent => "sub_agent",
                     ParentRelation::Fork => "fork",
                 }
-                .to_string(),
+                .into(),
             ));
+        }
+        if let Some(link) = &self.pull_request {
+            entries.push((SESSION_INFO_PR_URL, json!(link.url)));
+            if let Some(number) = link.number {
+                entries.push((SESSION_INFO_PR_NUMBER, json!(number)));
+            }
+            if let Some(repository) = &link.repository {
+                entries.push((SESSION_INFO_PR_REPOSITORY, json!(repository)));
+            }
         }
         entries
     }
@@ -1564,6 +1596,7 @@ fn project_claude_line(value: &Value, sub_agent: bool, projection: &mut RecordPr
         "assistant" => true,
         other => {
             projection.understood = is_claude_record_type(other);
+            claude_session_metadata(other, value, sub_agent, projection);
             return;
         }
     };
@@ -1614,6 +1647,43 @@ fn project_claude_line(value: &Value, sub_agent: bool, projection: &mut RecordPr
     }
     if lossy {
         projection.raw_reason = Some(RawRecordReason::PartiallyMapped);
+    }
+}
+
+/// The session fields Claude Code's own metadata records state
+/// (`docs/research/Claude-Session-File-Format.md`, "Records not converted by
+/// design"); the record itself is still carried raw.
+///
+/// - `pr-link` links a pull request (`prUrl`, `prNumber`, `prRepository`);
+///   most linked URLs appear nowhere else in the transcript, so they go in
+///   the session information, where the index reads session metadata. One
+///   without a URL links nothing.
+/// - `fork-context-ref` names the session a forked transcript was forked
+///   from (`parentSessionId`). A sub-agent transcript's parent is its
+///   directory's session, so the reference does not replace it there.
+fn claude_session_metadata(
+    record_type: &str,
+    value: &Value,
+    sub_agent: bool,
+    projection: &mut RecordProjection,
+) {
+    match record_type {
+        "pr-link" => {
+            if let Some(url) = non_empty_str(value.get("prUrl")) {
+                projection.fields.pull_request = Some(LinkedPullRequest {
+                    url,
+                    number: value.get("prNumber").and_then(Value::as_u64),
+                    repository: non_empty_str(value.get("prRepository")),
+                });
+            }
+        }
+        "fork-context-ref" if !sub_agent => {
+            if let Some(parent) = non_empty_str(value.get("parentSessionId")) {
+                projection.fields.parent_native_session_id = Some(parent);
+                projection.fields.parent_relation = Some(ParentRelation::Fork);
+            }
+        }
+        _ => {}
     }
 }
 

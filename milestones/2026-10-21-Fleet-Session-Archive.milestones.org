@@ -1969,8 +1969,8 @@ key paths and character-class skeletons, no value printed.
 - test_name: just test-rust-package-focused ah-cli --test session_import_fidelity
   file: Justfile
   description: Synthetic Claude, Codex and AntiGravity sessions (with a sub-agent, an unknown record type and a PR URL in a tool result) import with original timestamps, provenance, parent link, the unknown record carried raw, and the URL present in the AHR; and every other format the import reads (Gemini, Qwen, Copilot, Grok, Goose JSONL and sessions.db, OpenCode opencode.db and storage/, an AntiGravity trajectory store) keeps a record that maps to no event and a record of an unknown type raw, with timestamps, provenance (the OpenCode sub-agent's parent included) and the URL
-  status: passing 2026-10-22 (after merging origin/agents e79db663f1); 14 tests run, 14 passed (the three agents, nine *_keeps_every_record formats, prefix stability of every JSONL format over every line prefix plus a partial line, and the CLI JSON result); frames numbered from 1, every payload decodes as SessionEvent, and the server's visit_session_events visits every frame
-  falsifying_mutation: stamping SessionInfo with now() again makes the timestamp assertion fail. Confirmed 2026-10-22: with push_session_info stamping Utc::now(), 13 of 14 tests failed (12 at "frame 1 (the session information) carries the first native record's timestamp", the prefix test at a non-prefix); dropping a record that maps to no event (the watchers' behaviour, None instead of NoSessionEvent in FrameBuilder::push_record) made 11 of 14 fail at "is carried raw once"; both reverted, the file byte-identical
+  status: passing 2026-10-23 (after merging origin/agents 9e0a0c0def, FSA2 round E); 15 tests run, 15 passed (the three agents, a forked Claude Code transcript with a linked PR, nine *_keeps_every_record formats, prefix stability of every JSONL format over every line prefix plus a partial line, and the CLI JSON result); frames numbered from 1, every payload decodes as SessionEvent, and the server's visit_session_events visits every frame
+  falsifying_mutation: stamping SessionInfo with now() again makes the timestamp assertion fail. Confirmed 2026-10-22: with push_session_info stamping Utc::now(), 13 of 14 tests failed (12 at "frame 1 (the session information) carries the first native record's timestamp", the prefix test at a non-prefix); dropping a record that maps to no event (the watchers' behaviour, None instead of NoSessionEvent in FrameBuilder::push_record) made 11 of 14 fail at "is carried raw once"; both reverted, the file byte-identical; not reading Claude Code's =pr-link= and =fork-context-ref= (claude_session_metadata not called) failed claude_code_fork_keeps_its_origin_and_linked_pull_request, reverted (2026-10-23)
 - test_name: just test-rust-package-focused ah-cli --test session_migration_cli
   file: Justfile
   description: Native-Session-Migration's trap and requirement tests still pass with the shared read path made crate-visible
@@ -2080,6 +2080,11 @@ format pins it (=*_keeps_every_record=).
 Sub-agents and parents:
 - A Claude transcript under =<id>/subagents/= has the file stem as its
   native id and the records' =sessionId= (= the directory) as its parent.
+- A forked Claude transcript names its origin in =fork-context-ref=
+  (=parentSessionId=, relation =fork=), and a =pr-link= with a URL adds
+  =pr_url=, =pr_number= and =pr_repository= to the session information
+  (FSA2 round E asked for both; the records are also kept raw). Pinned by
+  =claude_code_fork_keeps_its_origin_and_linked_pull_request=.
 - A Codex rollout names its parent in =parent_thread_id= or
   =source.subagent.thread_spawn.parent_thread_id= (=sub_agent=), or in
   =forked_from_id= (=fork=).

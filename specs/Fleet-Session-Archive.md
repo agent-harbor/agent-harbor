@@ -198,6 +198,8 @@ for each session file:
     parent's `sessionId`, so the sub-agent's native session id is the file
     stem (the per-agent path rule, which federated hits also use), and
     importing a session imports its sub-agent transcripts too.
+    A forked transcript names the session it was forked from in a
+    `fork-context-ref` record (`parentSessionId`, relation `fork`).
   - Codex: every thread is a rollout of its own. A spawned sub-agent's
     `session_meta` names its parent in `parent_thread_id` or
     `source.subagent.thread_spawn.parent_thread_id`; a fork names its
@@ -293,6 +295,10 @@ for each session file:
     with every field known before the first record is read; another follows
     whenever a record reveals or changes a field, carrying only the changed
     fields. A branch switch part-way is therefore kept.
+    A pull request the session links (a Claude Code `pr-link`) is session
+    information too: `pr_url`, `pr_number`, `pr_repository`, the keys of the
+    session-file reader's `SessionInfo`, so the index reads it as session
+    metadata (§4); the `pr-link` record is also kept raw.
   - A native record without a `SessionEvent` mapping is a `Log` event at
     `debug` level whose message is the native record verbatim, with
     `ah_import` `{"record": "native", "native_type", "reason"}`. The reason is

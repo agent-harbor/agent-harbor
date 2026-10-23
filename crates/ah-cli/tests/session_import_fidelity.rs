@@ -449,6 +449,86 @@ async fn claude_code_session_imports_faithfully() {
     );
 }
 
+const CLAUDE_FORK_SESSION: &str = "11111111-2222-4333-8444-666666666666";
+const CLAUDE_LINKED_PR: &str = "https://github.com/example-org/example-repo/pull/4343";
+
+/// A forked Claude Code transcript that links a pull request: the fork names
+/// its origin in a `fork-context-ref` record, and the link is a `pr-link`
+/// record whose URL appears nowhere else (FSA2 round E: both are Claude
+/// Code's own metadata records, which the session watcher ignores by design).
+fn claude_fork_lines() -> Vec<String> {
+    let record = |fields: Value| {
+        let mut record = json!({"sessionId": CLAUDE_FORK_SESSION, "cwd": "/synthetic/claude-work",
+                                "version": "9.9.1", "gitBranch": "fsa-branch"});
+        for (key, value) in fields.as_object().expect("object") {
+            record[key] = value.clone();
+        }
+        record.to_string()
+    };
+    vec![
+        // The key set of the record Claude Code writes, without session fields.
+        json!({"type": "fork-context-ref", "agentId": "agent-fork", "contextLength": 2,
+               "parentLastUuid": "u2", "parentSessionId": CLAUDE_SESSION})
+        .to_string(),
+        record(
+            json!({"type": "user", "uuid": "f1", "timestamp": CLAUDE_TIMES[0],
+                      "message": {"role": "user", "content": "Continue the PR."}}),
+        ),
+        record(
+            json!({"type": "pr-link", "prNumber": 4343, "prUrl": CLAUDE_LINKED_PR,
+                      "prRepository": "example-org/example-repo", "timestamp": CLAUDE_TIMES[1]}),
+        ),
+        record(
+            json!({"type": "assistant", "uuid": "f2", "timestamp": CLAUDE_TIMES[2],
+                      "message": {"role": "assistant", "model": "claude-synthetic-1",
+                                  "content": [{"type": "text", "text": "Continued."}]}}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn claude_code_fork_keeps_its_origin_and_linked_pull_request() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "claude_code_fork_keeps_its_origin_and_linked_pull_request",
+    );
+    let temp = TempDir::new().expect("temp dir");
+    let input = temp.path().join(format!(
+        "projects/-synthetic-claude-work/{CLAUDE_FORK_SESSION}.jsonl"
+    ));
+    write_lines(&input, &claude_fork_lines());
+    let output = temp.path().join("out/claude-fork.ahr");
+
+    let result = import(&mut log, &input, SessionFileAgent::ClaudeCode, &output).await;
+
+    let provenance = &result.provenance;
+    assert_eq!(provenance.native_session_id, CLAUDE_FORK_SESSION);
+    assert_eq!(
+        provenance.parent_native_session_id.as_deref(),
+        Some(CLAUDE_SESSION)
+    );
+    assert_eq!(provenance.parent_relation, Some(ParentRelation::Fork));
+    let frames = read_frames(&output);
+    assert_frame_contract(&mut log, &output, &frames);
+    let infos = session_info(&frames);
+    assert!(
+        infos.iter().any(|info| info["parent_native_session_id"] == CLAUDE_SESSION
+            && info["parent_relation"] == "fork"),
+        "the AHR records the fork's origin"
+    );
+    let link = infos
+        .iter()
+        .find(|info| info.get("pr_url").is_some())
+        .expect("the linked pull request is session information");
+    assert_eq!(link["pr_url"], CLAUDE_LINKED_PR);
+    assert_eq!(link["pr_number"], 4343);
+    assert_eq!(link["pr_repository"], "example-org/example-repo");
+    // Both metadata records are also kept verbatim.
+    let lines = claude_fork_lines();
+    assert_line_raw(&frames, &lines[0], "no_session_event");
+    assert_line_raw(&frames, &lines[2], "no_session_event");
+}
+
 // ---------------------------------------------------------------------------
 // Codex
 // ---------------------------------------------------------------------------
