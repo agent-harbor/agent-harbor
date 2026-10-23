@@ -213,7 +213,8 @@ pub enum CollectError {
     /// The account is signed out (a login page, or no session).
     #[error("the account is signed out")]
     SignedOut,
-    /// The provider refused the credential (401/403, or revoked).
+    /// The provider refused the credential (a 401, or revoked). A usage
+    /// endpoint's 403 is [`CollectError::NoUsageScope`] instead.
     #[error("the provider refused the account's credential")]
     Invalid,
     /// The provider throttled the call (429, or a `Retry-After`).
