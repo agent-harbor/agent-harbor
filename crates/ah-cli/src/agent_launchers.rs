@@ -1884,6 +1884,137 @@ pub(crate) fn with_proxy_note_args(
     wrapper_args
 }
 
+/// What a capture-wrapped launch hands the wrapper's limit recorder
+/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+/// proxy", milestone AL2b): the daemon database the observations go to, this
+/// device's id, and the stored account (of `agent`) whose credential the
+/// launch projected, so that every observation is attributed to
+/// `<agent>:<account>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountLimitsRecording {
+    /// The daemon database (`ah_local_db::Database::default_daemon_path`).
+    pub database: PathBuf,
+    /// This device's id, as the base-URL proxy path stamps it.
+    pub device_id: String,
+    /// The agent whose account the observations name.
+    pub agent: AgentSoftware,
+    /// The stored account the launch runs on.
+    pub account: String,
+}
+
+impl AccountLimitsRecording {
+    /// The recording of a launch, or `None` — and a debug line saying why —
+    /// when one of its parts is missing: then nothing is recorded, rather
+    /// than observations attributed to a guessed account or written to a
+    /// guessed database.
+    ///
+    /// - `account` is the stored account whose credential the launch
+    ///   projected; `None` for an environment-credential launch, whose
+    ///   account Agent Harbor does not know.
+    /// - `database` is the daemon database the launch resolved. It must
+    ///   already exist: the daemon creates and migrates it, and a launch
+    ///   must not create one at a path the daemon does not read. A path that
+    ///   is not UTF-8 cannot be handed over as one argument intact, and is
+    ///   treated as no database rather than as a lossy, different path.
+    /// - `device_id` resolves this device's id. It is asked only when the
+    ///   rest is present, since resolving it reads the configuration.
+    pub fn for_launch(
+        agent: AgentSoftware,
+        account: Option<&str>,
+        database: Option<&std::path::Path>,
+        device_id: impl FnOnce() -> Option<String>,
+    ) -> Option<Self> {
+        let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) else {
+            tracing::debug!(
+                %agent,
+                "account limits: the launch runs on no stored account, so its capture wrapper \
+                 records no limits"
+            );
+            return None;
+        };
+        let Some(database) = database.filter(|path| path.is_file() && path.to_str().is_some())
+        else {
+            tracing::debug!(
+                %agent,
+                database = ?database,
+                "account limits: no daemon database exists, so the capture wrapper records no \
+                 limits"
+            );
+            return None;
+        };
+        let Some(device_id) =
+            device_id().map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
+        else {
+            tracing::debug!(
+                %agent,
+                "account limits: no device id, so the capture wrapper records no limits"
+            );
+            return None;
+        };
+        Some(Self {
+            database: database.to_path_buf(),
+            device_id,
+            agent,
+            account: account.to_string(),
+        })
+    }
+}
+
+/// The wrapper options that name an account the MITM attributes traffic to:
+/// with one of them the wrapper already knows the account, and a second name
+/// would only compete with it.
+const WRAPPER_ACCOUNT_OPTIONS: &[&str] = &[
+    "--credential-account",
+    "--account-credential",
+    "--active-account",
+    "--active-account-file",
+];
+
+/// Add the limit recorder's options (milestone AL2b) to a transparent-capture
+/// wrapper command line built by
+/// [`wrap_command_with_transparent_request_capture_backend`]:
+/// `--account-limits-database`, `--account-limits-device-id`,
+/// `--account-limits-agent`, and `--credential-account` naming the launch's
+/// stored account unless the line already names an account
+/// ([`WRAPPER_ACCOUNT_OPTIONS`]). `llm-api-proxy` builds its recorder only
+/// from all three `--account-limits-*` options, and attributes what it
+/// records to the active `--account-credential` profile, else to
+/// `--credential-account`.
+///
+/// Without a `recording` the line is returned unchanged, as is a line
+/// without the `--` that starts the child command. Every option is written
+/// as one `--option=value` token, so that no value (an account name, a path)
+/// can be read as an option of its own. None of them is a secret.
+pub(crate) fn with_account_limits_args(
+    mut wrapper_args: Vec<String>,
+    recording: Option<&AccountLimitsRecording>,
+) -> Vec<String> {
+    let Some(recording) = recording else {
+        return wrapper_args;
+    };
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let names_an_account = wrapper_args[..separator].iter().any(|arg| {
+        WRAPPER_ACCOUNT_OPTIONS.iter().any(|option| {
+            arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+        })
+    });
+    let mut inserted = vec![
+        format!(
+            "--account-limits-database={}",
+            recording.database.to_string_lossy()
+        ),
+        format!("--account-limits-device-id={}", recording.device_id),
+        format!("--account-limits-agent={}", recording.agent.cli_arg()),
+    ];
+    if !names_an_account {
+        inserted.push(format!("--credential-account={}", recording.account));
+    }
+    wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
 /// Detect the real agent binary nested in an ACP client command.
 ///
 /// `ah_agents::acp::prepare_launch` passes it as
@@ -2774,6 +2905,240 @@ mod tests {
     use super::*;
 
     use std::path::{Path, PathBuf};
+
+    /// A wrapper command line as `wrap_command_with_transparent_request_capture_backend`
+    /// shapes it: wrapper options, `--`, the child command.
+    fn wrapper_line(options: &[&str]) -> Vec<String> {
+        let mut line: Vec<String> = ["raw-tls-mitm-launch", "--out-dir", "/capture"]
+            .iter()
+            .chain(options)
+            .map(|arg| arg.to_string())
+            .collect();
+        line.extend(["--", "claude", "--print"].map(String::from));
+        line
+    }
+
+    /// The `--option=value` tokens of a wrapper line before its `--`.
+    fn wrapper_options(line: &[String]) -> Vec<&str> {
+        let separator = line.iter().position(|arg| arg == "--").expect("a `--`");
+        line[..separator].iter().map(String::as_str).collect()
+    }
+
+    /// Account Limits Dashboard AL2b: a launch on a stored account hands the
+    /// capture wrapper all three `--account-limits-*` options and names the
+    /// account, so `llm-api-proxy` builds its recorder and attributes every
+    /// observation to `claude:<account>`; a launch on no stored account, with
+    /// no daemon database or no device id hands it none of them. All values
+    /// are invented.
+    #[test]
+    fn the_capture_wrapper_records_limits_only_for_a_stored_account() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        let device = || Some("device-fixture-al2b".to_string());
+
+        // ---- a stored account: all four options, before the child command ----
+        let recording = AccountLimitsRecording::for_launch(
+            AgentSoftware::Claude,
+            Some("work-fixture"),
+            Some(&database),
+            device,
+        )
+        .expect("a stored account with a database and a device id records");
+        let line = with_account_limits_args(wrapper_line(&[]), Some(&recording));
+        let options = wrapper_options(&line);
+        for expected in [
+            format!("--account-limits-database={}", database.to_string_lossy()),
+            "--account-limits-device-id=device-fixture-al2b".to_string(),
+            "--account-limits-agent=claude".to_string(),
+            "--credential-account=work-fixture".to_string(),
+        ] {
+            assert!(
+                options.contains(&expected.as_str()),
+                "{expected} is a wrapper option: {line:?}"
+            );
+        }
+        assert_eq!(
+            &line[line.len() - 3..],
+            ["--", "claude", "--print"],
+            "the child command is unchanged"
+        );
+
+        // ---- a line that already names the account keeps its own ----
+        for named in [
+            "--account-credential=work-fixture=/profiles/a.json",
+            "--active-account-file=/run/active",
+            "--credential-account=work-other",
+        ] {
+            let line = with_account_limits_args(wrapper_line(&[named]), Some(&recording));
+            let options = wrapper_options(&line);
+            assert!(
+                !options.contains(&"--credential-account=work-fixture"),
+                "{named}: no second account name: {line:?}"
+            );
+            assert!(
+                options.contains(&"--account-limits-agent=claude"),
+                "{named}: the recorder is still configured: {line:?}"
+            );
+        }
+
+        // ---- no stored account: no option, and the device id is not resolved ----
+        let resolved = std::cell::Cell::new(false);
+        let none = AccountLimitsRecording::for_launch(
+            AgentSoftware::Claude,
+            None,
+            Some(&database),
+            || {
+                resolved.set(true);
+                Some("device-fixture-al2b".to_string())
+            },
+        );
+        assert_eq!(
+            none, None,
+            "an environment-credential launch records nothing"
+        );
+        assert!(!resolved.get(), "no device id is resolved for it");
+        assert_eq!(
+            with_account_limits_args(wrapper_line(&[]), none.as_ref()),
+            wrapper_line(&[]),
+            "and its wrapper line is unchanged"
+        );
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("  "),
+                Some(&database),
+                device
+            ),
+            None,
+            "a blank account name is no account"
+        );
+
+        // ---- no daemon database, or no device id: nothing either ----
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                Some(&dir.path().join("missing.sqlite")),
+                device,
+            ),
+            None,
+            "a database the daemon never created is not created by a launch"
+        );
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                None,
+                device
+            ),
+            None
+        );
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                Some(&database),
+                || None,
+            ),
+            None,
+            "an unresolvable device id records nothing"
+        );
+
+        // ---- a line without `--` is left alone ----
+        let bare = vec!["raw-tls-mitm-launch".to_string()];
+        assert_eq!(
+            with_account_limits_args(bare.clone(), Some(&recording)),
+            bare
+        );
+    }
+
+    /// `llm-api-proxy` refuses a launch whose `--account-limits-agent` it
+    /// cannot parse, so the spelling the wrapper is given must parse back to
+    /// the same agent for every agent a launch can run.
+    #[test]
+    fn every_agent_spelling_handed_to_the_limit_recorder_parses_back() {
+        for agent in AgentSoftware::all() {
+            assert_eq!(
+                agent.cli_arg().parse::<AgentSoftware>().ok(),
+                Some(*agent),
+                "{} parses back",
+                agent.cli_arg()
+            );
+        }
+    }
+
+    /// A daemon database whose path is not UTF-8 cannot travel as one intact
+    /// `--account-limits-database=` token, and a lossy spelling would name
+    /// another file the recorder then creates: no recording instead. (Linux
+    /// only: macOS file systems refuse such names.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_daemon_database_whose_path_is_not_utf8_records_nothing() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join(std::ffi::OsStr::from_bytes(b"daemon-\xff.sqlite"));
+        std::fs::write(&database, b"").expect("a daemon database file");
+        assert_eq!(
+            AccountLimitsRecording::for_launch(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                Some(&database),
+                || Some("device-fixture-al2b".to_string()),
+            ),
+            None
+        );
+    }
+
+    /// Every agent's capture-wrapped launch takes the same path to the
+    /// recorder (`prepare_agent_command_with_optional_request_capture` adds
+    /// these options for whichever agent it wraps), so each agent's wrapper
+    /// line names that agent, and its stored account, and nothing else
+    /// differs. The three agents the operator checks live are spelled out.
+    #[test]
+    fn every_agents_wrapper_line_names_that_agent_for_the_limit_recorder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        let line_for = |agent: AgentSoftware| {
+            let recording = AccountLimitsRecording::for_launch(
+                agent,
+                Some("work-fixture"),
+                Some(&database),
+                || Some("device-fixture-al2b".to_string()),
+            )
+            .expect("a stored account records");
+            with_account_limits_args(wrapper_line(&[]), Some(&recording))
+        };
+        for (agent, spelling) in [
+            (AgentSoftware::Claude, "claude"),
+            (AgentSoftware::Codex, "codex"),
+            (AgentSoftware::Gemini, "gemini"),
+        ] {
+            let line = line_for(agent);
+            let options = wrapper_options(&line);
+            assert!(
+                options.contains(&format!("--account-limits-agent={spelling}").as_str()),
+                "{agent}: {line:?}"
+            );
+            assert!(
+                options.contains(&"--credential-account=work-fixture"),
+                "{agent}: {line:?}"
+            );
+        }
+        for agent in AgentSoftware::all() {
+            let line = line_for(*agent);
+            let agent_options: Vec<&str> = wrapper_options(&line)
+                .into_iter()
+                .filter(|option| option.starts_with("--account-limits-agent="))
+                .collect();
+            assert_eq!(
+                agent_options,
+                [format!("--account-limits-agent={}", agent.cli_arg()).as_str()],
+                "exactly one agent option, naming {agent}"
+            );
+        }
+    }
 
     /// Agent notification channel M9: the monitor bootstrap reaches the
     /// transparent-capture wrapper as its own options — the spec and the

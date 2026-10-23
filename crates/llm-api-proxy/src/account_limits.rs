@@ -21,7 +21,11 @@
 //!
 //! The parse runs on the response path (it is a few map lookups); the write
 //! is spawned off it. A sink failure is logged at debug level and never
-//! changes the proxied request's status, body or outcome.
+//! changes the proxied request's status, body or outcome. The spawned writes
+//! are tracked, so that a process about to exit can wait for them, for a
+//! bounded time, with [`AccountLimitRecorder::drain`] (milestone AL2b: the
+//! last response of a short `raw-tls-mitm-launch` session is otherwise lost
+//! when the process exits right after its agent).
 //!
 //! **Bodies** (milestone AL8). When an agent's own usage call passes through
 //! the MITM proxy (Claude Code's `/api/oauth/usage`, Codex's
@@ -41,6 +45,7 @@ use std::fmt;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ah_account_limits::{
     CredentialShape, LimitSource, ObservedAccount, UsageBodyError, UsageEndpoint,
@@ -50,6 +55,7 @@ use ah_domain_types::{AgentSoftware, account_label};
 use ah_local_db::{AccountLimitStore, Database, PoolConfig};
 use anyhow::Context as _;
 use futures::future::BoxFuture;
+use tokio_util::task::TaskTracker;
 use tracing::debug;
 
 use crate::rate_limit_wait::SessionAccountBinding;
@@ -146,11 +152,16 @@ impl AccountLimitSink for DaemonDatabaseSink {
 
 /// Records the limit headers of one proxy session's (or one MITM capture
 /// process's) responses.
+///
+/// Clones share one set of outstanding writes, so [`Self::drain`] on any
+/// clone waits for the writes every clone spawned.
 #[derive(Debug, Clone)]
 pub struct AccountLimitRecorder {
     sink: Arc<dyn AccountLimitSink>,
     agent: AgentSoftware,
     device_id: String,
+    /// The writes [`Self::spawn_record`] spawned that have not finished.
+    pending: TaskTracker,
 }
 
 impl AccountLimitRecorder {
@@ -161,7 +172,36 @@ impl AccountLimitRecorder {
             sink,
             agent,
             device_id,
+            pending: TaskTracker::new(),
         }
+    }
+
+    /// Wait, at most `bound`, for every write this recorder (or a clone of
+    /// it) has spawned so far, and for any spawned while waiting. `true` when
+    /// none is left; `false` when the bound ran out first. The writes still
+    /// running are then left to the runtime, and are lost if the process
+    /// exits.
+    ///
+    /// A process about to exit calls this once its connections are drained
+    /// (`raw-tls-mitm-launch`, milestone AL2b): the writes are spawned off the
+    /// response path, so without it the observations of the last responses
+    /// die with the runtime. The bound keeps a slow or locked database from
+    /// holding the exit: the caller's own outcome never waits longer than
+    /// `bound` for the recorder. Recording after a drain still works, and a
+    /// later drain waits for those writes too.
+    pub async fn drain(&self, bound: Duration) -> bool {
+        // `close` only lets `wait` finish once the tracker is empty; it does
+        // not refuse later spawns, which keep being tracked.
+        self.pending.close();
+        let drained = tokio::time::timeout(bound, self.pending.wait()).await.is_ok();
+        if !drained {
+            debug!(
+                pending = self.pending.len(),
+                bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+                "account limits: writes were still running when the drain bound ran out"
+            );
+        }
+        drained
     }
 
     /// The recorder of a `/prepare-session` session: sink (a) when the
@@ -324,7 +364,7 @@ impl AccountLimitRecorder {
             return;
         }
         let sink = Arc::clone(&self.sink);
-        tokio::spawn(async move {
+        self.pending.spawn(async move {
             let count = observations.len();
             if let Err(error) = sink.record(observations).await {
                 debug!(
@@ -804,5 +844,132 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    /// A sink whose write takes `delay`, or never finishes (`None`), before
+    /// it lands in memory: the slow or locked database a short session's
+    /// last write meets. Test-only, like [`MemorySink`]: what is checked is
+    /// whether the recorder waits for its spawned writes, not the database.
+    #[derive(Debug)]
+    struct SlowSink {
+        delay: Option<Duration>,
+        written: std::sync::Mutex<Vec<WindowObservation>>,
+    }
+
+    impl SlowSink {
+        fn new(delay: Option<Duration>) -> Arc<Self> {
+            Arc::new(Self {
+                delay,
+                written: std::sync::Mutex::default(),
+            })
+        }
+
+        fn written(&self) -> usize {
+            self.written.lock().expect("sink lock").len()
+        }
+    }
+
+    impl AccountLimitSink for SlowSink {
+        fn record(
+            &self,
+            observations: Vec<WindowObservation>,
+        ) -> BoxFuture<'_, anyhow::Result<()>> {
+            Box::pin(async move {
+                match self.delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => futures::future::pending::<()>().await,
+                }
+                self.written.lock().expect("sink lock").extend(observations);
+                Ok(())
+            })
+        }
+    }
+
+    const FIVE_HOUR_HEADER: [(&str, &str); 1] =
+        [("anthropic-ratelimit-unified-5h-utilization", "0.5")];
+
+    /// Milestone AL2b, the residual risk of a short session: a write spawned
+    /// for the last response is lost when the runtime ends right after it
+    /// (as `raw-tls-mitm-launch` ends right after its agent), and is kept
+    /// when the process drains the recorder first. Both halves run the same
+    /// slow write on a fresh runtime that is dropped when `block_on` returns.
+    #[test]
+    fn a_drain_keeps_the_last_write_that_an_exiting_runtime_would_lose() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime")
+        };
+        let delay = Some(Duration::from_millis(200));
+
+        // ---- without a drain: the write dies with the runtime ----
+        let sink = SlowSink::new(delay);
+        let recorder =
+            AccountLimitRecorder::new(sink.clone(), AgentSoftware::Claude, "device-a".into());
+        runtime().block_on(async {
+            recorder.record_response("work-a", None, FIVE_HOUR_HEADER);
+        });
+        assert_eq!(
+            sink.written(),
+            0,
+            "the spawned write did not survive the runtime"
+        );
+
+        // ---- with a drain: the write lands before the runtime ends ----
+        let sink = SlowSink::new(delay);
+        let recorder =
+            AccountLimitRecorder::new(sink.clone(), AgentSoftware::Claude, "device-a".into());
+        let drained = runtime().block_on(async {
+            recorder.record_response("work-a", None, FIVE_HOUR_HEADER);
+            // A clone's drain waits for the original's writes.
+            recorder.clone().drain(Duration::from_secs(30)).await
+        });
+        assert!(drained, "the drain saw the write finish");
+        assert_eq!(sink.written(), 1, "the last response's window was written");
+
+        // ---- and recording after a drain is still tracked ----
+        let drained = runtime().block_on(async {
+            recorder.record_response("work-a", None, FIVE_HOUR_HEADER);
+            recorder.drain(Duration::from_secs(30)).await
+        });
+        assert!(drained);
+        assert_eq!(
+            sink.written(),
+            2,
+            "a write after the first drain is waited for too"
+        );
+    }
+
+    /// The drain never holds the caller longer than its bound: a write that
+    /// never finishes (a database locked for good) leaves it after `bound`,
+    /// reporting that writes were left.
+    #[tokio::test]
+    async fn a_drain_gives_up_on_a_write_that_never_finishes_after_its_bound() {
+        let sink = SlowSink::new(None);
+        let recorder =
+            AccountLimitRecorder::new(sink.clone(), AgentSoftware::Claude, "device-a".into());
+        recorder.record_response("work-a", None, FIVE_HOUR_HEADER);
+        let started = std::time::Instant::now();
+        let drained = recorder.drain(Duration::from_millis(150)).await;
+        let waited = started.elapsed();
+        assert!(!drained, "the write never finished");
+        assert!(
+            waited >= Duration::from_millis(150),
+            "the drain waited its bound: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "and not much longer: {waited:?}"
+        );
+        assert_eq!(sink.written(), 0);
+
+        // A recorder with nothing outstanding drains at once.
+        let idle = AccountLimitRecorder::new(
+            Arc::new(MemorySink::default()),
+            AgentSoftware::Claude,
+            "device-a".into(),
+        );
+        assert!(idle.drain(Duration::from_millis(1)).await);
     }
 }

@@ -937,83 +937,198 @@
 
 ** HL8: Documented permission bypass and native model choices in unsandboxed launches
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL2
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Owner decision (2026-10-16): unsandboxed launches keep forcing each
-      agent's permission bypass (=start.rs:9165-9168=), unchanged.
-      specs/CLI/direct-launchers.md states this explicitly and names each
-      agent's bypass argument: =--dangerously-skip-permissions= (claude, agy),
+    - [X] Owner decision (2026-10-16): unsandboxed launches keep forcing each
+      agent's permission bypass (=config.unrestricted(true)= in
+      =build_agent_config=), unchanged. specs/CLI/direct-launchers.md
+      §"Permission posture" states this and names each agent's bypass
+      argument: =--dangerously-skip-permissions= (claude, agy),
       =--dangerously-bypass-approvals-and-sandbox= (codex),
-      =--always-approve= (grok) and
-      =--dangerously-allow-all= (amp).
-    - [ ] When the arguments after =--= already contain the same bypass flag
-      (as =--flag value= or =--flag=value=), the launcher does not emit it a
-      second time, because some agent CLIs reject a repeated flag.
-    - [ ] The policy model is not injected when it names a provider for which
-      the agent has no credential, as in opencode with no native configuration,
-      or when native configuration or passthrough arguments already choose a
-      model.
+      =--always-approve= (grok) and =--dangerously-allow-all= (amp). OpenCode
+      gets none from Agent Harbor (its default permissions allow its tools);
+      the operator's own =--auto= after =--= reaches it once.
+    - [X] When the arguments after =--= already contain the same bypass flag
+      (as =--flag= or =--flag=value=, before any inner =--=), the launcher does
+      not emit it a second time. Claude and Codex already did this (from
+      =baab9f4090=); agy, grok and amp now do too, through
+      =ah_agents::passthrough_args::contains_option=.
+    - [X] The policy model is not injected when it names a provider for which
+      the agent has no credential: OpenCode with no native configuration gets
+      the policy =provider/model= only when that provider's key variable
+      (models.dev =env=: =OPENAI_API_KEY=, =ANTHROPIC_API_KEY=,
+      =GOOGLE_GENERATIVE_AI_API_KEY= / =GEMINI_API_KEY=, =XAI_API_KEY=,
+      =OPENROUTER_API_KEY=) is set in the launch environment, or its
+      =auth.json= names the provider (unchanged). Native configuration and
+      passthrough arguments already suppressed it (HL2 and earlier); spec'd in
+      specs/Configuration.md §"Quality-first model defaults".
 
 *** Verification
     - test_name: unsandboxed_launch_permission_posture_matches_spec
-      description: For each of the six agents, a `--no-sandbox` launch carries its permission-bypass argument exactly once, both when the passthrough arguments omit it and when they already supply the same flag.
+      description: For each of the six agents, a `--no-sandbox` launch carries its permission-bypass argument exactly once, both when the passthrough arguments omit it and when they already supply the same flag (`--flag` or `--flag=value`). OpenCode carries none from Agent Harbor and the operator's `--auto` exactly once.
       file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
+      status: passing 2026-10-23; fails with agy's de-duplication removed (`--dangerously-skip-permissions` appears twice)
     - test_name: opencode_policy_model_requires_matching_credential
-      description: With no native configuration and no provider credential, the opencode launch carries no `--model`.
+      description: With no native configuration and no provider credential, the opencode launch carries no `--model`; a blank key or another provider's key does not count; the provider's key (in the launch or the inherited environment) admits the policy model, including a deployment override naming another provider.
       file: crates/ah-agents/src/native_model_policy.rs
-      status: pending
+      status: passing 2026-10-23; fails with the unconditional fallback restored (`Some("openai/gpt-6-astra")` with no credential)
 
 *** Implementation Details
     Run: =just test-rust-package-focused ah-cli unsandboxed_launch_permission_posture_matches_spec=
     and =just test-rust-package-focused ah-agents opencode_policy_model_requires_matching_credential=.
 
+    - =crates/ah-agents/src/antigravity.rs=, =grok.rs=, =amp.rs=: the bypass
+      is emitted only when =contains_option= does not find it in
+      =config.passthrough_args= (=DANGEROUSLY_SKIP_PERMISSIONS=,
+      =ALWAYS_APPROVE=, =DANGEROUSLY_ALLOW_ALL=).
+    - =crates/ah-agents/src/native_model_policy.rs=: the final OpenCode
+      fallback is filtered on =opencode_provider_env_keys= of the model's
+      =provider/= prefix. =native_model_policy_preserves_configured_provider_and_model=
+      (ah-cli) now exports a fake =OPENAI_API_KEY= for its "no configuration"
+      case, which is exactly the rule.
+    - Installed opencode 1.19.0 has no bypass flag Agent Harbor could add
+      unconditionally; =opencode run --help= lists =--auto= ("auto-approve
+      permissions that are not explicitly denied").
+    - No new flag, subcommand or environment variable.
+    - Package suites (2026-10-23, =just test-rust-package <crate>= in the dev
+      shell, on 0ab5e16e01 plus HL8): ah-agents 1695/1698, the two known
+      =sandbox_integration= tests and the known live anti-halting
+      =test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick=.
+      ah-cli 4577/4747. Of the 170 failures, 109 are =SIGABRT= stack overflows
+      in tests that parse the whole CLI
+      (issues/2026-10-22-parsing-the-whole-ah-cli-overflows-a-debug-test-threads-2-mib-stack.org), and 51 are
+      in the families HL4 and HL5 classified (SSH remote-agent matrix, live
+      anti-halting, ZFS =branch_exec=, AgentHarborFS interpose, launched
+      sub-session notifications, review detach, single-user executor,
+      milestone lint, VM recipe, session-recording directory, session-new,
+      task-scenario, unsandboxed stop, dirty starting point). The other ten
+      were re-run as one filterset on an unmodified worktree of 0ab5e16e01:
+      eight fail there too (=background_proc_cli=, =branch_view_live_ah_state=,
+      =chat_history_backfill_outcomes_e2e=, =cli_doc_flag_parity= (an
+      undocumented =ah chat-history reattribute=), =complete_rest_m18_cli=,
+      =review_recursive_executable=, =server::session_identity=,
+      =spec::tests::a_stub_review_is_recorded_unreadable_not_clean=).
+      The remaining two (=daemon_reconnect=
+      =events_ahr_contiguous_after_daemon_restart= and =sub_session_reporting=
+      =r6_sandbox_observation_survives_scrub_without_recorder=) passed there
+      and pass on the HL8 tree when run alone: flaky under suite load; neither
+      launches an agent through a changed adapter.
+      Clippy (=-D warnings=, all targets) on ah-agents, ah-cli and
+      ah-command-trace-e2e-tests and rustfmt are clean.
+
 *** Key Source Files
     - crates/ah-cli/src/agent/start.rs - =config.unrestricted(true)=.
     - crates/ah-agents/src/ - Per-agent bypass arguments (claude.rs, codex.rs, antigravity.rs, grok.rs, amp.rs).
     - crates/ah-agents/src/native_model_policy.rs - Policy model fallback.
-    - specs/CLI/direct-launchers.md - Permission posture of direct launchers.
+    - specs/CLI/direct-launchers.md - §"Permission posture".
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - None.
 
 ** HL9: Composition acceptance across the six agents
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: HL5 HL6 HL7 HL8
    :complexity: medium
    :END:
 
+   Operator priority (2026-10-23): fleet launches switch to
+   =ai --ah-lite <agent> -p hi= once that works on every host for the six
+   agents, so the non-interactive subset of this milestone was done first.
+   The rest is deferred, not dropped; the milestone stays open.
+
 *** Deliverables
-    - [ ] One parameterised e2e test drives the full flag set for each of the
+    - [-] One parameterised e2e test drives the full flag set for each of the
       six agents with stand-in agent binaries. It asserts that recording is on,
       the viewer status row is present when a terminal exists, capture is
       either on or truthfully degraded, the passthrough arguments arrive, and
       the credential is projected.
-    - [ ] specs/CLI/direct-launchers.md documents =--working-copy=,
+      - [X] Non-interactive subset: =host_home_launch_composition_matrix=
+        drives the wrapper's flag set with each agent's one-shot arguments as
+        the dotfiles =ai --ah-lite= wrapper passes them (claude and agy
+        =--dangerously-skip-permissions -p hi=, codex
+        =--dangerously-bypass-approvals-and-sandbox --search exec hi=, grok
+        =-p hi=, opencode =run hi=, amp =-x hi=) with stdin not a terminal,
+        without =--account= and, for an agent with a carrier, with it.
+      - [ ] DEFERRED: the viewer status row on a terminal (a TTY run of the
+        same matrix). It needs the interactive path, which HL7 also changes.
+    - [ ] DEFERRED: specs/CLI/direct-launchers.md documents =--working-copy=,
       =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer= for
       direct launchers.
+    - [X] Fixed the one defect the matrix exposed for a non-interactive
+      launch: an interactive OpenCode launch appended the TUI's positional
+      project directory after the arguments after =--=, so =ah opencode -- run
+      hi= ran =opencode run hi <workspace>= and the workspace path became part
+      of the message. The directory is now left out when the passthrough
+      arguments hold a positional (a subcommand or the operator's own path);
+      the child's working directory and =$PWD= are the working copy either
+      way.
 
 *** Verification
     - test_name: host_home_launch_composition_matrix
-      description: All six agents with the wrapper's flag set against stand-in binaries and local provider fixtures, in the new file crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs.
+      description: For claude, codex, grok, agy, opencode and amp, `ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host [--account <agent>-one] -- <one-shot args>` with stdin not a terminal, stand-in agents (`fake_agent_cli` through each binary override; Claude's sends one inference request through default capture to the local backend fixture), two stored accounts where the registry can hold the agent's accounts and the agent's own login in a temporary HOME. Asserts that the launch finishes without a prompt and succeeds, the agent runs with the caller's HOME in the working copy, its argv ends with the wrapper's arguments verbatim, the AHR has monitoring enabled, request capture is claimed only for an agent the capture wrapper ran (`AH_REQUEST_CAPTURE_ACTIVE=1`) and never reported off beside captured requests (Claude's request is captured), and the credential is the stored account through the agent's carrier (the named account with `--account`) or else the host login with no stored credential; the projection directory is gone afterwards.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-23 (non-interactive subset); fails with OpenCode's project directory appended unconditionally (opencode's argv ends with the workspace path)
+    - test_name: one_shot_passthrough_subcommand_ends_the_interactive_argv
+      description: An interactive OpenCode launch with `run hi` after `--` ends its argv with `run hi`; without passthrough positionals the TUI keeps its project directory.
+      file: crates/ah-agents/src/opencode.rs
+      status: passing 2026-10-23; fails with the project directory appended unconditionally
+    - test_name: viewer status row on a terminal
+      description: DEFERRED (TTY/viewer checks).
       status: pending
 
 *** Implementation Details
-    Run: =just test-rust-package ah-command-trace-e2e-tests host_home_launch_composition_matrix=.
-    The test goes in the file HL5 creates,
+    Run: =just test-rust-package ah-command-trace-e2e-tests host_home_launch_composition_matrix=
+    (after one full run, rebuild =ah= and use =just test-rust-package-focused
+    ah-command-trace-e2e-tests host_home_launch_composition_matrix=).
+    The test goes in the file HL5 created,
     =crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs=.
 
+    - The stand-in now also logs its argv (=FakeAgentCli::argv_log=, the last
+      invocation's) and =AH_REQUEST_CAPTURE_ACTIVE=, =OPENCODE_AUTH_CONTENT=
+      and =AMP_API_KEY=.
+    - Capture truthfulness: a stand-in that sends nothing (all but Claude's)
+      can still run under the wrapper, and HL3 then truthfully keeps the claim
+      (the recorder connected to the capture socket). The assertion is
+      therefore "claimed only when wrapped, never off beside captured
+      requests", not "claimed exactly when requests were captured" (the first
+      run, which asserted that, failed on codex with claim=true, requests=0).
+    - Checked against the installed CLIs: codex 0.162.1 parses
+      =--no-alt-screen --model … --dangerously-bypass-approvals-and-sandbox
+      --search exec …= and its =exec= inherits the root =--model= and bypass
+      (=SharedCliOptions::inherit_exec_root_options= in
+      third-party/codex); opencode 1.19.0 applies a top-level =--model= given
+      before =run= (an unknown provider then fails with
+      =ProviderModelNotFoundError=).
+    - Before HL6 the registry could not hold OpenCode or Amp accounts
+      (=AgentSoftware::supports_credentials=), so the matrix stores accounts
+      only where it can, and those two agents keep their host login; HL6
+      updates their expected carriers.
+    - Package suites (2026-10-23, =just test-rust-package <crate>= in the dev
+      shell, on 0ba789c602 plus HL9): ah-command-trace-e2e-tests 78/78,
+      ah-agents 1746/1748 (the two known =sandbox_integration= tests),
+      launcher-commands-e2e 34/39 (the five known =launcher_empty_start=
+      tests). Clippy (=-D warnings=, all targets) on ah-agents and
+      ah-command-trace-e2e-tests needed one fix outside this milestone:
+      upstream's =session_watchers/cursor.rs= (=7d4040ec50=) tripped
+      =clippy::unnecessary_lazy_evaluations= (=then_some= now). rustfmt is
+      clean.
+
 *** Key Source Files
-    - crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs - Provider fixtures and AHR helpers to reuse.
-    - specs/CLI/direct-launchers.md - Flag documentation.
+    - crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs - The matrix.
+    - crates/ah-command-trace-e2e-tests/tests/support/capture_ahr.rs - Provider fixtures and AHR helpers.
+    - crates/ah-agents/src/opencode.rs - Positional project directory.
+    - specs/CLI/direct-launchers.md - Flag documentation (deferred).
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - [ ] DEFERRED: the viewer status-row assertion with a terminal (needs the
+      interactive path; see HL7).
+    - [ ] DEFERRED: direct-launcher documentation of =--working-copy=,
+      =--fs-snapshots=, =--home-isolation=, =--no-record= and =--no-viewer=.
 
 ** HL10: Credential materialization for synced vault objects and .enc accounts (placeholder)
    :PROPERTIES:

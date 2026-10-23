@@ -296,6 +296,40 @@ Configuration keys:
 
 **Subsystem Config Type**: `LlmProxyConfig`
 
+### 6b. Account Limits Refresh Scheduler (ah-config-types, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`AccountLimitsConfig`, `UsageRefreshAliasConfig`,
+`AccountLimitsSettings`); consumed by `ah-rest-server`
+(`account_limits::scheduler::AccountLimitsScheduler`) in the device daemon that `ah-cli`'s
+daemon runtime starts
+
+Configuration keys (re-read on every scheduler tick):
+
+- `credentials.account-limits.refresh-enabled` (boolean or `"true"`/`"false"`, default
+  `false`) - Unattended refresh by this device's daemon; never runs in `ah server start`
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.base-interval` (duration, default `"30m"`) - The adaptive
+  interval's starting point
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+- `credentials.account-limits.min-interval` / `max-interval` (duration, defaults `"2m"` /
+  `"4h"`; at least 1 minute) - The interval's clamp
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+- `credentials.account-limits.collectors` (array of `"provider_api"` | `"browser_page"`,
+  default both) - Collector classes this device may run, cheapest first
+  - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.browser-enabled` (boolean, default `false`) - The browser
+  collector may run
+  - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
+  this device syncs observations with (milestone AL16)
+  - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"
+- `credentials.usage-refresh.enabled` / `interval-seconds` - Aliases of `refresh-enabled` and
+  `base-interval`, also read by `ah credentials refresh-usage`
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+
+**Subsystem Config Type**: `AccountLimitsConfig`
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays

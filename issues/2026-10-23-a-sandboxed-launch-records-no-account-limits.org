@@ -1,0 +1,65 @@
+#+TITLE: A sandboxed launch records no account limits
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ origin/agents 0c8507948d plus the AL2b change (source reading; not measured live)
+  :area: crates/ah-cli/src/agent/start.rs (account_limits_recording_for_launch); crates/llm-api-proxy (sink (b), not yet built)
+  :END:
+
+* Observed
+
+  AL2b enables the limit recorder of the transparent-capture wrapper
+  (=llm-api-proxy raw-tls-mitm-launch=) only for a launch that runs on the
+  host (=ExecutionTarget::Host=, that is =--no-sandbox=). The direct
+  launchers (=ah claude=, =ah codex=, =ah gemini=, ...) sandbox by default,
+  so an operator's ordinary launch records no limit headers and no usage-call
+  bodies.
+
+  The restriction is deliberate. A sandboxed launch runs its capture wrapper
+  inside the sandbox (the Linux and macOS arms build the wrapper command
+  before the sandbox and make its =--out-dir= writable inside it). Every
+  sandbox profile hides =daemon.sqlite= (SDS1: sandbox-core masks it on
+  Linux, Seatbelt denies it on macOS). The recorder's only sink today, sink
+  (a), writes that file directly. A devcontainer or VM launch has no daemon
+  database of this host at all.
+
+* Expected
+
+  =specs/Account-Limits-Dashboard.md= § "Rank 1: passive recording in the
+  proxy": the proxy records on every response, and AL-AREQ3 ("Kept current
+  by Agent Harbor without operator action") covers the operator's ordinary
+  launches, which are sandboxed. The spec already names the mechanism for a
+  proxy that cannot reach the database: sink (b), a bounded buffer flushed
+  to the daemon's =POST /api/v1/account-limits/observations:batch= on its
+  session listener (milestone AL15).
+
+* Evidence
+
+  - Inferred by reading: =AgentStartArgs::account_limits_recording_for_launch=
+    returns =None= unless =execution_target()= is =Host=;
+    =prepared_request_capture_output_dir= and the Linux sandbox arm of
+    =AgentStartArgs::run= show the wrapper runs inside the sandbox;
+    =specs/Sensitive-Data-Sources.md= § "The sandbox removes every other path"
+    states that every profile hides =daemon.sqlite=.
+  - Not measured live: the operator's macOS sandboxed launch fails earlier
+    today (issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org).
+
+* Suggested direction
+
+  Build AL15's sink (b) and hand a sandboxed wrapper the session listener
+  endpoint, carried into the sandbox like the other Agent Harbor sockets,
+  instead of the database path. Do not make =daemon.sqlite= writable inside
+  the sandbox: that would undo SDS1.
+
+* Related
+
+  - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org= AL2b,
+    AL15.
+
+* Impact
+
+  Until AL15, only =--no-sandbox= launches keep the account limits store
+  current from the proxy. Sandboxed sessions still spend the accounts'
+  limits, so the dashboard and selection (AL9) under-report recent use.

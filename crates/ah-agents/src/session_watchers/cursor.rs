@@ -265,7 +265,7 @@ fn convert_transcript_line(record: &Value) -> Conversion {
                 return Conversion::ignored(FORMAT, IgnoredRecordReason::InjectedContext);
             }
             let entries = (!text.text.trim().is_empty())
-                .then(|| SessionEntryType::UserMessage { content: text.text })
+                .then_some(SessionEntryType::UserMessage { content: text.text })
                 .into_iter()
                 .collect();
             Conversion::or_ignored(FORMAT, entries, IgnoredRecordReason::EmptyContent)

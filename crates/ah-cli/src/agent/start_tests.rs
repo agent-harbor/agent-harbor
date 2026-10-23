@@ -3652,6 +3652,10 @@ fn native_model_policy_preserves_configured_provider_and_model() {
     let _opencode_model = EnvVarGuard::remove("OPENCODE_MODEL");
     let _opencode_content = EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT");
     let _opencode_config = EnvVarGuard::remove("OPENCODE_CONFIG");
+    let _anthropic_key = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+    // OpenCode's policy model needs a credential for its provider (HL8,
+    // `opencode_policy_model_requires_matching_credential`).
+    let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-key-not-a-real-credential");
     let config = AgentLaunchConfig::new(home.path())
         .working_dir(home.path())
         .copy_credentials(false);
@@ -13529,6 +13533,100 @@ async fn passthrough_args_reach_argv_verbatim_and_never_the_environment() {
     }
 }
 
+/// HL8: each of the six host-home agents' permission-bypass argument, as
+/// specs/CLI/direct-launchers.md §"Permission posture" names it. `None` is
+/// OpenCode, for which Agent Harbor adds none; `--auto` is the operator's own
+/// spelling, which must still arrive exactly once.
+const PERMISSION_POSTURE_CASES: &[(AgentSoftware, &str, Option<&str>, &str)] = &[
+    (
+        AgentSoftware::Claude,
+        "--dangerously-skip-permissions",
+        Some("--dangerously-skip-permissions"),
+        "ANTHROPIC_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Codex,
+        "--dangerously-bypass-approvals-and-sandbox",
+        Some("--dangerously-bypass-approvals-and-sandbox"),
+        "OPENAI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::AntiGravity,
+        "--dangerously-skip-permissions",
+        Some("--dangerously-skip-permissions"),
+        "GEMINI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Grok,
+        "--always-approve",
+        Some("--always-approve"),
+        "XAI_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Amp,
+        "--dangerously-allow-all",
+        Some("--dangerously-allow-all"),
+        "AMP_API_KEY=test-key-not-a-real-credential",
+    ),
+    (
+        AgentSoftware::Opencode,
+        "--auto",
+        None,
+        "OPENAI_API_KEY=test-key-not-a-real-credential",
+    ),
+];
+
+/// How many argv elements before the first bare `--` spell `flag`, as
+/// `--flag` or `--flag=value`. Counted here rather than with
+/// `ah_agents::passthrough_args`, the code under test.
+fn flag_occurrences(argv: &[String], flag: &str) -> usize {
+    let inline = format!("{flag}=");
+    argv.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter(|arg| arg.as_str() == flag || arg.starts_with(&inline))
+        .count()
+}
+
+/// HL8: a direct launch, which always runs without Agent Harbor's own
+/// permission prompts (owner decision 2026-10-16), carries each agent's
+/// permission-bypass argument exactly once: Agent Harbor's copy when the
+/// arguments after `--` omit it, and only the operator's when they already
+/// supply it, as `--flag` or `--flag=value`. OpenCode gets none from Agent
+/// Harbor, and the operator's `--auto` arrives once.
+///
+/// Fails with the de-duplication removed from any adapter (the flag appears
+/// twice for that agent).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn unsandboxed_launch_permission_posture_matches_spec() {
+    for (agent, flag, ah_bypass, fake_credential) in PERMISSION_POSTURE_CASES {
+        let argv = prepared_passthrough_argv(*agent, fake_credential, &[], &["--verbose"]).await;
+        assert_eq!(
+            flag_occurrences(&argv, flag),
+            usize::from(ah_bypass.is_some()),
+            "{agent:?} without the flag after `--`: Agent Harbor's bypass must appear \
+             {} time(s); argv: {argv:?}",
+            usize::from(ah_bypass.is_some()),
+        );
+
+        for operator in [flag.to_string(), format!("{flag}=true")] {
+            let passthrough = [operator.as_str(), "--verbose"];
+            let argv = prepared_passthrough_argv(*agent, fake_credential, &[], &passthrough).await;
+            assert_eq!(
+                flag_occurrences(&argv, flag),
+                1,
+                "{agent:?} with {operator:?} after `--`: the bypass must appear exactly once; \
+                 argv: {argv:?}"
+            );
+            assert!(
+                argv.windows(passthrough.len()).any(|window| window == passthrough),
+                "{agent:?}: the operator's spelling must be the one that reaches the agent; \
+                 argv: {argv:?}"
+            );
+        }
+    }
+}
+
 /// Self-Hosted-Fleet M6: `--split` only places the attachment `--attach`
 /// makes, and `--attach` needs a server target; both are refused before
 /// anything is sent anywhere. The binary-level counterpart is
@@ -14150,6 +14248,150 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
         .proxy_session_account_binding(&materials, &resolved, None)
         .expect("a stored-account launch has a binding");
     assert_eq!(again.device_id, binding.device_id);
+}
+
+/// Account Limits Dashboard AL2b: the account the capture wrapper's limit
+/// recorder attributes a launch's traffic to is the stored account whose
+/// credential the launch projected into the agent's home
+/// ([`AgentStartArgs::build_agent_config_projecting`]). An account the launch
+/// SELECTED — no `--account`, as on the operator's ordinary launches — is
+/// projected and reported like a named one, for Claude and for Codex, and
+/// so is a `--home-isolation host` launch's account, which HL5 projects into
+/// an AH-owned projection home. An implicit account whose credential is
+/// unreadable is not: its agent falls back to the environment's credential,
+/// which must not be attributed to the account. All accounts and credentials are invented.
+#[tokio::test]
+#[serial_test::serial(env, remote_credential_home)]
+async fn the_limit_recorder_is_given_the_projected_account_selected_or_named() {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("al2b-projected-account");
+    let ah_home = tempfile::TempDir::new().expect("temp AH_HOME");
+    let host_home = tempfile::TempDir::new().expect("temp host HOME");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+    let stored = |name: &str, agent: ah_credentials::AgentSoftware| {
+        ah_credentials::Account::new(name.to_string(), agent)
+    };
+    let claude = stored("work-selected-al2b", ah_credentials::AgentSoftware::Claude);
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &claude,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": "invented-al2b-access",
+            "refreshToken": "invented-al2b-refresh",
+            "expiresAt": 4_102_444_800_000_u64,
+            "scopes": ["user:inference"],
+            "subscriptionType": "max"
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Claude fixture credential");
+    let codex = stored("work-codex-al2b", ah_credentials::AgentSoftware::Codex);
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &codex,
+        &serde_json::json!({ "OPENAI_API_KEY": "invented-al2b-codex-key" }),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Codex fixture credential");
+    let launch = |agent: &str, extra: &[&str]| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            agent,
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ];
+        argv.extend_from_slice(extra);
+        Wrapper::parse_from(argv).args
+    };
+    let projected =
+        |args: AgentStartArgs, agent: AgentSoftware, account: &ah_credentials::Account| {
+            let account = account.clone();
+            async move {
+                args.build_agent_config_projecting(
+                    agent,
+                    &ResolvedCredentials::Account(Box::new(account)),
+                )
+                .await
+                .expect("the config builds")
+                .1
+            }
+        };
+
+    // ---- selected (no --account) and named: the account is reported ----
+    assert_eq!(
+        projected(launch("claude", &[]), AgentSoftware::Claude, &claude)
+            .await
+            .as_deref(),
+        Some("work-selected-al2b"),
+        "a selected Claude account is the recorder's account"
+    );
+    assert_eq!(
+        projected(
+            launch("claude", &["--account", "work-selected-al2b"]),
+            AgentSoftware::Claude,
+            &claude
+        )
+        .await
+        .as_deref(),
+        Some("work-selected-al2b"),
+        "a named Claude account likewise"
+    );
+    assert_eq!(
+        projected(launch("codex", &[]), AgentSoftware::Codex, &codex).await.as_deref(),
+        Some("work-codex-al2b"),
+        "a selected Codex account is the recorder's account"
+    );
+
+    // ---- nothing projected: nothing to attribute ----
+    assert_eq!(
+        projected(
+            launch("claude", &["--home-isolation", "host"]),
+            AgentSoftware::Claude,
+            &claude
+        )
+        .await
+        .as_deref(),
+        Some("work-selected-al2b"),
+        "a host-home launch projects the selected account into its AH-owned projection \
+         home (HL5), and its traffic carries that account"
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    let unreadable = stored(
+        "work-unreadable-al2b",
+        ah_credentials::AgentSoftware::Claude,
+    );
+    assert_eq!(
+        projected(launch("claude", &[]), AgentSoftware::Claude, &unreadable).await,
+        None,
+        "an implicit account without a readable credential falls back to the environment's \
+         credential, which is not the account's"
+    );
+    let (_, environment) = launch("claude", &[])
+        .build_agent_config_projecting(
+            AgentSoftware::Claude,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .expect("the config builds");
+    assert_eq!(
+        environment, None,
+        "an environment-credential launch projects nothing"
+    );
 }
 
 // ---------------------------------------------------------------------------

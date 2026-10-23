@@ -67,6 +67,10 @@ const LOGGED_ENV: &[&str] = &[
     "CODEX_HOME",
     "XAI_API_KEY",
     "GROK_HOME",
+    "OPENCODE_AUTH_CONTENT",
+    "AMP_API_KEY",
+    // Set to `1` by the capture wrapper on the agent it runs.
+    "AH_REQUEST_CAPTURE_ACTIVE",
 ];
 
 /// One agent of the no-prompt test.
@@ -126,6 +130,8 @@ struct World {
     stand_in: PathBuf,
     env_log: PathBuf,
     cwd_log: PathBuf,
+    /// The stand-in's argv at its last invocation, one argument per line.
+    argv_log: PathBuf,
 }
 
 impl World {
@@ -172,6 +178,7 @@ impl World {
             });
         let env_log = temp.path().join("env.log");
         let cwd_log = temp.path().join("cwd.log");
+        let argv_log = temp.path().join("argv.log");
         let entries = LOGGED_ENV
             .iter()
             .map(|name| {
@@ -187,11 +194,11 @@ impl World {
             launcher,
             &ah_agents::fake_agent_cli::FakeAgentCli {
                 cwd_log: Some(cwd_log.clone()),
+                argv_log: Some(argv_log.clone()),
                 append_log: Some(ah_agents::fake_agent_cli::FakeAppendLog::new(
                     &env_log, entries,
                 )),
                 stdout: "0.0.0".to_string(),
-                ..Default::default()
             },
         )
         .expect("install the stand-in agent");
@@ -209,6 +216,7 @@ impl World {
             stand_in,
             env_log,
             cwd_log,
+            argv_log,
         }
     }
 
@@ -301,6 +309,15 @@ impl World {
         env
     }
 
+    /// The stand-in's argv at its last invocation (the launch).
+    fn stand_in_argv(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.argv_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
     /// The direct-launcher composition of the milestone, for `launcher`.
     fn launch_args(&self, launcher: &str, account: Option<&str>) -> Vec<String> {
         let mut args: Vec<String> = [
@@ -363,6 +380,10 @@ impl World {
             "XAI_API_KEY",
             "GROK_CODE_XAI_API_KEY",
             "GROK_HOME",
+            "OPENCODE_AUTH_CONTENT",
+            "OPENCODE_CONFIG_CONTENT",
+            "AMP_API_KEY",
+            "AMP_URL",
             "XDG_CONFIG_HOME",
             "XDG_CACHE_HOME",
             "XDG_DATA_HOME",
@@ -959,6 +980,361 @@ async fn host_home_launch_without_stored_accounts_keeps_the_host_login() {
                     "the provider sees no Agent Harbor credential; {context}"
                 );
             }
+        }
+    }
+}
+
+/// How the composition matrix expects an agent to get its credential.
+#[derive(Clone, Copy, Debug)]
+enum MatrixCarrier {
+    /// Claude: the projected account's bearer, which also reaches the
+    /// provider through default capture.
+    ClaudeBearer,
+    /// The stored account in this environment variable, and optionally a
+    /// config-directory variable pointing into the projection home.
+    Env {
+        credential: &'static str,
+        config_dir: Option<&'static str>,
+    },
+    /// No host-home carrier: the agent keeps its own host login, and nothing
+    /// Agent Harbor stores reaches it.
+    HostLogin,
+}
+
+/// One agent of the composition matrix: what the dotfiles `ai --ah-lite`
+/// wrapper passes it after `--` for a one-shot prompt (`TASK_AGENT_ARGS` plus
+/// the agent's always-on flags), its stored accounts, its own login, and its
+/// carrier.
+struct MatrixAgent {
+    launcher: &'static str,
+    binary_env: &'static str,
+    credentials_agent: ah_credentials::AgentSoftware,
+    print_args: &'static [&'static str],
+    host_login: (&'static str, &'static str),
+    stored: fn(usize) -> serde_json::Value,
+    carrier: MatrixCarrier,
+}
+
+const MATRIX: &[MatrixAgent] = &[
+    MatrixAgent {
+        launcher: "claude",
+        binary_env: "AH_CLAUDE_BINARY",
+        credentials_agent: ah_credentials::AgentSoftware::Claude,
+        print_args: &["--dangerously-skip-permissions", "-p", "hi"],
+        host_login: (AGENTS[0].host_login.0, AGENTS[0].host_login.1),
+        stored: |index| (AGENTS[0].stored)(index),
+        carrier: MatrixCarrier::ClaudeBearer,
+    },
+    MatrixAgent {
+        launcher: "codex",
+        binary_env: "AH_CODEX_BINARY",
+        credentials_agent: ah_credentials::AgentSoftware::Codex,
+        print_args: &[
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--search",
+            "exec",
+            "hi",
+        ],
+        host_login: (AGENTS[1].host_login.0, AGENTS[1].host_login.1),
+        stored: |index| (AGENTS[1].stored)(index),
+        carrier: MatrixCarrier::Env {
+            credential: "OPENAI_API_KEY",
+            config_dir: Some("CODEX_HOME"),
+        },
+    },
+    MatrixAgent {
+        launcher: "grok",
+        binary_env: "AH_GROK_BINARY",
+        credentials_agent: ah_credentials::AgentSoftware::Grok,
+        print_args: &["-p", "hi"],
+        host_login: (AGENTS[2].host_login.0, AGENTS[2].host_login.1),
+        stored: |index| (AGENTS[2].stored)(index),
+        carrier: MatrixCarrier::Env {
+            credential: "XAI_API_KEY",
+            config_dir: Some("GROK_HOME"),
+        },
+    },
+    MatrixAgent {
+        launcher: "agy",
+        binary_env: "AH_ANTIGRAVITY_BINARY",
+        credentials_agent: ah_credentials::AgentSoftware::AntiGravity,
+        print_args: &["--dangerously-skip-permissions", "-p", "hi"],
+        host_login: (
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            r#"{"access_token":"ya29.hl5-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}"#,
+        ),
+        stored: |index| {
+            serde_json::json!({
+                "access_token": format!("ya29.{STORED_MARKER}-{index}"),
+                "refresh_token": format!("1//{STORED_MARKER}-{index}"),
+                "token_type": "Bearer",
+                "expiry": "2100-01-01T00:00:00Z"
+            })
+        },
+        carrier: MatrixCarrier::HostLogin,
+    },
+    MatrixAgent {
+        launcher: "opencode",
+        binary_env: "AH_OPENCODE_BINARY",
+        credentials_agent: ah_credentials::AgentSoftware::Opencode,
+        print_args: &["run", "hi"],
+        host_login: (
+            ".local/share/opencode/auth.json",
+            r#"{"openai":{"type":"api","key":"sk-hl5-host-login"}}"#,
+        ),
+        stored: |index| {
+            serde_json::json!({"anthropic": {
+                "type": "api",
+                "key": format!("sk-ant-api03-{STORED_MARKER}-{index}")
+            }})
+        },
+        carrier: MatrixCarrier::HostLogin,
+    },
+    MatrixAgent {
+        launcher: "amp",
+        binary_env: "AH_AMP_BINARY",
+        credentials_agent: ah_credentials::AgentSoftware::Amp,
+        print_args: &["-x", "hi"],
+        host_login: (
+            ".local/share/amp/secrets.json",
+            r#"{"apiKey@https://ampcode.com/":"sgamp_user_hl5-host-login"}"#,
+        ),
+        stored: |index| serde_json::json!({"AMP_API_KEY": format!("sgamp_user_{STORED_MARKER}-{index}")}),
+        carrier: MatrixCarrier::HostLogin,
+    },
+];
+
+/// HL9 (non-interactive subset): the dotfiles `ai --ah-lite <agent> -p hi`
+/// composition, `ah <agent> --no-sandbox --working-copy in-place
+/// --fs-snapshots disable --home-isolation host [--account <name>] --
+/// <print args>`, for claude, codex, grok, agy, opencode and amp, with stdin
+/// not a terminal, against stand-in agents and the local provider fixtures.
+///
+/// Each agent has two active stored accounts and its own host login. Without
+/// `--account` (and, for an agent with a carrier, again with `--account
+/// <agent>-one`), every launch:
+/// - finishes on its own without any prompt;
+/// - records: the AHR exists with monitoring enabled;
+/// - reports request capture truthfully: it claims capture only for an agent
+///   the capture wrapper ran (`AH_REQUEST_CAPTURE_ACTIVE=1` in its
+///   environment), never reports it off beside captured requests, and
+///   Claude's stand-in request is captured;
+/// - hands the agent the wrapper's arguments verbatim, in order, and as the
+///   end of its argv (nothing Agent Harbor adds follows a one-shot prompt);
+/// - gives the agent the stored account through its host-home carrier where
+///   it has one (the named account for `--account`), and otherwise its own
+///   host login with no stored credential.
+///
+/// The viewer status row on a terminal is deferred with the rest of HL9.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn host_home_launch_composition_matrix() {
+    let sender = https_origin_client_path();
+    for agent in MATRIX {
+        let explicit_runs: &[Option<&str>] = match agent.carrier {
+            MatrixCarrier::HostLogin => &[None],
+            _ => &[None, Some("one")],
+        };
+        for explicit in explicit_runs {
+            let account = explicit.map(|suffix| format!("{}-{suffix}", agent.launcher));
+            let label = format!(
+                "composition-{}-{}",
+                agent.launcher,
+                if account.is_some() {
+                    "account"
+                } else {
+                    "implicit"
+                }
+            );
+            let is_claude = agent.launcher == "claude";
+            let world = World::new(agent.launcher, is_claude.then_some(sender.as_path()));
+            // Two active stored accounts, where the registry can hold the
+            // agent's accounts at all.
+            if agent.credentials_agent.supports_credentials() {
+                world
+                    .store_accounts(&[
+                        (
+                            format!("{}-one", agent.launcher),
+                            agent.credentials_agent,
+                            (agent.stored)(1),
+                        ),
+                        (
+                            format!("{}-two", agent.launcher),
+                            agent.credentials_agent,
+                            (agent.stored)(2),
+                        ),
+                    ])
+                    .await;
+            }
+            world.write_home_file(agent.host_login.0, agent.host_login.1);
+            world.write_home_file(".claude.json", r#"{"hasCompletedOnboarding":true}"#);
+
+            let ahr_path = world.workspace.parent().expect("temp root").join("session.ahr");
+            let mut extra = vec![
+                (agent.binary_env, world.stand_in.display().to_string()),
+                ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+            ];
+            let mut backend = None;
+            if is_claude {
+                let (backend_addr, backend_rx) =
+                    start_backend_http(CLAUDE_RESPONSE.as_bytes()).await;
+                extra.push((
+                    "AH_REQUEST_CAPTURE_ROUTES",
+                    format!(
+                        "api.anthropic.com=https://127.0.0.1:9,backend=http://127.0.0.1:{}",
+                        backend_addr.port()
+                    ),
+                ));
+                extra.push(("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9".to_string()));
+                backend = Some(backend_rx);
+            }
+            let env = world.launch_env(&extra);
+            let mut args = world.launch_args(agent.launcher, account.as_deref());
+            args.push("--".to_string());
+            args.extend(agent.print_args.iter().map(|arg| (*arg).to_string()));
+            let outcome = run_without_terminal(&world, &args, env, LAUNCH_TIMEOUT, &label).await;
+            let backend_head = match backend.as_mut() {
+                Some(rx) => timeout(OBSERVE_TIMEOUT, rx.recv())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|request| request.head),
+                None => None,
+            };
+            let stand_in_env = world.stand_in_env();
+            let argv = world.stand_in_argv();
+            append_fixture_log(
+                &outcome.log_path,
+                &format!(
+                    "\n--- stand-in env ---\n{stand_in_env:#?}\n--- stand-in argv ---\n{argv:#?}\
+                     \n--- backend head ---\n{backend_head:?}\n"
+                ),
+            );
+            let context = format!("{label}; log={}", outcome.log_path.display());
+
+            // No prompt, and the launch finishes on its own.
+            assert!(
+                !outcome.output.contains("Select account"),
+                "a host-home launch never shows the account picker; {context}"
+            );
+            assert_eq!(
+                outcome.success,
+                Some(true),
+                "the launch finishes on its own and succeeds (None: still running at the \
+                 timeout); {context}"
+            );
+            assert_eq!(
+                stand_in_env.get("HOME").map(PathBuf::from),
+                Some(world.home.clone()),
+                "the agent runs with the caller's HOME; {context}"
+            );
+            let cwd = std::fs::read_to_string(&world.cwd_log).unwrap_or_default();
+            assert_eq!(
+                Path::new(cwd.trim()).canonicalize().ok(),
+                world.workspace.canonicalize().ok(),
+                "the agent runs in the in-place working copy; {context}"
+            );
+
+            // The wrapper's arguments arrive verbatim and end the argv.
+            assert!(
+                argv.ends_with(
+                    &agent.print_args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>()
+                ),
+                "the arguments after `--` must reach the agent verbatim, in order and last; \
+                 argv: {argv:?}; {context}"
+            );
+
+            // Recording is on, and capture is on or truthfully degraded.
+            let events = session_events_from_ahr(&ahr_path);
+            let monitoring = monitoring_capabilities(&events);
+            assert_eq!(
+                monitoring["enabled"], true,
+                "recording with monitoring; {context}"
+            );
+            let captured = llm_request_events(&events).len();
+            let claimed = monitoring["llm_request_capture"] == true;
+            let wrapped =
+                stand_in_env.get("AH_REQUEST_CAPTURE_ACTIVE").is_some_and(|value| value == "1");
+            assert!(
+                !claimed || wrapped,
+                "the recording claims request capture, but the agent did not run under the \
+                 capture wrapper; {context}"
+            );
+            assert!(
+                claimed || captured == 0,
+                "the recording holds {captured} captured requests but reports capture off; \
+                 {context}"
+            );
+
+            // The credential.
+            let value = |name: &str| stand_in_env.get(name).cloned().unwrap_or_default();
+            let marker = match &account {
+                Some(_) => format!("{STORED_MARKER}-1"),
+                None => STORED_MARKER.to_string(),
+            };
+            let projections = world.ah_home.join("host-home-credentials");
+            match agent.carrier {
+                MatrixCarrier::ClaudeBearer => {
+                    assert!(
+                        value("ANTHROPIC_AUTH_TOKEN").contains(&marker),
+                        "Claude's bearer is the stored account's; {context}"
+                    );
+                    let head = backend_head
+                        .as_deref()
+                        .unwrap_or_else(|| {
+                            panic!("the inference request never reached the backend; {context}")
+                        })
+                        .to_ascii_lowercase();
+                    assert!(
+                        head.contains(&format!("authorization: bearer sk-ant-oat01-{marker}")),
+                        "the provider sees the stored account's token; {context}"
+                    );
+                    assert_eq!(captured, 1, "Claude's request is captured; {context}");
+                }
+                MatrixCarrier::Env {
+                    credential,
+                    config_dir,
+                } => {
+                    assert!(
+                        value(credential).contains(&marker),
+                        "{credential} carries the stored account; {context}"
+                    );
+                    if let Some(config_dir) = config_dir {
+                        assert!(
+                            Path::new(&value(config_dir)).starts_with(&projections),
+                            "{config_dir} is the account's projection directory; {context}"
+                        );
+                    }
+                }
+                MatrixCarrier::HostLogin => {
+                    let ah_home = world.ah_home.display().to_string();
+                    for (name, value) in &stand_in_env {
+                        assert!(
+                            !value.contains(STORED_MARKER),
+                            "{name} carries a stored credential, but {} has no host-home \
+                             carrier; {context}",
+                            agent.launcher
+                        );
+                        assert!(
+                            !value.starts_with(&ah_home),
+                            "{name} points into AH_HOME: {value}; {context}"
+                        );
+                    }
+                }
+            }
+            for (name, value) in &stand_in_env {
+                assert!(
+                    !value.contains(HOST_MARKER)
+                        || matches!(agent.carrier, MatrixCarrier::HostLogin),
+                    "{name} carries a copy of the host login; {context}"
+                );
+            }
+            assert!(
+                world.projection_homes().is_empty(),
+                "the projection directory is removed when the session ends: {:?}; {context}",
+                world.projection_homes()
+            );
         }
     }
 }
