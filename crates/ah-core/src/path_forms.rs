@@ -32,6 +32,10 @@
 //! Windows accepts `/` wherever it accepts `\`, and some agents record a
 //! Windows working directory that way (OpenCode writes `C:/Users/…`), so both
 //! separators are read everywhere.
+//!
+//! Editors record a workspace as a `file://` URI instead (AntiGravity's
+//! conversation database, Cursor's stores); [`file_uri_to_path_any_form`]
+//! reads one into the same path forms, again without the host's parser.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -210,6 +214,78 @@ pub fn same_cwd(a: impl AsRef<OsStr>, b: impl AsRef<OsStr>) -> bool {
     cwd_comparison_key(a, windows) == cwd_comparison_key(b, windows)
 }
 
+/// The directory a `file://` URI recorded by an agent names, percent-decoded
+/// (RFC 8089, <https://www.rfc-editor.org/rfc/rfc8089>; RFC 3986 §2.1,
+/// <https://www.rfc-editor.org/rfc/rfc3986#section-2.1>), in the path form of
+/// the OS that wrote the URI, whatever the host reading it; `None` for
+/// another scheme, a remote host without a share, or a path that is not
+/// UTF-8 once decoded (the editors that write these URIs encode JavaScript
+/// strings, which are always valid UTF-8).
+///
+/// The path is decoded once and then split, so an encoded `/` (`%2F`) is a
+/// separator, as `url::Url::to_file_path` reads it: no file name can contain
+/// one. `+` is a literal `+` (RFC 3986 gives it no meaning in a path), and an
+/// invalid escape (`%ZZ`) is kept as written.
+///
+/// - `file:///c:/w/p` (and `file:///c%3A/w/p`, as VS Code-based editors
+///   encode the colon) is the Windows drive path `c:\w\p`; a bare
+///   `file:///c:` is the drive root `c:\`;
+/// - `file://server/share/p` is the UNC path `\\server\share\p` (RFC 8089
+///   Appendix E.3.1), and `localhost` is the local host;
+/// - anything else is a POSIX path, `file:///home/u/p` is `/home/u/p`.
+///
+/// Empty and `.` segments and a trailing separator are dropped, so
+/// `file:///a/b/` and `file:///a/b` name the same directory.
+///
+/// `url::Url::to_file_path` cannot be used for a URI read from a session
+/// store: it parses for the host OS, so a store copied from Windows gives
+/// `/c:/w/p` on Linux (and a debug-build panic for `file:///D:`), and one
+/// from Linux gives nothing on Windows. Archived sessions are read on any
+/// executor (`specs/Fleet-Session-Archive.md`). A URI the host itself just
+/// produced for its own file system (a live editor's, a launch argument's)
+/// is still best read with `to_file_path`.
+pub fn file_uri_to_path_any_form(uri: &str) -> Option<std::path::PathBuf> {
+    let url = url::Url::parse(uri.trim()).ok()?;
+    if url.scheme() != "file" {
+        return None;
+    }
+    let decoded = percent_encoding::percent_decode_str(url.path()).decode_utf8().ok()?;
+    let mut segments = decoded
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .peekable();
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty() && !host.eq_ignore_ascii_case("localhost"));
+    let path = if let Some(host) = host {
+        // A UNC path names at least a share.
+        let share = segments.next()?;
+        join_path_segments(format!(r"\\{host}\{share}"), '\\', segments)
+    } else if let Some(drive) =
+        segments.next_if(|first| first.len() == 2 && drive_letter(first).is_some())
+    {
+        join_path_segments(format!(r"{drive}\"), '\\', segments)
+    } else {
+        join_path_segments("/".to_string(), '/', segments)
+    };
+    Some(std::path::PathBuf::from(path))
+}
+
+/// `head` followed by `segments`, each after one `separator`.
+fn join_path_segments<'a>(
+    head: String,
+    separator: char,
+    segments: impl Iterator<Item = &'a str>,
+) -> String {
+    segments.fold(head, |mut path, segment| {
+        if !path.ends_with(separator) {
+            path.push(separator);
+        }
+        path.push_str(segment);
+        path
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +404,70 @@ mod tests {
         assert_eq!(cwd_comparison_key("rel//p/", false), "rel/p");
         assert_eq!(cwd_comparison_key("", false), "");
         assert_eq!(cwd_comparison_key("/w/p/", true), r"\w\p");
+    }
+
+    #[test]
+    fn file_uris_are_percent_decoded_to_paths() {
+        use std::path::PathBuf;
+        let path = |uri: &str| file_uri_to_path_any_form(uri);
+        assert_eq!(
+            path("file:///Users/me/My%20Project"),
+            Some(PathBuf::from("/Users/me/My Project"))
+        );
+        assert_eq!(
+            path("file:///srv/caf%C3%A9/100%25/a%2Bb"),
+            Some(PathBuf::from("/srv/café/100%/a+b"))
+        );
+        assert_eq!(path("file:///a/b/"), Some(PathBuf::from("/a/b")));
+        assert_eq!(path(" file:///a/./b "), Some(PathBuf::from("/a/b")));
+        assert_eq!(path("file://localhost/a/b"), Some(PathBuf::from("/a/b")));
+        assert_eq!(path("file:///"), Some(PathBuf::from("/")));
+        // Another host names a UNC share, the same on every host.
+        assert_eq!(
+            path("file://remote-host/a/b"),
+            Some(PathBuf::from(r"\\remote-host\a\b"))
+        );
+        assert_eq!(path("file://remote-host/"), None);
+        assert_eq!(path("file:///srv/%FF"), None);
+        // `+` is literal, an encoded `/` separates, an invalid escape stays.
+        assert_eq!(path("file:///srv/a+b"), Some(PathBuf::from("/srv/a+b")));
+        assert_eq!(path("file:///srv/a%2Fb"), Some(PathBuf::from("/srv/a/b")));
+        assert_eq!(
+            path("file:///srv/100%ZZ"),
+            Some(PathBuf::from("/srv/100%ZZ"))
+        );
+        assert_eq!(path("vscode-remote://ssh/a/b"), None);
+        assert_eq!(path("/not/a/uri"), None);
+        assert_eq!(path(""), None);
+    }
+
+    /// A session store is read wherever it is imported, so a recorded URI
+    /// names the directory in the form of the OS that wrote it, whatever the
+    /// host: `url::Url::to_file_path` would give `/c:/w/p` for a Windows URI
+    /// on a POSIX host (and panic in a debug build for `file:///D:`), and
+    /// nothing for a POSIX URI on Windows.
+    #[test]
+    fn file_uris_keep_the_path_form_they_were_written_in() {
+        use std::path::PathBuf;
+        for (uri, path) in [
+            ("file:///c:/w/My%20Project", r"c:\w\My Project"),
+            ("file:///C:/w/p/", r"C:\w\p"),
+            ("file:///C%3A/w/p", r"C:\w\p"),
+            ("file:///D:/", r"D:\"),
+            ("file:///D:", r"D:\"),
+            ("file://server/share/p", r"\\server\share\p"),
+            ("file:///home/u/caf%C3%A9", "/home/u/café"),
+            ("file:///home/u/p/", "/home/u/p"),
+            ("file://localhost/home/u/p", "/home/u/p"),
+            // Not a drive: one letter without the colon, or a longer name.
+            ("file:///c/w", "/c/w"),
+            ("file:///cd:/w", "/cd:/w"),
+        ] {
+            assert_eq!(
+                file_uri_to_path_any_form(uri),
+                Some(PathBuf::from(path)),
+                "{uri}"
+            );
+        }
     }
 }

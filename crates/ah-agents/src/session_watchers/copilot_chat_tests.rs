@@ -155,10 +155,7 @@ async fn a_flat_session_converts_every_request_response_and_tool_call() -> anyho
         );
     };
     assert_eq!(session_id, SESSION_ID, "{}", log.failure_hint());
-    #[cfg(unix)]
     assert_eq!(cwd, "/synthetic/workspace", "{}", log.failure_hint());
-    #[cfg(not(unix))]
-    let _ = cwd;
     assert_eq!(
         metadata["title"],
         "Synthetic title",

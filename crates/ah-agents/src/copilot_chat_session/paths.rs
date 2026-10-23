@@ -421,7 +421,6 @@ mod tests {
         .expect("write");
         let folder = workspace_folder(&session);
         assert_eq!(folder.uri.as_deref(), Some("file:///work/my%20project"));
-        #[cfg(unix)]
         assert_eq!(folder.path, Some(PathBuf::from("/work/my project")));
         // A multi-root workspace window: the workspace file's first folder,
         // relative to the file, is the working directory.

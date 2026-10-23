@@ -85,9 +85,6 @@ hex = { workspace = true }
 # The Cursor CLI names a workspace's chats directory after the MD5 of its
 # path; `cursor_session::paths` verifies a recorded working directory by it.
 md-5 = "0.10"
-# Percent-decodes AntiGravity workspace `file://` URIs host-independently
-# (`agy_session::metadata::file_uri_to_path`); already in the graph via `url`.
-percent-encoding = "2.3"
 # Decodes the AntiGravity conversation database's protobuf metadata
 # (`agy_session::metadata`).
 prost = "0.14"

@@ -660,8 +660,9 @@ mod tests {
 
     #[test]
     fn only_a_local_working_directory_is_a_cwd() {
-        #[cfg(unix)]
         assert_eq!(session_cwd("file:///work/project"), "/work/project");
+        // A Windows session's directory, read on any host.
+        assert_eq!(session_cwd("file:///c%3A/work/project"), r"c:\work\project");
         assert_eq!(
             session_cwd("vscode-remote://ssh-remote%2Bhost/work/project"),
             ""

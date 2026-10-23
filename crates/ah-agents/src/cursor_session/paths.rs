@@ -231,14 +231,13 @@ fn resolve_project_slug(_slug: &str) -> Option<PathBuf> {
     None
 }
 
-/// The local path a `file://` URI names (Cursor records workspaces as
-/// `file:///…` URIs), percent-decoded. `None` for any other URI.
+/// The path a recorded `file://` URI names (Cursor, and VS Code's chat
+/// sessions, record workspaces as `file:///…` URIs), percent-decoded, in the
+/// path form of the OS that wrote it, whatever the host reading the store
+/// ([`ah_core::path_forms::file_uri_to_path_any_form`]): a store copied
+/// from another OS is read where it is archived. `None` for any other URI.
 pub fn file_uri_path(uri: &str) -> Option<PathBuf> {
-    let url = url::Url::parse(uri).ok()?;
-    if url.scheme() != "file" {
-        return None;
-    }
-    url.to_file_path().ok()
+    ah_core::path_forms::file_uri_to_path_any_form(uri)
 }
 
 /// The CLI chats directories of a home: `$CURSOR_CONFIG_DIR/chats`, else
@@ -357,9 +356,15 @@ mod tests {
             project_slug("/Users/me/my_repo.git/"),
             "Users-me-my-repo-git"
         );
+        // Cursor's workspace URIs are read in the form they were written in,
+        // on any host (`ah_core::path_forms::file_uri_to_path_any_form`).
         assert_eq!(
             file_uri_path("file:///w/a%20b").as_deref(),
             Some(Path::new("/w/a b"))
+        );
+        assert_eq!(
+            file_uri_path("file:///c%3A/w/a%20b").as_deref(),
+            Some(Path::new(r"c:\w\a b"))
         );
         assert_eq!(file_uri_path("vscode-remote://ssh/w"), None);
     }
