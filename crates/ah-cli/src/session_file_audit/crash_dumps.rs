@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Keeping a dying audit worker from writing its memory to disk.
+//! Keeping a dying audit process from writing its memory to disk.
 //!
 //! A worker's memory holds the sessions it reads, and a worker dying is an
 //! expected event here: it is how a converter panic ends in a
@@ -9,6 +9,18 @@
 //! SQLCipher) ends any build. The operating system's crash reporting would
 //! write that memory, real transcript content, to disk, which the audit must
 //! never do.
+//!
+//! The parent (`ah session-file audit` itself) holds some of it too: while
+//! it plans, discovery opens the multi-session stores (OpenCode's
+//! `opencode.db`, Goose's `sessions.db`, the Cursor and AntiGravity stores,
+//! Zed's `threads.db` and legacy LMDB store, and Zed's text threads) to list
+//! their sessions and read each row's working directory and version, and
+//! SQLite keeps the pages it read cached. So the parent takes the same in-process
+//! guards ([`keep_crashes_from_dumping`]) before it opens any store, and
+//! keeps them until it exits. It changes nothing else: an error still ends
+//! the audit with its message and a non-zero exit, and a parent panic is
+//! still printed by the usual hook. Only the parent has no job object, as
+//! nothing outside it could hold one for it.
 //!
 //! # Unix
 //!
@@ -138,7 +150,9 @@ const EXCEPTION_NAMES: &[(u32, &str)] = &[
 ];
 
 /// Make this process leave no dump of its memory when it dies. Idempotent
-/// and cheap; a worker calls it at start and before every job.
+/// and cheap; a worker calls it at start and before every job, the parent
+/// once, before discovery opens any store. Nothing undoes it: memory freed
+/// after a read still holds what was read.
 pub(crate) fn keep_crashes_from_dumping() {
     #[cfg(unix)]
     {
@@ -318,6 +332,35 @@ mod windows {
     pub(super) fn error_mode() -> u32 {
         // SAFETY: reads this process's error mode.
         unsafe { GetErrorMode() }
+    }
+}
+
+/// Test-only: whether [`keep_crashes_from_dumping`]'s guards are in place in
+/// this process, read back from the operating system. Windows: the error
+/// mode has every bit of the guarded mode and the exception filter is ours.
+/// Unix: both core-size limits are 0, and on Linux the process is not
+/// dumpable.
+#[cfg(test)]
+pub(crate) fn guards_in_place() -> bool {
+    #[cfg(windows)]
+    {
+        windows::error_mode() & windows::GUARDED_ERROR_MODE == windows::GUARDED_ERROR_MODE
+            && windows::current_filter_is_ours()
+    }
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: `getrlimit` writes the struct we pass.
+        let read = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) } == 0;
+        #[cfg(target_os = "linux")]
+        // SAFETY: PR_GET_DUMPABLE takes no pointer and returns the flag.
+        let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } != 0;
+        #[cfg(not(target_os = "linux"))]
+        let dumpable = false;
+        read && limit.rlim_cur == 0 && limit.rlim_max == 0 && !dumpable
     }
 }
 

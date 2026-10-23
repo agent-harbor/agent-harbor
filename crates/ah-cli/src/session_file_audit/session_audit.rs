@@ -956,13 +956,56 @@ fn io_class(error: &std::io::Error) -> String {
 ///
 /// Every crash mode is reported as a dead worker, and none may leave a core
 /// dump or a WER dump of the worker's memory.
+///
+/// Two more modes crash the *parent* instead, while it plans the audit
+/// ([`inject_while_planning_if_requested`], called by discovery for each
+/// session file it plans, so with the stores it listed in memory):
+///
+/// - `planning-segfault`: writes through an invalid pointer, as a fault in
+///   the SQLite code that lists a store's sessions would.
+/// - `planning-abort`: aborts the parent (a fail-fast on Windows).
+///
+/// The parent has no worker to report it, so the audit ends with the crash;
+/// it must still leave no core dump or WER dump of the parent's memory. The
+/// worker ignores these two modes, and the parent ignores the others.
 pub(crate) mod fault_injection {
     use std::path::Path;
 
     /// `<mode>:<marker>`, several separated by `;`.
     pub(crate) const FAULT_ENV: &str = "AH_SESSION_AUDIT_FAULT";
 
+    /// Worker side: run each worker mode whose marker `path` contains.
     pub(crate) fn inject_if_requested(path: &Path) {
+        for_each_requested(path, |mode, line| match mode {
+            "panic" => panic!("injected session-file audit fault on record {line}"),
+            "abort" => std::process::abort(),
+            "segfault" => write_through_an_invalid_pointer(),
+            "stack-overflow" => {
+                std::hint::black_box(overflow_the_stack(0));
+            }
+            "unguarded-segfault" => {
+                #[cfg(windows)]
+                super::super::crash_dumps::drop_in_process_guards();
+                write_through_an_invalid_pointer();
+            }
+            _ => {}
+        });
+    }
+
+    /// Parent side, during discovery: run each `planning-*` mode whose
+    /// marker `path` contains.
+    pub(crate) fn inject_while_planning_if_requested(path: &Path) {
+        for_each_requested(path, |mode, _line| match mode {
+            "planning-segfault" => write_through_an_invalid_pointer(),
+            "planning-abort" => std::process::abort(),
+            _ => {}
+        });
+    }
+
+    /// Call `fault(mode, line)` for each `<mode>:<marker>` directive of
+    /// [`FAULT_ENV`] whose marker is on a line of `path`, with the first
+    /// such line. Does nothing (reads no file) unless the variable is set.
+    fn for_each_requested(path: &Path, mut fault: impl FnMut(&str, &str)) {
         let Ok(spec) = std::env::var(FAULT_ENV) else {
             return;
         };
@@ -977,22 +1020,8 @@ pub(crate) mod fault_injection {
             if marker.is_empty() {
                 continue;
             }
-            let Some(line) = content.lines().find(|line| line.contains(marker)) else {
-                continue;
-            };
-            match mode {
-                "panic" => panic!("injected session-file audit fault on record {line}"),
-                "abort" => std::process::abort(),
-                "segfault" => write_through_an_invalid_pointer(),
-                "stack-overflow" => {
-                    std::hint::black_box(overflow_the_stack(0));
-                }
-                "unguarded-segfault" => {
-                    #[cfg(windows)]
-                    super::super::crash_dumps::drop_in_process_guards();
-                    write_through_an_invalid_pointer();
-                }
-                _ => {}
+            if let Some(line) = content.lines().find(|line| line.contains(marker)) {
+                fault(mode, line);
             }
         }
     }
