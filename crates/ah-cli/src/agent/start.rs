@@ -2618,6 +2618,13 @@ pub struct LaunchAffinityState {
     /// still binds its proxy session to it, so the wait-out's cached reset
     /// fallback reads the account limits store (Account Limits Dashboard AL9).
     pub daemon_database: Option<PathBuf>,
+    /// What the transparent-capture wrapper's limit recorder is handed
+    /// (Account Limits Dashboard AL2b;
+    /// [`AgentStartArgs::account_limits_recording_for_launch`]): the daemon
+    /// database above, this device's id and the stored account the launch
+    /// runs on. Filled by `run` once the account's credential is projected;
+    /// `None` records nothing.
+    pub account_limits_recording: Option<crate::agent_launchers::AccountLimitsRecording>,
 }
 
 /// Where a launched session's durable row lives.
@@ -4100,6 +4107,13 @@ impl AgentStartArgs {
             Some(spec) => crate::agent_launchers::with_proxy_note_args(proxy_args, spec),
             None => proxy_args,
         };
+        // Account Limits Dashboard AL2b: and the limit recorder, which writes
+        // the limit headers and usage-call bodies of the session's responses
+        // to the daemon database, attributed to the launch's stored account.
+        let proxy_args = crate::agent_launchers::with_account_limits_args(
+            proxy_args,
+            self.launch_affinity.account_limits_recording.as_ref(),
+        );
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
         wrapper.args(proxy_args);
@@ -7067,7 +7081,15 @@ impl AgentStartArgs {
         // above, so `resolved_credentials` is the environment fallback and no
         // device-side provider credential is projected into the session home
         // (the proxy injects the credential, decision Q12).
-        let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
+        let (mut config, projected_account) = self
+            .build_agent_config_projecting(agent_software, &resolved_credentials)
+            .await?;
+        // Account Limits Dashboard AL2b: what the capture wrapper's limit
+        // recorder is handed. Resolved here, once the projection shows which
+        // stored account the agent's traffic carries, and before the
+        // environment scrub below hides the daemon database's coordinates.
+        self.launch_affinity.account_limits_recording =
+            self.account_limits_recording_for_launch(agent_software, projected_account.as_deref());
         if self.remote_llm_proxy.is_some() {
             config = super::remote_llm_proxy::launch_config(config);
         }
@@ -9094,6 +9116,57 @@ impl AgentStartArgs {
         })
     }
 
+    /// What this launch's transparent-capture wrapper records limits with
+    /// (Account Limits Dashboard AL2b, spec § "Rank 1: passive recording in
+    /// the proxy"): the daemon database this launch resolved, this device's
+    /// id ([`Self::proxy_limit_device_id`], the one the base-URL path uses)
+    /// and `projected_account`, the stored account whose registry credential
+    /// [`Self::build_agent_config_projecting`] projected into the agent's
+    /// home, for `agent_software`. An account picked by selection (no
+    /// `--account`: a policy, the highest remaining limit, a continuation's
+    /// re-binding) is projected, and so recorded, exactly as a named one.
+    ///
+    /// `None` — nothing is recorded — without a projected account: an
+    /// environment-credential launch (a host-home launch on the host login
+    /// included), and an implicit account whose unreadable credential fell
+    /// back to the environment's or the host login, present a credential
+    /// Agent Harbor cannot name. A
+    /// launch that is not capture-wrapped never uses the recording, so its
+    /// device id is not resolved either.
+    ///
+    /// Only a launch on the host records. A sandboxed launch runs its capture
+    /// wrapper inside the sandbox, and every sandbox profile hides
+    /// `daemon.sqlite` (`specs/Sensitive-Data-Sources.md` § "The sandbox
+    /// removes every other path"); a devcontainer or VM has no daemon
+    /// database of this host at all. Such a launch records nothing until the
+    /// proxy can flush to the daemon's ingest route instead (sink (b),
+    /// milestone AL15), rather than writing behind a mask.
+    fn account_limits_recording_for_launch(
+        &self,
+        agent_software: AgentSoftware,
+        projected_account: Option<&str>,
+    ) -> Option<crate::agent_launchers::AccountLimitsRecording> {
+        if !self.request_capture_should_wrap_agent(agent_software) {
+            return None;
+        }
+        let target = self.execution_target();
+        if !matches!(target, ExecutionTarget::Host) {
+            tracing::debug!(
+                agent = %agent_software,
+                target = ?target,
+                "account limits: a sandboxed capture wrapper cannot reach the daemon database, \
+                 so it records no limits"
+            );
+            return None;
+        }
+        crate::agent_launchers::AccountLimitsRecording::for_launch(
+            agent_software,
+            projected_account,
+            self.launch_affinity.daemon_database.as_deref(),
+            Self::proxy_limit_device_id,
+        )
+    }
+
     /// This device's id for the proxy's limit observations
     /// (`specs/Account-Limits-Dashboard.md` § Rank 1), or `None` when it
     /// cannot be resolved: the session then runs without passive limit
@@ -10378,11 +10451,33 @@ impl AgentStartArgs {
     /// If resolved_credentials contains an Account, credentials are copied from
     /// the registry to the agent's home directory instead of relying on the
     /// agent's default credential discovery.
+    #[cfg(test)]
     async fn build_agent_config(
         &self,
         agent_software: AgentSoftware,
         resolved_credentials: &ResolvedCredentials,
     ) -> anyhow::Result<AgentLaunchConfig> {
+        Ok(self
+            .build_agent_config_projecting(agent_software, resolved_credentials)
+            .await?
+            .0)
+    }
+
+    /// [`Self::build_agent_config`], and the stored account whose registry
+    /// credential it projected for the agent: into its isolated home, or, for
+    /// a `--home-isolation host` launch, into the account's AH-owned
+    /// projection home (HL5). `None` for an environment-credential launch
+    /// and for an implicit stored account whose unreadable credential fell
+    /// back to the environment's or the host login. That account is the one the
+    /// agent's traffic actually carries, so it is what the capture wrapper's
+    /// limit recorder attributes observations to (Account Limits Dashboard
+    /// AL2b; [`Self::account_limits_recording_for_launch`]).
+    async fn build_agent_config_projecting(
+        &self,
+        agent_software: AgentSoftware,
+        resolved_credentials: &ResolvedCredentials,
+    ) -> anyhow::Result<(AgentLaunchConfig, Option<String>)> {
+        let mut projected_account = None;
         let home_isolation_enabled = self.home_isolation.enabled();
         let home_dir = if home_isolation_enabled {
             self.build_home_dir(agent_software)?
@@ -10522,6 +10617,7 @@ impl AgentStartArgs {
                 ResolvedCredentials::Account(account) => {
                     match self.copy_registry_credentials(account.as_ref(), &home_dir).await {
                         Ok(projection) => {
+                            projected_account = Some(account.name.clone());
                             // Disable default credential copying since we've already set them up
                             config = config.copy_credentials(false);
                             if account.agent == AgentSoftware::AntiGravity {
@@ -10585,7 +10681,10 @@ impl AgentStartArgs {
             Self::reclaim_abandoned_host_home_projections().await;
             if let ResolvedCredentials::Account(account) = resolved_credentials {
                 match self.project_host_home_account(config.clone(), account.as_ref()).await {
-                    Ok(projected) => config = projected,
+                    Ok(projected) => {
+                        config = projected;
+                        projected_account = Some(account.name.clone());
+                    }
                     // An account the launch chose itself whose registry
                     // credential cannot be read falls back to the host login,
                     // as the managed home falls back to the environment.
@@ -10907,7 +11006,7 @@ impl AgentStartArgs {
             &mut config,
         )
         .await?;
-        Ok(config)
+        Ok((config, projected_account))
     }
 
     fn is_unreadable_registry_credential_error(error: &anyhow::Error) -> bool {

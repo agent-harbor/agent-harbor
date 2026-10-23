@@ -848,7 +848,21 @@ trait, with three implementations:
   (`Database::open_sqlite_path` in `rate_limit_wait.rs`). A MITM capture
   process has no session binding; its launcher passes the same three facts
   as `raw-tls-mitm-launch --account-limits-database`,
-  `--account-limits-device-id` and `--account-limits-agent`.
+  `--account-limits-device-id` and `--account-limits-agent`. Every
+  capture-wrapped launch on the host (the `ah <agent>` launchers and
+  `ah agent start`) enables the recorder this way (AL2b), and names the
+  stored account whose credential it projected into the agent's home, named
+  or selected, with `--credential-account`, so that its observations are
+  attributed to `<agent>:<account>`. A launch that projects no stored account
+  (environment credentials or the host login, or an implicit account whose
+  credential is unreadable; a `--home-isolation host` launch projects its
+  account into an AH-owned projection home and records it), for which no daemon database exists or no
+  device id resolves, or whose wrapper runs in a sandbox, devcontainer or VM
+  (where `daemon.sqlite` is hidden or absent) passes none of these options
+  and records nothing rather than guess; a sandboxed launch records through
+  sink (b) once AL15 lands. Before it exits, `raw-tls-mitm-launch` waits a
+  bounded time (2 s) for the recorder's outstanding writes, so the last
+  response of a one-prompt session is kept.
 - **(b) A bounded in-memory buffer (AL15).** Used when no database is known.
   The proxy flushes it to the daemon's
   `POST /api/v1/account-limits/observations:batch` on its loopback session
