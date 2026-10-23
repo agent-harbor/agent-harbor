@@ -47,6 +47,14 @@
 //! never in `argv`, where the process table would show them to other local
 //! users. GuiAssert reports a typed text's length, never its characters.
 //!
+//! # Vision verbs and scroll units
+//!
+//! `vision-compare`, `vision-segment` and `vision-windows` are typed like
+//! every other verb ([`GuiAssert::vision_compare`] and its siblings); they
+//! touch no session and are always bounded by a deadline. A pixel scroll on a
+//! session whose input backend scrolls only by notches (`linux-xtest`, X11)
+//! is sent in notches ([`GuiAssert::scroll_request_for_session`]).
+//!
 //! # Configuration
 //!
 //! [`GuiAssertConfig::from_env`] reads `AH_GUIASSERT_BIN`,

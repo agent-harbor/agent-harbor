@@ -2493,11 +2493,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1792558225,
-        "narHash": "sha256-7IYir8DyhNDwVRe8b6IfuW6wCpANc8xLp3oEhVNFkkA=",
+        "lastModified": 1792758408,
+        "narHash": "sha256-Jg0m0ytbsly0mzHeDF3k0M1ObUKW61IzMKwCl8GPFnk=",
         "owner": "metacraft-labs",
         "repo": "GuiAssert",
-        "rev": "85b2dc3a151a65689f25483c55b04b48e74ec8c6",
+        "rev": "dfff95faa3fd8c074b9a07f435735cf6a0757c61",
         "type": "github"
       },
       "original": {
