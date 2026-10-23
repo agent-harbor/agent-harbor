@@ -491,7 +491,7 @@
     - Attribution in the credential-switching loop uses the account the loop installed in the request's headers (=active_account=), not a fresh read of the session state, so a switch made meanwhile by another request of the same session cannot move it.
     - Attribution: =SessionManager::serving_account= reads =ProviderCredentialState.active_account_name=, else the binding's =associated_account=, before the request is sent, and never the ="primary"= placeholder. The account label becomes =account_id(agent, account_label(name))=. The agent comes from =rate_limit_wait_out.agent=, the device id from a new =SessionAccountBinding.device_id= that =ah agent start= fills with =servers_proxy::this_device_id= (best effort: without it the session records nothing). The limit provider comes from the agent and the provider's =auth_mode= and API format.
     - Sink (a), =DaemonDatabaseSink=, opens (and migrates) the database lazily on the first write and retries a failed open on the next response; it never fails =/prepare-session=. The recorder lives per session API key beside the session ledger.
-    - MITM: the recorder is =AccountCacheCapture.limits=, configured by =raw-tls-mitm-launch --account-limits-database/--account-limits-device-id/--account-limits-agent=, and attributes to the active =--account-credential= profile, else =--credential-account=. Hooks are at the HTTP/1.1, HTTP/2 and WebSocket-upgrade response reads, for inference endpoints only. =ah agent start= does not pass these flags yet, because its MITM launches carry no credentials account today (=AH_CREDENTIAL_ACCOUNT= is never set by the launcher); the base-URL proxy is the path =ah claude= and =ah codex= take with a stored account.
+    - MITM: the recorder is =AccountCacheCapture.limits=, configured by =raw-tls-mitm-launch --account-limits-database/--account-limits-device-id/--account-limits-agent=, and attributes to the active =--account-credential= profile, else =--credential-account=. Hooks are at the HTTP/1.1, HTTP/2 and WebSocket-upgrade response reads, for inference endpoints only. Corrected 2026-10-22: AL2 left these flags unset on every launch, and the claim made here that "the base-URL proxy is the path =ah claude= and =ah codex= take with a stored account" was wrong. A default =ah <agent>= launch, and =ah agent start=, wrap the agent in this MITM (transparent capture is on by default); the base-URL proxy runs only with =--llm-api-proxy-url=. So nothing was recorded on a real workstation (an issue recorded 2026-10-22, resolved and deleted by AL2b). AL2b wires the flags, and =--credential-account=, into every capture-wrapped host launch on a stored account.
 
 *** Key Source Files
     - =crates/ah-account-limits/src/headers.rs=: the header table, =HeaderWindow::into_observation=, the reset-time parsers.
@@ -1138,7 +1138,7 @@
     - Anthropic (=/api/oauth/usage=): the Claude Code 2.1.300 bundle validates the body with a schema and renders =Math.floor(utilization)% used=, so =utilization= is a *percentage* here (the =-utilization= headers are a 0-1 fraction). =resets_at= is an ISO 8601 string. Windows: =five_hour= =rolling_5h=, =seven_day= =weekly=, =seven_day_opus= and =seven_day_sonnet= =weekly/opus= and =weekly/sonnet=, any other =seven_day_<x>= =weekly/<x>= (so =seven_day_overage_included= merges with the =7d_oi= header window), =limits[]= entries of kind =weekly_scoped= =weekly/<model display name>= unless a =seven_day_<x>= member gave that model, and =extra_usage= a =credits= balance in major currency units (the body's amounts are minor units; no =monthly_limit= is an unlimited balance; disabled extra usage records nothing). A body without =five_hour= or =seven_day=, a member of the wrong type, an unreadable reset or a share outside 0-150 is drift.
     - ChatGPT (=/backend-api/wham/usage=): =rate_limit.{primary,secondary}_window= and each =additional_rate_limits[]= entry, mapped as Codex's backend client maps them. The kind and scope rule is now one function, =codex_window_kind_and_scope=, shared with the =x-<limit_id>-*= headers, and the credits rule (=codex_credits_balance=) likewise, so a header and a body observation of one window merge. An additional limit is scoped by its =metered_feature= (Codex's =limit_id=, normalized as the headers are) and labelled by its =limit_name=; the spec said =limit_name= for the scope, which would not have merged with the header windows, and is corrected. =plan_type= is required; =reset_at= 0 (the generated model's default) is no reset, and =reset_after_seconds= is then used.
     - Gemini (=retrieveUserQuota=): each bucket with a =modelId= and a =remainingFraction= (Gemini CLI skips the others) is =other/<modelId>/<tokenType>=, =used_percent = (1 - remainingFraction) * 100=; with =remainingAmount= and a positive fraction the limit and the used amount are derived as Gemini CLI derives them. An empty object is no buckets (proto3 JSON omits an empty repeated field, and Gemini CLI reads a missing =buckets= as no quota); an object with other members but no =buckets= array, a fraction outside 0-1 or an unreadable reset is drift.
-    - Proxy: =AccountLimitRecorder::record_usage_body= decodes the body (=Content-Encoding= =gzip=, =deflate=, =br=, =zstd=, at most 1 MiB decoded, enforced while decoding, and a zstd frame may declare at most the 8 MiB window RFC 8878 sets for HTTP; anything else records nothing), parses it in memory and spawns the write, logging a drift at debug level by endpoint only. A usage call of another provider than the recorder's agent is not attributed to its account. =record_account_usage_body= in =mitm.rs= runs in =handle_http11_request= and =handle_h2_request= after the response is relayed, for a matched 2xx response whose whole body is in the response summary (at most its 64 KiB head, never an overflowed head-and-tail summary), attributed as the limit headers are (=limit_attributed_account=: the rewriter's active account, else the launcher's account).
+    - Proxy: =AccountLimitRecorder::record_usage_body= decodes the body (=Content-Encoding= =gzip=, =deflate=, =br=, =zstd=, at most 1 MiB decoded, enforced while decoding, and a zstd frame may declare at most the 8 MiB window RFC 8878 sets for HTTP; anything else records nothing), parses it in memory and spawns the write, logging a drift at debug level by endpoint only. A usage call of another provider than the recorder's agent is not attributed to its account. =record_account_usage_body= in =mitm.rs= runs in =handle_http11_request= and =handle_h2_request= after the response is relayed, for a matched 2xx response whose whole body is in the response summary (at most its 64 KiB head, never an overflowed head-and-tail summary), attributed as the limit headers are (=limit_attributed_account=: the rewriter's active account, else the launcher's account). Corrected 2026-10-22: no launcher configured this recorder, so on a real =ah <agent>= launch no body was recorded either (the default launch is the capture wrapper, not the base-URL proxy; an issue recorded 2026-10-22, resolved by AL2b). AL2b enables it on every capture-wrapped host launch that runs on a stored account.
     - The proxy's upstream reqwest client decodes a gzip answer before relaying it (a pre-existing behaviour, reqwest's =gzip= feature); the agent receives the same JSON either way, and the recorder then sees an identity body.
     - Fixtures: =ah_cred_test_server::usage= serves the three endpoints with invented bodies in the real shapes, 401 without a bearer credential, scriptable replies (drifted, 401, 429 with =Retry-After=, gzip) through =POST /api/usage/script=, and call counts at =GET /api/usage/calls=. The bodies carry invented identifiers (=USAGE_BODY_MARKERS=) in members no parser keeps.
 
@@ -1164,6 +1164,103 @@
 *** Modules to Study & Entry Points
     - =crates/llm-api-proxy/src/mitm.rs= =handle_http11_request=, =handle_h2_request=, =is_known_llm_backend_support_endpoint=.
     - =third-party/codex/codex-rs/codex-backend-openapi-models/src/models/rate_limit_status_payload.rs=; =third-party/codex/codex-rs/tui/src/chatwidget/rate_limits.rs=; =third-party/gemini-cli/packages/core/src/code_assist/types.ts= (the =buckets= shape).
+
+** AL2b: Every capture-wrapped launch enables the limit recorder
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL2 AL8
+   :complexity: small
+   :END:
+
+*** Goal
+    A default =ah <agent> --no-sandbox= launch on a stored account (named
+    with =--account= or selected), and =ah agent start=, record the limit
+    headers of the agent's responses and the bodies of its own usage calls
+    under =<agent>:<account>=, with no operator action (AL-AREQ3). AL2 and
+    AL8 put the recorder inside the transparent-capture MITM, but no launcher
+    passed the =--account-limits-*= options it is built from, so nothing was
+    recorded on a real workstation. That issue (recorded 2026-10-22, "the
+    account limit recorder is never enabled on the default launch path") is
+    resolved here and its file deleted. Accepted when a real =ah claude
+    --account <fixture> --non-interactive --no-sandbox= launch through the
+    capture wrapper, against a fixture upstream, writes a =proxy_header= row
+    and a =/api/oauth/usage= =proxy_body= row for =claude:<fixture>= in the
+    daemon database it resolved, and when the last response of such a
+    one-prompt session is not lost to the wrapper's exit.
+
+*** Deliverables
+    - [x] =AccountLimitsRecording::for_launch= and =with_account_limits_args= (=crates/ah-cli/src/agent_launchers.rs=): the wrapper gets =--account-limits-database= (the daemon database, =Database::default_daemon_path=, so =AH_DAEMON_DB_PATH= and =AH_HOME= are honoured), =--account-limits-device-id= (=proxy_limit_device_id=, the base-URL path's), =--account-limits-agent= and =--credential-account=<stored account>= (unless the line already names an account), before its =--=. With no stored account, no existing daemon database (or one whose path is not UTF-8), or no device id, none of them, and a debug line says why.
+    - [x] =AgentStartArgs::account_limits_recording_for_launch= (=crates/ah-cli/src/agent/start.rs=) is resolved from the account =build_agent_config_projecting= actually projected into the agent's home, after the projection and before the environment scrub. A selected account (no =--account=: policy, highest remaining limit, a continuation's re-binding) is projected and recorded like a named one. An implicit account whose unreadable credential falls back to the environment's credential is not (reviewed 2026-10-23: the first wiring would have attributed that environment credential's traffic to the account). The path is the same for every agent the capture wrapper wraps (Claude, Codex, Gemini, ...); the direct launchers reach it through =ah agent start=.
+    - [x] Only a launch on the host records. A sandboxed launch runs its capture wrapper inside the sandbox, which hides =daemon.sqlite= in every profile (=specs/Sensitive-Data-Sources.md= § "The sandbox removes every other path"), and a devcontainer or VM has no daemon database of this host. Such launches record nothing until sink (b) (AL15); issues/2026-10-23-a-sandboxed-launch-records-no-account-limits.org.
+    - [x] =raw-tls-mitm-launch= drains the recorder's outstanding writes before it exits (reviewed 2026-10-23). =AccountLimitRecorder= tracks its spawned writes (=TaskTracker=), and =AccountLimitRecorder::drain(bound)= waits for them. The launch calls it after its connection drain, bounded by =RAW_MITM_ACCOUNT_LIMITS_DRAIN_TIMEOUT= (2 s). The agent's exit code is unchanged, and a write the bound cuts off is logged at warn level.
+    - [x] The spec note in § "Rank 1: passive recording in the proxy" (Sink (a)).
+
+*** Verification
+    - test_name: the_capture_wrapper_records_limits_only_for_a_stored_account
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: The argv builder adds the four options before the child command for a stored account, keeps an account the line already names, and adds nothing without a stored account (without resolving the device id), without an existing daemon database or without a device id.
+      status: passing (2026-10-23, see the regression runs below)
+    - test_name: every_agent_spelling_handed_to_the_limit_recorder_parses_back
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: The --account-limits-agent spelling of every agent parses back, so the wrapper never refuses a launch over it.
+      status: passing (2026-10-23)
+    - test_name: every_agents_wrapper_line_names_that_agent_for_the_limit_recorder
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: Claude, Codex and Gemini wrapper lines carry --account-limits-agent=claude/codex/gemini and the stored account; every agent's line carries exactly one agent option, naming it.
+      status: passing (2026-10-23)
+    - test_name: a_daemon_database_whose_path_is_not_utf8_records_nothing
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: A non-UTF-8 daemon database path (Linux) is no recording rather than a lossy path the recorder would create.
+      status: passing (2026-10-23)
+    - test_name: the_limit_recorder_is_given_the_projected_account_selected_or_named
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: build_agent_config_projecting reports a selected (no --account) and a named Claude account, and a selected Codex account; nothing for --home-isolation host, for an implicit account without a readable credential (environment fallback), or for an environment-credential launch.
+      status: passing (2026-10-23)
+    - test_name: ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wrapper
+      file: crates/ah-cli/tests/account_limits_capture_launch.rs
+      description: A real ah claude --account <fixture> --non-interactive --no-sandbox launch (default capture decision) with a stand-in claude that sends one inference request and one /api/oauth/usage call through the wrapper, against ah-cred-test-server; the wrapper argv carries the recorder options, and the launch's daemon database holds a proxy_header and a /api/oauth/usage proxy_body row for claude:<fixture>, stamped with the wrapper's device id, and no credential.
+      status: passing (2026-10-23)
+      vacuity_guard: the stand-in records that it found the projected credential and that both calls returned 200; the fixture counts one inference call for the fixture account and one usage call; the database rows are checked before the wrapper argv.
+      falsifying_mutation: with_account_limits_args handed None in start.rs (the wiring removed): the test fails on "a proxy_header row for claude:work-fixture-al2b: []" while ah claude itself exits 0 (verified 2026-10-22).
+      allowed_mocks: ah-cred-test-server replaces the provider (no real accounts, determinism); a stand-in claude replaces Claude Code (which needs a real login), reaching the wrapper as Claude Code does.
+    - test_name: a_drain_keeps_the_last_write_that_an_exiting_runtime_would_lose
+      file: crates/llm-api-proxy/src/account_limits.rs
+      description: A slow write spawned on a runtime that ends right away is lost; with drain it lands, a clone's drain waits for the original's writes, and a write after a drain is waited for too.
+      status: passing (2026-10-23)
+    - test_name: a_drain_gives_up_on_a_write_that_never_finishes_after_its_bound
+      file: crates/llm-api-proxy/src/account_limits.rs
+      description: A write that never finishes releases the drain after its bound, reporting false; an idle recorder drains at once.
+      status: passing (2026-10-23)
+    - test_name: raw_mitm_launch_drains_the_last_limit_write_before_it_exits
+      file: crates/llm-api-proxy/tests/account_limits_recording.rs
+      description: The real raw-tls-mitm-launch around a stand-in agent that makes one inference request and exits at once with code 7, while the test holds the daemon database's write lock. Released 500 ms after the agent finished, the launch is still running and the row lands; held for good, the launch exits within the bound with code 7 and nothing is written.
+      status: passing (2026-10-23)
+      falsifying_mutation: the drain call disabled in run_raw_tls_mitm_launch: the test fails on "500 ms after its agent exited, the launch is still waiting for the locked write" (verified 2026-10-23).
+      allowed_mocks: ah-cred-test-server replaces the provider; the stand-in agent is a short Python script, since a real agent needs a real login.
+
+*** Implementation Details
+    - The options are single =--option=value= tokens, so an account name or path can never be read as an option. None of them is a secret, and none is logged at more than debug level.
+    - A launch never creates the daemon database: the daemon creates and migrates it, and a database at a path the daemon does not read would hold observations nobody sees. Nothing guarantees the daemon has run before the first =ah <agent>= launch on a new host (the direct launcher's daemon session client connects lazily), so that one launch can record nothing; every launch after the daemon's first start records. The operator's workstation has a migrated daemon database (the 2026-10-22 queries read its limit tables).
+    - Home isolation is =isolated= by default on every platform, macOS included (=--home-isolation=, no config override), so the operator's default launch projects its stored account.
+
+*** Outstanding Tasks
+    - [ ] The NEEDS-LIVE step below.
+    - [ ] =just test-rust-package ah-cli account_limits_capture_launch=: pending (not run: snapshot daemon restart pending operator sudo; the same test passes under cargo nextest, above).
+    - [ ] Sandboxed launches (the =ah <agent>= default) record nothing until AL15's sink (b): issues/2026-10-23-a-sandboxed-launch-records-no-account-limits.org.
+    - Regression runs: see the 2026-10-23 entry below.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on the workstation, with a stored Claude account; nothing here prints a token; every launch is =--no-sandbox=, since a sandboxed launch records nothing yet):
+    1. While an =ah claude --account <name> --no-sandbox= session is open: =ps -ax -o args | grep -c '[r]aw-tls-mitm-launch.*account-limits-database'= prints a number above =0= (it printed =0= before AL2b).
+    2. Run =ah claude "Reply with OK." --account <name> --non-interactive --no-sandbox=, then =sqlite3 -readonly <daemon.sqlite> "SELECT count(*) FROM account_limit_windows WHERE account_id='claude:<name>' AND source='proxy_header'"= prints a number above =0=.
+    3. The same without =--account= (the selected account): =ah claude "Reply with OK." --non-interactive --no-sandbox=, then the query of step 2 for the account =ah credentials status= shows as used advances its =observed_at=.
+    4. In an interactive =ah claude --account <name> --no-sandbox= session type =/usage=; then =sqlite3 -readonly <daemon.sqlite> "SELECT count(*) FROM account_limit_windows WHERE account_id='claude:<name>' AND source_detail='/api/oauth/usage'"= prints a number above =0=. Likewise =ah codex --no-sandbox= with =/status= (=codex:<name>=, =/backend-api/wham/usage=) and =ah gemini --no-sandbox= with =/stats= (=gemini:<name>=).
+    5. =sqlite3 -readonly <daemon.sqlite> .dump | grep -E '^INSERT INTO "?account_limit' | grep -cE 'Bearer |sk-ant-|eyJ[A-Za-z0-9_-]{10,}'= prints =0= (a count only; never open the dump).
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/agent/start.rs= =prepare_agent_command_with_optional_request_capture=, =build_agent_config_projecting=, =account_limits_recording_for_launch=, =proxy_limit_device_id=.
+    - =crates/ah-cli/src/agent_launchers.rs= =wrap_command_with_transparent_request_capture_backend=, =with_account_limits_args=.
+    - =crates/llm-api-proxy/src/main.rs= =build_account_limit_recorder=, the shutdown sequence of =run_raw_tls_mitm_launch=; =crates/llm-api-proxy/src/account_limits.rs= =AccountLimitRecorder::drain=; =crates/llm-api-proxy/src/mitm.rs= =limit_attributed_account=.
 
 ** AL9: Selection, wait-out and refresh-usage move to the store
    :PROPERTIES:

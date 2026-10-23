@@ -14143,3 +14143,144 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
         .expect("a stored-account launch has a binding");
     assert_eq!(again.device_id, binding.device_id);
 }
+
+/// Account Limits Dashboard AL2b: the account the capture wrapper's limit
+/// recorder attributes a launch's traffic to is the stored account whose
+/// credential the launch projected into the agent's home
+/// ([`AgentStartArgs::build_agent_config_projecting`]). An account the launch
+/// SELECTED — no `--account`, as on the operator's ordinary launches — is
+/// projected and reported like a named one, for Claude and for Codex. A
+/// `--home-isolation host` launch projects nothing, and neither does an
+/// implicit account whose credential is unreadable: its agent falls back to
+/// the environment's credential, which must not be attributed to the
+/// account. All accounts and credentials are invented.
+#[tokio::test]
+#[serial_test::serial(remote_credential_home)]
+async fn the_limit_recorder_is_given_the_projected_account_selected_or_named() {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("al2b-projected-account");
+    let ah_home = tempfile::TempDir::new().expect("temp AH_HOME");
+    let host_home = tempfile::TempDir::new().expect("temp host HOME");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+    let stored = |name: &str, agent: ah_credentials::AgentSoftware| {
+        ah_credentials::Account::new(name.to_string(), agent)
+    };
+    let claude = stored("work-selected-al2b", ah_credentials::AgentSoftware::Claude);
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &claude,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": "invented-al2b-access",
+            "refreshToken": "invented-al2b-refresh",
+            "expiresAt": 4_102_444_800_000_u64,
+            "scopes": ["user:inference"],
+            "subscriptionType": "max"
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Claude fixture credential");
+    let codex = stored("work-codex-al2b", ah_credentials::AgentSoftware::Codex);
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &codex,
+        &serde_json::json!({ "OPENAI_API_KEY": "invented-al2b-codex-key" }),
+        None,
+        None,
+    )
+    .await
+    .expect("write the Codex fixture credential");
+    let launch = |agent: &str, extra: &[&str]| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            agent,
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ];
+        argv.extend_from_slice(extra);
+        Wrapper::parse_from(argv).args
+    };
+    let projected =
+        |args: AgentStartArgs, agent: AgentSoftware, account: &ah_credentials::Account| {
+            let account = account.clone();
+            async move {
+                args.build_agent_config_projecting(
+                    agent,
+                    &ResolvedCredentials::Account(Box::new(account)),
+                )
+                .await
+                .expect("the config builds")
+                .1
+            }
+        };
+
+    // ---- selected (no --account) and named: the account is reported ----
+    assert_eq!(
+        projected(launch("claude", &[]), AgentSoftware::Claude, &claude)
+            .await
+            .as_deref(),
+        Some("work-selected-al2b"),
+        "a selected Claude account is the recorder's account"
+    );
+    assert_eq!(
+        projected(
+            launch("claude", &["--account", "work-selected-al2b"]),
+            AgentSoftware::Claude,
+            &claude
+        )
+        .await
+        .as_deref(),
+        Some("work-selected-al2b"),
+        "a named Claude account likewise"
+    );
+    assert_eq!(
+        projected(launch("codex", &[]), AgentSoftware::Codex, &codex).await.as_deref(),
+        Some("work-codex-al2b"),
+        "a selected Codex account is the recorder's account"
+    );
+
+    // ---- nothing projected: nothing to attribute ----
+    assert_eq!(
+        projected(
+            launch("claude", &["--home-isolation", "host"]),
+            AgentSoftware::Claude,
+            &claude
+        )
+        .await,
+        None,
+        "a host-home launch ignores the implicit account and projects nothing"
+    );
+    let unreadable = stored(
+        "work-unreadable-al2b",
+        ah_credentials::AgentSoftware::Claude,
+    );
+    assert_eq!(
+        projected(launch("claude", &[]), AgentSoftware::Claude, &unreadable).await,
+        None,
+        "an implicit account without a readable credential falls back to the environment's \
+         credential, which is not the account's"
+    );
+    let (_, environment) = launch("claude", &[])
+        .build_agent_config_projecting(
+            AgentSoftware::Claude,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .expect("the config builds");
+    assert_eq!(
+        environment, None,
+        "an environment-credential launch projects nothing"
+    );
+}
