@@ -36,6 +36,11 @@
 //!   stack overflow, an abort, and on Windows a fault after the worker's own
 //!   guards are gone): each costs its session only, is reported with how
 //!   the worker died, and leaves no crash dump of the worker's memory.
+//! - `parent_crash_while_planning_leaves_no_crash_dump` crashes the audit
+//!   itself while discovery plans (a fault and an abort, as the SQLite code
+//!   that lists a store's sessions could): the audit ends with the crash,
+//!   through the same guards, and leaves no crash dump of its memory; an
+//!   ordinary error is still reported as one.
 //!
 //! Fixtures are synthetic, written here from each format's documented record
 //! shapes (the watchers' module docs in `crates/ah-agents/src/session_watchers/`);
@@ -82,6 +87,8 @@ const ABORT_TRIGGER: &str = "AUDITABORTTRIGGER";
 const SEGFAULT_TRIGGER: &str = "AUDITSEGFAULTTRIGGER";
 const STACK_TRIGGER: &str = "AUDITSTACKOVERFLOWTRIGGER";
 const UNGUARDED_TRIGGER: &str = "AUDITUNGUARDEDTRIGGER";
+const PLANNING_SEGFAULT_TRIGGER: &str = "AUDITPLANNINGSEGFAULTTRIGGER";
+const PLANNING_ABORT_TRIGGER: &str = "AUDITPLANNINGABORTTRIGGER";
 
 /// How long one `ah` run may take before the test fails.
 const AH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -1337,6 +1344,130 @@ fn worker_crashes_are_classified_and_leave_no_crash_dump() {
         .map(|entry| entry.file_name())
         .collect();
     assert!(leftovers.is_empty(), "the audit left {leftovers:?} behind");
+}
+
+/// FSA2w: the audit's parent process reads stores too (discovery lists the
+/// sessions of SQLite stores and reads their rows), so a crash of the
+/// parent must leave no dump of its memory either. Before the fix only the
+/// workers were guarded: on Windows a parent fault went to Windows Error
+/// Reporting (a full memory dump with `LocalDumps` set), on Unix it could
+/// leave a core.
+///
+/// The parent is crashed while it plans, on a Claude Code session holding
+/// the trigger (`planning-*` modes of `AH_SESSION_AUDIT_FAULT`). There is
+/// no worker to report it, so the audit ends with the crash and prints no
+/// report; what is checked is how it ended and what it left. On Windows the
+/// fault must end it with the exception filter's code (`0xE0AE0005`, so WER
+/// never saw the exception), and the abort with the fail-fast status, which
+/// only the error mode keeps from WER; no WER dump or report naming
+/// `ah.exe` may appear (as strong as the host's WER configuration, see
+/// `worker_crashes_are_classified_and_leave_no_crash_dump`). The fault runs
+/// first and its exit code is checked before the abort runs, so the abort,
+/// which no in-process handler can stop, only ever runs once the guards are
+/// known to be in place. On Unix both die by signal with core dumps off.
+/// And an ordinary error is still reported as one: its message on stderr
+/// and exit code 1.
+#[test]
+fn parent_crash_while_planning_leaves_no_crash_dump() {
+    let mut log = FailureLog::new("session_file_audit", "parent_crash_while_planning");
+    let mut fixture = Fixture::new();
+    let session = |n: u32| {
+        format!(".claude/projects/-work-proj/0b0e2f8e-1111-4111-8111-0000000002{n:02}.jsonl")
+    };
+    let crash = |trigger: &str| {
+        vec![
+            json!({"type": "user", "message": {"role": "user", "content": format!("{trigger} {SECRET}")}})
+                .to_string(),
+        ]
+    };
+    fixture.add_claude(&session(1), "/work/proj", &[]);
+    fixture.add_claude(&session(2), "/work/proj", &crash(PLANNING_SEGFAULT_TRIGGER));
+    fixture.add_claude(&session(3), "/work/proj", &crash(PLANNING_ABORT_TRIGGER));
+    fixture.settle();
+    let root = fixture.root.to_string_lossy().into_owned();
+    let audit = [
+        "session-file",
+        "audit",
+        "--root",
+        &root,
+        "--jobs",
+        "2",
+        "--json",
+    ];
+
+    #[cfg(windows)]
+    let wer_before = wer_entries_for_ah();
+    // (mode, trigger, Windows exit code, Unix signal)
+    let crashes = [
+        (
+            "planning-segfault",
+            PLANNING_SEGFAULT_TRIGGER,
+            0xE0AE_0005_u32,
+            11,
+        ),
+        ("planning-abort", PLANNING_ABORT_TRIGGER, 0xC000_0409_u32, 6),
+    ];
+    for (mode, trigger, windows_code, unix_signal) in crashes {
+        let output = fixture.ah(&mut log, mode, &audit, Some(&format!("{mode}:{trigger}")));
+        assert_no_content(&output, mode, &fixture.root);
+        assert!(
+            output.stdout.is_empty(),
+            "{mode}: a parent that crashed while planning printed a report; see the test log"
+        );
+        #[cfg(windows)]
+        {
+            let _ = unix_signal;
+            let code = output.status.code().map(|code| code as u32);
+            log.note(&format!("{mode}: exit code {code:x?}"));
+            assert_eq!(
+                code,
+                Some(windows_code),
+                "{mode}: how the parent ended (0xE0AE0005 is the guard's exception filter); see the test log"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            let _ = windows_code;
+            log.note(&format!("{mode}: {:?}", output.status));
+            assert_eq!(
+                output.status.signal(),
+                Some(unix_signal),
+                "{mode}: how the parent ended; see the test log"
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        // As in `worker_crashes_are_classified_and_leave_no_crash_dump`:
+        // this covers a report queued a moment after the process ended.
+        std::thread::sleep(Duration::from_secs(3));
+        let appeared: Vec<_> = wer_entries_for_ah().difference(&wer_before).cloned().collect();
+        log.note(&format!(
+            "WER entries for ah.exe that appeared: {appeared:?}"
+        ));
+        assert!(
+            appeared.is_empty(),
+            "Windows Error Reporting kept a crashed audit parent: {appeared:?}; see the test log"
+        );
+    }
+
+    // The guards change nothing about an ordinary error.
+    let output = fixture.ah(
+        &mut log,
+        "audit --jobs 0",
+        &["session-file", "audit", "--root", &root, "--jobs", "0"],
+        None,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a rejected argument ends the audit with exit code 1; see the test log"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--jobs must be at least 1"),
+        "the audit's error is printed; see the test log"
+    );
 }
 
 /// FSA2 classes 1, 6 and 7 (Fleet-Session-Archive milestones, FSA1's
