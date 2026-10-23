@@ -272,11 +272,12 @@ scenario_wait() {
   # e2e_linux_wait_observes_timer_driven_dialog: the fixture's own timer
   # dialog, 3 s after start (the native test spawns zenity after 1 s).
   local pid
-  launch AH_COMPUTER_USE_FIXTURE_TIMER_MS=3000 -- python3 "$FIXTURE" && pid=$LAST_PID || {
-    chk "the fixture launches" false "$(cat "$RUN_DIR"/launch-*.err 2>/dev/null | tail -1)"
+  if ! launch AH_COMPUTER_USE_FIXTURE_TIMER_MS=3000 -- python3 "$FIXTURE"; then
+    chk "the fixture launches" false "$(tail -1 "$LAST_LAUNCH.err" 2>/dev/null)"
     row "$SESSION_BACKEND" A7 e2e_linux_wait_observes_timer_driven_dialog "wait for a timer-driven dialog"
     return
-  }
+  fi
+  pid=$LAST_PID
   local t0 t1
   t0=$(date +%s%N)
   if ah_g "$RUN_DIR/wait-early.json" wait "role:dialog,name:Timer Dialog" --timeout 1 --json; then
@@ -300,11 +301,12 @@ scenario_bootstrap() {
   # e2e_linux_zero_touch_session_bootstrap: launch into the session, read the
   # fixture's tree contract. The session itself is GuiAssert's (session new
   # is a gap row below).
-  launch AH_COMPUTER_USE_FIXTURE_TIMER_MS=0 -- python3 "$FIXTURE" --no-timer-dialog && FIXTURE_PID=$LAST_PID || {
+  if ! launch AH_COMPUTER_USE_FIXTURE_TIMER_MS=0 -- python3 "$FIXTURE" --no-timer-dialog; then
     chk "desktop launch starts the fixture" false "$(tail -1 "$LAST_LAUNCH.err" 2>/dev/null)"
     row "$SESSION_BACKEND" A0 e2e_linux_zero_touch_session_bootstrap "launch and tree contract"
     return 1
-  }
+  fi
+  FIXTURE_PID=$LAST_PID
   chk "desktop launch reports success and the pid" \
     "$(jq --arg s "$SESSION" '.success == true and .sessionId == $s and (.data.app.pid | type == "number")' "$LAST_LAUNCH")"
   expect "the tree carries the fixture contract (window, Username, Password, Login, Status: Ready)" \
@@ -498,11 +500,15 @@ scenario_ocr() {
   chk "before the canvas, OCR does not read its words (negative control)" \
     "$(ocr_words "$RUN_DIR/ocr-before.json" | grep -qi "Hello" && echo false || echo true)"
   local pid
-  launch -- python3 -c "$CANVAS_SCRIPT" && pid=$LAST_PID || {
+  if ! launch -- python3 -c "$CANVAS_SCRIPT"; then
     chk "the canvas fixture launches" false "$(tail -1 "$LAST_LAUNCH.err" 2>/dev/null)"
     row "$SESSION_BACKEND" A5 e2e_linux_ocr_extracts_text_from_canvas_fixture "OCR of a canvas-drawn fixture"
     return
-  }
+  fi
+  pid=$LAST_PID
+  # `desktop launch` returns once the window is mapped; its first draw can
+  # still be pending. One second covers it (a missed draw fails the word
+  # check below, it cannot pass it).
   sleep 1
   if ah_g "$RUN_DIR/ocr-default.json" ocr --json; then
     chk "desktop ocr with no target reads the display" true
