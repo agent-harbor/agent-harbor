@@ -16,17 +16,41 @@
 //!   not a field name;
 //! - [`validate_report`]: the allow-list validator the client runs before
 //!   sending and the ingest service runs as enforcement. It refuses a report
-//!   whole and returns a [`Rejection`] that never holds the refused value.
+//!   whole and returns a [`Rejection`] that never holds the refused value;
+//! - [`path`]: [`FieldPath`], the field path builder with client-side
+//!   collapsing (no constructor from a string);
+//! - [`builder`]: [`BreakageEvent`] and its builder, which runs the
+//!   validator so an event that exists always yields valid reports;
+//! - [`fingerprint`]: [`shape_fingerprint`] and [`group_key`], derived only
+//!   from validated values, as the service derives them;
+//! - [`aggregate`]: [`HourlyAggregator`], the bounded hourly aggregation with
+//!   an injected [`Clock`].
 //!
 //! The default feature set is pure: no I/O and no network. The `client`
 //! feature (the consent gate, outbox and sender) is filled by a later
-//! milestone (BI5); the builder, fingerprint and aggregation are BI1b.
+//! milestone (BI5).
 
+pub mod aggregate;
+pub mod builder;
 pub mod detectors;
 pub mod field_path;
+pub mod fingerprint;
+pub mod path;
 pub mod registry;
 pub mod schema;
 mod validate;
+
+pub use aggregate::{
+    AggregatorStats, ClientError, Clock, HourlyAggregator, MAX_KEYS_PER_HOUR, MAX_UNSENT_REPORTS,
+    RecordOutcome, ReportingClient, SystemClock, WINDOW_SECONDS, format_window_start, hour_start,
+    round_occurrences,
+};
+pub use builder::{BreakageEvent, BreakageEventBuilder, BuildError, ExpectedField, FieldChange};
+pub use fingerprint::{
+    GroupKey, SHAPE_FINGERPRINT_HEX_LEN, SHAPE_FINGERPRINT_PREFIX, event_group_key,
+    event_shape_fingerprint, group_key, shape_fingerprint,
+};
+pub use path::FieldPath;
 
 pub use schema::{
     ALLOWED_OCCURRENCES, BreakageReportV1, ChangedField, ClientInfo, Component, ErrorClass,

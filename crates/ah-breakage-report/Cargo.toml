@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-breakage-report"
-description = "The breakage report contract shared by Agent Harbor clients and the breakage ingest service: closed v1 types, the registry, the validator and the disguised-data detectors"
+description = "The breakage report contract shared by Agent Harbor clients and the breakage ingest service: closed v1 types, the registry, the validator, the disguised-data detectors, the field path builder, the fingerprint and hourly aggregation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -35,6 +35,9 @@ ah-domain-types = { workspace = true }
 regex = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
+# SHA-256 of the shape fingerprint and the group key (spec § Grouping and
+# aggregation); the workspace's version, already in the lock file.
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 utoipa = { version = "5", optional = true }
 

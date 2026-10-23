@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The default features are pure (`specs/Breakage-Ingestion-API.md`
-//! § Placement), milestone BI1.
+//! § Placement), milestone BI1; extended in BI1b for `sha2` (the
+//! fingerprint) and the builder, fingerprint and aggregation sources.
 //!
 //! `ah-account-limits` will take this crate's default features (AL22), and
 //! its own dependency-closure test forbids `ah-credentials`. So the normal
@@ -182,8 +183,8 @@ fn test_bi1_default_features_reach_no_network_or_credentials() {
     let names: BTreeSet<&str> = reached.iter().map(|id| graph[id].name.as_str()).collect();
     log.line(format!("default-feature closure: {names:?}"));
     assert!(
-        names.contains("ah-domain-types") && names.contains("regex"),
-        "the closure has the crate's dependencies; see {}",
+        names.contains("ah-domain-types") && names.contains("regex") && names.contains("sha2"),
+        "the closure has the crate's dependencies (sha2 since BI1b); see {}",
         log.location()
     );
 
@@ -260,5 +261,7 @@ fn test_bi1_sources_name_no_io_or_network_api() {
             );
         }
     }
-    assert!(files >= 5, "the crate's sources were found");
+    // BI1: lib, schema, registry, field_path, detectors, validate; BI1b:
+    // path, builder, fingerprint, aggregate.
+    assert!(files >= 10, "the crate's sources were found ({files})");
 }
