@@ -1825,7 +1825,16 @@ garbage line without separator
         std::os::unix::fs::symlink(&clone, root.path().join("alias")).unwrap();
 
         assert_eq!(view_presence(&source, &source), ViewPresence::Inside);
+        // Two directories are told apart by inode, which only Unix compares
+        // here; off Unix (where no view is ever bound) two different paths are
+        // unverifiable, which every caller refuses, never assumed outside.
+        #[cfg(unix)]
         assert_eq!(view_presence(&source, &clone), ViewPresence::Outside);
+        #[cfg(not(unix))]
+        assert!(matches!(
+            view_presence(&source, &clone),
+            ViewPresence::Unverifiable(_)
+        ));
         #[cfg(unix)]
         assert_eq!(
             view_presence(&root.path().join("alias"), &clone),

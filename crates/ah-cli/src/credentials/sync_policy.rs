@@ -66,6 +66,9 @@ pub enum OutcomeStatus {
     Materialized,
     /// A pulled copy was not applied because the local entry is newer.
     KeptLocal,
+    /// A pull removed the local entry because another device deleted the
+    /// account (a deletion tombstone, Self-Hosted-Fleet G9c).
+    Removed,
     /// Not synced, for the reason given (opt-in missing, unreadable, ...).
     Skipped,
     /// Structurally refused by policy (device-bound session); never synced,
@@ -160,6 +163,7 @@ impl BridgeReport {
             (OutcomeStatus::Synced, &self.sealed),
             (OutcomeStatus::Unchanged, &self.unchanged),
             (OutcomeStatus::Materialized, &self.materialized),
+            (OutcomeStatus::Removed, &self.removed),
             (OutcomeStatus::KeptLocal, &self.kept_local),
         ] {
             for label in items {

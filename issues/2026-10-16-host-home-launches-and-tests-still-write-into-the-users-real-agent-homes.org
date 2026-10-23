@@ -59,6 +59,38 @@
      item 1, so probably a test or harness that launched several real agents
      with the real `HOME`; which one was not identified.
 
+* Update 2026-10-21 (HL5)
+
+  - Re-measured item 1 on the HL5 tree (=a12724253d= plus the HL5 change): a
+    temporary HOME holding only =.grok/auth.json=, then
+    =ah grok --no-sandbox --working-copy in-place --fs-snapshots disable
+    --home-isolation host --no-record= with a stand-in =grok=, no
+    =--llm-api=. Afterwards the HOME held a new =.grok/config.toml=:
+
+    #+begin_example
+    [ui]
+    permission_mode = "always-approve"
+    yolo = true
+
+    [hints]
+    project_picker_disabled = true
+    #+end_example
+
+    So a plain host-home Grok launch writes the user's config too, not only
+    one with =--llm-api=. Since HL4 made request capture the default, an
+    API-key Grok launch also gets a proxy base URL
+    (=GrokAgent::transparent_capture_api_key_base_url=), which makes
+    =write_proxy_model_config= rewrite =~/.grok/config.toml= as well (inferred
+    from the code; that run had no exported key).
+  - HL5 removed the write for host-home launches *with* =--account=: the
+    adapter now prepares a =GROK_HOME= named in the launch environment
+    (=GrokAgent::prepare_session_grok_home_for_launch=), and =ah agent start=
+    names the account's AH-owned projection directory there. A launch
+    without =--account= still runs in =~/.grok= and still writes it.
+  - Item 2 is unchanged and is relied on as the one exception in the HL5
+    tests (=Hl5Fixture::host_agent_state= in
+    =crates/ah-cli/src/agent/start_tests.rs=).
+
 * Expected
 
   specs/3rd-Party-Agents/Grok-Build.md (credentials): "AH does not mutate the

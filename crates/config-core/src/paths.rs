@@ -564,7 +564,13 @@ mod user_config_location_tests {
     }
 
     /// A temp tree with a system file carrying `value` as
-    /// `user-config-location`, and HOME/XDG_CONFIG_HOME pointed inside it.
+    /// `user-config-location`, and every variable the per-platform default
+    /// reads (`HOME`, `XDG_CONFIG_HOME`, and `APPDATA` for Windows) pointed
+    /// inside it. Without `APPDATA`, the Windows default was the developer's
+    /// real `%APPDATA%\agent-harbor\config.toml`, which
+    /// `test_stranded_platform_user_config_detection` then overwrote with
+    /// `ui = "tui"` (FSA2w, eli-pc). The fixture asserts that the default is
+    /// inside the tree, so a test can never write to the real one.
     fn location_fixture(value: Option<&str>) -> (tempfile::TempDir, PathBuf, EnvGuard) {
         let dir = tempfile::tempdir().expect("tempdir");
         let system = dir.path().join("etc").join("config.toml");
@@ -579,7 +585,14 @@ mod user_config_location_tests {
             ("AH_USER_CONFIG_LOCATION", None),
             ("HOME", Some(home.as_os_str())),
             ("XDG_CONFIG_HOME", Some(dir.path().join("xdg").as_os_str())),
+            ("APPDATA", Some(dir.path().join("appdata").as_os_str())),
         ]);
+        let platform = platform_user_config_path();
+        assert!(
+            platform.starts_with(dir.path()),
+            "the per-platform user file {} is outside the test's directory",
+            platform.display()
+        );
         (dir, system, guard)
     }
 

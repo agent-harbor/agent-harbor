@@ -4908,28 +4908,30 @@ kind = "fixture"
     /// Tests CLI parses extended task flags like --agent, --model, --delivery.
     #[test]
     fn parse_extended_task_flags() {
-        let cli = crate::Cli::try_parse_from([
-            "ah",
-            "task",
-            "create",
-            "feature-x",
-            "--agent",
-            "claude@1",
-            "--model",
-            "sonnet",
-            "--instances",
-            "2",
-            "--delivery",
-            "branch",
-            "--target-branch",
-            "main",
-            "--working-copy",
-            "in-place",
-            "--follow",
-            "--yes",
-            "--notifications",
-            "no",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from([
+                "ah",
+                "task",
+                "create",
+                "feature-x",
+                "--agent",
+                "claude@1",
+                "--model",
+                "sonnet",
+                "--instances",
+                "2",
+                "--delivery",
+                "branch",
+                "--target-branch",
+                "main",
+                "--working-copy",
+                "in-place",
+                "--follow",
+                "--yes",
+                "--notifications",
+                "no",
+            ])
+        })
         .expect("Failed to parse CLI");
 
         match cli.command {
@@ -4965,17 +4967,19 @@ kind = "fixture"
     /// Tests `ah task create --agent grok` maps to the Grok domain agent.
     #[test]
     fn parse_task_agent_grok_selection() {
-        let cli = crate::Cli::try_parse_from([
-            "ah",
-            "task",
-            "create",
-            "feature-grok",
-            "--agent",
-            "grok",
-            "--model",
-            "grok-composer-2.5-fast",
-            "--yes",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from([
+                "ah",
+                "task",
+                "create",
+                "feature-grok",
+                "--agent",
+                "grok",
+                "--model",
+                "grok-composer-2.5-fast",
+                "--yes",
+            ])
+        })
         .expect("Failed to parse Grok task CLI");
 
         match cli.command {

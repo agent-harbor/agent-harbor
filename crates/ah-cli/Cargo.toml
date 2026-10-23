@@ -139,6 +139,13 @@ windows-sys = { version = "0.60", features = [
   # call `DefineDosDeviceW` (which, unhooked, would reach the logon-session
   # device map rather than the sandbox's private one).
   "Win32_System_LibraryLoader",
+  # `ah session-file audit`'s worker processes keep Windows Error
+  # Reporting from dumping their memory (the sessions they read) when they
+  # die: `SetErrorMode` and `SetUnhandledExceptionFilter`, whose
+  # `EXCEPTION_POINTERS` argument needs `Win32_System_Kernel`. See
+  # `src/session_file_audit/crash_dumps.rs`.
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
 ] }
 
 # Windows-only test helper used by
@@ -631,6 +638,11 @@ x509-parser = "0.16"
 # fixture cookies the way Chromium's `v10` OSCrypt does (AES-128-CBC under a
 # PBKDF2-HMAC-SHA1 Safe Storage key), on every OS.
 aes = "0.8"
+# Account Limits AL10: `account_limits_scheduler_spawn` points the daemon's
+# Anthropic usage collector at the `ah-cred-test-server` fixture through
+# `AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL`, which only a `test-support`
+# build honours.
+ah-account-limits = { workspace = true, features = ["test-support"] }
 # Credential-Automation M17: `credential_enrollment_m17` signs an assertion
 # with the passkey `ah credentials enroll` sealed, for the mock RP to verify.
 ah-authenticator = { workspace = true }

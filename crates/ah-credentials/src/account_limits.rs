@@ -26,7 +26,10 @@
 //!   proxy's cached reset fallback, the session cost report and
 //!   `ah credentials verify --json` read ([`LimitSnapshotSource`], AL9);
 //! * [`facts`]: the credential expiry facts derived from local metadata
-//!   (milestone AL6), [`facts::derive_credential_facts`].
+//!   (milestone AL6), [`facts::derive_credential_facts`];
+//! * [`account_ref`]: the [`ah_account_limits::AccountRef`] a collector is
+//!   handed, built from the registry with no refresh token
+//!   ([`account_ref_for`], milestone AL10).
 
 use ah_account_limits::{
     CredentialAuth, CredentialFacts, CredentialFamily, CredentialShape, HeaderFamily, HeaderWindow,
@@ -40,6 +43,7 @@ use crate::kind::CredentialKind;
 use crate::provider_headers::{AuthMode, ProviderKind, credential_info_from_stored};
 use crate::types::{Account, AccountRegistry, RateLimitInfo, UsageRecord};
 
+pub mod account_ref;
 pub mod facts;
 pub mod snapshot;
 
@@ -52,6 +56,7 @@ pub use snapshot::{
     rate_limit_info_from_window,
 };
 
+pub use account_ref::{AccountRefUnavailable, account_ref_for};
 pub use facts::{
     BrowserSessionMetadata, CredentialMetadata, MAX_COOKIE_ORIGINS, StoredCookieSummary,
     StoredCredentialMetadata, derive_credential_facts, derive_registry_credential_facts,

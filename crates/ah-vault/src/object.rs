@@ -71,6 +71,15 @@ pub fn handover_account_object_id(object_id: &str) -> Option<&str> {
     Some(&rest[index + 1..])
 }
 
+/// The object id a **projection envelope** is bound to
+/// ([`Vault::seal_projection`](crate::vault::Vault::seal_projection)): the
+/// launch context (a session or launch id, never a secret) made
+/// filesystem-safe. It is the AEAD-bound id of the envelope, not a file name:
+/// projection envelopes are never written to the vault directory.
+pub fn projection_object_id(context: &str) -> String {
+    sanitize(&format!("proj/{context}"))
+}
+
 /// The logical (unsanitized) secret id used for provenance signatures (M7) and
 /// human-facing display.
 pub fn secret_id(account: &str, agent: &str) -> String {

@@ -2966,16 +2966,19 @@ mod tests {
 
     #[test]
     fn fs_snapshots_help_exposes_canonical_agentharborfs_values() {
-        let command = crate::Cli::command();
-        let fs_snapshots_arg = command
-            .get_arguments()
-            .find(|argument| argument.get_long() == Some("fs-snapshots"))
-            .expect("root CLI must expose --fs-snapshots");
-        let possible_values: Vec<_> = fs_snapshots_arg
-            .get_possible_values()
-            .into_iter()
-            .map(|value| value.get_name().to_owned())
-            .collect();
+        // Built on the stack `ah` runs Clap on (`crate::on_ah_main_stack`).
+        let possible_values: Vec<String> = crate::on_ah_main_stack(|| {
+            let command = crate::Cli::command();
+            let fs_snapshots_arg = command
+                .get_arguments()
+                .find(|argument| argument.get_long() == Some("fs-snapshots"))
+                .expect("root CLI must expose --fs-snapshots");
+            fs_snapshots_arg
+                .get_possible_values()
+                .into_iter()
+                .map(|value| value.get_name().to_owned())
+                .collect()
+        });
 
         for (wire_value, _) in AGENTHARBORFS_WIRE_VALUES {
             assert!(

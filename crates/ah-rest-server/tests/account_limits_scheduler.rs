@@ -1,0 +1,1110 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The account limits refresh scheduler (`specs/Account-Limits-Dashboard.md`
+//! § Refresh scheduler; milestone AL10 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! Every test drives the real `AccountLimitsScheduler` over the real store
+//! and a real SQLite daemon database in a temporary directory, with an
+//! injected clock, so backoff, Retry-After and the per-host minute are
+//! exercised without waiting.
+//!
+//! # Mocks
+//!
+//! * `FixtureCollector`, an in-process collector scripted per account,
+//!   stands in for a provider usage API. Tests must not call real providers
+//!   (no real accounts in CI, external determinism, blast radius on the
+//!   operator's accounts), and scripting 429s, drift and sign-out from one
+//!   place is what makes every rule testable (duration reduction with the
+//!   injected clock).
+//! * Where a real collector is wanted (the signed-out test's invalid leg),
+//!   `ah-cred-test-server` replaces `api.anthropic.com` and the production
+//!   `AnthropicOauthUsageCollector` calls it.
+//! * The account source is the production `RegistryAccountSource` over an
+//!   invented registry, except in the tests that need many accounts on one
+//!   host, which list invented `AccountRef`s directly.
+//!
+//! Account names and tokens are invented (`work-a`, marker strings).
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_account_limits::{
+    AccountHeaders, AccountLimitCollector, AccountRef, AnthropicOauthUsageCollector,
+    CollectContext, CollectError, CollectedLimits, CollectorId, CollectorOutcome, CollectorRank,
+    LimitProvider, LimitSource, ObservationId, ResetBasis, SignedInState, WindowKind,
+    WindowObservation, WindowStatus, WindowValues, model::CredentialKindFact,
+};
+use ah_config_types::account_limits::AccountLimitsSettings;
+use ah_credentials::{Account, AgentSoftware, CredentialsConfig, types::AccountRegistry};
+use ah_local_db::{AccountLimitStore, CollectorStateRow, DEFAULT_TENANT_ID, Database};
+use ah_rest_server::account_limits::scheduler::{
+    AccountLimitsScheduler, AccountSource, DatabaseSessionActivity, FixedJitter, ManualClock,
+    ManualRefreshOutcome, RefreshRefusal, RegistryAccountSource, ScheduledAccount, SchedulerClock,
+    SchedulerDeps, spawn_account_limits_scheduler,
+};
+use ah_rest_server::account_limits::settings::{ConfigFileSettings, SettingsSource};
+use async_trait::async_trait;
+
+const NOW: i64 = 1_800_000_000_000;
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+const DEVICE: &str = "dev-al10-scheduler";
+
+/// The invented access token of the registry's Claude account.
+const ACCESS_MARKER: &str = "sk-ant-oat01-AL10MARKER-scheduler-access-4c1e";
+const REFRESH_MARKER: &str = "sk-ant-ort01-AL10MARKER-scheduler-refresh-a3f0";
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// What [`FixtureCollector`] answers.
+#[derive(Debug, Clone)]
+enum Answer {
+    /// One 5-hour window at this share, resetting in three days.
+    Window(f64),
+    Error(CollectError),
+}
+
+/// A scripted collector: per account, a queue of answers (the last one
+/// repeats), with a call log and the highest number of calls in flight.
+struct FixtureCollector {
+    id: &'static str,
+    rank: CollectorRank,
+    host: &'static str,
+    expected: Vec<(WindowKind, String)>,
+    script: Mutex<HashMap<String, Vec<Answer>>>,
+    calls: Mutex<Vec<(String, i64)>>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl FixtureCollector {
+    fn new(id: &'static str, rank: CollectorRank, host: &'static str) -> Self {
+        Self {
+            id,
+            rank,
+            host,
+            expected: Vec::new(),
+            script: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn expecting(mut self, windows: &[WindowKind]) -> Self {
+        self.expected = windows.iter().map(|kind| (*kind, String::new())).collect();
+        self
+    }
+
+    fn answer(&self, account_id: &str, answers: Vec<Answer>) {
+        self.script.lock().unwrap().insert(account_id.to_string(), answers);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    fn calls_of(&self, account_id: &str) -> usize {
+        self.calls.lock().unwrap().iter().filter(|(id, _)| id == account_id).count()
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for FixtureCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId(self.id)
+    }
+    fn rank(&self) -> CollectorRank {
+        self.rank
+    }
+    fn supports(&self, _account: &AccountRef) -> bool {
+        true
+    }
+    fn host(&self, _account: &AccountRef) -> String {
+        self.host.to_string()
+    }
+    fn expected_windows(&self, _account: &AccountRef) -> Vec<(WindowKind, String)> {
+        self.expected.clone()
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+        self.calls.lock().unwrap().push((account.account_id.clone(), ctx.now_ms));
+        // Give other accounts' turns a chance to overlap this call.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        let answer = {
+            let mut script = self.script.lock().unwrap();
+            let answers = script.entry(account.account_id.clone()).or_default();
+            if answers.len() > 1 {
+                answers.remove(0)
+            } else {
+                answers.first().cloned().unwrap_or(Answer::Window(10.0))
+            }
+        };
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        match answer {
+            Answer::Window(used) => Ok(CollectedLimits {
+                windows: vec![observation(
+                    &account.account_id,
+                    WindowKind::Rolling5h,
+                    used,
+                    LimitSource::ProviderApi,
+                    ctx.now_ms,
+                )],
+                facts: None,
+                retry_after: None,
+            }),
+            Answer::Error(error) => Err(error),
+        }
+    }
+}
+
+fn observation(
+    account_id: &str,
+    kind: WindowKind,
+    used: f64,
+    source: LimitSource,
+    at: i64,
+) -> WindowObservation {
+    WindowObservation {
+        values: WindowValues {
+            account_id: account_id.to_string(),
+            agent: "claude".into(),
+            limit_provider: LimitProvider::Anthropic,
+            window_kind: kind,
+            scope: String::new(),
+            label: None,
+            used_percent: Some(used),
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: WindowStatus::Ok,
+            reset_at_ms: Some(at + 3 * 24 * HOUR),
+            window_seconds: None,
+            observed_at_ms: at,
+            source,
+            source_detail: None,
+            device_id: DEVICE.into(),
+            observation_id: ObservationId::generate(at),
+        },
+        observed_at_raw_ms: at,
+        reset_basis: ResetBasis::Absolute,
+    }
+}
+
+/// Invented accounts on one host.
+struct FixedAccounts(Vec<ScheduledAccount>);
+
+#[async_trait]
+impl AccountSource for FixedAccounts {
+    async fn accounts(&self) -> anyhow::Result<Vec<ScheduledAccount>> {
+        Ok(self.0.clone())
+    }
+}
+
+fn fixed_account(name: &str) -> ScheduledAccount {
+    ScheduledAccount {
+        account: AccountRef {
+            account_id: format!("claude:{name}"),
+            agent: AgentSoftware::Claude,
+            account_name: name.to_string(),
+            limit_provider: LimitProvider::Anthropic,
+            credential_kind: Some(CredentialKindFact::RotatingToken),
+            headers: AccountHeaders::default(),
+            access_expires_at_ms: None,
+        },
+        credential_generation: 7,
+        credential_changed_at_ms: None,
+    }
+}
+
+fn enabled() -> Arc<dyn SettingsSource> {
+    let settings = AccountLimitsSettings {
+        refresh_enabled: true,
+        ..AccountLimitsSettings::default()
+    };
+    Arc::new(move || Ok(settings.clone()))
+}
+
+/// A daemon database, a clock and the collectors of one test.
+struct Harness {
+    dir: tempfile::TempDir,
+    database: Arc<Database>,
+    clock: Arc<ManualClock>,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &Default::default())
+                .await
+                .expect("create and migrate the daemon database"),
+        );
+        Self {
+            dir,
+            database,
+            clock: Arc::new(ManualClock::new(NOW)),
+        }
+    }
+
+    fn scheduler(
+        &self,
+        settings: Arc<dyn SettingsSource>,
+        accounts: Arc<dyn AccountSource>,
+        collectors: Vec<Arc<dyn AccountLimitCollector>>,
+    ) -> AccountLimitsScheduler {
+        AccountLimitsScheduler::new(SchedulerDeps {
+            database: self.database.clone(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
+            device_id: DEVICE.into(),
+            settings,
+            accounts,
+            sessions: Arc::new(DatabaseSessionActivity::new(
+                self.database.clone(),
+                DEFAULT_TENANT_ID,
+            )),
+            collectors,
+            clock: self.clock.clone(),
+            jitter: Arc::new(FixedJitter(0.0)),
+        })
+    }
+
+    fn store(&self) -> AccountLimitStore<'_> {
+        AccountLimitStore::new(self.database.pool())
+    }
+
+    async fn state(&self, account_id: &str, collector: &str) -> CollectorStateRow {
+        self.store()
+            .collector_state(DEFAULT_TENANT_ID, account_id, collector)
+            .await
+            .expect("read the collector state")
+            .expect("a collector state row")
+    }
+
+    fn advance(&self, by: i64) {
+        self.clock.advance(Duration::from_millis(u64::try_from(by).expect("forward")));
+    }
+}
+
+/// An invented registry under `root` with one Claude OAuth login, `work-a`.
+async fn seed_registry(root: &Path) -> (CredentialsConfig, Account) {
+    let config = CredentialsConfig {
+        ah_home_override: Some(root.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let account = Account::new("work-a".to_string(), AgentSoftware::Claude);
+    let mut registry = AccountRegistry::new();
+    registry.add_account(account.clone());
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("write the fixture registry");
+    write_credential(&config, &account, 1).await;
+    (config, account)
+}
+
+/// (Re)write `account`'s credential; `generation` changes its contents.
+async fn write_credential(config: &CredentialsConfig, account: &Account, generation: u32) {
+    ah_credentials::storage::write_account_credentials(
+        config,
+        account,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": format!("{ACCESS_MARKER}-{}", "g".repeat(generation as usize)),
+            "refreshToken": REFRESH_MARKER,
+            "expiresAt": NOW + 365 * 24 * HOUR,
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the fixture credential");
+}
+
+/// Wait (bounded) until `condition` holds, yielding to the scheduler task.
+async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// A 429 with `Retry-After: 120` is not called again before 120 s; without
+/// the header the delays double from 5 minutes and stop at 6 hours; under 20
+/// accounts on one host, one call is in flight at a time and at most 6 are
+/// made per minute.
+#[tokio::test]
+async fn test_scheduler_honours_retry_after_and_backs_off_exponentially() {
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    collector.answer(
+        "claude:retry",
+        vec![
+            Answer::Error(CollectError::Throttled {
+                retry_after: Some(Duration::from_secs(120)),
+            }),
+            Answer::Window(20.0),
+        ],
+    );
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(vec![fixed_account("retry")])),
+        vec![collector.clone()],
+    );
+
+    scheduler.tick().await;
+    assert_eq!(collector.calls(), 1);
+    let throttled = harness.state("claude:retry", "fixture.api").await;
+    assert_eq!(throttled.last_outcome, Some(CollectorOutcome::Throttled));
+    assert_eq!(throttled.backoff_until_ms, Some(NOW + 120_000));
+    harness.advance(119_999);
+    scheduler.tick().await;
+    assert_eq!(collector.calls(), 1, "not called before Retry-After passed");
+    harness.advance(1);
+    scheduler.tick().await;
+    assert_eq!(collector.calls(), 2, "called once Retry-After passed");
+    let recovered = harness.state("claude:retry", "fixture.api").await;
+    assert_eq!(recovered.last_outcome, Some(CollectorOutcome::Ok));
+    assert_eq!(recovered.consecutive_failures, 0);
+    assert_eq!(recovered.backoff_until_ms, None);
+
+    // Without a header: 5, 10, 20, 40, 80, 160, 320 minutes, then 6 hours.
+    let headerless = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    collector.answer(
+        "claude:doubling",
+        vec![Answer::Error(CollectError::Throttled { retry_after: None })],
+    );
+    let scheduler = headerless.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(vec![fixed_account("doubling")])),
+        vec![collector.clone()],
+    );
+    let mut expected_calls = 0;
+    for minutes in [5, 10, 20, 40, 80, 160, 320, 360, 360] {
+        scheduler.tick().await;
+        expected_calls += 1;
+        assert_eq!(collector.calls(), expected_calls);
+        let state = headerless.state("claude:doubling", "fixture.api").await;
+        let attempt = state.last_attempt_at_ms.expect("attempted");
+        assert_eq!(
+            state.backoff_until_ms,
+            Some(attempt + minutes * MINUTE),
+            "backoff after {expected_calls} failures"
+        );
+        headerless.advance(minutes * MINUTE - 1);
+        scheduler.tick().await;
+        assert_eq!(
+            collector.calls(),
+            expected_calls,
+            "not called during the backoff"
+        );
+        headerless.advance(1);
+    }
+
+    // The per-host cap under 20 accounts on one host.
+    let crowded = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let accounts: Vec<ScheduledAccount> =
+        (0..20).map(|index| fixed_account(&format!("work-{index:02}"))).collect();
+    let scheduler = crowded.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(accounts)),
+        vec![collector.clone()],
+    );
+    let first = scheduler.tick().await;
+    assert_eq!(
+        (first.calls, first.deferred_by_host_cap),
+        (6, 14),
+        "{first:?}"
+    );
+    crowded.advance(30_000);
+    let same_minute = scheduler.tick().await;
+    assert_eq!(
+        same_minute.calls, 0,
+        "the minute's six calls are spent: {same_minute:?}"
+    );
+    crowded.advance(30_000);
+    assert_eq!(scheduler.tick().await.calls, 6);
+    crowded.advance(MINUTE);
+    assert_eq!(scheduler.tick().await.calls, 6);
+    crowded.advance(MINUTE);
+    assert_eq!(scheduler.tick().await.calls, 2, "the last two accounts");
+    assert_eq!(collector.calls(), 20, "every account called once");
+    assert_eq!(
+        collector.max_in_flight.load(Ordering::SeqCst),
+        1,
+        "one call in flight per host"
+    );
+}
+
+/// A drifted response backs off 6 hours and records `drift`.
+#[tokio::test]
+async fn test_scheduler_backs_off_six_hours_on_drift() {
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    collector.answer(
+        "claude:drifting",
+        vec![
+            Answer::Error(CollectError::Drift {
+                surface: "fixture.api",
+            }),
+            Answer::Window(10.0),
+        ],
+    );
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(vec![fixed_account("drifting")])),
+        vec![collector.clone()],
+    );
+    scheduler.tick().await;
+    let state = harness.state("claude:drifting", "fixture.api").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Drift));
+    assert_eq!(state.last_error_code.as_deref(), Some("drift"));
+    assert_eq!(state.backoff_until_ms, Some(NOW + 6 * HOUR));
+    harness.advance(6 * HOUR - 1);
+    scheduler.tick().await;
+    assert_eq!(collector.calls(), 1);
+    harness.advance(1);
+    scheduler.tick().await;
+    assert_eq!(collector.calls(), 2);
+}
+
+/// A running scheduler with `refresh-enabled = false` makes no unattended
+/// call. After the user configuration file is rewritten with
+/// `refresh-enabled = true` (through the writer `ah config --user` uses), the
+/// next tick calls the collector; after it is set back to `false`, no
+/// further unattended call happens even when the account is due again.
+#[tokio::test]
+async fn test_scheduler_picks_up_refresh_enabled_without_restart() {
+    let harness = Harness::new().await;
+    let config_path = harness.dir.path().join("config.toml");
+    let write = |value: &str| {
+        config_core::writer::write_config_key(
+            &config_path,
+            "credentials.account-limits.refresh-enabled",
+            toml::Value::String(value.to_string()),
+        )
+        .expect("write the user configuration");
+    };
+    write("false");
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let scheduler = Arc::new(harness.scheduler(
+        Arc::new(ConfigFileSettings::new(&config_path)),
+        Arc::new(FixedAccounts(vec![fixed_account("toggle")])),
+        vec![collector.clone()],
+    ));
+    let handle = spawn_account_limits_scheduler(scheduler.clone(), Duration::from_millis(10));
+    let ticks_after = |at: u64| {
+        let scheduler = scheduler.clone();
+        move || scheduler.completed_ticks() >= at
+    };
+
+    eventually("three ticks while disabled", ticks_after(3)).await;
+    assert_eq!(
+        collector.calls(),
+        0,
+        "no unattended call while refresh is disabled"
+    );
+
+    write("true");
+    eventually("a call after enabling", || collector.calls() >= 1).await;
+    assert_eq!(collector.calls(), 1, "one call; the next is not due yet");
+
+    write("false");
+    // Every tick that may have read the old value has finished.
+    let seen = scheduler.completed_ticks();
+    eventually("two ticks after disabling", ticks_after(seen + 2)).await;
+    let calls_when_disabled = collector.calls();
+    harness.advance(24 * HOUR);
+    let seen = scheduler.completed_ticks();
+    eventually("three ticks with the account due", ticks_after(seen + 3)).await;
+    assert_eq!(
+        collector.calls(),
+        calls_when_disabled,
+        "no unattended call after refresh is disabled again"
+    );
+
+    let ticks = handle.shutdown().await;
+    assert!(
+        ticks >= 8,
+        "the scheduler ran its ticks until shut down: {ticks}"
+    );
+}
+
+/// A double of the credential recovery action (`ah_credentials::refresh`):
+/// counts every recovery it is asked for.
+#[derive(Default)]
+struct CountingRecovery(AtomicUsize);
+
+impl ah_credentials::refresh::RecoveryAction for CountingRecovery {
+    fn recover(
+        &self,
+        _lineage: &ah_credentials::lineage::LineageKey,
+    ) -> impl std::future::Future<Output = ah_credentials::Result<()>> + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+    }
+}
+
+/// A double of the login driver's transport (`ah_credentials::login_driver`):
+/// counts every navigation and form submission.
+#[derive(Default)]
+struct CountingLoginTransport(AtomicUsize);
+
+impl ah_credentials::login_driver::LoginTransport for CountingLoginTransport {
+    fn navigate(
+        &self,
+        _url: &str,
+    ) -> impl std::future::Future<
+        Output = ah_credentials::Result<ah_credentials::login_driver::PageDocument>,
+    > + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        async { Err(ah_credentials::Error::LoginFlow("double".into())) }
+    }
+
+    fn submit_form(
+        &self,
+        _url: &str,
+        _form: &[(&str, &str)],
+    ) -> impl std::future::Future<
+        Output = ah_credentials::Result<ah_credentials::login_driver::PageDocument>,
+    > + Send {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        async { Err(ah_credentials::Error::LoginFlow("double".into())) }
+    }
+}
+
+/// `SignedOut` records `signed_in = signed_out`, and the collector is not
+/// called again until the registry's credential file changes. The real
+/// registry source and `account_ref_for` build the account; a second leg runs
+/// the production Anthropic collector against `ah-cred-test-server`
+/// answering 401 (`invalid`). No login ceremony reaches the fixture, and the
+/// recovery-action and login-transport doubles record zero calls: the
+/// scheduler holds neither, and nothing on these paths reaches one (a
+/// behavioural check of the paths driven, as the spec says, not a proof
+/// that no other path exists).
+#[tokio::test]
+async fn test_scheduler_stops_signed_out_account_until_credential_changes() {
+    let recovery = CountingRecovery::default();
+    let transport = CountingLoginTransport::default();
+
+    let harness = Harness::new().await;
+    let (registry, account) = seed_registry(harness.dir.path()).await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.browser",
+        CollectorRank::ProviderApi,
+        "claude.example.com",
+    ));
+    collector.answer(
+        "claude:work-a",
+        vec![Answer::Error(CollectError::SignedOut), Answer::Window(30.0)],
+    );
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![collector.clone()],
+    );
+
+    scheduler.tick().await;
+    assert_eq!(collector.calls(), 1);
+    let state = harness.state("claude:work-a", "fixture.browser").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::SignedOut));
+    assert_eq!(state.next_due_at_ms, None);
+    let facts = harness
+        .store()
+        .credential_facts(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the facts");
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].signed_in, SignedInState::SignedOut);
+    assert_eq!(facts[0].device_id, DEVICE);
+
+    for _ in 0..3 {
+        harness.advance(24 * HOUR);
+        scheduler.tick().await;
+    }
+    assert_eq!(
+        collector.calls(),
+        1,
+        "stopped while the credential is unchanged"
+    );
+    assert_eq!(
+        scheduler.refresh_account("claude:work-a").await,
+        ManualRefreshOutcome::Refused(RefreshRefusal::Stopped {
+            outcome: CollectorOutcome::SignedOut
+        }),
+        "a manual refresh is refused with the reason"
+    );
+
+    // A re-login rewrites the credential file.
+    write_credential(&registry, &account, 2).await;
+    scheduler.tick().await;
+    assert_eq!(
+        collector.calls(),
+        2,
+        "called again once the credential changed"
+    );
+    let state = harness.state("claude:work-a", "fixture.browser").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Ok));
+
+    // The production API collector against the fixture provider answering 401.
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    provider_state.set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+        ah_cred_test_server::usage::UsageFixture::Anthropic,
+        ah_cred_test_server::usage::UsageReply::unauthorized(),
+    ));
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let invalid = Harness::new().await;
+    let (registry, _) = seed_registry(invalid.dir.path()).await;
+    let api = Arc::new(AnthropicOauthUsageCollector::with_base_url(&format!(
+        "http://{address}"
+    )));
+    let scheduler = invalid.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry)),
+        vec![api],
+    );
+    scheduler.tick().await;
+    invalid.advance(24 * HOUR);
+    scheduler.tick().await;
+    let calls: BTreeMap<String, u64> = provider_state.usage_calls();
+    assert_eq!(calls.get("anthropic"), Some(&1), "one call, then stopped");
+    let state = invalid.state("claude:work-a", "anthropic.oauth_usage").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Invalid));
+    let facts = invalid
+        .store()
+        .credential_facts(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the facts");
+    assert_eq!(facts[0].signed_in, SignedInState::Invalid);
+    assert_eq!(
+        provider_state.ceremony_report().login_ceremonies,
+        0,
+        "no login ceremony"
+    );
+    provider.abort();
+
+    assert_eq!(recovery.0.load(Ordering::SeqCst), 0, "no recovery action");
+    assert_eq!(
+        transport.0.load(Ordering::SeqCst),
+        0,
+        "no login navigation or submission"
+    );
+}
+
+/// Set the modification time of `account`'s credential file to `at_ms`. The
+/// tests' clock is in 2027, so a file written now would always look older
+/// than the attempt that stopped a collector.
+fn touch_credential(config: &CredentialsConfig, account: &Account, at_ms: i64) {
+    let path =
+        ah_credentials::storage::credential_file_path(config, &account.name, &account.agent, false)
+            .expect("the credential path");
+    let at =
+        std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at_ms).expect("after 1970"));
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(at))
+        .expect("set the credential file's modification time");
+}
+
+/// The signed-out stop is persisted: a restarted scheduler (a new instance
+/// over the same database and registry) keeps it while the credential files
+/// are older than the attempt that stopped it, and lifts it once a file was
+/// modified after that attempt. A credential change that a rule-5 skip
+/// answers (fresh passive observations, no call) also lifts it for good: the
+/// next restart calls the collector when it is due instead of finding the
+/// account stopped again.
+#[tokio::test]
+async fn test_scheduler_signed_out_stop_survives_restart_until_credential_changes() {
+    let harness = Harness::new().await;
+    let (registry, account) = seed_registry(harness.dir.path()).await;
+    let collector = Arc::new(
+        FixtureCollector::new("fixture.api", CollectorRank::ProviderApi, "api.example.com")
+            .expecting(&[WindowKind::Rolling5h]),
+    );
+    collector.answer(
+        "claude:work-a",
+        vec![
+            Answer::Error(CollectError::SignedOut),
+            Answer::Error(CollectError::SignedOut),
+            Answer::Window(20.0),
+        ],
+    );
+    let restart = || {
+        harness.scheduler(
+            enabled(),
+            Arc::new(RegistryAccountSource::new(registry.clone())),
+            vec![collector.clone()],
+        )
+    };
+    let stopped_at = harness.clock.now_ms();
+    restart().tick().await;
+    assert_eq!(collector.calls(), 1);
+
+    // A restart a day later: the files predate the stop, so it holds.
+    harness.advance(24 * HOUR);
+    restart().tick().await;
+    assert_eq!(collector.calls(), 1, "the stop survives a restart");
+
+    // A re-login while the daemon was down: the credential file is newer
+    // than the stopping attempt, so the next start calls again.
+    write_credential(&registry, &account, 2).await;
+    touch_credential(&registry, &account, stopped_at + HOUR);
+    harness.advance(HOUR);
+    let second_stop_at = harness.clock.now_ms();
+    restart().tick().await;
+    assert_eq!(collector.calls(), 2, "called once the credential changed");
+    assert_eq!(
+        harness.state("claude:work-a", "fixture.api").await.last_outcome,
+        Some(CollectorOutcome::SignedOut),
+        "signed out again"
+    );
+
+    // Another re-login, and the agent's own traffic is already being
+    // recorded: rule 5 answers it without a call, and that ends the stop.
+    write_credential(&registry, &account, 3).await;
+    touch_credential(&registry, &account, second_stop_at + MINUTE);
+    harness.advance(10 * MINUTE);
+    harness
+        .store()
+        .record_observation(
+            DEFAULT_TENANT_ID,
+            &observation(
+                "claude:work-a",
+                WindowKind::Rolling5h,
+                20.0,
+                LimitSource::ProxyHeader,
+                harness.clock.now_ms() - MINUTE,
+            ),
+            None,
+            harness.clock.now_ms(),
+        )
+        .await
+        .expect("record a passive observation");
+    let report = restart().tick().await;
+    assert_eq!(report.skipped_fresh, 1, "{report:?}");
+    assert_eq!(collector.calls(), 2, "rule 5 made no call");
+    let state = harness.state("claude:work-a", "fixture.api").await;
+    assert_eq!(state.last_outcome, None, "the skip ended the stop");
+    let due = state.next_due_at_ms.expect("a due time");
+
+    // A restart once the account is due calls the collector: it is not
+    // stopped again by the skip's newer attempt time.
+    // Past the passive window's freshness budget, so rule 5 no longer applies.
+    harness.clock.set(due + 5 * HOUR);
+    restart().tick().await;
+    assert_eq!(collector.calls(), 3, "due and called after a restart");
+    assert_eq!(
+        harness.state("claude:work-a", "fixture.api").await.last_outcome,
+        Some(CollectorOutcome::Ok)
+    );
+}
+
+/// A fresh `proxy_header` observation of every window the collector would
+/// produce suppresses the scheduled call; one missing or stale window does
+/// not.
+#[tokio::test]
+async fn test_scheduler_skips_accounts_with_fresh_passive_observations() {
+    let harness = Harness::new().await;
+    let collector = Arc::new(
+        FixtureCollector::new("fixture.api", CollectorRank::ProviderApi, "api.example.com")
+            .expecting(&[WindowKind::Rolling5h, WindowKind::Weekly]),
+    );
+    let store = harness.store();
+    let record = |account: &'static str, kind: WindowKind, at: i64| {
+        let store = &store;
+        async move {
+            store
+                .record_observation(
+                    DEFAULT_TENANT_ID,
+                    &observation(account, kind, 40.0, LimitSource::ProxyHeader, at),
+                    None,
+                    NOW,
+                )
+                .await
+                .expect("record a passive observation");
+        }
+    };
+    // `covered`: both windows observed by the proxy a minute ago.
+    record("claude:covered", WindowKind::Rolling5h, NOW - MINUTE).await;
+    record("claude:covered", WindowKind::Weekly, NOW - MINUTE).await;
+    // `partial`: only the 5-hour window.
+    record("claude:partial", WindowKind::Rolling5h, NOW - MINUTE).await;
+    // `stale`: both windows, but an hour old (the budget is 15 minutes).
+    record("claude:stale", WindowKind::Rolling5h, NOW - HOUR).await;
+    record("claude:stale", WindowKind::Weekly, NOW - HOUR).await;
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(vec![
+            fixed_account("covered"),
+            fixed_account("partial"),
+            fixed_account("stale"),
+        ])),
+        vec![collector.clone()],
+    );
+    let report = scheduler.tick().await;
+    assert_eq!(report.skipped_fresh, 1, "{report:?}");
+    assert_eq!(
+        collector.calls_of("claude:covered"),
+        0,
+        "fresh passive windows suppress the call"
+    );
+    assert_eq!(collector.calls_of("claude:partial"), 1);
+    assert_eq!(collector.calls_of("claude:stale"), 1);
+    // The skip is recomputed: the account is due again later, not now.
+    let state = harness.state("claude:covered", "fixture.api").await;
+    assert!(state.next_due_at_ms.expect("a due time") > NOW);
+    assert_eq!(scheduler.tick().await.calls, 0);
+}
+
+/// The cheapest collector owns an account; a more expensive one runs only
+/// when the cheaper cannot serve it (here: the stored access credential
+/// expired, awaiting the agent's own refresh).
+#[tokio::test]
+async fn test_scheduler_falls_back_to_a_costlier_collector_only_when_needed() {
+    let harness = Harness::new().await;
+    let api = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let browser = Arc::new(FixtureCollector::new(
+        "fixture.browser",
+        CollectorRank::BrowserPage,
+        "claude.example.com",
+    ));
+    api.answer("claude:healthy", vec![Answer::Window(10.0)]);
+    api.answer(
+        "claude:expired",
+        vec![Answer::Error(
+            CollectError::CredentialExpiredAwaitingAgentRefresh,
+        )],
+    );
+    let settings = AccountLimitsSettings {
+        refresh_enabled: true,
+        browser_enabled: true,
+        ..AccountLimitsSettings::default()
+    };
+    let scheduler = harness.scheduler(
+        Arc::new(move || Ok(settings.clone())),
+        Arc::new(FixedAccounts(vec![
+            fixed_account("healthy"),
+            fixed_account("expired"),
+        ])),
+        vec![browser.clone(), api.clone()],
+    );
+    scheduler.tick().await;
+    assert_eq!(api.calls_of("claude:healthy"), 1);
+    assert_eq!(
+        browser.calls_of("claude:healthy"),
+        0,
+        "the cheaper collector served it"
+    );
+    assert_eq!(api.calls_of("claude:expired"), 1);
+    assert_eq!(
+        browser.calls_of("claude:expired"),
+        1,
+        "the browser stood in"
+    );
+    harness.advance(10 * MINUTE);
+    scheduler.tick().await;
+    assert_eq!(
+        browser.calls_of("claude:healthy"),
+        0,
+        "still not due for the browser"
+    );
+}
+
+/// Manual refresh (the AL11 entry point) calls even with refresh disabled
+/// and before the account is due, but is refused during a backoff and when
+/// the host's minute is spent, saying why and until when.
+#[tokio::test]
+async fn test_manual_refresh_respects_backoff_and_reports_why() {
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    collector.answer(
+        "claude:manual",
+        vec![
+            Answer::Window(10.0),
+            Answer::Error(CollectError::Throttled {
+                retry_after: Some(Duration::from_secs(300)),
+            }),
+            Answer::Window(10.0),
+        ],
+    );
+    let disabled: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let mut accounts = vec![fixed_account("manual")];
+    accounts.extend((0..6).map(|index| fixed_account(&format!("other-{index}"))));
+    let scheduler = harness.scheduler(
+        disabled,
+        Arc::new(FixedAccounts(accounts)),
+        vec![collector.clone()],
+    );
+
+    assert_eq!(
+        scheduler.tick().await.calls,
+        0,
+        "refresh disabled: no unattended call"
+    );
+    assert_eq!(
+        scheduler.refresh_account("claude:manual").await,
+        ManualRefreshOutcome::Called {
+            collector: "fixture.api",
+            outcome: CollectorOutcome::Ok,
+            windows: 1
+        }
+    );
+    // Not due for 30 minutes, but a manual refresh is an explicit request.
+    harness.advance(MINUTE);
+    assert_eq!(
+        scheduler.refresh_account("claude:manual").await,
+        ManualRefreshOutcome::Called {
+            collector: "fixture.api",
+            outcome: CollectorOutcome::Throttled,
+            windows: 0
+        }
+    );
+    let throttled_at = NOW + MINUTE;
+    assert_eq!(
+        scheduler.refresh_account("claude:manual").await,
+        ManualRefreshOutcome::Refused(RefreshRefusal::Backoff {
+            until_ms: throttled_at + 300_000
+        })
+    );
+    assert_eq!(collector.calls(), 2, "the refused refresh made no call");
+
+    // Spend the host's minute on six other accounts.
+    harness.advance(5 * MINUTE);
+    for index in 0..5 {
+        scheduler.refresh_account(&format!("claude:other-{index}")).await;
+    }
+    assert!(matches!(
+        scheduler.refresh_account("claude:manual").await,
+        ManualRefreshOutcome::Called { .. }
+    ));
+    assert_eq!(
+        scheduler.refresh_account("claude:other-5").await,
+        ManualRefreshOutcome::Refused(RefreshRefusal::HostCap {
+            retry_at_ms: throttled_at + 5 * MINUTE + MINUTE
+        })
+    );
+    assert_eq!(
+        scheduler.refresh_account("claude:nobody").await,
+        ManualRefreshOutcome::Refused(RefreshRefusal::UnknownAccount)
+    );
+}
+
+/// A collector whose first call panics and whose later calls never answer
+/// (a provider that accepts the connection and then hangs).
+#[derive(Default)]
+struct PanickingThenHangingCollector {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl AccountLimitCollector for PanickingThenHangingCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId("fixture.hanging")
+    }
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+    fn supports(&self, _account: &AccountRef) -> bool {
+        true
+    }
+    fn host(&self, _account: &AccountRef) -> String {
+        "hang.example.com".into()
+    }
+    async fn collect(
+        &self,
+        _account: &AccountRef,
+        _ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("fixture: a defect in a collector");
+        }
+        std::future::pending().await
+    }
+}
+
+/// A tick that panics does not end the scheduler: the next tick runs and
+/// calls again. Shutting down while a call hangs returns at once instead of
+/// waiting for the call, so a daemon exit or hot upgrade is never held up by
+/// a provider.
+#[tokio::test]
+async fn test_scheduler_survives_a_panicking_tick_and_shuts_down_during_a_hung_call() {
+    let harness = Harness::new().await;
+    let collector = Arc::new(PanickingThenHangingCollector::default());
+    let scheduler = Arc::new(harness.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(vec![fixed_account("hang")])),
+        vec![collector.clone()],
+    ));
+    let handle = spawn_account_limits_scheduler(scheduler.clone(), Duration::from_millis(10));
+
+    // The first call panicked before any state was saved, so the account is
+    // still due and the next tick calls it again; that call hangs.
+    eventually("a call after the panicking tick", || {
+        collector.calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    let ticks = tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown does not wait for the hung call");
+    assert!(ticks >= 1, "the panicking tick was counted: {ticks}");
+}

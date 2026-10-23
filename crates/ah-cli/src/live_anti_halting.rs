@@ -775,6 +775,15 @@ mod tests {
             LiveAntiHaltingSetup::new(settings.to_monitor_config(), "ses_takeover")
                 .with_takeover_harness(takeover_harness(agent))
         };
+        // The takeover transport (`ah-command-relay`) exists only on Unix;
+        // elsewhere every session is refused for that reason first.
+        if !cfg!(unix) {
+            assert_eq!(
+                setup("", Some("claude")).takeover_interposition(),
+                Err("the takeover transport is Unix-only".to_string())
+            );
+            return;
+        }
         assert_eq!(
             setup("", Some("claude")).takeover_interposition(),
             Ok("claude_code")

@@ -34,6 +34,7 @@ use ah_core::agent_paths::{
     opencode_data_dir, opencode_data_dir_under_data_home, rooted_env_dir,
 };
 use ah_core::observed_events::AgentType;
+use ah_core::path_forms;
 use fs2::FileExt as _;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
@@ -2282,8 +2283,14 @@ fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFil
 
     // A third-party agent's store is a foreign file. Discovery may re-read it
     // while it waits for a new session, so the whole-file `quick_check` is
-    // skipped; every other untrusted-database setting applies.
-    let conn = open_foreign_sqlite(path, ForeignOpenOptions::new().polling()).ok()?;
+    // skipped; every other untrusted-database setting applies, and no file
+    // is created or written beside the store
+    // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+    let conn = open_foreign_sqlite(
+        path,
+        ForeignOpenOptions::new().without_side_files().polling(),
+    )
+    .ok()?;
     let mut statement = conn.prepare("SELECT id, directory, time_created FROM session").ok()?;
     let mut rows = statement.query([]).ok()?;
     let mut sessions = Vec::new();
@@ -2312,8 +2319,14 @@ fn declared_goose_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMe
 
     // A third-party agent's store is a foreign file. Discovery may re-read it
     // while it waits for a new session, so the whole-file `quick_check` is
-    // skipped; every other untrusted-database setting applies.
-    let conn = open_foreign_sqlite(path, ForeignOpenOptions::new().polling()).ok()?;
+    // skipped; every other untrusted-database setting applies, and no file
+    // is created or written beside the store
+    // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+    let conn = open_foreign_sqlite(
+        path,
+        ForeignOpenOptions::new().without_side_files().polling(),
+    )
+    .ok()?;
     let mut statement = conn
         .prepare(
             "SELECT id, working_dir, \
@@ -2741,9 +2754,51 @@ fn open_native_session_inode(path: &Path, expected: NativeSessionFileIdentity) -
 /// Compare native and expected workspaces without treating failed
 /// canonicalization as equality.
 fn native_session_cwd_matches(declared_cwd: &Path, expected_cwd: &Path) -> bool {
-    match (declared_cwd.canonicalize(), expected_cwd.canonicalize()) {
-        (Ok(declared), Ok(expected)) => declared == expected,
-        _ => false,
+    native_session_cwds_agree(
+        declared_cwd,
+        expected_cwd,
+        &NativeCwdProbe::of(declared_cwd, expected_cwd),
+    )
+}
+
+/// What the file system says about a declared and an expected working
+/// directory, kept apart from the decision so that the decision can be
+/// tested for any path form on any host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct NativeCwdProbe {
+    declared_canonical: Option<PathBuf>,
+    expected_canonical: Option<PathBuf>,
+    expected_is_dir: bool,
+}
+
+impl NativeCwdProbe {
+    fn of(declared_cwd: &Path, expected_cwd: &Path) -> Self {
+        Self {
+            declared_canonical: declared_cwd.canonicalize().ok(),
+            expected_canonical: expected_cwd.canonicalize().ok(),
+            expected_is_dir: expected_cwd.is_dir(),
+        }
+    }
+}
+
+/// Does a native session's declared working directory name the recorder's
+/// launch directory?
+///
+/// Where both canonicalize, their canonical forms decide (symlinks and other
+/// aliases resolved). Where either cannot be canonicalized (an AgentHarborFS
+/// WinFsp volume answers `GetFinalPathNameByHandleW` with
+/// `ERROR_UNRECOGNIZED_VOLUME`, `specs/Test-Filesystem.md`), the two must be
+/// one directory lexically ([`path_forms::same_cwd`]: OpenCode records
+/// `C:/w/p` where the recorder launched in `C:\w\p`) and the expected one
+/// must exist. A missing workspace never matches, however it is spelled.
+fn native_session_cwds_agree(
+    declared_cwd: &Path,
+    expected_cwd: &Path,
+    probe: &NativeCwdProbe,
+) -> bool {
+    match (&probe.declared_canonical, &probe.expected_canonical) {
+        (Some(declared), Some(expected)) => declared == expected,
+        _ => probe.expected_is_dir && path_forms::same_cwd(declared_cwd, expected_cwd),
     }
 }
 
@@ -7423,6 +7478,80 @@ mod tests {
             "the released record was not delivered after its predecessor in the file; {}",
             log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// OpenCode records a Windows working directory with forward slashes
+    /// (`C:/w/p`), the recorder launches in the native spelling (`C:\w\p`).
+    /// Where the directory cannot be canonicalized (an AgentHarborFS WinFsp
+    /// volume answers `GetFinalPathNameByHandleW` with
+    /// `ERROR_UNRECOGNIZED_VOLUME`, `specs/Test-Filesystem.md` "Windows-specific
+    /// caveats"), the two spellings must still name one directory, as long as
+    /// the expected one exists. The decision is pure, so it is checked for the
+    /// Windows forms on every host.
+    #[test]
+    fn opencode_forward_slash_cwd_matches_the_native_windows_recorder_cwd() -> Result<()> {
+        let log = RecorderIngestTestLog::new(
+            "opencode-forward-slash-cwd-matches-the-native-windows-recorder-cwd",
+        )?;
+        let uncanonicalizable = NativeCwdProbe {
+            declared_canonical: None,
+            expected_canonical: None,
+            expected_is_dir: true,
+        };
+        for (declared, expected) in [
+            ("C:/w/p", r"C:\w\p"),
+            ("c:/w/p/", r"C:\w\p"),
+            (r"\\?\C:\w\p", r"C:\w\p"),
+            (
+                "T:/branches/0123456789abcdef/p",
+                r"T:\branches\0123456789abcdef\p",
+            ),
+        ] {
+            log.append(format!("declared={declared} expected={expected}"))?;
+            anyhow::ensure!(
+                native_session_cwds_agree(
+                    Path::new(declared),
+                    Path::new(expected),
+                    &uncanonicalizable
+                ),
+                "{declared} and {expected} name one directory; {}",
+                log.failure_hint()
+            );
+        }
+        for (declared, expected, probe) in [
+            // A different directory never matches.
+            ("C:/w/q", r"C:\w\p", uncanonicalizable.clone()),
+            // A missing expected workspace never matches, however it is spelled.
+            (
+                "C:/w/p",
+                r"C:\w\p",
+                NativeCwdProbe {
+                    expected_is_dir: false,
+                    ..uncanonicalizable.clone()
+                },
+            ),
+            // Where both canonicalize, their canonical forms decide.
+            (
+                "C:/w/p",
+                r"C:\w\p",
+                NativeCwdProbe {
+                    declared_canonical: Some(PathBuf::from(r"C:\elsewhere")),
+                    expected_canonical: Some(PathBuf::from(r"C:\w\p")),
+                    expected_is_dir: true,
+                },
+            ),
+        ] {
+            log.append(format!(
+                "declared={declared} expected={expected} probe={probe:?}"
+            ))?;
+            anyhow::ensure!(
+                !native_session_cwds_agree(Path::new(declared), Path::new(expected), &probe),
+                "{declared} must not match {expected} with {probe:?}; {}",
+                log.failure_hint()
+            );
+        }
         log.append("result=ok")?;
         Ok(())
     }

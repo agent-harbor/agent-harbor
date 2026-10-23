@@ -1602,6 +1602,72 @@ mod tests {
         assert_eq!(json["general"], "not-a-table");
     }
 
+    // -- legacy `[default-agents]` table ---------------------------------------
+
+    /// FSA2w: the user files the TUI Settings dialog wrote before the fix
+    /// (`[default-agents] agents = [...]`, and an empty `[default-agents]`
+    /// after clearing the selection) load as a layer again, with the
+    /// selection read as the top-level array, instead of the schema rejecting
+    /// the key and so dropping every setting in the file.
+    #[test]
+    fn test_legacy_default_agents_table_loads_as_the_array() {
+        let legacy = r#"
+            ui = "tui"
+
+            [default-agents]
+            agents = [{ agent = { software = "claude", version = "latest" }, model = "sonnet", count = 2 }]
+        "#;
+        let layer = loader::parse_layer(legacy, Scope::User)
+            .unwrap_or_else(|faults| panic!("the legacy table must load: {faults:?}"));
+        assert_eq!(
+            layer.json["ui"], "tui",
+            "the rest of the file still applies"
+        );
+        assert_eq!(
+            layer.json["default-agents"],
+            serde_json::json!([{
+                "agent": { "software": "claude", "version": "latest" },
+                "model": "sonnet",
+                "count": 2
+            }]),
+            "the table's `agents` array is the selection"
+        );
+
+        let cleared = "ui = \"tui\"\n\n[default-agents]\n";
+        let layer = loader::parse_layer(cleared, Scope::User)
+            .unwrap_or_else(|faults| panic!("an empty legacy table must load: {faults:?}"));
+        assert_eq!(layer.json["ui"], "tui");
+        assert!(
+            layer.json.get("default-agents").is_none(),
+            "an empty table is no selection"
+        );
+    }
+
+    /// The legacy read changes nothing else: the array form is kept as is,
+    /// and a `default-agents` table the dialog never wrote (another key, or
+    /// `agents` that is not an array) is still left for the schema to reject.
+    #[test]
+    fn test_legacy_default_agents_unwrap_touches_nothing_else() {
+        let mut array = serde_json::json!({ "default-agents": [{ "software": "codex" }] });
+        let before = array.clone();
+        loader::unwrap_legacy_default_agents_table(&mut array);
+        assert_eq!(array, before, "the array form is the schema's own");
+
+        for other in [
+            serde_json::json!({ "default-agents": { "agents": [], "extra": 1 } }),
+            serde_json::json!({ "default-agents": { "agents": "codex" } }),
+            serde_json::json!({ "default-agents": { "software": "codex" } }),
+        ] {
+            let mut json = other.clone();
+            loader::unwrap_legacy_default_agents_table(&mut json);
+            assert_eq!(json, other, "not a shape the dialog wrote");
+            assert!(
+                loader::validate_against_schema(&json).is_err(),
+                "the schema still rejects {other}"
+            );
+        }
+    }
+
     /// Integration: a TOML config written by the onboarding wizard (with
     /// `[general]`) is loaded and its keys become root-level after flattening.
     #[test]
