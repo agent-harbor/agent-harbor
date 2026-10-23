@@ -813,7 +813,13 @@ Examples:
   between them. With the key unset or empty it refuses rather than defaulting to
   an agent, so the choice stays the configuration's. `ah task` reads the same
   key, and differs deliberately: it takes every entry (a fan-out) and falls back
-  to `codex` when there is none.
+  to `codex` when there is none. The TUI Settings dialog writes this array
+  (`[[default-agents]]`). Until FSA2w it wrote a table instead,
+  `[default-agents]` with an `agents = [...]` array, and an empty
+  `[default-agents]` table once the selection was cleared; the loader still
+  reads those two legacy shapes, as that array and as no selection, so files
+  the dialog already wrote keep loading (the dialog replaces the table on its
+  next save). Any other table under `default-agents` is rejected.
 - `experimental-features`: array — experimental features to enable.
 - `tui-font-style`: string — TUI symbol style (values: `"nerdfont"` | `"unicode"` | `"ascii"`). Auto-detected based on terminal capabilities.
 - `tui-font`: string — TUI font name for advanced terminal font customization.

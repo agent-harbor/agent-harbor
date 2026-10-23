@@ -400,9 +400,11 @@ fn test_settings_dialog_save_removes_cleared_owned_keys() {
         "a foreign key next to it must survive (log: {log_hint})"
     );
     assert!(
-        doc.get("default-agents").and_then(|d| d.get("agents")).is_none(),
-        "clearing every default agent must remove the list (log: {log_hint})"
+        doc.get("default-agents").is_none(),
+        "clearing every default agent must remove `default-agents` entirely, \
+         not leave an empty `[default-agents]` table (log: {log_hint})"
     );
+    assert_saved_layer_loads(&contents, &log_hint);
 }
 
 /// The saved file must load as a configuration layer: a key the schema
@@ -416,6 +418,93 @@ fn assert_saved_layer_loads(contents: &str, log_hint: &str) -> config_core::load
             panic!("the saved configuration does not load: {faults:?} (log: {log_hint})")
         }
     }
+}
+
+/// FSA2w: the dialog saves `default-agents` as the top-level array the
+/// loader reads (`specs/Configuration.md`: "`default-agents`: array" of
+/// `AgentChoice`), and replaces the `[default-agents] agents = [...]` table
+/// it used to write, which the schema rejects. Before the fix a save with an
+/// agent selected wrote that table, and clearing the agents later left an
+/// empty `[default-agents]` table, also rejected (both shapes were in a user
+/// file a test overwrote on eli-pc). The loader now reads those legacy
+/// shapes too, so the test checks the saved file's own shape as well as that
+/// it loads. The selection must also read back as the same `AgentChoice`
+/// list.
+#[test]
+fn test_settings_dialog_saves_default_agents_as_the_array_the_loader_reads() {
+    let (mut log, log_path) = common::create_test_log("save_default_agents_array");
+    let log_hint = log_path.display().to_string();
+
+    let temp = tempdir().expect("create temp dir");
+    let project_root = temp.path().to_path_buf();
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+    std::fs::create_dir_all(config_path.parent().unwrap()).expect("mkdir .agents");
+    // A file in the shape the dialog used to write.
+    std::fs::write(
+        &config_path,
+        "[default-agents]\nagents = [{ software = \"codex\" }]\n",
+    )
+    .expect("seed config");
+
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 2,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+        tier: None,
+    };
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+    state.config_scope = ConfigurationScope::Project;
+    state.active_agents.enabled_agents = vec![agent_choice.clone()];
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let contents = std::fs::read_to_string(&config_path).expect("read config");
+    writeln!(log, "Config after save:\n{contents}").expect("write log");
+    // The file itself holds the array: the loader also reads the legacy
+    // table (`config_core::loader::unwrap_legacy_default_agents_table`), so
+    // loading alone would not tell the two shapes apart.
+    let doc: toml::Value = contents.parse().expect("saved config parses");
+    assert!(
+        doc.get("default-agents").is_some_and(toml::Value::is_array),
+        "`default-agents` must be saved as a top-level array, not the legacy \
+         `[default-agents] agents = [...]` table (log: {log_hint})"
+    );
+    let layer = assert_saved_layer_loads(&contents, &log_hint);
+    let saved: Vec<AgentChoice> =
+        serde_json::from_value(layer.json.get("default-agents").cloned().unwrap_or_default())
+            .unwrap_or_else(|error| {
+                panic!("`default-agents` must be an AgentChoice array: {error} (log: {log_hint})")
+            });
+    assert_eq!(
+        saved,
+        vec![agent_choice],
+        "the selection must read back as saved (log: {log_hint})"
+    );
+
+    // Clearing the selection removes the key, and the file still loads.
+    state.active_agents.enabled_agents.clear();
+    state.save_to_scope(&settings).expect("second save_to_scope should succeed");
+    let contents = std::fs::read_to_string(&config_path).expect("read config");
+    writeln!(log, "Config after clearing:\n{contents}").expect("write log");
+    let doc: toml::Value = contents.parse().expect("saved config parses");
+    assert!(
+        doc.get("default-agents").is_none(),
+        "a cleared selection must remove `default-agents` from the file, not \
+         leave an empty `[default-agents]` table (log: {log_hint})"
+    );
+    let layer = assert_saved_layer_loads(&contents, &log_hint);
+    assert!(
+        layer.json.get("default-agents").is_none(),
+        "a cleared selection must leave no `default-agents` (log: {log_hint})"
+    );
 }
 
 /// FSA2w guard: a User-scope save made through the dashboard view model, as
@@ -557,7 +646,6 @@ fn test_every_test_binary_that_can_save_settings_has_its_own_ah_home() {
     );
 }
 
-/// Verifies that the Project scope resolves its config path to .agents/config.toml under the project root.
 /// Verifies that the Project scope resolves its config path to .agents/config.toml under the project root.
 #[test]
 fn test_config_path_resolution_project() {

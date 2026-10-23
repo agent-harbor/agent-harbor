@@ -17,6 +17,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::error;
 
+/// The configuration key of the default agent selections: a top-level array
+/// of `AgentChoice` entries (`specs/Configuration.md`, `default-agents`).
+const DEFAULT_AGENTS_KEY: &str = "default-agents";
+
 /// Configuration scope determines which configuration file to write to
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigurationScope {
@@ -1513,7 +1517,7 @@ impl SettingsDialogState {
     ///
     /// Everything not listed here is foreign and is left untouched by a save.
     /// Mirrors the sections the dialog used to write wholesale (`[general]`,
-    /// `[agent]`, `[default-agents]`, `[keyboard]`), but as per-key edits so a
+    /// `[agent]`, `default-agents`, `[keyboard]`), but as per-key edits so a
     /// foreign key living inside one of those tables survives too.
     fn owned_edits(&self) -> Result<Vec<(String, toml::Value)>, String> {
         use toml::Value as V;
@@ -1602,11 +1606,19 @@ impl SettingsDialogState {
             edits.push(("agent.mcp-config-path".into(), V::String(path.clone())));
         }
 
+        // `default-agents` is a top-level array of `AgentChoice` entries
+        // (`specs/Configuration.md`: "`default-agents`: array"; the schema's
+        // `default_agents: Option<Vec<AgentChoice>>`), written as
+        // `[[default-agents]]` tables. The dialog used to write it as
+        // `[default-agents] agents = [...]`, a table, which the schema
+        // rejects, and a rejected key drops the whole layer: one save with an
+        // agent selected made the next start ignore the entire user file.
+        // Setting the top-level key replaces such a table too.
         if !self.active_agents.enabled_agents.is_empty() {
             let json = serde_json::to_value(&self.active_agents.enabled_agents)
                 .map_err(|e| format!("failed to serialize default agents: {e}"))?;
             if let Some(array) = Self::json_to_toml(&json) {
-                edits.push(("default-agents.agents".into(), array));
+                edits.push((DEFAULT_AGENTS_KEY.into(), array));
             }
         }
 
@@ -1633,14 +1645,17 @@ impl SettingsDialogState {
             removals.push("agent.mcp-config-path");
         }
         if self.active_agents.enabled_agents.is_empty() {
-            removals.push("default-agents.agents");
+            // The whole key, whichever shape a file has it in: removing only
+            // `default-agents.agents` from the old table left an empty
+            // `[default-agents]` table, which the schema rejects as well.
+            removals.push(DEFAULT_AGENTS_KEY);
         }
         removals
     }
 
     /// Convert a JSON value to a TOML value, dropping `null` (TOML has no null).
     ///
-    /// Used for `default-agents.agents`, whose entries serialize through
+    /// Used for `default-agents`, whose entries serialize through
     /// `serde_json` (their `settings` map is `serde_json::Value`).
     fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
         use serde_json::Value as J;
