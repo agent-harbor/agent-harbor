@@ -5286,9 +5286,11 @@ types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
   capability token (on the daemon, also through the token-only session
   listener) needs no grant but may write only the accounts its session's
   ledger shows (the row's `associated_account` and lineage and its
-  `SessionAccountSwitched` events) or, for a session the daemon holds no row
-  for, the accounts its `limit_accounts` claim names; its observations are
-  the daemon's own device's, with no skew correction. A proxy service token
+  `SessionAccountSwitched` events) and the accounts its `limit_accounts`
+  claim names (the limit-ingest token of a sandboxed capture wrapper, whose
+  session the daemon may hold no row for; it is `401` once its launch has
+  ended); its observations are the daemon's own device's, with no skew
+  correction. A proxy service token
   (`Bearer ahps_…`) needs the `account-limits:write` scope and writes as
   device `proxy:<token id>`, its clock skew estimated per batch
   (`received_at - sent_at_ms`, smoothed) and applied when above 2 s. A GUI

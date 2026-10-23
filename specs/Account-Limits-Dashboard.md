@@ -879,7 +879,15 @@ trait, with three implementations:
   `AH_DAEMON_SESSION_URL` (SDS5): on Linux through the slirp uplink as a
   per-port exception, on macOS only when the profile allows the network. A
   devcontainer or VM launch, which has no route to this host's session
-  listener, records nothing.
+  listener, records nothing. The token lives no longer than the launch
+  needs it: on Linux, where the launcher waits for its sandbox, it is bound
+  to the launcher's control connection, which the launcher holds until the
+  sandbox exits and the daemon revokes the token when that connection
+  closes (as it revokes a connection-bound GUI token); on macOS, where the
+  launcher `exec`s into Seatbelt and cannot hold a connection, it expires a
+  day after minting. A batch the listener refuses for good (a `4xx` other
+  than `408` or `429`) is dropped from the buffer and counted rather than
+  retried, so it never holds back the session's later observations.
 - **(c) The server ingest endpoint (AL17).** Used by the remote proxy
   (`serve-remote`). It authenticates with its proxy service token, extended
   with an `account-limits:write` scope.
@@ -1509,8 +1517,10 @@ So, following
     holds no row for (a direct `ah <agent>` launch registers only its
     recording) has no ledger; its token, minted for the sandboxed capture
     wrapper (sink (b) above), lists the accounts the launch may record in a
-    `limit_accounts` claim, and the write is checked against that list. Such
-    a token grants no data source, so it reads nothing. A UI credential
+    `limit_accounts` claim, and the write is checked against that list (for
+    a session that does have a row, against the ledger and the list). Such
+    a token grants no data source, so it reads nothing, and it lives only as
+    long as its launch (sink (b) above). A UI credential
     (GUI token or WebUI cookie) is refused on this route: it is a human's
     read credential, not a device's.
 
