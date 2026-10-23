@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! GA3 contract tests: Agent Harbor's GuiAssert binding against the **real,
-//! Nix-pinned `guiassert-fixture` binary**, over both transports.
+//! GA3 and GA4 contract tests: Agent Harbor's GuiAssert binding against the
+//! **real, Nix-pinned `guiassert-fixture` binary**, over both transports.
 //!
 //! Spec: `specs/Computer-Use/GuiAssert-Substrate.md` § "Correctness gate";
-//! milestone GA3 of
+//! milestones GA3 and GA4 (the vision verbs, the X11 scroll unit) of
 //! `milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org`. Wire
 //! contract: GuiAssert `Planned-Work/Desktop-Substrate.md` §7–§9.
 //!
@@ -42,6 +42,17 @@
 //!   changing the binding's `hello` `"contract":[1]` to `[2]`, so the real
 //!   daemon answers its genuine `accepted: false`.
 //!
+//! The argv recorder is also put in front of the fixture by
+//! `test_ah_scroll_keeps_pixels_where_the_backend_takes_them`, to observe the
+//! scroll unit the binding sends.
+//!
+//! **GA4, X11 scroll units** (`test_ah_scrolls_x11_sessions_in_wheel_notches`,
+//! Linux only): no stand-in at all. The test starts its own private `Xvfb`
+//! (on a display number Xvfb picks, `-displayfd`) and drives the real,
+//! Nix-pinned production `guiassert` on it, whose `linux-xtest` input backend
+//! is what refuses pixel scrolls; only the argv recorder sits in front of it.
+//! It needs no permission and no network, and kills and reaps its Xvfb.
+//!
 //! The fixture environment (`GUIASSERT_BACKEND=fixture` and the injection
 //! variables) is passed to the GuiAssert children through
 //! `GuiAssertConfig::child_env`, never by mutating this process's environment.
@@ -74,7 +85,7 @@ use ah_desktop_guiassert::contract::{Lifetime, Node, SessionKind, SessionState, 
 use ah_desktop_guiassert::requests::{
     AppLaunchRequest, CaptureTarget, ClickRequest, DragRequest, ElementAction, ElementQuery,
     OcrRequest, OcrSource, PointerButton, ScrollRequest, ScrollUnit, SessionStartRequest,
-    TreeScope, VerbCall, WindowsQuery,
+    TreeScope, VerbCall, VisionSegmentRequest, WindowsQuery,
 };
 use ah_desktop_guiassert::{
     GuiAssert, GuiAssertConfig, GuiAssertError, NotFoundObject, TimeoutCause, TransportKind,
@@ -1144,5 +1155,490 @@ fn test_ah_maps_ocr_boxes_to_desktop_coordinates() {
         confirmed.elements.len(),
         1,
         "the click pressed the button: {confirmed:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// GA4: the vision verbs
+// ---------------------------------------------------------------------------
+
+/// An invented scenario with two separate, non-overlapping windows on a plain
+/// background, so pixel-only window detection has exactly two to find.
+const TWO_WINDOW_SCENARIO: &str = r#"{
+  "schema": "guiassert/fixture-scenario/1",
+  "name": "ah-two-windows",
+  "launchWindow": false,
+  "displays": [
+    {"id": "desk-1", "name": "Invented Desk", "bounds": [0, 0, 800, 600],
+     "scale": 1.0, "primary": true, "virtual": false}
+  ],
+  "apps": [
+    {"pid": 6101, "name": "Invented Ledger", "bundleId": null, "appId": null,
+     "frontmost": true, "hidden": false, "accessible": true},
+    {"pid": 6102, "name": "Invented Notes", "bundleId": null, "appId": null,
+     "frontmost": false, "hidden": false, "accessible": true}
+  ],
+  "windows": [
+    {"id": "ledger-window", "pid": 6101, "app": "Invented Ledger", "appId": null,
+     "title": "Ledger", "document": null, "bounds": [40, 60, 320, 240],
+     "display": "desk-1", "layer": 0, "onScreen": true, "focused": true,
+     "minimized": false},
+    {"id": "notes-window", "pid": 6102, "app": "Invented Notes", "appId": null,
+     "title": "Notes", "document": null, "bounds": [440, 200, 300, 260],
+     "display": "desk-1", "layer": 0, "onScreen": true, "focused": false,
+     "minimized": false}
+  ],
+  "trees": [
+    {"pid": 6101, "root": {"role": "application", "name": "Invented Ledger", "children": [
+      {"role": "window", "name": "Ledger", "bounds": [40, 60, 320, 240], "states": ["visible"],
+       "children": [{"role": "label", "name": "Balance", "bounds": [60, 120, 120, 24],
+                     "states": ["visible"]}]}]}},
+    {"pid": 6102, "root": {"role": "application", "name": "Invented Notes", "children": [
+      {"role": "window", "name": "Notes", "bounds": [440, 200, 300, 260], "states": ["visible"],
+       "children": [{"role": "label", "name": "Groceries", "bounds": [460, 260, 160, 24],
+                     "states": ["visible"]}]}]}}
+  ]
+}"#;
+
+/// Whether two `[x, y, w, h]` rectangles agree to within `tolerance` pixels
+/// on every edge (pixel detection may lose the last row of a window border).
+fn rect_close(a: [i64; 4], b: [i64; 4], tolerance: i64) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= tolerance)
+}
+
+/// Capture the fixture form at its current state into `path`.
+fn capture(ga: &GuiAssert, path: &Path) -> String {
+    let path = path.to_str().unwrap().to_string();
+    ga.screenshot(&path, &CaptureTarget::PrimaryDisplay).expect("screenshot");
+    path
+}
+
+/// Press the fixture form's Submit button by its tree bounds (adds the status
+/// label to every later frame).
+fn press_submit(ga: &GuiAssert) {
+    let bounds = ga.element(SUBMIT_BUTTON).expect("element").bounds.expect("bounds");
+    ga.click(&ClickRequest {
+        at: center(bounds),
+        button: PointerButton::Left,
+        count: 1,
+        modifiers: Vec::new(),
+    })
+    .expect("click Submit");
+}
+
+/// Identical fixture frames compare with SSIM 1.0; a frame after the Submit
+/// click compares lower; differently sized frames are a bad-args error. Over
+/// both transports, through a session-bound handle (the vision verbs refuse
+/// `--session`, so the binding must leave it out).
+#[test]
+fn test_ah_vision_compare_via_guiassert_fixture() {
+    let test = "test_ah_vision_compare_via_guiassert_fixture";
+    let Some(fixture) = require_fixture(test) else {
+        return;
+    };
+    let mut log = TestLog::new(test);
+    for transport in [TransportKind::Cli, TransportKind::Serve] {
+        let state = scratch();
+        let ga = binding(&fixture, transport, state.path(), &[]);
+        let vision = ga.with_session("host");
+
+        let before = capture(&ga, &state.path().join("before.png"));
+        let again = capture(&ga, &state.path().join("again.png"));
+        let same = vision.vision_compare(&before, &again, Some((4, 4))).expect("compare same");
+        log.step(&format!("{transport:?} identical"), &same);
+        assert_eq!(same.ssim, 1.0, "identical frames");
+        assert_eq!((same.width, same.height), (800, 600));
+        assert_eq!(same.phash_distance, 0);
+        assert_eq!(same.edge_change_ratio, 0.0);
+        let tiles = same.tiles.as_ref().expect("--tiles was given");
+        assert_eq!(tiles.grid, [4, 4]);
+        assert_eq!(tiles.values.len(), 16);
+        assert_eq!(tiles.min, 1.0);
+
+        press_submit(&ga);
+        let after = capture(&ga, &state.path().join("after.png"));
+        let changed = vision.vision_compare(&before, &after, Some((4, 4))).expect("compare");
+        log.step(&format!("{transport:?} after Submit"), &changed);
+        assert!(
+            changed.ssim < 1.0,
+            "the status label changed the frame: {changed:?}"
+        );
+        let tiles = changed.tiles.as_ref().expect("tiles");
+        assert!(
+            tiles.min < changed.ssim,
+            "the label's cell changed more than the frame as a whole: {changed:?}"
+        );
+        assert!(changed.edge_change_ratio > 0.0);
+        // Without --tiles the result carries none.
+        let untiled = vision.vision_compare(&before, &after, None).expect("untiled");
+        assert_eq!(untiled.tiles, None);
+        assert_eq!(untiled.ssim, changed.ssim);
+
+        let small = state.path().join("small.png");
+        ga.screenshot(
+            small.to_str().unwrap(),
+            &CaptureTarget::Region([0, 0, 100, 100]),
+        )
+        .expect("small capture");
+        let err = vision
+            .vision_compare(&before, small.to_str().unwrap(), None)
+            .expect_err("differently sized frames are refused");
+        log.step(&format!("{transport:?} sizes differ"), &err);
+        assert!(
+            matches!(err, GuiAssertError::InvalidRequest { .. }),
+            "bad-args, not {err:?}"
+        );
+        // A missing image is GuiAssert's own not-found, never a silent result.
+        let missing = state.path().join("missing.png");
+        let err = vision
+            .vision_compare(&before, missing.to_str().unwrap(), None)
+            .expect_err("missing image");
+        assert_eq!(err.code(), "not-found", "{err:?}");
+        ga.shutdown(true).expect("shutdown");
+    }
+}
+
+/// A two-state PNG frame sequence yields two segments through the binding,
+/// and a two-window frame yields two window rects. Over both transports.
+#[test]
+fn test_ah_vision_segment_and_windows_via_guiassert_fixture() {
+    let test = "test_ah_vision_segment_and_windows_via_guiassert_fixture";
+    let Some(fixture) = require_fixture(test) else {
+        return;
+    };
+    let mut log = TestLog::new(test);
+    for transport in [TransportKind::Cli, TransportKind::Serve] {
+        // --- vision-segment over a two-state sequence ----------------------
+        let state = scratch();
+        let ga = binding(&fixture, transport, state.path(), &[]);
+        let frames = state.path().join("frames");
+        fs::create_dir(&frames).expect("frames dir");
+        capture(&ga, &frames.join("000.png"));
+        capture(&ga, &frames.join("001.png"));
+        press_submit(&ga);
+        capture(&ga, &frames.join("002.png"));
+        capture(&ga, &frames.join("003.png"));
+
+        let dir = frames.to_str().unwrap().to_string();
+        let request = VisionSegmentRequest {
+            threshold: Some(0.1),
+            ..VisionSegmentRequest::frames(dir.clone())
+        };
+        let segmented = ga.with_session("host").vision_segment(&request).expect("segment");
+        log.step(&format!("{transport:?} segment"), &segmented);
+        assert_eq!(
+            segmented.params.threshold, 0.1,
+            "the threshold reached GuiAssert"
+        );
+        assert_eq!(segmented.params.fps, Some(1.0), "frames default to 1 fps");
+        assert_eq!(
+            (segmented.source.width, segmented.source.height),
+            (800, 600)
+        );
+        assert_eq!(segmented.source.duration_s, Some(4.0));
+        let starts: Vec<f64> = segmented.segments.iter().map(|s| s.t_start).collect();
+        assert_eq!(starts, [0.0, 2.0], "two states, the second at frame 2");
+        assert_eq!(segmented.segments[1].t_end, 4.0);
+        assert!(segmented.segments[1].change_score > 0.1);
+        // Negative control: the same frames under a threshold above the
+        // label's change score are one state, so the two above come from the
+        // frames, not from the call.
+        let coarse = ga
+            .vision_segment(&VisionSegmentRequest {
+                threshold: Some(0.9),
+                ..VisionSegmentRequest::frames(dir)
+            })
+            .expect("coarse segment");
+        assert_eq!(coarse.segments.len(), 1, "{coarse:?}");
+        ga.shutdown(true).expect("shutdown");
+
+        // --- vision-windows over a two-window frame ------------------------
+        let state = scratch();
+        let scenario = state.path().join("two-windows.json");
+        fs::write(&scenario, TWO_WINDOW_SCENARIO).expect("write scenario");
+        let ga = binding(
+            &fixture,
+            transport,
+            state.path(),
+            &[("GUIASSERT_FIXTURE_SCENARIO", scenario.to_str().unwrap())],
+        );
+        let frame = capture(&ga, &state.path().join("desk.png"));
+        let found = ga.with_session("host").vision_windows(&frame, false).expect("windows");
+        log.step(&format!("{transport:?} windows"), &found);
+        assert_eq!((found.image.width, found.image.height), (800, 600));
+        assert_eq!(found.windows.len(), 2, "{found:?}");
+        let mut boxes: Vec<[i64; 4]> = found.windows.iter().map(|w| w.bbox).collect();
+        boxes.sort();
+        assert!(rect_close(boxes[0], [40, 60, 320, 240], 1), "{boxes:?}");
+        assert!(rect_close(boxes[1], [440, 200, 300, 260], 1), "{boxes:?}");
+        assert!(found.windows.iter().all(|w| w.title_text.is_none() && w.text.is_none()));
+        assert!(found.windows.iter().all(|w| w.confidence > 0.5 && w.confidence <= 1.0));
+
+        let read = ga.vision_windows(&frame, true).expect("windows --ocr");
+        let mut titles: Vec<String> =
+            read.windows.iter().filter_map(|w| w.title_text.clone()).collect();
+        titles.sort();
+        assert_eq!(titles, ["Ledger", "Notes"], "{read:?}");
+        assert!(
+            read.windows
+                .iter()
+                .any(|w| w.text.as_deref().is_some_and(|t| t.contains("Groceries"))),
+            "{read:?}"
+        );
+        ga.shutdown(true).expect("shutdown");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GA4: scroll units (GuiAssert GS8 consumer follow-up)
+// ---------------------------------------------------------------------------
+
+/// On a backend that takes pixel scrolls (the fixture), Agent Harbor's pixel
+/// amount is sent as pixels, unchanged; the binding asked the session's
+/// selected input backend first.
+#[test]
+fn test_ah_scroll_keeps_pixels_where_the_backend_takes_them() {
+    let test = "test_ah_scroll_keeps_pixels_where_the_backend_takes_them";
+    let Some(fixture) = require_fixture(test) else {
+        return;
+    };
+    let mut log = TestLog::new(test);
+    let state = scratch();
+    let shims = scratch();
+    let argv_log = shims.path().join("argv.log");
+    let recorder = shims.path().join("guiassert-argv-recorder");
+    write_script(
+        &recorder,
+        &format!(
+            "printf '%s\\n' \"$*\" >> {log}\nexec {fixture} \"$@\"\n",
+            log = sh_quote(argv_log.to_str().unwrap()),
+            fixture = sh_quote(fixture.to_str().unwrap()),
+        ),
+    );
+    let ga = binding(&recorder, TransportKind::Cli, state.path(), &[]);
+    let request = ScrollRequest {
+        at: [300, 200],
+        dx: 0,
+        dy: 45,
+        unit: ScrollUnit::Pixel,
+    };
+    assert_eq!(ga.scroll_request_for_session(&request), request);
+    let report = ga.scroll(&request).expect("scroll");
+    log.step("scroll", &report);
+    assert_eq!(report.kind, "scroll");
+    ga.scroll(&request).expect("second scroll");
+    let recorded = fs::read_to_string(&argv_log).expect("argv log");
+    log.step("recorded argv", &recorded);
+    let scrolls: Vec<&str> = recorded.lines().filter(|l| l.contains(" scroll ")).collect();
+    assert_eq!(scrolls.len(), 2, "{recorded}");
+    assert!(
+        scrolls.iter().all(|l| l.ends_with("--dx 0 --dy 45 --unit pixel")),
+        "{recorded}"
+    );
+    assert_eq!(
+        recorded.lines().filter(|l| l.contains(" capabilities")).count(),
+        1,
+        "the session's input backend is asked once, then remembered: {recorded}"
+    );
+
+    // A failed scroll forgets the remembered backend (the session may have
+    // been replaced under the same name), so the next scroll asks again.
+    // GuiAssert refuses an amount beyond 100 000 as bad-args.
+    let refused = ga
+        .scroll(&ScrollRequest {
+            dy: 200_000,
+            ..request.clone()
+        })
+        .expect_err("an out-of-range scroll is refused");
+    log.step("refused scroll", &refused);
+    assert!(
+        matches!(refused, GuiAssertError::InvalidRequest { .. }),
+        "bad-args, not {refused:?}"
+    );
+    ga.scroll(&request).expect("scroll after the failure");
+    let recorded = fs::read_to_string(&argv_log).expect("argv log");
+    log.step("recorded argv after the failure", &recorded);
+    assert_eq!(
+        recorded.lines().filter(|l| l.contains(" capabilities")).count(),
+        2,
+        "a failed scroll makes the next one ask again: {recorded}"
+    );
+}
+
+/// Locate the production `guiassert` binary (the dev shell's Nix-pinned one,
+/// or `AH_GUIASSERT_PRODUCTION_BIN`) and `Xvfb`, or record a skip. Under
+/// `AH_REQUIRE_GUIASSERT_FIXTURE=1` their absence fails, like the fixture's.
+#[cfg(target_os = "linux")]
+fn require_x11_tools(test: &str) -> Option<(PathBuf, PathBuf)> {
+    let guiassert = std::env::var_os("AH_GUIASSERT_PRODUCTION_BIN")
+        .map(PathBuf::from)
+        .or_else(|| which::which("guiassert").ok())
+        .and_then(|p| fs::canonicalize(p).ok());
+    let xvfb = which::which("Xvfb").ok();
+    if let (Some(g), Some(x)) = (guiassert, xvfb) {
+        return Some((g, x));
+    }
+    let reason = "`guiassert` or `Xvfb` not found (enter the Nix dev shell)";
+    if std::env::var("AH_REQUIRE_GUIASSERT_FIXTURE").as_deref() == Ok("1") {
+        panic!("AH_REQUIRE_GUIASSERT_FIXTURE=1 but {reason}");
+    }
+    ci_skip_tracker::record_skipped_test(test, reason);
+    eprintln!("SKIP {test}: {reason}");
+    None
+}
+
+/// A private Xvfb server this test started, killed and reaped on drop.
+#[cfg(target_os = "linux")]
+struct PrivateXvfb {
+    child: std::process::Child,
+    display: String,
+}
+
+#[cfg(target_os = "linux")]
+impl PrivateXvfb {
+    /// Start Xvfb on a display number it picks itself (`-displayfd`), so no
+    /// other X server on the host is touched or raced for.
+    fn start(xvfb: &Path) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(xvfb)
+            .args([
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                "800x600x24",
+                "-nolisten",
+                "tcp",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start Xvfb");
+        let mut line = String::new();
+        let read = BufReader::new(child.stdout.take().expect("Xvfb stdout")).read_line(&mut line);
+        let number = line.trim().to_string();
+        if read.is_err() || number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Xvfb reported no display number: {line:?}");
+        }
+        Self {
+            child,
+            display: format!(":{number}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PrivateXvfb {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// On an X11 session (a private Xvfb, the real `guiassert`, its `linux-xtest`
+/// input backend) Agent Harbor's pixel scroll is sent as wheel notches and
+/// succeeds, over both transports. Negative control: the same request sent in
+/// pixels is GuiAssert's genuine exit 4 / `unsupported-option`, which is what
+/// every Agent Harbor scroll on X11 answered before.
+///
+/// Nothing stands in here: the X server, GuiAssert and its X11 backend are
+/// the real programs; only the argv recorder shim sits in front of
+/// `guiassert`, as in the typed-text test.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_ah_scrolls_x11_sessions_in_wheel_notches() {
+    let test = "test_ah_scrolls_x11_sessions_in_wheel_notches";
+    let Some((guiassert, xvfb)) = require_x11_tools(test) else {
+        return;
+    };
+    let mut log = TestLog::new(test);
+    let x = PrivateXvfb::start(&xvfb);
+    let state = scratch();
+    let shims = scratch();
+    let argv_log = shims.path().join("argv.log");
+    let recorder = shims.path().join("guiassert-argv-recorder");
+    write_script(
+        &recorder,
+        &format!(
+            "printf '%s\\n' \"$*\" >> {log}\nexec {binary} \"$@\"\n",
+            log = sh_quote(argv_log.to_str().unwrap()),
+            binary = sh_quote(guiassert.to_str().unwrap()),
+        ),
+    );
+
+    for transport in [TransportKind::Cli, TransportKind::Serve] {
+        let mut config = GuiAssertConfig::new(&recorder, transport);
+        config.state_dir = Some(state.path().to_path_buf());
+        config.timeout_ms = Some(20_000);
+        // The caller's own X session, and nothing that would make GuiAssert
+        // follow a Wayland one instead (it reads only non-empty values).
+        config = config
+            .with_child_env("DISPLAY", x.display.as_str())
+            .with_child_env("WAYLAND_DISPLAY", "")
+            .with_child_env("SWAYSOCK", "")
+            .with_child_env("XDG_CURRENT_DESKTOP", "");
+        let ga = GuiAssert::new(config);
+
+        let caps = ga.capabilities(false).expect("capabilities");
+        log.step(&format!("{transport:?} capabilities"), &caps.selected);
+        assert_eq!(
+            caps.selected.get("input").map(String::as_str),
+            Some("linux-xtest"),
+            "the session is an X11 one: {caps:?}"
+        );
+
+        let request = ScrollRequest {
+            at: [400, 300],
+            dx: 0,
+            dy: 45,
+            unit: ScrollUnit::Pixel,
+        };
+        let sent = ga.scroll_request_for_session(&request);
+        assert_eq!(
+            sent,
+            ScrollRequest {
+                at: [400, 300],
+                dx: 0,
+                dy: 3,
+                unit: ScrollUnit::Line
+            },
+            "45 px is three notches"
+        );
+        let report = ga.scroll(&request).expect("an X11 scroll succeeds");
+        log.step(&format!("{transport:?} scroll"), &report);
+        assert_eq!(report.kind, "scroll");
+        assert_eq!(report.at, Some([400, 300]));
+        let left = ga
+            .scroll(&ScrollRequest {
+                at: [400, 300],
+                dx: -20,
+                dy: 0,
+                unit: ScrollUnit::Pixel,
+            })
+            .expect("a horizontal X11 scroll succeeds");
+        assert_eq!(left.kind, "scroll");
+
+        // Negative control: the unconverted request is refused by GuiAssert.
+        let refused = ga.call(&VerbCall::scroll(&request)).expect_err("pixel scroll on X11");
+        log.step(&format!("{transport:?} pixel refused"), &refused);
+        assert_eq!(refused.code(), "capability-unavailable", "{refused:?}");
+        assert_eq!(refused.feature(), Some("pointer-input"));
+        ga.shutdown(true).expect("shutdown");
+    }
+
+    let recorded = fs::read_to_string(&argv_log).expect("argv log");
+    log.step("recorded argv", &recorded);
+    // The CLI children's argv: both converted scrolls went out in lines.
+    assert!(
+        recorded.contains("scroll --at 400,300 --dx 0 --dy 3 --unit line"),
+        "{recorded}"
+    );
+    assert!(
+        recorded.contains("scroll --at 400,300 --dx -1 --dy 0 --unit line"),
+        "{recorded}"
     );
 }

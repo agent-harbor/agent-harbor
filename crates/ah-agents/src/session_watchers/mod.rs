@@ -1377,6 +1377,10 @@ pub struct IncrementalJsonlParser {
     /// boundary may fall inside a multi-byte UTF-8 code point. Decoding only
     /// after the terminating newline arrives preserves the original text.
     line_buffer: Vec<u8>,
+    /// Bytes the newline search has examined so far, so that a test can bound
+    /// the framing's work by the input's size.
+    #[cfg(test)]
+    newline_scan_bytes: u64,
 }
 
 impl IncrementalJsonlParser {
@@ -1385,7 +1389,15 @@ impl IncrementalJsonlParser {
         Self {
             offset: start_offset,
             line_buffer: Vec::new(),
+            #[cfg(test)]
+            newline_scan_bytes: 0,
         }
+    }
+
+    /// Bytes the newline search has examined since the parser was created.
+    #[cfg(test)]
+    pub(crate) fn newline_scan_bytes(&self) -> u64 {
+        self.newline_scan_bytes
     }
 
     /// Get the current file offset.
@@ -1408,16 +1420,21 @@ impl IncrementalJsonlParser {
     pub fn parse_new_content(&mut self, content: &[u8]) -> Vec<(u64, String)> {
         let mut results = Vec::new();
         let buffered_start = self.offset.saturating_sub(self.line_buffer.len() as u64);
+        // The buffered partial line holds no newline: every call consumes the
+        // buffer up to its last one. So only the new bytes are searched.
+        // Searching the whole partial line again on every read made a record
+        // that arrives over `k` reads cost `k²/2` reads' worth of scanning: a
+        // Codex `item_completed` record of 2.4 MB, read 8 KiB at a time,
+        // scanned 350 MB, and one 467 MB rollout of such records 6.4 GB,
+        // enough to exceed the import audit's per-file limit.
+        let mut search_from = self.line_buffer.len();
         self.line_buffer.extend_from_slice(content);
 
         // A newline terminates the entire JSON record, so decoding here cannot
         // mistake a valid UTF-8 prefix for malformed input merely because a
         // previous file read ended in the middle of a code point.
         let mut consumed = 0;
-        while let Some(relative_newline) =
-            self.line_buffer[consumed..].iter().position(|byte| *byte == b'\n')
-        {
-            let newline = consumed + relative_newline;
+        while let Some(newline) = self.find_newline(search_from) {
             let line_offset = buffered_start + consumed as u64;
             let line = String::from_utf8_lossy(&self.line_buffer[consumed..newline]);
             let trimmed = jsonl_record_text(&line, line_offset);
@@ -1425,6 +1442,7 @@ impl IncrementalJsonlParser {
                 results.push((line_offset, trimmed.to_string()));
             }
             consumed = newline + 1;
+            search_from = consumed;
         }
 
         if consumed > 0 {
@@ -1435,6 +1453,17 @@ impl IncrementalJsonlParser {
         self.offset += content.len() as u64;
 
         results
+    }
+
+    /// The index of the first newline in the buffer at or after `from`.
+    fn find_newline(&mut self, from: usize) -> Option<usize> {
+        let found = self.line_buffer[from..].iter().position(|byte| *byte == b'\n');
+        #[cfg(test)]
+        {
+            self.newline_scan_bytes +=
+                found.map_or(self.line_buffer.len() - from, |position| position + 1) as u64;
+        }
+        found.map(|position| from + position)
     }
 
     /// Clear the parser state and reset to a new offset.
@@ -1954,6 +1983,262 @@ mod tests {
         parser.reset(1000);
         assert!(!parser.has_partial_line());
         assert_eq!(parser.offset(), 1000);
+    }
+
+    /// A log file of its own for one framing test, under the crate's
+    /// `target/test-logs`; the assertions name it, with its size, on failure.
+    fn framing_test_log(name: &str) -> std::path::PathBuf {
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/session-watchers-jsonl-framing");
+        std::fs::create_dir_all(&directory).expect("create the framing test log directory");
+        let path = directory.join(format!(
+            "{name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "JSONL framing test log\n").expect("create the framing test log");
+        path
+    }
+
+    /// `log` and its size, for an assertion message.
+    fn framing_log_hint(log: &std::path::Path) -> String {
+        let size = std::fs::metadata(log).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", log.display())
+    }
+
+    /// Append `line` to `log`.
+    fn framing_log_note(log: &std::path::Path, line: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log)
+            .expect("open the framing test log");
+        writeln!(file, "{line}").expect("write the framing test log");
+    }
+
+    /// Feed `input` to `parser` in reads of `chunk` bytes, as a watcher does.
+    fn parse_in_chunks(
+        parser: &mut IncrementalJsonlParser,
+        input: &[u8],
+        chunk: usize,
+    ) -> Vec<(u64, String)> {
+        let mut results = Vec::new();
+        for piece in input.chunks(chunk) {
+            results.extend(parser.parse_new_content(piece));
+        }
+        results
+    }
+
+    /// A synthetic JSONL stream with every framing edge case at once: a BOM,
+    /// CRLF and bare-CR-LF lines, blank lines, multi-byte characters of two,
+    /// three and four bytes, invalid UTF-8 (a stray continuation byte and a
+    /// truncated two-byte sequence), a run of newline-dense short records, a
+    /// record many reads long, and a final record with no newline.
+    fn framing_edge_case_stream() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice("\u{feff}{\"first\":1}\r\n".as_bytes());
+        bytes.extend_from_slice(b"\r\n\n\n");
+        bytes.extend_from_slice("{\"text\":\"é … 😀\"}\n".as_bytes());
+        bytes.extend_from_slice(b"{\"bad\":\"\x80\xc3\"}\r\n");
+        bytes.extend_from_slice(b"{}\n{}\n{}\n{}\n");
+        let long = "long é…😀 ".repeat(1_000);
+        bytes.extend_from_slice(format!("{{\"long\":\"{long}\"}}\n").as_bytes());
+        bytes.extend_from_slice(b"{\"tail\":true}");
+        bytes
+    }
+
+    /// FSA2m (`codex 0.157.1 kind=timeout` on m1): the framing searched the
+    /// whole buffered partial line for a newline again on every read, so a
+    /// record of `L` bytes read `c` bytes at a time cost `L²/2c` bytes of
+    /// searching. Every read size must now frame the same records as one
+    /// whole-buffer read, leave the parser in the same state, and search each
+    /// byte at most once.
+    #[test]
+    fn jsonl_framing_is_the_same_for_every_read_size_and_scans_each_byte_once() {
+        let log = framing_test_log("every-read-size");
+        let input = framing_edge_case_stream();
+        let mut whole = IncrementalJsonlParser::new(0);
+        let expected = whole.parse_new_content(&input);
+        framing_log_note(
+            &log,
+            &format!("input_bytes={} records={}", input.len(), expected.len()),
+        );
+
+        // The whole-buffer parse itself: CR and BOM gone, blank lines skipped,
+        // invalid UTF-8 replaced, the unterminated record still buffered.
+        let texts: Vec<&str> = expected.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts.len(), 8, "{}", framing_log_hint(&log));
+        assert_eq!(texts[0], "{\"first\":1}", "{}", framing_log_hint(&log));
+        assert_eq!(
+            texts[1],
+            "{\"text\":\"é … 😀\"}",
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(
+            texts[2],
+            "{\"bad\":\"\u{fffd}\u{fffd}\"}",
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert!(
+            texts[7].starts_with("{\"long\":"),
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert!(whole.has_partial_line(), "{}", framing_log_hint(&log));
+
+        let tail_offset = (input.len() - b"{\"tail\":true}".len()) as u64;
+        let read_sizes = (1..=97).chain([4_096, 8_191, 8_192, 8_193, 65_536, input.len()]);
+        for chunk in read_sizes {
+            let mut parser = IncrementalJsonlParser::new(0);
+            let results = parse_in_chunks(&mut parser, &input, chunk);
+            let scanned = parser.newline_scan_bytes();
+            framing_log_note(&log, &format!("chunk={chunk} scanned={scanned}"));
+            assert!(
+                scanned <= input.len() as u64,
+                "read size {chunk}: searched {scanned} bytes for {} bytes of input; {}",
+                input.len(),
+                framing_log_hint(&log)
+            );
+            assert_eq!(
+                results,
+                expected,
+                "read size {chunk}; {}",
+                framing_log_hint(&log)
+            );
+            assert_eq!(
+                (
+                    parser.offset(),
+                    parser.complete_offset(),
+                    parser.has_partial_line()
+                ),
+                (input.len() as u64, tail_offset, true),
+                "read size {chunk}; {}",
+                framing_log_hint(&log)
+            );
+            assert_eq!(
+                parser.take_complete_partial_line(),
+                Some((tail_offset, "{\"tail\":true}".to_string())),
+                "read size {chunk}; {}",
+                framing_log_hint(&log)
+            );
+        }
+    }
+
+    /// Read boundaries right at, just before and just after a newline, and a
+    /// read that consumes the buffer and leaves a remainder for the next one.
+    #[test]
+    fn jsonl_framing_handles_reads_that_end_at_or_around_a_newline() {
+        let log = framing_test_log("newline-boundaries");
+        let mut parser = IncrementalJsonlParser::new(0);
+        // A read that ends exactly on the newline consumes the whole buffer.
+        assert_eq!(
+            parser.parse_new_content(b"{\"a\":1}\n"),
+            vec![(0, "{\"a\":1}".to_string())],
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert!(!parser.has_partial_line(), "{}", framing_log_hint(&log));
+        // A read that ends on the CR of a CRLF, then one that starts with
+        // its LF and goes on into the next record.
+        assert!(
+            parser.parse_new_content(b"{\"b\":2}\r").is_empty(),
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(
+            parser.parse_new_content(b"\n{\"c\":3}\n{\"d\""),
+            vec![(8, "{\"b\":2}".to_string()), (17, "{\"c\":3}".to_string())],
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(parser.complete_offset(), 25, "{}", framing_log_hint(&log));
+        // The remainder the last read left is completed by a read that is
+        // only a newline.
+        assert!(
+            parser.parse_new_content(b":4}").is_empty(),
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(
+            parser.parse_new_content(b"\n"),
+            vec![(25, "{\"d\":4}".to_string())],
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert_eq!(
+            (
+                parser.offset(),
+                parser.complete_offset(),
+                parser.has_partial_line()
+            ),
+            (33, 33, false),
+            "{}",
+            framing_log_hint(&log)
+        );
+        assert!(
+            parser.newline_scan_bytes() <= 33,
+            "{}",
+            framing_log_hint(&log)
+        );
+    }
+
+    /// A watcher resets the parser when it finds its file truncated (to 0)
+    /// or replaced (to the offset it resumes at). A reset drops the buffered
+    /// partial line, so the newline search must start over too: a parser
+    /// reset in the middle of a long record frames what follows exactly as
+    /// a fresh parser at that offset does, and searches it once.
+    #[test]
+    fn jsonl_framing_after_a_reset_matches_a_fresh_parser() {
+        let log = framing_test_log("reset");
+        let input = framing_edge_case_stream();
+        let mut whole = IncrementalJsonlParser::new(0);
+        let expected = whole.parse_new_content(&input);
+        let long_start = expected
+            .iter()
+            .find(|(_, text)| text.starts_with("{\"long\":"))
+            .map(|(offset, _)| *offset as usize)
+            .expect("the stream has a long record");
+
+        for resume_at in [0, long_start] {
+            let mut parser = IncrementalJsonlParser::new(0);
+            // Read into the middle of the long record, then reset.
+            parse_in_chunks(&mut parser, &input[..long_start + 5_000], 64);
+            assert!(parser.has_partial_line(), "{}", framing_log_hint(&log));
+            let scanned_before_reset = parser.newline_scan_bytes();
+            parser.reset(resume_at as u64);
+            assert!(!parser.has_partial_line(), "{}", framing_log_hint(&log));
+
+            let results = parse_in_chunks(&mut parser, &input[resume_at..], 64);
+            let scanned = parser.newline_scan_bytes() - scanned_before_reset;
+            framing_log_note(
+                &log,
+                &format!("resume_at={resume_at} scanned_after_reset={scanned}"),
+            );
+            let wanted: Vec<_> = expected
+                .iter()
+                .filter(|(offset, _)| *offset as usize >= resume_at)
+                .cloned()
+                .collect();
+            assert_eq!(
+                results,
+                wanted,
+                "resume at {resume_at}; {}",
+                framing_log_hint(&log)
+            );
+            assert_eq!(
+                parser.offset(),
+                input.len() as u64,
+                "{}",
+                framing_log_hint(&log)
+            );
+            assert!(
+                scanned <= (input.len() - resume_at) as u64,
+                "resume at {resume_at}: searched {scanned} bytes; {}",
+                framing_log_hint(&log)
+            );
+        }
     }
 
     // ========================================================================
