@@ -724,8 +724,24 @@ DESCRIPTION
   sealing failure. When any profile is skipped, the objects that could be sealed are still
   uploaded, the skipped profiles are listed again on stderr, and the command exits non-zero.
 
+  **Per-credential outcomes.** Every credential a `push`, `pull` or `sync` pass looked at is
+  accounted for with its tier, what happened and why. Text output prints a `per-credential
+  outcomes:` block, one line per credential (`synced`, `unchanged`, `materialized`, `kept-local`,
+  `skipped` with the reason, `REFUSED` followed by its dropped items). With `--json` the same data is
+  `registry.outcomes[]`, each `{label, tier, status, reason?, dropped?[]}` (`label` is `name/agent`,
+  `<profile>/browser-profile`, `<account>/2fa:<label>` or the object id of a service credential;
+  `status` is `synced|unchanged|materialized|kept-local|skipped|refused`; `dropped` items are
+  `{kind, what, reason}` naming a cookie or origin, never a value), and `registry.refused[]` lists the
+  refusals as `label: reason`. A refusal is the policy working, not a failure: it does not make the
+  command exit non-zero (a `skipped` browser profile or an unreadable factor store still does).
   Shareable soft credentials (`LongLivedIssuedToken`, `StaticKey`, `Migratable`
-  `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
+  `SessionBundle`) and enrolled hard factors sync by default. A device-bound
+  (DBSC) browser session -- a managed profile whose cookies are on a Google or Microsoft login host
+  or carry a DBSC marker -- is refused by `push` and `pull` unconditionally, with or without
+  `--include-rotating`. Enrolled hard factors (`ah credentials 2fa`) travel as
+  `acct/<account>/2fa-<label>` objects; they need the passphrase (`--passphrase`,
+  `AH_VAULT_PASSPHRASE`) because the factor store is encrypted under it, and a `local_only` factor is
+  never exported. Rotating OAuth tokens
   (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
   vault, or `--include-rotating`) and emit a concurrent-use warning when sealed by
   `mint`, `add` or `push`. `import` never opts in: an imported login that carries a rotating
@@ -776,6 +792,38 @@ DESCRIPTION
   Enroll and manage per-account unattended-authentication hard factors (TOTP seeds and
   AH-managed login passkeys), sealed under `SecretTier::TwoFactor` and synced across
   authorized executors. Never echoes a TOTP seed, generated code, or private key.
+```
+
+### ah credentials enroll
+
+```text
+ah credentials enroll --request <REQUEST_ID> [--pages <FILE>] [--totp-key-stdin]
+                      [--browser <PATH>] [--headless] [--vault-passphrase <P>]
+                      [--server <NAME|URL>] [--slug <SLUG>] [--json]
+
+DESCRIPTION
+  Establish the hard credentials a completed Add-account login request asked for
+  (Credential-Automation M17; specs/Hard-Credential-Enrollment-and-Transfer.md § 1.5.1).
+  Completing the login on the server keeps the request's enrollment intent and names this
+  command; run it on the host that holds the account's Agent Browser Profile and vault.
+
+  passkey        A visible Chromium over the profile (<profile>/browsers/chromium) opens
+                 the provider's passkey page; a CDP virtual authenticator is installed only
+                 once the page is at the provider origin, the provider's own registration
+                 runs, and the new key is sealed as a SoftTokenCredential.
+  totp           The provider's authenticator-app setup: the seed (otpauth:// URI or setup
+                 key; SHA-1/6/30 only) is sealed first, then confirmed with a code from the
+                 sealed copy. --totp-key-stdin seals a pasted setup key instead (unconfirmed).
+  email_channel  Registers the account's login mailbox on --server, as
+                 `email-forwarding setup --mode manual` does, and prints the address once.
+
+  --pages is a JSON page contract with `passkey` {rp_id, origin, url, start?, success,
+  failure?, label?, timeout_seconds?} and `totp` {origin, url?, otpauth_uri?, setup_key?,
+  code_input, submit, success, failure?, label?, timeout_seconds?} members. --headless is
+  accepted only when every page is on a loopback mock. An intent that also asks for a
+  long-lived token mint is refused until M20. The intent is removed only when every
+  requested credential was established; on failure the command exits non-zero and keeps
+  the factors still missing for a retry. Never prints a seed, key or code.
 ```
 
 ### ah credentials email-forwarding

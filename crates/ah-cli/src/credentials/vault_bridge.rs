@@ -49,6 +49,10 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::credentials::sync_policy::{
+    self, CredentialOutcome, DroppedReason, OutcomeStatus, SESSION_TIER, device_bound_reason,
+    device_bound_refusal, registry_session_refusal,
+};
 use crate::credentials::vault_unlock;
 
 /// What a bridge pass did, per account (`name/agent` labels; no secrets).
@@ -66,6 +70,13 @@ pub struct BridgeReport {
     pub skipped: Vec<String>,
     /// Non-fatal advisories (e.g. a rotating OAuth credential was synced).
     pub warnings: Vec<String>,
+    /// Credentials the sync policy refused outright (a device-bound session),
+    /// as `label: reason`. Unlike `skipped` this is the policy working, not a
+    /// failure, so it never makes a push exit non-zero.
+    pub refused: Vec<String>,
+    /// One entry per credential the pass looked at: its tier, what happened and
+    /// why (see [`CredentialOutcome`]).
+    pub outcomes: Vec<CredentialOutcome>,
 }
 
 impl BridgeReport {
@@ -76,6 +87,8 @@ impl BridgeReport {
         self.kept_local.extend(other.kept_local);
         self.skipped.extend(other.skipped);
         self.warnings.extend(other.warnings);
+        self.refused.extend(other.refused);
+        self.outcomes.extend(other.outcomes);
     }
 }
 
@@ -264,70 +277,110 @@ pub async fn reconcile_registry_into_vault_except(
     let registry = load_registry(config).await.context("load the credential registry")?;
     let this_device = ah_credentials::held::this_host_device_id(config);
     for account in &registry.accounts {
+        // One credential per pass of this block, so its outcome (and tier) is
+        // exact; `break 'item` ends the credential's decision.
+        let mut one = BridgeReport::default();
+        let mut tier = registry_tier(account);
         let label = account_label(&account.name, &account.agent);
-        if let Some(reason) = skip.get(&(account.name.clone(), account.agent.cli_arg().to_string()))
-        {
-            report.skipped.push(format!("{label}: {reason}"));
-            continue;
-        }
-        if account.status == ah_credentials::AccountStatus::Retired {
-            report.skipped.push(format!(
-                "{label}: retired copy of a login another device holds; never synced"
-            ));
-            continue;
-        }
-        if let Some(holder) = &account.holder {
-            if Some(holder.device.as_str()) == this_device.as_deref() {
-                let id = registry_object_id(&account.name, &account.agent);
-                let is_tombstone = open_payload(vault, &id)?.is_some_and(|p| p.tombstone);
-                if !is_tombstone {
-                    let tombstone = RegistryVaultPayload::tombstone(account, holder.clone());
-                    vault
-                        .seal_registry_credential(
-                            &account.name,
-                            account.agent.cli_arg(),
-                            &tombstone.to_bytes()?,
-                        )
-                        .context("seal a holder tombstone")?;
+        'item: {
+            if let Some(reason) =
+                skip.get(&(account.name.clone(), account.agent.cli_arg().to_string()))
+            {
+                one.skipped.push(format!("{label}: {reason}"));
+                break 'item;
+            }
+            if account.status == ah_credentials::AccountStatus::Retired {
+                one.skipped.push(format!(
+                    "{label}: retired copy of a login another device holds; never synced"
+                ));
+                break 'item;
+            }
+            if let Some(holder) = &account.holder {
+                if Some(holder.device.as_str()) == this_device.as_deref() {
+                    let id = registry_object_id(&account.name, &account.agent);
+                    let is_tombstone = open_payload(vault, &id)?.is_some_and(|p| p.tombstone);
+                    if !is_tombstone {
+                        let tombstone = RegistryVaultPayload::tombstone(account, holder.clone());
+                        vault
+                            .seal_registry_credential(
+                                &account.name,
+                                account.agent.cli_arg(),
+                                &tombstone.to_bytes()?,
+                            )
+                            .context("seal a holder tombstone")?;
+                    }
+                }
+                one.skipped.push(format!("{label}: held by the LLM proxy; never synced"));
+                break 'item;
+            }
+            let path =
+                credential_file_path(config, &account.name, &account.agent, account.encrypted);
+            match path {
+                Ok(path) if path.is_file() => {}
+                _ => {
+                    one.skipped.push(format!("{label}: no credential file"));
+                    break 'item;
                 }
             }
-            report.skipped.push(format!("{label}: held by the LLM proxy; never synced"));
-            continue;
-        }
-        let path = credential_file_path(config, &account.name, &account.agent, account.encrypted);
-        match path {
-            Ok(path) if path.is_file() => {}
-            _ => {
-                report.skipped.push(format!("{label}: no credential file"));
-                continue;
+            let payload = match registry_payload(config, account, passphrase).await {
+                Ok(payload) => payload,
+                Err(reason) => {
+                    one.skipped.push(format!("{label}: {reason}"));
+                    break 'item;
+                }
+            };
+            if payload.is_rotating() && account.credential_kind.is_none() {
+                tier = "rotating-token".to_string();
             }
-        }
-        let payload = match registry_payload(config, account, passphrase).await {
-            Ok(payload) => payload,
-            Err(reason) => {
-                report.skipped.push(format!("{label}: {reason}"));
-                continue;
+            // A device-bound (DBSC) session is refused unconditionally: no opt-in
+            // flag and no earlier seal changes that.
+            let refusal = registry_session_refusal(&payload.credential);
+            if !refusal.is_empty() {
+                one.refuse(
+                    label.clone(),
+                    tier.clone(),
+                    device_bound_reason(&refusal),
+                    refusal,
+                );
+                break 'item;
             }
-        };
-        let id = registry_object_id(&account.name, &account.agent);
-        if payload.is_rotating() && !include_rotating && vault.read_object(&id)?.is_none() {
-            report.skipped.push(format!(
-                "{label}: rotating OAuth credential not yet opted into sync \
+            let id = registry_object_id(&account.name, &account.agent);
+            if payload.is_rotating() && !include_rotating && vault.read_object(&id)?.is_none() {
+                one.skipped.push(format!(
+                    "{label}: rotating OAuth credential not yet opted into sync \
                  (pass --include-rotating to seal it)"
-            ));
-            continue;
-        }
-        match seal_payload(vault, &payload)? {
-            SealOutcome::Sealed(_) => {
-                if payload.is_rotating() {
-                    report.warnings.push(rotating_credential_warning(&label));
-                }
-                report.sealed.push(label);
+                ));
+                break 'item;
             }
-            SealOutcome::Unchanged(_) => report.unchanged.push(label),
+            match seal_payload(vault, &payload)? {
+                SealOutcome::Sealed(_) => {
+                    if payload.is_rotating() {
+                        one.warnings.push(rotating_credential_warning(&label));
+                    }
+                    one.sealed.push(label);
+                }
+                // Already sealed at mint/add (which printed the warning) or by an
+                // earlier push: no second warning
+                // (specs/Credential-Minting-and-Sync.md "Minting or adding a rotating
+                // login").
+                SealOutcome::Unchanged(_) => one.unchanged.push(label),
+            }
         }
+        one.derive_outcomes(&tier);
+        report.merge(one);
     }
     Ok(report)
+}
+
+/// The tier a registry account is reported under: its recorded
+/// `credential_kind` (`long-lived-issued-token`, `rotating-token`, ...), or
+/// `unclassified` when it has none.
+fn registry_tier(account: &Account) -> String {
+    account
+        .credential_kind
+        .and_then(|kind| serde_json::to_value(kind).ok())
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unclassified".to_string())
 }
 
 /// Snapshot the decrypted envelopes of every personal agent-login object, taken
@@ -407,10 +460,33 @@ pub async fn materialize_into_registry(
 ) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
     for id in ids.iter().filter(|id| id.starts_with("acct_")) {
-        let one = materialize_one(vault, config, id, previous.get(id), passphrase).await?;
+        let mut one = materialize_one(vault, config, id, previous.get(id), passphrase).await?;
+        let tier = pulled_tier(vault, id);
+        one.derive_outcomes(&tier);
         report.merge(one);
     }
     Ok(report)
+}
+
+/// The tier a pulled object is reported under, read from its (already sealed
+/// and verified) envelope: the profile session tier, the registry
+/// `credential_kind`, or `unclassified` when the object is not an envelope.
+fn pulled_tier(vault: &mut Vault, id: &str) -> String {
+    if let Ok(Some(payload)) = open_payload(vault, id) {
+        if payload.account.credential_kind.is_none() && payload.is_rotating() {
+            return "rotating-token".to_string();
+        }
+        return payload
+            .account
+            .credential_kind
+            .and_then(|kind| serde_json::to_value(kind).ok())
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unclassified".to_string());
+    }
+    if matches!(open_browser_profile_payload(vault, id), Ok(Some(_))) {
+        return SESSION_TIER.to_string();
+    }
+    "unclassified".to_string()
 }
 
 async fn materialize_one(
@@ -424,6 +500,10 @@ async fn materialize_one(
     let remote = match open_payload(vault, id) {
         Ok(Some(payload)) => payload,
         Ok(None) => {
+            // An enrolled hard factor (TOTP seed, soft passkey).
+            if let Ok(Some(factor)) = sync_policy::open_factor_payload(vault, id) {
+                return sync_policy::materialize_factor(config, id, &factor, passphrase).await;
+            }
             if let Ok(Some(bp_payload)) = open_browser_profile_payload(vault, id) {
                 match agent_browser_profiles::resolve_base_dir() {
                     Ok(base_dir) => {
@@ -912,12 +992,30 @@ pub fn reconcile_browser_profiles_into_vault(
             .unwrap_or_default();
         let label = browser_profile_label(&dir_name);
         match reconcile_one_browser_profile(vault, &profile_dir, &dir_name, &mut claimed) {
-            ProfileReconcile::Sealed => report.sealed.push(label),
-            ProfileReconcile::Unchanged => report.unchanged.push(label),
+            ProfileReconcile::Sealed => {
+                report.sealed.push(label.clone());
+                report.note(label, SESSION_TIER, OutcomeStatus::Synced, None);
+            }
+            ProfileReconcile::Unchanged => {
+                report.unchanged.push(label.clone());
+                report.note(label, SESSION_TIER, OutcomeStatus::Unchanged, None);
+            }
             ProfileReconcile::NothingToPush(reason) => {
                 report.warnings.push(format!("{label}: nothing to push ({reason})"));
+                report.note(
+                    label,
+                    SESSION_TIER,
+                    OutcomeStatus::Skipped,
+                    Some(format!("nothing to push ({reason})")),
+                );
             }
-            ProfileReconcile::Skipped(reason) => report.skipped.push(format!("{label}: {reason}")),
+            ProfileReconcile::Refused(dropped) => {
+                report.refuse(label, SESSION_TIER, device_bound_reason(&dropped), dropped);
+            }
+            ProfileReconcile::Skipped(reason) => {
+                report.skipped.push(format!("{label}: {reason}"));
+                report.note(label, SESSION_TIER, OutcomeStatus::Skipped, Some(reason));
+            }
         }
     }
     Ok(report)
@@ -928,6 +1026,8 @@ enum ProfileReconcile {
     Sealed,
     Unchanged,
     NothingToPush(String),
+    /// A device-bound (DBSC) session: refused by policy, with the dropped items.
+    Refused(Vec<DroppedReason>),
     Skipped(String),
 }
 
@@ -939,7 +1039,7 @@ fn reconcile_one_browser_profile(
     dir_name: &str,
     claimed: &mut BTreeMap<String, String>,
 ) -> ProfileReconcile {
-    use ProfileReconcile::{NothingToPush, Sealed, Skipped, Unchanged};
+    use ProfileReconcile::{NothingToPush, Refused, Sealed, Skipped, Unchanged};
 
     let payload = match BrowserProfileVaultPayload::from_profile_dir(profile_dir) {
         Ok(payload) => payload,
@@ -953,6 +1053,12 @@ fn reconcile_one_browser_profile(
             "metadata.json names profile '{}', but its directory is '{dir_name}'",
             payload.profile_name
         ));
+    }
+    // Structural policy: a device-bound session never leaves the device, however
+    // it got into the profile (a hand-made profile, an old import).
+    let dropped = profile_device_bound_refusal(&payload);
+    if !dropped.is_empty() {
+        return Refused(dropped);
     }
     let id = browser_profile_object_id(&payload.profile_name);
     if let Some(other) = claimed.get(&id) {
@@ -983,6 +1089,12 @@ fn reconcile_one_browser_profile(
         Ok(_) => Sealed,
         Err(e) => Skipped(format!("cannot seal it into the vault: {e:#}")),
     }
+}
+
+/// The dropped items that make `payload`'s cookie jar device-bound (empty when
+/// the session may be synced). See [`device_bound_refusal`].
+fn profile_device_bound_refusal(payload: &BrowserProfileVaultPayload) -> Vec<DroppedReason> {
+    device_bound_refusal(payload.cookies.iter().map(|c| (c.domain.clone(), c.name.clone())))
 }
 
 /// Whether vault object `id` holds a managed browser profile that has no
@@ -1023,6 +1135,14 @@ pub fn materialize_browser_profile_in_dir(
     }
     if let Err(e) = agent_browser_profiles::validate_profile_name(&remote.profile_name) {
         report.skipped.push(format!("{label}: invalid profile name ({e})"));
+        return Ok(report);
+    }
+
+    // The pull side of the structural rule: a relay or an older device may deliver
+    // a device-bound session; it is never written into a profile.
+    let dropped = profile_device_bound_refusal(remote);
+    if !dropped.is_empty() {
+        report.refuse(label, SESSION_TIER, device_bound_reason(&dropped), dropped);
         return Ok(report);
     }
 

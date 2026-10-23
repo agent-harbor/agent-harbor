@@ -40,14 +40,14 @@ This specification defines how Agent Harbor:
 
 ## Implementation Status
 
-| Component                                                                         | Status | Notes                                                                                                                                                            |
-| --------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SessionBundle` schema, AES-256-GCM sealing, and `DeviceBoundPolicy` (DBSC gate)  | ✓      | [`crates/browser-credentials-migration/src/session.rs`](../crates/browser-credentials-migration/src/session.rs)                                                  |
-| Cross-browser SQLite cookie reader/writer (`Chromium`, `Firefox`)                 | ✓      | [`crates/browser-credentials-migration/src/lib.rs`](../crates/browser-credentials-migration/src/lib.rs)                                                          |
-| Linux & macOS browser installation and OSCrypt survey (`ah-browser-detect`)       | ✓      | [`crates/ah-browser-detect/src/lib.rs`](../crates/ah-browser-detect/src/lib.rs), [`import.rs`](../crates/ah-cli/src/login_acquisition/import.rs)                 |
-| Collector A: Playwright `storageState` → `SessionBundle` and target injection     | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); verify-failure discard e2e pending                                                       |
-| Rich Chromium `Local State` / `Preferences` profile-identity & web-mail discovery | ☐      | Planned (M20): resolve human profile names, emails, and co-located web-mail sessions alongside `Default` / `Profile N` paths                                     |
-| Collector B → Vault `SessionBundle` pipeline with 1:1 account/profile mapping     | ☐      | Planned (M20 / M21): batch decrypt personal profiles into distinct AH accounts + vault-sealed `SessionBundle`s instead of overwriting a single `default` profile |
+| Component                                                                         | Status | Notes                                                                                                                                                                                           |
+| --------------------------------------------------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SessionBundle` schema, AES-256-GCM sealing, and `DeviceBoundPolicy` (DBSC gate)  | ✓      | [`crates/browser-credentials-migration/src/session.rs`](../crates/browser-credentials-migration/src/session.rs)                                                                                 |
+| Cross-browser SQLite cookie reader/writer (`Chromium`, `Firefox`)                 | ✓      | [`crates/browser-credentials-migration/src/lib.rs`](../crates/browser-credentials-migration/src/lib.rs)                                                                                         |
+| Linux & macOS browser installation and OSCrypt survey (`ah-browser-detect`)       | ✓      | [`crates/ah-browser-detect/src/lib.rs`](../crates/ah-browser-detect/src/lib.rs), [`import.rs`](../crates/ah-cli/src/login_acquisition/import.rs)                                                |
+| Collector A: Playwright `storageState` → `SessionBundle` and target injection     | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); verify-failure discard e2e pending                                                                                      |
+| Rich Chromium `Local State` / `Preferences` profile-identity & web-mail discovery | ☐      | Planned (M20): resolve human profile names, emails, and co-located web-mail sessions alongside `Default` / `Profile N` paths                                                                    |
+| Collector B → Vault session pipeline with 1:1 account/profile mapping             | ✓      | M20 / M21: batch decrypt personal profiles into distinct AH accounts + vault-sealed managed-profile session objects (synced by `push`/`pull`) instead of overwriting a single `default` profile |
 
 ## Decryption at the Source Boundary
 
@@ -114,10 +114,16 @@ SessionBundle {
 }
 ```
 
-When sealed into the vault, `SessionBundle` is encrypted under the account's per-object DEK as a
-`browser-session` vault object (`acct/<account>/<provider>:browser-session`), synced by
-`ah-vault-sync-client`, and — when shared with a team — signed by the designated authorized
-refresher.
+When sealed into the vault, the session travels inside the managed Agent Browser Profile's
+`acct/<account>/browser-profile` object (`ah-browser-profile-session/v1`: the profile metadata plus
+the decrypted session cookies), encrypted under the object's per-secret DEK and synced by
+`ah-vault-sync-client`. M21 settled that there is **no** second `acct/<account>/<provider>:browser-session`
+object per pair: one object per pair already round-trips through `push` and `pull` into a launchable
+profile, and any future `localStorage` / fingerprint capture extends that envelope. Before the
+object is sealed on `push` and before it is materialized on `pull`, the cookie jar is classified with
+`detect_migratability`; a `DeviceBound` jar is refused with its `DroppedItem`s recorded and never
+synced (see [Credential-Minting-and-Sync.md § Sync Policy by Credential Tier](Credential-Minting-and-Sync.md#sync-policy-by-credential-tier)).
+When shared with a team, the session is signed by the designated authorized refresher.
 
 ## Multi-Profile Personal Browser Discovery
 
@@ -182,7 +188,7 @@ Collector B imports sessions from one or many personal browser profiles into Age
      `fingerprint`, and a `sourceBrowserProfile` provenance block (`browserId`, `profileDir`,
      `displayName`). Recording `sourceBrowserProfile` allows subsequent `ah credentials import
 --from-browser --refresh` runs to re-sync updated soft credentials from the user's personal
-     browser profiles without re-prompting for profile mappings. - A **vault-sealed session**: today the managed profile's `acct/<account-slug>/browser-profile` object carrying the decrypted session cookies; the spec-named `SessionBundle` object `acct/<account-slug>/<provider>:browser-session` is M21 (see Path B1 below).
+     browser profiles without re-prompting for profile mappings. - A **vault-sealed session**: the managed profile's `acct/<account-slug>/browser-profile` object carrying the decrypted session cookies, which is the only sealed form (M21 settled that no separate `<provider>:browser-session` object is produced; see Path B1 below).
 2. **Extraction Techniques:**
    - **Path B1 — Batch OS-Keystore Decrypt + LevelDB Read (Default Fast Path):**
      - Resolves the browser installation's OS encryption key once (e.g., one Keychain lookup for
@@ -190,8 +196,8 @@ Collector B imports sessions from one or many personal browser profiles into Age
        _As implemented (M20):_ the key is cached for the process, so a run resolves it at most
        once (reported as `keystoreUnlocks`; tested for two profiles of one installation); `AH_CHROME_SAFE_STORAGE_PASSWORD`, when set, is the only key
        source and the OS keychain is not consulted. The sealed object is the managed profile's
-       `acct/<account>/browser-profile` (decrypted cookies; no `localStorage`), not yet a
-       `<provider>:browser-session` `SessionBundle` object (M21).
+       `acct/<account>/browser-profile` (decrypted cookies; no `localStorage`), not a
+       separate `<provider>:browser-session` `SessionBundle` object (M21 settled on the profile object).
      - Reads SQLite `Cookies` (`Network/Cookies` or `Cookies`) from a read-only snapshot so import
        succeeds even while the user's personal browser is open and holding a WAL lock.
      - Decrypts matching provider cookies to cleartext, reads matching origin `localStorage` entries
@@ -255,14 +261,15 @@ Tracked in
 
 - ◐ **M20**: 1:1 account + AH browser profile creation and single-prompt batch OS-keystore
   decryption are implemented; the session cookies are sealed as the managed profile's
-  `browser-profile` vault object (not a `<provider>:browser-session` `SessionBundle` object, M21).
+  `browser-profile` vault object (not a separate `<provider>:browser-session` `SessionBundle` object; M21 settled on the profile object).
   Profile-driven batch token minting is implemented for `claude` through the CDP consent driver on
   the managed profile (not `claude setup-token` in a PTY via `ah browser`); `codex login` is
   planned.
-- ☐ **M21**: Wire `SessionBundle` vault objects (`acct/<account>/<provider>:browser-session`) into
-  `vault_bridge` push/pull reconciliation so `ah credentials push` and `pull` sync portable browser
-  sessions alongside CLI tokens, verified end-to-end with `ah ask` locally and on a self-hosted OSS
-  server.
+- ◐ **M21**: `ah credentials push` and `pull` sync the managed-profile session object alongside CLI tokens
+  (hermetic round trip incl. an `import --from-browser` session into the target registry and Agent
+  Browser Profile, and structural refusal of `DeviceBound` jars on both push and pull, are tested);
+  still open: verification end-to-end with `ah ask` locally and on a self-hosted OSS server
+  (operator step).
 
 ---
 

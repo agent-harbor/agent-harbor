@@ -16,6 +16,7 @@
 //! of §3, sessions Agent Harbor itself recorded, needs the recorder's
 //! ledger and is built with the upload (FSA6).
 
+mod crash_dumps;
 mod discovery;
 mod phases;
 mod report;

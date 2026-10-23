@@ -606,6 +606,16 @@ impl AgentLaunchConfig {
                         // session writer/fork registration exists yet. Do not
                         // invent a file-path resume spelling here.
                     }
+                    AgentType::Cursor => {
+                        // Cursor sessions are read (`cursor_session`), but
+                        // there is no Cursor session writer to resume from.
+                    }
+                    AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
+                        // IDE chat stores Agent Harbor reads
+                        // (`copilot_chat_session`, the Windsurf Cascade
+                        // trajectories, `zed_session`) but has no writer
+                        // for: there is no CLI to resume them with.
+                    }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
                             args.push("--resume".to_string());
@@ -1033,6 +1043,28 @@ pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
         AgentType::Copilot => AgentRestoreSupport::Stateless {
             reason: "Agent Harbor has no Copilot session writer to produce a session for \
                      copilot --resume",
+        },
+        // `cursor-agent --resume <id>` reads its own `chats/<md5>/<id>/store.db`,
+        // which Agent Harbor reads but does not write.
+        AgentType::Cursor => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Cursor session writer to produce a store for \
+                     cursor-agent --resume",
+        },
+        // VS Code reopens a Copilot Chat session from its own
+        // `chatSessions/<id>.json[l]`, and Windsurf a Cascade from its sealed
+        // `cascade/<id>.pb`; Agent Harbor reads both and writes neither.
+        AgentType::CopilotChat => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no VS Code Copilot Chat session writer; chat sessions \
+                     are reopened in VS Code",
+        },
+        AgentType::Windsurf => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Windsurf Cascade writer; Cascade conversations are \
+                     reopened in Windsurf",
+        },
+        // Zed reopens a thread from its own `threads.db`; Agent Harbor reads
+        // it and writes none.
+        AgentType::Zed => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Zed thread writer; agent threads are reopened in Zed",
         },
     }
 }
@@ -1824,6 +1856,12 @@ impl SessionForker {
             }
             AgentType::Copilot => {
                 return Err(ForkError::UnsupportedAgent(AgentType::Copilot));
+            }
+            AgentType::Cursor => {
+                return Err(ForkError::UnsupportedAgent(AgentType::Cursor));
+            }
+            AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
+                return Err(ForkError::UnsupportedAgent(agent_type.clone()));
             }
             AgentType::AntiGravity => {
                 // A fork materializes in agy's transcript layout,

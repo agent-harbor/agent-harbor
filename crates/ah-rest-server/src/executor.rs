@@ -1277,6 +1277,18 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
         AgentType::Copilot => {
             anyhow::bail!("Copilot session writing/resume is not supported")
         }
+        AgentType::Cursor => {
+            anyhow::bail!("Cursor session writing/resume is not supported")
+        }
+        AgentType::CopilotChat => {
+            anyhow::bail!("VS Code Copilot Chat session writing/resume is not supported")
+        }
+        AgentType::Windsurf => {
+            anyhow::bail!("Windsurf Cascade session writing/resume is not supported")
+        }
+        AgentType::Zed => {
+            anyhow::bail!("Zed agent thread writing/resume is not supported")
+        }
         AgentType::AntiGravity => Ok("agy"),
         AgentType::MockAgent => anyhow::bail!("mock agent has no production resume executable"),
         AgentType::Unknown(name) => {

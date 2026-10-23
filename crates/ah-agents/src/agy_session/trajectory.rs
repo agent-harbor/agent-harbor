@@ -1006,22 +1006,19 @@ pub fn recorded_tool_call(
         .map(|call| tool_call_record(&call)))
 }
 
-/// Open `database` read-only with the untrusted-database hardening, falling
-/// back to an immutable snapshot when the WAL shared memory cannot be used
-/// (as [`super::metadata`] does).
+/// Open `database` read-only with the untrusted-database hardening, creating
+/// and writing no file beside it, as [`super::metadata`] does: the WAL is
+/// honoured through an existing `-shm`, and a store without a usable one is
+/// read as an immutable snapshot
+/// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
 pub fn open_database(database: &Path) -> Result<rusqlite::Connection, AgyStoreError> {
     use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
-    match open_foreign_sqlite(database, ForeignOpenOptions::new()) {
-        Ok(conn) => Ok(conn),
-        Err(first) => {
-            open_foreign_sqlite(database, ForeignOpenOptions::new().immutable()).map_err(|_| {
-                AgyStoreError::Open {
-                    path: database.to_path_buf(),
-                    source: Box::new(first),
-                }
-            })
-        }
-    }
+    open_foreign_sqlite(database, ForeignOpenOptions::new().without_side_files()).map_err(
+        |source| AgyStoreError::Open {
+            path: database.to_path_buf(),
+            source: Box::new(source),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1701,6 +1698,24 @@ mod tests {
         assert_eq!(records[4]["tool_call"]["name"], "run_command");
         assert_eq!(records[4]["content"], "ls\na.txt\nExit code: 0");
         assert!(records.iter().all(|r| r["record_origin"] == "conversation-database"));
+    }
+
+    /// agy's conversation database belongs to agy: reading its steps and its
+    /// metadata leaves its directory as it was, creating no `-wal` or `-shm`
+    /// and writing none (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`,
+    /// FSA2m class M6).
+    #[test]
+    fn reading_a_database_creates_and_writes_no_file_beside_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = "11111111-2222-4333-8444-555555555555";
+        let db = dir.path().join("conversations").join(format!("{id}.db"));
+        fixture::write_database(&db, id, &conversation());
+        crate::test_support::assert_reads_leave_store_untouched("agy_conversation_db", &db, |db| {
+            assert_eq!(records(&read_store(db).expect("read store")).len(), 5);
+            let metadata = crate::agy_session::metadata::read_conversation_metadata(db)
+                .expect("read the metadata");
+            assert_eq!(metadata.conversation_id.as_deref(), Some(id));
+        });
     }
 
     /// M4: an IDE `.pb` trajectory decrypts with the language server's key

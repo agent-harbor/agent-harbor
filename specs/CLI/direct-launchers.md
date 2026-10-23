@@ -104,7 +104,14 @@ COMMON OPTIONS
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
                            Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
-  --account <NAME>        Credential account for authentication
+  --account <NAME>        Credential account for authentication. With
+                           `--home-isolation host` it is projected without
+                           writing the caller's HOME. Without it, a host-home
+                           launch picks an active stored account by the
+                           selection policy, never by prompting, and keeps
+                           the agent's own login when there is none
+                           ([Credentials-Management.md](../Credentials-Management.md)
+                           §"Stored accounts with the host HOME").
   --llm-api <ALIAS|URL>   LLM API endpoint: URL, [[llm-provider]] name, or built-in alias
   --llm-api-key <KEY>     API key for custom LLM API
   --non-interactive       Single-turn execution mode

@@ -969,22 +969,43 @@ async fn test_credentials_browser_session_reset_and_delete_are_metadata_only() {
     mock_handle.abort();
 }
 
+/// Credential-Automation M17: completing a login request that recorded a
+/// hard-credential enrollment intent does NOT fabricate a credential on the
+/// server. The intent stays recorded for the enrollment drivers
+/// (`ah credentials enroll --request <id>`, which run where the account's
+/// browser profile and vault live; `crates/ah-cli/tests/
+/// credential_enrollment_m17.rs` drives them end to end), and the response
+/// names that command without carrying any credential.
 #[tokio::test]
-async fn e2e_login_request_completion_enrolls_hard_credential_and_mints_soft_credential() {
+async fn e2e_login_request_completion_keeps_the_enrollment_intent_for_the_drivers() {
     let provider = Arc::new(InMemoryCredentialsProvider::new());
     let harness =
         RestHarness::start_with_credentials(Arc::new(TestTaskController::new()), provider).await;
     let http = signed_in_client(&harness);
+    let listed = |http: reqwest::Client| {
+        let url = format!("{}/api/v1/credentials", harness.rest_url);
+        async move {
+            http.get(url)
+                .header("X-User-Id", "local-operator")
+                .send()
+                .await
+                .expect("list credentials")
+                .json::<serde_json::Value>()
+                .await
+                .expect("list json")
+        }
+    };
+    let before = listed(http.clone()).await;
 
-    // 1. Raise a login request with hard-credential enrollment intent (matching
-    //    the WebUI Add-account consent step).
+    // 1. Raise a login request with a hard-credential enrollment intent (the
+    //    WebUI Add-account consent step).
     let create_resp = http
         .post(format!("{}/api/v1/login-requests", harness.rest_url))
         .header("X-User-Id", "local-operator")
         .json(&serde_json::json!({
             "provider": "claude",
             "profilePath": "~/.local/share/agent-browser-profiles/claude",
-            "purpose": "mint_issued_token",
+            "purpose": "persistent_account",
             "autonomy": "plus_email",
             "enroll": ["email_channel"]
         }))
@@ -993,11 +1014,15 @@ async fn e2e_login_request_completion_enrolls_hard_credential_and_mints_soft_cre
         .expect("create login request");
     assert_eq!(create_resp.status(), StatusCode::OK);
     let created: serde_json::Value = create_resp.json().await.expect("create json");
-    let login_id = created["id"].as_str().expect("login id");
+    let login_id = created["id"].as_str().expect("login id").to_string();
+    let recorded = ah_rest_server::handlers::login::load_enrollment_intent(&login_id)
+        .expect("the server recorded the enrollment intent");
+    assert_eq!(
+        recorded.enroll,
+        vec![ah_credentials::enrollment::EnrollFactor::EmailChannel]
+    );
 
-    // 2. Transition the login request to `completed` — this consumes the
-    //    enrollment intent sidecar and registers the account + hard factor in
-    //    the credentials provider.
+    // 2. Complete it.
     let trans_resp = http
         .post(format!(
             "{}/api/v1/login-requests/{login_id}/transition",
@@ -1009,66 +1034,26 @@ async fn e2e_login_request_completion_enrolls_hard_credential_and_mints_soft_cre
         .await
         .expect("transition login request");
     assert_eq!(trans_resp.status(), StatusCode::OK);
-
-    // 3. Verify GET /api/v1/credentials now lists `cred-claude-enrolled` and
-    //    GET /api/v1/credentials/cred-claude-enrolled/2fa lists `email_channel`.
-    let creds: serde_json::Value = http
-        .get(format!("{}/api/v1/credentials", harness.rest_url))
-        .header("X-User-Id", "local-operator")
-        .send()
-        .await
-        .expect("list credentials")
-        .json()
-        .await
-        .expect("list json");
-    let enrolled = creds
-        .as_array()
-        .expect("array")
-        .iter()
-        .find(|c| c["id"] == serde_json::json!("cred-claude-enrolled"))
-        .expect("cred-claude-enrolled present");
-    assert_eq!(
-        enrolled["executors"][0]["urgency"],
-        serde_json::json!("reactive-invalidation")
+    let transitioned: serde_json::Value = trans_resp.json().await.expect("transition json");
+    assert_eq!(transitioned["status"], serde_json::json!("completed"));
+    let message = transitioned["message"].as_str().expect("message");
+    assert!(
+        message.contains(&format!("ah credentials enroll --request {login_id}")),
+        "the response names the enrollment command: {message}"
     );
 
-    let factors: serde_json::Value = http
-        .get(format!(
-            "{}/api/v1/credentials/cred-claude-enrolled/2fa",
-            harness.rest_url
-        ))
-        .header("X-User-Id", "local-operator")
-        .send()
-        .await
-        .expect("list factors")
-        .json()
-        .await
-        .expect("factors json");
-    let factor_arr = factors.as_array().expect("factors array");
-    assert_eq!(factor_arr.len(), 1);
-    assert_eq!(factor_arr[0]["kind"], serde_json::json!("email_channel"));
-    assert_eq!(factor_arr[0]["autonomy"], serde_json::json!("plus-email"));
-
-    // 4. Trigger POST /api/v1/credentials/cred-claude-enrolled/refresh to mint
-    //    the soft credential from the enrolled hard credential.
-    let refresh_resp = http
-        .post(format!(
-            "{}/api/v1/credentials/cred-claude-enrolled/refresh",
-            harness.rest_url
-        ))
-        .header("X-User-Id", "local-operator")
-        .send()
-        .await
-        .expect("refresh enrolled credential");
-    assert_eq!(refresh_resp.status(), StatusCode::OK);
-    let outcome: serde_json::Value = refresh_resp.json().await.expect("refresh outcome");
+    // 3. The intent is still recorded (nothing consumed it), and no
+    //    credential or factor appeared on the server.
     assert_eq!(
-        outcome["urgency_before"],
-        serde_json::json!("reactive-invalidation")
+        ah_rest_server::handlers::login::load_enrollment_intent(&login_id),
+        Some(recorded),
+        "the intent stays for the enrollment drivers"
     );
-    assert_eq!(outcome["urgency_after"], serde_json::json!("none"));
-    assert_eq!(outcome["mint_count"], serde_json::json!(1));
-    assert_eq!(outcome["state"], serde_json::json!("healthy"));
+    assert_eq!(
+        listed(http.clone()).await,
+        before,
+        "completion fabricates no credential"
+    );
 
     harness.shutdown();
 }

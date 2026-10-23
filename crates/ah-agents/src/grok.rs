@@ -114,8 +114,15 @@ impl GrokAgent {
         std::env::var(key).ok().filter(|value| !value.trim().is_empty())
     }
 
+    /// `key` from this launch's own environment, else the process's. A key
+    /// the launch environment sets blank is unset for the launch (that is how
+    /// `ah agent start` keeps an ambient key from displacing a selected
+    /// account), so the process value is not consulted for it.
     fn config_or_process_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
-        Self::config_env(config, key).or_else(|| Self::process_env(key))
+        if config.env_vars.iter().any(|(candidate, _)| candidate == key) {
+            return Self::config_env(config, key);
+        }
+        Self::process_env(key)
     }
 
     /// Resolve the Grok state directory used for credential discovery.
@@ -465,8 +472,32 @@ impl GrokAgent {
     pub async fn prepare_session_grok_home_for_launch(
         config: &AgentLaunchConfig,
     ) -> AgentResult<PathBuf> {
-        let grok_home =
-            Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?;
+        // In a host-home launch, a `GROK_HOME` named in this launch's own
+        // environment is where Grok runs (it is applied to the command after
+        // `apply_common_env`'s), so it is the one prepared: `ah agent start`
+        // names the AH-owned projection home of a stored account there, which
+        // keeps the launch configuration out of the caller's `~/.grok`. An
+        // isolated launch always prepares its session home, which replaces
+        // any stale `GROK_HOME` (the ACP path relies on that).
+        let launch_grok_home = (!config.uses_isolated_home())
+            .then(|| Self::config_env(config, "GROK_HOME"))
+            .flatten();
+        let grok_home = match launch_grok_home {
+            Some(grok_home) => {
+                let grok_home = PathBuf::from(grok_home);
+                tokio::fs::create_dir_all(&grok_home).await.map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to create Grok home {:?}: {e}",
+                        grok_home
+                    ))
+                })?;
+                Self::write_minimal_config(&grok_home).await?;
+                grok_home
+            }
+            None => {
+                Self::prepare_session_grok_home(&config.home_dir, config.copy_credentials).await?
+            }
+        };
         Self::write_proxy_model_config(&grok_home, config).await?;
         Ok(grok_home)
     }
