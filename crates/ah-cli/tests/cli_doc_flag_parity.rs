@@ -497,6 +497,10 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // specs/CLI/chat-history.md and Chat-History-Sync-State.md §6.5 as
     // Planned (milestone HBR7, f1df01b517) and not implemented yet.
     "ah chat-history reattribute",
+    // The privileged proxy-CA repair command, specified in specs/CLI/repo.md
+    // as Planned (RLP-AREQ4 of specs/Remote-LLM-Proxy.md, 6f06c05e32) and
+    // not implemented yet.
+    "ah health fix-proxy-trust",
 ];
 
 /// Every command the CLI specs give a heading to must exist.
