@@ -145,6 +145,7 @@ ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
                                [--split <none|horizontal|vertical|auto>]
                                [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+                               [--connect-timeout <DURATION>]
 ah session attach --running [--executor <ID>] [--server <NAME|URL>]
                             [--split <MODE>] [--multiplexer <MULTIPLEXER>]
                             [--read-only] [--backlog <screen|N|none>]
@@ -179,6 +180,12 @@ OPTIONS
                          server that has none yet. Idempotent. `--split`
                          defaults to `none` here.
   --executor <ID>        With --running: only sessions placed on this executor.
+  --connect-timeout <DURATION>
+                         How long the first connection to the server keeps
+                         being retried while it fails transiently (see FIRST
+                         CONNECTION): `30s`, `2m`, `500ms`, or seconds; `0`
+                         tries once. Default 30s; also read from
+                         AH_ATTACH_CONNECT_TIMEOUT.
 
 DESCRIPTION
   Attach your terminal to a running session's live terminal, wherever that
@@ -226,6 +233,30 @@ BEHAVIOR
     client reconnects by itself, with backoff capped at 30 s, also across a
     restart of the server, and the reattach repaints the screen.
 
+FIRST CONNECTION
+  Reaching a fleet session takes two requests before anything is on the
+  screen: the server is asked whether it has the session, then the terminal
+  WebSocket is opened. While either fails in a way that may pass by itself,
+  it is retried with capped exponential backoff (200 ms doubling to 2 s),
+  under one deadline for both (--connect-timeout, default 30 s); each attempt
+  is bounded at 10 s. Transient means:
+
+  - nothing is listening yet (connection refused), or the connection was
+    reset, aborted or timed out — a server still starting, or a machine so
+    loaded that the first loopback handshake misses;
+  - a `5xx` answer, e.g. `503` from a server or proxy that is starting.
+
+  An answer is final and fails at once with its own message: `401` (naming
+  `ah login` and `api_key_file`, after one renewal of a stored session),
+  `403`, `404` for a session the server does not have, a credential that
+  cannot be produced, a malformed URL or a TLS failure. When the deadline
+  passes the last failure is reported, with the attempt count. This matters
+  most for an attachment placed in a multiplexer pane (PLACEMENT), which
+  runs where nobody may be looking: an attach that gave up on its first
+  attempt left a pane — or, on GNU screen, no window at all — with no
+  attachment in it. Whatever ends an attach with an error is also written
+  to the log (`AH_LOG_FILE`, or the configured log file).
+
 ATTACH IS NOT A LOG VIEWER
   Attach connects to the PTY the agent runs under: the agent's own full-screen
   TUI is repainted in your terminal and your keystrokes drive it.
@@ -247,7 +278,9 @@ PLACEMENT (--split, --running)
   named (or the default this command would have used). It never receives a
   credential, on its command line or in its environment: it authenticates as
   any `ah` you start does (the session `ah login` stored, or the catalog
-  entry's `api_key_file`). For that reason --api-key, --bearer-token and
+  entry's `api_key_file`). It uses the default first-connection deadline
+  (FIRST CONNECTION), or AH_ATTACH_CONNECT_TIMEOUT where the multiplexer
+  passes it on. For that reason --api-key, --bearer-token and
   --token are refused with --split and --running.
 
   A pane already attached to the session is focused instead of duplicated. It
