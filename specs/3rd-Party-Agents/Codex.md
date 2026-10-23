@@ -429,6 +429,15 @@ Main config: `~/.codex/config.toml` (shared by CLI + IDE extension)
 
 Officially supported approach: authenticate once (on a machine with browser access) and copy `$CODEX_HOME/auth.json` to the target machine/container.
 
+### Other agents that sign in with ChatGPT
+
+OpenCode signs in to ChatGPT with **this CLI's OAuth client** (`app_EMoamEEZ73f0CkXaXp7hrann`), the
+same loopback and device-code flows, and the same `chatgpt.com/backend-api/codex/responses`
+endpoint, so its tokens are interchangeable with a Codex login. Amp links ChatGPT on its own
+servers and holds no OpenAI token on the device. The comparison, and what it changes for Agent
+Harbor, is in
+[Credential-Minting-and-Sync.md § ChatGPT Sign-In](../Credential-Minting-and-Sync.md#chatgpt-sign-in-codex-opencode-and-amp-compared).
+
 ### Skill Files
 
 Codex discovers skill files from `.codex/skills/<skill-name>/SKILL.md` in the project directory or `~/.codex/skills/` in the user's home. Skill files use YAML frontmatter with `name` and `description` fields, matching the same format as Claude Code.

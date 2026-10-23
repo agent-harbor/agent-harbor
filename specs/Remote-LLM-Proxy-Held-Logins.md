@@ -289,7 +289,7 @@ and 7 in [Remote-LLM-Proxy-Placeholder-Logins.md § Verification](Remote-LLM-Pro
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q39) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Subscription credentials.** Some subscription logins (OAuth refresh tokens)
   rotate on use. A proxy injecting them centrally must be their only user, or
@@ -353,3 +353,23 @@ Resolved open questions of this part. The index of every decision
   failure after the request was written (timeout, reset, `5xx`) is the same
   ambiguity and takes the same path; a rejection of that retry is reported
   as `needs_login` (`interrupted_refresh`), never as reuse.
+
+- **Which agents a held login serves.** OpenCode signs in to ChatGPT with
+  Codex's own OAuth client, and to SuperGrok with the grok CLI's
+  ([OpenCode.md § Credentials](3rd-Party-Agents/OpenCode.md#credentials)),
+  so the tokens are interchangeable between the two agents.
+
+  _Resolved (Q39, 2026-10-23):_ a held login belongs to a **provider-level
+  login family**, not to one agent. One held ChatGPT account on the proxy
+  host serves both `codex` and `opencode` sessions, and one held `grok
+login` OIDC account serves both `grok` and OpenCode's SuperGrok login: the
+  proxy's account-agent match treats each of these login kinds as serving
+  both agents. Importing an OpenCode ChatGPT (or SuperGrok) login creates or
+  joins that family on the proxy host and retires OpenCode's local copy
+  exactly as a Codex (or grok) import retires its own (Q19). Rationale:
+  single-holder custody means one refresh family per login; a second family
+  per subscription, one per agent, gains nothing and doubles the
+  device-side retirement work. Selection and rollover
+  ([Account selection](Remote-LLM-Proxy-Account-Selection.md)) then count
+  load and limits per account across both agents, which is what the
+  provider meters.
