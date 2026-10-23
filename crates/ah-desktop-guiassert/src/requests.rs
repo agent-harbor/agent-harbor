@@ -452,8 +452,9 @@ impl VisionSegmentRequest {
 }
 
 /// A path given as a positional argument. GuiAssert's argument parser reads
-/// a word starting with `-` as a flag, so such a (relative) path is spelled
-/// `./-…`, which names the same file.
+/// a word starting with `--` as a flag, and a bare `--` as the end of the
+/// verb's arguments, so a (relative) path starting with `-` is spelled `./-…`,
+/// which names the same file and can never be taken for either.
 fn positional_path(path: &str) -> String {
     if path.starts_with('-') {
         format!("./{path}")
@@ -910,9 +911,10 @@ mod tests {
 
     #[test]
     fn vision_verbs_are_sessionless_bounded_reads() {
+        let compare = VerbCall::vision_compare("/a.png", "--b.png", Some((4, 3)));
         assert_eq!(
-            VerbCall::vision_compare("/a.png", "-b.png", Some((4, 3))).argv(),
-            ["vision-compare", "/a.png", "./-b.png", "--tiles", "4x3"]
+            compare.argv(),
+            ["vision-compare", "/a.png", "./--b.png", "--tiles", "4x3"]
         );
         let segment = VerbCall::vision_segment(&VisionSegmentRequest {
             threshold: Some(0.1),
@@ -942,7 +944,7 @@ mod tests {
         let windows = VerbCall::vision_windows("/f.png", true);
         assert_eq!(windows.argv(), ["vision-windows", "/f.png", "--ocr"]);
 
-        for call in [&segment, &windows] {
+        for call in [&compare, &segment, &windows] {
             assert!(!call.session_scoped(), "{call:?} refuses --session");
             assert_eq!(call.class(), VerbClass::Read);
             // Bounded even with no configured default, and the configured

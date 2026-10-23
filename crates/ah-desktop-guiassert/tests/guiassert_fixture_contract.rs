@@ -1440,6 +1440,29 @@ fn test_ah_scroll_keeps_pixels_where_the_backend_takes_them() {
         1,
         "the session's input backend is asked once, then remembered: {recorded}"
     );
+
+    // A failed scroll forgets the remembered backend (the session may have
+    // been replaced under the same name), so the next scroll asks again.
+    // GuiAssert refuses an amount beyond 100 000 as bad-args.
+    let refused = ga
+        .scroll(&ScrollRequest {
+            dy: 200_000,
+            ..request.clone()
+        })
+        .expect_err("an out-of-range scroll is refused");
+    log.step("refused scroll", &refused);
+    assert!(
+        matches!(refused, GuiAssertError::InvalidRequest { .. }),
+        "bad-args, not {refused:?}"
+    );
+    ga.scroll(&request).expect("scroll after the failure");
+    let recorded = fs::read_to_string(&argv_log).expect("argv log");
+    log.step("recorded argv after the failure", &recorded);
+    assert_eq!(
+        recorded.lines().filter(|l| l.contains(" capabilities")).count(),
+        2,
+        "a failed scroll makes the next one ask again: {recorded}"
+    );
 }
 
 /// Locate the production `guiassert` binary (the dev shell's Nix-pinned one,
