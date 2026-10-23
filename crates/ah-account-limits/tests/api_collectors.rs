@@ -449,6 +449,11 @@ async fn e2e_chatgpt_wham_usage_collector_produces_windows() {
 
     let collected = collector.collect(&login, &ctx()).await.expect("a 200 collects");
     assert_eq!(fixture.calls_of("chatgpt"), 1, "one call per collection");
+    assert_eq!(
+        collector.calls_per_collection(&login),
+        1,
+        "one host-cap slot"
+    );
     let window = |kind: WindowKind, scope: &str| {
         collected
             .windows
@@ -551,6 +556,14 @@ async fn e2e_gemini_retrieve_user_quota_collector_produces_bucket_windows() {
     let collected = collector.collect(&login, &ctx()).await.expect("a 200 collects");
     assert_eq!(fixture.calls_of("gemini_load_code_assist"), 1);
     assert_eq!(fixture.calls_of("gemini"), 1, "one quota call");
+    // The per-host cap takes as many slots as the collector declares: the
+    // declaration is the number of requests a collection really sends.
+    let requests: u64 = fixture.state.usage_calls().values().sum();
+    assert_eq!(
+        Ok(requests),
+        u64::try_from(collector.calls_per_collection(&login)),
+        "calls_per_collection matches the requests sent"
+    );
     assert_eq!(
         fixture.calls_of(GEMINI_QUOTA_GET_CALLS),
         0,

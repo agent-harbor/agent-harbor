@@ -766,6 +766,9 @@ pub trait AccountLimitCollector: Send + Sync {
     fn supports(&self, account: &AccountRef) -> bool;
     /// The host its calls go to, for the per-host cap.
     fn host(&self, account: &AccountRef) -> String;
+    /// The requests one collection sends to that host (default 1; Code
+    /// Assist: 2). The per-host cap takes this many slots.
+    fn calls_per_collection(&self, account: &AccountRef) -> usize;
     /// The windows a collection produces, for rule 5 (empty: never skipped).
     fn expected_windows(&self, account: &AccountRef) -> Vec<(WindowKind, String)>;
     /// Never logs in, never prompts, never opens a visible window.
@@ -1299,7 +1302,10 @@ from other devices count):
 **Throttling and backoff.**
 
 - **Global cap.** At most one in-flight call per limit provider host per
-  device, and at most 6 calls per minute per host.
+  device, and at most 6 calls per minute per host. A collection that
+  makes several requests to the host counts each one (the Code Assist
+  collector's `loadCodeAssist` and `retrieveUserQuota` take two of the six;
+  `calls_per_collection`, AL12b review).
 - **Rate limits.** `Retry-After` (seconds or HTTP-date, RFC 9110 §10.2.3)
   or a 429 sets `backoff_until`. Without a header, the backoff is
   exponential: 5 min doubling, capped at 6 h. `consecutive_failures` is

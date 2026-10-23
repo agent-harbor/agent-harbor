@@ -82,6 +82,9 @@ struct FixtureCollector {
     rank: CollectorRank,
     host: &'static str,
     expected: Vec<(WindowKind, String)>,
+    /// The requests one collection sends to the host (the per-host cap
+    /// takes as many slots).
+    calls_per_collection: usize,
     script: Mutex<HashMap<String, Vec<Answer>>>,
     calls: Mutex<Vec<(String, i64)>>,
     in_flight: AtomicUsize,
@@ -95,6 +98,7 @@ impl FixtureCollector {
             rank,
             host,
             expected: Vec::new(),
+            calls_per_collection: 1,
             script: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
             in_flight: AtomicUsize::new(0),
@@ -104,6 +108,11 @@ impl FixtureCollector {
 
     fn expecting(mut self, windows: &[WindowKind]) -> Self {
         self.expected = windows.iter().map(|kind| (*kind, String::new())).collect();
+        self
+    }
+
+    fn calling(mut self, calls_per_collection: usize) -> Self {
+        self.calls_per_collection = calls_per_collection;
         self
     }
 
@@ -136,6 +145,9 @@ impl AccountLimitCollector for FixtureCollector {
     }
     fn expected_windows(&self, _account: &AccountRef) -> Vec<(WindowKind, String)> {
         self.expected.clone()
+    }
+    fn calls_per_collection(&self, _account: &AccountRef) -> usize {
+        self.calls_per_collection
     }
     async fn collect(
         &self,
@@ -1758,4 +1770,96 @@ async fn test_api_collectors_never_use_refresh_tokens_chatgpt_and_gemini() {
         );
     }
     provider.abort();
+}
+
+/// Review of milestone AL12b: the per-host cap bounds *calls* to a provider
+/// host (spec § Refresh scheduler, "at most 6 calls per minute per host"),
+/// and a Code Assist collection is two calls (`loadCodeAssist`, then
+/// `retrieveUserQuota`). A collector that declares two calls per collection
+/// therefore gets three collections a minute, unattended and manual alike;
+/// a refused manual refresh says when the two slots it needs are free.
+/// Before the fix every collection took one slot, so six two-call
+/// collections (twelve calls) went to one host in a minute.
+#[tokio::test]
+async fn test_scheduler_host_cap_counts_every_call_of_a_collection() {
+    use ah_account_limits::schedule::HOST_CALLS_PER_MINUTE;
+    use ah_rest_server::account_limits::manual::{ManualRefresh, RefreshError};
+
+    // Unattended: ten accounts behind a two-call collector on one host.
+    let crowded = Harness::new().await;
+    let collector = Arc::new(
+        FixtureCollector::new(
+            "fixture.two_calls",
+            CollectorRank::ProviderApi,
+            "rpc.example.com",
+        )
+        .calling(2),
+    );
+    let accounts: Vec<ScheduledAccount> =
+        (0..10).map(|index| fixed_account(&format!("work-{index:02}"))).collect();
+    let scheduler = crowded.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(accounts)),
+        vec![collector.clone()],
+    );
+    let first = scheduler.tick().await;
+    assert_eq!(
+        (first.calls, first.deferred_by_host_cap),
+        (HOST_CALLS_PER_MINUTE / 2, 10 - HOST_CALLS_PER_MINUTE / 2),
+        "two slots per collection: {first:?}"
+    );
+    crowded.advance(30_000);
+    assert_eq!(
+        scheduler.tick().await.calls,
+        0,
+        "the minute's calls are spent"
+    );
+    crowded.advance(30_000);
+    assert_eq!(scheduler.tick().await.calls, HOST_CALLS_PER_MINUTE / 2);
+    assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE);
+
+    // Manual: a POST storm gets three collections, then `host_cap` with
+    // the time both slots are free again.
+    let harness = Harness::new().await;
+    let collector = Arc::new(
+        FixtureCollector::new(
+            "fixture.two_calls",
+            CollectorRank::ProviderApi,
+            "rpc.example.com",
+        )
+        .calling(2),
+    );
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = Arc::new(harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+    let mut accepted = 0;
+    for _ in 0..10 {
+        match manual.refresh_account("claude:work-a", Default::default()).await {
+            Ok(started) => {
+                accepted += 1;
+                let finished = manual_refresh_finished(&mut events, &started.refresh_id).await;
+                assert_eq!(finished.outcome, "ok", "{finished:?}");
+            }
+            Err(RefreshError::Refused(refused)) => {
+                assert_eq!(refused.reason, "host_cap", "{refused:?}");
+                assert_eq!(refused.until_ms, Some(NOW + MINUTE), "{refused:?}");
+            }
+            Err(other) => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(accepted, HOST_CALLS_PER_MINUTE / 2);
+    assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE / 2);
+    harness.advance(MINUTE + 1);
+    let started = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("both slots are free again");
+    manual_refresh_finished(&mut events, &started.refresh_id).await;
+    assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE / 2 + 1);
 }

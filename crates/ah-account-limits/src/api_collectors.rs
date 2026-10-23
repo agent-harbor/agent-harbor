@@ -869,6 +869,12 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
         self.http.host()
     }
 
+    /// `loadCodeAssist`, then `retrieveUserQuota`, both to the Code Assist
+    /// host: two of its per-host-cap slots.
+    fn calls_per_collection(&self, _account: &AccountRef) -> usize {
+        2
+    }
+
     // No rank-1 source reports these buckets (spec § Provider sources), so
     // `expected_windows` stays empty and the call is never skipped.
 

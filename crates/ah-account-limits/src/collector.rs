@@ -293,6 +293,17 @@ pub trait AccountLimitCollector: Send + Sync {
     /// in-flight call and a bounded rate per host and device.
     fn host(&self, account: &AccountRef) -> String;
 
+    /// How many requests one collection of `account` sends to [`Self::host`]
+    /// at most. The per-host cap bounds *calls* to a provider host (spec §
+    /// Refresh scheduler, "at most 6 calls per minute per host"), so the
+    /// scheduler takes this many of the host's slots for one collection. The
+    /// default is one; a collector whose collection is several requests
+    /// (Code Assist's `loadCodeAssist` then `retrieveUserQuota`) says so.
+    fn calls_per_collection(&self, account: &AccountRef) -> usize {
+        let _ = account;
+        1
+    }
+
     /// The account-wide windows a collection of `account` produces, as
     /// `(kind, scope)`. When a fresh rank-1 observation of each already
     /// exists the scheduler skips the call (spec § Refresh scheduler, rule

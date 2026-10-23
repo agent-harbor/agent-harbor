@@ -28,8 +28,10 @@
 //!    backing off);
 //! 4. skips a call when a fresh rank-1 observation of every window the
 //!    collector would produce exists (rule 5), and otherwise calls it, subject
-//!    to the per-host cap: one in-flight call and at most
-//!    [`HOST_CALLS_PER_MINUTE`] per limit-provider host and device;
+//!    to the per-host cap: one in-flight collection and at most
+//!    [`HOST_CALLS_PER_MINUTE`] calls per limit-provider host and device (a
+//!    collection of several requests counts each one,
+//!    `AccountLimitCollector::calls_per_collection`);
 //! 5. records the windows in the store and the next due time from the merged
 //!    latest windows (rules 1-4 and 6, `ah_account_limits::next_collection`),
 //!    persisting `next_due_at_ms - last_attempt_at_ms` as the account's
@@ -918,29 +920,53 @@ impl AccountLimitsScheduler {
         locks.entry(host.to_string()).or_default().clone()
     }
 
-    /// Take one of `host`'s calls of this minute, or say when one is free.
-    fn take_host_slot(&self, host: &str, now_ms: i64) -> Result<(), i64> {
+    /// The host-cap slots one collection by `collector` of `account` takes:
+    /// its [`AccountLimitCollector::calls_per_collection`], at least one and
+    /// at most a whole minute's worth (a collector that claimed more would
+    /// otherwise never run).
+    fn slots_of(collector: &dyn AccountLimitCollector, account: &AccountRef) -> usize {
+        collector.calls_per_collection(account).clamp(1, HOST_CALLS_PER_MINUTE)
+    }
+
+    /// When `slots` more calls to a host fit in the minute before `now_ms`,
+    /// given the start times of its recorded `calls` (oldest first): `None`
+    /// when they fit now, else the time by which enough of the oldest calls
+    /// have left the minute.
+    fn slots_free_at(calls: &VecDeque<i64>, slots: usize, now_ms: i64) -> Option<i64> {
+        let recent: Vec<i64> =
+            calls.iter().copied().filter(|at| *at > now_ms - MINUTE_MS).collect();
+        let over = (recent.len() + slots).checked_sub(HOST_CALLS_PER_MINUTE)?;
+        if over == 0 {
+            return None;
+        }
+        // The `over` oldest calls must leave the minute; the last of them
+        // frees the final slot needed.
+        recent.get(over - 1).map(|at| at + MINUTE_MS)
+    }
+
+    /// Take `slots` of `host`'s calls of this minute, all or none, or say
+    /// when that many are free.
+    fn take_host_slots(&self, host: &str, slots: usize, now_ms: i64) -> Result<(), i64> {
         let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
         let calls = memory.host_calls.entry(host.to_string()).or_default();
         while calls.front().is_some_and(|at| *at <= now_ms - MINUTE_MS) {
             calls.pop_front();
         }
-        if calls.len() >= HOST_CALLS_PER_MINUTE {
-            let oldest = calls.front().copied().unwrap_or(now_ms);
-            return Err(oldest + MINUTE_MS);
+        if let Some(free_at_ms) = Self::slots_free_at(calls, slots, now_ms) {
+            return Err(free_at_ms);
         }
-        calls.push_back(now_ms);
+        for _ in 0..slots {
+            calls.push_back(now_ms);
+        }
         Ok(())
     }
 
-    /// When one of `host`'s calls of this minute frees up, when none is free
-    /// at `now_ms`, without taking one ([`Self::take_host_slot`] takes it).
-    fn host_slot_free_at(&self, host: &str, now_ms: i64) -> Option<i64> {
+    /// When `slots` of `host`'s calls of this minute free up, when that many
+    /// are not free at `now_ms`, without taking them
+    /// ([`Self::take_host_slots`] takes them).
+    fn host_slots_free_at(&self, host: &str, slots: usize, now_ms: i64) -> Option<i64> {
         let memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
-        let calls = memory.host_calls.get(host)?;
-        let mut recent = calls.iter().filter(|at| **at > now_ms - MINUTE_MS);
-        let oldest = recent.next().copied()?;
-        (1 + recent.count() >= HOST_CALLS_PER_MINUTE).then_some(oldest + MINUTE_MS)
+        Self::slots_free_at(memory.host_calls.get(host)?, slots, now_ms)
     }
 
     /// Run `collector` for `account` (rule 5 and the host cap first) and
@@ -994,12 +1020,15 @@ impl AccountLimitsScheduler {
             }
         }
 
-        // The per-host cap: one in-flight call, a bounded rate.
+        // The per-host cap: one in-flight collection, a bounded rate of
+        // calls (a collection of several requests takes as many slots).
         let host = collector.host(reference);
         let lock = self.host_lock(&host);
         let _in_flight = lock.lock().await;
         let now_ms = self.deps.clock.now_ms();
-        if let Err(retry_at_ms) = self.take_host_slot(&host, now_ms) {
+        if let Err(retry_at_ms) =
+            self.take_host_slots(&host, Self::slots_of(collector, reference), now_ms)
+        {
             return CallResult::Deferred(retry_at_ms);
         }
 
@@ -1313,7 +1342,9 @@ impl AccountLimitsScheduler {
                     // The per-host cap, looked at without taking a slot, so
                     // that a POST storm is refused with `409 host_cap` before
                     // anything runs; `run_collector` still takes the slot.
-                    match self.host_slot_free_at(&collector.host(&account.account), now_ms) {
+                    let slots = Self::slots_of(collector.as_ref(), &account.account);
+                    match self.host_slots_free_at(&collector.host(&account.account), slots, now_ms)
+                    {
                         Some(retry_at_ms) => refusal = RefreshRefusal::HostCap { retry_at_ms },
                         None => usable.push((collector, state)),
                     }
