@@ -878,7 +878,7 @@ in a later one is not counted as failed.
 
 #### Reasons
 
-> **Status:** ☐ Planned (HBR7). Consumed by `ah
+> **Status:** ✓ Implemented (HBR7, 2026-10-23). Consumed by `ah
 chat-history status` ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
 > §7.1).
 

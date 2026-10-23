@@ -196,8 +196,11 @@ listing row records the context that listed the conversation.
 
 ### 4.1.1 Where a sweep's email comes from
 
-> **Status:** ☐ Planned. Replaces the fallback HBR6 implemented
-> (`crates/ah-cli/src/chat_history_sync.rs`, `sweep_with_host`).
+> **Status:** ✓ Implemented (HBR7, 2026-10-23): `sweep_with_host` and
+> `recorded_email_fallback` (`crates/ah-cli/src/chat_history_sync.rs`), the
+> host's `reportedAccountEmail` (`automation-rpc.ts`), and the clearing in
+> `import-cookies`, `copy-cookies` and `login-session`. Replaces the fallback
+> HBR6 implemented.
 
 The account email decides the account a sweep's conversations are
 stored under, so it must name the account the provider is signed in to,
@@ -1192,7 +1195,7 @@ The CLI spec (`specs/CLI/chat-history.md`) and `Configuration.md` gain
 
 ### 7.1 What `status` reports, and from where
 
-> **Status:** ☐ Planned. The output itself (wording, order, the example,
+> **Status:** ✓ Implemented (HBR7, 2026-10-23). The output itself (wording, order, the example,
 > `--details` and the JSON fields) is specified in
 > [CLI/chat-history.md](CLI/chat-history.md) § "ah chat-history status".
 
@@ -1608,3 +1611,17 @@ Independent review of those changes (2026-10-22, same code):
   `no-cookies` and for sweeps that leave the window state alone; the
   per-account counts dedup across contexts, which `sync_status` does not;
   an account "confirmed" by a row HBR6 wrote may rest on a fallback email.
+
+## Review notes (2026-10-23, implementation of HBR7)
+
+- §4.1.1 and §7.1 implemented as written. Two points the text left open:
+  `last_account_email` is moved only by a sweep that resolved an email
+  (a `no-cookies` sweep, or one that stopped before the listing, keeps the
+  one before), and the six columns are also written for a sweep that did
+  not start because its sweep state could not be read (`store-error`), the
+  one outcome besides an open throttle window that does not run.
+- The status's kind-1 line takes `<old>` from `providerEmails` (see the
+  review note of the same day in [CLI/chat-history.md](CLI/chat-history.md)).
+- The planned re-attribution of §6.5 was dropped by operator decision
+  (2026-10-23); its removal from this page is a separate revision. An email
+  change still stops the sweep (§4.1, §10 question 5).

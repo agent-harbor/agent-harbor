@@ -3,10 +3,10 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-22
+:last_updated: 2026-10-23
 :current_milestone: HBR7
-:executive_summary: HBR1 to HBR5 done: email-named profiles work end to end, push and backfill name every profile they skip, each backfill sweep reports a typed outcome (signed out is never an empty success) and names a stale session to refresh, and provider reads are paced, stop when the account is throttled, resume later without refetching what is captured, report a page-scraped fallback as partial, and read each ChatGPT conversation under the account that listed it. History moves between devices of one vault as an AHH1 bundle sealed to and signed by the vault identity keys (not per-device keys, by operator decision), imported only after full verification and under the backfill precedence rules. HBR5 swept 90 provider × profile pairs on nixos-ci-bare-001, captured 1507 sessions, and the operator imported the bundle on the workstation (1344 inserted, 35 updated, 128 older). HBR6 (implemented 2026-10-21, partially completed: the spec §10 live checks remain) replaces the capture-only resume with a per-conversation sync state keyed by provider, account and conversation id, lists each account once per run with a watermark early stop, reads one conversation per request through one host per sweep, and merges the duplicate sessions profile-keyed ids created. HBR7 (planned, spec reviewed 2026-10-22) makes =ah chat-history status= say whether history is syncing and what needs attention, grouped by remedy, moves the store internals to =--details=, records a reason per sweep outcome, stops attributing conversations to an email the provider did not report, and adds =ah chat-history reattribute=.
-:next_steps: HBR7 is the current milestone: implement it against the reviewed specs once the operator has decided its open questions (HBR7 "Outstanding Tasks"); HBR6 is left only with operator steps and the §10 live checks. Review and land the HBR6 implementation (store, host, CLI and their tests, all passing locally). The read-only live check of 2026-10-22 answered spec §10 questions 2 and 3; questions 1 (needs an archive action) and 4 (which edits move the update time; whether Claude's listing is capped, which decides whether Claude listings may mark conversations gone) remain. Re-sweep P1's Grok account with the HBR6 code: HBR5 captured 60 of its 399 conversations (the listing cut), so both HBR5 bundles lack about 339. Fix issues/2026-10-22-loading-a-provider-page-with-a-rejected-session-lets-the-web-app-log-the-profile-out.org before the next headless sweep of a profile whose session may be rejected. The operator decides spec §10 questions 5 and 6 (email changes; Grok accounts without an email). Open defects outside HBR6: the unanswered ChatGPT session endpoint reported as signed out (issues/2026-10-20-chatgpt-backfill-reports-an-unanswered-session-endpoint-as-signed-out.org), the FTS snapshot an import never refreshes (issues/2026-10-21-chat-history-import-never-refreshes-the-fts-snapshot-so-status-reports-the-pre-import-count.org), and the renumbered migration that locks out older daemon databases (issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org). HBR6 resolves issues/2026-10-20-backfill-counts-empty-conversations-as-skipped-existing.org and issues/2026-10-21-grok-and-gemini-backfill-list-only-the-newest-chunk-of-conversations.org. The type-check errors in chat-history-gemini.test.ts predate HBR2 and remain to be fixed. Device enrollment, a shared device registry and identity-key rotation are recorded in issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org. The first HBR5 bundle (=hbr5-history-2026-10-21.ahh=) on nixos-ci-bare-001 can be removed.
+:executive_summary: HBR1 to HBR5 done: email-named profiles work end to end, push and backfill name every profile they skip, each backfill sweep reports a typed outcome (signed out is never an empty success) and names a stale session to refresh, and provider reads are paced, stop when the account is throttled, resume later without refetching what is captured, report a page-scraped fallback as partial, and read each ChatGPT conversation under the account that listed it. History moves between devices of one vault as an AHH1 bundle sealed to and signed by the vault identity keys (not per-device keys, by operator decision), imported only after full verification and under the backfill precedence rules. HBR5 swept 90 provider × profile pairs on nixos-ci-bare-001, captured 1507 sessions, and the operator imported the bundle on the workstation (1344 inserted, 35 updated, 128 older). HBR6 (implemented 2026-10-21, partially completed: the spec §10 live checks remain) replaces the capture-only resume with a per-conversation sync state keyed by provider, account and conversation id, lists each account once per run with a watermark early stop, reads one conversation per request through one host per sweep, and merges the duplicate sessions profile-keyed ids created. HBR7 (implemented 2026-10-23; in progress until the replacement deliverables of the dropped re-attribution are specified) makes =ah chat-history status= say whether history is syncing and what needs attention, grouped by remedy, moves the store internals to =--details=, records a reason per sweep outcome, and stops attributing conversations to an email the provider did not report.
+:next_steps: HBR7 is the current milestone: review and land its implementation (2026-10-23); a later spec revision adds the replacement deliverables of the dropped re-attribution (HBR7 "Outstanding Tasks"); HBR6 is left only with operator steps and the §10 live checks. Review and land the HBR6 implementation (store, host, CLI and their tests, all passing locally). The read-only live check of 2026-10-22 answered spec §10 questions 2 and 3; questions 1 (needs an archive action) and 4 (which edits move the update time; whether Claude's listing is capped, which decides whether Claude listings may mark conversations gone) remain. Re-sweep P1's Grok account with the HBR6 code: HBR5 captured 60 of its 399 conversations (the listing cut), so both HBR5 bundles lack about 339. Fix issues/2026-10-22-loading-a-provider-page-with-a-rejected-session-lets-the-web-app-log-the-profile-out.org before the next headless sweep of a profile whose session may be rejected. The operator decides spec §10 questions 5 and 6 (email changes; Grok accounts without an email). Open defects outside HBR6: the unanswered ChatGPT session endpoint reported as signed out (issues/2026-10-20-chatgpt-backfill-reports-an-unanswered-session-endpoint-as-signed-out.org), the FTS snapshot an import never refreshes (issues/2026-10-21-chat-history-import-never-refreshes-the-fts-snapshot-so-status-reports-the-pre-import-count.org), and the renumbered migration that locks out older daemon databases (issues/2026-10-20-renumbered-wa5-migration-locks-out-databases-migrated-before-it-landed.org). HBR6 resolves issues/2026-10-20-backfill-counts-empty-conversations-as-skipped-existing.org and issues/2026-10-21-grok-and-gemini-backfill-list-only-the-newest-chunk-of-conversations.org. The type-check errors in chat-history-gemini.test.ts predate HBR2 and remain to be fixed. Device enrollment, a shared device registry and identity-key rotation are recorded in issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org. The first HBR5 bundle (=hbr5-history-2026-10-21.ahh=) on nixos-ci-bare-001 can be removed.
 :END:
 
 * Introduction
@@ -672,68 +672,148 @@ The HBR2/HBR3 end-to-end tests (=chat_history_backfill_outcomes_e2e.rs=) and HBR
 
 ** HBR7: Readable status and account attribution
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: HBR6
 :complexity: medium
 :END:
 
-Spec: specs/CLI/chat-history.md § "ah chat-history status" (default output, "Needs attention", =--details=, JSON) and § "ah chat-history reattribute"; specs/Chat-History-Sync-State.md §4.1.1 (where a sweep's email comes from), §6.5 (re-attribution) and §7.1 (what =status= reports, and from where); specs/Encrypted-Chat-History-Database.md §6.5 "Reasons". All Planned, reviewed 2026-10-22 (the "Review notes" of the CLI page and of Chat-History-Sync-State.md). Executor: nixos-ci-bare-001. Nothing in this milestone writes to the operator's history database; the re-attribution of conversations already stored there is the operator's, with the new command.
+Spec: specs/CLI/chat-history.md § "ah chat-history status" (default output, "Needs attention", =--details=, JSON); specs/Chat-History-Sync-State.md §4.1.1 (where a sweep's email comes from) and §7.1 (what =status= reports, and from where); specs/Encrypted-Chat-History-Database.md §6.5 "Reasons". Reviewed 2026-10-22; implemented 2026-10-23 (the review notes of that day on the CLI page and on Chat-History-Sync-State.md). Executor: nixos-ci-bare-001. Nothing in this milestone writes to the operator's history database.
+
+The re-attribution command and its two tests were dropped by operator decision (2026-10-23) and removed from this milestone; the conversations stored under two account emails are left to a one-time repair procedure for stores written by older releases, specified separately, and a later spec revision adds the replacement deliverables. An email change still stops the sweep; re-keying by provider user id is to be specified later.
 
 *** Deliverables
 
-- [ ] Reasons (Encrypted-Chat-History-Database.md §6.5 "Reasons"): every non-=ok= sweep outcome carries one of the eleven reason codes, decided from where the failure arose and the RPC error code (never the message text); the host answers =-32006= =BrowserUnavailable= with =stage= and =timeoutMs=; =backfill --json= sweep entries gain =reason= and =timeoutSecs=, and the text line names the reason.
-- [ ] Status data (Chat-History-Sync-State.md §7.1): the six =chat_backfill_cursors= columns (=last_outcome_at=, =last_reason=, =last_timeout_secs=, =last_error_detail=, =last_success_at=, =last_account_email=) added by an =ALTER TABLE= guard and written by every sweep that ran, =no-cookies= included, by their own statement after the window rules; the legacy cursor columns are no longer read except by the detail view.
-- [ ] Status redesign (CLI page): header, provider blocks per account email, "Needs attention" grouped by remedy in the table's order and wording, each group printed once, no raw errors; =--details= with the seven detail sections; the additive JSON (=summary=, =profiles=, =attention=, =conflictingAccounts=), every existing field unchanged and =backfillCursors= kept.
-- [ ] Email attribution (Chat-History-Sync-State.md §4.1.1): ChatGPT and Claude take the email only from the provider session, or a recorded one only when the provider user id is recorded for that account key; Gemini and Grok from the login label, else the recorded one; the top-level =email= is never read; only reported emails are recorded; =ah desktop login-session=, =ah browser-profiles import-cookies= and =copy-cookies= clear the recorded email of the providers they replace.
-- [ ] =ah chat-history reattribute= (Chat-History-Sync-State.md §6.5): one =BEGIN IMMEDIATE= transaction; re-seals each moved payload under the same AAD with the new email; re-keys its sync row and listings; merges with an existing copy by the §6.3 rules; moves or drops the account rows; clears the profiles' recorded email; =--dry-run= reports the plan the real run executes; refuses a mistyped =--to= without =--new-account=, a =--session= not stored under =--from=, and a locked vault.
-- [ ] The host's sign-in advice names the swept profile (issues/2026-10-22-backfill-sign-in-advice-omits-the-profile-and-signs-in-the-default-profile.org), and every status sign-in remedy names =--profile= (CLI page, "The sign-in remedy").
+- [X] Reasons (Encrypted-Chat-History-Database.md §6.5 "Reasons"): every non-=ok= sweep outcome carries one of the eleven reason codes, decided from where the failure arose and the RPC error code (never the message text); the host answers =-32006= =BrowserUnavailable= with =stage= and =timeoutMs=; =backfill --json= sweep entries gain =reason= and =timeoutSecs=, and the text line names the reason.
+- [X] Status data (Chat-History-Sync-State.md §7.1): the six =chat_backfill_cursors= columns (=last_outcome_at=, =last_reason=, =last_timeout_secs=, =last_error_detail=, =last_success_at=, =last_account_email=) added by an =ALTER TABLE= guard and written by every sweep that ran, =no-cookies= included, by their own statement after the window rules; the legacy cursor columns are no longer read except by the detail view.
+- [X] Status redesign (CLI page): header, provider blocks per account email, "Needs attention" grouped by remedy in the table's order and wording, each group printed once, no raw errors; =--details= with the seven detail sections; the additive JSON (=summary=, =profiles=, =attention=, =conflictingAccounts=), every existing field unchanged and =backfillCursors= kept.
+- [X] Email attribution (Chat-History-Sync-State.md §4.1.1): ChatGPT and Claude take the email only from the provider session, or a recorded one only when the provider user id is recorded for that account key; Gemini and Grok from the login label, else the recorded one; the top-level =email= is never read; only reported emails are recorded; =ah desktop login-session=, =ah browser-profiles import-cookies= and =copy-cookies= clear the recorded email of the providers they replace.
+- [X] The host's sign-in advice names the swept profile (issues/2026-10-22-backfill-sign-in-advice-omits-the-profile-and-signs-in-the-default-profile.org, resolved), and every status sign-in remedy names =--profile= (CLI page, "The sign-in remedy").
 
 *** Verification
 
 - test_name: test_backfill_cursor_status_columns_added_and_old_release_opens
-  description: Real SQLite store created by the HBR6 schema: opening adds the six §7.1 columns idempotently, a second open changes nothing, an outcome written before them reads with the §7.1 legacy mapping, and the HBR6 schema code still opens and reads the migrated database. Planned in the existing store test file.
+  description: Real SQLite store whose =chat_backfill_cursors= is the HBR6 table: opening adds the six §7.1 columns after the HBR6 ones, a second open changes nothing, an outcome written before them reads with the §7.1 legacy mapping, a later =no-cookies= record is read from =last_reason= although =last_outcome= is unchanged, and verbatim copies of the HBR6 cursor queries still read and write the migrated table.
   file: crates/ah-local-db/tests/chat_history_sync_state.rs
-  status: pending
+  status: passing
+  falsifying_mutation: Replacing the =last_account_email= guard of =STATUS_COLUMN_ALTERS= with a no-op fails the test (the column is never added; red); reverted, the file is byte-identical.
 - test_name: e2e_backfill_reports_reason_per_failure_origin
-  description: Through the real =ah= binary and the scripted fixture host: =-32003=, =-32006= (each stage), a host that never reports ready, a request past =--timeout=, =-32603= after a signed-in re-check, an unknown account, an email change and a store write failure each give the reason of the "Reasons" table in =backfill --json= (with =timeoutSecs= where it applies) and in the six recorded columns; a message whose text mimics another reason does not change the code.
+  description: Through the real =ah= binary and the scripted host: =-32003=, =-32006= (each stage), a host that never reports ready, a request past =--timeout=, a host that exits, =-32603= from a listing, an unknown account, an email change and a store write refused by a trigger each give the reason of the "Reasons" table in =backfill --json= (with =timeoutSecs= where it applies) and in the six recorded columns; every message names other reasons.
   file: crates/ah-cli/tests/chat_history_backfill_outcomes_e2e.rs
-  status: pending
+  status: passing
+  falsifying_mutation: Mapping =HostFailureKind::CallTimeout= to =browser-unreachable= in =reason_of_host_failure= fails the =p-hang= case (red); the same mutation fails =reasons_follow_codes_and_types_not_messages=; dropping the final =record_sweep_report= call fails the recorded-columns assertion (red); both reverted byte-identically.
+- test_name: reasons_follow_codes_and_types_not_messages
+  description: Unit test: each RPC code and host failure type maps to its reason and limit (=timeoutMs= rounded up), =-32603= is =listing-failed= only for a listing, and a message naming another reason changes nothing.
+  file: crates/ah-cli/src/chat_history_sync.rs
+  status: passing
 - test_name: e2e_status_summary_groups_attention_by_remedy
-  description: A real store seeded by fixture-host sweeps over the CLI page's invented fixtures (several accounts and profiles, signed-out, unreachable, unreadable and throttled outcomes): the default output matches the page's structure and wording, each group appears once in the table order with its profiles in natural order, every sign-in remedy names --profile, and no raw error, URL or RPC code is printed. Planned file: crates/ah-cli/tests/chat_history_status_e2e.rs.
-  status: pending
+  description: A real store filled by scripted-host sweeps over invented fixtures mirroring the operator's report (seven ChatGPT profiles signed out, four Claude browsers that could not start, an old cursor with =complete=true= and =failures=1=, rows no listing has named, a conversation under two emails, an unconfirmed account, an unknown account, a re-import, unreadable rows, a rate-limited account): the default output matches the CLI page's structure and wording line by line, each group once in the table's order with natural profile order and =and 1 more=, every sign-in remedy names =--profile=, and no raw error, URL or RPC code is printed.
+  file: crates/ah-cli/tests/chat_history_status_e2e.rs
+  status: passing
+  falsifying_mutation: Removing =sort_profiles= in the sign-in groups reorders the signed-out line (red); reverted byte-identically.
 - test_name: e2e_status_details_and_json_are_additive
-  description: Against the same store: =--details= prints the seven sections in order (the legacy cursors under their heading, "not yet seen in a listing" in place of "(not listed)"), and =--json= keeps every HBR6 field byte-identical in value while adding =summary=, =profiles=, =attention= and =conflictingAccounts=, whose count equals =conflictingAccountGroups=. Planned file: crates/ah-cli/tests/chat_history_status_e2e.rs.
-  status: pending
+  description: Against the same store: =--details= prints the seven sections in order (the legacy cursors under their heading, "not yet seen in a listing" in place of "(not listed)", raw errors only in Sweeps), and =--json= keeps the thirteen HBR6 fields (=backfillCursors= with its pre-HBR7 field set) while adding =summary=, =profiles=, =attention= and =conflictingAccounts=, whose count equals =conflictingAccountGroups=.
+  file: crates/ah-cli/tests/chat_history_status_e2e.rs
+  status: passing
 - test_name: e2e_status_outcome_follows_newest_sweep_not_legacy_cursor
-  description: A profile with pre-HBR6 =backfill_complete= 1, =consecutive_failures= 1 and a stale =last_error=, then an =ok= sweep: the default output reports it signed in and in no group, and only =--details= shows the legacy values. A =no-cookies= sweep after a signed-out one takes the profile out of the signed-out group although =last_outcome= is unchanged. Planned file: crates/ah-cli/tests/chat_history_status_e2e.rs.
-  status: pending
+  description: A profile with a pre-HBR6 cursor (=backfill_complete= 1, =consecutive_failures= 1, a raw =last_error=, =last_outcome= =not-authenticated=) is in the signed-out group by the legacy mapping until an =ok= sweep, after which it is in no group and only =--details= shows the legacy values; a =no-cookies= sweep after a signed-out one takes the profile out of the group although =last_outcome= is unchanged.
+  file: crates/ah-cli/tests/chat_history_status_e2e.rs
+  status: passing
+  falsifying_mutation: Making =effective_reason= always use the legacy mapping of =last_outcome= keeps =profile-10= (=no-cookies= after =not-authenticated=) in the signed-out group, which then counts nine profiles (red); reverted byte-identically.
 - test_name: e2e_sync_state_email_comes_only_from_the_provider_session
-  description: Chat-History-Sync-State.md §4.1.1 through the fixture host: a ChatGPT sweep whose session gives no email does not take the profile's top-level =email= or another provider's recorded email and ends =account-unknown= recording nothing; with the provider user id recorded for the recorded email it proceeds; a Gemini sweep takes the label; a fallback result is never written to =providerEmails=.
+  description: Chat-History-Sync-State.md §4.1.1 through the scripted host: a ChatGPT session with no email does not take the profile's top-level =email= or its Claude account's recorded email and ends =account-unknown= recording nothing; with the provider user id recorded for the recorded email it proceeds, and the fallback is not written back (=metadata.json= byte-identical); a user id recorded for another email is refused; Gemini takes the label and records it for Gemini only, then falls back to it.
   file: crates/ah-cli/tests/chat_history_sync_state_e2e.rs
-  status: pending
+  status: passing
+  falsifying_mutation: Accepting the recorded email for every provider in =recorded_email_fallback= (the HBR6 behaviour) resolves the recorded email for =mismatch=, which then ends =account-email-changed= instead of =account-unknown= (red); reading the top-level =email= in =read_profile_metadata_email= proceeds for =cross= (red); persisting the fallback result rewrites =fallback='s metadata (red); all reverted byte-identically.
 - test_name: e2e_replacing_a_session_clears_the_recorded_email
-  description: =ah browser-profiles import-cookies= and =copy-cookies= into a profile with recorded emails remove =providerEmails= for each provider whose cookies they write (and the top-level =email=), and leave the others; the next fixture sweep records what the provider reports. The =login-session= half runs where the Linux login harness is available. Planned file: crates/ah-cli/tests/chat_history_sync_state_e2e.rs.
-  status: pending
-- test_name: e2e_reattribute_moves_and_merges_in_one_transaction
-  description: A real store with sessions under a wrong email, one of them also stored under the right one: the dry run's report equals the real run's; the real run re-seals each moved payload (=ah chat-history show= decrypts it with the new email), re-keys the sync rows and listings, merges the duplicate by the §6.3 rules, moves the account rows, clears the profile's recorded email, and a second run reports =no-sessions=. A store write failure injected mid-run leaves the database byte-identical. Planned file: crates/ah-cli/tests/chat_history_reattribute_e2e.rs.
-  status: pending
-- test_name: e2e_reattribute_refuses_ambiguous_requests
-  description: =--from= equal to =--to=, a malformed email, a =--to= unknown for the provider without =--new-account=, a =--session= stored under another email, and a locked vault each exit 1 with the CLI page's error code and change nothing; with =--new-account= an email change moves the provider user id so the next fixture sweep of the new email proceeds. Planned file: crates/ah-cli/tests/chat_history_reattribute_e2e.rs.
-  status: pending
+  description: =ah browser-profiles import-cookies= (from a real Chromium cookie database of a source "Google Chrome") and =copy-cookies= remove =providerEmails= for each provider whose cookies they write and the top-level =email=, and keep the others; the next scripted sweep records what the provider reports. =ah desktop login-session= calls the same clearing routine after a completed login; it needs the Linux login harness and is not driven here.
+  file: crates/ah-cli/tests/chat_history_sync_state_e2e.rs
+  status: passing
+  falsifying_mutation: Removing the =clear_replaced_session_emails= call from =perform_import= leaves =providerEmails.chatgpt= (red); reverted byte-identically.
 - test_name: names the swept profile in the sign-in advice of a signed-out backfill
-  description: Electron host: a signed-out =requireAuthenticated= and a listing that ends signed out both answer =-32003= with advice naming the request's profile (=--profile <name>=, quoted when needed).
+  description: Electron host: a signed-out =requireAuthenticated= (=listConversationEnvelopes=) and a listing that ends signed out (=backfillRpcError= with =BackfillNotAuthenticatedError=) both answer =-32003= with advice naming the request's profile; Linux names =login-session --profile=, elsewhere the interactive =import-cookies --profile=, quoted when needed.
   file: electron-app/src/main/__tests__/automation-rpc.test.ts
-  status: pending
+  status: passing
+  falsifying_mutation: Dropping =--profile ${profile}= from =signInAdvice='s Linux form fails the =--profile profile-15= assertion (red); reverted byte-identically.
+- test_name: answers -32006 BrowserUnavailable for a browser that cannot start
+  description: Electron host: a failure while launching the window, loading the provider's page or attaching Playwright answers =-32006= with =data.stage= (=launch=, =page-load=, =attach=) and =timeoutMs=, for listing and read requests; an invalid profile path stays =-32602=.
+  file: electron-app/src/main/__tests__/automation-rpc.test.ts
+  status: passing
+  falsifying_mutation: Returning the original error from =browserUnavailableError= fails every stage (red); reverted byte-identically.
+
+*** Implementation Details
+
+*Implementation (2026-10-23, against =6e0365aaaf=).*
+
+- Store (=crates/ah-local-db/src/chat_history/status.rs=, new): =SweepReason= (the eleven codes, each naming its outcome, with the §7.1 legacy mapping), =BackfillOutcomeRecord= and =record_backfill_sweep_report= (one =INSERT … ON CONFLICT= that moves =last_success_at= only for =ok=/=partial= and =last_account_email= only when one was resolved), =list_backfill_profile_statuses=, and the plaintext-only status queries (=chat_session_counts=, =coding_session_count=, =account_sync_summaries= deduplicating across contexts, =list_account_throttles=, =conflicting_account_conversations= with the §6.3 detection). The six columns are added by =ALTER TABLE= guards in =ensure_schema= (=chat_history.rs=); no numbered migration changed. =sync.rs= only widens three helpers to the parent module.
+- Reasons (=chat_history_sync.rs=, =cloud_coding.rs=, =chat_history_cmd.rs=): =SweepStop= carries a reason and limit; =reason_of_host_failure= maps the RPC code (=-32003=, =-32006= with =timeoutMs= rounded up, =-32603= from a listing) or the transport error's type. The Electron RPC client's receive timeout is now a typed =RpcDeadlineElapsed= (its =Display= unchanged), and the backfill host thread (=run_backfill_host=) classifies start, ready, exit and call-timeout failures as =HostTransportError=. A sweep's outcome now follows its reason, so the CLI no longer falls back to matching "Not authenticated" in a message for the sweep. The text line names the reason (with its limit) in place of the error's first line.
+- §4.1.1 (=sweep_with_host=, =recorded_email_fallback=): the reported email, else the recorded one under the per-provider rule; only a reported email is persisted, and the top-level =email= is neither read nor written. The host (=automation-rpc.ts=, =reportedAccountEmail=) no longer falls back to the login label for ChatGPT and Claude. =import-cookies= and =copy-cookies= (=browser_profiles/commands.rs=, =clear_replaced_session_emails=) and a completed =login-session --service= clear the recorded emails through =clear_recorded_provider_emails=.
+- Host =-32006= (=openBackfillPage=): the launch, page-load (via an =onNavigate= hook of =openBrowserAutomationInstance=) and attach stages of the sync and =backfillThreads= sessions; an =InvalidParams= error stays as it is. Sign-in advice (=signInAdvice=) names =--profile=, with the non-Linux import form. The Claude listing's failed first page now also carries =providerUserId=.
+- Status (=crates/ah-cli/src/chat_history_status.rs=, new): =StatusData= → =build_report= → =render_text= / =render_details=; =execute_status= gathers the data and keeps computing the thirteen HBR6 JSON fields as before (the decrypting path is used only for =--json=).
+- Tests changed by the spec: =backfill_reports_unrecordable_throttle_window_as_error= now expects the text line to name =store-error=; =e2e_sync_state_accounts_do_not_share_listings= expects an unknown account to record its outcome (§7.1) and nothing else; the sync-state fixture's =write_profile= records =providerEmails= as a sweep would, since =email= is no longer read (it made =e2e_sync_state_throttle_is_shared_by_profiles_of_one_account= start a host).
+- Spec edits (review notes of 2026-10-23): kinds 1 to 3 without the dropped command; kind 1's =<old>= from =providerEmails=; kind 12 only while its window is open; the detail view's two-email section prints no command.
+
+*Sample default output* (the =e2e_status_summary_groups_attention_by_remedy= fixture, invented data, =TZ=UTC=, run at 05:12):
+
+#+begin_example
+Chat history: 9 conversations from 5 accounts
+Last successful sync: 05:12 (Claude, avery@example.test)
+
+ChatGPT
+  avery@example.test   2 conversations   last synced 05:12
+    signed in on 1 of 5 profiles · 2 up to date
+  b.lee@example.org   1 conversation   last synced: unknown
+    no profile signed in to it · 1 not yet confirmed by a listing
+  casey@example.test   2 conversations   last synced 05:12
+    signed in on 1 of 1 profile · 2 up to date
+  (account not yet known)   0 conversations   last synced: unknown
+    signed in on 0 of 4 profiles
+
+Claude
+  avery@example.test   3 conversations   last synced 05:12
+    signed in on 1 of 4 profiles · 1 up to date · 2 unreadable
+  b.lee@example.org   1 conversation   last synced: unknown
+    no profile signed in to it · 1 not yet confirmed by a listing
+  (account not yet known)   0 conversations   last synced: unknown
+    signed in on 0 of 2 profiles
+
+Gemini
+  avery@example.test   0 conversations   last synced: unknown
+    signed in on 1 of 1 profile · 2 waiting to be read
+    rate-limited until 07:12; 2 conversations deferred
+
+Needs attention (8)
+  1. 1 conversation is stored under two account emails (ChatGPT 1): avery@example.test, casey@example.test
+     These come from an older release; see ah chat-history status --details
+  2. 2 conversations are stored under b.lee@example.org, which no backfill has confirmed (ChatGPT 1, Claude 1; recorded via profile-5)
+     If you don't recognise it: ah chat-history list --browser-profile b.lee@example.org
+  3. 7 ChatGPT profiles are signed out: avery@example.test (profile-3), avery@example.test (profile-4), avery@example.test (profile-12), avery@example.test (profile-15), profile-8, profile-9 and 1 more
+     Sign in to each: ah desktop login-session --service chatgpt --profile <profile>
+  4. 1 Claude profile is signed out: avery@example.test (Google Chrome "Personal", claude-minted)
+     Re-import from its browser: ah browser-profiles import-cookies --profile claude-minted --from "Google Chrome:Personal"
+  5. 1 ChatGPT profile is signed in, but the provider did not name the account: profile-u
+     Run the backfill again; if it persists, sign in again: ah desktop login-session --service chatgpt --profile profile-u
+  6. 4 Claude profiles: couldn't start or connect to the browser (30s limit): avery@example.test (profile-2), avery@example.test (profile-6), default, profile-7
+     Retry: ah chat-history backfill --service claude --browser-profile profile-2,profile-6,default,profile-7; if it persists: ah health
+  7. 2 Claude conversations of avery@example.test could not be read after 5 attempts
+     Try them again: ah chat-history backfill --service claude --retry-unreadable
+  8. Gemini account avery@example.test is rate-limited until 07:12 (profile-1); 2 conversations deferred
+     Nothing to do: the next backfill after 07:12 resumes
+
+Details: ah chat-history status --details
+#+end_example
 
 *** Modules to Study & Entry Points
 
-- crates/ah-cli/src/chat_history_cmd.rs: =execute_status= (the HBR6 output this replaces; =sync_context_labels= prints "(not listed)"), =execute_backfill= (outcome recording after the window rules, =record_backfill_sweep_outcome=), =read_profile_metadata_email= and =persist_profile_metadata_email= (the fallback chain §4.1.1 removes).
-- crates/ah-cli/src/chat_history_sync.rs: =sweep_with_host= (email resolution, the email-change stop, =SweepStop= kinds the reasons map from).
-- crates/ah-cli/src/chat_history_staleness.rs: =import_command= (the re-import remedy's exact form).
-- crates/ah-local-db/src/chat_history/sync.rs: =sync_status= (dedups per context only), =rekey_sync_row=, the §6.3 merge and =resolve_alias=, =list_sync_account_states=.
-- crates/ah-local-db/src/chat_history.rs: =ensure_schema= (the =ALTER TABLE= guards), =record_backfill_sweep_outcome=, =build_session_aad= (binds no email), the legacy =record_backfill_sweep_success= / =record_backfill_failure= (no callers since =0566dc8c6b=).
-- electron-app/src/main/automation-rpc.ts: =JsonRpcErrorCode= (=-32006= is the next free code), =requireAuthenticated=, =backfillRpcError=, =emailInLoginLabel=.
+- crates/ah-cli/src/chat_history_status.rs: =build_report= (accounts, attribution, the attention groups), =render_text=, =render_details=.
+- crates/ah-cli/src/chat_history_cmd.rs: =execute_status=, =execute_backfill= (=record_sweep_report= after the window rules), =read_profile_metadata_email=, =persist_profile_metadata_email=, =clear_recorded_provider_emails=.
+- crates/ah-cli/src/chat_history_sync.rs: =sweep_with_host=, =recorded_email_fallback=, =reason_of_host_failure=.
+- crates/ah-cli/src/cloud_coding.rs: =run_backfill_host=, =HostTransportError=, =RpcDeadlineElapsed=.
+- crates/ah-local-db/src/chat_history/status.rs: =SweepReason=, =record_backfill_sweep_report=, the status queries.
+- electron-app/src/main/automation-rpc.ts: =openBackfillPage=, =browserUnavailableError=, =signInAdvice=, =reportedAccountEmail=.
 
 *** Outstanding Tasks
 
-- Operator decisions: approve =reattribute= and =--new-account=; approve =-32006=; whether to repair the two wrongly attributed conversations in the operator's database by hand now or wait for =reattribute=; the read-only checks D1 to D4 on that database, which settle whether the §4.1.1 defects caused them.
+- The replacement deliverables for the dropped re-attribution (the one-time repair procedure for stores written by older releases, and re-keying an email change by provider user id) are added by a later spec revision; HBR7 stays =in_progress= until then.
+- The =login-session= half of =e2e_replacing_a_session_clears_the_recorded_email= runs where the Linux login harness is available.
+- Operator: the read-only checks D1 to D4 on the operator's database (whether the §4.1.1 defects caused the two wrongly attributed conversations).
+- =backfill_names_stale_session_to_refresh= (HBR2) fails at =6e0365aaaf= too, since =52fe58a750= refuses its Google session cookies on push as device-bound; not caused by HBR7 (issues/2026-10-23-backfill-stale-session-test-pushes-google-cookies-the-sync-policy-refuses.org).
