@@ -891,7 +891,7 @@ pub struct ServerConfig {
 
     /// `[llm-proxy] allow-plain-http`: issue device and service proxy tokens
     /// to requests that reached the server over plain HTTP from another host
-    /// (`specs/Remote-LLM-Proxy.md` § Device authentication, decision Q29).
+    /// (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication, decision Q29).
     /// `false` by default: such a request is refused with `403`
     /// `llm_proxy_plain_http_refused`, because the issue response carries
     /// the token.

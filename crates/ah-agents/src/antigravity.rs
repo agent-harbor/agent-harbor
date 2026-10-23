@@ -444,6 +444,95 @@ async fn read_token_file(path: &Path) -> Result<serde_json::Value, String> {
     validate_stored_token(&content).map_err(|reason| format!("invalid: {reason}"))
 }
 
+/// The prefix Google issues installed-app OAuth client secrets with, built
+/// from parts so the literal never appears in this repository (committing a
+/// secret, or a secret-shaped string, is forbidden). The secret itself is
+/// never hard-coded: it is scanned out of the installed agy binary at
+/// custody time (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy),
+/// decision Q32), because agy's login files do not carry it.
+const AGY_OAUTH_SECRET_PREFIX: &str = concat!("GOCS", "PX-");
+
+/// The length of the part of an installed-app client secret after
+/// [`AGY_OAUTH_SECRET_PREFIX`]: Google issues them as the prefix and 28
+/// characters of `[A-Za-z0-9_-]` (35 in all), the shape every secret in agy
+/// 1.4.5 has.
+const AGY_OAUTH_SECRET_BODY_LEN: usize = 28;
+
+/// Every distinct Google OAuth client secret embedded in `binary` (an agy
+/// executable), in the order found. agy embeds more than one, and nothing in
+/// the file reliably pairs a secret with a client id, so the proxy records
+/// all candidates and tries each at refresh (`ah_credentials::google_login`).
+///
+/// Each secret is cut at its fixed length rather than matched to the end of
+/// the run of secret characters: agy is a Go program, and Go lays its string
+/// literals out back to back with no separator, so a secret is directly
+/// followed by the next literal (observed in agy 1.4.5: one secret followed
+/// by a lowercase word, two secrets adjacent to each other). A greedy match
+/// would record strings Google rejects as `invalid_client`.
+pub fn extract_google_oauth_secrets(binary: &[u8]) -> Vec<String> {
+    let prefix = AGY_OAUTH_SECRET_PREFIX.as_bytes();
+    let is_secret_byte = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = binary[at..].windows(prefix.len()).position(|window| window == prefix)
+    {
+        let start = at + offset;
+        let body_start = start + prefix.len();
+        at = body_start;
+        let Some(body) = binary.get(body_start..body_start + AGY_OAUTH_SECRET_BODY_LEN) else {
+            continue;
+        };
+        // A body holding the prefix is a shorter string followed by another
+        // secret, not a secret.
+        if !body.iter().all(is_secret_byte) || body.windows(prefix.len()).any(|w| w == prefix) {
+            continue;
+        }
+        // The body bytes are ASCII, so the conversion cannot fail.
+        if let Ok(secret) = std::str::from_utf8(&binary[start..body_start + body.len()]) {
+            if !out.iter().any(|existing| existing == secret) {
+                out.push(secret.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the agy binary for OAuth-client extraction: `AH_AGY_BINARY`, else
+/// `AH_ANTIGRAVITY_BINARY`, else `agy` on `PATH`.
+fn agy_binary_for_oauth() -> Option<PathBuf> {
+    for var in ["AH_AGY_BINARY", "AH_ANTIGRAVITY_BINARY"] {
+        if let Some(value) = std::env::var_os(var) {
+            let value = value.to_string_lossy();
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    which::which("agy").ok()
+}
+
+/// The agy Google OAuth client (its secret candidates) read from the
+/// installed agy binary, with the public consumer client id
+/// ([`ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID`]). `None` when no
+/// agy binary is found or it embeds no such secret. Recorded alongside
+/// an agy login when it is taken into custody on a proxy store, so the
+/// remote proxy can refresh the Google access token without a hard-coded
+/// secret (decision Q32).
+pub fn agy_google_oauth_client() -> Option<ah_credentials::google_login::AgyOauthClient> {
+    agy_google_oauth_client_from_binary(&agy_binary_for_oauth()?)
+}
+
+/// [`agy_google_oauth_client`] for an explicit binary path (tests, and the
+/// real-binary extraction under test).
+pub fn agy_google_oauth_client_from_binary(
+    path: &Path,
+) -> Option<ah_credentials::google_login::AgyOauthClient> {
+    let bytes = std::fs::read(path).ok()?;
+    let secrets = extract_google_oauth_secrets(&bytes);
+    ah_credentials::google_login::AgyOauthClient::new(None, &serde_json::Value::from(secrets))
+}
+
 /// Unified executor for AntiGravity CLI (agy).
 pub struct AntiGravityAgent {
     binary_path: String,
@@ -1517,5 +1606,76 @@ mod tests {
                 "{invented} is not part of agy's environment surface; {log_context}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod google_oauth_tests {
+    use super::*;
+
+    #[test]
+    fn extract_finds_distinct_installed_app_secrets_in_order() {
+        // A synthetic buffer: the prefix is built from parts so no
+        // secret-shaped literal appears in the source.
+        let prefix = AGY_OAUTH_SECRET_PREFIX;
+        let a = format!("{prefix}AAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let b = format!("{prefix}BBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x00noise");
+        buf.extend_from_slice(a.as_bytes());
+        buf.extend_from_slice(b"\xff\x00mid");
+        buf.extend_from_slice(b.as_bytes());
+        buf.extend_from_slice(b"\x00");
+        // A duplicate of `a` is not listed twice.
+        buf.extend_from_slice(a.as_bytes());
+        buf.extend_from_slice(b"\x00");
+        // Too short to match.
+        buf.extend_from_slice(format!("{prefix}short").as_bytes());
+        let found = extract_google_oauth_secrets(&buf);
+        assert_eq!(found, vec![a, b]);
+
+        let client = ah_credentials::google_login::AgyOauthClient::new(
+            None,
+            &serde_json::Value::from(found),
+        )
+        .expect("a client from the candidates");
+        assert_eq!(
+            client.client_id,
+            ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID
+        );
+        assert_eq!(client.client_secret_candidates.len(), 2);
+
+        assert!(extract_google_oauth_secrets(b"nothing here").is_empty());
+        assert!(
+            ah_credentials::google_login::AgyOauthClient::new(
+                None,
+                &serde_json::Value::from(Vec::<String>::new())
+            )
+            .is_none()
+        );
+    }
+
+    /// Go lays string literals out back to back, so in agy 1.4.5 one secret
+    /// is directly followed by a lowercase word and two secrets are adjacent.
+    /// Each is cut at its fixed length, never extended into the neighbour.
+    #[test]
+    fn extract_cuts_secrets_out_of_adjacent_go_string_literals() {
+        let prefix = AGY_OAUTH_SECRET_PREFIX;
+        let a = format!("{prefix}a1Bc2de-fGh3IjKlM4nOpQrS5tU6");
+        let b = format!("{prefix}V7wXyZ8-aBcDeFgH9iJkLmNoPq0r");
+        let c = format!("{prefix}s1TuV2wXy_Z3aBcD4eFgH5iJkL6m");
+        assert_eq!(a.len(), 35);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"not connected");
+        buf.extend_from_slice(a.as_bytes());
+        buf.extend_from_slice(b"error%sOAuth: failed");
+        buf.extend_from_slice(b.as_bytes());
+        buf.extend_from_slice(c.as_bytes());
+        buf.extend_from_slice(b" name in Mcp");
+        // A secret-shaped string cut short by another prefix is not one.
+        buf.extend_from_slice(format!("{prefix}short{prefix}").as_bytes());
+        let found = extract_google_oauth_secrets(&buf);
+        assert_eq!(found, vec![a, b, c]);
+        assert!(found.iter().all(|secret| secret.len() == 35));
     }
 }

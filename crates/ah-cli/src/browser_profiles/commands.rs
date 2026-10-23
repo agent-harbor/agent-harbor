@@ -1348,6 +1348,27 @@ fn detect_services_from_cookies(cookies: &[browser_credentials_migration::Cookie
     services
 }
 
+/// Forget the account emails `metadata.json` records for every backfill
+/// provider whose cookies were just written into `profile_dir`
+/// (`specs/Chat-History-Sync-State.md` §4.1.1 "Replacing a session clears
+/// its email"), so the next `ah chat-history backfill` records what the
+/// provider reports for the new session instead of the previous account's
+/// email. Best effort, like the metadata sync around it: a failed write is a
+/// warning.
+#[allow(clippy::disallowed_methods)]
+fn clear_replaced_session_emails(profile_dir: &Path, written: &[Cookie]) {
+    let mut providers: Vec<&str> = written
+        .iter()
+        .flat_map(|cookie| crate::chat_history_cmd::providers_of_cookie_host(&cookie.domain))
+        .collect();
+    providers.sort_unstable();
+    providers.dedup();
+    if let Err(e) = crate::chat_history_cmd::clear_recorded_provider_emails(profile_dir, &providers)
+    {
+        eprintln!("  Warning: cannot clear the recorded account emails in metadata.json: {e:#}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::read_chromium_local_state_info;
@@ -1394,26 +1415,5 @@ mod tests {
             read_chromium_local_state_info(dir.path(), "Default"),
             (None, None)
         );
-    }
-}
-
-/// Forget the account emails `metadata.json` records for every backfill
-/// provider whose cookies were just written into `profile_dir`
-/// (`specs/Chat-History-Sync-State.md` §4.1.1 "Replacing a session clears
-/// its email"), so the next `ah chat-history backfill` records what the
-/// provider reports for the new session instead of the previous account's
-/// email. Best effort, like the metadata sync around it: a failed write is a
-/// warning.
-#[allow(clippy::disallowed_methods)]
-fn clear_replaced_session_emails(profile_dir: &Path, written: &[Cookie]) {
-    let mut providers: Vec<&str> = written
-        .iter()
-        .flat_map(|cookie| crate::chat_history_cmd::providers_of_cookie_host(&cookie.domain))
-        .collect();
-    providers.sort_unstable();
-    providers.dedup();
-    if let Err(e) = crate::chat_history_cmd::clear_recorded_provider_emails(profile_dir, &providers)
-    {
-        eprintln!("  Warning: cannot clear the recorded account emails in metadata.json: {e:#}");
     }
 }

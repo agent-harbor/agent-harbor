@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The `[llm-proxy]` section: a **remote** LLM API proxy the device's agents
-//! route through (`specs/Remote-LLM-Proxy.md` § "Client side";
+//! route through (`specs/Remote-LLM-Proxy-Launch.md` § "Client side";
 //! `specs/Configuration.md` § "`[llm-proxy]` Section"; milestone M4 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
@@ -24,6 +24,13 @@
 //! - `allow-plain-http` (default `false`) lets `ah` request a proxy token from
 //!   a server whose URL is plain `http://` to a non-loopback host (decision
 //!   Q29); it does not take part in selecting remote mode.
+//! - `direct-agents` and `unserved-agents` scope remote mode per agent
+//!   (decision Q31, `specs/Remote-LLM-Proxy-Launch.md` § "Which agents remote mode
+//!   applies to"): a listed agent always launches directly, and with
+//!   `unserved-agents = "direct"` an agent the proxy has no account for
+//!   falls back to a direct launch. Neither selects remote mode, and every
+//!   such launch is announced by the launcher; [`LlmProxyConfig::launches_directly`]
+//!   and [`UnservedAgents`] carry the decision.
 //!
 //! The section only carries and validates values. Whether a launch uses the
 //! remote proxy at all is [`select_llm_proxy_mode`] (decision Q5): remote mode
@@ -98,7 +105,7 @@ pub struct LlmProxyConfig {
 
     /// Allow requesting a device or service proxy token from a server whose
     /// URL is plain `http://` to a non-loopback host (decision Q29 of
-    /// `specs/Remote-LLM-Proxy.md` § Device authentication). The issue
+    /// `specs/Remote-LLM-Proxy-Trust.md` § Device authentication). The issue
     /// response carries the token, so this is only for a network that
     /// protects the traffic itself. Setting it alone does not turn remote
     /// mode on.
@@ -106,6 +113,85 @@ pub struct LlmProxyConfig {
     /// Key: `llm-proxy.allow-plain-http`
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_plain_http: bool,
+
+    /// Agents that launch directly, with the device's own login and the
+    /// local capture proxy, even when remote mode is on (decision Q31). The
+    /// names are those `--agent` takes (`agy`, `cursor-cli`, …), stored in
+    /// their canonical form; an unknown name is refused. Setting the key
+    /// alone does not turn remote mode on.
+    ///
+    /// Key: `llm-proxy.direct-agents`
+    #[serde(
+        default,
+        deserialize_with = "deserialize_direct_agents",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub direct_agents: Vec<String>,
+
+    /// What a remote-mode launch without `--account` does when the proxy
+    /// answers that it has no account for the agent
+    /// (`remote_proxy_no_account`): fail (the default) or launch directly
+    /// (decision Q31). No other refusal is affected.
+    ///
+    /// Key: `llm-proxy.unserved-agents`
+    #[serde(default, skip_serializing_if = "UnservedAgents::is_default")]
+    pub unserved_agents: UnservedAgents,
+}
+
+/// `llm-proxy.unserved-agents`: what a remote-mode launch does when the proxy
+/// serves no account of the agent (decision Q31).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnservedAgents {
+    /// The launch fails, as for every other refusal (the default).
+    #[default]
+    Fail,
+    /// The launch falls back to a direct launch with the device's own login,
+    /// announced on stderr.
+    Direct,
+}
+
+impl UnservedAgents {
+    fn is_default(&self) -> bool {
+        *self == Self::Fail
+    }
+}
+
+impl LlmProxyConfig {
+    /// Whether `agent` is listed in `direct-agents` (decision Q31): it then
+    /// launches directly even in remote mode.
+    pub fn launches_directly(&self, agent: ah_domain_types::AgentSoftware) -> bool {
+        self.direct_agents.iter().any(|name| name == agent.cli_arg())
+    }
+}
+
+/// Parse one `direct-agents` entry: an agent name `--agent` accepts (any of
+/// its spellings), returned in its canonical form
+/// ([`ah_domain_types::AgentSoftware::cli_arg`]).
+pub fn parse_direct_agent(value: &str) -> Result<String, LlmProxyConfigError> {
+    value
+        .trim()
+        .parse::<ah_domain_types::AgentSoftware>()
+        .map(|agent| agent.cli_arg().to_string())
+        .map_err(|_| LlmProxyConfigError::UnknownDirectAgent {
+            value: value.to_string(),
+        })
+}
+
+fn deserialize_direct_agents<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let names = Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default();
+    let mut agents: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let agent = parse_direct_agent(&name).map_err(serde::de::Error::custom)?;
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
+    Ok(agents)
 }
 
 /// A refused `[llm-proxy]` value or `--llm-api-proxy-url` value.
@@ -133,6 +219,11 @@ pub enum LlmProxyConfigError {
         /// Why it was rejected.
         reason: &'static str,
     },
+    /// A `direct-agents` entry is not an agent name.
+    UnknownDirectAgent {
+        /// The rejected value.
+        value: String,
+    },
 }
 
 impl fmt::Display for LlmProxyConfigError {
@@ -155,6 +246,11 @@ impl fmt::Display for LlmProxyConfigError {
                 f,
                 "--llm-api-proxy-url {value:?} must be the remote LLM proxy's https:// origin \
                  because the [llm-proxy] section is configured: {reason}"
+            ),
+            Self::UnknownDirectAgent { value } => write!(
+                f,
+                "llm-proxy direct-agents entry {value:?} is not an agent name (use the names \
+                 --agent takes, for example \"agy\" or \"cursor-cli\")"
             ),
         }
     }
@@ -368,7 +464,7 @@ pub enum LlmProxyMode {
 /// | absent, or none of those keys       | given | `/prepare-session` at the flag (unchanged) |
 /// | no `url`                            | none  | off                                        |
 ///
-/// This follows `specs/Remote-LLM-Proxy.md` § "Client side" ("when
+/// This follows `specs/Remote-LLM-Proxy-Launch.md` § "Client side" ("when
 /// `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given)") while
 /// keeping the bare flag's `/prepare-session` behaviour, which benchmarks
 /// rely on: the flag means the remote proxy only where the configuration
@@ -595,6 +691,50 @@ mod tests {
         assert!(!schema_accepts(wrong_type), "and refused by the schema");
     }
 
+    /// Decision Q31: `direct-agents` names agents by any spelling `--agent`
+    /// takes and stores them canonically, refuses unknown names, and neither
+    /// key selects remote mode.
+    #[test]
+    fn llm_proxy_agent_scope_keys_validate_and_select_nothing() {
+        use ah_domain_types::AgentSoftware;
+        let text = "[llm-proxy]\nurl = \"https://proxy.example.com\"\n\
+                    direct-agents = [\"agy\", \"Cursor-CLI\", \"agy\"]\nunserved-agents = \"direct\"\n";
+        let parsed = section(text).expect("valid").expect("present");
+        assert_eq!(parsed.direct_agents, vec!["agy", "cursor-cli"]);
+        assert_eq!(parsed.unserved_agents, UnservedAgents::Direct);
+        assert!(parsed.launches_directly(AgentSoftware::AntiGravity));
+        assert!(parsed.launches_directly(AgentSoftware::CursorCli));
+        assert!(!parsed.launches_directly(AgentSoftware::Claude));
+        assert!(schema_accepts(text), "the schema accepts both keys");
+
+        let defaults = section("[llm-proxy]\nurl = \"https://proxy.example.com\"\n")
+            .expect("valid")
+            .expect("present");
+        assert!(defaults.direct_agents.is_empty());
+        assert_eq!(
+            defaults.unserved_agents,
+            UnservedAgents::Fail,
+            "fail by default"
+        );
+
+        let unknown = "[llm-proxy]\ndirect-agents = [\"not-an-agent\"]\n";
+        let error = section(unknown).expect_err("an unknown agent is refused");
+        assert!(error.contains("not-an-agent"), "{error}");
+        let bad_policy = "[llm-proxy]\nunserved-agents = \"fallback\"\n";
+        assert!(section(bad_policy).is_err());
+        assert!(!schema_accepts(bad_policy), "and refused by the schema");
+
+        let only =
+            section("[llm-proxy]\ndirect-agents = [\"agy\"]\nunserved-agents = \"direct\"\n")
+                .expect("valid")
+                .expect("present");
+        assert_eq!(
+            select_llm_proxy_mode(Some(&only), None),
+            Ok(LlmProxyMode::Off),
+            "the scope keys alone do not turn remote mode on"
+        );
+    }
+
     #[test]
     fn mode_selection_follows_decision_q5() {
         let configured = LlmProxyConfig {
@@ -602,6 +742,8 @@ mod tests {
             server: Some("home".into()),
             ca_sha256: Some(PIN.into()),
             allow_plain_http: false,
+            direct_agents: Vec::new(),
+            unserved_agents: Default::default(),
         };
         // A bare --llm-api-proxy-url keeps /prepare-session.
         assert_eq!(

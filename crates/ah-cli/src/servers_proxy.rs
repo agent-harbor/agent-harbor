@@ -173,7 +173,7 @@ pub fn this_device_id(config: &ConfigResult) -> Result<String> {
 
 /// The human lines of `ah servers proxy status` for the credential store the
 /// proxy serves and the rotating logins it holds
-/// (`specs/Remote-LLM-Proxy.md` § Sync of held logins). Names, device ids, a
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins). Names, device ids, a
 /// fingerprint and states only, as the server reports them.
 pub fn custody_lines(registration: &LlmProxyRegistration) -> Vec<String> {
     let mut lines = Vec::new();
@@ -553,6 +553,9 @@ impl ServersProxyArgs {
                         &IssueServiceTokenRequest {
                             name,
                             expires_in_seconds,
+                            // `account-limits:write` is minted by the remote
+                            // proxy's limit reporting (Account Limits AL17).
+                            scopes: Vec::new(),
                         },
                     )
                     .await

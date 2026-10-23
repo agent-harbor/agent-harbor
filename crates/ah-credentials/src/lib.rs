@@ -12,6 +12,7 @@
 //! - Health verification with telemetry collection (M6)
 pub mod account_limits;
 pub mod cdp_enrollment;
+pub mod cdp_login;
 pub mod cdp_mint;
 pub mod claude;
 pub mod claude_email_login;
@@ -21,8 +22,10 @@ pub mod custody;
 pub mod email_imap_source;
 pub mod email_link;
 pub mod enrollment;
+pub mod enrollment_progress;
 pub mod error;
 pub mod forwarding_setup;
+pub mod google_login;
 pub mod health;
 pub mod held;
 pub mod held_placeholder;

@@ -1949,6 +1949,63 @@ fn antigravity_trajectory_stores_are_discovered_once_and_convert() {
     assert_eq!(report["store_files"]["anti-gravity"]["pb"], 4, "{report:#}");
 }
 
+/// FSA2w G2: an AntiGravity conversation whose database records no
+/// workspace (eli-pc held two) has a working directory when every entry
+/// `agy`'s prompt history (`history.jsonl`) keeps for it names the same one,
+/// and the audit's provenance counts it; one whose entries disagree has
+/// none. Before the fix the identity read only the database, and both were
+/// counted among the sessions without a cwd.
+#[test]
+fn antigravity_workspace_recorded_only_in_the_prompt_history_is_a_cwd() {
+    use ah_agents::agy_session::trajectory::fixture::{
+        FixtureStep, source, status, step_type, write_database,
+    };
+    let mut log = FailureLog::new("session_file_audit", "agy_history_workspace");
+    let fixture = Fixture::new();
+    let root = fixture.root.join(".gemini/antigravity-cli");
+    let agreeing = "0b0e2f8e-7777-4777-8777-0000000000e1";
+    let disagreeing = "0b0e2f8e-7777-4777-8777-0000000000e2";
+    for (id, created_at) in [(agreeing, 1_790_000_300), (disagreeing, 1_790_000_400)] {
+        write_database(
+            &root.join("conversations").join(format!("{id}.db")),
+            id,
+            &[FixtureStep {
+                step_type: step_type::USER_INPUT,
+                status: status::DONE,
+                source: source::USER_EXPLICIT,
+                created_at,
+                user_query: Some(format!("hi {SECRET}")),
+                ..FixtureStep::default()
+            }],
+        );
+    }
+    std::fs::write(
+        root.join("history.jsonl"),
+        jsonl(&[
+            json!({"conversationId": agreeing, "display": "x", "timestamp": 1,
+                   "workspace": "C:\\w\\p"}),
+            json!({"conversationId": disagreeing, "display": "x", "timestamp": 2,
+                   "workspace": "C:\\w\\p"}),
+            json!({"conversationId": agreeing, "display": "y", "timestamp": 3,
+                   "workspace": "C:\\w\\p"}),
+            json!({"conversationId": disagreeing, "display": "y", "timestamp": 4,
+                   "workspace": "C:\\w\\q"}),
+        ]),
+    )
+    .expect("write prompt history");
+    fixture.settle();
+
+    let (output, report) = fixture.audit_json(&mut log, None);
+    assert_no_content(&output, "audit --json of AntiGravity stores", &fixture.root);
+    let agy = agent_counts(&report, "anti-gravity");
+    assert_eq!(agy["sessions"], 2, "{report:#}");
+    assert_eq!(agy["parse_failures"], 0, "{report:#}");
+    assert_eq!(
+        agy["sessions_without_cwd"], 1,
+        "only the conversation whose history disagrees: {report:#}"
+    );
+}
+
 /// The legacy Goose JSONL session (Goose 1.0-1.9, `sessions/<stem>.jsonl`) of
 /// FSA2m class M8: a `SessionMetadata` header with no session id, and
 /// messages whose tool request and response are wrapped in Goose's

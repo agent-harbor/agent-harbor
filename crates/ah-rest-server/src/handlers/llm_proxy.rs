@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The remote LLM proxy's server side (`specs/Remote-LLM-Proxy.md`
+//! The remote LLM proxy's server side (`specs/Remote-LLM-Proxy-Trust.md`
 //! § Device authentication, § Certificate distribution;
 //! `specs/REST-Service/API.md` § "Remote LLM Proxy"; milestone M3 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
@@ -69,7 +69,7 @@ use sha2::{Digest as _, Sha256};
 
 use ah_local_db::{
     DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
-    ProxyTokenKind, ProxyTokenRow, TenantContext,
+    ProxyTokenKind, ProxyTokenRow, SERVICE_TOKEN_SCOPES, TenantContext,
 };
 use ah_rest_api_contract::{
     IssueDeviceTokenRequest, IssueServiceTokenRequest, IssuedLlmProxyToken,
@@ -110,7 +110,7 @@ const MAX_URL_LEN: usize = 2048;
 const MAX_CONSTRAINT_ENTRIES: usize = 256;
 const MAX_CONSTRAINT_LEN: usize = 253;
 /// Bounds of the custody fields of a registration
-/// (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
 const MAX_HELD_ACCOUNTS: usize = 512;
 const MAX_CUSTODY_NAME_LEN: usize = 128;
 
@@ -170,7 +170,7 @@ fn require_authenticated_deployment(state: &AppState) -> ServerResult<()> {
     }
 }
 
-/// Decision Q29 (`specs/Remote-LLM-Proxy.md` § Device authentication): refuse
+/// Decision Q29 (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication): refuse
 /// to put a token value in a response that would cross a network in plain
 /// HTTP, unless the server's `[llm-proxy] allow-plain-http` allows it.
 ///
@@ -313,6 +313,7 @@ fn summary(row: &ProxyTokenRow, now: i64) -> LlmProxyTokenSummary {
         revoked_at: row.revoked_at.map(time_of),
         device_revoked: row.device_revoked,
         active: row.is_active_at(now),
+        scopes: row.scopes.clone(),
     }
 }
 
@@ -378,6 +379,7 @@ pub async fn issue_device_token(
             user_id: principal.user_id.as_deref(),
             created_at: now,
             expires_at: Some(expires_at),
+            scopes: "",
         })
         .await?;
     if let Err(DeviceTokenRefusal::DeviceRevoked) = inserted {
@@ -441,6 +443,7 @@ pub async fn issue_service_token(
             )));
         }
     }
+    let scopes = service_token_scopes(&request.scopes)?;
     let org_id = tenant.org_id().as_str();
     let token = mint_token(LLM_PROXY_SERVICE_TOKEN_PREFIX);
     let digest = token_sha256(&token);
@@ -458,6 +461,7 @@ pub async fn issue_service_token(
             user_id: principal.user_id.as_deref(),
             created_at: now,
             expires_at,
+            scopes: &scopes,
         })
         .await?;
     tracing::info!(target: "ah_audit", event = "llm_proxy_service_token_issued", org_id, %token_id, "minted a proxy service token");
@@ -642,15 +646,35 @@ pub async fn allow_device(
     }))
 }
 
+/// The scopes of a service token to mint, space-separated as stored: each
+/// one known ([`SERVICE_TOKEN_SCOPES`]), each once.
+fn service_token_scopes(requested: &[String]) -> ServerResult<String> {
+    let mut scopes: Vec<&str> = Vec::new();
+    for scope in requested.iter().map(|scope| scope.trim()) {
+        if !SERVICE_TOKEN_SCOPES.contains(&scope) {
+            return Err(ServerError::BadRequest(format!(
+                "unknown service token scope {scope:?}; known: {}",
+                SERVICE_TOKEN_SCOPES.join(", ")
+            )));
+        }
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    Ok(scopes.join(" "))
+}
+
 /// The proxy a service-token request comes from.
-struct ServiceCaller {
-    org_id: String,
-    token_id: String,
+pub(crate) struct ServiceCaller {
+    pub(crate) org_id: String,
+    pub(crate) token_id: String,
+    /// The token's scopes.
+    pub(crate) scopes: Vec<String>,
 }
 
 /// Authenticate a service-token request: `Authorization: Bearer ahps_…`
 /// naming an active service token. Everything else is `401`.
-async fn authenticate_service(
+pub(crate) async fn authenticate_service(
     state: &AppState,
     headers: &HeaderMap,
 ) -> ServerResult<ServiceCaller> {
@@ -676,6 +700,7 @@ async fn authenticate_service(
     Ok(ServiceCaller {
         org_id: row.org_id,
         token_id: row.token_id,
+        scopes: row.scopes,
     })
 }
 

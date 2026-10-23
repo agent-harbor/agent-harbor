@@ -1261,6 +1261,21 @@ fn find_node_connect_shim() -> Option<PathBuf> {
     None
 }
 
+/// The local proxy's device CA directory, on a platform that has one
+/// (macOS) and only when its certificate exists
+/// (`llm_api_proxy::device_ca`; `specs/Remote-LLM-Proxy-Trust.md` § CA trust
+/// and key custody).
+fn local_device_ca_dir() -> Option<PathBuf> {
+    if !llm_api_proxy::device_ca::platform_uses_device_ca(
+        ah_proxy_ca_custody::CustodyPlatform::current(),
+    ) {
+        return None;
+    }
+    let state_dir = crate::llm_proxy_client::default_state_dir().ok()?;
+    let dir = llm_api_proxy::device_ca::device_ca_dir(&state_dir);
+    dir.join(llm_api_proxy::remote::state::CA_CERT_FILE).is_file().then_some(dir)
+}
+
 fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
     // Node.js-based clients need the Node connect-redirection shim (the native
     // LD_PRELOAD connect hook does not reliably intercept Node's libuv TLS path).
@@ -1584,6 +1599,15 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    // RLP-AREQ2: on macOS the listener signs with the device CA that the
+    // installation trusted, so agents that verify only against the system
+    // trust settings (Go agents such as agy) accept it. The proxy falls back
+    // to a per-session CA, with a warning naming `ah health fix-proxy-trust`,
+    // when the device CA is unusable; nothing here changes any trust.
+    if let Some(dir) = local_device_ca_dir() {
+        wrapper_args.push("--device-ca-dir".to_string());
+        wrapper_args.push(dir.to_string_lossy().to_string());
+    }
     // TPWI **M20** deliverable 2. The plaintext request/response writer is no
     // longer on by default in the proxy — `monitoring.plaintext-artifacts`'s
     // declared default is off, which the launcher had never honoured — so a
@@ -1884,16 +1908,33 @@ pub(crate) fn with_proxy_note_args(
     wrapper_args
 }
 
+/// Where a capture wrapper's limit recorder sends its observations
+/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+/// proxy", "Sink").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountLimitsSink {
+    /// Sink (a), a launch on the host (milestone AL2b): the daemon database
+    /// (`ah_local_db::Database::default_daemon_path`), which the wrapper
+    /// writes directly.
+    Database(PathBuf),
+    /// Sink (b), a sandboxed launch (milestone AL2c): the daemon's ingest
+    /// route on its token-only session listener, with the limit-ingest
+    /// capability the daemon minted for this session. The sandbox hides the
+    /// database; neither the token nor the URL is ever an argv element
+    /// ([`with_account_limits_env`]).
+    SessionListener(ah_server::rpc::client::SessionIngestCapability),
+}
+
 /// What a capture-wrapped launch hands the wrapper's limit recorder
 /// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
-/// proxy", milestone AL2b): the daemon database the observations go to, this
+/// proxy", milestones AL2b and AL2c): where the observations go, this
 /// device's id, and the stored account (of `agent`) whose credential the
 /// launch projected, so that every observation is attributed to
 /// `<agent>:<account>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountLimitsRecording {
-    /// The daemon database (`ah_local_db::Database::default_daemon_path`).
-    pub database: PathBuf,
+    /// Where the observations go.
+    pub sink: AccountLimitsSink,
     /// This device's id, as the base-URL proxy path stamps it.
     pub device_id: String,
     /// The agent whose account the observations name.
@@ -1952,7 +1993,51 @@ impl AccountLimitsRecording {
             return None;
         };
         Some(Self {
-            database: database.to_path_buf(),
+            sink: AccountLimitsSink::Database(database.to_path_buf()),
+            device_id,
+            agent,
+            account: account.to_string(),
+        })
+    }
+
+    /// The recording of a sandboxed launch (milestone AL2c), whose wrapper
+    /// posts to the daemon's session listener with `capability` (sink (b)),
+    /// or `None` — and a debug line saying why — without a stored account,
+    /// a capability or a device id. The capability is asked only for a
+    /// stored account (`capability` is not called otherwise), since minting
+    /// one costs a round trip to the daemon.
+    pub async fn for_session_listener<F, Fut>(
+        agent: AgentSoftware,
+        account: Option<&str>,
+        capability: F,
+        device_id: impl FnOnce() -> Option<String>,
+    ) -> Option<Self>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Option<ah_server::rpc::client::SessionIngestCapability>>,
+    {
+        let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) else {
+            tracing::debug!(
+                %agent,
+                "account limits: the sandboxed launch runs on no stored account, so its capture \
+                 wrapper records no limits"
+            );
+            return None;
+        };
+        let Some(device_id) =
+            device_id().map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
+        else {
+            tracing::debug!(
+                %agent,
+                "account limits: no device id, so the capture wrapper records no limits"
+            );
+            return None;
+        };
+        let qualified =
+            ah_account_limits::account_id(agent, ah_domain_types::account_label(account));
+        let capability = capability(qualified).await?;
+        Some(Self {
+            sink: AccountLimitsSink::SessionListener(capability),
             device_id,
             agent,
             account: account.to_string(),
@@ -2000,11 +2085,16 @@ pub(crate) fn with_account_limits_args(
             arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
         })
     });
+    let sink = match &recording.sink {
+        AccountLimitsSink::Database(database) => {
+            format!("--account-limits-database={}", database.to_string_lossy())
+        }
+        // The coordinates travel in the wrapper's environment
+        // (`with_account_limits_env`), never here: argv is world-readable.
+        AccountLimitsSink::SessionListener(_) => "--account-limits-ingest".to_string(),
+    };
     let mut inserted = vec![
-        format!(
-            "--account-limits-database={}",
-            recording.database.to_string_lossy()
-        ),
+        sink,
         format!("--account-limits-device-id={}", recording.device_id),
         format!("--account-limits-agent={}", recording.agent.cli_arg()),
     ];
@@ -2013,6 +2103,29 @@ pub(crate) fn with_account_limits_args(
     }
     wrapper_args.splice(separator..separator, inserted);
     wrapper_args
+}
+
+/// The wrapper environment of a sandboxed launch's limit recorder (sink (b),
+/// milestone AL2c): the session listener's URL and the limit-ingest token,
+/// as `AH_ACCOUNT_LIMITS_INGEST_URL` and `AH_ACCOUNT_LIMITS_INGEST_TOKEN`.
+/// Empty for sink (a) and for no recording. `llm-api-proxy` reads them for
+/// `--account-limits-ingest` and removes them from its agent's environment.
+pub(crate) fn with_account_limits_env(
+    recording: Option<&AccountLimitsRecording>,
+) -> Vec<(&'static str, String)> {
+    match recording.map(|recording| &recording.sink) {
+        Some(AccountLimitsSink::SessionListener(capability)) => vec![
+            (
+                ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV,
+                capability.session_url.clone(),
+            ),
+            (
+                ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV,
+                capability.token.clone(),
+            ),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 /// Detect the real agent binary nested in an ACP client command.
@@ -3138,6 +3251,129 @@ mod tests {
                 "exactly one agent option, naming {agent}"
             );
         }
+    }
+
+    /// Account Limits Dashboard AL2c: a sandboxed launch's wrapper records
+    /// through the daemon's session listener. Its line names the ingest sink,
+    /// the device, the agent and the stored account, never the database; the
+    /// token and the URL travel only in the wrapper's environment. The
+    /// capability is minted for the qualified account, and not at all
+    /// without a stored account or a device id.
+    #[tokio::test]
+    async fn a_sandboxed_launch_hands_the_wrapper_the_ingest_sink_and_never_the_database() {
+        use ah_server::rpc::client::SessionIngestCapability;
+        let token = "invented-ingest-token-al2c";
+        let url = "http://127.0.0.1:41733/api/v1";
+        let minted_for = std::sync::Mutex::new(Vec::<String>::new());
+        let mint = |account: String| {
+            minted_for.lock().expect("lock").push(account);
+            async {
+                Some(SessionIngestCapability {
+                    token: token.to_string(),
+                    session_url: url.to_string(),
+                })
+            }
+        };
+        let recording = AccountLimitsRecording::for_session_listener(
+            AgentSoftware::Claude,
+            Some("work-fixture"),
+            mint,
+            || Some("device-fixture-al2c".to_string()),
+        )
+        .await
+        .expect("a stored account records through the listener");
+        assert_eq!(
+            *minted_for.lock().expect("lock"),
+            vec!["claude:work-fixture".to_string()],
+            "the capability names the qualified account"
+        );
+        let line = with_account_limits_args(wrapper_line(&[]), Some(&recording));
+        let options = wrapper_options(&line);
+        for expected in [
+            "--account-limits-ingest",
+            "--account-limits-device-id=device-fixture-al2c",
+            "--account-limits-agent=claude",
+            "--credential-account=work-fixture",
+        ] {
+            assert!(options.contains(&expected), "{expected}: {line:?}");
+        }
+        assert!(
+            line.iter().all(|arg| !arg.starts_with("--account-limits-database")),
+            "never the database: {line:?}"
+        );
+        assert!(
+            line.iter().all(|arg| !arg.contains(token) && !arg.contains("41733")),
+            "neither the token nor the URL is an argument: {line:?}"
+        );
+        assert_eq!(
+            with_account_limits_env(Some(&recording)),
+            vec![
+                (
+                    ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV,
+                    url.to_string()
+                ),
+                (
+                    ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV,
+                    token.to_string()
+                ),
+            ]
+        );
+        assert!(
+            !format!("{recording:?}").contains(token),
+            "Debug redacts the token"
+        );
+
+        // Sink (a) has no environment; nothing has none either.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        let host = AccountLimitsRecording::for_launch(
+            AgentSoftware::Claude,
+            Some("work-fixture"),
+            Some(&database),
+            || Some("device-fixture-al2c".to_string()),
+        )
+        .expect("a host launch records");
+        assert!(with_account_limits_env(Some(&host)).is_empty());
+        assert!(with_account_limits_env(None).is_empty());
+
+        // No stored account, or no device id: nothing is minted or recorded.
+        let never = |_account: String| async {
+            panic!("no capability is minted for a launch that records nothing");
+            #[allow(unreachable_code)]
+            None
+        };
+        assert!(
+            AccountLimitsRecording::for_session_listener(
+                AgentSoftware::Claude,
+                None,
+                never,
+                || Some("device-fixture-al2c".to_string()),
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            AccountLimitsRecording::for_session_listener(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                never,
+                || None,
+            )
+            .await
+            .is_none()
+        );
+        // A daemon that refuses (or is unreachable) records nothing.
+        assert!(
+            AccountLimitsRecording::for_session_listener(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                |_account: String| async { None },
+                || Some("device-fixture-al2c".to_string()),
+            )
+            .await
+            .is_none()
+        );
     }
 
     /// Agent notification channel M9: the monitor bootstrap reaches the

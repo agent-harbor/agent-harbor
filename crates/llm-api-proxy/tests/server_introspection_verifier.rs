@@ -400,6 +400,9 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         use std::os::unix::fs::PermissionsExt as _;
         let refused = Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"))
             .arg("serve-remote")
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args([
                 "--listen",
                 "127.0.0.1:0",
@@ -857,7 +860,7 @@ async fn wait_for_held(server: &Server, accounts: &[&str], log: &mut TestLog) ->
 }
 
 /// `serve-remote` marks the store it serves and reports the logins it holds
-/// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host, § Sync
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host, § Sync
 /// of held logins): the marker names this host's vault device (mode 0600),
 /// the registration carries the vault device, the vault fingerprint and only
 /// the logins held here (not an unheld, another device's or a retired one),

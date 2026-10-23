@@ -566,7 +566,7 @@ to the proxy host (`push`, when the server's proxy registration names a proxy st
 vault) uses a **handover object** sealed to the proxy host's device key
 (`ah_vault_crypto::wrap::wrap_to_recipient`) around an object sealed under the UMK, so only that
 device can open it and only a device of the vault can write it
-([Remote-LLM-Proxy.md § Sync of held logins](Remote-LLM-Proxy.md#sync-of-held-logins)).
+([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)).
 
 **Importing a rotating login (✓).** `ah credentials import <agent>` copies an agent's own
 interactive login into Agent Harbor. That act does not say "fan this token out to every

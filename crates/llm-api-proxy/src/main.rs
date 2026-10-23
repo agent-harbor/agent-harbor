@@ -20,9 +20,7 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use futures::stream;
-use llm_api_proxy::mitm::{
-    MitmCapture, MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir,
-};
+use llm_api_proxy::mitm::{MitmCapture, MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca};
 use llm_api_proxy::notification_socket::QuestionEventData;
 use llm_api_proxy::notification_socket::{
     ExpectedEventRequest, NotificationSocketServer, SubAgentBoundaryData,
@@ -818,6 +816,20 @@ enum Commands {
         #[arg(long = "account-limits-agent", value_name = "AGENT")]
         account_limits_agent: Option<String>,
 
+        /// Record the limit observations through the daemon's ingest route
+        /// instead of a database (Account Limits Dashboard sink (b), AL2c):
+        /// the session listener's URL and the session token are read from
+        /// `AH_ACCOUNT_LIMITS_INGEST_URL` and `AH_ACCOUNT_LIMITS_INGEST_TOKEN`
+        /// (never from the command line) and removed from the agent's
+        /// environment. Requires `--account-limits-device-id` and
+        /// `--account-limits-agent`; excludes `--account-limits-database`.
+        /// Without the two variables nothing is recorded.
+        #[arg(
+            long = "account-limits-ingest",
+            conflicts_with = "account_limits_database"
+        )]
+        account_limits_ingest: bool,
+
         /// The session's first-response `ah agent monitor` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
@@ -859,7 +871,7 @@ enum Commands {
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "monitor_bootstrap", "proxy_note",
+                "account_limits_ingest", "monitor_bootstrap", "proxy_note",
             ]
         )]
         remote_proxy: Option<String>,
@@ -907,6 +919,35 @@ enum Commands {
             requires = "remote_proxy"
         )]
         remote_proxy_dial: Option<SocketAddr>,
+
+        /// A session-scoped host the session's placeholder login needs
+        /// (repeatable): Google's token endpoint and identity host for an agy
+        /// Google login the proxy serves (decision Q32). Without it the relay
+        /// tunnels those hosts locally like any other, so the agent's
+        /// processes reach Google with the device's own credentials. A name
+        /// outside the session-scoped set is refused.
+        #[arg(
+            long = "remote-proxy-session-host",
+            value_name = "HOST",
+            action = clap::ArgAction::Append,
+            requires = "remote_proxy"
+        )]
+        remote_proxy_session_hosts: Vec<String>,
+
+        /// The local proxy's persistent device CA directory (`ca.pem`,
+        /// `ca.json`; the key is in the OS secret store), on macOS
+        /// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody).
+        /// When the CA loads and permits every routed host, the listener signs
+        /// with it, so agents that verify only against the system trust settings
+        /// (Go agents) accept the interception; otherwise the launch uses a
+        /// per-session CA as without the flag. The device CA is never created
+        /// or modified here.
+        #[arg(
+            long = "device-ca-dir",
+            value_name = "DIR",
+            conflicts_with = "remote_proxy"
+        )]
+        device_ca_dir: Option<PathBuf>,
 
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
@@ -1043,9 +1084,18 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init_tracing();
-
     let cli = Cli::parse();
+    // The device relay (`raw-tls-mitm-launch --remote-proxy`) shares its
+    // stdout with the agent it starts (`--inherit-child-stdio`), so its log
+    // goes to stderr: on stdout it would land inside the agent's own output,
+    // even in the middle of a line.
+    init_tracing(matches!(
+        cli.command,
+        Commands::RawTlsMitmLaunch {
+            remote_proxy: Some(_),
+            ..
+        }
+    ));
 
     match cli.command {
         Commands::Proxy {
@@ -1149,6 +1199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             account_limits_database,
             account_limits_device_id,
             account_limits_agent,
+            account_limits_ingest,
             monitor_bootstrap,
             proxy_note,
             remote_proxy,
@@ -1156,6 +1207,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_ca_sha256,
             remote_proxy_credential_fifo,
             remote_proxy_dial,
+            remote_proxy_session_hosts,
+            device_ca_dir,
             command,
         } => {
             if let Some(remote_proxy) = remote_proxy {
@@ -1166,6 +1219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ca_sha256: remote_proxy_ca_sha256,
                         credential_fifo: remote_proxy_credential_fifo,
                         dial: remote_proxy_dial,
+                        session_hosts: remote_proxy_session_hosts,
                     },
                     host,
                     out_dir,
@@ -1230,9 +1284,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_database,
                     account_limits_device_id,
                     account_limits_agent,
+                    account_limits_ingest,
                 },
                 monitor_bootstrap,
                 proxy_note,
+                device_ca_dir,
                 command,
             )
             .await?;
@@ -1309,8 +1365,11 @@ struct ServeRemoteArgs {
     #[arg(long, default_value = "127.0.0.1:18443")]
     listen: SocketAddr,
 
-    /// CA state directory: `ca.pem`, `ca-key.pem` (0600) and `ca.json`,
-    /// generated on the first start and reused afterwards.
+    /// CA state directory: `ca.pem` and `ca.json`, generated on the first
+    /// start and reused afterwards. The CA private key is kept in the OS
+    /// secret store (RLP-AREQ3): the login Keychain on macOS; the Secret
+    /// Service on Linux, falling back to `ca-key.pem` (0600) with a warning
+    /// on a host without one.
     #[arg(long = "state-dir", required = true)]
     state_dir: Option<PathBuf>,
 
@@ -1435,6 +1494,34 @@ struct ServeRemoteArgs {
     capture_sessions_per_device: u64,
 }
 
+/// Where `serve-remote` keeps its CA private key, for
+/// [`llm_api_proxy::remote::CaStateDir::with_key_store`] (RLP-AREQ3): the OS
+/// secret store with this binary and a sibling `ah` on the access list, and
+/// whether the platform falls back to `ca-key.pem` on a host without a store
+/// (Linux only).
+///
+/// `None` keeps the key in `ca-key.pem`. Only a test harness can ask for
+/// that, and only of a debug build
+/// ([`ah_proxy_ca_custody::test_harness_keeps_keys_in_files`]); a release
+/// build has no way to be told to.
+fn serve_remote_key_store() -> Option<(std::sync::Arc<dyn ah_proxy_ca_custody::CaKeyStore>, bool)> {
+    if ah_proxy_ca_custody::test_harness_keeps_keys_in_files() {
+        tracing::warn!(
+            "{}=1 (debug build, test harnesses only): the CA private key is kept in ca-key.pem",
+            ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV
+        );
+        return None;
+    }
+    Some((
+        llm_api_proxy::device_ca::os_key_store(
+            ah_proxy_ca_custody::KeystoreInteraction::of_command_line_process(),
+            "ah",
+            &[],
+        ),
+        ah_proxy_ca_custody::CustodyPlatform::current().allows_key_file_fallback(),
+    ))
+}
+
 /// `serve-remote` maintenance actions.
 #[derive(Subcommand)]
 enum ServeRemoteAction {
@@ -1549,11 +1636,12 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     // Upstream credentials come from this host's own registry (never from
     // the requests). A configuration that does not load is a start failure,
     // not a proxy that later refuses everything.
-    // Held logins are refreshed by this proxy against the token endpoint
-    // hosts; a `--route` for one of them (a simulated provider) redirects
-    // those refreshes, and the issuer documents the proxy fetches for
-    // devices (`llm_api_proxy::remote::auth_host`). Nothing a device sends
-    // to those hosts is forwarded.
+    // Held logins and agy's Google logins are refreshed by this proxy
+    // against the token endpoint hosts; a `--route` for one of them (a
+    // simulated provider) redirects those refreshes, and the issuer
+    // documents the proxy fetches for devices
+    // (`llm_api_proxy::remote::auth_host`). Nothing a device sends to those
+    // hosts is forwarded.
     let routes = args.routes;
     let auth_routes: Vec<_> = routes
         .iter()
@@ -1579,7 +1667,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     let credentials = Arc::new(credentials);
     // Mark the store this proxy serves, so `ah credentials add` / `import` /
     // `pull` on this host take rotating logins into custody there
-    // (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+    // (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host).
     llm_api_proxy::remote::mark_store(&credentials_config).await;
     tracing::info!(
         registry = %credentials_config
@@ -1593,6 +1681,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     let server = RemoteProxyServer::bind(RemoteProxyConfig {
         listen_addr: args.listen,
         state_dir,
+        ca_key_store: serve_remote_key_store(),
         public_names: args.public_names,
         route_overrides: routes,
         upstream_ca_cert_path: args.upstream_ca_cert,
@@ -1622,7 +1711,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         let pusher = RegistrationPusher::start(client, advertised, custody);
         server.set_ca_change_sink(pusher.clone());
         // Push again when a held login is added or removed or its state
-        // changes (`specs/Remote-LLM-Proxy.md` § Sync of held logins). The
+        // changes (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins). The
         // registry and its configuration are re-read on every check, as for
         // every connection.
         let interval = optional_interval(args.ca_watch_interval).unwrap_or(CUSTODY_WATCH_INTERVAL);
@@ -1668,7 +1757,13 @@ fn run_rotate_ca(
     state_dir: PathBuf,
     public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let rotated = llm_api_proxy::remote::CaStateDir::new(state_dir).rotate(&public_names)?;
+    let state = match serve_remote_key_store() {
+        Some((store, file_fallback)) => {
+            llm_api_proxy::remote::CaStateDir::new(state_dir).with_key_store(store, file_fallback)
+        }
+        None => llm_api_proxy::remote::CaStateDir::new(state_dir),
+    };
+    let rotated = state.rotate(&public_names)?;
     let metadata = rotated.metadata();
     #[allow(clippy::disallowed_methods)]
     {
@@ -1688,7 +1783,8 @@ fn run_rotate_ca(
 /// WebSocket upgrades carrying the injected or rewritten account credential.
 const CREDENTIAL_BEARING_LOG_TARGETS: &[&str] = &["tungstenite::handshake::client=debug"];
 
-fn init_tracing() {
+/// Install the log subscriber: on stdout, or on stderr with `to_stderr`.
+fn init_tracing(to_stderr: bool) {
     let mut env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,llm_api_proxy=debug"));
     // The directives are constants checked by
@@ -1699,10 +1795,12 @@ fn init_tracing() {
         }
     }
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(true)
-        .try_init();
+    let builder = tracing_subscriber::fmt().with_env_filter(env_filter).with_target(true);
+    let _ = if to_stderr {
+        builder.with_writer(std::io::stderr).try_init()
+    } else {
+        builder.try_init()
+    };
 }
 
 /// Handle exposed by [`NotificationSocketServer`] for graceful shutdown
@@ -1747,6 +1845,8 @@ struct AccountCacheCliArgs {
     account_limits_device_id: Option<String>,
     /// `--account-limits-agent`.
     account_limits_agent: Option<String>,
+    /// `--account-limits-ingest`.
+    account_limits_ingest: bool,
 }
 
 /// Where the ledger and its summary live under `--out-dir`.
@@ -1807,46 +1907,97 @@ fn build_account_cache_capture(
 }
 
 /// The MITM's limit-header recorder (Account Limits Dashboard AL2), writing
-/// to the daemon database `--account-limits-database` names. The three
-/// `--account-limits-*` flags go together; none of them records nothing.
+/// to the daemon database `--account-limits-database` names (sink (a)), or,
+/// with `--account-limits-ingest`, posting to the daemon's ingest route
+/// (sink (b), AL2c). The sink option, `--account-limits-device-id` and
+/// `--account-limits-agent` go together; none of them records nothing.
 fn build_account_limit_recorder(
     args: &AccountCacheCliArgs,
 ) -> Result<
     Option<std::sync::Arc<llm_api_proxy::account_limits::AccountLimitRecorder>>,
     Box<dyn std::error::Error>,
 > {
-    use llm_api_proxy::account_limits::{AccountLimitRecorder, DaemonDatabaseSink};
+    build_account_limit_recorder_with_env(args, |name| std::env::var(name).ok())
+}
+
+/// [`build_account_limit_recorder`], reading the ingest coordinates through
+/// `env` (the process environment in production).
+fn build_account_limit_recorder_with_env(
+    args: &AccountCacheCliArgs,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<
+    Option<std::sync::Arc<llm_api_proxy::account_limits::AccountLimitRecorder>>,
+    Box<dyn std::error::Error>,
+> {
+    use llm_api_proxy::account_limits::{
+        AccountLimitRecorder, AccountLimitSink, DaemonDatabaseSink, INGEST_BUFFER_CAPACITY,
+        IngestBufferSink,
+    };
     let invalid = |message: String| -> Box<dyn std::error::Error> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
     };
-    match (
-        &args.account_limits_database,
+    let sink_named = args.account_limits_database.is_some() || args.account_limits_ingest;
+    let (device_id, agent) = match (
+        sink_named,
         &args.account_limits_device_id,
         &args.account_limits_agent,
     ) {
-        (None, None, None) => Ok(None),
-        (Some(database), Some(device_id), Some(agent)) => {
-            let agent: ah_domain_types::AgentSoftware = agent
-                .parse()
-                .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
-            if device_id.trim().is_empty() {
-                return Err(invalid("--account-limits-device-id is empty".to_string()));
-            }
-            Ok(Some(std::sync::Arc::new(AccountLimitRecorder::new(
-                std::sync::Arc::new(DaemonDatabaseSink::new(
-                    database.clone(),
-                    ah_local_db::DEFAULT_TENANT_ID.to_string(),
-                )),
-                agent,
-                device_id.trim().to_string(),
-            ))))
+        (false, None, None) => return Ok(None),
+        (true, Some(device_id), Some(agent)) => (device_id, agent),
+        _ => {
+            return Err(invalid(
+                "--account-limits-database (or --account-limits-ingest), \
+                 --account-limits-device-id and --account-limits-agent must be given together"
+                    .to_string(),
+            ));
         }
-        _ => Err(invalid(
-            "--account-limits-database, --account-limits-device-id and --account-limits-agent \
-             must be given together"
-                .to_string(),
-        )),
+    };
+    if args.account_limits_database.is_some() && args.account_limits_ingest {
+        return Err(invalid(
+            "--account-limits-database and --account-limits-ingest exclude each other".to_string(),
+        ));
     }
+    let agent: ah_domain_types::AgentSoftware = agent
+        .parse()
+        .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
+    if device_id.trim().is_empty() {
+        return Err(invalid("--account-limits-device-id is empty".to_string()));
+    }
+    let sink: std::sync::Arc<dyn AccountLimitSink> = match &args.account_limits_database {
+        Some(database) => std::sync::Arc::new(DaemonDatabaseSink::new(
+            database.clone(),
+            ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        )),
+        None => {
+            // Sink (b): a launch whose sandbox reaches no session listener
+            // hands over no coordinates, and the session simply records
+            // nothing; the agent's launch never fails over it.
+            let url = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV);
+            let token = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
+            let (Some(url), Some(token)) = (url, token) else {
+                tracing::debug!(
+                    "account limits: --account-limits-ingest without the session listener's \
+                     coordinates in the environment; recording nothing"
+                );
+                return Ok(None);
+            };
+            match IngestBufferSink::new(&url, token, INGEST_BUFFER_CAPACITY) {
+                Ok(sink) => std::sync::Arc::new(sink),
+                Err(error) => {
+                    tracing::debug!(
+                        error = %format!("{error:#}"),
+                        "account limits: the ingest coordinates are unusable; recording nothing"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    Ok(Some(std::sync::Arc::new(AccountLimitRecorder::new(
+        sink,
+        agent,
+        device_id.trim().to_string(),
+    ))))
 }
 
 /// Run the credential broker process (TPWI **M20**).
@@ -2102,6 +2253,7 @@ struct RemoteRelayCliArgs {
     ca_sha256: Option<String>,
     credential_fifo: Option<PathBuf>,
     dial: Option<SocketAddr>,
+    session_hosts: Vec<String>,
 }
 
 /// `raw-tls-mitm-launch --remote-proxy ...`: the device relay
@@ -2152,6 +2304,16 @@ async fn run_remote_relay_launch(
     if command.is_empty() {
         return Err(invalid("child command is required".into()));
     }
+    if let Some(unknown) = args.session_hosts.iter().find(|host| {
+        !ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS
+            .iter()
+            .any(|scoped| scoped.eq_ignore_ascii_case(host.trim()))
+    }) {
+        return Err(invalid(format!(
+            "--remote-proxy-session-host {unknown:?} is not a session-scoped host (one of {})",
+            ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.join(", ")
+        )));
+    }
     // Validate the templates before reading the credential, so a typo fails
     // without consuming the pipe.
     let placeholder: SocketAddr = SocketAddr::new(listen, 0);
@@ -2188,6 +2350,7 @@ async fn run_remote_relay_launch(
         }),
         inherit_child_stdio,
         strip_cmdtrace_skip_guard,
+        session_hosts: args.session_hosts,
         command,
     })
     .await?;
@@ -2222,6 +2385,7 @@ async fn run_raw_tls_mitm_launch(
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
     proxy_note_json: Option<String>,
+    device_ca_dir: Option<PathBuf>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -2515,13 +2679,31 @@ async fn run_raw_tls_mitm_launch(
     let account_cache = build_account_cache_capture(&account_cache_args, &out_dir)?;
     let account_cache_ledger = account_cache.ledger.clone();
     let account_limit_recorder = account_cache.limits.clone();
-    let generated_ca = generate_ca("agent-harbor-raw-tls-mitm-launcher-ca")?;
-    let (ca_cert_path, ca_key_path) = write_ca_to_dir(&generated_ca, &out_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ca_key_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // RLP-AREQ2/3: the listener's CA. On macOS the persistent device CA,
+    // trusted at installation, when it loads and covers every routed host;
+    // otherwise a per-session CA. Either way the signing key stays in this
+    // process: only `ca.pem` is written to `out_dir`, for the child's trust
+    // environment (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key
+    // custody).
+    let route_hosts: Vec<String> = routes.keys().cloned().collect();
+    let listener_ca = match device_ca_dir.as_deref() {
+        Some(dir) => llm_api_proxy::device_ca::load_for_launch(dir, &route_hosts),
+        None => None,
+    };
+    let (ca_cert_pem, ca_key_pem) = match listener_ca {
+        Some(device) => (
+            device.cert_pem().to_string(),
+            zeroize::Zeroizing::new(device.key_pem().to_string()),
+        ),
+        None => {
+            let generated = generate_ca("agent-harbor-raw-tls-mitm-launcher-ca")?;
+            (
+                generated.cert_pem.clone(),
+                zeroize::Zeroizing::new(generated.key_pem.clone()),
+            )
+        }
+    };
+    let ca_cert_path = llm_api_proxy::mitm::write_ca_cert_to_dir(&ca_cert_pem, &out_dir)?;
 
     let (capture_tx, capture_rx) = broadcast::channel(64);
     let capture_path = out_dir.join("captures.ndjson");
@@ -2687,29 +2869,34 @@ async fn run_raw_tls_mitm_launch(
         .is_none()
         .then(|| out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
 
-    let proxy = TlsMitmProxy::bind(TlsMitmConfig {
-        listen_addr: SocketAddr::new(bind_host, 0),
-        ca_cert_path: ca_cert_path.clone(),
-        ca_key_path,
-        routes: routes.clone(),
-        upstream_ca_cert_path: upstream_ca_cert,
-        enable_http2,
-        capture_tx: Some(capture_tx.clone()),
-        event_tx: notification_event_tx,
-        request_shield_runtime,
-        response_rehydrator,
-        shield_event_tx: None,
-        pattern_event_tx: None,
-        allowlist: allowlist_handle,
-        plaintext_artifacts,
-        credential_broker,
-        request_record_tee,
-        capture_attribution,
-        account_cache,
-        monitor_bootstrap: monitor_bootstrap.clone(),
-        notification_injector,
-        task_tracker: Some(mitm_connection_tracker.clone()),
-    })
+    let proxy = TlsMitmProxy::bind_with_ca(
+        TlsMitmConfig {
+            listen_addr: SocketAddr::new(bind_host, 0),
+            ca_cert_path: ca_cert_path.clone(),
+            // Unused by `bind_with_ca`: the key is passed in memory below.
+            ca_key_path: PathBuf::new(),
+            routes: routes.clone(),
+            upstream_ca_cert_path: upstream_ca_cert,
+            enable_http2,
+            capture_tx: Some(capture_tx.clone()),
+            event_tx: notification_event_tx,
+            request_shield_runtime,
+            response_rehydrator,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            allowlist: allowlist_handle,
+            plaintext_artifacts,
+            credential_broker,
+            request_record_tee,
+            capture_attribution,
+            account_cache,
+            monitor_bootstrap: monitor_bootstrap.clone(),
+            notification_injector,
+            task_tracker: Some(mitm_connection_tracker.clone()),
+        },
+        &ca_cert_pem,
+        &ca_key_pem,
+    )
     .await?;
     let proxy = match recorded_note_ledger {
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),
@@ -2817,7 +3004,11 @@ async fn run_raw_tls_mitm_launch(
         .stdout(stdout)
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
-        .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir);
+        .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir)
+        // Account Limits AL2c: the limit-ingest capability is this wrapper's
+        // alone (`--account-limits-ingest`); the agent never inherits it.
+        .env_remove(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV)
+        .env_remove(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
     // An Agent Harbor launcher started this process to run the agent (it
     // marked it, `ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`): the agent
     // this starts is marked as started by this process, the agent's actual
@@ -10351,6 +10542,120 @@ timeline:
             assert!(
                 build_account_cache_capture(&partial, dir.path()).is_err(),
                 "{partial:?}"
+            );
+        }
+    }
+
+    /// Account Limits Dashboard AL2c: `--account-limits-ingest` builds the
+    /// buffer sink (b) from the two environment variables, never from the
+    /// command line; without them, or with an unusable URL, the launch
+    /// records nothing rather than failing; it excludes
+    /// `--account-limits-database`; and the wrapper's agent never inherits
+    /// the variables (the child command's `env_remove`, checked on the
+    /// source, since the spawn needs a whole launch).
+    #[test]
+    fn the_wrapper_keeps_the_ingest_capability_from_its_agent() {
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--account-limits-ingest",
+            "--account-limits-device-id=device-a",
+            "--account-limits-agent=claude",
+            "--",
+            "true",
+        ])
+        .expect("raw-tls-mitm-launch should accept --account-limits-ingest");
+        let Commands::RawTlsMitmLaunch {
+            account_limits_database,
+            account_limits_device_id,
+            account_limits_agent,
+            account_limits_ingest,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert!(account_limits_ingest && account_limits_database.is_none());
+        let args = AccountCacheCliArgs {
+            account_limits_device_id,
+            account_limits_agent,
+            account_limits_ingest,
+            ..AccountCacheCliArgs::default()
+        };
+        let coordinates = |name: &str| match name {
+            ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV => {
+                Some("http://127.0.0.1:41733/api/v1".to_string())
+            }
+            ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV => {
+                Some("invented-ingest-token".to_string())
+            }
+            _ => None,
+        };
+        let recorder = build_account_limit_recorder_with_env(&args, coordinates)
+            .expect("the ingest recorder builds")
+            .expect("a recorder");
+        let rendered = format!("{recorder:?}");
+        assert!(rendered.contains("IngestBufferSink"), "{rendered}");
+        assert!(
+            rendered.contains("http://127.0.0.1:41733/api/v1/account-limits/observations:batch"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("invented-ingest-token"), "{rendered}");
+        assert!(
+            build_account_limit_recorder_with_env(&args, |_| None)
+                .expect("no coordinates is no recording, not an error")
+                .is_none()
+        );
+        let unusable = |name: &str| match name {
+            ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV => Some("not a url".to_string()),
+            _ => Some("invented-ingest-token".to_string()),
+        };
+        assert!(
+            build_account_limit_recorder_with_env(&args, unusable)
+                .expect("an unusable URL is no recording")
+                .is_none()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--origin",
+                "93.184.216.34:443",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--account-limits-ingest",
+                "--account-limits-database=/tmp/daemon.sqlite",
+                "--account-limits-device-id=device-a",
+                "--account-limits-agent=claude",
+                "--",
+                "true",
+            ])
+            .is_err(),
+            "the two sinks exclude each other"
+        );
+        assert!(
+            build_account_limit_recorder_with_env(
+                &AccountCacheCliArgs {
+                    account_limits_device_id: None,
+                    ..args.clone()
+                },
+                coordinates
+            )
+            .is_err(),
+            "the ingest sink still needs the device id"
+        );
+        let source = include_str!("main.rs");
+        for variable in [
+            "ACCOUNT_LIMITS_INGEST_URL_ENV",
+            "ACCOUNT_LIMITS_INGEST_TOKEN_ENV",
+        ] {
+            assert!(
+                source.contains(&format!(".env_remove(ah_rest_api_contract::{variable})")),
+                "the agent's environment loses {variable}"
             );
         }
     }

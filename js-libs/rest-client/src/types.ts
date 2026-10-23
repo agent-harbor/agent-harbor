@@ -6281,6 +6281,40 @@ export interface LoginSurfaceResponse {
   handle?: string;
 }
 
+/** A hard credential a login request's enrollment can establish. */
+export type LoginEnrollmentFactor = 'passkey' | 'totp' | 'email_channel' | 'setup_token';
+
+/** Where one requested credential stands. */
+export type LoginEnrollmentFactorState = 'pending' | 'established' | 'failed';
+
+/** One credential's state in a login request's enrollment (metadata only). */
+export interface LoginEnrollmentFactorStatus {
+  /** Which credential. */
+  factor: LoginEnrollmentFactor;
+  /** Where it stands. */
+  status: LoginEnrollmentFactorState;
+}
+
+/**
+ * The enrollment step of a login request.
+ * `GET /api/v1/login-requests/{id}/enrollment`. Metadata only: never a seed,
+ * code, key, token, credential id or mailbox address. The ceremonies run on the
+ * host that holds the account's browser profile and vault (never in the
+ * server); `command` is what to run there.
+ */
+export interface LoginEnrollmentStatusResponse {
+  /** The login request id. */
+  requestId: string;
+  /** `none` (nothing recorded), `pending` (something is not established) or `complete`. */
+  state: 'none' | 'pending' | 'complete';
+  /** The provider the account is for (empty when `state` is `none`). */
+  provider: string;
+  /** The command to run on the profile's host; absent when nothing is pending. */
+  command?: string;
+  /** One entry per requested credential, in the order they run. */
+  factors: LoginEnrollmentFactorStatus[];
+}
+
 // ===========================================================================
 // Session-Sharing M9 — Moderated Driving (Suggest-and-Approve)
 // ===========================================================================
@@ -7979,3 +8013,42 @@ export type AccountLimitsEvent =
   | { type: 'snapshot'; data: AccountLimitsList }
   | { type: 'window_updated'; data: AccountLimitWindowUpdated }
   | { type: 'credentials_updated'; data: AccountCredentialsUpdated };
+
+/**
+ * One window observation of `POST /api/v1/account-limits/observations:batch`
+ * (AL15). It carries no `device_id`: the server takes the device from the
+ * credential. Devices and proxies post it; no UI calls the route.
+ */
+export interface AccountLimitObservationUpload {
+  observation_id: string;
+  local_seq: number;
+  account_id: string;
+  agent: string;
+  limit_provider: string;
+  window_kind: string;
+  scope?: string;
+  label?: string;
+  used_percent?: number;
+  used?: number;
+  limit_value?: number;
+  unit?: string;
+  status: string;
+  reset_at_ms?: number;
+  window_seconds?: number;
+  observed_at_raw_ms: number;
+  reset_basis: 'absolute' | 'relative' | (string & {});
+  source: string;
+  source_detail?: string;
+}
+
+/** `POST /api/v1/account-limits/observations:batch`: at most 500, in `local_seq` order. */
+export interface AccountLimitObservationsBatch {
+  sent_at_ms: number;
+  observations: AccountLimitObservationUpload[];
+}
+
+/** The acknowledgement, sent after the whole batch is committed. */
+export interface AccountLimitObservationsAck {
+  acked_through_seq: number;
+  clock_skew_ms: number;
+}

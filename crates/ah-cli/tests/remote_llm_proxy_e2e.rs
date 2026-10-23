@@ -451,6 +451,9 @@ impl Proxy {
         let stderr_path = self.work.join(format!("proxy-{}.stderr", self.runs));
         let child = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
             .arg("serve-remote")
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args(["--listen", &format!("127.0.0.1:{}", self.port)])
             .args(["--public-name", PUBLIC_NAME])
             .arg("--state-dir")
@@ -529,6 +532,7 @@ impl Proxy {
 
     fn rotate_ca(&self, log: &mut TestLog) {
         let output = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
@@ -747,6 +751,17 @@ impl Device {
         std::fs::write(self.ah_home.join("config.toml"), text).expect("config");
     }
 
+    /// Append `lines` to the `[llm-proxy]` section [`Device::write_config`]
+    /// wrote last (the section ends the file).
+    fn append_llm_proxy(&self, lines: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.ah_home.join("config.toml"))
+            .expect("config");
+        file.write_all(lines.as_bytes()).expect("append config");
+    }
+
     /// The device token `ah` cached (owner-only), to prove it is absent
     /// everywhere else.
     fn cached_token(&self) -> Option<String> {
@@ -833,6 +848,8 @@ struct LaunchOptions {
     sandboxed: bool,
     /// `--account`: in remote mode, an account of the proxy host's registry.
     account: Option<&'static str>,
+    /// Further `ah agent start` options (the plain launch only).
+    extra_args: Vec<&'static str>,
 }
 
 /// `ah` as the device runs it: free of the test runner's own session,
@@ -946,6 +963,7 @@ async fn launch(
                 ])
                 .arg(&device.work)
                 .args(&account_args)
+                .args(&options.extra_args)
                 .args([
                     "--session-id",
                     &format!("ses-remote-e2e-{run}"),
@@ -2185,5 +2203,183 @@ async fn e2e_remote_proxy_launch_uses_registered_token_and_revocation_holds() {
             "two tokens issued in all, only the new one active: {} rows",
             tokens.len()
         ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Decision Q31: which agents remote mode applies to
+// ---------------------------------------------------------------------------
+
+/// The capture sessions the proxy has issued (one log directory each).
+fn capture_session_count(proxy: &Proxy) -> usize {
+    std::fs::read_dir(proxy.state_dir.join("capture-sessions"))
+        .map(|entries| entries.flatten().filter(|entry| entry.path().is_dir()).count())
+        .unwrap_or(0)
+}
+
+/// Whether `launch` ran directly with the device's own login: the agent had
+/// the operator's key, no relay, and connected to the provider address
+/// itself. (The probe does not trust the simulated provider's throwaway CA
+/// without the proxy's trust environment, so its TLS handshake there fails
+/// and the launch exits non-zero; the TCP connection is what counts.)
+fn launched_directly(launch: &Launch) -> bool {
+    let report = launch.report();
+    report["env"]["ANTHROPIC_API_KEY"] == OPERATOR_KEY
+        && report["env"].get("HTTPS_PROXY").is_none_or(Value::is_null)
+        && report["request"]["route"]
+            .as_str()
+            .is_some_and(|route| route.starts_with("direct "))
+}
+
+/// Spec § Which agents remote mode applies to (Q31), with remote mode on for
+/// the whole device (`[llm-proxy] url`):
+///
+/// 1. an agent in `llm-proxy.direct-agents` launches directly with its own
+///    login, announced on stderr, and the proxy issues no capture session;
+/// 2. with `llm-proxy.unserved-agents = "direct"`, an agent the proxy has no
+///    account for (its default account removed on the proxy host) launches
+///    directly, with the line naming `remote_proxy_no_account`;
+/// 3. the same agent goes through the proxy again once the proxy host serves
+///    it (the vacuity guard: the setting does not bypass a servable agent);
+/// 4. a refusal outside that class still fails the launch: an `--account`
+///    the proxy does not have, and a revoked device token, each with no
+///    provider connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents() {
+    let mut log =
+        TestLog::new("e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents");
+    let (work, server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let direct = || LaunchOptions {
+        // A direct launch would otherwise start the local capture proxy;
+        // without it the probe reaches the simulated provider itself.
+        extra_args: vec!["--no-monitoring"],
+        ..LaunchOptions::default()
+    };
+
+    // ---- 1. direct-agents ----
+    device.append_llm_proxy("direct-agents = [\"claude\"]\n");
+    let sessions = capture_session_count(&proxy);
+    let accepted = provider.accepted();
+    let listed = launch(&mut device, &provider, direct(), &mut log).await;
+    log.check(
+        launched_directly(&listed),
+        format!(
+            "a listed agent launches directly with its own login: {}",
+            listed.describe()
+        ),
+    );
+    log.check(
+        listed.stderr.contains(
+            "ah: llm-proxy: claude is listed in llm-proxy.direct-agents; it launches directly",
+        ),
+        "the launch says why it is direct",
+    );
+    log.check(
+        capture_session_count(&proxy) == sessions,
+        "the proxy issued no capture session",
+    );
+    log.check(
+        provider.accepted() == accepted + 1,
+        "the agent connected to the provider itself",
+    );
+
+    // ---- 2. unserved-agents = "direct", the proxy serves no claude account ----
+    device.write_config(&server, Some(&proxy.url()), None);
+    device.append_llm_proxy("unserved-agents = \"direct\"\n");
+    let proxy_config = work.path().join("proxy-host-config.toml");
+    let served_config = std::fs::read_to_string(&proxy_config).expect("proxy-host config");
+    std::fs::write(&proxy_config, "[credentials.default-accounts]\n").expect("unserve claude");
+    let accepted = provider.accepted();
+    let unserved = launch(&mut device, &provider, direct(), &mut log).await;
+    log.check(
+        launched_directly(&unserved),
+        format!(
+            "an agent the proxy serves no account of launches directly: {}",
+            unserved.describe()
+        ),
+    );
+    log.check(
+        unserved.stderr.contains("serves no claude account (remote_proxy_no_account)")
+            && unserved.stderr.contains("llm-proxy.unserved-agents = \"direct\""),
+        "the line names the refusal and the setting",
+    );
+    log.check(
+        provider.accepted() == accepted + 1,
+        "the agent connected to the provider itself",
+    );
+
+    // ---- 3. a servable agent still goes through the proxy ----
+    std::fs::write(&proxy_config, &served_config).expect("serve claude again");
+    let sessions = capture_session_count(&proxy);
+    let served = launch(&mut device, &provider, direct(), &mut log).await;
+    log.check(
+        served.status.success()
+            && served.report()["request"]["status"] == 200
+            && served.report()["env"]["ANTHROPIC_API_KEY"] == PLACEHOLDER,
+        format!(
+            "a servable agent goes through the proxy: {}",
+            served.describe()
+        ),
+    );
+    log.check(
+        provider.seen().last().map(|seen| seen.header_values("x-api-key"))
+            == Some(vec![HOST_CLAUDE_KEY.to_string()]),
+        "its request carried the proxy-host key",
+    );
+    log.check(
+        capture_session_count(&proxy) == sessions + 1,
+        "one capture session, opened before the agent was prepared and joined by the launch",
+    );
+    log.check(
+        !served.stderr.contains("ah: llm-proxy:"),
+        "a routed launch prints no direct-launch line",
+    );
+
+    // ---- 4. refusals that never fall back ----
+    let accepted = provider.accepted();
+    let named = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            account: Some("no-such-account"),
+            ..direct()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        !named.status.success()
+            && named.stderr.contains("remote_proxy_account_not_found")
+            && named.report.is_none(),
+        format!(
+            "an --account the proxy lacks fails before the agent starts: {}",
+            named.describe()
+        ),
+    );
+    let tokens = server.device_tokens().await;
+    let id = tokens
+        .first()
+        .and_then(|token| token["token_id"].as_str())
+        .expect("the device registered a token")
+        .to_string();
+    let (status, body) = server.call(reqwest::Method::DELETE, &format!("/tokens/{id}"), None).await;
+    assert_eq!(status, 200, "revoke: {body}");
+    std::fs::write(&proxy_config, "[credentials.default-accounts]\n").expect("unserve claude");
+    let revoked = launch(&mut device, &provider, direct(), &mut log).await;
+    log.check(
+        !revoked.status.success() && revoked.report.is_none(),
+        format!(
+            "a revoked token fails the launch even with unserved-agents = \"direct\": {}",
+            revoked.describe()
+        ),
+    );
+    log.check(
+        revoked.stderr.contains("ah servers proxy register")
+            && !revoked.stderr.contains("launches directly"),
+        "the diagnostic names the token fix and no fallback happens",
+    );
+    log.check(
+        provider.accepted() == accepted,
+        "neither refused launch connected to the provider",
     );
 }

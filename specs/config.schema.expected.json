@@ -743,6 +743,16 @@
             "null"
           ]
         },
+        "direct-agents": {
+          "description": "Agents (names as --agent takes them) that launch directly with the device's own login even when remote mode is on (default none).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "server": {
           "description": "The Agent Harbor server that issues this device's proxy token and vouches for the proxy's CA fingerprint: a [servers.<name>] catalog name or a server URL. Default: the server `ah login` resolves.",
           "minLength": 1,
@@ -750,6 +760,33 @@
             "string",
             "null"
           ]
+        },
+        "unserved-agents": {
+          "anyOf": [
+            {
+              "description": "`llm-proxy.unserved-agents` values (mirrors `ah_config_types::llm_proxy::UnservedAgents`).",
+              "oneOf": [
+                {
+                  "description": "The launch fails.",
+                  "enum": [
+                    "fail"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "The launch falls back to a direct launch, announced on stderr.",
+                  "enum": [
+                    "direct"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a remote-mode launch does when the proxy has no account for the agent (remote_proxy_no_account): fail (default) or direct."
         },
         "url": {
           "description": "The remote LLM proxy's https:// origin (`llm-api-proxy serve-remote`). Setting it turns remote mode on for agent launches.",

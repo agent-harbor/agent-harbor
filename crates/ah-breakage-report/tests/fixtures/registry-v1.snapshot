@@ -1,0 +1,35 @@
+# The production breakage registry, one fact per line
+# (specs/Breakage-Ingestion-API.md § Registry). Append-only: tests/registry.rs
+# fails when a line here is no longer in the registry. Append the lines its
+# log names when the registry grows; never edit or remove one.
+subsystem account-limits
+subsystem account-limits provider anthropic
+subsystem account-limits provider anthropic-api
+subsystem account-limits provider openai-chatgpt
+subsystem account-limits provider openai-api
+subsystem account-limits provider google-code-assist
+subsystem account-limits provider github-copilot
+subsystem account-limits provider cursor
+subsystem account-limits provider xai
+subsystem account-limits provider openrouter
+subsystem account-limits provider deepseek
+subsystem account-limits provider moonshot
+subsystem account-limits provider zai
+subsystem account-limits provider qwen
+subsystem account-limits collection_path proxy_header
+subsystem account-limits collection_path proxy_body
+subsystem account-limits collection_path provider_api
+subsystem account-limits collection_path browser_page
+subsystem account-limits collection_path agent_output
+subsystem account-limits surface anthropic.oauth_usage provider anthropic
+subsystem account-limits surface anthropic.oauth_usage collection_path proxy_body
+subsystem account-limits surface anthropic.oauth_usage collection_path provider_api
+subsystem account-limits surface anthropic.oauth_usage variant v1
+subsystem account-limits surface openai_chatgpt.wham_usage provider openai-chatgpt
+subsystem account-limits surface openai_chatgpt.wham_usage collection_path proxy_body
+subsystem account-limits surface openai_chatgpt.wham_usage collection_path provider_api
+subsystem account-limits surface openai_chatgpt.wham_usage variant v1
+subsystem account-limits surface google_code_assist.retrieve_user_quota provider google-code-assist
+subsystem account-limits surface google_code_assist.retrieve_user_quota collection_path proxy_body
+subsystem account-limits surface google_code_assist.retrieve_user_quota collection_path provider_api
+subsystem account-limits surface google_code_assist.retrieve_user_quota variant v1

@@ -2,10 +2,10 @@
 
 > **Status:** ✓ Implemented — milestones M0-M5 of
 > [2026-10-16-Remote-LLM-Proxy.milestones.org](../milestones/2026-10-16-Remote-LLM-Proxy.milestones.org).
-> The open points below were resolved conservatively there (decisions Q1-Q16),
+> The open points were resolved conservatively there (decisions Q1-Q16),
 > pending confirmation by the spec owner. ✓ Single-holder ownership of
 > rotating subscription logins (Codex ChatGPT, `grok login`) is implemented,
-> see [Planned Changes](#planned-changes) (decisions Q17-Q27): the proxy side
+> see [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md) (decisions Q17-Q27): the proxy side
 > (holder record, refresh, journal, per-request injection, failure codes),
 > taking custody through the existing commands, the retirement of copies,
 > sync and `held_accounts`, the device placeholder and the auth-host
@@ -13,7 +13,17 @@
 > fleet-deployment gaps are closed (decisions Q28-Q30): launches use the
 > token `ah servers proxy register` stores, proxy tokens are not issued
 > over plain HTTP across a network, and a proxy may have several public
-> names.
+> names. ✓ Two more are closed (decisions Q31-Q32): remote mode is scoped
+> per agent (`llm-proxy.direct-agents`, `llm-proxy.unserved-agents`), and
+> the proxy serves agy's Google OAuth login, refreshing its access token
+> itself, while the device's agy runs with a placeholder. ✗ Coverage is
+> incomplete: [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) lists, per agent and launch path, what
+> the proxy serves, and the gaps against the requirement that credential
+> management, account selection and rollover work for every agent `ah`
+> launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
+> requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
+> their verification on a Mac; ☐ RLP-AREQ5 and RLP-AREQ6 are planned. Every
+> decision is indexed in [§ Decisions](#decisions).
 
 ## Overview
 
@@ -56,9 +66,154 @@ wait-out across all of a user's devices.
 - Serving untrusted tenants. A remote proxy serves one user's (or one team's)
   devices. Hosted multi-tenant proxying is out of scope.
 
-## Design
+## Authoritative Requirements
 
-### The proxy service
+Decisions of the operator, 2026-10-23. They change only by the operator's
+decision ([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+
+### RLP-AREQ1: Every agent `ah` launches is covered
+
+✗ Not met; the gaps are G1-G13 of
+[Remote-LLM-Proxy-Coverage.md § Gaps](Remote-LLM-Proxy-Coverage.md#gaps).
+
+Credential management, account selection and account rollover work for every
+provider and every agent that `ah` launches, including when remote mode is
+on. An agent that is served only through `llm-proxy.direct-agents` or
+`llm-proxy.unserved-agents = "direct"` counts as **not covered**.
+
+- _Rationale:_ an agent outside this machinery runs on whatever login the
+  device has, with no fleet-wide custody, selection or rollover.
+- _Observed:_ every agent row of
+  [Remote-LLM-Proxy-Coverage.md § Agents](Remote-LLM-Proxy-Coverage.md#agents)
+  is served, with selection and rollover, by launch tests that set neither
+  key.
+
+### RLP-AREQ2: On macOS, installing Agent Harbor makes the proxy CA trusted
+
+🚧 Implemented; the macOS tests and the installer hook await a run on a Mac,
+and the DMG drag-install and Nix paths have no installer step yet. Design:
+[Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody).
+
+On macOS, once Agent Harbor is installed, the agents `ah` launches trust the
+local proxy's CA, and on an enrolled device the remote proxy's CA, including
+agents that verify only against the system's trust settings. Installation
+establishes this trust (the repair command of RLP-AREQ4 restores it); a
+launch never modifies the trust settings.
+
+- _Rationale:_ Go-based agents ignore per-process trust on macOS (Q11), so
+  without system trust the proxy cannot serve them; a launch that changed
+  trust would be an unannounced privileged change.
+- _Observed:_ on a freshly installed macOS device, a client that verifies
+  only against the system trust settings completes TLS through the local
+  proxy and through an enrolled remote proxy; the trust settings are
+  identical before and after a launch.
+
+### RLP-AREQ3: No other application can obtain a proxy CA private key
+
+🚧 Implemented; the macOS Keychain tests await a run on a Mac. Design:
+[Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody).
+
+The private key of every proxy CA Agent Harbor creates (the local proxy's,
+and the remote proxy's on the proxy host) is usable only by Agent Harbor's
+own binaries, so a trusted proxy CA cannot be used to impersonate websites.
+The CA stays name-constrained to the hosts the proxy intercepts and its own
+public names.
+
+- _Non-negotiable constraint:_ the key is protected like Agent Harbor's
+  other secrets, by the mechanism that holds the chat-history master key
+  ([Encrypted-Chat-History-Database.md § Key storage](Encrypted-Chat-History-Database.md#key-storage)):
+  on macOS the Keychain, with access limited to the Agent Harbor binaries;
+  on Linux the same OS-store-first policy, which keeps the key in the
+  Secret Service (`keyring_core` with `dbus-secret-service-keyring-store`).
+  The name constraints are kept.
+- _Rationale:_ a trusted root whose key another program can read lets that
+  program intercept the user's traffic; name constraints bound what a
+  leaked key impersonates, custody keeps it from leaking.
+- _Observed:_ on macOS a same-user binary that is not Agent Harbor cannot
+  read the key without a visible prompt, and no CA key file remains on disk
+  after installation or repair; every proxy CA carries a critical
+  name-constraints extension.
+- _Known limit:_ the Linux Secret Service does not bind an item to an
+  application, so on Linux the outcome holds only as far as KC-AREQ1 does
+  ([Sensitive-Store-Key-Custody.md § Local custody](Sensitive-Store-Key-Custody.md#local-custody-per-os-app-binding)).
+  Where no Secret Service exists (typically a headless proxy host), the
+  OS-store-first policy falls back to an owner-only key file that any
+  process of the same user can read; there the outcome does not hold, and
+  `ah health` reports the file (RLP-AREQ4).
+
+### RLP-AREQ4: A privileged repair command, named by `ah health`
+
+🚧 Implemented; the privileged macOS steps await a run on a Mac. Interface:
+[CLI/repo.md § ah health fix-proxy-trust](CLI/repo.md#ah-health-fix-proxy-trust).
+
+A privileged repair command under `ah health` installs or repairs
+RLP-AREQ2 and RLP-AREQ3 on the device it runs on, including moving a CA key
+stored in a file into the OS secret store and deleting the file copy after
+the operator confirms. It explains each change before making it and obtains
+administrator rights through the OS authorization prompt or `sudo`. Plain
+`ah health` reports a broken or incomplete setup and names that command.
+
+- _Rationale:_ trust and custody can break after installation (a CA
+  rotation, a device enrolled later, an older installation that stored the
+  key in a file), and the launch may not repair them (RLP-AREQ2).
+- _Observed:_ on a device with an untrusted CA or a file-stored CA key,
+  `ah health` names the command; after running it and confirming, both
+  checks pass and the key file is gone.
+
+### RLP-AREQ5: Devcontainer and VM guests are served by the relay on the host
+
+☐ Planned (G11). Design:
+[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests).
+
+An agent that `ah` runs in a devcontainer or VM guest is served by the remote
+proxy through the device relay on the host. No device proxy token and no
+real provider credential enters the guest.
+
+- _Rationale:_ the guest is a separate, less trusted environment; keeping
+  the token and the credentials on the host keeps them out of its reach.
+- _Observed:_ a devcontainer launch and a VM launch through the proxy
+  complete a request, and the guest's files, environment and process
+  arguments contain neither the device token nor a real credential.
+
+### RLP-AREQ6: Sessions under a repository LLM policy are served in remote mode
+
+☐ Planned (G12). Design:
+[Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts).
+
+A session whose repository LLM policy restricts providers or accounts runs in
+remote mode. The policy holds for the proxy host's accounts as
+[RAR-AREQ2, RAR-AREQ3, RAR-AREQ4, RAR-AREQ6 and RAR-AREQ8](Credentials-Management.md#authoritative-requirements-rar-areq1rar-areq8)
+(with RAR-AREQ1 for provider restrictions) define it for a device's own
+accounts: at account selection, on runtime switching and wait-out, and in
+auxiliary calls. The session is refused only when no account of the proxy
+host satisfies the policy.
+
+- _Rationale:_ refusing such sessions would keep exactly the governed
+  (proprietary) work away from the fleet's shared accounts.
+- _Observed:_ a remote-mode launch under a restricting policy is served by
+  a permitted proxy-host account, never switches to a forbidden one, and is
+  refused with the policy error when the proxy host has no permitted
+  account.
+
+## Documents
+
+| Document                                                                         | Holds                                                                                                                                               |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| This file                                                                        | Requirements, the proxy service, the decision index, the key integration tests                                                                      |
+| [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)                     | Per agent and launch path, what the proxy serves; the gaps G1-G14 against RLP-AREQ1; the evidence E1-E18                                            |
+| [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                           | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-AREQ2-4); decisions Q11, Q26, Q28-Q30 |
+| [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                         | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); decision Q31                                          |
+| [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)               | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24    |
+| [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md) | How a login reaches the proxy host, retiring the other copies, sync of held logins; decisions Q18, Q19, Q22, Q25                                    |
+| [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md) | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                          |
+| [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)           | agy's Google login, served without custody; decision Q32                                                                                            |
+
+Related: [LLM-Request-Capture.md](LLM-Request-Capture.md) (the `serve-remote`
+and device-relay interfaces), [Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)
+(which account the proxy presents), [CLI/server.md](CLI/server.md)
+(`ah servers proxy`), [Configuration.md § `[llm-proxy]`](Configuration.md#llm-proxy-section).
+
+## The proxy service
 
 `llm-api-proxy serve-remote` runs the MITM proxy as a service:
 
@@ -66,12 +221,14 @@ wait-out across all of a user's devices.
   routed provider hosts), and base-URL style for agents configured with a base
   URL (`ANTHROPIC_BASE_URL`). TLS on the listener itself, so device-to-proxy
   traffic is encrypted even on an untrusted network.
-- **CA:** generated on first start, stored with mode `0600` on the proxy host,
-  and rotated on request. The CA is **name-constrained** (RFC 5280 §4.2.1.10)
+- **CA:** generated on first start, kept on the proxy host (its key in the
+  OS secret store, RLP-AREQ3), and rotated on request. The CA is
+  **name-constrained** (RFC 5280 §4.2.1.10)
   to the hosts the proxy intercepts (`api.anthropic.com`,
   `chatgpt.com`, `api.openai.com`, `generativelanguage.googleapis.com`,
-  `api.x.ai`, …, and the token endpoint hosts of held logins,
-  `auth.openai.com` and `auth.x.ai`). A leaked key then cannot impersonate other sites to the
+  `api.x.ai`, …, the token endpoint hosts of the logins the proxy
+  refreshes, `auth.openai.com`, `auth.x.ai` and `oauth2.googleapis.com`,
+  and agy's identity host `www.googleapis.com`). A leaked key then cannot impersonate other sites to the
   devices that trust it. The route table and the constraint list are generated
   from one source, so they cannot drift.
 - **Upstream credentials:** resolved from the server's credential store per
@@ -79,1104 +236,59 @@ wait-out across all of a user's devices.
   ([Credentials-Management.md](Credentials-Management.md)). Placeholder
   credentials sent by the agent are replaced, never forwarded.
 
-### Device authentication
-
-The proxy injects real credentials, so an unauthenticated proxy would be an
-open relay for the user's accounts. Every request must carry a **device proxy
-token**:
-
-- Issued by the Agent Harbor server to an enrolled device (`ah servers` /
-  `ah login`). Scoped to the proxy, revocable per device.
-- Sent as `Proxy-Authorization` for `CONNECT`, or as a header in base-URL mode.
-- The proxy rejects missing, expired or revoked tokens before any upstream
-  connection.
-
-**One token per device (decision Q28).** A device holds one device proxy
-token per vouching server, in its **device token store**
-(`$XDG_STATE_HOME/agent-harbor/llm-proxy/<server>/device-token.json`, mode
-`0600`, see [Configuration.md § `[llm-proxy]`](Configuration.md#llm-proxy-section)).
-`ah servers proxy register` issues the device's token into that store, and
-every launch in remote mode reads it from there:
-
-- A launch that finds a token for this server and device uses it and issues
-  nothing.
-- A launch that finds no token registers the device itself, with the same
-  request and into the same store, so a device that never ran `register`
-  still ends up with exactly one token. A token the store records as expired
-  (or within five minutes of expiry) is renewed the same way.
-- A token the proxy refuses (revoked with `ah servers proxy tokens revoke`, or
-  expired early on the server) fails the launch with a diagnostic that names
-  the token id and `ah servers proxy register`. It is **not** replaced
-  automatically: an automatic replacement would make revoking a token
-  meaningless, because the next launch would mint a new one over the same
-  user session. The refused token stays in the store, so every later launch
-  fails the same way until the operator registers again (or, for a revoked
-  device, until the device is allowed again and registered).
-- `register` replaces the stored token and revokes the token it replaces, so
-  re-registering never leaves a second active token behind.
-
-**Device tokens never cross a network in plain HTTP (decision Q29).** The
-token issue response carries the token value. `ah` refuses to request a
-device token (`register`, a launch's own registration) or a proxy service
-token (`service-token mint`) from a server URL that is plain `http://` to a
-host other than a loopback host (`localhost`, `127.0.0.0/8`, `::1`). The
-server refuses to issue either kind to a request that reached it in plain
-HTTP from a non-loopback peer address (`403` `llm_proxy_plain_http_refused`;
-the server itself never terminates TLS, so a request from a non-loopback
-peer crossed a network without it; a front end on the same host that
-reports `X-Forwarded-Proto: http` for a non-loopback client counts the same
-way). Both refusals can be lifted for a network the operator trusts to
-protect the traffic (a WireGuard or similar overlay) with one setting on each
-side, `llm-proxy.allow-plain-http = true`: in the device's configuration, and
-in the server's TOML file (`ah-rest-server --config`). The proxy's own
-introspection client keeps its stricter rule (`https://`, or `http://` to a
-loopback host, with no override), because it sends the service token and a
-device token in every request.
-
-### Certificate distribution
-
-The proxy publishes its CA **certificate** (never the key):
-
-```text
-GET /.well-known/agent-harbor/proxy-ca.pem     -> PEM certificate
-GET /.well-known/agent-harbor/proxy-ca.json    -> { sha256, not_after, name_constraints, rotated_at }
-```
-
-Devices fetch the certificate from the proxy and verify it against the
-fingerprint the Agent Harbor server reports for that proxy. The server reports
-it in an authenticated API response, over the device's existing server session.
-The fingerprint may also be pinned in configuration. A mismatch fails closed.
-Devices cache the verified certificate under Agent Harbor's state directory.
-Before each launch, a device fetches it again it when the cache is older than its
-`rotated_at` or the fingerprint changed.
-
-**Which name constraints a device accepts (decision Q30).** A proxy may be
-reachable under several public names (`serve-remote --public-name` repeated:
-a LAN name, an overlay name, an address), and its CA permits all of them. A
-device accepts the CA when, beyond the fingerprint check:
-
-- it is a CA with a critical name-constraints extension that permits at least
-  one DNS subtree and no subtree of another kind;
-- the host of the configured proxy URL is permitted: a DNS host equal to (or
-  under) a permitted DNS subtree, an IP host as a single-address permitted
-  iPAddress subtree;
-- every other permitted DNS subtree is an intercepted provider host (or a
-  name under one) or a public name the server's report declares
-  (`name_constraints.permitted_dns`), and has at least two labels (or is
-  `localhost`): a one-label subtree such as `internal` or `lan` would cover a
-  whole namespace;
-- no permitted DNS subtree other than an intercepted host is a parent domain
-  of one (`openai.com` above `auth.openai.com`): it would cover the
-  provider's other hosts, which the proxy never intercepts;
-- every permitted iPAddress subtree is a single address that is the URL's IP
-  host or that the report declares (`name_constraints.permitted_ip`);
-- each address family is either excluded as a whole (`0.0.0.0/0`, `::/0`) or
-  restricted to such single addresses.
-
-_Rationale._ The name constraint protects devices against a **leaked CA
-key**: whoever holds it can impersonate exactly the permitted names to the
-agents that trust the CA. The proxy's own public names are names of the
-proxy, which a leaked key can already impersonate under the URL host; adding
-the proxy's other names adds no host outside the operator's own service. The
-names a device accepts are the ones the server reports for the proxy (and
-`ah servers proxy status` shows to the operator), never ones only the served
-certificate claims, so a proxy cannot widen the set without that showing at
-the server. IP subtrees stay single addresses, because a subnet would cover
-other machines. A server that reported an unrelated name (another
-service's domain) would widen what a leaked key impersonates to that name;
-this is accepted because the server is already trusted to vouch for the CA
-itself, the agent's traffic to non-intercepted hosts never passes through the
-proxy (the relay tunnels it from the device), so exploiting the name also
-needs a position on the device's network path, and a provider's own domain,
-the valuable target, is refused as above. The relay (`raw-tls-mitm-launch --remote-proxy`), which
-receives a certificate `ah` already verified against the report and pins by
-fingerprint, re-checks the same structure with the certificate's own extra
-names as the declared ones.
-
-### Client side
-
-```toml
-[llm-proxy]
-url = "https://proxy.example.internal:18443"
-server = "home"            # the Agent Harbor server that vouches for the proxy
-# ca-sha256 = "…"          # optional pin; otherwise taken from the server
-```
-
-When `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given), `ah <agent>`:
-
-1. obtains a device proxy token and the verified CA certificate;
-2. builds the per-process trust environment exactly as for the local proxy
-   (the augmented bundle plus the agent-specific variables);
-3. points the agent at the proxy (`HTTPS_PROXY` or the agent's base-URL
-   variable) with the token, and gives it a placeholder credential when the
-   agent requires one to start;
-
-   _Implemented as (decision Q6):_ the agent is pointed at a loopback
-   **device relay** (`HTTPS_PROXY`), and only the relay holds the token: it
-   adds `Proxy-Authorization: Basic base64(capture_session_id:token)` on its
-   own connections to the proxy, and tunnels non-provider `CONNECT` targets
-   from the device directly (Q8). The token is never in the agent's
-   environment, argv or files
-   ([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
-   Every provider credential the operator exported is removed from the
-   agent's environment and the placeholder is set instead (Q12). Under the
-   default Linux namespace sandbox the relay runs inside the sandbox with the
-   agent, as the local capture wrapper does, and the sandbox's egress
-   allowlist admits the proxy as the agent's LLM endpoint
-   ([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
-   `--account` names an account of the proxy host's registry; it travels in
-   the capture-session request and is never resolved against the device's
-   registry (Q2).
-
-4. records the proxy's capture session id in the session record, so capture
-   from the remote proxy can be correlated with the local AHR recording.
-
-### Failure behaviour
-
-An unreachable proxy, a fingerprint mismatch, or a rejected token fails the
-launch with a diagnostic. There is no silent fallback to direct provider
-access. A fallback would send traffic around the user's chosen controls.
-
-Remote mode applies with or without `--no-monitoring`. It refuses, with a
-diagnostic, the launches it cannot route: devcontainer and VM executors, the
-ACP client, browser-automation agents and Go-based agents on macOS (Q11). It
-also refuses a session whose repository LLM policy restricts providers or
-accounts, because the device cannot check an account of the proxy host
-against that policy.
-
-## Planned Changes
-
-### ✓ Single-holder ownership of rotating logins
-
-_Implementation status:_ ✓ the holder record and `retired` status
-(`ah_credentials::HolderRecord`), the proxy's refresh of a held login with
-its single-flight, lock, journal and recovery (`ah_credentials::held`), the
-per-request lookup and the `401` refresh in `serve-remote`, the failure codes
-of the proxy side, and their display in `ah credentials list` / `status`
-(§ Holding a login, § Refreshing a held login, § Failure behaviour of held
-logins; Verification 1-3), independent of how a login is taken into
-custody (the holder record is the whole model). ✓ Taking custody through
-the existing `add`, `import`, `push` and `pull` on the proxy's credential
-store (`llm-proxy-store.json`, Q18 as revised), the handover object, the
-retirement of copies and `remove` of retired copies, holder tombstones,
-`credential_held_by_llm_proxy` on `push` and for a local launch (Q25),
-`vault_device` / `vault_fingerprint` / `held_accounts` in the registration
-and `ah servers proxy status` (§ How a login reaches the proxy host through
-§ Sync of held logins; Verification 4 and 6, in
-`crates/ah-cli/tests/held_login_custody_e2e.rs`). ✓ The device placeholder
-(`ah_credentials::held_placeholder`, the capture-session `placeholder`
-descriptor, the session-scoped configuration directory of
-`ah-cli`'s `agent::remote_llm_proxy::held_placeholder`), the auth-host
-interception (`llm_api_proxy::remote::auth_host`) and
-`remote_proxy_ca_rotation_required` (§ What the device's agent sees;
-Verification 5 and 7, in `crates/llm-api-proxy/tests/remote_held_logins.rs`
-and `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`). The real-binary
-checks changed two details of the design, recorded in § What the device's
-agent sees: the Codex placeholder carries the held login's ChatGPT account
-id, and the grok placeholder entry carries a `user_id` (Q27).
-
-**Problem.** The logins a fleet most wants to share are subscription logins
-whose refresh token rotates on every refresh, with reuse detection: a Codex
-ChatGPT login (`auth.json`) and a `grok login`. A copy on two machines
-breaks both, because the first refresh retires the token the other copy
-still holds and the provider then reports reuse ("refresh token reused") and
-may revoke the token family
-([RFC 9700 §4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2)).
-Q10 therefore refuses them today. The fleet goal is that the proxy host is
-the **only** holder of each such login, and devices hold only a device proxy
-token and a placeholder.
-
-**Scope.** Holding is defined for two login shapes, whose refresh behaviour
-was read from the agents themselves (§ Rationale below): Codex ChatGPT
-logins (`auth_mode` `chatgpt`) and Grok OIDC logins (an
-`https://auth.x.ai::<client-id>` entry). Every other rotating credential
-keeps the Q10 refusal.
-
-#### Holding a login
-
-A login is **held** when its registry entry on the proxy host carries a
-**holder record**. The record is part of the account entry in
-`accounts.toml` ([Credentials-Management.md](Credentials-Management.md)
-§ Account Metadata):
-
-```toml
-[[accounts]]
-name = "work"
-agent = "codex"
-credential_kind = "rotating-token"
-status = "active"
-
-[accounts.holder]
-device = "0123456789abcdef0123456789abcdef"   # this host's vault device id
-since = "2026-10-22T09:00:00Z"
-handed_over_refresh_token_sha256 = "…"        # see § Retiring the other copies
-last_refresh = "2026-10-22T09:00:02Z"
-last_refresh_error = ""                       # a code from § Failure behaviour, or empty
-last_refresh_error_reason = ""                # why: the provider's code, or interrupted_refresh
-```
-
-"This host" is the vault device whose id `vault/this-device.json` in the
-credentials directory records; a host that is not an enrolled vault device
-holds nothing.
-
-The proxy's credential source (`RegistryCredentialSource`) keeps every
-check it makes today, with one change: a rotating credential is served when
-its account has a holder record naming this host, and refused with
-`remote_proxy_rotating_credential_unsupported` otherwise. The credential is
-looked up **per request** from an in-memory cache of held credentials that
-each committed refresh updates, instead of once per connection, because a
-tunnel can outlive an access token.
-
-A held account is always a plaintext registry entry: the proxy cannot open
-a passphrase-encrypted one (it refuses those today,
-`remote_proxy_account_locked`), so custody refuses an `encrypted` account
-(§ How a login reaches the proxy host). The refresh journal below is therefore no
-weaker than the key file it sits next to. For a held account the source
-answers the held-login code of § Failure behaviour recorded in
-`last_refresh_error` when the entry's `status` is `expired`, rather than
-`remote_proxy_account_inactive`, and `ah credentials reauth` on the proxy
-host sets `status` back to `active` and clears `last_refresh_error`.
-`retired` (§ Retiring the other copies) is a new `AccountStatus` value.
-
-#### Refreshing a held login
-
-The proxy refreshes a held login itself, against the token endpoint the
-login was issued by:
-
-| Login | Endpoint                                                                                              | Grant                                                                                                     | Stored back                                                                                                             |
-| ----- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Codex | `POST https://auth.openai.com/oauth/token`                                                            | JSON `{client_id, grant_type: "refresh_token", refresh_token}`, the client id Codex uses, no `scope`      | Only the fields returned (`id_token`, `access_token`, `refresh_token`), and `last_refresh`, as Codex's own refresh does |
-| Grok  | the `token_endpoint` of `{oidc_issuer}/.well-known/openid-configuration` (issuer `https://auth.x.ai`) | form-encoded `grant_type=refresh_token&refresh_token=…&client_id={oidc_client_id}` (a public PKCE client) | `key`, `refresh_token`, `expires_at` (from `expires_in`)                                                                |
-
-**When.** Before a request is injected, when the stored access token is
-inside the agent's own refresh window (Codex: the access token's JWT `exp`
-is at most five minutes away, else `last_refresh` is more than eight days
-old; Grok: `expires_at` minus 300 seconds has passed), and after an upstream
-`401` answered to a request that carried the current access token (Q21).
-Requests drive refreshes; an idle login is refreshed on its next use.
-
-**One refresh at a time.** Per `(agent, account)`:
-
-1. An in-process single-flight: concurrent requests that need a refresh
-   wait for the one in flight and then use its result.
-2. Across processes (a second `serve-remote` on the same registry, or
-   a command taking custody or `ah credentials reauth` on the host), the existing credential-file
-   lock (`ah_credentials::storage::lock_account_credentials`, crate-private
-   today and exported for the proxy) is held for the whole refresh. After
-   taking it the refresher re-reads the key file; when the stored refresh
-   token differs from the one it meant to present, another process
-   refreshed, and it adopts that result instead of refreshing. The lock is
-   waited for at most `CREDENTIAL_LOCK_TIMEOUT` (10 s), so the provider call
-   is bounded below that; a waiter that times out answers
-   `remote_proxy_held_credential_refresh_unavailable` and never refreshes
-   without the lock. Codex (`refresh_token` and `reload_if_account_id_matches`)
-   and grok (`refresh/oidc_refresher.rs`: "disk has valid AT, adopting
-   instead of consuming RT") guard their own refreshes the same way.
-
-**Write-ahead journal.** A refresh writes
-`keys/<account>/.<agent>.refresh.json` (mode `0600`) in three steps, each
-written with the store's atomic write (temporary file, `fsync`, rename,
-directory `fsync`):
-
-1. **Before the provider call:** `{"state": "sent", "started_at",
-"presented_refresh_token_sha256"}`.
-2. **On a `2xx` answer, before anything else:** `{"state": "received",
-"presented_refresh_token_sha256", "response": {...}}`, the token fields of
-   the answer.
-3. **Commit:** the key file is replaced with the merged credential (atomic
-   write), the holder record's `last_refresh` is updated, the journal is
-   removed and the in-memory cache updated.
-
-On a refusal the error is recorded in `last_refresh_error` (and `status`)
-first and the journal removed after, so a crash between the two leaves a
-`sent` journal rather than a forgotten refusal. A failure known to precede
-delivery (name resolution, connect, TLS handshake) also removes the journal.
-Any other transient failure (a timeout or reset after the request was
-written, a `5xx`, an unparseable answer) leaves the journal in `sent`: the
-provider may have rotated the token, exactly as after a crash, and the next
-attempt is the recovery below. Recovery runs under the lock whenever a
-journal is found: at `serve-remote` start, before every refresh of an
-account, and when custody is taken:
-
-- `received`, and the stored refresh token is the one presented (or already
-  the one received): the commit is re-applied (it is idempotent) and the
-  journal removed. A crash after the answer arrived loses nothing.
-- `received` with any other stored token: the login was replaced since (`ah
-credentials reauth` or a new custody, which start a new token family);
-  the journal is removed, never merged over the new login. `reauth` and
-  custody also remove the journal themselves, under the lock.
-- `sent`, and the stored refresh token's SHA-256 equals
-  `presented_refresh_token_sha256`: the provider may or may not have
-  processed the request. The proxy retries once with the stored token before
-  serving the account (Q24); requests for the account meanwhile wait for
-  that retry (the single-flight), and get `503`
-  `remote_proxy_held_credential_refresh_unavailable` with `Retry-After` when
-  it fails transiently or outlasts the lock bound. A
-  rejection of the retry, including a `refresh_token_reused` answer (the
-  expected one when the lost request had been processed), is reported as
-  `remote_proxy_held_credential_needs_login` with the reason
-  `interrupted_refresh`, not as reuse detected, because the copy that used
-  the token was this proxy's own lost request.
-- `sent` with a different stored token: a later commit superseded it; the
-  journal is removed.
-
-The proxy's configuration and the registry are still re-read per
-connection, so a held login added, re-authenticated (`ah credentials
-reauth`, which keeps the holder record and starts a new token family) or
-removed on the proxy host applies without a restart.
-
-#### How a login reaches the proxy host
-
-There is no custody subcommand (Q18). A login is taken into custody by the
-commands that already put a login into a credential store, `ah credentials
-add`, `import` and `pull`, and it is moved from a device by `ah credentials
-push`. What decides is the store the login lands in.
-
-**The proxy's credential store.** `serve-remote` serves the registry its
-`--credentials-config` / `--credentials-dir` name. At start, when that
-directory belongs to an enrolled vault device (`vault/this-device.json`), it
-records the fact in the store: `llm-proxy-store.json` (mode `0600`),
-
-```json
-{ "format": "ah-llm-proxy-store/v1", "vault_device": "<this device id>", "since": "<RFC 3339>" }
-```
-
-A store whose marker names this host's own vault device is a **proxy
-store**. The marker is the one addition this design makes, and the smallest
-one that works: no existing configuration on the `ah` side says that a
-credential store serves a proxy (`serve-remote` is configured by its own
-flags only), and asking the server from every `add` and `import` would put a
-network round trip and a server session into commands that work offline
-today. The proxy writes the marker itself, so no operator step is needed.
-An operator who stops using a host as the proxy deletes the file; a marker
-that names another device (a copied credentials directory) is ignored.
-
-The proxy also reports its store in its registration with the server
-(§ Sync of held logins): `vault_device`, and `vault_fingerprint`, the
-SHA-256 of the vault's identity Ed25519 public key (`vault/umk.json`), which
-every device of one vault shares and no other vault has. That is how a
-device learns where to hand a login over. It needs no new configuration on
-the device either: `push` already resolves the server (`--server`, else the
-server `ah login` resolves).
-
-- **A fresh login on the proxy host (recommended).** `ah credentials add
-codex work` on the proxy host. The login exists nowhere else. Because the
-  store is a proxy store and the login is a Codex ChatGPT or Grok OIDC
-  login, `add` takes custody (below) instead of sealing the login for sync.
-- **A login already on the proxy host.** `ah credentials import codex work`
-  (from `$CODEX_HOME/auth.json` or `~/.codex/auth.json`; Grok from
-  `$GROK_HOME/auth.json` or `~/.grok/auth.json`) on the proxy host. The
-  native file is the other copy; `import` retires it (§ Retiring the other
-  copies) before custody is committed, which needs the operator's
-  confirmation on a terminal.
-- **A login on another device.** On that device: `ah credentials push
---include-rotating` (after `ah credentials import` if the login is only in
-  the agent's own files). When the server's proxy registration names a proxy
-  store of this device's vault (`vault_fingerprint` equals this vault's and
-  `vault_device` is another device in this vault's device roster), `push`
-  hands each Codex ChatGPT and Grok OIDC login it would seal over to that
-  store instead of sealing it under the UMK. A login already opted into
-  sync (an existing vault object, sealed by `add` or `mint` on a device with
-  a vault) is handed over by a plain `push` too, because sealing it under
-  the UMK again would give every device a copy. A login that was never
-  opted in is skipped as today, with a note that `--include-rotating` hands
-  it over. For each login it hands over, `push`
-  1. refuses while an Agent Harbor session that uses the account is running
-     on the device (the daemon's session registry counts it live; the agent
-     holds the token in memory and could refresh it);
-  2. retires every copy on the device (§ Retiring the other copies); when a
-     native copy is not confirmed, `push` changes nothing, uploads nothing
-     and exits non-zero;
-  3. seals the login as a **handover object**: the existing
-     `ah-registry-credential/v1` envelope with `handover_to: <DEVICE_ID>`
-     is sealed under the UMK like any registry object, and that sealed
-     object is sealed again under a fresh data key wrapped only to the
-     target device's X25519 public key from the vault's device roster
-     (`ah_vault_crypto::wrap::wrap_to_recipient`, the wrapping enrollment
-     uses for the UMK). Opening it takes both the target device's private
-     key and the UMK, so no other enrolled device can open it, and only a
-     device of this vault can have written it: the relay, which knows the
-     target's public key, cannot plant one;
-  4. replaces the account's own vault object with a tombstone naming the
-     target device (§ Sync of held logins), so the push uploads no copy
-     sealed under the UMK;
-  5. uploads both through the blind relay (`PUT
-/api/v1/vault/objects/{id}`). The handover object has its own id,
-     `handover_<DEVICE_ID>_<account object id>`, never the account's, so
-     another device's `push` of a stale copy cannot overwrite it. When the
-     upload fails, `push` exits non-zero; both objects stay in the local
-     vault and the next `push` uploads them.
-
-  Then on the proxy host: `ah credentials pull`. A handover object
-  addressed to this device is opened and taken into custody; `pull` then
-  replaces both the handover object and the account's object with
-  tombstones and uploads the two at once, so the relay keeps no ciphertext
-  of the token. A handover of an account this host already holds is never
-  taken: no device can hand over a held account (its `push` is refused),
-  so it is a stale object the relay served again (versions are not
-  authenticated), and storing its spent token would trip reuse detection
-  at the provider. `pull` replaces it with a tombstone, reports it and
-  leaves the held login unchanged.
-
-- **Moving custody to another proxy host.** Start `serve-remote` on the new
-  host with its own store; its registration then names the new store. On the
-  current holder, `ah credentials push --include-rotating` hands each held
-  login over exactly as above, after taking the credential-file lock (so no
-  refresh is in flight) and recovering any journal; the held copy is
-  retired and the running proxy stops serving it. `ah credentials pull` on
-  the new host takes custody.
-
-**Taking custody** (`add`, `import` and `pull` on a proxy store, every path)
-runs in this order:
-
-1. Only Codex ChatGPT and Grok OIDC logins are held. Any other login is
-   stored as today. An encrypted account is refused: `add` and `import`
-   of `codex` or `grok` with `--encrypted` on a proxy store fail before
-   anything is acquired or stored, naming the reason (the proxy cannot open
-   an encrypted entry), and a handover arrives decrypted and is stored in
-   plaintext. `ah credentials encrypt` refuses a held account.
-2. Retire the other local copies (the native files and AH-managed agent
-   homes holding the same refresh token; the registry key file is the held
-   copy and stays).
-3. Write the key file and the holder record under the credential-file lock,
-   and drop any refresh journal of an earlier login under that name.
-4. Replace the account's vault object with a tombstone. `pull` uploads it at
-   once; after `add` and `import` the next `push` does.
-5. The running proxy reads the registry per connection, so it serves the
-   login from its next connection and pushes the new `held_accounts`.
-6. Perform one refresh through the journal, so a dead login fails here with
-   the diagnostic of § Failure behaviour rather than at the first launch.
-   The refresh uses the endpoints the agents themselves use, overridable
-   only as the agents' own are (`CODEX_REFRESH_TOKEN_URL_OVERRIDE`;
-   `GROK_OIDC_ISSUER`, else `GROK_OAUTH2_ISSUER`; an extra root CA from
-   `CODEX_CA_CERTIFICATE`, else `SSL_CERT_FILE`, as Codex reads them). A rejection leaves the
-   account held with the recorded failure (the command exits non-zero; `ah
-credentials reauth` fixes it); a transient failure is a warning.
-
-**Removing a held login** (`ah credentials remove` on the proxy host)
-deletes the key file, the journal and the entry, and leaves the tombstone in
-the vault. Nothing is revoked at the provider, and the tombstone keeps every
-device from reviving a retired copy of the removed login; a later login
-under the same name replaces it. The proxy stops serving the account on its
-next connection and pushes `held_accounts` without it.
-
-#### Retiring the other copies
-
-A copy is found by the SHA-256 of its refresh token, recorded when custody
-starts (`handed_over_refresh_token_sha256`). Retiring never deletes, and a
-retired copy is never projected, refreshed, imported, pushed or used for a
-launch:
-
-- **Copies Agent Harbor owns** (the registry key file, the native credential
-  file in an AH-managed agent home `$AH_HOME/agents/<agent>/` carrying the
-  same refresh token): renamed to `<file>.retired-<UTC timestamp>` (mode
-  `0600`), and the account entry gets `status = "retired"` with the holder
-  record of the device that now holds it. `ah credentials list` shows the
-  account as retired and names the holder. The operator confirms removal by
-  running `ah credentials remove <ACCOUNT>`, which deletes the retired files
-  (the renamed key file, and AH-managed home copies carrying the recorded
-  refresh-token hash) and the entry.
-- **Copies in the agent's own native locations** (`$CODEX_HOME/auth.json`,
-  `~/.codex/auth.json`, `$GROK_HOME/auth.json`, `~/.grok/auth.json`): these
-  are source-only for Agent Harbor
-  ([Credentials-Management.md](Credentials-Management.md) § AH-Managed Agent
-  Homes rule 4), so a native copy is retired only on the operator's
-  confirmation. The command taking custody or handing the login over
-  (`import` on the proxy host, `push` on a device) lists each file and asks
-  on the terminal, per file, to move it to
-  `<file>.retired-by-agent-harbor-<UTC timestamp>`. Declining any file, or
-  running without a terminal, stops the command before anything is changed,
-  stored or uploaded; it prints the files and exits non-zero, and the
-  operator can move them away by hand and run it again. `import` reads its
-  login from such a file, so an import on the proxy host always needs that
-  confirmation; an unattended setup uses `add`. After the move the agent
-  finds no login in that location. `pull` never moves a native file; it reports one that carries a
-  held login's refresh token.
-- **Never `codex logout`.** It revokes the refresh token at
-  `https://auth.openai.com/oauth/revoke` before removing the file
-  (`codex-rs/login/src/auth/revoke.rs`, `revoke_auth_tokens`), which would
-  revoke the login the proxy now holds. `grok logout` clears the local
-  credentials; it is not needed either. The diagnostics that name a native
-  copy say so.
-
-#### What the device's agent sees
-
-A remote-mode launch whose capture session selects a held account receives,
-in the capture-session `201` answer, a `placeholder` descriptor with the
-login's non-secret shape (`{"shape": "codex-chatgpt", "plan_type": "plus",
-"account_id": "…"}` or `{"shape": "grok-oidc", "issuer": "https://auth.x.ai",
-"client_id": "…"}`); the device checks it (the shape matches the agent, the
-issuer is `https://auth.x.ai`, every value a short plain identifier) before
-writing anything. The adapter is given no API key, and `ah` writes a
-placeholder login in the agent's own format into a **session-scoped**
-configuration directory, never into the agent's own configuration directory
-in the persistent AH-managed home, whose lineage the device keeps for its
-own non-remote launches. The directory (`held-login-<id>`, mode `0700`)
-lives under `.agent-harbor/held-login/` of the agent's isolated session
-home, because Codex refuses to set up its helper commands (the `apply_patch`
-alias) for a `CODEX_HOME` under the system temporary directory
-(`codex-rs/arg0/src/lib.rs`), where the relay directory usually is; it
-links every other entry of the agent's own configuration directory, so
-settings, skills and session history stay the usual ones, and directories
-of sessions older than a week are removed by later launches. (A launch in
-the caller's own home uses the relay directory instead.) The agent's
-credential variables are removed rather than set to the placeholder,
-because Codex prefers `CODEX_API_KEY` over `auth.json` and an API-key
-placeholder would send it to `api.openai.com` instead of the ChatGPT
-backend:
-
-- **Codex** (`CODEX_HOME/auth.json`): `auth_mode` `chatgpt`,
-  `OPENAI_API_KEY` `null`, `tokens.refresh_token` `ah-proxy-managed`,
-  `tokens.account_id` the held login's ChatGPT account id from the
-  descriptor (`ah-proxy-managed` when the held login records none),
-  `last_refresh` the launch time, and `id_token` and `access_token` unsigned
-  JWT-shaped placeholders (header `{"alg":"none"}`, a non-empty literal
-  signature segment) whose payload has `exp` one year ahead and, in the id
-  token, the `chatgpt_plan_type` and `chatgpt_account_id` from the
-  descriptor and no e-mail or user id. Codex parses these claims without
-  verifying a signature, and refreshes only when the access token's `exp` is
-  within five minutes, so it never refreshes proactively during a session.
-  The account id must be the held login's: before a model request Codex
-  0.154 and later look it up in the backend's account list (`GET
-/backend-api/wham/accounts/check`, workspace routing discovery,
-  `codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs`),
-  which the backend answers for the held login, and fail with "selected
-  workspace missing from routing discovery" for any other id. It is a
-  workspace identifier, not a credential, and the proxy sends it upstream as
-  `ChatGPT-Account-ID` anyway. The proxy replaces `Authorization` and
-  `ChatGPT-Account-ID` on every request, as it does today.
-- **Grok** (`GROK_HOME/auth.json`): one `https://auth.x.ai::<client-id>`
-  entry with `auth_mode` `oidc`, `key` an unsigned JWT-shaped placeholder,
-  `refresh_token` `ah-proxy-managed`, `expires_at` one year ahead,
-  `create_time` the launch time, `oidc_issuer` / `oidc_client_id` from the
-  descriptor, and `user_id` `ah-proxy-managed` (Q27: grok 1.0.52 refuses an
-  entry without `user_id` and then reports "Not signed in"; it sends the
-  value nowhere, so a placeholder suffices). grok uses only the entry keyed
-  by its own client id (`b1a00492-073a-47ea-816f-4c329264a828` for the
-  default `grok login` of grok 1.0.52, observed in its device-code request
-  to a simulated issuer); a held login carries it, since that login was made
-  by grok.
-- **The placeholder is never imported.** The managed-home re-import and the
-  host-credential import treat a login whose refresh token is
-  `ah-proxy-managed` as placeholder material, as they already treat a
-  placeholder API key.
-
-**The agent's own refresh never reaches the provider.** Both agents still
-refresh after a `401`, and a future version could refresh earlier. The
-remote proxy therefore intercepts the agents' token endpoint hosts,
-`auth.openai.com` and `auth.x.ai`: they join the intercepted host set (so
-the device relay forwards them to the proxy instead of tunnelling them
-directly, and they join the CA's name constraints, Q26). On those hosts the
-proxy:
-
-- answers a refresh grant (`grant_type` `refresh_token`, JSON or
-  form-encoded, on any path) whose refresh token is the placeholder itself,
-  never forwarding it: it waits for a refresh of the session's held account
-  that is in flight, then returns `200` `{"access_token": <new placeholder>,
-"refresh_token": "ah-proxy-managed", "token_type": "Bearer",
-"expires_in": <one year>}` (no `id_token`, which Codex keeps when absent).
-  When the held account needs a login it answers `502` with the code of
-  § Failure behaviour instead, never `400 invalid_grant`, because Codex
-  caches an `invalid_grant` as a permanent failure and grok clears its
-  credentials on one;
-- refuses a refresh grant carrying any other refresh token with `403`
-  `remote_proxy_device_refresh_token_refused`, without forwarding it: a real
-  refresh token on a device is a copy that should have been retired, and the
-  log entry names the device and account;
-- answers `GET` of the issuer's OpenID discovery document and JWKS by
-  fetching them from the issuer (or its `--route`) itself, without any
-  header of the agent's (they carry no credential), rewriting a
-  `token_endpoint` or `jwks_uri` that names another host to the same path on
-  the issuer host, so the refresh stays on an intercepted host;
-- refuses everything else (authorization, device-code and revocation
-  requests) with `403` `remote_proxy_auth_host_refused`. A login is never
-  performed through the proxy; it is performed on the proxy host.
-
-**After an upstream `401`** (Q21): Codex's recovery first reloads
-`auth.json`, finds it unchanged, and retries the request; that retry
-already carries the refreshed token. Only a second `401` makes it send the
-placeholder refresh grant. grok 1.0.52 re-reads its login, finds an
-unexpired token and retries with it ("adopting instead of consuming RT"),
-without any request to `auth.x.ai`. Either way the retry is injected with
-the token the proxy's refresh committed. Both agents send their refresh
-grant otherwise only when the placeholder falls inside their refresh window
-(Codex five minutes, grok 300 seconds before expiry), which a one-year
-placeholder does not during a session; grok then also fetches the issuer's
-discovery document. All of this was observed with the real CLIs
-(Verification 7).
-
-#### Sync of held logins
-
-- **`push` never uploads a held login.** `reconcile_registry_into_vault`
-  skips an account with a holder record ("held by the LLM proxy; never
-  synced"), with or without `--include-rotating`, and skips a retired
-  account. The one exception is the handover of § How a login reaches the
-  proxy host, which never seals under the UMK. A device's `push` also reads
-  the proxy registration of its server (`GET
-/api/v1/llm-proxy/registration`) and, when `held_accounts` lists an
-  account it still has as a live copy, fails with
-  `credential_held_by_llm_proxy` before anything is sealed or uploaded,
-  naming `ah credentials pull`, so a stale copy on a device that never
-  pulled the tombstone cannot be re-uploaded. The registration is read only
-  when the device has a Codex ChatGPT or Grok OIDC login to seal; when it
-  cannot be read, those logins are skipped with the reason and the rest of
-  the push proceeds.
-- **Names match within one vault only.** `held_accounts` names accounts by
-  agent and account name, and account names are a namespace of one vault
-  (the vault object id is derived from them). A device compares names only
-  when the registration's `vault_fingerprint` equals its own vault's; the
-  devices of another vault in the organization (another user) are never
-  refused because of a held account of the same name.
-- **The vault object of a held login is a tombstone**: an
-  `ah-registry-credential/v1` envelope with the account metadata, the holder
-  record and no credential payload. The device that hands a login over and
-  the proxy host that takes custody write it, replacing a previously sealed
-  copy, so the relay keeps no ciphertext of the token. In a sync conflict a
-  tombstone always wins over a sealed copy.
-- **`pull` never materializes a held login.** A tombstone retires the local
-  copies of that account (§ Retiring the other copies; AH-owned copies only,
-  native copies are reported with the instruction to move them away), on
-  every device except the holder. A tombstone of an account the device does
-  not have creates nothing. A handover object (recognised by its
-  `handover_` id) addressed to another device is skipped without trying to
-  open it; one addressed to this device is taken into custody (§ How a
-  login reaches the proxy host).
-- **The server records the holder.** The proxy adds its store and
-  `held_accounts` to its registration (`PUT
-/api/v1/llm-proxy/registration`): `vault_device`, `vault_fingerprint`,
-  and for each held login `{agent, account, holder_device, since, state,
-state_changed_at}`, where `state` is `ok`, `refreshing`,
-  `refresh_unavailable`, `needs_login` or `reuse_detected`. Names, device
-  ids, a public-key fingerprint and states only, never a token or a token
-  hash. The proxy pushes it again when a held login is added or removed or
-  its state changes. `ah servers proxy status` prints it on any device.
-
-#### Failure behaviour of held logins
-
-| Condition                                                                                                                                 | Code                                               | Answer to the agent           | Account state         |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- | ----------------------------- | --------------------- |
-| Refresh rejected: `invalid_grant`, `refresh_token_expired`, `refresh_token_invalidated`, a `401`, or an unrecoverable interrupted refresh | `remote_proxy_held_credential_needs_login`         | `502`                         | `needs_login`         |
-| Refresh rejected as reuse (`refresh_token_reused`)                                                                                        | `remote_proxy_held_credential_reuse_detected`      | `502`                         | `reuse_detected`      |
-| Provider unreachable, `5xx`, unparseable answer, interrupted refresh being retried                                                        | `remote_proxy_held_credential_refresh_unavailable` | `503` with `Retry-After`      | `refresh_unavailable` |
-| Request to an auth host that is not a placeholder refresh or discovery                                                                    | `remote_proxy_auth_host_refused`                   | `403`                         | unchanged             |
-| Refresh grant with a non-placeholder refresh token                                                                                        | `remote_proxy_device_refresh_token_refused`        | `403`                         | unchanged             |
-| Held Codex or Grok account, CA without the auth hosts                                                                                     | `remote_proxy_ca_rotation_required`                | capture session refused `502` | unchanged             |
-| Rotating login not held by this host                                                                                                      | `remote_proxy_rotating_credential_unsupported`     | `502` (unchanged)             | unchanged             |
-
-- The provider's error code is classified as Codex classifies it
-  (`classify_refresh_token_failure`): `refresh_token_reused` is reuse;
-  `refresh_token_expired`, `refresh_token_invalidated`, a `401`, and `400`
-  `invalid_grant` are permanent; anything else is transient. Grok reports
-  rejections as a plain OAuth `invalid_grant`, which cannot tell reuse from
-  other rejections, so it is `needs_login`. Reuse means another holder
-  exists: its message tells the operator to look for a copy that was not
-  retired, then re-authenticate.
-- A permanent state stays until `ah credentials reauth <ACCOUNT>` on the
-  proxy host replaces the login; the proxy does not refresh again with a
-  rejected token. A transient state is retried on the next request, at
-  most once per 30 seconds per account.
-- **Where it surfaces.** The JSON body `{"error": "<code>", "message":
-"..."}` returned to the agent (the message names the agent, the account
-  and the fix, never a token); the capture-session refusal, which fails a
-  launch before the agent starts with the code; the proxy's log, one
-  `held credential refresh` event per refresh with the agent, account,
-  outcome, code and duration (no token, no token hash); the holder record's
-  `last_refresh_error` and the account `status` (`expired` for the permanent
-  states), shown by `ah credentials list` and as the CREDENTIAL column of
-  `ah credentials status` on the proxy host ("held, access ok 52m", "held:
-  needs login (reuse detected)"); and `held_accounts` in
-  `ah servers proxy status` on devices.
-
-#### Rationale: how the agents refresh
-
-Read from source at Codex revision `a9b0815167` (paths under
-`third-party/codex/codex-rs/`):
-
-- **Endpoint.** `login/src/auth/manager.rs`: `REFRESH_TOKEN_URL =
-"https://auth.openai.com/oauth/token"`, overridable only by
-  `CODEX_REFRESH_TOKEN_URL_OVERRIDE` (`refresh_token_endpoint`); no base-URL
-  setting moves it. `request_chatgpt_token_refresh` posts JSON
-  `{client_id, grant_type, refresh_token}` (`login/src/oauth/client.rs`,
-  `OAuthClient::refresh`); `persist_tokens` stores only the returned fields
-  and sets `last_refresh`.
-- **Trigger.** `AuthManager::should_refresh_proactively`: the access
-  token's JWT `exp` within `CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES` (5);
-  only when it has no parseable `exp`, `last_refresh` older than
-  `TOKEN_REFRESH_INTERVAL` (8 days). The id token's `exp` is not used.
-- **On `401`.** `UnauthorizedRecovery` (manager.rs): `Reload` (re-read
-  `auth.json`, only when `tokens.account_id` matches, so the placeholder
-  carries one), retry, then `RefreshToken`, retry, then the error. Callers in
-  `core/src/client.rs`, `handle_unauthorized`.
-- **Failures.** `classify_refresh_token_failure`: `refresh_token_expired`,
-  `refresh_token_reused`, `refresh_token_invalidated`, else `Other`; a `401`,
-  a non-`Other` reason or `400 invalid_grant` is permanent and is cached
-  against the auth snapshot; other statuses are transient.
-- **Parsing.** `login/src/token_data.rs`, `decode_jwt_payload`: three
-  non-empty segments, payload base64url JSON, no signature check. An
-  unparseable `id_token` makes `auth.json` fail to load, which Codex treats
-  as signed out.
-- **Precedence.** `load_auth`: `CODEX_API_KEY` from the environment wins over
-  `auth.json`.
-- **Logout.** `logout_with_revoke` revokes the refresh token
-  (`login/src/auth/revoke.rs`).
-
-Grok has no source in the workspace: grok 1.0.52 is a stripped,
-closed-source binary. What follows comes from the `file.rs:line` tracing
-labels and documentation embedded in it (crate `xai-grok-login`) and from
-[3rd-Party-Agents/Grok-Build.md](3rd-Party-Agents/Grok-Build.md); the
-real-binary checks in § Verification confirm what the design relies on:
-
-- **Endpoint.** Issuer `https://auth.x.ai`; the token endpoint is discovered
-  from `{issuer}/.well-known/openid-configuration` (`oidc/protocol.rs`);
-  overridable by `GROK_OAUTH2_ISSUER` / `GROK_OIDC_ISSUER`. The default
-  `grok login` is the OAuth2 flow at `auth.x.ai` with client id
-  `b1a00492-073a-47ea-816f-4c329264a828` (observed in its device-code
-  request; overridable by `GROK_OAUTH2_CLIENT_ID`), stored as an
-  `https://auth.x.ai::<client-id>` entry with `auth_mode` `oidc` and the
-  fields `key`, `refresh_token`, `expires_at`, `create_time`, `user_id`
-  (required), `email`, `oidc_issuer` and `oidc_client_id`. The proxy uses
-  the stored entry's `oidc_client_id`.
-- **Trigger.** A background task refreshes at `expires_at` minus
-  `GROK_AUTH_EARLY_INVALIDATION_SECS` (default 300; `manager.rs`,
-  `start_proactive_refresh`); on a `401` it re-reads its login and retries
-  (`recovery.rs`), refreshing only when the stored token is expired or
-  inside that window (observed, Verification 7). No evidence that the JWT
-  `exp` drives refresh.
-- **Rotation.** Built for single-use refresh tokens: it re-reads
-  `auth.json` under `auth.json.lock` before refreshing and adopts a sibling's
-  token (`refresh/oidc_refresher.rs`, `manager/refresh_chain.rs`: "returning
-  transient to avoid refresh token reuse"); after a permanent failure it
-  clears the stored login (`manager.rs`, "cleared credentials after permanent
-  refresh failure").
-
-#### Verification
-
-Integration tests of the implementation. Items 1-3 are implemented in
-`crates/llm-api-proxy/tests/remote_held_logins.rs`
-(`two_devices_share_held_logins_over_many_refresh_cycles_without_reuse`,
-`rejected_and_failed_refreshes_are_diagnosed`,
-`upstream_401_refreshes_the_held_login_and_is_passed_through`,
-`restart_mid_refresh_keeps_the_token_pair`, and
-`rotating_logins_not_held_here_are_still_refused` for the Q10 refusal that
-stays), with the device side played by test clients. Item 5 is
-`device_agent_refresh_is_answered_by_the_proxy_and_never_forwarded` (proxy
-side, with test clients) and
-`e2e_held_login_launch_writes_the_placeholder_and_scrubs_credentials`
-(`crates/ah-cli/tests/held_login_remote_launch_e2e.rs`: the real `ah agent
-start` launch path with a stand-in agent), plus
-`held_logins_need_a_ca_that_permits_the_auth_hosts` for Q26; item 7 is
-`e2e_real_codex_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`
-and
-`e2e_real_grok_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`
-in the same file. In item 2, the `ah credentials list` / `status` display is covered by
-unit tests (`list_labels_show_held_and_retired_accounts`,
-`held_logins_show_their_custody_state_in_the_credential_column`), and
-`ah servers proxy status` waits for `held_accounts`. Simulated providers are
-justified in each test header, as the guidelines require: the real token
-endpoints cannot be driven to reuse detection on demand. The simulators
-(a Codex-style JSON token endpoint and a Grok-style OIDC issuer with
-discovery and a form-encoded token endpoint, both reached through the
-existing `serve-remote --route HOST=URL`) implement refresh-token rotation
-with reuse detection: every refresh retires the presented token, and
-presenting a retired one answers the provider's reuse error and revokes the
-family. They count refresh grants per token family and log every refresh
-token presented.
-
-1. **Two devices, many refresh cycles, no reuse.** Codex-style and
-   Grok-style held logins; two devices (separate state directories and
-   device tokens) run concurrent requests through one proxy while the
-   simulator's access tokens expire every few seconds, over at least five
-   refresh cycles. No request fails, the simulator sees exactly one refresh
-   per cycle and no reuse, and neither device's files, environment or argv
-   ever contain a real refresh or access token (only the placeholder).
-2. **Refresh failure is diagnosed.** The simulator rejects the refresh
-   (`invalid_grant`, and separately `refresh_token_reused`): the agent's
-   request gets `502` with `remote_proxy_held_credential_needs_login` /
-   `..._reuse_detected`; a new launch fails at the capture session with the
-   same code before the agent starts; `ah credentials list` / `status` on
-   the proxy host and `ah servers proxy status` show the state; the proxy
-   log has the event and no token. A transient `5xx` gives `503` with
-   `Retry-After` and recovers on the next request.
-3. **Restart mid-refresh keeps the pair.** The proxy process is killed
-   (a) after the simulator rotated the token and the journal says
-   `received`, and (b) after the request was sent and before an answer was
-   written to the journal (the simulator holds its answer). After restart, (a) serves
-   with the rotated pair and no further refresh; (b) retries once, and the
-   test asserts both outcomes: the simulator had not processed the request
-   (retry succeeds) and had processed it (`needs_login`,
-   `interrupted_refresh`). The key file is never left torn or empty.
-4. **Push and pull never carry a held login.** On a host with a held login,
-   `ah credentials push` and `push --include-rotating` upload no object
-   containing a token (the relay's stored ciphertext is opened with the vault
-   key and checked); the tombstone is uploaded instead. A second device that
-   still has a registry copy is refused by `push` with
-   `credential_held_by_llm_proxy`, and its `pull` retires the copy (renamed,
-   `status = "retired"`, nothing deleted) until `ah credentials remove`.
-5. ✓ **The agent's own refresh never reaches the provider.** With the
-   device's placeholder, a forced `401` makes the agent send its refresh
-   grant; the proxy answers it, the simulator's token endpoint receives no
-   request carrying the placeholder, and a refresh grant with a
-   non-placeholder token is refused with
-   `remote_proxy_device_refresh_token_refused` and not forwarded.
-   Authorization, device-code and revocation requests to the auth hosts get
-   `remote_proxy_auth_host_refused`, a held login that needs a login answers
-   the placeholder refresh with its `502` code, and grok's discovery is
-   answered with its token endpoint on `auth.x.ai`. On the device, the
-   launch writes the placeholder into a session-scoped directory, removes
-   every credential variable, and leaves no real token in any file
-   (followed through the directory's links), the environment or the argv.
-6. **Handover.** `push --include-rotating` from a device of the proxy's
-   vault: refused while a session uses the account; without a terminal it
-   changes nothing and lists the native copy; with confirmation it retires
-   every copy, only the target device can open the handover object (another
-   enrolled device's `pull` skips it), and `pull` on the proxy host takes
-   custody, leaves tombstones and serves the login. `add` and `import` on a
-   proxy store take custody directly; `import` without a terminal changes
-   nothing.
-7. ✓ **Real binaries against the simulated provider.** Codex CLI and grok
-   CLI launched in remote mode (`ah agent start`) with a held account: each
-   starts with the placeholder (Codex in ChatGPT mode, reaching the
-   simulated `chatgpt.com/backend-api/codex`), completes requests across
-   several proxy-side refreshes, recovers from forced upstream `401`s
-   through its own recovery path, and never refreshes proactively with the
-   one-year placeholder. A second launch with a placeholder inside the
-   agent's refresh window (the test seam
-   `_AH_TEST_HELD_PLACEHOLDER_LIFETIME_SECS`) drives the agent's own refresh
-   grant, which the proxy answers; the agent stores the one-year answer and
-   keeps its login. Grok's check also settled Q27. When a binary is absent
-   (`AH_CODEX_BINARY` / `AH_GROK_BINARY`, else `PATH`; grok older than 1.0
-   counts as absent) the test skips with a message naming it, and
-   `AH_TEST_REQUIRE_REAL_AGENTS=1` makes that a failure. Observed on
-   2026-10-22 with Codex 0.162.1 and 0.154.0 and grok 1.0.52: Codex's two
-   `401`s were followed by one `POST auth.openai.com/oauth/token` answered by
-   the proxy and a served retry; grok recovered from three `401`s without
-   contacting `auth.x.ai`, and with the near-expiry placeholder sent one
-   discovery `GET` and one grant, both answered. Codex's only connection
-   outside the intercepted hosts was its metrics export to `ab.chatgpt.com`,
-   which the relay tunnels directly; the test turns Codex analytics off in
-   the device's Codex configuration so that it reaches no real host, and
-   fails if the relay tunnels any connection of either agent directly.
+How devices authenticate and trust the CA is in
+[Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md); how a launch uses the
+proxy, and what it refuses, is in
+[Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md).
+
+## Decisions
+
+Every decision taken for this specification, with the section that holds its
+full text. Q1-Q16 were taken during milestones M0-M5 and are recorded in the
+milestone file's Decisions; the sections linked here are their normative
+form. Q10 onwards keep their full record (question, resolution, amendments)
+in the file named.
+
+| Q   | Decision                                                                                                                  | Where                                                                                            |
+| --- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Q1  | Device tokens are validated by server introspection; positive answers cached briefly, negative never, outage fails closed | [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote) |
+| Q2  | Upstream credentials come from the proxy host's own registry                                                              | [Credentials-Management.md](Credentials-Management.md#remote-proxy-accounts)                     |
+| Q3  | The proxy authenticates to the server with a scoped service token                                                         | [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote) |
+| Q4  | The proxy pushes its CA fingerprint report to the server; devices read it                                                 | [Trust § Certificate distribution](Remote-LLM-Proxy-Trust.md#certificate-distribution)           |
+| Q5  | Remote mode is on when `[llm-proxy] url` is set; `--llm-api-proxy-url` overrides it only when the section names anchors   | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
+| Q6  | The agent talks to a loopback device relay; only the relay holds the device token                                         | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
+| Q7  | Base-URL clients select the upstream by the path prefix `/p/<provider-host>/`                                             | [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote) |
+| Q8  | The proxy refuses non-provider `CONNECT`; the relay tunnels such targets from the device                                  | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
+| Q9  | The intercepted host set and the CA's name constraints come from one source                                               | [§ The proxy service](#the-proxy-service)                                                        |
+| Q10 | Rotating credentials are refused unless the proxy host holds them                                                         | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q11 | Go agents on macOS are served once installation trusts the CA; a launch never modifies trust (amended by RLP-AREQ2)       | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q12 | Remote mode scrubs exported provider credentials; the proxy replaces every account-bound header                           | [Credentials-Management.md](Credentials-Management.md#remote-proxy-accounts)                     |
+| Q13 | Revocation is per device and per token                                                                                    | [Trust § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication)                 |
+| Q14 | A CA rotation takes effect at once; a pin that disagrees with the report fails closed                                     | [Trust § Certificate distribution](Remote-LLM-Proxy-Trust.md#certificate-distribution)           |
+| Q15 | The proxy issues capture sessions; the relay names one in `Proxy-Authorization`                                           | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
+| Q16 | Integration tests run the processes on separate loopback ports                                                            | [§ Key Integration Tests](#key-integration-tests)                                                |
+| Q17 | The proxy host refreshes a held login itself, single-flight, under a lock, with a write-ahead journal                     | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q18 | Custody is taken by the existing `add`, `import`, `push` and `pull` on the proxy's store                                  | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q19 | Other copies are retired, never silently deleted                                                                          | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q20 | The device's agent runs with a placeholder login whose refresh the proxy answers                                          | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q21 | On an upstream `401` the proxy refreshes and passes the `401` on                                                          | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q22 | `push` never seals a held login; its vault object is a holder tombstone                                                   | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q23 | The held-login failure codes                                                                                              | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q24 | An interrupted refresh is retried once                                                                                    | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q25 | A held login is never used locally on the proxy host                                                                      | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q26 | The auth hosts join the CA's name constraints; an older CA needs `rotate-ca`, checked per host                            | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q27 | The grok placeholder carries a placeholder `user_id`                                                                      | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q28 | One device token per device and vouching server                                                                           | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q29 | Device and service tokens never cross a network in plain HTTP                                                             | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q30 | A proxy may have several public names                                                                                     | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q31 | Remote mode is scoped per agent (`direct-agents`, `unserved-agents`)                                                      | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q32 | The proxy serves agy's Google login without custody                                                                       | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
 
 ## Open Questions
 
-- **Go clients on macOS.** Go ignores `SSL_CERT_FILE` on macOS, so Go-based
-  agents need the CA in the user's login keychain trust settings or an
-  agent-specific option. Which agents are affected is tracked in
-  [3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md](3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md).
-
-  _Resolved (Q11):_ an affected agent (`agy`) fails the launch on macOS
-  with a diagnostic; a launch never modifies the keychain.
-
-- **Subscription credentials.** Some subscription logins (OAuth refresh tokens)
-  rotate on use. A proxy injecting them centrally must be their only user, or
-  refresh-token reuse invalidates them on every device.
-
-  _Resolved (Q10):_ the proxy refuses credentials that rotate on use
-  (`remote_proxy_rotating_credential_unsupported`) until single-holder
-  ownership is designed.
-
-  _Resolved (Q10, amended 2026-10-22):_ resolved by **single-holder
-  ownership** ([Planned Changes](#planned-changes), Q17-Q27). A rotating
-  login that the proxy host **holds** (its registry entry carries a holder
-  record naming this host) is refreshed by the proxy alone and injected per
-  request. The refusal stays, unchanged, for every rotating credential the
-  proxy host does not hold: an imported or pulled login that was never
-  taken into custody, a login another device holds, a browser session, and
-  every rotating kind holding is not defined for (Claude Code's interactive
-  OAuth login, goose, Cline). Holding is defined for Codex ChatGPT logins
-  and `grok login` OIDC logins only.
-
-- **Who refreshes a held login, and how a crash is survived.**
-
-  _Resolved (Q17):_ the proxy host's credential store owns a held login.
-  The proxy refreshes it itself: one refresh in flight per account (an
-  in-process single-flight plus the existing credential-file lock across
-  processes), a write-ahead refresh journal written before the provider call
-  and again with the provider's answer before the key file is replaced, and
-  a recovery rule for each journal state after a restart
-  ([§ Refreshing a held login](#refreshing-a-held-login)).
-
-- **How a login reaches the proxy host.**
-
-  _Resolved (Q18, revised 2026-10-22 at the spec owner's request):_ by the
-  existing commands and the credential store, with no new subcommand and
-  no new flag. A `serve-remote` marks the store it serves
-  (`llm-proxy-store.json`, naming its vault device) and reports it in its
-  registration (`vault_device`, `vault_fingerprint`). On that store, `ah
-credentials add` and `import` of a Codex ChatGPT or Grok OIDC login take
-  custody instead of sealing the login for sync. On a device of the same
-  vault, `ah credentials push` (`--include-rotating`, or an account already
-  opted into sync) hands such a login over instead of sealing it under the
-  UMK: it retires the device's copies and uploads a handover object sealed
-  to the proxy host's device key with the vault's existing X25519 recipient
-  wrapping, plus a tombstone; `ah credentials pull` on the proxy host takes
-  custody of it. The retired copies are removed with the existing `ah
-credentials remove`. Moving custody to another proxy host is the same
-  `push` on the current holder once the new host's proxy has registered.
-  `ah credentials add` on the proxy host is the recommended path, because a
-  fresh login has no other holder
-  ([§ How a login reaches the proxy host](#how-a-login-reaches-the-proxy-host)).
-
-  _Rationale._ The first resolution introduced `ah credentials hold
-<ACCOUNT> [--on <DEVICE_ID>]`, arguing that custody is a separate act on
-  an existing account. Custody is in fact decided by where a login lives:
-  a rotating login stored on the proxy host is useful only when held there,
-  and one uploaded for the fleet is useful only when it reaches that host.
-  The commands that store and move logins already exist, and both ends of
-  the move can be derived (the proxy knows its own store; the server already
-  carries the proxy's registration to every device), so a second way to do
-  the same thing, and a device id the operator must copy by hand, add
-  nothing. The one piece that existing configuration cannot express, that a
-  store serves a proxy, is recorded by the proxy itself (the store marker),
-  and the registration gains the two fields devices need to address it.
-
-- **What happens to the other copies.**
-
-  _Resolved (Q19):_ they are **retired**, never silently deleted. An
-  Agent-Harbor-owned copy (registry key file, managed agent home) is moved
-  to a `retired` name and marked so it is never projected, refreshed, pushed
-  or imported; the operator removes it with `ah credentials remove`. A copy
-  in the agent's own native location (`~/.codex/auth.json`,
-  `~/.grok/auth.json`) is moved aside only after the operator confirms each
-  file on a terminal; without a terminal the command (`import` on the proxy
-  host, `push` on a device) changes nothing, lists the files and exits
-  non-zero. `codex logout` must not be used to retire a
-  copy: it revokes the refresh token at the provider
-  ([§ Retiring the other copies](#retiring-the-other-copies)).
-
-- **What the device's agent sees.**
-
-  _Resolved (Q20):_ a placeholder login in the agent's own format, with a
-  far-future expiry so the agent never refreshes proactively, and a
-  placeholder refresh token that the proxy answers itself: the agent's token
-  endpoint host (`auth.openai.com` for Codex, `auth.x.ai` for Grok) is
-  intercepted by the remote proxy, and a refresh grant carrying the
-  placeholder is answered with a new placeholder and never forwarded
-  ([§ What the device's agent sees](#what-the-devices-agent-sees)).
-
-  _Amended (2026-10-22, real-binary check):_ the Codex placeholder carries
-  the held login's ChatGPT account id (in the descriptor's `account_id`),
-  because Codex's workspace routing discovery fails for any account id the
-  backend does not list for the held login; the placeholder is written under
-  the agent's session home rather than the system temporary directory, so
-  Codex keeps its helper commands.
-
-- **Upstream `401` for a held login.**
-
-  _Resolved (Q21):_ the proxy refreshes (or joins the refresh in flight) and
-  passes the `401` to the agent, whose own recovery retries the request; the
-  retry carries the new token. The proxy does not replay requests itself,
-  because a streaming request body cannot be replayed.
-
-- **Sync.**
-
-  _Resolved (Q22):_ `ah credentials push` never seals a held login, with or
-  without `--include-rotating`. Its vault object becomes a **holder
-  tombstone** (no secret). `pull` never materializes a held login and retires
-  local copies when it sees a tombstone. The Agent Harbor server records
-  which accounts the proxy holds in the proxy's registration
-  (`held_accounts`, matched within the proxy's own vault only), so a
-  device that never pulled the tombstone is still refused ([§ Sync](#sync-of-held-logins)).
-
-- **Failure diagnostics.**
-
-  _Resolved (Q23):_ new codes in the existing style:
-  `remote_proxy_held_credential_needs_login`,
-  `remote_proxy_held_credential_reuse_detected`,
-  `remote_proxy_held_credential_refresh_unavailable`,
-  `remote_proxy_auth_host_refused`,
-  `remote_proxy_device_refresh_token_refused` and
-  `remote_proxy_ca_rotation_required`, plus `credential_held_by_llm_proxy`
-  on the CLI. They surface in the HTTP body returned to the agent, in the
-  capture-session refusal that fails a launch before the agent starts, in
-  the proxy's log, in `ah credentials list` / `status` on the proxy host and
-  in `ah servers proxy status` on devices
-  ([§ Failure behaviour](#failure-behaviour-of-held-logins)).
-
-- **The interrupted refresh.**
-
-  _Resolved (Q24):_ when a restart finds a journal that says a refresh was
-  sent but no answer was recorded, the proxy retries once with the stored
-  refresh token before serving the account. If the provider processed the
-  lost request, the stored token is already retired and the retry fails, but
-  the new token was lost with the crash and cannot be recovered any other
-  way, so the retry costs nothing that was not already lost. A transient
-  failure after the request was written (timeout, reset, `5xx`) is the same
-  ambiguity and takes the same path; a rejection of that retry is reported
-  as `needs_login` (`interrupted_refresh`), never as reuse.
-
-- **Local use of a held login on the proxy host.**
-
-  _Resolved (Q25):_ refused (`credential_held_by_llm_proxy`). A held login
-  is never projected into an AH-managed agent home, because the agent there
-  would refresh it too. Sessions on the proxy host use the proxy like any
-  device (`[llm-proxy] url` pointing at it).
-
-- **CA name constraints after an upgrade.**
-
-  _Resolved (Q26):_ the auth hosts join the intercepted set, so they join
-  the CA's name constraints. A proxy whose current CA predates that keeps
-  serving everything else and refuses a capture session for a held Codex or
-  Grok account with `remote_proxy_ca_rotation_required` until the operator
-  runs `serve-remote rotate-ca`. Such a CA routes neither auth host, and a
-  `CONNECT` to one is refused with the same code.
-
-- **Grok placeholder shape.**
-
-  _Resolved (Q27), confirmed by the real-binary test:_ grok 1.0.52 refuses
-  an entry without `user_id` (serde "missing field `user_id`", then "Not
-  signed in") and needs no other principal field (`principal_type`,
-  `principal_id`, `team_id`). It sends `user_id` nowhere, so the placeholder
-  carries `user_id` `ah-proxy-managed` rather than the held login's
-  principal, and still no `email` or name.
-
-- **Which device token a launch uses.** A fleet deployment found that
-  `ah servers proxy register` issued a token that no launch read: launches
-  issued and cached their own, so every device held two tokens and revoking
-  the registered one changed nothing.
-
-  _Resolved (Q28, 2026-10-22):_ one token per device and vouching server, in
-  the device token store that launches already used
-  ([§ Device authentication](#device-authentication)). `register` (for this
-  device, without `--output`) writes the token there instead of printing it,
-  and revokes the token it replaces; `--output` and `--device-id` of another
-  device keep their behaviour (a file, or a value printed once, for use
-  elsewhere). A launch with an empty store registers the device itself; an
-  expired token is renewed; a token the proxy refuses fails the launch with a
-  diagnostic and is never replaced automatically (previously exactly one
-  replacement was issued), so revoking a token stops the device until it
-  registers again. Without `--server`, `ah servers proxy` uses
-  `llm-proxy.server` when it is set (the server launches use), else the
-  server `ah login` resolves. No flag is added.
-
-- **Device tokens over plain HTTP.** The issue response carries the token, so
-  a hub reached at `http://` over a network puts it on the wire in clear text.
-
-  _Resolved (Q29, 2026-10-22):_ refused on both sides unless the operator
-  allows it ([§ Device authentication](#device-authentication)): `ah` will not
-  request a device or service token from a non-loopback `http://` server, and
-  the server will not issue one over plain HTTP to a non-loopback peer. The
-  setting is a configuration key, not a flag, and the same key on both
-  sides: `llm-proxy.allow-plain-http` (device configuration; server TOML).
-  _Rationale._ The server has no TLS listener of its own, so "not TLS" on the
-  server means "a non-loopback peer, or a same-host front end that says the
-  client used `http`". Introspection is not refused by the server: the token
-  is in the request, so a refusal would come after it crossed; the proxy's
-  client already refuses a non-loopback `http://` server.
-
-- **A proxy with several public names.** `serve-remote` accepts several
-  `--public-name` values, but devices refused any CA permitting more than the
-  proxy URL's host, or permitting an IP address, so a proxy reachable under a
-  LAN name and an overlay name could not be used.
-
-  _Resolved (Q30, 2026-10-22):_ a device accepts a CA whose extra permitted
-  names are the public names the server's report declares, provided the URL
-  host is among the permitted names, every IP subtree is a single declared
-  address and no extra DNS subtree has fewer than two labels (except
-  `localhost`); an unconstrained CA is still refused
-  ([§ Certificate distribution](#certificate-distribution), with the
-  rationale). The auth hosts and LLM hosts stay permitted as intercepted
-  hosts.
+None open. Every question raised so far is resolved; the resolutions are
+indexed in [§ Decisions](#decisions) and kept, with their rationale, in the
+file each row names.
 
 ## Key Integration Tests
 
@@ -1237,3 +349,36 @@ separate network namespaces, decision Q16):
   `crates/llm-api-proxy/src/remote/ca.rs`;
   `remote_proxy_ca_with_several_public_names_is_accepted`,
   `remote_proxy_ca_with_several_public_names_refusals`).
+- With remote mode on fleet-wide, an agent in `llm-proxy.direct-agents`
+  launches directly with its own login and the stderr line, opening no
+  capture session; with `llm-proxy.unserved-agents = "direct"` an agent the
+  proxy has no account for launches directly with the line naming
+  `remote_proxy_no_account`, a servable agent still goes through the proxy,
+  and a revoked token still fails the launch (Q31:
+  `e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents`,
+  `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`; the classification of every
+  refusal code: `only_an_unserved_agent_falls_back`).
+- agy's Google login is served through the proxy and refreshed there; agy's
+  own refresh never reaches Google (Q32,
+  [Remote-LLM-Proxy-Google-Logins.md § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
+- CA key custody and trust (RLP-AREQ2-4): a CA state directory with an OS
+  store writes no key file, falls back to `ca-key.pem` only where the store
+  does not exist and the platform allows it, moves a file key into the store
+  and deletes the file only once the store holds the identical key, and a
+  rotation retires the old key everywhere
+  (`crates/llm-api-proxy/src/remote/state.rs`, tests after "Key custody");
+  the device CA keeps its key only in the store and covers the intercepted
+  hosts (`crates/llm-api-proxy/src/device_ca.rs`); a `raw-tls-mitm-launch`
+  writes `ca.pem` and never `ca-key.pem`
+  (`crates/llm-api-proxy/tests/session_trust_launch_gate.rs`). `ah health`
+  reports a missing device CA, an untrusted or mismatched CA, a key in a
+  file, a missing key and a wrong access list, and `fix-proxy-trust`
+  repairs each after confirmation, keeps a file whose deletion was declined,
+  changes nothing in explain mode and never trusts an unconstrained or
+  unverified CA (`crates/ah-cli/src/health/proxy_trust/tests.rs`, fakes on
+  every host); agy on macOS launches only with the CA trusted
+  (`agy_on_macos_requires_the_system_trust_of_the_proxy_ca`). On macOS only,
+  against a throwaway keychain: the access list names exactly the trusted
+  binaries, another binary is refused without a dialog, and a foreign access
+  list is reported (`crates/ah-macos-keychain/src/imp.rs`,
+  `crates/ah-proxy-ca-custody/src/macos.rs`). ☐ Not yet run on a Mac.

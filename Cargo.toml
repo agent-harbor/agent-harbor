@@ -64,6 +64,10 @@ members = [
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
   "crates/ah-bot-manager",
+  # Breakage report contract (Breakage-Ingestion-API.md, BI1): closed types,
+  # registry, validator and detectors shared by the clients and the platform
+  # ingest service. Pure by default; it must never depend on ah-credentials.
+  "crates/ah-breakage-report",
   "crates/ah-browser-detect",
   "crates/ah-cli",
   "crates/ah-client-api",
@@ -188,6 +192,7 @@ members = [
   # REAL durable-HA stores/reconciler/workers under deterministic faults for the
   # multi-node cell harness gate tests).
   "crates/ah-m8-faults-check",
+  "crates/ah-macos-keychain",
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
   "crates/ah-manager-agent",
@@ -231,6 +236,8 @@ members = [
   "crates/ah-proc-inspect",
   # Project materializer protocol: client, preparer checks, conformance suite
   "crates/ah-project-materializer",
+  # Custody of the LLM proxy CA private keys (RLP-AREQ3)
+  "crates/ah-proxy-ca-custody",
   # Recording and replay
   "crates/ah-recorder",
   "crates/ah-remote-build",
@@ -459,6 +466,7 @@ ah-automation-sessions = { path = "./crates/ah-automation-sessions" }
 ah-background = { path = "./crates/ah-background" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
+ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
@@ -522,6 +530,7 @@ ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }
 ah-m15-substrate = { path = "./crates/ah-m15-substrate" }
+ah-macos-keychain = { path = "./crates/ah-macos-keychain" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }
 ah-mcp-egress = { path = "./crates/ah-mcp-egress" }
@@ -539,6 +548,7 @@ ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
+ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }

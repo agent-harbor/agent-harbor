@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-22
   :observed_in: agent-harbor @ f8a120333a (=account-limits=, a merge of =agents=); the test's code is unchanged on =agents= @ 72c1ab9817
   :area: =crates/ah-cli/src/review/invocation.rs= =review_changes_cli_accepts_grok_agent=, and any unit test that calls =crate::Cli::try_parse_from= on the full command tree
@@ -65,3 +65,12 @@
     The 2026-10-18 issue on tokio worker stacks
     (=issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=)
     is the same kind of creeping debug-build stack budget, on another thread.
+
+* Resolution
+
+  Resolved on =credential-automation= / =agents= on 2026-10-23: the =import=
+  and =refresh= options of =ah credentials= moved into their own =Args=
+  structs, which shrinks the largest derived frame by about 230 KiB. Both
+  tests named above pass on the default test-thread stack again. The cause
+  and the measurements are in
+  issues/2026-10-22-ah-cli-parsing-tests-overflow-their-test-thread-stack.org.

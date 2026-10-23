@@ -218,14 +218,34 @@ pub fn parse_devtools_active_port(contents: &str) -> Option<(u16, String)> {
     path.starts_with('/').then(|| (port, path.to_string()))
 }
 
+/// The environment variables of this process that carry a secret and so are
+/// withheld from the browser child: every `AH_*` variable whose name says it
+/// holds a password, passphrase, token or secret (`AH_LOGIN_PASSWORD`,
+/// `AH_VAULT_PASSPHRASE`, ...).
+pub(crate) fn secret_environment_names() -> Vec<std::ffi::OsString> {
+    secret_names_among(std::env::vars_os().map(|(name, _)| name))
+}
+
+fn secret_names_among(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    names
+        .filter(|name| {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            upper.starts_with("AH_")
+                && ["PASSWORD", "PASSPHRASE", "TOKEN", "SECRET"]
+                    .iter()
+                    .any(|word| upper.contains(word))
+        })
+        .collect()
+}
+
 /// A running browser with its DevTools endpoint. Dropping it kills the process.
-struct LaunchedBrowser {
+pub(crate) struct LaunchedBrowser {
     child: Child,
-    ws_url: String,
+    pub(crate) ws_url: String,
 }
 
 impl LaunchedBrowser {
-    async fn launch(options: &BrowserLaunch) -> Result<Self, CdpMintError> {
+    pub(crate) async fn launch(options: &BrowserLaunch) -> Result<Self, CdpMintError> {
         let port_file = options.user_data_dir.join("DevToolsActivePort");
         // A stale file from an earlier run would point at a dead port.
         match std::fs::remove_file(&port_file) {
@@ -239,6 +259,12 @@ impl LaunchedBrowser {
             }
         }
         let mut command = Command::new(&options.executable);
+        // The browser runs pages from a third party; none of the secrets the
+        // caller was handed through its environment (a login password, the
+        // vault passphrase) may be inherited by it.
+        for name in secret_environment_names() {
+            command.env_remove(name);
+        }
         command
             // Port 0: Chromium picks a free port and binds it on loopback only
             // (`--remote-debugging-address` is deliberately never passed).
@@ -313,7 +339,7 @@ impl LaunchedBrowser {
     }
 
     /// End the browser: ask politely, then kill.
-    async fn terminate(mut self) {
+    pub(crate) async fn terminate(mut self) {
         if tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await.is_err() {
             let _ = self.child.start_kill();
             let _ = self.child.wait().await;
@@ -324,7 +350,7 @@ impl LaunchedBrowser {
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// A minimal CDP client: request/response only, events are skipped.
-struct Cdp {
+pub(crate) struct Cdp {
     socket: Socket,
     next_id: u64,
 }
@@ -332,7 +358,7 @@ struct Cdp {
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl Cdp {
-    async fn connect(ws_url: &str) -> Result<Self, CdpMintError> {
+    pub(crate) async fn connect(ws_url: &str) -> Result<Self, CdpMintError> {
         let (socket, _) =
             tokio::time::timeout(CALL_TIMEOUT, tokio_tungstenite::connect_async(ws_url))
                 .await
@@ -345,7 +371,7 @@ impl Cdp {
 
     /// Send one command and wait for its response, skipping events and other
     /// responses.
-    async fn call(
+    pub(crate) async fn call(
         &mut self,
         method: &str,
         params: Value,
@@ -389,7 +415,11 @@ impl Cdp {
     }
 
     /// Evaluate `expression` in the attached page and return its JSON value.
-    async fn evaluate(&mut self, session: &str, expression: &str) -> Result<Value, CdpMintError> {
+    pub(crate) async fn evaluate(
+        &mut self,
+        session: &str,
+        expression: &str,
+    ) -> Result<Value, CdpMintError> {
         let result = self
             .call(
                 "Runtime.evaluate",
@@ -567,10 +597,10 @@ pub async fn mint_via_cdp(
     outcome
 }
 
-async fn drive(ws_url: &str, request: &ConsentRequest) -> Result<SecretToken, CdpMintError> {
-    let mut cdp = Cdp::connect(ws_url).await?;
-    // Drive the tab the browser opened itself when it has one, so no second tab
-    // is left behind; create one only if the browser started without a page.
+/// Attach to the tab the browser opened itself when it has one, so no second tab
+/// is left behind; create one only if the browser started without a page.
+/// Returns the target id and the flattened session id.
+pub(crate) async fn attach_first_page(cdp: &mut Cdp) -> Result<(String, String), CdpMintError> {
     let existing = cdp.call("Target.getTargets", json!({}), None).await?;
     let first_page = existing["targetInfos"]
         .as_array()
@@ -601,6 +631,12 @@ async fn drive(ws_url: &str, request: &ConsentRequest) -> Result<SecretToken, Cd
             CdpMintError::Protocol("Target.attachToTarget returned no sessionId".into())
         })?
         .to_string();
+    Ok((target_id, session))
+}
+
+async fn drive(ws_url: &str, request: &ConsentRequest) -> Result<SecretToken, CdpMintError> {
+    let mut cdp = Cdp::connect(ws_url).await?;
+    let (target_id, session) = attach_first_page(&mut cdp).await?;
 
     let result = drive_page(&mut cdp, &session, request).await;
 
@@ -704,13 +740,25 @@ async fn click_approve(
         "[data-testid={}]",
         serde_json::to_string(hooks.approve).expect("string serializes")
     );
+    click_selector(cdp, session, &selector, "the approve button").await
+}
+
+/// Click the centre of the first element matching the CSS `selector` with real
+/// mouse events (`isTrusted` clicks). `what` names the element in the error
+/// when it is missing, invisible or disabled; the selector is never reported.
+pub(crate) async fn click_selector(
+    cdp: &mut Cdp,
+    session: &str,
+    selector: &str,
+    what: &str,
+) -> Result<(), CdpMintError> {
     let script = format!(
         "(() => {{ const e = document.querySelector({sel}); if (!e) return null; \
          e.scrollIntoView({{ block: 'center', inline: 'center' }}); \
          const r = e.getBoundingClientRect(); \
          if (r.width <= 0 || r.height <= 0 || e.disabled) return null; \
          return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()",
-        sel = serde_json::to_string(&selector).expect("string serializes"),
+        sel = serde_json::to_string(selector).expect("string serializes"),
     );
     // Mouse input only reaches a page the browser treats as the active one.
     cdp.call("Page.bringToFront", json!({}), Some(session)).await?;
@@ -719,9 +767,9 @@ async fn click_approve(
         point.get("x").and_then(Value::as_f64),
         point.get("y").and_then(Value::as_f64),
     ) else {
-        return Err(CdpMintError::UnexpectedPage(
-            "the approve button is not visible or not enabled".to_string(),
-        ));
+        return Err(CdpMintError::UnexpectedPage(format!(
+            "{what} is not visible or not enabled"
+        )));
     };
     for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
         let mut params = json!({ "type": kind, "x": x, "y": y, "buttons": buttons });
@@ -841,6 +889,35 @@ mod tests {
     use super::*;
 
     const ORIGIN: &str = "http://claude.example.test:8080";
+
+    #[test]
+    fn secret_environment_is_withheld_from_the_browser_and_the_rest_is_kept() {
+        let names = [
+            "AH_LOGIN_PASSWORD",
+            "AH_VAULT_PASSPHRASE",
+            "ah_some_token",
+            "AH_CLIENT_SECRET",
+            "AH_MINT_BROWSER_ARGS",
+            "AH_HOME",
+            "PATH",
+            "DISPLAY",
+            "OTHER_PASSWORD",
+        ]
+        .map(std::ffi::OsString::from);
+        let withheld: Vec<String> = secret_names_among(names.into_iter())
+            .into_iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            withheld,
+            [
+                "AH_LOGIN_PASSWORD",
+                "AH_VAULT_PASSPHRASE",
+                "ah_some_token",
+                "AH_CLIENT_SECRET"
+            ]
+        );
+    }
 
     fn ready() -> PageState {
         PageState {

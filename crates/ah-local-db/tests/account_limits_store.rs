@@ -1381,3 +1381,127 @@ async fn test_credential_facts_never_store_secret_bytes() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Ingest batches (milestone AL15)
+// ---------------------------------------------------------------------------
+
+/// How many history rows `device_id` has in `org`.
+async fn history_rows(db: &Database, org: &str, device_id: &str) -> i64 {
+    let sql = ah_local_db::dialect::portable(
+        db.pool(),
+        "SELECT COUNT(*) AS n FROM account_limit_observations WHERE org_id = ? AND device_id = ?",
+    )
+    .await
+    .expect("portable");
+    sqlx::query(&sql)
+        .bind(org)
+        .bind(device_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("count")
+        .try_get::<i64, _>("n")
+        .expect("n")
+}
+
+/// A batch is one transaction: a batch whose last observation the database
+/// refuses (a negative `used_percent` breaks its CHECK) stores none of its
+/// observations and no device progress. A good batch stores every
+/// observation with the sender's `local_seq` and the device's progress, whose
+/// `last_ingested_local_seq` never moves back; a replay is
+/// `AlreadyRecorded` throughout.
+async fn exercise_batch_atomicity(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al15");
+    let device = fresh("proxy");
+    let reading = |account: &str, used: f64, at: i64| {
+        let mut reading = observation(
+            account,
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(used),
+            Some(NOW + 3 * HOUR_MS),
+            at,
+        );
+        reading.values.device_id = device.clone();
+        reading
+    };
+    let progress = |seq: i64, skew: i64| ah_local_db::DeviceIngestProgress {
+        device_id: device.clone(),
+        last_ingested_local_seq: seq,
+        clock_skew_ms: skew,
+        last_seen_at_ms: Some(NOW),
+    };
+
+    let mut refused = reading("claude:work-b", 5.0, NOW + 2);
+    refused.values.used_percent = Some(-1.0);
+    let failing = vec![
+        (reading("claude:work-a", 10.0, NOW + 1), Some(1)),
+        (refused, Some(2)),
+    ];
+    assert!(
+        store
+            .record_batch(&org, &failing, Some(&progress(2, 4_000)), NOW)
+            .await
+            .is_err(),
+        "the database refuses the second observation"
+    );
+    assert_eq!(
+        history_rows(db, &org, &device).await,
+        0,
+        "the first rolled back with it"
+    );
+    assert_eq!(
+        store.device_ingest_progress(&org, &device).await.expect("progress"),
+        None,
+        "no progress is written for a refused batch"
+    );
+    assert!(store.latest_windows(&org, None).await.expect("windows").is_empty());
+    log.record("a refused batch stored nothing");
+
+    let good = vec![
+        (reading("claude:work-a", 10.0, NOW + 1), Some(1)),
+        (reading("claude:work-b", 20.0, NOW + 2), Some(2)),
+    ];
+    let outcomes = store
+        .record_batch(&org, &good, Some(&progress(2, 4_000)), NOW)
+        .await
+        .expect("store");
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        RecordOutcome::Recorded {
+            appended_local_seq: Some(_),
+            ..
+        }
+    )));
+    assert_eq!(history_rows(db, &org, &device).await, 2);
+    let stored = store.device_ingest_progress(&org, &device).await.expect("read").expect("some");
+    assert_eq!(
+        (stored.last_ingested_local_seq, stored.clock_skew_ms),
+        (2, 4_000)
+    );
+
+    let replay = store
+        .record_batch(&org, &good, Some(&progress(1, 3_000)), NOW)
+        .await
+        .expect("replay");
+    assert!(replay.iter().all(|outcome| *outcome == RecordOutcome::AlreadyRecorded));
+    assert_eq!(history_rows(db, &org, &device).await, 2);
+    let stored = store.device_ingest_progress(&org, &device).await.expect("read").expect("some");
+    assert_eq!(
+        (stored.last_ingested_local_seq, stored.clock_skew_ms),
+        (2, 3_000),
+        "the sequence never moves back; the skew is replaced"
+    );
+    log.record("a good batch and its replay");
+}
+
+#[tokio::test]
+async fn test_store_batch_is_one_transaction_on_both_backends() {
+    let mut log = TestLog::new("account-limits-batch");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_batch_atomicity(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_batch_atomicity(&mut log, &postgres).await;
+}

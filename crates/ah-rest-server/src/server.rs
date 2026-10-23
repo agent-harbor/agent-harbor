@@ -1202,6 +1202,12 @@ impl Server {
                 "/login-requests/:id",
                 get(handlers::login::get_login_request),
             )
+            // GET /login-requests/{id}/enrollment - hard-credential enrollment step
+            // status (metadata only; the ceremonies run on the profile's host).
+            .route(
+                "/login-requests/:id/enrollment",
+                get(handlers::login::get_login_enrollment),
+            )
             // GET /login-requests/{id}/surface - viewer-centric surface selection
             .route(
                 "/login-requests/:id/surface",
@@ -3852,9 +3858,13 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/events",
             get(handlers::account_limits::account_limits_events),
         )
+        // `POST /account-limits/observations:batch` (AL15) shares the
+        // `{account_id}` pattern: an account id always holds `:`, so the
+        // ingest's segment names no account (see the handler).
         .route(
             "/account-limits/:account_id",
-            get(handlers::account_limits::get_account_limits),
+            get(handlers::account_limits::get_account_limits)
+                .post(handlers::account_limits::post_account_limits_item),
         )
 }
 

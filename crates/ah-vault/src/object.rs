@@ -40,7 +40,7 @@ pub fn object_id(account: &str, agent: &str) -> String {
     sanitize(&raw)
 }
 
-/// Prefix of a **handover object** id (`specs/Remote-LLM-Proxy.md` § How a
+/// Prefix of a **handover object** id (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a
 /// login reaches the proxy host): a rotating login sealed to one device's
 /// key, under its own id so that no other device's push of the account's
 /// object can overwrite it.

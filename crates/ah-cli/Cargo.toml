@@ -64,6 +64,8 @@ zbus = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 agentharborfs = { workspace = true }
+# RLP-AREQ2/3: Keychain access lists and the SSL trust settings.
+ah-macos-keychain = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
@@ -362,6 +364,7 @@ ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
+ah-authenticator = { workspace = true }
 ah-automation-sessions = { workspace = true }
 ah-bot-manager = { workspace = true }
 ah-browser-detect = { workspace = true }
@@ -539,6 +542,7 @@ gethostname = { workspace = true }
 glob = { workspace = true }
 
 # HTTP client
+ah-proxy-ca-custody = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =
@@ -594,6 +598,9 @@ scopeguard = "1.2.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+# `security delete-certificate -Z` names a certificate by its SHA-1
+# (`health::proxy_trust::system_trust`).
+sha1 = "0.10"
 sha2 = { workspace = true }
 shell-words = "1.1"
 sqlx = { version = "0.8", default-features = false, features = [

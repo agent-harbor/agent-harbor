@@ -118,4 +118,5 @@ ah-credentials = { path = ".", features = ["test-support"] }
 config-core = { path = "../config-core" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+which = { workspace = true }
 wiremock = "0.6"

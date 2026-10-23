@@ -133,7 +133,7 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
         None => None,
     };
     let query = options.query();
-    // Held logins (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held
+    // Held logins (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held
     // logins): their state comes from this host's registry, not the daemon.
     let held = HeldCells::load(credentials).await;
     let mut interrupt = Interrupt::install()?;
@@ -922,7 +922,7 @@ fn print_list(
 /// The CREDENTIAL cells of the logins this host holds for the remote LLM
 /// proxy, by account id (`<agent>:<name>`): `held, access ok 52m`, or the
 /// held login's failure state, `held: needs login (reuse detected)`
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins, "Where it
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, "Where it
 /// surfaces"). Read from this host's registry, which the daemon's account
 /// limits list does not carry.
 #[derive(Debug, Clone, Default)]
@@ -2610,7 +2610,7 @@ claude:work-a
     }
 
     /// A held login's CREDENTIAL cell comes from the proxy host's registry
-    /// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins):
+    /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins):
     /// `held, access ok …` while it is healthy, its failure state otherwise.
     #[test]
     fn held_logins_show_their_custody_state_in_the_credential_column() {

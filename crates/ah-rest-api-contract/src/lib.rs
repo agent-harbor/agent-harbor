@@ -596,7 +596,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::HardCredentialSummary,
             account_limits::AccountLimitsList,
             account_limits::AccountLimitWindowUpdated,
-            account_limits::AccountCredentialsUpdated
+            account_limits::AccountCredentialsUpdated,
+            account_limits::AccountLimitObservationsBatch,
+            account_limits::AccountLimitObservationUpload,
+            account_limits::AccountLimitObservationsAck
         ))
     )]
     struct ApiDoc;
