@@ -368,6 +368,11 @@ Configuration keys are therefore split into two classes:
     account, the superuser, or a group is refused outright and unconditionally,
     at every identity source and with no configuration switch that could turn
     the refusal off.
+  - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
+    repository may turn reporting off (or into a dry run) and remove
+    subsystems, never turn it on, and its `endpoint`, which would receive the
+    installation token, is ignored (see
+    [`[breakage-reports]`](#breakage-reports-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -840,6 +845,7 @@ own sections below: [`[task]`](#task-section), [Logging keys](#logging-keys),
 [`[fleetctl]` / `[[fleet-followers]]`](#fleetctl-section-and-fleet-followers),
 [`[remote]`](#remote-section), [`[ah-lib]`](#ah-lib-section),
 [`[rendezvous]`](#rendezvous-section), [`[experimental]`](#experimental-section),
+[`[breakage-reports]`](#breakage-reports-section),
 [`[sharing]`](#sharing-section), [`[general]` / `[keymap]`](#general--tui-keys-and-keymap),
 and [`[session-viewer]`](#session-viewer-section).
 
@@ -1893,6 +1899,33 @@ allow-plain-http = true   # the hub is reached over an encrypted overlay only
 `experimental.plugins` (boolean, off) — master gate for the Plugin Framework
 (`ExperimentalConfig`, `crates/ah-config-types/src/experimental.rs`;
 `deny_unknown_fields`).
+
+### `[breakage-reports]` Section
+
+Opt-in breakage reports to the Agent Harbor maintainers
+(`BreakageReportsConfig`, `crates/ah-config-types/src/breakage_reports.rs`;
+`deny_unknown_fields`). The behaviour is
+[Breakage-Ingestion-API.md § Configuration keys](Breakage-Ingestion-API.md#configuration-keys).
+
+| Key                           | Type            | Purpose                                                              | Default                        |
+| ----------------------------- | --------------- | -------------------------------------------------------------------- | ------------------------------ |
+| `breakage-reports.enabled`    | boolean         | Send reports; `true` without a consent receipt sends nothing         | `false`                        |
+| `breakage-reports.dry-run`    | boolean         | Build, aggregate and log reports, never send them                    | `false`                        |
+| `breakage-reports.endpoint`   | string (URL)    | The ingest report route; `https://`, or `http://` to a loopback host | none (hosted origin undecided) |
+| `breakage-reports.subsystems` | array of string | Subsystems allowed to report                                         | every registered subsystem     |
+
+All four are **security-critical** keys
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+`enabled` is `BoolSafe(false)` with the safe value as the default, `dry-run`
+`BoolSafe(true)`, `endpoint` `TrustedScopesOnly` and `subsystems`
+`GrowIsRelaxing`. The generic loader does not apply the floor; the client's
+consent gate (`ah_breakage_report::client::ConsentGate`) resolves them through
+`apply_policy_floor` and is their only reader. An administrator forces
+reporting off with `enabled = false` and
+`enforced = ["breakage-reports.enabled"]` in the system file; there is no
+force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
+disable reporting in a process; both are read by hand, since the `AH_*`
+mapping does not map nested keys.
 
 ### `[sharing]` Section
 

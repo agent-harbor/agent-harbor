@@ -357,6 +357,31 @@ Configuration keys (re-read on every scheduler tick):
 
 **Subsystem Config Type**: `AccountLimitsConfig`
 
+### 6c. Breakage Reports (ah-config-types, ah-breakage-report crates)
+
+**Primary Crate**: `ah-config-types` (`BreakageReportsConfig`, `resolve_breakage_reports`);
+consumed only by `ah-breakage-report`'s `client` feature (`client::ConsentGate`), which the
+device daemon runs (milestone BI5b)
+
+Configuration keys (all security-critical; a repository scope may only make them stricter):
+
+- `breakage-reports.enabled` (boolean, default `false`) - Send breakage reports to the Agent
+  Harbor maintainers; needs the operator's consent receipt as well. Pinnable off with
+  `enforced = ["breakage-reports.enabled"]`
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys", Configuration.md
+    §"`[breakage-reports]` Section"
+- `breakage-reports.dry-run` (boolean, default `false`) - Build, aggregate and log, never send
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys"
+- `breakage-reports.endpoint` (string, no default yet) - The ingest report route; trusted
+  scopes only
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys", §"Open Questions" (1)
+- `breakage-reports.subsystems` (array of strings, default every registered subsystem) -
+  Subsystems allowed to report
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys"
+- ENV (read by hand, disable only): `AH_DISABLE_BREAKAGE_REPORTS` (any value), `DO_NOT_TRACK=1`
+
+**Subsystem Config Type**: `BreakageReportsConfig`
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays

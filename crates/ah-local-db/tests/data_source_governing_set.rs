@@ -93,14 +93,12 @@ async fn exercise(log: &mut TestLog, store: &SessionStore, backend: &str) {
 
     // Reading a source restricted to A joins the governing set, once.
     let source = only_a("llm-chat-history");
-    assert_eq!(
+    assert!(
         store.record_data_source_read(&governed, &source).await.expect("read"),
-        true,
         "{backend}: the first read joins the set"
     );
-    assert_eq!(
-        store.record_data_source_read(&governed, &source).await.expect("read"),
-        false,
+    assert!(
+        !store.record_data_source_read(&governed, &source).await.expect("read"),
         "{backend}: a repeated read changes nothing"
     );
     let row = store.get(&governed).await.unwrap().expect("row");

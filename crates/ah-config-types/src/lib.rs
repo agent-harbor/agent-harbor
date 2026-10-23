@@ -13,6 +13,7 @@
 pub mod account_limits;
 pub mod ask;
 pub mod branch;
+pub mod breakage_reports;
 pub mod bundles;
 pub mod command_execution;
 pub mod credential_storage;

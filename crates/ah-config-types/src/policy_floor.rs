@@ -939,6 +939,47 @@ security_critical_keys! {
         // absent floor: the default (15 minutes) is not the shortest lifetime.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[breakage-reports] enabled` (`specs/Breakage-Ingestion-API.md`
+    /// § Configuration keys): whether this installation sends breakage reports
+    /// to the Agent Harbor maintainers. A repository's `.agents/config.toml`
+    /// may turn reporting off, never on.
+    BreakageReportsEnabled => "breakage-reports.enabled",
+        Monotonicity::BoolSafe(false),
+        // absent floor: reporting is off by default, which is its safe value.
+        AbsentFloor::SafeValueIsTheDefault,
+        // Consent is the operator's; a third-party grant neither gives nor
+        // needs it, so the lattice is the whole rule.
+        GrantFloor::LatticeOnly;
+    /// `[breakage-reports] dry-run`: build and log reports, never send them.
+    ///
+    /// Not one of the spec's original three keys. Under ordinary precedence a
+    /// repository's `dry-run = false` would override the operator's own
+    /// `dry-run = true` and start sending, which is the same "a repository
+    /// enables reporting" hole as `enabled`, so it gets the same lattice with
+    /// the safe value reversed.
+    BreakageReportsDryRun => "breakage-reports.dry-run",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default is `false`, not the safe `true`; with no
+        // trusted value there is nothing to be stricter than.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[breakage-reports] endpoint`: the ingest URL, which also receives the
+    /// installation token. Honoured only from trusted scopes, so a repository
+    /// cannot point the token at its own server.
+    BreakageReportsEndpoint => "breakage-reports.endpoint",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a trusted
+        // scope named one; the compiled-in default then stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[breakage-reports] subsystems`: the subsystems allowed to report.
+    /// Adding one relaxes, so an untrusted scope may only remove entries.
+    BreakageReportsSubsystems => "breakage-reports.subsystems",
+        Monotonicity::GrowIsRelaxing,
+        // absent floor: the default is every registered subsystem, the widest
+        // value, not the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2278,9 +2319,11 @@ mod tests {
         // allowed-accounts, classification, organization, tags — RAR2), 9
         // data-source keys (agent-access, allowed-providers, allowed-accounts,
         // human-access, masking, three read-budget dimensions, writable — SDS7)
-        // and 2 step-up keys (methods, lifetime — SDS6, registered by SDS7).
-        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 2, 43);
-        assert_eq!(SecurityCriticalKey::ALL.len(), 43);
+        // and 2 step-up keys (methods, lifetime — SDS6, registered by SDS7),
+        // and 4 breakage-report keys (enabled, dry-run, endpoint, subsystems —
+        // Breakage Ingestion API BI5).
+        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 2 + 4, 47);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 47);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2759,6 +2802,16 @@ mod tests {
             (K::DataSourceWritable, AbsentFloor::SafeValueIsTheDefault),
             (K::StepUpMethods, AbsentFloor::LowerScopeStands),
             (K::StepUpLifetime, AbsentFloor::LowerScopeStands),
+            // BI5: reporting is off by default (its safe value); dry-run
+            // defaults to the unsafe `false`; the endpoint has no value to
+            // clamp to; every subsystem is the widest list.
+            (
+                K::BreakageReportsEnabled,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (K::BreakageReportsDryRun, AbsentFloor::LowerScopeStands),
+            (K::BreakageReportsEndpoint, AbsentFloor::LowerScopeStands),
+            (K::BreakageReportsSubsystems, AbsentFloor::LowerScopeStands),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -2798,6 +2851,7 @@ mod tests {
                 "data-sources.*.agent-access",
                 "data-sources.*.masking",
                 "data-sources.*.writable",
+                "breakage-reports.enabled",
             ]
         );
         // And the split is observable, not decorative: each half behaves
