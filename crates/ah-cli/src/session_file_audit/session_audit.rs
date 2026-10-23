@@ -46,6 +46,7 @@ use ah_agents::agy_session::overlay as agy_overlay;
 use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::cursor_session::CursorSourceKind;
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
+use ah_agents::session_watchers::store_layout::GROK_SUMMARY_FILE;
 use ah_agents::session_watchers::{
     CodexNoEventReason, CopilotChatSessionWatcher, CursorSessionWatcher, SessionEntryType,
     SessionFileEvent, SessionWatcherError, is_legacy_session_document,
@@ -83,6 +84,12 @@ pub(crate) struct AuditJob {
     /// carries its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) store_version: Option<String>,
+    /// The times a SQLite store's session row records, in milliseconds since
+    /// the Unix epoch (`SqliteStoreSession::recorded_times_ms`, OpenCode's
+    /// `time_created` and `time_updated`), for the provenance phase: the
+    /// rows are not records the audit scans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) store_times_ms: Vec<i64>,
     /// How long reading and converting may take.
     pub(crate) timeout_secs: u64,
 }
@@ -269,6 +276,7 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         if let Some(cwd) = &job.store_cwd {
             scanned.pollution.add_cwd(Path::new(cwd));
         }
+        observe_store_times(&mut scanned, job);
         return Ok(scanned);
     }
     if job.agent == SessionFileAgent::Windsurf {
@@ -307,11 +315,19 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
             scanned.pollution.add_cwd(Path::new(cwd));
         }
         scanned.version = job.store_version.as_deref().and_then(structure::version);
+        observe_store_times(&mut scanned, job);
         return Ok(scanned);
     }
     let file = std::fs::File::open(&job.path).map_err(|error| io_class(&error))?;
     let structure = if reads_jsonl(job.agent, &job.path) {
-        scan_jsonl(job.agent, std::io::BufReader::new(file)).map_err(|error| io_class(&error))?
+        let mut structure = scan_jsonl(job.agent, std::io::BufReader::new(file))
+            .map_err(|error| io_class(&error))?;
+        if job.agent == SessionFileAgent::Grok {
+            if let Some(summary) = grok_summary_beside(&job.path) {
+                structure.provenance.observe_record(&summary);
+            }
+        }
+        structure
     } else {
         // A single JSON document (OpenCode `storage/session/…/ses_*.json`).
         match serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file)) {
@@ -334,6 +350,48 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         provenance: structure.provenance.clone(),
         structure: Some(structure),
     })
+}
+
+/// Take the times a store's session row records (`AuditJob::store_times_ms`)
+/// into `scanned`'s provenance.
+fn observe_store_times(scanned: &mut ScannedSession, job: &AuditJob) {
+    for millis in &job.store_times_ms {
+        scanned.provenance.observe_epoch_millis(*millis);
+    }
+}
+
+/// The most of a Grok `summary.json` [`grok_summary_beside`] reads: it is a
+/// few hundred bytes of metadata, so a larger file is not one.
+const GROK_SUMMARY_MAX_BYTES: u64 = 1 << 20;
+
+/// The `summary.json` Grok keeps beside a session's `chat_history.jsonl`,
+/// whose records carry no time: the summary's `created_at` and `updated_at`
+/// are the session's (`docs/research/Grok-Session-File-Format.md`). `None`
+/// when there is none, it is not a regular file (a symlink is not followed
+/// out of the session directory), or it is not a JSON object of a plausible
+/// size; the provenance phase then counts the session as without
+/// timestamps. Only the provenance phase reads the value, for its times and
+/// git flags; nothing of it is reported.
+fn grok_summary_beside(transcript: &Path) -> Option<serde_json::Value> {
+    use std::io::Read as _;
+    let summary = transcript.with_file_name(GROK_SUMMARY_FILE);
+    let metadata = std::fs::symlink_metadata(&summary).ok()?;
+    if !metadata.is_file() || metadata.len() > GROK_SUMMARY_MAX_BYTES {
+        return None;
+    }
+    // Bounded by the read itself too, so a file that grew since its
+    // metadata was read cannot make this one read more.
+    let mut bytes = Vec::new();
+    std::fs::File::open(&summary)
+        .ok()?
+        .take(GROK_SUMMARY_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > GROK_SUMMARY_MAX_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.is_object().then_some(value)
 }
 
 /// The structure of a session whose records the audit renders as JSONL
@@ -931,6 +989,98 @@ mod tests {
             rejected,
             SourceIdentity::default(),
         )
+    }
+
+    fn job(agent: SessionFileAgent, path: &Path) -> AuditJob {
+        AuditJob {
+            agent,
+            path: path.to_path_buf(),
+            sqlite_session_id: None,
+            store_cwd: None,
+            store_version: None,
+            store_times_ms: Vec::new(),
+            timeout_secs: 60,
+        }
+    }
+
+    /// Grok's transcript records no time; the `summary.json` beside it does,
+    /// and a session without one has none.
+    #[test]
+    fn grok_sessions_take_their_times_from_the_summary_beside_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let transcript = dir.path().join("chat_history.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"user\",\"content\":\"hi\"}\n").expect("write");
+        let scanned = scan_session(&job(SessionFileAgent::Grok, &transcript)).expect("scan");
+        assert_eq!(scanned.provenance.first_timestamp, None);
+
+        std::fs::write(
+            dir.path().join(GROK_SUMMARY_FILE),
+            r#"{"info": {"id": "s"}, "created_at": "2026-06-29T13:42:28Z",
+                "updated_at": "2026-06-29T13:42:38Z", "num_messages": 1, "num_chat_messages": 1}"#,
+        )
+        .expect("write summary");
+        let scanned = scan_session(&job(SessionFileAgent::Grok, &transcript)).expect("scan");
+        assert_eq!(
+            scanned.provenance.first_timestamp.map(|time| time.to_rfc3339()),
+            Some("2026-06-29T13:42:28+00:00".to_string())
+        );
+        assert_eq!(
+            scanned.provenance.last_timestamp.map(|time| time.to_rfc3339()),
+            Some("2026-06-29T13:42:38+00:00".to_string())
+        );
+        // Another agent's transcript does not read a Grok summary.
+        let scanned = scan_session(&job(SessionFileAgent::Copilot, &transcript)).expect("scan");
+        assert_eq!(scanned.provenance.first_timestamp, None);
+
+        // A summary too large to be one is not read.
+        let padding = " ".repeat(GROK_SUMMARY_MAX_BYTES as usize);
+        std::fs::write(
+            dir.path().join(GROK_SUMMARY_FILE),
+            format!(r#"{{"created_at": "2026-06-29T13:42:28Z"{padding}}}"#),
+        )
+        .expect("write an oversized summary");
+        let scanned = scan_session(&job(SessionFileAgent::Grok, &transcript)).expect("scan");
+        assert_eq!(scanned.provenance.first_timestamp, None);
+    }
+
+    /// A `summary.json` that is a symlink is not followed: it could point
+    /// anywhere outside the session directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_grok_summary_is_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let transcript = dir.path().join("chat_history.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"user\",\"content\":\"hi\"}\n").expect("write");
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, r#"{"created_at": "2026-06-29T13:42:28Z"}"#).expect("write");
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join(GROK_SUMMARY_FILE))
+            .expect("symlink the summary");
+        let scanned = scan_session(&job(SessionFileAgent::Grok, &transcript)).expect("scan");
+        assert_eq!(scanned.provenance.first_timestamp, None);
+    }
+
+    /// A SQLite store session's times come with its job, from its row.
+    #[test]
+    fn store_sessions_take_their_times_from_the_job() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = dir.path().join("sessions.db");
+        std::fs::write(&store, b"SQLite format 3\0").expect("write");
+        let mut store_job = job(SessionFileAgent::Goose, &store);
+        store_job.sqlite_session_id = Some("s".to_string());
+        assert_eq!(
+            scan_session(&store_job).expect("scan").provenance.first_timestamp,
+            None
+        );
+        store_job.store_times_ms = vec![1_740_823_000_000, 1_740_823_005_000];
+        let provenance = scan_session(&store_job).expect("scan").provenance;
+        assert_eq!(
+            provenance.first_timestamp.map(|time| time.timestamp_millis()),
+            Some(1_740_823_000_000)
+        );
+        assert_eq!(
+            provenance.last_timestamp.map(|time| time.timestamp_millis()),
+            Some(1_740_823_005_000)
+        );
     }
 
     #[test]

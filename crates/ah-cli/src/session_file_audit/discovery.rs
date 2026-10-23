@@ -56,6 +56,7 @@ use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution
 use ah_agents::session_watchers::{
     CursorSessionWatcher, GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
     grok_sessions_without_transcript, is_migrated_legacy_session_document, non_session_store_file,
+    recorded_time_span_ms,
 };
 use ah_agents::windsurf_session;
 use ah_agents::zed_session::{self, ZedStoreFile};
@@ -413,13 +414,15 @@ fn plan_opencode(plan: &mut Plan, files: Vec<PathBuf>, context: &PlanContext<'_>
     let job = |path: &Path,
                sqlite_session_id: Option<String>,
                store_cwd: Option<String>,
-               store_version: Option<String>| PlannedSession {
+               store_version: Option<String>,
+               store_times_ms: Vec<i64>| PlannedSession {
         job: AuditJob {
             agent,
             path: path.to_path_buf(),
             sqlite_session_id,
             store_cwd,
             store_version,
+            store_times_ms,
             timeout_secs: context.timeout_secs,
         },
         bytes: bytes(path),
@@ -468,7 +471,7 @@ fn plan_opencode(plan: &mut Plan, files: Vec<PathBuf>, context: &PlanContext<'_>
         if active.contains(path) {
             left_active.insert(path.clone());
         } else {
-            plan.jobs.push(job(path, None, None, None));
+            plan.jobs.push(job(path, None, None, None, Vec::new()));
         }
     }
     for _ in index.shadowed_copies() {
@@ -501,9 +504,12 @@ fn plan_opencode(plan: &mut Plan, files: Vec<PathBuf>, context: &PlanContext<'_>
                 Some(session.id.clone()),
                 session.cwd.clone(),
                 session.version.clone(),
+                // The row's `time_created` and `time_updated`: its messages
+                // and parts are rows too, which the audit does not scan.
+                recorded_time_span_ms([session.time_created, session.time_updated]),
             ),
             // The worker reads the file's own version and directory.
-            OpenCodeSessionCopy::Json { path } => job(path, None, None, None),
+            OpenCodeSessionCopy::Json { path } => job(path, None, None, None, Vec::new()),
         });
     }
     for _ in &left_active {
@@ -554,13 +560,16 @@ fn plan_file(
         plan.skip(agent, "active");
         return;
     }
-    let job = |sqlite_session_id: Option<String>, store_cwd: Option<String>| PlannedSession {
+    let job = |sqlite_session_id: Option<String>,
+               store_cwd: Option<String>,
+               store_times_ms: Vec<i64>| PlannedSession {
         job: AuditJob {
             agent,
             path: path.clone(),
             sqlite_session_id,
             store_cwd,
             store_version: None,
+            store_times_ms,
             timeout_secs: context.timeout_secs,
         },
         bytes: metadata.len(),
@@ -589,7 +598,7 @@ fn plan_file(
         return;
     }
     if !is_store {
-        plan.jobs.push(job(None, None));
+        plan.jobs.push(job(None, None, Vec::new()));
         return;
     }
     let settled = |outcome: SessionOutcome, pollution: Option<TestPollution>| AuditedSession {
@@ -624,7 +633,7 @@ fn plan_file(
                 return;
             }
         }
-        plan.jobs.push(job(None, None));
+        plan.jobs.push(job(None, None, Vec::new()));
         return;
     }
     let sessions = match agent {
@@ -639,7 +648,7 @@ fn plan_file(
         // are planned by `plan_opencode`); its converter decides what a
         // `.db` is.
         _ => {
-            plan.jobs.push(job(None, None));
+            plan.jobs.push(job(None, None, Vec::new()));
             return;
         }
     };
@@ -671,7 +680,11 @@ fn plan_file(
                 context.roots.classify(&facts),
             ));
         } else {
-            plan.jobs.push(job(Some(session.id), session.cwd));
+            plan.jobs.push(job(
+                Some(session.id),
+                session.cwd,
+                session.recorded_times_ms,
+            ));
         }
     }
 }

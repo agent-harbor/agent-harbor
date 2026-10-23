@@ -62,7 +62,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
-    SqliteStoreSession, strip_leading_bom,
+    SqliteStoreSession, recorded_time_span_ms, strip_leading_bom,
 };
 
 // The JSONL block shape of Agent Harbor's earlier Goose fixtures, still read
@@ -211,16 +211,27 @@ impl GooseSessionWatcher {
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT id, {working_dir}, \
-                 (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id) \
+                 (SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id), \
+                 (SELECT MIN(created_timestamp) FROM messages \
+                  WHERE messages.session_id = sessions.id), \
+                 (SELECT MAX(created_timestamp) FROM messages \
+                  WHERE messages.session_id = sessions.id) \
                  FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC"
             ))
             .map_err(sqlite_error)?;
         let sessions = stmt
             .query_map([], |row| {
+                // `created_timestamp` is in seconds (Goose's
+                // `Message::created`).
+                let millis =
+                    |seconds: Option<i64>| seconds.and_then(|seconds| seconds.checked_mul(1000));
+                let recorded_times_ms =
+                    recorded_time_span_ms([millis(row.get(3)?), millis(row.get(4)?)]);
                 Ok(SqliteStoreSession {
                     id: row.get(0)?,
                     cwd: row.get::<_, Option<String>>(1)?.filter(|cwd| !cwd.trim().is_empty()),
                     message_count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
+                    recorded_times_ms,
                 })
             })
             .map_err(sqlite_error)?;
@@ -1612,11 +1623,14 @@ mod tests {
                     id: "newer".to_string(),
                     cwd: None,
                     message_count: 0,
+                    recorded_times_ms: Vec::new(),
                 },
                 SqliteStoreSession {
                     id: "older".to_string(),
                     cwd: Some("/work/a".to_string()),
                     message_count: 2,
+                    // Its messages' `created_timestamp`s, 1 s and 2 s.
+                    recorded_times_ms: vec![1_000, 2_000],
                 },
             ]
         );

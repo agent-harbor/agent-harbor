@@ -104,7 +104,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, SqliteStoreSession,
+    SessionWatcherError, SessionWatcherResult, SqliteStoreSession, recorded_time_span_ms,
 };
 
 // ============================================================================
@@ -642,6 +642,8 @@ pub struct OpenCodeSqliteSessionRow {
     /// The `version` column (the OpenCode version that created the session),
     /// when the store has it and it is not blank.
     pub version: Option<String>,
+    /// The `time_created` column (milliseconds since the Unix epoch).
+    pub time_created: Option<i64>,
     /// The `time_updated` column (milliseconds since the Unix epoch).
     pub time_updated: Option<i64>,
     /// How many `message` rows the store holds for the session.
@@ -1369,6 +1371,7 @@ impl OpenCodeSessionWatcher {
                 id: row.id,
                 cwd: row.cwd,
                 message_count: row.message_count,
+                recorded_times_ms: recorded_time_span_ms([row.time_created, row.time_updated]),
             })
             .collect())
     }
@@ -1390,7 +1393,7 @@ impl OpenCodeSessionWatcher {
         let directory_column = Self::sqlite_directory_column(&conn)?;
         let version_column = Self::sqlite_session_column_or_null(&conn, "version")?;
         let query = format!(
-            "SELECT id, {directory_column}, {version_column}, time_updated, \
+            "SELECT id, {directory_column}, {version_column}, time_created, time_updated, \
              (SELECT COUNT(*) FROM message WHERE message.session_id = session.id) \
              FROM session {SQLITE_SESSION_RECENCY_ORDER}"
         );
@@ -1402,8 +1405,9 @@ impl OpenCodeSessionWatcher {
                     id: row.get(0)?,
                     cwd: non_blank(row.get::<_, Option<String>>(1)?),
                     version: non_blank(row.get::<_, Option<String>>(2)?),
-                    time_updated: row.get::<_, Option<i64>>(3)?,
-                    message_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
+                    time_created: row.get::<_, Option<i64>>(3)?,
+                    time_updated: row.get::<_, Option<i64>>(4)?,
+                    message_count: u64::try_from(row.get::<_, i64>(5)?).unwrap_or_default(),
                 })
             })
             .map_err(sqlite_error)?;
@@ -3790,6 +3794,18 @@ mod tests {
             .expect("count messages")
         };
         assert!(messages_of_first > 0, "the fixture session has messages");
+        let (created_of_first, updated_of_first) = Connection::open(&db_path)
+            .expect("open sqlite db")
+            .query_row(
+                "SELECT time_created, time_updated FROM session WHERE id = 'ses_sqlite'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .expect("read the session's times");
+        assert!(
+            0 < created_of_first && created_of_first < updated_of_first,
+            "the fixture session was updated after it was created"
+        );
 
         let sessions = OpenCodeSessionWatcher::list_sqlite_sessions(&db_path).expect("list");
         assert_eq!(
@@ -3799,11 +3815,14 @@ mod tests {
                     id: "ses_empty".to_string(),
                     cwd: Some("/work/empty".to_string()),
                     message_count: 0,
+                    // Its `time_created` and `time_updated`, earliest first.
+                    recorded_times_ms: vec![5, 50],
                 },
                 SqliteStoreSession {
                     id: "ses_sqlite".to_string(),
                     cwd: None,
                     message_count: messages_of_first as u64,
+                    recorded_times_ms: vec![created_of_first, updated_of_first],
                 },
             ]
         );

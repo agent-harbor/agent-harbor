@@ -479,6 +479,7 @@ impl CursorSessionWatcher {
                 id: composer.id,
                 cwd: composer.cwd,
                 message_count: composer.message_count,
+                recorded_times_ms: composer.updated_at_ms.into_iter().collect(),
             })
             .collect())
     }

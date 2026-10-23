@@ -149,6 +149,9 @@ pub struct OpenCodeIndexedSession {
     /// How many messages the chosen copy holds. A session with none has
     /// nothing to convert.
     pub message_count: u64,
+    /// When the chosen copy says the session was created (milliseconds
+    /// since the Unix epoch).
+    pub time_created: Option<i64>,
     /// When the chosen copy was last updated (milliseconds since the Unix
     /// epoch).
     pub time_updated: Option<i64>,
@@ -192,6 +195,7 @@ struct FoundCopy {
     cwd: Option<String>,
     version: Option<String>,
     message_count: u64,
+    time_created: Option<i64>,
     time_updated: Option<i64>,
     unreadable: bool,
 }
@@ -240,6 +244,7 @@ impl OpenCodeSessionIndex {
                                 cwd: row.cwd,
                                 version: row.version,
                                 message_count: row.message_count,
+                                time_created: row.time_created,
                                 time_updated: row.time_updated,
                                 unreadable: false,
                             });
@@ -272,6 +277,7 @@ impl OpenCodeSessionIndex {
                     cwd: chosen.cwd,
                     version: chosen.version,
                     message_count: chosen.message_count,
+                    time_created: chosen.time_created,
                     time_updated: chosen.time_updated,
                     unreadable: chosen.unreadable,
                     shadowed: copies.map(|copy| copy.copy).collect(),
@@ -325,10 +331,12 @@ fn read_json_copy(path: &Path, storage: &Path) -> Option<(String, FoundCopy)> {
             .filter(|stem| stem.starts_with("ses_"))
             .map(str::to_owned)
     })?;
-    let time_updated = document
-        .as_ref()
-        .and_then(|document| document.pointer("/time/updated"))
-        .and_then(serde_json::Value::as_i64);
+    let time = |pointer: &str| {
+        document
+            .as_ref()
+            .and_then(|document| document.pointer(pointer))
+            .and_then(serde_json::Value::as_i64)
+    };
     let message_count = count_json_files(&storage.join("message").join(&id));
     Some((
         id,
@@ -339,7 +347,8 @@ fn read_json_copy(path: &Path, storage: &Path) -> Option<(String, FoundCopy)> {
             cwd: field("/directory"),
             version: field("/version"),
             message_count,
-            time_updated,
+            time_created: time("/time/created"),
+            time_updated: time("/time/updated"),
             unreadable,
         },
     ))
@@ -516,6 +525,20 @@ mod tests {
         assert_eq!(index.sessions[0].version.as_deref(), Some("1.2.0"));
         assert_eq!(index.sessions[2].version.as_deref(), Some("1.1.23"));
         assert_eq!(index.sessions[2].cwd.as_deref(), Some("/work/json"));
+        // When the chosen copy says the session was created and last
+        // updated: the store's `time_created` / `time_updated` columns, a
+        // JSON copy's `time.created` / `time.updated`.
+        let times: Vec<_> = index
+            .sessions
+            .iter()
+            .map(|session| (session.time_created, session.time_updated))
+            .collect();
+        assert_eq!(
+            times,
+            vec![(Some(1), Some(10)), (Some(1), Some(5)), (Some(1), Some(10))],
+            "{}",
+            log.hint()
+        );
         assert_eq!(
             index.shadowed_json_files(),
             HashSet::from([json.as_path()]),

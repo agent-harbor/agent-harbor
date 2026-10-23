@@ -451,6 +451,26 @@ pub struct SqliteStoreSession {
     /// How many messages the store holds for it. A session with none has
     /// nothing to convert.
     pub message_count: u64,
+    /// The times the store records for it, in milliseconds since the Unix
+    /// epoch, earliest first ([`recorded_time_span_ms`]): Goose's first and
+    /// last message `created_timestamp` (stored in seconds), OpenCode's
+    /// `time_created` and `time_updated`, the Cursor IDE composer's
+    /// `lastUpdatedAt` (else `createdAt`). Empty when the store records none.
+    /// The rows themselves are not the records a reader converts, so a
+    /// reader that reports when a session happened (`ah session-file
+    /// audit`'s provenance) takes them from here.
+    pub recorded_times_ms: Vec<i64>,
+}
+
+/// The times a store records for one session, as
+/// [`SqliteStoreSession::recorded_times_ms`] holds them: earliest first,
+/// each once, without the unset ones (`None`, or at or before the Unix
+/// epoch, which no session was written at).
+pub fn recorded_time_span_ms(times: impl IntoIterator<Item = Option<i64>>) -> Vec<i64> {
+    let mut times: Vec<i64> = times.into_iter().flatten().filter(|millis| *millis > 0).collect();
+    times.sort_unstable();
+    times.dedup();
+    times
 }
 
 /// Counts the entries a line-oriented watcher could not parse.
@@ -1832,6 +1852,20 @@ mod tests {
         );
         assert_eq!(parser.offset(), line.len() as u64);
         assert!(!parser.has_partial_line());
+    }
+
+    /// A store's session times are kept earliest first, each once, without
+    /// the unset ones: OpenCode's `time_created` comes before its
+    /// `time_updated` whichever order a reader passes them in.
+    #[test]
+    fn recorded_time_spans_are_ordered_and_skip_unset_times() {
+        assert_eq!(recorded_time_span_ms([Some(50), Some(5)]), vec![5, 50]);
+        assert_eq!(recorded_time_span_ms([Some(7), Some(7)]), vec![7]);
+        assert_eq!(
+            recorded_time_span_ms([None, Some(0), Some(-3), Some(9)]),
+            vec![9]
+        );
+        assert_eq!(recorded_time_span_ms([None, None]), Vec::<i64>::new());
     }
 
     /// A JSONL file rewritten by Windows PowerShell 5.1 (`Out-File`,

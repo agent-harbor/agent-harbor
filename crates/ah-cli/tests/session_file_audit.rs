@@ -667,6 +667,27 @@ fn clean_store_reports_every_format_and_no_failures() {
             "{agent} produced AHR events"
         );
     }
+    // Every session whose records say when they were written has
+    // timestamps, the SQLite stores' from their rows (Goose's message
+    // `created_timestamp`, OpenCode's `time_created` / `time_updated`). The
+    // Grok and AntiGravity fixtures record no time (Grok keeps it in a
+    // `summary.json` this fixture does not write; `phases` and
+    // `session_audit` unit tests cover both).
+    for agent in [
+        "claude-code",
+        "codex",
+        "gemini",
+        "qwen",
+        "copilot",
+        "goose",
+        "opencode",
+    ] {
+        assert_eq!(
+            agent_counts(&report, agent)["sessions_without_timestamps"],
+            0,
+            "{agent} sessions without timestamps: {report:#}"
+        );
+    }
     let versions: Vec<(String, String)> = report["by_agent_version"]
         .as_array()
         .expect("rows")
