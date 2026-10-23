@@ -227,6 +227,11 @@ pub const CREDENTIAL_UNREADABLE: &str = "credential_unreadable";
 /// token a collector could present.
 pub const CREDENTIAL_NOT_PRESENTABLE: &str = "credential_not_presentable";
 
+/// The `detail` of a `no_collector` refusal when a collector this device has
+/// would support the account but `credentials.account-limits.collectors`
+/// leaves its class out ([`RefreshRefusal::CollectorsDisabled`]).
+pub const COLLECTORS_DISABLED: &str = "collectors_disabled";
+
 /// The accounts of a credential registry on disk.
 #[derive(Debug, Clone)]
 pub struct RegistryAccountSource {
@@ -468,9 +473,16 @@ pub enum RefreshRefusal {
         reason: &'static str,
     },
     /// No collector this device may run supports the account: it has no
-    /// refresh source yet (a Claude setup token, a Codex or Gemini account
-    /// until milestone AL12b, an API key).
+    /// refresh source (a Claude setup token, an API key, a ChatGPT login
+    /// without its account id), or the one that could serve it found it
+    /// unsupported (a Gemini login with no Code Assist setup, a usage 403).
     NoCollector,
+    /// A collector this device has would support the account, but this
+    /// device's configuration does not allow its class
+    /// (`credentials.account-limits.collectors`). Answered as `no_collector`
+    /// with the detail [`COLLECTORS_DISABLED`], so that the account's
+    /// credential is not blamed.
+    CollectorsDisabled,
     /// The account's access token has expired; the agent refreshes its own
     /// credential the next time it runs, and no collector ever does.
     AwaitingAgentRefresh,
@@ -517,6 +529,7 @@ impl RefreshRefusal {
             RefreshRefusal::UnknownAccount => "unknown_account",
             RefreshRefusal::CredentialUnavailable { .. } => "credential_unavailable",
             RefreshRefusal::NoCollector => "no_collector",
+            RefreshRefusal::CollectorsDisabled => "no_collector",
             RefreshRefusal::AwaitingAgentRefresh => "awaiting_agent_refresh",
             RefreshRefusal::Backoff { .. } => "backoff",
             RefreshRefusal::HostCap { .. } => "host_cap",
@@ -537,6 +550,7 @@ impl RefreshRefusal {
     pub fn detail(&self) -> Option<&'static str> {
         match self {
             RefreshRefusal::CredentialUnavailable { reason } => Some(reason),
+            RefreshRefusal::CollectorsDisabled => Some(COLLECTORS_DISABLED),
             _ => None,
         }
     }
@@ -1300,16 +1314,27 @@ impl AccountLimitsScheduler {
         only: Option<&[String]>,
     ) -> Result<Vec<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)>, RefreshRefusal>
     {
-        let collectors: Vec<_> = self
-            .allowed_collectors(settings)
-            .into_iter()
-            .filter(|collector| collector.supports(&account.account))
-            .filter(|collector| {
-                only.is_none_or(|only| only.iter().any(|id| id == collector.id().as_str()))
-            })
-            .collect();
+        let serves = |collector: &Arc<dyn AccountLimitCollector>| {
+            collector.supports(&account.account)
+                && only.is_none_or(|only| only.iter().any(|id| id == collector.id().as_str()))
+        };
+        let collectors: Vec<_> =
+            self.allowed_collectors(settings).into_iter().filter(|c| serves(c)).collect();
         if collectors.is_empty() {
-            return Err(RefreshRefusal::NoCollector);
+            // Say whether the configuration, not the credential, is why.
+            // Only the ranks a refresh ever runs count (passive ranks are
+            // never scheduled, whatever the settings).
+            let disabled = self.deps.collectors.iter().any(|collector| {
+                matches!(
+                    collector.rank(),
+                    CollectorRank::ProviderApi | CollectorRank::BrowserPage
+                ) && serves(collector)
+            });
+            return Err(if disabled {
+                RefreshRefusal::CollectorsDisabled
+            } else {
+                RefreshRefusal::NoCollector
+            });
         }
         let mut usable = Vec::new();
         let mut refusal = RefreshRefusal::NoCollector;

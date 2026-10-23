@@ -2030,3 +2030,70 @@ async fn test_scheduler_plan_write_keeps_a_concurrent_facts_change() {
     );
     assert_eq!(stored.source, LimitSource::ProviderApi);
 }
+
+/// Review of milestone AL12b: when a collector this device has would serve
+/// the account but `credentials.account-limits.collectors` leaves its class
+/// out, a manual refresh is refused `no_collector` with the detail
+/// `collectors_disabled`, so the CLI and the WebUI blame the configuration
+/// rather than the credential; nothing is called. With the class allowed the
+/// same account refreshes, and an account no collector serves is still a
+/// plain `no_collector`.
+#[tokio::test]
+async fn test_manual_refresh_says_when_the_configuration_disables_the_collector() {
+    use ah_config_types::account_limits::AccountLimitsCollectorKind;
+    use ah_rest_server::account_limits::scheduler::COLLECTORS_DISABLED;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let browser_only = AccountLimitsSettings {
+        collectors: vec![AccountLimitsCollectorKind::BrowserPage],
+        ..AccountLimitsSettings::default()
+    };
+    let scheduler = harness.scheduler(
+        Arc::new(move || Ok(browser_only.clone())),
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    );
+    let refused = scheduler.refresh_account("claude:work-a").await;
+    assert_eq!(
+        refused,
+        ManualRefreshOutcome::Refused(RefreshRefusal::CollectorsDisabled)
+    );
+    let ManualRefreshOutcome::Refused(refusal) = refused else {
+        unreachable!()
+    };
+    assert_eq!(refusal.code(), "no_collector");
+    assert_eq!(refusal.detail(), Some(COLLECTORS_DISABLED));
+    assert_eq!(collector.calls(), 0, "nothing is called");
+
+    // The class allowed: the same account refreshes.
+    let allowed = harness.scheduler(
+        Arc::new(|| Ok(AccountLimitsSettings::default())),
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    );
+    assert!(matches!(
+        allowed.refresh_account("claude:work-a").await,
+        ManualRefreshOutcome::Called { .. }
+    ));
+
+    // No collector at all serves the account: a plain `no_collector`.
+    let none = harness.scheduler(
+        Arc::new(|| Ok(AccountLimitsSettings::default())),
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        Vec::new(),
+    );
+    let plain = none.refresh_account("claude:work-a").await;
+    assert_eq!(
+        plain,
+        ManualRefreshOutcome::Refused(RefreshRefusal::NoCollector)
+    );
+    let ManualRefreshOutcome::Refused(refusal) = plain else {
+        unreachable!()
+    };
+    assert_eq!(refusal.detail(), None);
+}

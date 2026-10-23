@@ -1125,6 +1125,12 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
     };
     match outcome {
         reason::OK => format!("refreshed from the provider API ({windows} windows)"),
+        // A collector would serve the account, but this device's
+        // configuration leaves its class out: the credential is not why.
+        reason::NO_COLLECTOR if detail == Some("collectors_disabled") => "not refreshed: this \
+             device's configuration does not allow the collector that reads this account (add \
+             it to credentials.account-limits.collectors)"
+            .to_string(),
         reason::NO_COLLECTOR => no_refresh_source(account).to_string(),
         reason::AWAITING_AGENT_REFRESH => "the access token has expired; it is renewed the next \
              time the agent runs with this account (a refresh never renews a credential)"
@@ -2259,6 +2265,33 @@ mod tests {
         assert_eq!(
             no_refresh_source(None),
             "no refresh source yet for this account"
+        );
+    }
+
+    /// Review of milestone AL12b: a `no_collector` refusal whose detail is
+    /// `collectors_disabled` (a collector would serve the account, but
+    /// `credentials.account-limits.collectors` leaves its class out) names
+    /// the configuration, not the credential; without the detail the
+    /// credential's own reason stays.
+    #[test]
+    fn a_refresh_refused_by_configuration_names_the_configuration() {
+        let account = bare("gemini", "work-a", "google-code-assist");
+        let ended = |detail: Option<&str>| RefreshResult::Ended {
+            outcome: "no_collector".into(),
+            until_ms: None,
+            detail: detail.map(str::to_string),
+            windows: 0,
+        };
+        let disabled = refresh_phrase(Some(&account), &ended(Some("collectors_disabled")), 0);
+        assert!(
+            disabled.contains("configuration does not allow the collector")
+                && disabled.contains("credentials.account-limits.collectors"),
+            "{disabled}"
+        );
+        assert!(!disabled.contains("Code Assist"), "{disabled}");
+        assert_eq!(
+            refresh_phrase(Some(&account), &ended(None), 0),
+            no_refresh_source(Some(&account))
         );
     }
 
