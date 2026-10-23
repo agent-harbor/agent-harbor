@@ -29,7 +29,8 @@
 //! * [`schedule`]: the refresh scheduler's arithmetic: the adaptive,
 //!   jittered interval, the backoff and `Retry-After` (AL10);
 //! * [`api_collectors`]: the rank-2 provider API collectors (AL10 brings
-//!   `anthropic.oauth_usage`; AL12 the others).
+//!   `anthropic.oauth_usage`; AL12b `openai_chatgpt.wham_usage` and
+//!   `google_code_assist.retrieve_user_quota`).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -46,7 +47,11 @@ pub mod merge;
 pub mod model;
 pub mod schedule;
 
-pub use api_collectors::{ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector};
+pub use api_collectors::{
+    ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector, ChatgptWhamUsageCollector,
+    GOOGLE_CODE_ASSIST_RETRIEVE_USER_QUOTA, GoogleCodeAssistQuotaCollector,
+    OPENAI_CHATGPT_WHAM_USAGE,
+};
 pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
     CollectedLimits, CollectorId, CollectorRank,
@@ -58,7 +63,8 @@ pub use schedule::{
 
 pub use bodies::{
     BodyWindow, UsageBodyError, UsageEndpoint, parse_anthropic_oauth_usage,
-    parse_chatgpt_wham_usage, parse_gemini_retrieve_user_quota, parse_usage_body,
+    parse_chatgpt_wham_plan_type, parse_chatgpt_wham_usage, parse_gemini_retrieve_user_quota,
+    parse_usage_body,
 };
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,

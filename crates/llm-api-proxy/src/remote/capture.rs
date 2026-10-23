@@ -690,6 +690,22 @@ impl CaptureSessions {
         })
     }
 
+    /// The live sessions at `now` of every agent, per session agent and
+    /// bound account name ([`Self::live_counts`] for all agents at once): an
+    /// account of a login family is bound by sessions of more than one agent
+    /// (decision Q39), so selection counts its load across them.
+    pub fn live_bindings(&self, now: DateTime<Utc>) -> super::selection::LiveBindings {
+        let agents: std::collections::HashSet<AgentSoftware> =
+            self.lock().values().map(|session| session.agent).collect();
+        let mut bindings = super::selection::LiveBindings::new();
+        for agent in agents {
+            for (account, count) in self.live_counts(agent, now) {
+                bindings.insert((agent, account), count);
+            }
+        }
+        bindings
+    }
+
     /// The live load of `agent`'s accounts at `now`: the open sessions of
     /// every device bound to each account and used within
     /// [`super::selection::LIVE_SESSION_WINDOW`]. A session reloaded after a

@@ -438,16 +438,31 @@ pub fn opencode_provider_key_info(
         return Some((ProviderKind::Google, CredentialInfo::api_key(key)));
     }
 
+    // OpenCode's GitHub Copilot login: a non-expiring `gho_` GitHub OAuth
+    // token, sent to Copilot's API as `Authorization: Bearer`
+    // (`plugin/github-copilot/copilot.ts` of OpenCode 1.19.0;
+    // `specs/3rd-Party-Agents/OpenCode.md` § Credentials).
+    if let Some(token) = json_string_at(credentials, &["github-copilot", "refresh"])
+        .or_else(|| json_string_at(credentials, &["github-copilot", "access"]))
+    {
+        return Some((ProviderKind::GitHub, CredentialInfo::api_key(token)));
+    }
+
     None
 }
 
-/// OpenCode's own key (`OPENCODE_API_KEY`, else a bare `api_key` /
-/// `apiKey`): the key of OpenCode's hosted gateway, which speaks the
-/// OpenAI-compatible protocol (`Authorization: Bearer`). It is what an
-/// OpenCode account presents when it stores no provider key
-/// ([`opencode_provider_key_info`]).
+/// OpenCode's own key: the key of OpenCode's hosted gateway, as OpenCode
+/// stores it in `auth.json` (`opencode.key` for OpenCode Zen,
+/// `opencode-go.key` for OpenCode Go; `specs/3rd-Party-Agents/OpenCode.md`
+/// § Credentials), else `OPENCODE_API_KEY`, else a bare `api_key` /
+/// `apiKey`. The gateway speaks the OpenAI-compatible, Anthropic and Gemini
+/// protocols; the remote proxy presents the key in whichever of their
+/// headers the request carries. It is what an OpenCode account presents when
+/// it stores no provider key ([`opencode_provider_key_info`]).
 pub fn opencode_own_key(credentials: &serde_json::Value) -> Option<String> {
-    json_string_at(credentials, &["OPENCODE_API_KEY"])
+    json_string_at(credentials, &["opencode", "key"])
+        .or_else(|| json_string_at(credentials, &["opencode-go", "key"]))
+        .or_else(|| json_string_at(credentials, &["OPENCODE_API_KEY"]))
         .or_else(|| json_string_at(credentials, &["api_key"]))
         .or_else(|| json_string_at(credentials, &["apiKey"]))
 }
@@ -1406,5 +1421,46 @@ mod tests {
         )
         .expect("credential");
         assert_eq!(info.auth_mode, AuthMode::OAuthSubscription);
+    }
+
+    /// OpenCode stores its own key as `auth.json` `opencode.key` (Zen) or
+    /// `opencode-go.key` (Go), and its Copilot login as a `gho_` token
+    /// (`specs/Remote-LLM-Proxy-Coverage.md` G5).
+    #[test]
+    fn opencode_auth_json_entries_are_read_as_opencode_stores_them() {
+        for (payload, key) in [
+            (
+                json!({"opencode": {"type": "api", "key": "fake-zen"}}),
+                "fake-zen",
+            ),
+            (
+                json!({"opencode-go": {"type": "api", "key": "fake-go"}}),
+                "fake-go",
+            ),
+            (json!({"OPENCODE_API_KEY": "fake-env"}), "fake-env"),
+        ] {
+            assert_eq!(opencode_own_key(&payload).as_deref(), Some(key));
+            assert!(opencode_provider_key_info(&payload).is_none());
+            let (provider, info) =
+                credential_info_from_stored(AgentSoftware::Opencode, &payload).expect("mapped");
+            assert_eq!(provider, ProviderKind::OpenAi);
+            assert_eq!(info.token, key);
+        }
+        let copilot = json!({"github-copilot": {
+            "type": "oauth", "refresh": "gho_fake", "access": "gho_fake", "expires": 0
+        }});
+        let (provider, info) = opencode_provider_key_info(&copilot).expect("copilot");
+        assert_eq!(provider, ProviderKind::GitHub);
+        assert_eq!(
+            provider_headers(provider.name(), &info)
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer gho_fake")
+        );
+        let anthropic = json!({"anthropic": {"type": "api", "key": "fake-anthropic"}});
+        assert_eq!(
+            opencode_provider_key_info(&anthropic).map(|(provider, _)| provider),
+            Some(ProviderKind::Anthropic)
+        );
     }
 }

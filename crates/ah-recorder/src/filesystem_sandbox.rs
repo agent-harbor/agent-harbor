@@ -215,6 +215,38 @@ impl FilesystemSandboxProbe {
         &self.home_probe_dir
     }
 
+    /// The file the probe's script writes its report to.
+    ///
+    /// [`Self::run`] reads it itself, so a caller needs this only when it
+    /// cannot hand the probe a [`Command`] — which is the launcher's case:
+    /// `ah agent start` drives `sandbox_core::Sandbox` in process and execs
+    /// the probe as that sandbox's PID 1, so it reads the report and calls
+    /// [`Self::judge`] rather than [`Self::run`].
+    ///
+    /// The path is inside the scratch directory [`Self::prepare`] was given,
+    /// which therefore has to be writable from **inside** the sandbox — and
+    /// the verdict the gate reads is written somewhere else entirely
+    /// ([`Self::record_on_session`]), which is what keeps
+    /// `specs/Agent-Safety-Prompts.md` § "Who may write the evidence" true.
+    #[must_use]
+    pub fn report_path(&self) -> &Path {
+        &self.report
+    }
+
+    /// Remove the files the probe left behind: its report, the report's error
+    /// file, and the nonce-named directory it created in the host's home.
+    ///
+    /// [`Self::run`] does this itself. A caller that launched the probe some
+    /// other way calls it after [`Self::judge`], so a probe leaves the host's
+    /// home as it found it whatever the verdict was.
+    pub fn clean_up(&self) {
+        let _ = std::fs::remove_file(&self.report);
+        // The script writes its stderr capture beside the report as
+        // `<report>.err`, so the name is spelled the same way here.
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}.err", self.report.display())));
+        let _ = std::fs::remove_dir_all(&self.home_probe_dir);
+    }
+
     /// Run the probe through a different shell option than `-c`.
     #[must_use]
     pub fn with_shell_option(mut self, option: impl Into<OsString>) -> Self {
@@ -332,12 +364,9 @@ printf 'done\tyes\n' >> "$report"
         let report = std::fs::read_to_string(&self.report).unwrap_or_default();
         let _ = std::fs::remove_file(&stdout);
         let _ = std::fs::remove_file(&stderr);
-        // The script writes its stderr capture beside the report as
-        // `<report>.err`, so the name is spelled the same way here.
-        let _ = std::fs::remove_file(PathBuf::from(format!("{}.err", self.report.display())));
         let outcome = self.judge(&report, timed_out, launch_error.as_deref());
         // Leave the host's home as we found it, whatever the verdict.
-        let _ = std::fs::remove_dir_all(&self.home_probe_dir);
+        self.clean_up();
         Ok(outcome)
     }
 

@@ -909,6 +909,10 @@ pub enum AgentKind {
     Agy,
     #[value(name = "antigravity")]
     Antigravity,
+    /// OpenCode: `import` reads its `auth.json` (or `OPENCODE_AUTH_CONTENT`)
+    /// and stores one account per login it can serve; `add` is not
+    /// supported (sign in with `opencode auth login`, then import).
+    Opencode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2655,6 +2659,13 @@ async fn add_account(
     refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
 
     let acquisition = match agent {
+        // OpenCode has no login flow Agent Harbor drives: its logins are made
+        // with OpenCode's own `opencode auth login` and imported
+        // (`specs/Remote-LLM-Proxy-Coverage.md` G5).
+        AgentKind::Opencode => anyhow::bail!(
+            "`ah credentials add opencode` is not supported: sign in with `opencode auth login` \
+             (or `/connect` in OpenCode), then run `ah credentials import opencode`"
+        ),
         AgentKind::Codex => {
             acquire(
                 &CodexAgent::new(),
@@ -2824,6 +2835,7 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Grok => ah_credentials::AgentSoftware::Grok,
         AgentKind::Agy => ah_credentials::AgentSoftware::AntiGravity,
         AgentKind::Antigravity => ah_credentials::AgentSoftware::Antigravity,
+        AgentKind::Opencode => ah_credentials::AgentSoftware::Opencode,
     }
 }
 
@@ -2842,6 +2854,18 @@ async fn import_account(
     json_output: bool,
 ) -> Result<()> {
     use ah_credentials::{Account, storage::write_account_credentials};
+
+    if matches!(agent, AgentKind::Opencode) {
+        return crate::credentials::import_opencode::import_opencode(
+            name,
+            encrypted,
+            passphrase,
+            vault_passphrase,
+            config,
+            json_output,
+        )
+        .await;
+    }
 
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
@@ -2941,6 +2965,8 @@ async fn import_account(
             })?;
             (creds, agent_software)
         }
+        // Imported above, one account per login (`import_opencode`).
+        AgentKind::Opencode => anyhow::bail!("OpenCode logins are imported per login"),
     };
 
     // A remote-proxy placeholder login carries no credential: the proxy host

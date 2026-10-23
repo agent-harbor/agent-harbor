@@ -666,16 +666,47 @@ impl<'a> AccountLimitStore<'a> {
         facts: &CredentialFacts,
         now_ms: i64,
     ) -> Result<bool> {
+        self.merge_credential_facts(org_id, &facts.account_id, &facts.device_id, now_ms, |_| {
+            Some(facts.clone())
+        })
+        .await
+    }
+
+    /// Store what `merge` makes of the stored facts of `account_id` on
+    /// `device_id` (`None` when there are none), inside the transaction that
+    /// holds that row locked. A writer that changes some facts and keeps the
+    /// rest (the refresh scheduler recording a plan tier or a sign-in
+    /// verdict) therefore cannot overwrite a concurrent writer's change of
+    /// the others (AL6's recomputation) with a copy it read earlier
+    /// (milestone AL12b review). `merge` answers `None` to write nothing, and
+    /// runs again when the write is retried. What it answers must be facts of
+    /// `account_id` on `device_id`; they are stored unless the stored facts
+    /// win the merge (`ah_account_limits::facts_replace`). Returns whether
+    /// they were stored.
+    pub async fn merge_credential_facts<F>(
+        &self,
+        org_id: &str,
+        account_id: &str,
+        device_id: &str,
+        now_ms: i64,
+        mut merge: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
+    {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.upsert_credential_facts_once(org_id, facts, now_ms).await {
+            match self
+                .merge_credential_facts_once(org_id, account_id, device_id, now_ms, &mut merge)
+                .await
+            {
                 Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
                     tracing::debug!(attempt, %error, "credential facts write lost a race; retrying");
                 }
                 Ok(stored) => {
                     if stored {
-                        self.announce(org_id, &facts.account_id);
+                        self.announce(org_id, account_id);
                     }
                     return Ok(stored);
                 }
@@ -684,12 +715,17 @@ impl<'a> AccountLimitStore<'a> {
         }
     }
 
-    async fn upsert_credential_facts_once(
+    async fn merge_credential_facts_once<F>(
         &self,
         org_id: &str,
-        facts: &CredentialFacts,
+        account_id: &str,
+        device_id: &str,
         now_ms: i64,
-    ) -> Result<bool> {
+        merge: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
+    {
         let mut tx = self.pool.begin().await?;
         let lock = portable_conn(
             tx.as_mut(),
@@ -698,8 +734,8 @@ impl<'a> AccountLimitStore<'a> {
         );
         sqlx::query(&lock)
             .bind(org_id)
-            .bind(facts.account_id.as_str())
-            .bind(facts.device_id.as_str())
+            .bind(account_id)
+            .bind(device_id)
             .execute(tx.as_mut())
             .await?;
         let current_sql = portable_conn(
@@ -711,13 +747,23 @@ impl<'a> AccountLimitStore<'a> {
         );
         let current = sqlx::query(&current_sql)
             .bind(org_id)
-            .bind(facts.account_id.as_str())
-            .bind(facts.device_id.as_str())
+            .bind(account_id)
+            .bind(device_id)
             .fetch_optional(tx.as_mut())
             .await?
             .as_ref()
             .map(facts_row)
             .transpose()?;
+        let Some(facts) = merge(current.as_ref()) else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        if facts.account_id != account_id || facts.device_id != device_id {
+            return Err(crate::Error::Generic(
+                "merged credential facts name another account or device".to_string(),
+            ));
+        }
+        let facts = &facts;
         if let Some(current) = &current {
             if !facts_replace(current, facts) {
                 tx.commit().await?;

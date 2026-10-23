@@ -444,6 +444,12 @@ pub fn candidate_order(
     Ok(order)
 }
 
+/// Live sessions per session agent and bound account name, every device
+/// (decision Q39: an account of a login family is bound by sessions of more
+/// than one agent; `super::injection::live_load` turns it into the load of
+/// each candidate account).
+pub type LiveBindings = HashMap<(AgentSoftware, String), u32>;
+
 /// The live load of a capture session table: how many sessions bound to
 /// each account were used within [`LIVE_SESSION_WINDOW`] of `now`.
 pub fn live_counts<'a>(

@@ -72,6 +72,12 @@ pub fn refresh_token_sha256(agent: AgentSoftware, payload: &Value) -> Option<Str
 /// credentials import` read them: `$CODEX_HOME/auth.json`, then
 /// `~/.codex/auth.json` (Grok: `$GROK_HOME`, `~/.grok`). `home` is the
 /// user's home directory (`$HOME`, as `import` resolves it).
+///
+/// A Codex ChatGPT or grok OIDC login may also have been signed in by
+/// OpenCode, with the same OAuth client (decision Q39): OpenCode's
+/// `auth.json` (`$XDG_DATA_HOME/opencode`, `~/.local/share/opencode`;
+/// [`crate::opencode_login::native_auth_files`]) is then another native copy
+/// of it, so it is listed for both agents too.
 pub fn native_login_files(agent: AgentSoftware, home: Option<&Path>) -> Vec<PathBuf> {
     let (variable, dir) = match agent {
         AgentSoftware::Codex => ("CODEX_HOME", ".codex"),
@@ -85,6 +91,7 @@ pub fn native_login_files(agent: AgentSoftware, home: Option<&Path>) -> Vec<Path
     if let Some(home) = home {
         files.push(home.join(dir).join("auth.json"));
     }
+    files.extend(crate::opencode_login::native_auth_files(home));
     files
 }
 
@@ -111,7 +118,10 @@ pub fn find_copies(
         let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        if refresh_token_sha256_of_any(agent, &payload).as_deref() == Some(refresh_token_sha256) {
+        if refresh_token_sha256s_of_any(agent, &payload)
+            .iter()
+            .any(|sha| sha == refresh_token_sha256)
+        {
             copies.push(LoginCopy {
                 path: path.clone(),
                 owner: *owner,
@@ -121,10 +131,18 @@ pub fn find_copies(
     copies
 }
 
-/// The refresh-token hash of a native or managed-home login file. A Codex
-/// `auth.json` is the stored shape itself; so is a Grok `auth.json`.
-fn refresh_token_sha256_of_any(agent: AgentSoftware, payload: &Value) -> Option<String> {
-    refresh_token_sha256(agent, payload)
+/// The refresh-token hashes of a native or managed-home login file. A Codex
+/// `auth.json` is the stored shape itself; so is a Grok `auth.json`. An
+/// OpenCode `auth.json` holds a ChatGPT (`openai`) and a SuperGrok (`xai`)
+/// login at most ([`crate::opencode_login::rotating_refresh_tokens`]).
+fn refresh_token_sha256s_of_any(agent: AgentSoftware, payload: &Value) -> Vec<String> {
+    let mut hashes: Vec<String> = refresh_token_sha256(agent, payload).into_iter().collect();
+    hashes.extend(
+        crate::opencode_login::rotating_refresh_tokens(payload)
+            .into_iter()
+            .map(sha256_hex),
+    );
+    hashes
 }
 
 /// The UTC timestamp retired names carry (`20261022T090000Z`).

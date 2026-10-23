@@ -1032,12 +1032,16 @@ const OPENCODE_HOST: &str = "opencode.ai";
 const OPENAI_HOST: &str = "api.openai.com";
 const CLOUD_CODE_HOST: &str = "cloudcode-pa.googleapis.com";
 
-/// An intercepted host no stored credential belongs to — OpenCode's gateway
-/// (the registry holds no OpenCode accounts) — is refused with
-/// `remote_proxy_no_injection_rule` before any upstream connection,
-/// whichever session asks, instead of forwarding the agent's own credential;
-/// and a credential is never presented to another provider's host
-/// (`remote_proxy_host_not_served_by_account`). The Cloud Code host has a
+/// A credential is never presented to a host it does not belong to, before
+/// any upstream connection and whichever session asks, instead of the
+/// agent's own credential being forwarded: another provider's host, and
+/// OpenCode's gateway for a session whose account is not an OpenCode key
+/// (`remote_proxy_host_not_served_by_account`; since OpenCode accounts are
+/// storable, G5, the gateway has an injection rule, so no provider host is
+/// left without one: `remote_proxy_no_injection_rule` is pinned by
+/// `intercepted_hosts_without_injection_rule_are_pinned`). An OpenCode
+/// session without an OpenCode account or a held ChatGPT or grok login is
+/// `remote_proxy_no_account`. The Cloud Code host has a
 /// rule for agy's Google login only (decision Q32), so a Gemini API key is
 /// not presented there either.
 #[tokio::test]
@@ -1070,7 +1074,7 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
     ];
 
     // OpenCode cannot even open a session: the proxy host holds no OpenCode
-    // account to present.
+    // account and no held login of a family that serves OpenCode (Q39).
     let response = open_capture_session(
         proxy.addr(),
         &ca_pem,
@@ -1093,13 +1097,13 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
             &claude,
             "claude",
             OPENCODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &codex,
             "codex",
             OPENCODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &gemini,

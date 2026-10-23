@@ -1,7 +1,7 @@
 ---
 title: Direct (no-agent) Sandbox Launch — REST API
 status: Draft
-last_updated: 2026-09-24
+last_updated: 2026-10-14
 ---
 
 <!-- cspell:words GARM GOSTI JIT pgid starttime -->
@@ -379,7 +379,9 @@ An opaque string returned with every job. Its contract (shared with the
    `/proc/<pid>/stat` field 22). Its teardown kills the recorded launcher's
    process group only if the start time still matches, then kills any
    same-user process whose environment carries `AH_SANDBOX_JOB_ID=<jobId>`
-   (this covers the window between spawn and the ledger update).
+   (this covers the window between spawn and the ledger update). A job started
+   from a starting point also carries `workspaceBranch` (the snapshot
+   provider's handle on the job's branch), which the teardown drops.
 
 `POST /sandbox-jobs/cleanup` redeems a token (see below). Tokens are only
 redeemable on the server that issued them and within the issuing tenant.
@@ -432,7 +434,8 @@ Manifest (`schema: "ah.sandbox.capabilities/v1"`):
     }
   ],
   "limits": { "maxTtlSeconds": 86400, "defaultTtlSeconds": 21600 },
-  "labels": ["ah-sandbox", "ah-substrate-local-sandbox", "linux", "x64"]
+  "labels": ["ah-sandbox", "ah-substrate-local-sandbox", "linux", "x64"],
+  "startingPoints": { "supported": true, "kinds": ["clean-build", "clean-clone"] }
 }
 ```
 
@@ -524,7 +527,8 @@ substrate spawn failure is reported as a `201` job in state `failed` with
 
 ### Starting a job from a starting point
 
-**Status: specified, not implemented** (Sovereign-CI-Fleet AH5).
+**Status: implemented for `local-sandbox`** (Sovereign-CI-Fleet AH5); `vm` and
+`cloud-vm` reject the field (see "Substrates").
 
 A launch may name a starting point. The job's workspace is then a **writable
 branch** of that starting point's snapshot, created for the job and dropped with
@@ -557,27 +561,47 @@ or, resolved by the server at launch:
   loop's job: a caller that wants `ref` kept warm configures it as a tracked
   ref. A launch never builds a starting point inline. It either finds one or
   fails, so launch latency stays bounded.
-- `maxAgeSeconds` (optional) — reject a resolved starting point older than this.
+  A starting point is "for" `ref` when it records `ref` as its source ref, or
+  when `ref` is the commit it was made from; it must be stored by this server's
+  branching snapshot provider and be valid for the local host's OS and CPU. The
+  ref is not fetched at launch.
+- `maxAgeSeconds` (optional, either form) — reject a resolved starting point
+  older than this.
 - **No starting point** (unknown `snapshotId`, no match, or older than
   `maxAgeSeconds`) → `422 starting-point-unavailable` with the resolved key in
-  the error detail. The server never silently falls back to an empty workspace,
+  the error detail (and in the `startingPointKey` extension member). Resolution
+  happens before the ledger entry is written, so, as for `501`, nothing is
+  recorded for such a launch. The server never silently falls back to an empty workspace,
   because a caller that asked for a warm start must be able to tell when it got
   a cold one. A caller that tolerates a cold start retries without the field.
 - **Substrates.** `local-sandbox` needs a snapshot provider that can branch
   (AgentHarborFS, ZFS, Btrfs; [FS Snapshots Overview](../FS-Snapshots/FS-Snapshots-Overview.md)).
   On a host without one, the field is rejected with `422 invalid-sandbox-option`
-  and the capability manifest does not advertise it. `vm` and `cloud-vm` map it
-  onto [Image-Backed Starting Point Layers](../Session-Starting-Points.md#image-backed-starting-point-layers).
-- **Capability manifest:** `startingPoints: { supported: bool, kinds: [...] }`.
+  and the capability manifest does not advertise it. The per-user daemon
+  probes its state directory for such a provider at startup and serves the
+  starting points of its starting-point store. `vm` and `cloud-vm` will map it
+  onto [Image-Backed Starting Point Layers](../Session-Starting-Points.md#image-backed-starting-point-layers);
+  until then they reject it: `501 substrate-unavailable` when the substrate
+  itself is unavailable, otherwise `422 invalid-sandbox-option`.
+- **Capability manifest:** `startingPoints: { supported: bool, kinds: [...] }`,
+  plus `reason` when unsupported.
 - **The job record** echoes the resolved `startingPoint` as
   `{ "snapshotId", "repo", "ref", "kind", "sourceCommit", "createdAt" }`, so a
-  caller can see which state its job started from.
+  caller can see which state its job started from. `ref` is the requested ref,
+  else the ref the starting point records, else `null`; `kind` is `dirty` when
+  a `snapshotId` names a dirty starting point.
 - **Cleanup.** The per-job branch is an owned resource of the job (R1, R5). It
-  is created after the ledger entry and removed by destroy, the TTL sweeper and
-  the startup reconcile, exactly like the empty per-job directory today. Starting
-  points themselves are managed by the
-  [cache-management](../Session-Starting-Points.md) rules: a starting point
-  that a live job's branch descends from is in use and never evicted.
+  is created after the ledger entry and removed on exit (R2), by destroy, the
+  TTL sweeper and the startup reconcile, exactly like the empty per-job
+  directory. The branch is recorded in the ledger entry and in the job's
+  `cleanupToken`, so cleanup-token teardown drops it too. A branch that fails
+  to drop stays recorded and the sweeper retries it. Failing to create the
+  branch fails the launch like a spawn failure (`201`, `failed`,
+  `launchFailed`). Starting points themselves
+  are managed by the [cache-management](../Session-Starting-Points.md) rules:
+  a starting point that a live job's branch descends from is in use and never
+  evicted. The server refuses to delete it (`409`), and `ah gc` reads the
+  durable ledger and skips it.
 
 What a starting point should _contain_ for a given kind of job is decided by the
 caller (the starting point's project and its `build-command`), not by this API.
@@ -641,11 +665,14 @@ substrate tears the resource down from the token alone. Malformed tokens →
   "cleanupToken": "local-sandbox.v1.eyJqb2JJZCI6…",
   "host": { "serverId": "ahsrv-…", "os": "linux", "arch": "x86_64" },
   "addresses": [],
-  "links": { "self": "/api/v1/sandbox-jobs/sbj_…", "logs": "/api/v1/sandbox-jobs/sbj_…/logs" }
+  "links": { "self": "/api/v1/sandbox-jobs/sbj_…", "logs": "/api/v1/sandbox-jobs/sbj_…/logs" },
+  "startingPoint": null
 }
 ```
 
-`env` and `stdin` are never returned.
+`env` and `stdin` are never returned. `startingPoint` is the resolved starting
+point (see [Starting a job from a starting point](#starting-a-job-from-a-starting-point)),
+or `null`.
 
 ## Error model
 
@@ -653,17 +680,17 @@ Problem+JSON ([API.md § API Conventions](API.md#api-conventions)) with a stable
 machine-readable `code` extension member. `type` is
 `https://docs.agent-harbor.com/errors/sandbox-jobs/<code>`.
 
-| status | `code`                       | when                                                                                         |
-| ------ | ---------------------------- | -------------------------------------------------------------------------------------------- |
-| 400    | `invalid-request`            | malformed body, empty `command`, bad `name`/label syntax, malformed token                    |
-| 403    | `forbidden`                  | caller's roles do not permit launch/destroy                                                  |
-| 404    | `not-found`                  | unknown job (incl. other tenants' jobs, expired tombstones), foreign token                   |
-| 409    | `name-conflict`              | `name` in use by a live job; body carries `existingJobId`                                    |
-| 422    | `invalid-sandbox-option`     | `ttlSeconds` > max, dynamic mode requested, `image`/`flavor` on local-sandbox                |
-| 422    | `starting-point-unavailable` | `startingPoint` names no starting point this server holds, or one older than `maxAgeSeconds` |
-| 501    | `substrate-unavailable`      | the requested substrate has no backend on this server (`vm`/`cloud-vm` pre-AH1)              |
-| 503    | `admission-shed`             | control plane saturated; retry later (same gate as session launches)                         |
-| 503    | `capacity-exhausted`         | `maxConcurrentJobs` reached for the substrate; retry later                                   |
+| status | `code`                       | when                                                                                                                                                                                           |
+| ------ | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | `invalid-request`            | malformed body, empty `command`, bad `name`/label syntax, malformed token                                                                                                                      |
+| 403    | `forbidden`                  | caller's roles do not permit launch/destroy                                                                                                                                                    |
+| 404    | `not-found`                  | unknown job (incl. other tenants' jobs, expired tombstones), foreign token                                                                                                                     |
+| 409    | `name-conflict`              | `name` in use by a live job; body carries `existingJobId`                                                                                                                                      |
+| 422    | `invalid-sandbox-option`     | `ttlSeconds` > max, dynamic mode requested, `image`/`flavor` on local-sandbox, `startingPoint` with `workingDirectory`, on a host without a branching snapshot provider, or on `vm`/`cloud-vm` |
+| 422    | `starting-point-unavailable` | `startingPoint` names no starting point this server holds, or one older than `maxAgeSeconds`                                                                                                   |
+| 501    | `substrate-unavailable`      | the requested substrate has no backend on this server (`vm`/`cloud-vm` pre-AH1)                                                                                                                |
+| 503    | `admission-shed`             | control plane saturated; retry later (same gate as session launches)                                                                                                                           |
+| 503    | `capacity-exhausted`         | `maxConcurrentJobs` reached for the substrate; retry later                                                                                                                                     |
 
 A `501 substrate-unavailable` is returned **before** any ledger entry is
 written: nothing was recorded, nothing can leak.
@@ -712,15 +739,15 @@ whose home holds nothing sensitive is still recommended as defence in depth.
 
 ## Implementation status
 
-| part                                                           | status                                                          |
-| -------------------------------------------------------------- | --------------------------------------------------------------- |
-| endpoints, ledger, TTL sweeper, idempotency, name conflict     | AH2 — implemented                                               |
-| `local-sandbox` substrate (Linux)                              | AH2 — implemented                                               |
-| `local-sandbox` substrate (macOS, Windows)                     | launcher runs; not yet gated                                    |
-| signed capability manifest + labels                            | AH2 — implemented                                               |
-| `ah sandbox --via-daemon/--detach`                             | AH2 — implemented                                               |
-| `vm` substrate                                                 | AH1 — returns `501` until then                                  |
-| `cloud-vm` substrate, cloud reconcile source, expiry reaper    | AH6 — implemented (adapters with a user-data launch: `aws-ec2`) |
-| ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir)             |
-| RESUME branch of R4                                            | not planned for v1                                              |
-| `startingPoint` on launch (per-job branch of a starting point) | specified, not implemented (AH5)                                |
+| part                                                           | status                                                                                                |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| endpoints, ledger, TTL sweeper, idempotency, name conflict     | AH2 — implemented                                                                                     |
+| `local-sandbox` substrate (Linux)                              | AH2 — implemented                                                                                     |
+| `local-sandbox` substrate (macOS, Windows)                     | launcher runs; not yet gated                                                                          |
+| signed capability manifest + labels                            | AH2 — implemented                                                                                     |
+| `ah sandbox --via-daemon/--detach`                             | AH2 — implemented                                                                                     |
+| `vm` substrate                                                 | AH1 — returns `501` until then                                                                        |
+| `cloud-vm` substrate, cloud reconcile source, expiry reaper    | AH6 — implemented (adapters with a user-data launch: `aws-ec2`)                                       |
+| ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir)                                                   |
+| RESUME branch of R4                                            | not planned for v1                                                                                    |
+| `startingPoint` on launch (per-job branch of a starting point) | AH5 — implemented for `local-sandbox`; `vm`/`cloud-vm` reject it (image-backed layers not mapped yet) |

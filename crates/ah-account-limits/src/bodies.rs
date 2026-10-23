@@ -738,6 +738,17 @@ pub fn parse_chatgpt_wham_usage(
     Ok(windows)
 }
 
+/// The plan a `GET /backend-api/wham/usage` body names (`plan_type`, a
+/// required string of `RateLimitStatusPayload`: `free`, `plus`, `pro`,
+/// `team`, …), trimmed; `None` when the body is not that shape or names an
+/// empty plan. The caller decides whether the value is a plausible plan name
+/// before storing it (`crate::api_collectors::plan_tier_name`).
+pub fn parse_chatgpt_wham_plan_type(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let plan = value.get("plan_type")?.as_str()?.trim();
+    (!plan.is_empty()).then(|| plan.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Gemini Code Assist /v1internal:retrieveUserQuota
 // ---------------------------------------------------------------------------

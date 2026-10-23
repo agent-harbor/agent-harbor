@@ -67,6 +67,11 @@ pub mod agent_launcher;
 pub mod agent_types;
 pub mod assertions;
 pub mod assertions_matrix;
+/// Milestones S1 and S4: the measured Claude Code safety-prompt catalogue,
+/// and the deny-form and allow-form each of its rows takes in S4's layered
+/// scenario test. Shared so a row cannot be changed for one test and not the
+/// other.
+pub mod claude_safety_catalogue;
 pub mod client;
 pub mod config_gen;
 pub mod filesystem;

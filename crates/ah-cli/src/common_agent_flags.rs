@@ -820,6 +820,8 @@ impl CommonAgentFlags {
         };
 
         Ok(AgentStartArgs {
+            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+            session_state_dir: None,
             agent: effective_agent,
             account: self.account,
             accounts_strategy: self.accounts_strategy,

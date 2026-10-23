@@ -53,7 +53,6 @@ import {
   type ChatSummary,
   type LoginStatus,
   type DeepResearchOptions,
-  type UsageRecord,
 } from '../types.js';
 import {
   geminiSelectors,
@@ -65,7 +64,6 @@ import {
   geminiWorkspaceSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
-import { getGeminiUsageInfo } from './usage.js';
 
 /**
  * Gemini quality mode type.
@@ -267,15 +265,13 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   // Authentication (M-Gemini-0)
   // ============================================================================
 
-  /**
-   * Collect Gemini usage-limit telemetry through the authenticated quota fetch.
-   *
-   * @param frame - The Playwright Frame containing the Gemini UI
-   * @returns Usage telemetry for the current authenticated account
-   */
-  async getUsageInfo(frame: Frame): Promise<UsageRecord> {
-    return getGeminiUsageInfo(frame);
-  }
+  // Gemini has no browser usage source, so `getUsageInfo` is the base
+  // adapter's, which fails closed. The authenticated quota fetch this adapter
+  // once made (a cookie GET of `/v1internal:retrieveUserQuota` on the page's
+  // origin) is not an API Google serves: the RPC is a POST to
+  // cloudcode-pa.googleapis.com with the Gemini CLI OAuth token, which the
+  // daemon's `google_code_assist.retrieve_user_quota` collector makes
+  // (specs/Account-Limits-Dashboard.md, milestone AL12b).
 
   private readonly attemptedPassiveSsoFrames = new WeakSet<Frame>();
 
@@ -2286,4 +2282,3 @@ export {
   geminiWorkspaceSelectors,
   geminiFeatureSelectors,
 } from './selectors.js';
-export { getGeminiUsageInfo, parseGeminiQuotaPayload } from './usage.js';

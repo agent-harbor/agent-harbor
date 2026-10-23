@@ -28,8 +28,10 @@
 //!    backing off);
 //! 4. skips a call when a fresh rank-1 observation of every window the
 //!    collector would produce exists (rule 5), and otherwise calls it, subject
-//!    to the per-host cap: one in-flight call and at most
-//!    [`HOST_CALLS_PER_MINUTE`] per limit-provider host and device;
+//!    to the per-host cap: one in-flight collection and at most
+//!    [`HOST_CALLS_PER_MINUTE`] calls per limit-provider host and device (a
+//!    collection of several requests counts each one,
+//!    `AccountLimitCollector::calls_per_collection`);
 //! 5. records the windows in the store and the next due time from the merged
 //!    latest windows (rules 1-4 and 6, `ah_account_limits::next_collection`),
 //!    persisting `next_due_at_ms - last_attempt_at_ms` as the account's
@@ -224,6 +226,11 @@ pub const CREDENTIAL_UNREADABLE: &str = "credential_unreadable";
 /// [`AccountSource::unavailable_reason`]: the stored credential holds no
 /// token a collector could present.
 pub const CREDENTIAL_NOT_PRESENTABLE: &str = "credential_not_presentable";
+
+/// The `detail` of a `no_collector` refusal when a collector this device has
+/// would support the account but `credentials.account-limits.collectors`
+/// leaves its class out ([`RefreshRefusal::CollectorsDisabled`]).
+pub const COLLECTORS_DISABLED: &str = "collectors_disabled";
 
 /// The accounts of a credential registry on disk.
 #[derive(Debug, Clone)]
@@ -466,9 +473,16 @@ pub enum RefreshRefusal {
         reason: &'static str,
     },
     /// No collector this device may run supports the account: it has no
-    /// refresh source yet (a Claude setup token, a Codex or Gemini account
-    /// until milestone AL12b, an API key).
+    /// refresh source (a Claude setup token, an API key, a ChatGPT login
+    /// without its account id), or the one that could serve it found it
+    /// unsupported (a Gemini login with no Code Assist setup, a usage 403).
     NoCollector,
+    /// A collector this device has would support the account, but this
+    /// device's configuration does not allow its class
+    /// (`credentials.account-limits.collectors`). Answered as `no_collector`
+    /// with the detail [`COLLECTORS_DISABLED`], so that the account's
+    /// credential is not blamed.
+    CollectorsDisabled,
     /// The account's access token has expired; the agent refreshes its own
     /// credential the next time it runs, and no collector ever does.
     AwaitingAgentRefresh,
@@ -515,6 +529,7 @@ impl RefreshRefusal {
             RefreshRefusal::UnknownAccount => "unknown_account",
             RefreshRefusal::CredentialUnavailable { .. } => "credential_unavailable",
             RefreshRefusal::NoCollector => "no_collector",
+            RefreshRefusal::CollectorsDisabled => "no_collector",
             RefreshRefusal::AwaitingAgentRefresh => "awaiting_agent_refresh",
             RefreshRefusal::Backoff { .. } => "backoff",
             RefreshRefusal::HostCap { .. } => "host_cap",
@@ -535,6 +550,7 @@ impl RefreshRefusal {
     pub fn detail(&self) -> Option<&'static str> {
         match self {
             RefreshRefusal::CredentialUnavailable { reason } => Some(reason),
+            RefreshRefusal::CollectorsDisabled => Some(COLLECTORS_DISABLED),
             _ => None,
         }
     }
@@ -918,29 +934,53 @@ impl AccountLimitsScheduler {
         locks.entry(host.to_string()).or_default().clone()
     }
 
-    /// Take one of `host`'s calls of this minute, or say when one is free.
-    fn take_host_slot(&self, host: &str, now_ms: i64) -> Result<(), i64> {
+    /// The host-cap slots one collection by `collector` of `account` takes:
+    /// its [`AccountLimitCollector::calls_per_collection`], at least one and
+    /// at most a whole minute's worth (a collector that claimed more would
+    /// otherwise never run).
+    fn slots_of(collector: &dyn AccountLimitCollector, account: &AccountRef) -> usize {
+        collector.calls_per_collection(account).clamp(1, HOST_CALLS_PER_MINUTE)
+    }
+
+    /// When `slots` more calls to a host fit in the minute before `now_ms`,
+    /// given the start times of its recorded `calls` (oldest first): `None`
+    /// when they fit now, else the time by which enough of the oldest calls
+    /// have left the minute.
+    fn slots_free_at(calls: &VecDeque<i64>, slots: usize, now_ms: i64) -> Option<i64> {
+        let recent: Vec<i64> =
+            calls.iter().copied().filter(|at| *at > now_ms - MINUTE_MS).collect();
+        let over = (recent.len() + slots).checked_sub(HOST_CALLS_PER_MINUTE)?;
+        if over == 0 {
+            return None;
+        }
+        // The `over` oldest calls must leave the minute; the last of them
+        // frees the final slot needed.
+        recent.get(over - 1).map(|at| at + MINUTE_MS)
+    }
+
+    /// Take `slots` of `host`'s calls of this minute, all or none, or say
+    /// when that many are free.
+    fn take_host_slots(&self, host: &str, slots: usize, now_ms: i64) -> Result<(), i64> {
         let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
         let calls = memory.host_calls.entry(host.to_string()).or_default();
         while calls.front().is_some_and(|at| *at <= now_ms - MINUTE_MS) {
             calls.pop_front();
         }
-        if calls.len() >= HOST_CALLS_PER_MINUTE {
-            let oldest = calls.front().copied().unwrap_or(now_ms);
-            return Err(oldest + MINUTE_MS);
+        if let Some(free_at_ms) = Self::slots_free_at(calls, slots, now_ms) {
+            return Err(free_at_ms);
         }
-        calls.push_back(now_ms);
+        for _ in 0..slots {
+            calls.push_back(now_ms);
+        }
         Ok(())
     }
 
-    /// When one of `host`'s calls of this minute frees up, when none is free
-    /// at `now_ms`, without taking one ([`Self::take_host_slot`] takes it).
-    fn host_slot_free_at(&self, host: &str, now_ms: i64) -> Option<i64> {
+    /// When `slots` of `host`'s calls of this minute free up, when that many
+    /// are not free at `now_ms`, without taking them
+    /// ([`Self::take_host_slots`] takes them).
+    fn host_slots_free_at(&self, host: &str, slots: usize, now_ms: i64) -> Option<i64> {
         let memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
-        let calls = memory.host_calls.get(host)?;
-        let mut recent = calls.iter().filter(|at| **at > now_ms - MINUTE_MS);
-        let oldest = recent.next().copied()?;
-        (1 + recent.count() >= HOST_CALLS_PER_MINUTE).then_some(oldest + MINUTE_MS)
+        Self::slots_free_at(memory.host_calls.get(host)?, slots, now_ms)
     }
 
     /// Run `collector` for `account` (rule 5 and the host cap first) and
@@ -994,12 +1034,15 @@ impl AccountLimitsScheduler {
             }
         }
 
-        // The per-host cap: one in-flight call, a bounded rate.
+        // The per-host cap: one in-flight collection, a bounded rate of
+        // calls (a collection of several requests takes as many slots).
         let host = collector.host(reference);
         let lock = self.host_lock(&host);
         let _in_flight = lock.lock().await;
         let now_ms = self.deps.clock.now_ms();
-        if let Err(retry_at_ms) = self.take_host_slot(&host, now_ms) {
+        if let Err(retry_at_ms) =
+            self.take_host_slots(&host, Self::slots_of(collector, reference), now_ms)
+        {
             return CallResult::Deferred(retry_at_ms);
         }
 
@@ -1169,9 +1212,19 @@ impl AccountLimitsScheduler {
                 Err(error) => warn!(%error, "account limits: a collected window was not recorded"),
             }
         }
-        if let Some(facts) = &collected.facts {
-            if let Err(error) =
-                store.upsert_credential_facts(&self.deps.org_id, facts, now_ms).await
+        if let Some(collected_facts) = &collected.facts {
+            // The merge runs inside the store's transaction on the locked
+            // row, so a concurrent AL6 recomputation's expiries are never
+            // overwritten with a copy read before it committed.
+            if let Err(error) = store
+                .merge_credential_facts(
+                    &self.deps.org_id,
+                    &collected_facts.account_id,
+                    &collected_facts.device_id,
+                    now_ms,
+                    |stored| merge_collected_facts(stored, collected_facts, now_ms),
+                )
+                .await
             {
                 warn!(%error, "account limits: collected credential facts were not recorded");
             }
@@ -1188,36 +1241,44 @@ impl AccountLimitsScheduler {
         signed_in: SignedInState,
         now_ms: i64,
     ) {
-        let store = self.store();
-        let stored = store
-            .credential_facts(&self.deps.org_id, Some(&account.account_id))
+        let source = collector.rank().source();
+        // Merged on the locked row, like the plan tier (`record_collected`).
+        let merge = |stored: Option<&CredentialFacts>| {
+            let mut facts = stored.cloned().unwrap_or_else(|| CredentialFacts {
+                account_id: account.account_id.clone(),
+                device_id: self.deps.device_id.clone(),
+                signed_in: SignedInState::Unknown,
+                credential_kind: account.credential_kind,
+                access_expires_at_ms: account.access_expires_at_ms,
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: None,
+                last_verified_at_ms: None,
+                last_verify_result: None,
+                refresh_urgency: None,
+                factors: Vec::new(),
+                observed_at_ms: now_ms,
+                source,
+                observation_id: ObservationId::generate(now_ms),
+            });
+            facts.signed_in = signed_in;
+            facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
+            facts.source = source;
+            facts.observation_id = ObservationId::generate(facts.observed_at_ms);
+            Some(facts)
+        };
+        if let Err(error) = self
+            .store()
+            .merge_credential_facts(
+                &self.deps.org_id,
+                &account.account_id,
+                &self.deps.device_id,
+                now_ms,
+                merge,
+            )
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|facts| facts.device_id == self.deps.device_id);
-        let mut facts = stored.unwrap_or_else(|| CredentialFacts {
-            account_id: account.account_id.clone(),
-            device_id: self.deps.device_id.clone(),
-            signed_in: SignedInState::Unknown,
-            credential_kind: account.credential_kind,
-            access_expires_at_ms: account.access_expires_at_ms,
-            refresh_expires_at_ms: None,
-            issued_token_expires_at_ms: None,
-            session_expires_at_ms: None,
-            plan_tier: None,
-            last_verified_at_ms: None,
-            last_verify_result: None,
-            refresh_urgency: None,
-            factors: Vec::new(),
-            observed_at_ms: now_ms,
-            source: collector.rank().source(),
-            observation_id: ObservationId::generate(now_ms),
-        });
-        facts.signed_in = signed_in;
-        facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
-        facts.source = collector.rank().source();
-        facts.observation_id = ObservationId::generate(facts.observed_at_ms);
-        if let Err(error) = store.upsert_credential_facts(&self.deps.org_id, &facts, now_ms).await {
+        {
             warn!(%error, "account limits: the signed-in state was not recorded");
         }
     }
@@ -1253,16 +1314,27 @@ impl AccountLimitsScheduler {
         only: Option<&[String]>,
     ) -> Result<Vec<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)>, RefreshRefusal>
     {
-        let collectors: Vec<_> = self
-            .allowed_collectors(settings)
-            .into_iter()
-            .filter(|collector| collector.supports(&account.account))
-            .filter(|collector| {
-                only.is_none_or(|only| only.iter().any(|id| id == collector.id().as_str()))
-            })
-            .collect();
+        let serves = |collector: &Arc<dyn AccountLimitCollector>| {
+            collector.supports(&account.account)
+                && only.is_none_or(|only| only.iter().any(|id| id == collector.id().as_str()))
+        };
+        let collectors: Vec<_> =
+            self.allowed_collectors(settings).into_iter().filter(|c| serves(c)).collect();
         if collectors.is_empty() {
-            return Err(RefreshRefusal::NoCollector);
+            // Say whether the configuration, not the credential, is why.
+            // Only the ranks a refresh ever runs count (passive ranks are
+            // never scheduled, whatever the settings).
+            let disabled = self.deps.collectors.iter().any(|collector| {
+                matches!(
+                    collector.rank(),
+                    CollectorRank::ProviderApi | CollectorRank::BrowserPage
+                ) && serves(collector)
+            });
+            return Err(if disabled {
+                RefreshRefusal::CollectorsDisabled
+            } else {
+                RefreshRefusal::NoCollector
+            });
         }
         let mut usable = Vec::new();
         let mut refusal = RefreshRefusal::NoCollector;
@@ -1278,7 +1350,9 @@ impl AccountLimitsScheduler {
                     // The per-host cap, looked at without taking a slot, so
                     // that a POST storm is refused with `409 host_cap` before
                     // anything runs; `run_collector` still takes the slot.
-                    match self.host_slot_free_at(&collector.host(&account.account), now_ms) {
+                    let slots = Self::slots_of(collector.as_ref(), &account.account);
+                    match self.host_slots_free_at(&collector.host(&account.account), slots, now_ms)
+                    {
                         Some(retry_at_ms) => refusal = RefreshRefusal::HostCap { retry_at_ms },
                         None => usable.push((collector, state)),
                     }
@@ -1378,6 +1452,34 @@ impl AccountLimitsScheduler {
         }
         ManualRefreshOutcome::Refused(refusal)
     }
+}
+
+/// What a collector's `collected` facts change in this device's `stored`
+/// facts of the account: the plan tier, the one fact a usage answer states
+/// (ChatGPT's `plan_type`, Code Assist's tier; milestone AL12b). Every other
+/// fact (the expiries, the verification, the factors) is the stored row's,
+/// derived from local metadata (AL6), so that a collection never blanks it.
+/// Without a stored row the collector's facts are taken whole; with one that
+/// already states the same plan, nothing is written (`None`), so a routine
+/// collection does not announce a credentials change. Called by the store on
+/// the locked row (`AccountLimitStore::merge_credential_facts`).
+fn merge_collected_facts(
+    stored: Option<&CredentialFacts>,
+    collected: &CredentialFacts,
+    now_ms: i64,
+) -> Option<CredentialFacts> {
+    let Some(stored) = stored else {
+        return Some(collected.clone());
+    };
+    if collected.plan_tier.is_none() || collected.plan_tier == stored.plan_tier {
+        return None;
+    }
+    let mut facts = stored.clone();
+    facts.plan_tier = collected.plan_tier.clone();
+    facts.observed_at_ms = facts.observed_at_ms.max(now_ms);
+    facts.source = collected.source;
+    facts.observation_id = ObservationId::generate(facts.observed_at_ms);
+    Some(facts)
 }
 
 fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> CollectorStateRow {
@@ -1609,6 +1711,7 @@ mod tests {
                 headers: AccountHeaders::default(),
                 access_expires_at_ms: None,
                 oauth_scopes: None,
+                google_cloud_project: None,
             },
             credential_generation: 1,
             credential_changed_at_ms: None,

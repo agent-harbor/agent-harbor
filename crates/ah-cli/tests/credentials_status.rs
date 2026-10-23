@@ -76,6 +76,15 @@ const DISPLAY_MARKERS: [&str; 3] = [
     "AL4MARKER-grok-web-session-cookie-5e6f",
 ];
 
+/// The test-only base-URL overrides of the daemon's rank-2 collectors
+/// (`ah_account_limits::api_collectors`), all pointed at the fixture provider
+/// or all removed, so that no test daemon can call a real provider.
+const USAGE_BASE_URL_OVERRIDES: [&str; 3] = [
+    ah_account_limits::api_collectors::ANTHROPIC_BASE_URL_OVERRIDE_ENV,
+    ah_account_limits::api_collectors::CHATGPT_BASE_URL_OVERRIDE_ENV,
+    ah_account_limits::api_collectors::CODE_ASSIST_BASE_URL_OVERRIDE_ENV,
+];
+
 /// The device the "proxy" observes from.
 const PROXY_DEVICE: &str = "dev-al4-proxy-fixture";
 
@@ -129,9 +138,10 @@ impl Fixture {
     }
 
     /// `ah <prefix> <args>` in this namespace. With `usage_provider`, the
-    /// daemon the command starts sends its Anthropic usage calls there
-    /// (`AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL`, read only by the
-    /// `test-support` build these tests spawn, and only for a loopback URL).
+    /// daemon the command starts sends its Anthropic, ChatGPT and Code Assist
+    /// usage calls there (`AH_ACCOUNT_LIMITS_TEST_{ANTHROPIC,CHATGPT,GEMINI}_BASE_URL`,
+    /// read only by the `test-support` build these tests spawn, and only for
+    /// a loopback URL).
     fn ah_command(
         &self,
         prefix: &[&str],
@@ -141,10 +151,11 @@ impl Fixture {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
         self.daemon.configure(&mut command);
         let home = self.home();
-        if let Some(url) = usage_provider {
-            command.env("AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL", url);
-        } else {
-            command.env_remove("AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL");
+        for variable in USAGE_BASE_URL_OVERRIDES {
+            match usage_provider {
+                Some(url) => command.env(variable, url),
+                None => command.env_remove(variable),
+            };
         }
         command
             .env("HOME", home.join("h"))
@@ -1281,10 +1292,27 @@ impl UsageProvider {
         for key in ["seven_day", "seven_day_opus", "seven_day_sonnet"] {
             body[key]["resets_at"] = in_three_days.clone().into();
         }
-        state.set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
-            ah_cred_test_server::usage::UsageFixture::Anthropic,
-            ah_cred_test_server::usage::UsageReply::json(body),
-        ));
+        // ChatGPT (AL12b): the windows' Unix-second resets, likewise moved.
+        let mut chatgpt = ah_cred_test_server::usage::chatgpt_usage_body();
+        let seconds_from_now =
+            |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).timestamp();
+        chatgpt["rate_limit"]["primary_window"]["reset_at"] = seconds_from_now(2).into();
+        chatgpt["rate_limit"]["secondary_window"]["reset_at"] = seconds_from_now(72).into();
+        chatgpt["additional_rate_limits"][0]["rate_limit"]["primary_window"]["reset_at"] =
+            seconds_from_now(3).into();
+        // Gemini (AL12b): every bucket resets a day from now.
+        let mut gemini = ah_cred_test_server::usage::gemini_quota_body();
+        let in_a_day = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        for bucket in gemini["buckets"].as_array_mut().expect("the fixture's buckets") {
+            bucket["resetTime"] = in_a_day.clone().into();
+        }
+        use ah_cred_test_server::usage::{UsageFixture, UsageReply, UsageScript};
+        state.set_usage_script(
+            UsageScript::default()
+                .with(UsageFixture::Anthropic, UsageReply::json(body))
+                .with(UsageFixture::Chatgpt, UsageReply::json(chatgpt))
+                .with(UsageFixture::Gemini, UsageReply::json(gemini)),
+        );
         Self {
             state,
             url: format!("http://{address}"),
@@ -1293,7 +1321,12 @@ impl UsageProvider {
     }
 
     fn calls(&self) -> u64 {
-        self.state.usage_calls().get("anthropic").copied().unwrap_or(0)
+        self.calls_of("anthropic")
+    }
+
+    /// The calls counted under `key` (a usage fixture or a token endpoint).
+    fn calls_of(&self, key: &str) -> u64 {
+        self.state.usage_calls().get(key).copied().unwrap_or(0)
     }
 }
 
@@ -1308,7 +1341,8 @@ impl Drop for UsageProvider {
 /// (`--once` accepted and ignored): the provider is called once and the table
 /// shows the provider's windows with AGE "api". `status --refresh` then
 /// prints the refreshed windows for every account, and says plainly that the
-/// Codex account has no refresh source yet instead of failing.
+/// Codex account, whose login names no ChatGPT account id, has no refresh
+/// source instead of failing (AL12b: the ChatGPT collector needs the id).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_refresh_usage_alias_runs_one_manual_pass() {
     let mut log = TestLog::new("refresh_usage_alias");
@@ -1407,9 +1441,16 @@ async fn e2e_refresh_usage_alias_runs_one_manual_pass() {
         "the Claude account was refreshed again"
     );
     assert!(
-        all.stderr.contains("refresh codex:work-b: no refresh source yet"),
+        all.stderr.contains(
+            "refresh codex:work-b: no refresh source: the usage API needs the ChatGPT account id"
+        ),
         "an account without a collector is reported, not an error: {}",
         all.stderr
+    );
+    assert_eq!(
+        provider.calls_of("chatgpt"),
+        0,
+        "a login without its ChatGPT account id is never called"
     );
     let list: AccountLimitsList =
         serde_json::from_str(&all.stdout).expect("--json prints the list alone on stdout");
@@ -1441,5 +1482,248 @@ async fn e2e_refresh_usage_alias_runs_one_manual_pass() {
         assert_no_secret("refresh", &run.stdout);
         assert_no_secret("refresh", &run.stderr);
         assert_no_token_shaped_word("refresh", &run.stdout);
+    }
+}
+
+/// Marker "secrets" of the AL12b accounts: each starts as the real kind does
+/// (a JWT's `eyJ`, Google's `ya29.`, an OpenAI key's `sk-`), so that the
+/// operator's leak count below would catch a leaked one.
+const AL12B_MARKERS: [&str; 4] = [
+    "eyJAL12BMARKER-codex-work-c-access-7a1c",
+    "eyJAL12BMARKER-codex-work-c-refresh-1b2d",
+    "ya29.AL12BMARKER-gemini-work-g-access-3e4f",
+    "1//AL12BMARKER-gemini-work-g-refresh-5a6b",
+];
+
+/// Adds the AL12b accounts to the namespace's registry: `codex:work-c`, a
+/// ChatGPT login that stores its account id, and `gemini:work-g`, a Gemini
+/// CLI OAuth login (`oauth_creds.json`) whose access token is valid for an
+/// hour. Both hold a refresh token, which nothing may use.
+async fn seed_al12b_registry(home: &Path) {
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(home.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&credentials)
+        .await
+        .expect("read the fixture registry");
+    let codex = Account::new("work-c".to_string(), AgentSoftware::Codex);
+    let gemini = Account::new("work-g".to_string(), AgentSoftware::Gemini);
+    registry.add_account(codex.clone());
+    registry.add_account(gemini.clone());
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the fixture registry");
+    let files = [
+        (
+            &codex,
+            serde_json::json!({ "auth_mode": "chatgpt", "tokens": {
+                "access_token": AL12B_MARKERS[0],
+                "refresh_token": AL12B_MARKERS[1],
+                "account_id": "acct-fixture-al12b-c"
+            }}),
+        ),
+        (
+            &gemini,
+            serde_json::json!({ "oauth_creds.json": {
+                "access_token": AL12B_MARKERS[2],
+                "refresh_token": AL12B_MARKERS[3],
+                "token_type": "Bearer",
+                "expiry_date": now_ms() + HOUR_MS
+            }}),
+        ),
+    ];
+    for (account, data) in files {
+        ah_credentials::storage::write_account_credentials(
+            &credentials,
+            account,
+            &data,
+            None,
+            None,
+        )
+        .await
+        .expect("write fixture credentials");
+    }
+}
+
+/// The operator's leak count (`ah credentials status --json | grep -ciE
+/// 'bearer|sk-|ya29|eyJ'`): lines matching any of the shapes, case-blind.
+fn leak_count(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let line = line.to_ascii_lowercase();
+            ["bearer", "sk-", "ya29", "eyj"].iter().any(|shape| line.contains(shape))
+        })
+        .count()
+}
+
+/// Milestone AL12b: the operator's commands against the daemon they start,
+/// with the ChatGPT and Code Assist collectors pointed at the fixture
+/// provider. `status --refresh --provider openai-chatgpt` calls
+/// `wham/usage` once for the login that names its account id (and says why
+/// the one that does not has no refresh source), and the table shows the
+/// provider's windows with AGE "api" and the plan; `--provider
+/// google-code-assist` calls `loadCodeAssist` then `retrieveUserQuota` and
+/// lists the buckets as `provider_api` windows with the Code Assist tier as
+/// the plan. No token endpoint is called, the retired cookie `GET` is never
+/// issued, and the JSON passes the operator's leak count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_manual_refresh_reaches_the_chatgpt_and_gemini_fixtures() {
+    let mut log = TestLog::new("manual_refresh_chatgpt_and_gemini");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al12b-r-").await;
+    seed_al12b_registry(fixture.home()).await;
+
+    let chatgpt_args = [
+        "--refresh",
+        "--provider",
+        "openai-chatgpt",
+        "--timeout-seconds",
+        "90",
+    ];
+    let chatgpt = fixture
+        .run_command(
+            fixture.ah_command(
+                &["credentials", "status"],
+                &chatgpt_args,
+                Some(&provider.url),
+            ),
+            &chatgpt_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        chatgpt.success,
+        "status --refresh --provider openai-chatgpt failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(provider.calls_of("chatgpt"), 1, "one wham/usage call");
+    assert!(
+        chatgpt.stderr.contains("refresh codex:work-c: refreshed from the provider API"),
+        "the ChatGPT login is refreshed: {}",
+        chatgpt.stderr
+    );
+    assert!(
+        chatgpt.stderr.contains(
+            "refresh codex:work-b: no refresh source: the usage API needs the ChatGPT account id"
+        ),
+        "the login without an account id is explained: {}",
+        chatgpt.stderr
+    );
+    let work_c = row(&chatgpt.stdout, "codex:work-c");
+    assert!(work_c.contains("23% ↺"), "5H: {work_c}");
+    assert!(work_c.contains("47% ↺"), "WEEKLY: {work_c}");
+    assert!(work_c.contains("pro"), "PLAN: {work_c}");
+    assert!(
+        work_c.trim_end().ends_with(" api"),
+        "AGE reads api: {work_c}"
+    );
+
+    let gemini_args = [
+        "--refresh",
+        "--provider",
+        "google-code-assist",
+        "--json",
+        "--timeout-seconds",
+        "90",
+    ];
+    let gemini = fixture
+        .run_command(
+            fixture.ah_command(
+                &["credentials", "status"],
+                &gemini_args,
+                Some(&provider.url),
+            ),
+            &gemini_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        gemini.success,
+        "status --refresh --provider google-code-assist failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(provider.calls_of("gemini_load_code_assist"), 1);
+    assert_eq!(provider.calls_of("gemini"), 1, "one retrieveUserQuota call");
+    assert!(
+        gemini.stderr.contains("refresh gemini:work-g: refreshed from the provider API"),
+        "the Gemini login is refreshed: {}",
+        gemini.stderr
+    );
+    let list: AccountLimitsList =
+        serde_json::from_str(&gemini.stdout).expect("--json prints the list alone on stdout");
+    let work_g = list
+        .accounts
+        .iter()
+        .find(|account| account.account_id == "gemini:work-g")
+        .expect("gemini:work-g is listed");
+    assert_eq!(work_g.limit_provider, "google-code-assist");
+    assert_eq!(work_g.plan_tier.as_deref(), Some("standard-tier"));
+    let pro = work_g
+        .windows
+        .iter()
+        .find(|window| window.scope == "gemini-2.5-pro/REQUESTS")
+        .expect("the gemini-2.5-pro bucket");
+    assert_eq!(pro.source, "provider_api");
+    let used = pro.used_percent.expect("a used percentage");
+    assert!((used - 20.0).abs() < 1e-9, "(1 - 0.8) * 100: {used}");
+    assert!(
+        list.accounts
+            .iter()
+            .all(|account| account.limit_provider == "google-code-assist"),
+        "--provider narrows the list"
+    );
+
+    // The whole list, as the operator's leak count reads it.
+    let all_args = ["--json"];
+    let all = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &all_args, Some(&provider.url)),
+            &all_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        all.success,
+        "status --json failed; see {}",
+        log.path.display()
+    );
+    let list: AccountLimitsList = serde_json::from_str(&all.stdout).expect("the list");
+    let work_c = list
+        .accounts
+        .iter()
+        .find(|account| account.account_id == "codex:work-c")
+        .expect("codex:work-c is listed");
+    assert_eq!(
+        work_c.plan_tier.as_deref(),
+        Some("pro"),
+        "ChatGPT's plan_type"
+    );
+    assert_eq!(leak_count(&all.stdout), 0, "the operator's leak count");
+
+    for key in [
+        ah_cred_test_server::usage::OPENAI_OAUTH_TOKEN_CALLS,
+        ah_cred_test_server::usage::GOOGLE_OAUTH_TOKEN_CALLS,
+        ah_cred_test_server::usage::ANTHROPIC_OAUTH_TOKEN_CALLS,
+        ah_cred_test_server::usage::GEMINI_QUOTA_GET_CALLS,
+    ] {
+        assert_eq!(provider.calls_of(key), 0, "no call counted under {key}");
+    }
+    for run in [&chatgpt, &gemini, &all] {
+        for marker in AL12B_MARKERS {
+            assert!(
+                !run.stdout.contains(marker),
+                "a stored credential was printed"
+            );
+            assert!(
+                !run.stderr.contains(marker),
+                "a stored credential was printed"
+            );
+        }
+        assert!(
+            !run.stdout.contains("AL12BMARKER"),
+            "part of a credential was printed"
+        );
+        assert_no_token_shaped_word("al12b refresh", &run.stdout);
     }
 }

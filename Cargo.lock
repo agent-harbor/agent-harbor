@@ -3572,7 +3572,11 @@ name = "ah-safety-harness"
 version = "0.6.16"
 dependencies = [
  "ah-command-trace-proto",
+ "ah-command-trace-server",
+ "ah-proc-contain",
+ "ah-recorder",
  "libc",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
 ]
