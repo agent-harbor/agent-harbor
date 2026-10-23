@@ -1221,6 +1221,27 @@ async fn test_api_collectors_never_use_refresh_tokens() {
         before,
         "the stored credential is untouched"
     );
+
+    // Positive control: the token endpoint's counter does count, under the
+    // key read above, so the zero is evidence and not a misnamed key or a
+    // route the fixture does not serve. A collector that refreshed (for
+    // example `collect` posting to `/v1/oauth/token` when the access token
+    // has expired; checked 2026-10-23 by a temporary patch) is caught here.
+    let control = reqwest::Client::new()
+        .post(format!("http://{address}/v1/oauth/token"))
+        .body("grant_type=refresh_token")
+        .send()
+        .await
+        .expect("reach the fixture token endpoint");
+    assert_eq!(control.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        provider_state
+            .usage_calls()
+            .get(ah_cred_test_server::usage::ANTHROPIC_OAUTH_TOKEN_CALLS)
+            .copied(),
+        Some(1),
+        "the token endpoint counts a call"
+    );
     provider.abort();
 }
 
