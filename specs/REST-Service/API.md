@@ -5226,14 +5226,14 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
 
 #### Account Limits
 
-The account limits dashboard's read-only routes
+The account limits dashboard's routes
 ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § REST API,
 milestone AL3) live under `/api/v1/account-limits`, on the daemon and the open
 server (not the real-hosted branch, whose posture classifies the tables as
 unserved). They are an SDS5 **data endpoint** of the `account-limits` source
 ([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon
 authentication as implemented (SDS5)): a single-user daemon accepts the GUI
-token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`), a validated
+token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`; the refresh `POST`s below under their rule), a validated
 REST credential, or a session capability token whose grant lists
 `account-limits` (no grant does by default); anything else is `401`
 `data-auth-required`, and a session token without the grant `403`
@@ -5298,6 +5298,33 @@ types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
   is `403` `device_identity_required` until a REST credential names an
   enrolled device (AL16); a write for an account outside the ledger is `403`
   and stores nothing of the batch.
+- `POST /api/v1/account-limits/{account_id}/refresh` (milestone AL11) → a
+  manual refresh of one account on the daemon's account limits refresh
+  scheduler, whether or not `credentials.account-limits.refresh-enabled` is
+  on. Optional body `AccountLimitsRefreshRequest` `{ "collectors"?: [id],
+"allow_browser"?: bool }` (empty is `{}`; `allow_browser` is reserved until
+  AL13). `202` `{ "refresh_id", "accounts": [account_id] }`: the provider
+  call runs in the background, and the event stream carries
+  `refresh_started` (`{refresh_id, account_id, now_ms}`) and
+  `refresh_finished` (`{refresh_id, account_id, outcome, collector?,
+windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
+  was made). A POST for an account whose refresh is still running answers
+  that refresh's id. `409` `{ "reason", "until_ms", "detail"? }` when
+  nothing is called: `backoff` and `host_cap` (with `until_ms`),
+  `signed_out`/`invalid` (stopped until the credential changes),
+  `no_collector` (no collector supports the account), `credential_unavailable`
+  (`detail` `credential_encrypted`, `credential_missing`, …). `404` for an
+  account not in the registry; `503` on a server, which runs no scheduler.
+- `POST /api/v1/account-limits/refresh` (AL11) → the same for every registry
+  account, under the same pacing: always `202` `{ "refresh_id", "accounts",
+"skipped": [{account_id, reason, until_ms?, detail?}] }`.
+
+  Both refresh routes are data endpoints of the `account-limits` source. The
+  WebUI cookie is accepted on them only with `Sec-Fetch-Site: same-origin`
+  and `X-AH-Requested-With: webui` (Account-Limits-Dashboard.md § Open
+  Questions 1, Option A, behind `OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`);
+  the GUI token needs neither. `refreshAccountLimits` in `js-libs/rest-client`
+  sends the header.
 
 ### Authentication Examples
 

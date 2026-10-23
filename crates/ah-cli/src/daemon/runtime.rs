@@ -683,6 +683,14 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         account_limits_scheduler,
     } = config;
 
+    // Account limits (AL11): the REST refresh routes run on the refresh
+    // scheduler, which starts after the REST server; both hold this shared
+    // handle, and the scheduler is installed into it once it runs. Without a
+    // scheduler (`ah server start`, the fleet hub, the executor gateway) it
+    // stays empty and the refresh routes answer 503.
+    let account_limits_manual_refresh =
+        ah_rest_server::account_limits::manual::ManualRefresh::default();
+
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
     let control_sock_path = absolutize(&control_sock_path);
@@ -1149,6 +1157,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     );
                 })
                 .ok(),
+            // Account limits (AL11): installed below once the scheduler runs.
+            account_limits_manual_refresh: account_limits_manual_refresh.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -2668,6 +2678,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     } else {
         None
     };
+    if let Some(handle) = &account_limits_handle {
+        account_limits_manual_refresh.install(std::sync::Arc::clone(handle.scheduler()));
+    }
 
     // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
     // step 1: with the REST, control and task-manager listeners bound, run the
@@ -2761,6 +2774,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         );
     }
     if let Some(handle) = account_limits_handle {
+        account_limits_manual_refresh.uninstall();
         let ticks = handle.shutdown().await;
         debug!(
             ticks,
