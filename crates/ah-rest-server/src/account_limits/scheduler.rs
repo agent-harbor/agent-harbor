@@ -1096,7 +1096,12 @@ impl AccountLimitsScheduler {
                         );
                         (outcome, 0, true)
                     }
-                    CollectError::Unsupported => {
+                    // A 403 from a usage endpoint (`NoUsageScope`) says the
+                    // credential may not read it, not that it is invalid: it
+                    // is recorded like `Unsupported` (`last_error_code` keeps
+                    // which), never as a stop or a signed-in verdict, so a
+                    // credential still good for inference keeps its standing.
+                    CollectError::Unsupported | CollectError::NoUsageScope => {
                         row.next_due_at_ms =
                             Some(started_ms.saturating_add(duration_ms(settings.max_interval)));
                         row.backoff_until_ms = None;
@@ -1586,6 +1591,7 @@ mod tests {
                 credential_kind: Some(CredentialKindFact::RotatingToken),
                 headers: AccountHeaders::default(),
                 access_expires_at_ms: None,
+                oauth_scopes: None,
             },
             credential_generation: 1,
             credential_changed_at_ms: None,

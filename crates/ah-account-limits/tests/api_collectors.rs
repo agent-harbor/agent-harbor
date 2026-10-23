@@ -79,6 +79,7 @@ fn account(kind: CredentialKindFact, expires_at_ms: Option<i64>) -> AccountRef {
         credential_kind: Some(kind),
         headers: AccountHeaders::new([("authorization".to_string(), format!("Bearer {TOKEN}"))]),
         access_expires_at_ms: expires_at_ms,
+        oauth_scopes: None,
     }
 }
 
@@ -258,4 +259,51 @@ async fn anthropic_oauth_usage_collector_reports_transport_failures() {
         Err(CollectError::Transport { .. }) => {}
         other => panic!("expected a transport error, got {other:?}"),
     }
+}
+
+/// The usage endpoint's scope. A login whose stored scopes lack
+/// `user:profile` is not supported and makes no call (Claude Code does not
+/// call the endpoint with one); one that states `user:profile` is called; one
+/// whose scopes are not stored is called, and a 403 maps to `NoUsageScope`,
+/// never `Invalid`: the credential may still be good for inference.
+#[tokio::test]
+async fn test_anthropic_oauth_usage_collector_honours_the_usage_scope() {
+    let fixture = Fixture::start().await;
+    let collector = AnthropicOauthUsageCollector::with_base_url(&fixture.url);
+    let with_scopes = |scopes: &[&str]| AccountRef {
+        oauth_scopes: Some(scopes.iter().map(|scope| scope.to_string()).collect()),
+        ..account(CredentialKindFact::RotatingToken, Some(NOW_MS + 3_600_000))
+    };
+
+    let inference_only = with_scopes(&["user:inference"]);
+    assert!(!collector.supports(&inference_only));
+    assert_eq!(
+        collector.collect(&inference_only, &ctx()).await,
+        Err(CollectError::Unsupported)
+    );
+    assert_eq!(fixture.calls(), 0, "no call without user:profile");
+
+    let login = with_scopes(&["user:inference", "user:profile"]);
+    assert!(collector.supports(&login));
+    collector.collect(&login, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls(), 1);
+
+    fixture.state.set_usage_script(
+        UsageScript::default().with(UsageFixture::Anthropic, UsageReply::forbidden()),
+    );
+    let unknown = account(CredentialKindFact::RotatingToken, Some(NOW_MS + 3_600_000));
+    assert!(
+        collector.supports(&unknown),
+        "unknown scopes are not assumed missing"
+    );
+    let error = collector.collect(&unknown, &ctx()).await.expect_err("a 403");
+    assert_eq!(error, CollectError::NoUsageScope);
+    assert_ne!(error.code(), CollectError::Invalid.code());
+    let text = format!("{error} {error:?}");
+    assert!(!text.contains(TOKEN), "no credential in an error");
+    assert!(
+        !text.contains("Fixture"),
+        "no body text in an error: {text}"
+    );
+    assert_eq!(fixture.calls(), 1, "one call");
 }

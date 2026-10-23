@@ -130,6 +130,17 @@ impl UsageReply {
         }
     }
 
+    /// The provider's answer to a credential that may not read the endpoint
+    /// (a 403: it lacks the scope the endpoint requires), though it may
+    /// still be valid for inference.
+    pub fn forbidden() -> Self {
+        Self {
+            status: 403,
+            ..Self::json(json!({"error": {"type": "permission_error",
+                "message": "Fixture credential lacks the required scope."}}))
+        }
+    }
+
     /// A 429 answer with `Retry-After: <seconds>`.
     pub fn throttled(retry_after_secs: u64) -> Self {
         Self {

@@ -226,6 +226,7 @@ fn fixed_account(name: &str) -> ScheduledAccount {
             credential_kind: Some(CredentialKindFact::RotatingToken),
             headers: AccountHeaders::default(),
             access_expires_at_ms: None,
+            oauth_scopes: None,
         },
         credential_generation: 7,
         credential_changed_at_ms: None,
@@ -1219,6 +1220,100 @@ async fn test_api_collectors_never_use_refresh_tokens() {
         std::fs::read(&path).expect("read the stored credential"),
         before,
         "the stored credential is untouched"
+    );
+    provider.abort();
+}
+
+/// A 403 from the usage endpoint says the credential may not read it, not
+/// that the credential is bad: a login granted `user:inference` but not
+/// `user:profile` still serves inference. The production Anthropic collector
+/// against the fixture provider answering 403 records `unsupported` with the
+/// code `no_usage_scope`; no signed-in verdict is written and nothing stops
+/// the account, so a manual refresh is not refused as `invalid`. A login
+/// whose stored scopes are known to lack `user:profile` is never called at
+/// all, by a tick or a manual refresh (Claude Code does not call the
+/// endpoint with one either).
+#[tokio::test]
+async fn test_scheduler_keeps_an_inference_credential_on_a_usage_403() {
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    provider_state.set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+        ah_cred_test_server::usage::UsageFixture::Anthropic,
+        ah_cred_test_server::usage::UsageReply::forbidden(),
+    ));
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let usage_calls = || provider_state.usage_calls().get("anthropic").copied().unwrap_or(0);
+
+    // A login whose scopes are not stored: called, and the 403 is kept apart
+    // from a credential verdict.
+    let harness = Harness::new().await;
+    let (registry, account) = seed_registry(harness.dir.path()).await;
+    let api = Arc::new(AnthropicOauthUsageCollector::with_base_url(&format!(
+        "http://{address}"
+    )));
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![api],
+    );
+    scheduler.tick().await;
+    assert_eq!(usage_calls(), 1, "one call");
+    let state = harness.state("claude:work-a", "anthropic.oauth_usage").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Unsupported));
+    assert_eq!(state.last_error_code.as_deref(), Some("no_usage_scope"));
+    let facts = harness
+        .store()
+        .credential_facts(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the facts");
+    assert!(
+        facts.iter().all(|facts| !matches!(
+            facts.signed_in,
+            SignedInState::Invalid | SignedInState::SignedOut
+        )),
+        "no credential verdict: {facts:?}"
+    );
+    let outcome = scheduler.refresh_account("claude:work-a").await;
+    assert!(
+        !matches!(
+            outcome,
+            ManualRefreshOutcome::Refused(RefreshRefusal::Stopped { .. })
+        ),
+        "the account is not stopped: {outcome:?}"
+    );
+
+    // The same login, now stating it lacks `user:profile`: never called.
+    ah_credentials::storage::write_account_credentials(
+        &registry,
+        &account,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": ACCESS_MARKER,
+            "refreshToken": REFRESH_MARKER,
+            "expiresAt": NOW + 365 * 24 * HOUR,
+            "scopes": ["user:inference"],
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("rewrite the fixture credential");
+    let before = usage_calls();
+    assert_eq!(
+        scheduler.prepare_refresh("claude:work-a", None).await.map(|_| ()),
+        Err(RefreshRefusal::NoCollector),
+        "a manual refresh has no collector for it"
+    );
+    harness.advance(7 * 24 * HOUR);
+    scheduler.tick().await;
+    assert_eq!(
+        usage_calls(),
+        before,
+        "no call with a known scopeless login"
     );
     provider.abort();
 }

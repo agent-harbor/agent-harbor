@@ -25,6 +25,12 @@
 //! when the account is used (rank 1) or, later, from the browser page (rank
 //! 4, milestone AL13).
 //!
+//! A login whose stored scopes are known to lack `user:profile` is not
+//! called either ([`ANTHROPIC_USAGE_SCOPE`]); one whose scopes are not
+//! stored is called, and a 403 from the endpoint is
+//! [`CollectError::NoUsageScope`], which leaves the credential's standing
+//! alone.
+//!
 //! **Where the fixed client headers live.** `ah_credentials::provider_headers`
 //! supplies the account-bound headers ([`AccountRef::headers`]). The
 //! endpoint's fixed, non-secret client headers are this module's
@@ -41,9 +47,11 @@
 //!   is made;
 //! * it follows no redirect, so the credential is never presented to another
 //!   origin;
-//! * 401 and 403 are [`CollectError::Invalid`], 429 (and a 503 with
-//!   `Retry-After`) is [`CollectError::Throttled`], a body the parser does
-//!   not know is [`CollectError::Drift`], and no error holds body text.
+//! * 401 is [`CollectError::Invalid`]; 403 (the credential may not read the
+//!   endpoint, though it may still serve inference) is
+//!   [`CollectError::NoUsageScope`], never a verdict on the credential; 429
+//!   (and a 503 with `Retry-After`) is [`CollectError::Throttled`], a body
+//!   the parser does not know is [`CollectError::Drift`], and no error holds body text.
 
 use std::time::Duration;
 
@@ -77,6 +85,11 @@ pub const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com";
 /// scope constants). `llm_api_proxy::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE`
 /// is the same value for inference requests.
 pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// The OAuth scope Claude Code requires before it calls `GET /api/oauth/usage`
+/// (Claude Code 2.1.300: `fetchUtilization` returns without a request unless
+/// the credential's scopes include it; module docs).
+pub const ANTHROPIC_USAGE_SCOPE: &str = "user:profile";
 
 /// The fixed, non-secret headers of `GET /api/oauth/usage`, as Claude Code
 /// 2.1.300 sends them: its `fetchUtilization` issues the GET with
@@ -181,6 +194,9 @@ impl AccountLimitCollector for AnthropicOauthUsageCollector {
         account.limit_provider == LimitProvider::Anthropic
             && account.credential_kind == Some(CredentialKindFact::RotatingToken)
             && account.headers.get("authorization").is_some()
+            // Claude Code calls the endpoint only with `user:profile`
+            // (module docs); a login known to lack it is not called.
+            && !account.lacks_oauth_scope(ANTHROPIC_USAGE_SCOPE)
     }
 
     fn host(&self, _account: &AccountRef) -> String {
@@ -231,7 +247,11 @@ impl AccountLimitCollector for AnthropicOauthUsageCollector {
             .and_then(|value| parse_retry_after(value, ctx.now_ms));
         match status.as_u16() {
             200..=299 => {}
-            401 | 403 => return Err(CollectError::Invalid),
+            401 => return Err(CollectError::Invalid),
+            // A 403 refuses this endpoint, not the credential: one without
+            // `user:profile` is still good for inference, and marking it
+            // invalid would stop its account and report it signed out.
+            403 => return Err(CollectError::NoUsageScope),
             429 => return Err(CollectError::Throttled { retry_after }),
             503 if retry_after.is_some() => return Err(CollectError::Throttled { retry_after }),
             500..=599 => return Err(CollectError::Transport { code: "status_5xx" }),
