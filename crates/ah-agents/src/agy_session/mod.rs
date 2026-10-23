@@ -3,6 +3,7 @@
 
 //! AntiGravity session module.
 
+pub mod history;
 pub mod live_source;
 pub mod live_state;
 pub mod metadata;

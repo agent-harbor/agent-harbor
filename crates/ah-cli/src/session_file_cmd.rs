@@ -1752,6 +1752,9 @@ pub(crate) async fn read_native_session(
         if let Some(database) = &agy_database {
             identity = identity.with_agy_database(database);
         }
+        // A database that records no workspace: `agy`'s prompt history may
+        // (FSA2w; R4). The audit's provenance reads this same identity.
+        identity = identity.with_agy_prompt_history(agy_database.as_deref().unwrap_or(path));
     }
     // A Windsurf Cascade names its conversation and workspaces as an
     // AntiGravity `.pb` does.

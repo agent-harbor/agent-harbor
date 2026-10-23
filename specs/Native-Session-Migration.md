@@ -418,7 +418,13 @@ The working directory is taken from, in order:
 1. `--cwd <dir>`;
 2. the source's native metadata. For AntiGravity this is the workspace
    `file://` URI in the conversation database's `trajectory_metadata_blob`
-   (protobuf; decode the field properly, do not use `strings`);
+   (protobuf; decode the field properly, do not use `strings`). When the
+   database records no workspace at all, it is the `workspace` of the
+   entries of `agy`'s prompt history (`history.jsonl`, the data root's and
+   the CLI's) whose `conversationId` is the conversation's, if they all name
+   one absolute directory; entries that disagree give none, with a warning
+   (FSA2w: two `antigravity-cli` conversations on eli-pc recorded their
+   workspace only there);
 3. otherwise, an error for any target whose store is keyed by working
    directory (Claude Code). The error names `--cwd`.
 
