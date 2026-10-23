@@ -505,6 +505,8 @@ fn params() -> CaptureSessionParams {
         ah_session_id: "remote-proxy-client-test".to_string(),
         agent: "claude".to_string(),
         account: None,
+        associated_account: None,
+        llm_policy: None,
     }
 }
 

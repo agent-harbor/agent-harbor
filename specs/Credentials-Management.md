@@ -602,17 +602,29 @@ precedence above therefore changes in remote mode:
    every request and adds the headers of the selected account. A credential
    exported on the device (step 2 above) or a placeholder (step 3) is never
    forwarded; it is replaced.
-2. **The device selects the account through its capture session.** The
-   selection names an agent and optionally an account name. A named account
-   must exist in the proxy host's registry under exactly that name for that
-   agent. Without a name, the proxy host's configured default account for the
-   agent (`[credentials] default-accounts` in the configuration file given to
-   `serve-remote --credentials-config`) is used.
-3. **There is no further fallback.** A missing account, a missing default, an
-   inactive account or an encrypted account (the service holds no passphrase)
-   is refused with a typed error before any upstream connection. The proxy
-   never picks another account or another agent's account, and never falls
-   back to the agent's own credential.
+2. **The proxy host selects the account for the capture session.** The
+   capture-session request names the agent and optionally an account
+   (`--account`), the session's persisted `associated_account` and its
+   repository LLM policy. A named account must exist in the proxy host's
+   registry under exactly that name for that agent and is never switched.
+   Otherwise the proxy keeps the session's account across capture sessions
+   (its own affinity record for the AH session id, then the device's hint)
+   and else runs the [Multi-Account Selection Policy](#multi-account-selection-policy)
+   (`SelectionStrategy::Auto`) over its own accounts, with the live load of
+   every device's sessions, the per-account cap
+   `[credentials.selection] max-concurrent-per-account`, health back-off and
+   the limits it observes. The proxy host's `[credentials] default-accounts`
+   entry (in the file given to `serve-remote --credentials-config`) is a
+   preference, not a pin. The session keeps the account for its lifetime;
+   the proxy's runtime switching and wait-out (`RAR5`) move it only on a
+   limit or credential fault. The design and decisions Q33-Q38 are in
+   [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md).
+3. **There is no fallback outside the proxy host's accounts.** A missing
+   named account, an agent with no active account, or a named account that
+   is inactive or encrypted (the service holds no passphrase) is refused with
+   a typed error before any upstream connection. The proxy never presents
+   another agent's account, and never falls back to the agent's own
+   credential.
 4. **Only static keys and long-lived issued tokens are served.** A credential
    that rotates on use (an OAuth login carrying a refresh token, or a browser
    session) is refused with `remote_proxy_rotating_credential_unsupported`.
@@ -680,8 +692,10 @@ On the device, a remote-mode launch holds only a placeholder
 - `--account NAME` is the capture session's account name (item 2 above). It
   is not resolved against the device's registry, so an account that exists
   only on the proxy host can be selected, and one the proxy host does not
-  have fails the launch before the agent starts. A session under a
-  repository LLM policy is served as described in
+  have fails the launch before the agent starts. Without it the proxy host
+  selects; the device records the answered account as the session's
+  `associated_account` when its row has none. A session under a repository
+  LLM policy is served as described in
   [§ Repository LLM policy in remote mode](#-repository-llm-policy-in-remote-mode).
 - Every provider credential variable the operator exported is removed from
   the agent's environment, for every agent, and the agent's own credential
@@ -696,52 +710,52 @@ On the device, a remote-mode launch holds only a placeholder
 - A proxy, server or token failure fails the launch. The agent is never
   started against the provider directly.
 
-#### ☐ Repository LLM policy in remote mode
+#### ✓ Repository LLM policy in remote mode
 
 _Serves: [RLP-AREQ6](Remote-LLM-Proxy.md#rlp-areq6-sessions-under-a-repository-llm-policy-are-served-in-remote-mode),
 `RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ6`, `RAR-AREQ8`._
 
-☐ Planned (gap G12 of
-[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps)). Until it
-is implemented, `ah agent start` refuses remote mode for a session whose
-policy (or persisted allow-lists) restricts providers or accounts
-(`refuse_policy_restricted`).
-
+✓ Implemented (gap G12 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps); decisions
+Q35-Q36 of
+[Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#the-portable-policy)).
 A session under a repository LLM policy is served in remote mode, and the
 proxy host applies the policy to its own accounts:
 
-- **The capture-session request carries the effective policy.** The device
-  resolves the session's effective policy for its governed repositories
-  ([§ Intersection Over the Remaining Repository Set and History Taint](#intersection-over-the-remaining-repository-set-and-history-taint-)),
-  including the session's persisted allow-lists, and sends the allowed
-  providers, allowed accounts and preferred accounts with the capture-session
-  request. The policy is resolved from repository metadata and the user's
-  routing rules as for a local launch, so repositories still carry no
-  personal account labels (`RAR-AREQ2`).
-- **The proxy host selects within it.** The proxy host runs its account
-  selection (`select_assignments`, filtered by the policy as
-  `select_assignments_with_repo_policy` does locally) over its own accounts:
-  a provider is matched against each account's canonical provider, an
-  account against the policy's labels as in
-  [§ Per-Repository Governance Metadata](#per-repository-governance-metadata-and-declarative-routing-rules-).
-  A named `--account` outside the policy is refused and an excluded default
-  account is skipped, as `resolve_account` does locally. The capture-session
+- **The capture-session request carries the effective policy** in portable
+  form: per governed repository
+  ([§ Intersection Over the Remaining Repository Set and History Taint](#intersection-over-the-remaining-repository-set-and-history-taint-))
+  its allowed providers and the account-token sets of its inline policy and
+  matched trusted routing rules, the `preferred-accounts` tokens, and the
+  session's persisted allow-lists as one more constraint. The tokens come
+  from trusted configuration on the device, so repositories still carry no
+  personal account labels (`RAR-AREQ2`). The device still fails closed on
+  what does not depend on accounts (no common provider, an unmatched
+  repository under `deny`, an invalid rule).
+- **The proxy host selects within it.** It evaluates the policy against its
+  own registry with the local resolver's final phase and filters every
+  choice through the result (`filter_candidates_by_repo_policy`, preferred
+  tiers first): a named `--account` outside the policy is refused, an
+  excluded affinity account or default is skipped. The capture-session
   answer names the selected account, which the device records as the
   session's associated account (`RAR-AREQ6`).
-- **Runtime switching and wait-out hold to it.** The proxy host's runtime
-  switching and wait-out (`RAR5`, which the remote proxy gains with gap G1)
-  never switch to an account the policy excludes; with no permitted
-  alternate the session waits out the limit (`RAR-AREQ8`).
+- **Runtime switching and wait-out hold to it.** The proxy host's switcher
+  never switches to an account the policy excludes; with no permitted
+  alternate the session waits the limit out (`RAR-AREQ8`), holding the
+  request in flight when that fits the agent's client timeout.
 - **Auxiliary calls hold to it.** An auxiliary LLM call on repository
-  content that goes through the proxy (`ah review` reviewers, ask-expert)
-  opens its own capture session carrying its own effective policy and is
+  content in remote mode (`ah review` reviewers, ask-expert) runs through
+  `ah agent start`, opens its own capture session with its own policy and is
   held to it the same way (`RAR-AREQ4`).
 - **Refusal only for an empty intersection.** When no account of the proxy
   host for the agent satisfies the policy, the capture session is refused
-  with the policy error a local launch gives (no permitted account), and the
-  launch fails before the agent starts. This refusal is not
-  `remote_proxy_no_account`, so `llm-proxy.unserved-agents = "direct"` never
-  turns it into a direct launch.
+  (`403`) with `disjoint-repository-llm-policy`, the policy error a local
+  launch gives, and the launch fails before the agent starts. This refusal
+  is not `remote_proxy_no_account`, so `llm-proxy.unserved-agents = "direct"`
+  never turns it into a direct launch.
+- **Trust.** The policy only narrows: the device is authenticated by its
+  device token, which already lets it name any proxy-host account, so a
+  missing or altered policy cannot widen what the token permits.
 
 ### AH-Managed Agent Homes and Subscription Token Refresh
 
@@ -2159,6 +2173,12 @@ default-accounts = [
   { agent = "codex", account = "work" },
   { agent = "claude", account = "personal" },
 ]
+
+[credentials.selection]
+# Hard cap on the live sessions one account serves (SelectionStrategy::Auto).
+# Read by the remote LLM proxy host for every device's capture sessions
+# (Remote-LLM-Proxy-Account-Selection.md); default 2.
+max-concurrent-per-account = 2
 
 [credentials.switching]
 # Wait out a 5-hour rolling session limit if the reset is at most N minutes away.

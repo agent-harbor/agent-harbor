@@ -289,9 +289,18 @@ pub struct CaptureSessionParams {
     pub ah_session_id: String,
     /// The agent (`claude`, `codex`, …).
     pub agent: String,
-    /// The proxy-host account; `None` selects the host's default.
+    /// The proxy-host account (`--account`); `None` lets the proxy host
+    /// select one (`specs/Remote-LLM-Proxy-Account-Selection.md`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The session's persisted `associated_account` (a fork's inherited one,
+    /// a resumed or migrated session's): the affinity hint of decision Q34.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub associated_account: Option<String>,
+    /// The session's effective repository LLM policy in portable form
+    /// (RLP-AREQ6, decision Q35).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
 }
 
 /// Everything a remote-mode launch needs from the proxy and the server.

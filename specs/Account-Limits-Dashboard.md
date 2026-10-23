@@ -941,7 +941,11 @@ trait, with three implementations:
   retried, so it never holds back the session's later observations.
 - **(c) The server ingest endpoint (AL17).** Used by the remote proxy
   (`serve-remote`). It authenticates with its proxy service token, extended
-  with an `account-limits:write` scope.
+  with an `account-limits:write` scope. Until it lands, the remote proxy
+  keeps the windows it parses in an in-memory limit book that only its own
+  account selection and wait-out read
+  ([Remote-LLM-Proxy-Account-Selection.md § Telemetry and health](Remote-LLM-Proxy-Account-Selection.md#telemetry-and-health),
+  decision Q38).
 
 Every observation names the account the proxy actually injected for that
 response: `ProviderCredentialState.active_account_name` at the time the
