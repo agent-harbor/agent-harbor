@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-10-23
 ---
 
-<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact clearenv execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact clearenv execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox -->
 
 # Command Execution Tracing Design Rationale
 
@@ -313,21 +313,31 @@ business, not this library's.
 **Verification.** `crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs`
 starts a traced, veto-armed shell and, for every row of the matrix below, has it start a child that
 tries to remove a canary through a recording stub named by absolute path. A row passes only if the
-child's `CommandStart` reaches the recorder **and** the veto refuses the removal with the canary
-intact, so a library that loads but has lost its configuration fails the row. Each row is also run
-from a parent without the shim, where the stub must be reached: that proves the row really removes
+child's **own output** reaches the session's recorder as a `CommandChunk` — a parent's hooks
+report a child's start, so a `CommandStart` would not prove the child hooked, but only a hooked
+child streams what it writes — **and** the session policy refuses the removal, by its own reason,
+with the canary intact; so a library that loads but has lost its configuration fails the row, and
+so does a refusal that came from anywhere but the session's server. A child started with an empty
+or `NULL` `envp` must also not see a variable only its parent had: the rebuild restores the
+session's configuration, not the caller's environment (on Linux a `NULL` `envp` is an empty one,
+[execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html)). Each row is also run from a
+parent without the shim, where the stub must be reached: that proves the row really removes
 something.
 
 - `env -i`, `env -u LD_PRELOAD`, `LD_PRELOAD=` and `unset LD_PRELOAD` before the exec; each pinned
-  variable redirected or unset (the refusal must still come from the session's server); `LD_AUDIT`
-  set;
-- `execve` and `posix_spawn` with an empty `envp` and with a `NULL` `envp`;
+  variable redirected, unset or switched off by value (the refusal must still come from the
+  session's server); the trace endpoint emptied (restored); `LD_AUDIT` set;
+- `execve` and `posix_spawn` with an empty `envp` and with a `NULL` `envp`; `execvpe`, `execveat`
+  and `posix_spawnp` with an empty `envp`;
 - `execv` and `execvp` after `clearenv()`;
 - `execl`, `execle` (empty environment), `execlp`, `fexecve`, `system`, `popen`, `wordexp`,
   `pidfd_spawn`, `pidfd_spawnp`, `vfork` + `execve`;
-- an explicit dynamic-linker invocation (`ld-linux-*.so /path/to/stub-rm …`);
-- `sh -c`, `bash -c` and `env -i bash -c`, each started by any of the above, starting the removal in
-  turn;
+- an explicit dynamic-linker invocation (`ld-linux-*.so /path/to/stub-rm …`), and a removal applet
+  run through `busybox` or `toybox`;
+- `sh -c`, `bash -c` and `env -i bash -c` starting the removal in turn;
+- a destructive-class `posix_spawn` with an `addchdir_np` file action and a relative operand,
+  judged against the recorded directory;
+- a veto-armed exec of a shell image that cannot load the shim (a statically linked shell): refused;
 - the session's copy of the library removed between two execs: the second is refused;
 - a user preload entry listed before the exec, which must still be present in the child.
 
