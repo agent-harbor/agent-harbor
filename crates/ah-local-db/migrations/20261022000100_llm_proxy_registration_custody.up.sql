@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 
 -- Custody of rotating logins by the remote LLM proxy
--- (specs/Remote-LLM-Proxy.md § Sync of held logins; specs/REST-Service/API.md
+-- (specs/Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins; specs/REST-Service/API.md
 -- `PUT /api/v1/llm-proxy/registration`).
 --
 -- The proxy's registration gains the credential store it serves and the

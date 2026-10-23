@@ -25,6 +25,13 @@ the store as loot. A second threat is new here: **compelled access to a
 hosted store**, where the vendor is asked, legally or otherwise, to hand over
 a user's data.
 
+The private keys of the LLM proxy's CAs are held by the same local custody
+([RLP-AREQ3](Remote-LLM-Proxy.md#rlp-areq3-no-other-application-can-obtain-a-proxy-ca-private-key),
+[Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)):
+a signing key, not a store's read key, but its loss is as serious, because a
+trusted CA key lets its holder intercept the user's traffic. The per-OS
+limits below apply to it unchanged.
+
 ## Authoritative Requirements
 
 `[status:proposed]`.

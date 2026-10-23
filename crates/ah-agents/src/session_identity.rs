@@ -355,6 +355,65 @@ impl SourceIdentity {
         self
     }
 
+    /// Add the working directory AntiGravity's prompt history records for
+    /// the conversation (R4), when the conversation database records none.
+    ///
+    /// A conversation database can name no workspace at all (no
+    /// `CortexTrajectoryMetadata` field 1.1 or 7, and an empty project
+    /// registry; two `antigravity-cli` conversations on eli-pc, FSA2w) while
+    /// `agy`'s `history.jsonl` names one for every prompt of it
+    /// ([`crate::agy_session::history`]). The history's entries for this
+    /// conversation (by `conversationId`) are read from the data root of
+    /// `conversation_path` (a transcript or a trajectory store) and, for
+    /// another root, from the CLI's own; when they all name one directory,
+    /// that is the working directory, in the form it was written (a Windows
+    /// path stays one on every host, `ah_core::path_forms`). Entries that
+    /// disagree name none, and a warning says so; so does a history that
+    /// cannot be read.
+    ///
+    /// A database that recorded a workspace, usable or not, is not
+    /// second-guessed: the history is only a fallback.
+    pub fn with_agy_prompt_history(mut self, conversation_path: &Path) -> Self {
+        use crate::agy_session::history::{
+            HistoryWorkspace, conversation_workspace, history_files_for_data_root,
+        };
+        if !self.metadata_cwds.is_empty() || !self.unusable_workspaces.is_empty() {
+            return self;
+        }
+        let Some(conversation_id) =
+            self.metadata_session_id.clone().or_else(|| self.path_session_id.clone())
+        else {
+            return self;
+        };
+        let Some(data_root) = agy_source::data_root_of_conversation_path(conversation_path) else {
+            return self;
+        };
+        let histories = history_files_for_data_root(&data_root);
+        let described = || {
+            histories
+                .iter()
+                .map(|file| file.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match conversation_workspace(&histories, &conversation_id) {
+            Ok(HistoryWorkspace::Unrecorded) => {}
+            Ok(HistoryWorkspace::One(cwd)) => self.add_metadata_cwd(cwd),
+            Ok(HistoryWorkspace::Ambiguous(workspaces)) => self.warnings.push(format!(
+                "the conversation database records no workspace, and the prompt history ({}) \
+                 records {} workspaces for conversation {conversation_id} that are not one \
+                 absolute directory; no working directory is taken from it",
+                described(),
+                workspaces.len()
+            )),
+            Err(error) => self.warnings.push(format!(
+                "cannot read the AntiGravity prompt history ({}): {error}",
+                described()
+            )),
+        }
+        self
+    }
+
     /// Add what an OpenCode SQLite store's `session` row records for the
     /// session read from `store`: its `id` and `directory` (R3, R4). When the
     /// store holds several sessions, a warning says which one was taken.
@@ -1559,6 +1618,95 @@ mod tests {
             identity.metadata_cwds,
             vec![PathBuf::from(r"C:\w\p"), PathBuf::from("C:/w/q")]
         );
+    }
+
+    /// A synthetic `antigravity-cli` data root holding conversation `id`'s
+    /// database, whose `trajectory_metadata_blob` row names no workspace (as
+    /// eli-pc's two did), and a `history.jsonl` of `lines`.
+    fn agy_root_without_workspace(
+        id: &str,
+        lines: &[serde_json::Value],
+    ) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".gemini").join("antigravity-cli");
+        let database = root.join("conversations").join(format!("{id}.db"));
+        crate::agy_session::trajectory::fixture::write_database(&database, id, &[]);
+        // A `CortexTrajectoryMetadata` with neither field 1 (`workspaces`) nor
+        // field 7 (`workspace_uris`): only an invented varint field 2 = 1.
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                [vec![(2_u8 << 3), 1]],
+            )
+            .unwrap();
+        let history: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(root.join("history.jsonl"), history).unwrap();
+        (temp, database)
+    }
+
+    /// FSA2w G2: a conversation database that records no workspace leaves
+    /// the identity without a working directory, although `agy`'s prompt
+    /// history names one for the conversation. The history's agreeing
+    /// entries now give it, in the Windows form they were written in, on
+    /// every host; other conversations' entries do not count.
+    #[test]
+    fn agy_workspace_falls_back_to_the_prompt_history() {
+        let (_temp, database) = agy_root_without_workspace(
+            UUID_A,
+            &[
+                serde_json::json!({"conversationId": UUID_B, "display": "x", "timestamp": 1,
+                    "workspace": "D:\\other"}),
+                serde_json::json!({"conversationId": UUID_A, "display": "x", "timestamp": 2,
+                    "workspace": "C:\\w\\p"}),
+                serde_json::json!({"conversationId": UUID_A, "display": "y", "timestamp": 3,
+                    "workspace": "C:\\w\\p"}),
+            ],
+        );
+        let identity = SourceIdentity {
+            path_session_id: Some(UUID_A.to_string()),
+            ..SourceIdentity::default()
+        }
+        .with_agy_database(&database);
+        assert_eq!(identity.metadata_session_id.as_deref(), Some(UUID_A));
+        assert!(identity.metadata_cwds.is_empty(), "the database names none");
+
+        let identity = identity.with_agy_prompt_history(&database);
+        assert_eq!(identity.metadata_cwds, vec![PathBuf::from(r"C:\w\p")]);
+        assert!(identity.warnings.is_empty(), "{:?}", identity.warnings);
+    }
+
+    /// FSA2w G2: entries of the conversation that name different
+    /// directories give no working directory, with a warning; a workspace the
+    /// database recorded is never replaced by the history's.
+    #[test]
+    fn agy_prompt_history_that_disagrees_gives_no_workspace() {
+        let lines = [
+            serde_json::json!({"conversationId": UUID_A, "display": "x", "timestamp": 1,
+                "workspace": "C:\\w\\p"}),
+            serde_json::json!({"conversationId": UUID_A, "display": "y", "timestamp": 2,
+                "workspace": "C:\\w\\q"}),
+        ];
+        let (_temp, database) = agy_root_without_workspace(UUID_A, &lines);
+        let identity = SourceIdentity::default()
+            .with_agy_database(&database)
+            .with_agy_prompt_history(&database);
+        assert!(
+            identity.metadata_cwds.is_empty(),
+            "{:?}",
+            identity.metadata_cwds
+        );
+        assert_eq!(identity.warnings.len(), 1, "{:?}", identity.warnings);
+        assert!(
+            identity.warnings[0].contains("2 workspaces"),
+            "{:?}",
+            identity.warnings
+        );
+
+        let recorded = source(Some(UUID_A), None, &[Path::new("/work/proj")])
+            .with_agy_prompt_history(&database);
+        assert_eq!(recorded.metadata_cwds, vec![PathBuf::from("/work/proj")]);
+        assert!(recorded.warnings.is_empty(), "{:?}", recorded.warnings);
     }
 
     #[test]

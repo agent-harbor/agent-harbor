@@ -7040,7 +7040,11 @@ impl AgentStartArgs {
         // resolved there. The device's own registry is not consulted, and
         // nothing of it is projected into the session home (decision Q12).
         // Every remote-mode step lives in `super::remote_llm_proxy`.
-        self.remote_llm_proxy = super::remote_llm_proxy::resolve_for_launch(
+        //
+        // Decision Q31: an agent listed in `llm-proxy.direct-agents`, and with
+        // `llm-proxy.unserved-agents = "direct"` an agent the proxy serves no
+        // account of, launch directly instead; both print a line saying so.
+        self.remote_llm_proxy = match super::remote_llm_proxy::resolve_for_launch(
             self.cwd.as_deref(),
             self.llm_api_proxy_url.as_deref(),
             self.agent,
@@ -7048,7 +7052,20 @@ impl AgentStartArgs {
                 self.execution_target(),
                 ExecutionTarget::Devcontainer | ExecutionTarget::Vm
             ),
-        )?;
+            true,
+        )? {
+            Some(launch) => {
+                super::remote_llm_proxy::settle_unserved_agent(
+                    launch,
+                    self.agent,
+                    self.session_id.as_deref(),
+                    self.account.as_deref(),
+                    true,
+                )
+                .await?
+            }
+            None => None,
+        };
 
         // RAR4: durable session-to-account affinity. A continuation (a resume
         // after `Session::deliver` or a daemon/host crash, a `switch-os`
@@ -11779,7 +11796,7 @@ impl AgentStartArgs {
         credentials: &serde_json::Value,
     ) -> bool {
         // The placeholder login of a login the remote proxy holds is never
-        // re-imported (`specs/Remote-LLM-Proxy.md` § What the device's agent
+        // re-imported (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent
         // sees, "The placeholder is never imported").
         if ah_credentials::held_placeholder::is_placeholder_login(agent, credentials) {
             return false;

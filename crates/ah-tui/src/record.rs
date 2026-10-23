@@ -3595,7 +3595,7 @@ pub struct RecordArgs {
     /// The remote LLM proxy the recorded launch routes through, as the JSON
     /// object [`RecordedLlmProxy`] (`{"url", "capture_session_id"}`), recorded
     /// as `session_metadata.llm_proxy` so the remote proxy's capture log can
-    /// be correlated with this recording (`specs/Remote-LLM-Proxy.md` § Client
+    /// be correlated with this recording (`specs/Remote-LLM-Proxy-Launch.md` § Client
     /// side, step 4; decision Q15 of the Remote LLM Proxy milestones).
     ///
     /// Read from [`RECORD_LLM_PROXY_ENV`] only: it is deliberately not a
@@ -3620,7 +3620,7 @@ pub struct RecordedLlmProxy {
     /// The capture session id the proxy issued.
     pub capture_session_id: String,
     /// For an account whose login the proxy holds, the capture session's
-    /// non-secret `placeholder` descriptor (`specs/Remote-LLM-Proxy.md`
+    /// non-secret `placeholder` descriptor (`specs/Remote-LLM-Proxy-Placeholder-Logins.md`
     /// § What the device's agent sees), handed to the inner launch, which
     /// writes the agent's placeholder login from it. Not recorded in the
     /// session metadata.

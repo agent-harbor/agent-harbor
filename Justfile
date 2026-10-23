@@ -5571,6 +5571,10 @@ register-fskit-extension:
 download-mac-sandbox-docs:
     {{nix}} run .#sosumi-docs-downloader -- fskit endpointsecurity -o resources
 
+# Download a research note's cited papers into resources/papers/ (gitignored), verifying pinned hashes
+download-research-papers manifest="docs/research/Evals/LLM-As-A-Judge.papers.json":
+    bash scripts/download-research-papers.sh "{{manifest}}"
+
 # Run a program with MITM proxy capturing all HTTP(S) traffic
 # Usage: just mitm claude
 #        just mitm curl https://api.anthropic.com/v1/models

@@ -127,7 +127,7 @@ pub struct SchemaRoot {
     /// `[llm-proxy]`: the remote LLM API proxy agent launches route through
     /// (`url`), the Agent Harbor server that vouches for it (`server`) and an
     /// optional CA fingerprint pin (`ca-sha256`). See
-    /// `specs/Remote-LLM-Proxy.md` § "Client side" and `specs/Configuration.md`
+    /// `specs/Remote-LLM-Proxy-Launch.md` § "Client side" and `specs/Configuration.md`
     /// §"`[llm-proxy]` Section". The section's own schema (not `anyOf
     /// [section, null]`), so a misspelled key is reported by name.
     #[serde(default, rename = "llm-proxy")]

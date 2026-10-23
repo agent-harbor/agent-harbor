@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Wire contracts of the remote LLM proxy's server side
-//! (`specs/Remote-LLM-Proxy.md` § Device authentication and § Certificate
+//! (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication and § Certificate
 //! distribution; `specs/REST-Service/API.md` § "Remote LLM Proxy"; milestone
 //! M3 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
@@ -296,7 +296,7 @@ pub struct LlmProxyRegistrationRequest {
     /// The CA's name constraints.
     pub name_constraints: LlmProxyNameConstraints,
     /// The vault device id of the credential store the proxy serves
-    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);
+    /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host);
     /// devices of the same vault hand their rotating logins over to it.
     /// Absent when the store does not belong to an enrolled vault device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,7 +332,7 @@ pub struct LlmProxyHeldAccount {
 }
 
 /// The refresh state of a held login
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -379,7 +379,7 @@ pub struct LlmProxyRegistration {
     /// When the proxy pushed this report.
     pub updated_at: DateTime<Utc>,
     /// The vault device id of the credential store the proxy serves
-    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);
+    /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host);
     /// devices of the same vault hand their rotating logins over to it.
     /// Absent when the store does not belong to an enrolled vault device.
     #[serde(default, skip_serializing_if = "Option::is_none")]

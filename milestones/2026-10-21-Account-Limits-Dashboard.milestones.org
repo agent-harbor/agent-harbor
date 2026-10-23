@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: For every account in the credential registry (several per provider: Claude, ChatGPT/Codex, Gemini, Grok, Copilot, Cursor and the API-key providers), show each usage-limit window's state and reset time, and each credential's expiry, in one dashboard. Keep that data current through cheap passive recording first, and provider APIs and paced headless browser scraping as fallbacks, never logging in. Merge observations from the workstation, the fleet executors and the remote proxy on the self-hosted server. Serve the data through REST, the CLI, the WebUI and the Electron app, with no secret on any surface.
-  :related_specs: [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Credential-Automation.md][Credential-Automation.md]], [[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/CLI/credentials.md][CLI/credentials.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]]
+  :related_specs: [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Credential-Automation.md][Credential-Automation.md]], [[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/CLI/credentials.md][CLI/credentials.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]], [[file:../specs/Breakage-Ingestion-API.md][Breakage-Ingestion-API.md]]
   :END:
 
   This plan implements [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]
@@ -1154,7 +1154,7 @@
     3. =sqlite3 <daemon.sqlite> "SELECT account_id, window_kind, scope, round(used_percent, 1), source_detail FROM account_limit_windows WHERE source = 'proxy_body' ORDER BY 1, 2, 3"= lists rows whose =source_detail= is =/api/oauth/usage=, =/backend-api/wham/usage= and =/v1internal:retrieveUserQuota=. Success: the Claude =rolling_5h= and =weekly= values, rounded down, equal the percentages =/usage= printed (this confirms the percentage scale of the body).
     4. =ah credentials status --json | grep -ciE 'bearer|sk-|ya29|eyJ'= prints =0=, and =sqlite3 <daemon.sqlite> "SELECT * FROM account_limit_windows WHERE source = 'proxy_body'" | grep -ciE 'bearer|sk-|ya29|eyJ'= prints =0= (counts only, so a match never prints a secret).
     5. Gemini bucket period: =sqlite3 <daemon.sqlite> "SELECT scope, datetime(reset_at_ms / 1000, 'unixepoch') FROM account_limit_windows WHERE source_detail = '/v1internal:retrieveUserQuota'"=; report whether the resets fall on a daily boundary, so the period can be recorded in the spec's provider table.
-    Record any disagreement or missing row as an issue with the response shape (values replaced), never the response itself.
+    Record any disagreement or missing row as an issue with the response shape (values replaced), never the response itself. Once AL22 (opt-in breakage telemetry, [[file:../specs/Breakage-Ingestion-API.md][Breakage-Ingestion-API.md]]) lands, an opted-in installation reports parser drift automatically; this manual record is then needed only where reporting is off.
 
 *** Outstanding Tasks
     - [ ] Run =just test-rust-package llm-api-proxy account_limits= once this worktree's ah-fs-snapshots daemon runs.
@@ -1980,7 +1980,7 @@
        - every Gemini account shows its buckets, matching Gemini CLI =/stats= (or =/model=);
        - AGE reads "api".
     4. Run =ah credentials status --json | grep -ciE 'bearer|sk-|ya29|eyJ'=. It must print =0= (a count, so that a match never prints the secret itself).
-    5. Record any parser drift as an issue with the response shape (values replaced), never the response itself.
+    5. Record any parser drift as an issue with the response shape (values replaced), never the response itself. Once AL22 (opt-in breakage telemetry, [[file:../specs/Breakage-Ingestion-API.md][Breakage-Ingestion-API.md]]) lands, an opted-in installation reports parser drift automatically; this manual record is then needed only where reporting is off.
 
 *** Modules to Study & Entry Points
     - =third-party/codex/codex-rs/backend-client/src/client/rate_limit_resets.rs= (path styles), =codex-backend-openapi-models/src/models/rate_limit_status_payload.rs=.
@@ -2454,6 +2454,47 @@
 
 *** Modules to Study & Entry Points
     - =electron-app/src/main/index.ts= (window creation, =loadURL=), =electron-app/src/main/daemon-ui-token.ts=, =electron-app/src/main/ah-webui-subprocess.ts=, =electron-app/tests/webui-loading.spec.ts= (a test pattern).
+
+** AL22: Opt-in breakage telemetry (deferrable)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL10
+   :external_prereqs: Breakage-Ingestion-API.md
+   :complexity: medium
+   :END:
+
+*** Goal
+    Collector drift, and the persistent HTTP failures the contract lists,
+    reach the maintainers through the
+    [[file:../specs/Breakage-Ingestion-API.md][Breakage Ingestion API]] on
+    installations whose operator has opted in, with no payload, secret or
+    usage value. The contract, the validator and the daemon outbox are that
+    spec's (BI1, BI1b, BI5, BI5b); this milestone implements the account
+    limits side of its "Account limits handoff". Accepted when each
+    collection path submits a validated event for a drifted fixture and none
+    for the outcomes the handoff excludes, and no drift detail contains a
+    value from the body.
+
+*** Deliverables
+    - [ ] =ah-account-limits= depends on =ah-breakage-report= (default features); a typed =DriftDetail= (=error_class=, =variant=, =changed_fields= built through =FieldPath=, expected members only) on =UsageBodyError::Drift= and =CollectError::Drift=, filled by the three body parsers at the point of failure; the 3xx and oversized-body =Drift= of =api_collectors.rs= map to =unexpected_redirect= and =body_too_large=.
+    - [ ] A typed HTTP status class kept with =CollectError::Invalid= and with =Transport= for =status_5xx= and =status_other=, so the scheduler can apply the handoff's HTTP rules.
+    - [ ] The scheduler submits a =BreakageEvent= to the daemon outbox where it records =CollectorOutcome::Drift=, and for the persistent HTTP classes under the handoff's rules.
+    - [ ] The proxy recorder (=record_usage_body=) and the browser collector (AL13) submit over the daemon's local outbox route; the browser runtime's value-bearing =details= are never forwarded.
+
+*** Verification
+    - test_name: test_al22_body_parsers_report_drift_detail
+      file: crates/ah-account-limits/tests/drift_detail.rs
+      description: For each of the three endpoints, a fixture body with a member of the wrong type, a missing member and an out-of-range share yields Drift with the matching error_class and expected-member path; the detail validates as a BreakageEvent; no detail contains a value or an unexpected member name from the body.
+      status: pending
+      vacuity_guard: A well-formed fixture body of each endpoint parses without Drift.
+    - test_name: test_al22_drift_on_each_path_submits_one_validated_event
+      file: crates/ah-rest-server/tests/account_limits_breakage.rs
+      description: With reporting consented against the breakage fixture server, a drifted provider_api body and a drifted proxy_body yield one outbox event each that passes validate_report; SignedOut, Invalid, Unsupported, expired-credential and connect/timeout outcomes yield none; a 404 yields http_404; with reporting off, nothing is submitted.
+      status: pending
+      allowed_mocks: The breakage loopback fixture server of BI5 (agent-harbor may not depend on the platform service) and ah-cred-test-server for the provider responses.
+    - test_name: just test-rust-package ah-account-limits
+      description: The crate's tests, including dependency_closure with the new dependency.
+      status: pending
 
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.

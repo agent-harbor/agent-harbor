@@ -136,6 +136,41 @@ async fn class2_metadata_only_claude_transcript_is_recognized_as_claude_records(
     );
 }
 
+/// FSA2w: Claude Code 2.1.280 writes an `agent-setting` record (`agentSetting`,
+/// `sessionId`) beside the session state, and a session that never got a
+/// prompt holds exactly one each of `system/informational`, `agent-setting`,
+/// `cost-state`, `last-prompt`, `mode` and `permission-mode` (eli-pc's store,
+/// structure only). It is an empty session, as class 2's files are. Before
+/// `agent-setting` was in [`super::claude_code::CLAUDE_RECORD_TYPES`] the
+/// read refused it as `read:no-events`.
+#[tokio::test]
+async fn fsa2w_metadata_only_transcript_with_an_agent_setting_is_recognized() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("metadata-only-2.1.280.jsonl");
+    let session = "00000000-0000-4000-8000-000000000003";
+    let records = [
+        json!({"type": "system", "subtype": "informational", "content": "note",
+               "level": "info", "isMeta": false, "parentUuid": null,
+               "uuid": "10000000-0000-4000-8000-000000000003", "sessionId": session,
+               "version": "2.1.280", "timestamp": "2026-10-01T10:00:00.000Z"}),
+        json!({"type": "agent-setting", "agentSetting": "demo-agent", "sessionId": session}),
+        json!({"type": "cost-state", "sessionId": session, "costUSD": 0}),
+        json!({"type": "last-prompt", "lastPrompt": "prompt", "sessionId": session}),
+        json!({"type": "mode", "mode": "default", "sessionId": session}),
+        json!({"type": "permission-mode", "permissionMode": "default", "sessionId": session}),
+    ];
+    write_jsonl(&path, &records);
+
+    let events = read_all(ClaudeCodeSessionWatcher::new(path)).await;
+
+    assert_eq!(events.len(), records.len(), "every record is read");
+    assert!(conversation(&events).is_empty(), "nothing to convert");
+    assert!(
+        holds_recognized_records(&AgentType::ClaudeCode, &events),
+        "the records are Claude Code's own"
+    );
+}
+
 /// The negative controls: records Claude Code does not write (class 9's
 /// non-transcript JSONL, or another agent's rollout handed to the Claude
 /// parser) are not recognised, so such a file is still refused.

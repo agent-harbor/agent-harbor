@@ -1027,11 +1027,13 @@ const OPENAI_HOST: &str = "api.openai.com";
 const CLOUD_CODE_HOST: &str = "cloudcode-pa.googleapis.com";
 
 /// An intercepted host no stored credential belongs to — OpenCode's gateway
-/// (the registry holds no OpenCode accounts) and Gemini's Cloud Code host —
-/// is refused with `remote_proxy_no_injection_rule` before any upstream
-/// connection, whichever session asks, instead of forwarding the agent's own
-/// credential; and a credential is never presented to another provider's
-/// host (`remote_proxy_host_not_served_by_account`).
+/// (the registry holds no OpenCode accounts) — is refused with
+/// `remote_proxy_no_injection_rule` before any upstream connection,
+/// whichever session asks, instead of forwarding the agent's own credential;
+/// and a credential is never presented to another provider's host
+/// (`remote_proxy_host_not_served_by_account`). The Cloud Code host has a
+/// rule for agy's Google login only (decision Q32), so a Gemini API key is
+/// not presented there either.
 #[tokio::test]
 async fn remote_injection_refuses_hosts_without_injection_rule() {
     let mut log = TestLog::new("remote_injection_refuses_hosts_without_injection_rule");
@@ -1097,7 +1099,7 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
             &gemini,
             "gemini",
             CLOUD_CODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &claude,

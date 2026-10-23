@@ -96,6 +96,14 @@ pub enum CredentialCommands {
         #[command(flatten)]
         cdp: crate::credentials::cdp_consent::CdpMintSettings,
     },
+    /// Log in to a provider in a real browser and seal what the login yields
+    /// (Credential-Automation M2): `codex`, `grok`, `gemini`, `copilot` or
+    /// `cursor`. Runs the provider's login adapter in Chromium, typing the
+    /// account's password and, when a TOTP factor is enrolled in the vault, its
+    /// second factor. Google (`gemini`) is escalation-first: it types nothing and
+    /// asks you to sign in yourself in the window it opens. See
+    /// `specs/Credential-Automation.md` and `specs/CLI/credentials.md`.
+    Login(crate::credentials::login::LoginArgs),
     /// Survey this machine's personal browser profiles (read-only): per
     /// profile, its directory, display name, signed-in email, and the
     /// AI-provider and web-mail sessions it holds. Never reads cookie values,
@@ -932,6 +940,10 @@ impl CredentialsArgs {
                 )
                 .await?;
                 Ok(())
+            }
+            CredentialCommands::Login(login_args) => {
+                crate::credentials::login::run_login(&credentials_config, login_args, self.json)
+                    .await
             }
             CredentialCommands::Scan {
                 browsers,
@@ -2565,7 +2577,7 @@ async fn add_account(
     }
 
     // On the remote LLM proxy's credential store a Codex ChatGPT or Grok
-    // OIDC login is taken into custody (`specs/Remote-LLM-Proxy.md` § How a
+    // OIDC login is taken into custody (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a
     // login reaches the proxy host); the proxy cannot open an encrypted one.
     let proxy_device = proxy_store_device_for(config, agent_software);
     refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
@@ -2648,6 +2660,7 @@ async fn add_account(
             .await;
         }
     }
+    record_agy_google_oauth_client(config, &acquisition.account, passphrase).await;
 
     // `add` seals whatever the kind: running a fresh login for Agent Harbor
     // on a vault-enrolled device is the opt-in into sync, as it is for `mint`
@@ -2859,7 +2872,7 @@ async fn import_account(
     };
 
     // A remote-proxy placeholder login carries no credential: the proxy host
-    // holds the real one (`specs/Remote-LLM-Proxy.md` § What the device's
+    // holds the real one (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
     // agent sees, "The placeholder is never imported").
     if ah_credentials::held_placeholder::is_placeholder_login(agent_software, &credentials) {
         anyhow::bail!(
@@ -2914,6 +2927,7 @@ async fn import_account(
 
     let credential_file =
         write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
+    record_agy_google_oauth_client(config, &account, passphrase).await;
 
     // Seal the imported credential for sync when this device has a vault,
     // unless it is executor-scoped (a rotating OAuth login). Sealing it here
@@ -3223,7 +3237,7 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
-    // A retired copy (`specs/Remote-LLM-Proxy.md` § Retiring the other copies):
+    // A retired copy (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Retiring the other copies):
     // removing it is the operator's confirmation, so its renamed key file and
     // the AH-managed home copies carrying the handed-over token go too. A
     // held login's refresh journal goes with it; its vault tombstone stays.
@@ -3514,7 +3528,7 @@ async fn reauth_account(
     // A login the remote LLM proxy holds keeps its holder record; the new
     // login starts a new token family, so the recorded refresh failure is
     // cleared and a refresh journal of the replaced login is dropped under
-    // the credential-file lock (`specs/Remote-LLM-Proxy.md` § Refreshing a
+    // the credential-file lock (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a
     // held login: a stale `received` answer is never merged over it).
     if let Some(holder) = updated.holder.as_mut() {
         if updated.status != AccountStatus::Retired {
@@ -3771,7 +3785,7 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
 
 /// The status shown for `account` by `ah credentials list`: its status, and
 /// for a held or retired login its custody state
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins, "Where it
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, "Where it
 /// surfaces").
 fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String {
     let status = status_label(&account.status, compact);
@@ -3928,7 +3942,7 @@ mod tests {
     }
 
     /// `ah credentials list` shows a held login's custody state and a
-    /// retired copy's holder (`specs/Remote-LLM-Proxy.md` § Failure
+    /// retired copy's holder (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure
     /// behaviour of held logins).
     #[test]
     fn list_labels_show_held_and_retired_accounts() {
@@ -4206,12 +4220,74 @@ mod unlock_method_show_tests {
 
 /// This host's vault device when `config`'s store is the remote LLM proxy's
 /// credential store and `agent` has a login shape the proxy can hold
-/// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host).
 fn proxy_store_device_for(config: &CredentialsConfig, agent: AgentSoftware) -> Option<String> {
     if !crate::credentials::custody::holdable_agent(agent) {
         return None;
     }
     ah_credentials::proxy_store::proxy_store_device(config)
+}
+
+/// On the proxy's credential store, record the agy Google OAuth client
+/// (its secret candidates, scanned from the installed agy binary) alongside
+/// a stored agy `consumer` login, so the remote proxy can refresh the Google
+/// access token without a hard-coded secret (`specs/Remote-LLM-Proxy-Google-Logins.md`
+/// § Google OAuth logins (agy), decision Q32). A no-op unless this is a proxy
+/// store and the stored login is a servable agy Google login. Never fails the
+/// command: when no agy binary or secret is found it prints a diagnostic and
+/// leaves the login stored (the proxy then answers
+/// `remote_proxy_google_login_needs_login`, reason `oauth_client_unavailable`,
+/// until the client is recorded).
+async fn record_agy_google_oauth_client(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+    passphrase: Option<&str>,
+) {
+    if account.agent != AgentSoftware::AntiGravity
+        || ah_credentials::proxy_store::proxy_store_device(config).is_none()
+    {
+        return;
+    }
+    let Ok(mut payload) = read_account_credentials(config, account, passphrase).await else {
+        return;
+    };
+    // Only a servable (`consumer`) Google login needs the client; a `gcp`
+    // login is not served, and recording a secret on it would be misleading.
+    if !matches!(
+        ah_credentials::google_login::GoogleLogin::of(account.agent, &payload),
+        Some(Ok(_))
+    ) {
+        return;
+    }
+    if account.encrypted {
+        eprintln!(
+            "  Note: the remote LLM proxy cannot open an encrypted account, so this agy login \
+             cannot be served through it"
+        );
+        return;
+    }
+    match ah_agents::antigravity::agy_google_oauth_client() {
+        Some(client) => {
+            client.record_into(&mut payload);
+            let kdf = config.kdf_params().ok().filter(|_| account.encrypted);
+            if let Err(error) =
+                write_account_credentials(config, account, &payload, passphrase, kdf).await
+            {
+                eprintln!("  Note: could not record the agy OAuth client: {error}");
+            } else {
+                eprintln!(
+                    "  Recorded the agy Google OAuth client from the installed agy binary, so \
+                     the remote LLM proxy can refresh this login."
+                );
+            }
+        }
+        None => eprintln!(
+            "  Note: could not read the agy Google OAuth client secret from an installed agy \
+             binary (set AH_AGY_BINARY, or run `ah credentials import agy` where agy is \
+             installed). The remote LLM proxy will report it needs a login until the client is \
+             recorded."
+        ),
+    }
 }
 
 /// `add` / `import --encrypted` of a Codex or Grok login on the proxy's

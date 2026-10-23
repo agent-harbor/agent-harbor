@@ -807,7 +807,7 @@ DESCRIPTION
                   mode 0600), replacing the stored token, which is then
                   revoked; it is not printed. Launches use that one token
                   and issue none of their own while it is valid
-                  ([Remote-LLM-Proxy.md § Device authentication](../Remote-LLM-Proxy.md#device-authentication)).
+                  ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication)).
   status          The proxy's CA fingerprint report as the server vouches for
                   it: URL, CA SHA-256, not_after, rotated_at, permitted names.
                   Fails when no proxy has registered.
@@ -2000,7 +2000,7 @@ When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for req
 
 When the configuration sets `[llm-proxy] url`, or `--llm-api-proxy-url` is
 given while `[llm-proxy]` configures `url`, `server` or `ca-sha256`, the launch
-is in remote mode ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md) § Client
+is in remote mode ([Remote-LLM-Proxy-Launch.md](../Remote-LLM-Proxy-Launch.md) § Client
 side, decision Q5): the flag's URL, if given, names the remote proxy instead of
 a `/prepare-session` proxy. No flag is added for it. Before the agent starts,
 `ah` takes the device proxy token from the device token store (the one

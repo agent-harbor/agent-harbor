@@ -56,7 +56,7 @@
 //!
 //! A Codex ChatGPT or `grok login` OIDC login whose registry entry carries a
 //! holder record naming this host (`ah_credentials::held`) is the one
-//! rotating credential the proxy serves (`specs/Remote-LLM-Proxy.md`
+//! rotating credential the proxy serves (`specs/Remote-LLM-Proxy-Held-Logins.md`
 //! § Planned Changes, Q17-Q27). This host is its only holder: the proxy
 //! refreshes it itself, one refresh in flight per account, under the
 //! credential-file lock and through the write-ahead refresh journal
@@ -64,6 +64,16 @@
 //! request** from that cache, not once per connection, because a tunnel can
 //! outlive an access token; an upstream `401` answered to the current access
 //! token triggers a refresh before the `401` is passed on (Q21).
+//!
+//! # Google logins
+//!
+//! agy's Google-account login carries a refresh token, but Google's do not
+//! rotate, so it is served without custody (decision Q32,
+//! [`ah_credentials::google_login`]): the proxy refreshes its access token
+//! itself, keeps it in memory, and presents it on agy's Cloud Code hosts as
+//! `Authorization: Bearer`, looked up per request like a held login's, with
+//! the same `401` rule. An agy login of another `auth_method` is
+//! `remote_proxy_unsupported_credential`.
 //!
 //! Credential values are never logged or formatted: [`UpstreamCredential`]
 //! redacts them in `Debug`, and error messages carry account and agent names
@@ -73,6 +83,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ah_credentials::google_login::{GoogleFailure, GoogleLogin, GoogleLogins};
 use ah_credentials::held::{HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 use ah_credentials::provider_headers::{
@@ -222,18 +233,20 @@ impl CredentialAudience {
 /// has nothing to present there, and it never forwards the agent's own
 /// credential instead. Today these are OpenCode's gateway (`opencode.ai`:
 /// the registry stores no OpenCode accounts, so the proxy never holds
-/// OpenCode's own key) and Gemini's and agy's Cloud Code hosts (whose OAuth
-/// logins the mapping does not present). The rule set follows the registry:
+/// OpenCode's own key). agy's Cloud Code hosts have a rule for agy's Google
+/// login ([`agy_google_hosts`], decision Q32); Gemini CLI's OAuth login is
+/// not presented there. The rule set follows the registry:
 /// once OpenCode accounts become storable, `opencode.ai` gains a rule for
 /// OpenCode's own key ([`CredentialAudience::OpenCodeGateway`]) without a
 /// change here.
 pub fn has_injection_rule(host: &str) -> bool {
     let host = crate::mitm::normalize_host(host);
-    AgentSoftware::credential_capable_variants().iter().any(|agent| {
-        CredentialAudience::ALL
-            .iter()
-            .any(|audience| audience.hosts(*agent).contains(&host.as_str()))
-    })
+    agy_google_hosts().contains(&host.as_str())
+        || AgentSoftware::credential_capable_variants().iter().any(|agent| {
+            CredentialAudience::ALL
+                .iter()
+                .any(|audience| audience.hosts(*agent).contains(&host.as_str()))
+        })
 }
 
 /// Which account a device wants its requests presented as.
@@ -260,10 +273,21 @@ pub struct UpstreamCredential {
     auth_mode: AuthMode,
     headers: Vec<(String, String)>,
     hosts: Vec<&'static str>,
-    held: Option<Arc<HeldBinding>>,
-    /// For a held login, the non-secret shape the device's placeholder
-    /// login is written from.
+    /// For a login the proxy refreshes (held, or a Google login), how its
+    /// current token is looked up per request.
+    refreshed: Option<Refreshed>,
+    /// For a login the proxy refreshes, the non-secret shape the device's
+    /// placeholder login is written from.
     placeholder: Option<PlaceholderDescriptor>,
+}
+
+/// The cache a refreshed login's current token comes from.
+#[derive(Clone)]
+enum Refreshed {
+    /// A rotating login this host holds.
+    Held(Arc<HeldBinding>),
+    /// A Google login served without custody.
+    Google(Arc<GoogleBinding>),
 }
 
 impl std::fmt::Debug for UpstreamCredential {
@@ -275,7 +299,14 @@ impl std::fmt::Debug for UpstreamCredential {
             .field("auth_mode", &self.auth_mode)
             .field("header_names", &self.header_names())
             .field("hosts", &self.hosts)
-            .field("held", &self.held.is_some())
+            .field(
+                "refreshed",
+                &match &self.refreshed {
+                    None => "no",
+                    Some(Refreshed::Held(_)) => "held",
+                    Some(Refreshed::Google(_)) => "google",
+                },
+            )
             .finish()
     }
 }
@@ -297,11 +328,100 @@ impl HeldBinding {
             .await
             .map_err(|failure| InjectionError::held(&self.account, &failure))?;
         let mut credential = credential_from_payload(&self.account, &snapshot.payload)?;
-        credential.held = Some(self.clone());
+        credential.refreshed = Some(Refreshed::Held(self.clone()));
         credential.placeholder = HeldLoginShape::of(self.account.agent, &snapshot.payload)
             .map(|shape| PlaceholderDescriptor::of_held(&shape, &snapshot.payload));
         Ok((credential, snapshot.generation))
     }
+}
+
+/// A Google login's account and the cache its access token is refreshed
+/// through.
+struct GoogleBinding {
+    logins: Arc<GoogleLogins>,
+    account: String,
+    login: GoogleLogin,
+}
+
+impl GoogleBinding {
+    /// The login's current credential (refreshed first when due) and its
+    /// generation.
+    async fn current(self: &Arc<Self>) -> Result<(UpstreamCredential, u64), InjectionError> {
+        let access = self
+            .logins
+            .current(&self.account, &self.login)
+            .await
+            .map_err(|failure| InjectionError::google(&self.account, &failure))?;
+        let mut credential = google_credential(&self.account, &access.access_token)?;
+        credential.refreshed = Some(Refreshed::Google(self.clone()));
+        credential.placeholder = Some(PlaceholderDescriptor::agy_google());
+        Ok((credential, access.generation))
+    }
+}
+
+/// The hosts an agy Google access token is presented to: agy's own Cloud
+/// Code frontends (its backend-serviced production hosts), and agy's
+/// identity host ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) for the
+/// identity requests [`is_identity_request`] admits, never another Google
+/// API.
+pub fn agy_google_hosts() -> Vec<&'static str> {
+    AgentSoftware::AntiGravity
+        .provider_model()
+        .production_redirect_hosts()
+        .filter(|host| !host.forward_only)
+        .map(|host| host.host)
+        .chain(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS)
+        .collect()
+}
+
+/// Error code: a request to an identity host
+/// ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) that is not an identity
+/// lookup. Nothing is forwarded: the host serves every Google API, and the
+/// login's token is presented there for the user's identity only.
+pub const IDENTITY_PATH_REFUSED: &str = "remote_proxy_identity_path_refused";
+
+/// Whether a request to an identity host is the identity lookup the proxy
+/// forwards: `GET` of Google's OAuth 2.0 user info (`/oauth2/v2/userinfo`,
+/// which agy 1.4.5 calls before it starts, or `/oauth2/v3/userinfo`), with
+/// any query.
+pub fn is_identity_request(method: &str, target: &str) -> bool {
+    let path = target.split(['?', '#']).next().unwrap_or("");
+    method.eq_ignore_ascii_case("GET")
+        && matches!(path, "/oauth2/v2/userinfo" | "/oauth2/v3/userinfo")
+}
+
+/// Whether `host` is an identity host.
+fn is_identity_host(host: &str) -> bool {
+    let host = crate::mitm::normalize_host(host);
+    ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS.contains(&host.as_str())
+}
+
+/// The upstream credential of an agy Google access token: `Authorization:
+/// Bearer`, for [`agy_google_hosts`].
+fn google_credential(
+    account: &str,
+    access_token: &str,
+) -> Result<UpstreamCredential, InjectionError> {
+    let hosts = agy_google_hosts();
+    if hosts.is_empty() {
+        return Err(InjectionError::ProviderNotRouted {
+            account: account.to_string(),
+            provider: ProviderKind::Google.name(),
+        });
+    }
+    Ok(UpstreamCredential {
+        account_name: account.to_string(),
+        agent: AgentSoftware::AntiGravity,
+        provider: ProviderKind::Google,
+        auth_mode: AuthMode::OAuthSubscription,
+        headers: vec![(
+            "authorization".to_string(),
+            format!("Bearer {access_token}"),
+        )],
+        hosts,
+        refreshed: None,
+        placeholder: None,
+    })
 }
 
 impl UpstreamCredential {
@@ -351,19 +471,20 @@ impl UpstreamCredential {
             auth_mode: credential.auth_mode,
             headers,
             hosts,
-            held: None,
+            refreshed: None,
             placeholder: None,
         })
     }
 
     /// Whether this is the credential of a login this host holds.
     pub fn is_held(&self) -> bool {
-        self.held.is_some()
+        matches!(self.refreshed, Some(Refreshed::Held(_)))
     }
 
-    /// For a login this host holds, the non-secret shape of the placeholder
-    /// login a device's agent runs with (`specs/Remote-LLM-Proxy.md`
-    /// § What the device's agent sees).
+    /// For a login the proxy refreshes (one this host holds, or a Google
+    /// login), the non-secret shape of the placeholder login a device's
+    /// agent runs with (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
+    /// agent sees; § Google OAuth logins (agy)).
     pub fn placeholder(&self) -> Option<&PlaceholderDescriptor> {
         self.placeholder.as_ref()
     }
@@ -372,29 +493,46 @@ impl UpstreamCredential {
     /// generation of the token pair it carries: a held login's current
     /// access token (refreshed first when due), else this credential.
     pub async fn for_request(&self) -> Result<(UpstreamCredential, Option<u64>), InjectionError> {
-        match &self.held {
-            Some(binding) => {
-                let (credential, generation) = binding.current().await?;
-                Ok((credential, Some(generation)))
-            }
-            None => Ok((self.clone(), None)),
-        }
+        let (credential, generation) = match &self.refreshed {
+            Some(Refreshed::Held(binding)) => binding.current().await?,
+            Some(Refreshed::Google(binding)) => binding.current().await?,
+            None => return Ok((self.clone(), None)),
+        };
+        Ok((credential, Some(generation)))
     }
 
     /// An upstream answer with `status` was given to a request this
     /// credential presented at `generation`: a `401` to a held login's
     /// current access token refreshes the login (Q21) before returning.
     pub async fn observe_status(&self, status: u16, generation: Option<u64>) {
-        if let (401, Some(binding), Some(generation)) = (status, &self.held, generation) {
-            tracing::info!(
-                agent = binding.account.agent.cli_arg(),
-                account = %binding.account.name,
-                "upstream answered 401 to a held login; refreshing it before passing the 401 on"
-            );
-            binding
-                .logins
-                .upstream_rejected(&binding.config, &binding.account, generation)
-                .await;
+        let (401, Some(generation)) = (status, generation) else {
+            return;
+        };
+        match &self.refreshed {
+            Some(Refreshed::Held(binding)) => {
+                tracing::info!(
+                    agent = binding.account.agent.cli_arg(),
+                    account = %binding.account.name,
+                    "upstream answered 401 to a held login; refreshing it before passing the 401 on"
+                );
+                binding
+                    .logins
+                    .upstream_rejected(&binding.config, &binding.account, generation)
+                    .await;
+            }
+            Some(Refreshed::Google(binding)) => {
+                tracing::info!(
+                    agent = AgentSoftware::AntiGravity.cli_arg(),
+                    account = %binding.account,
+                    "upstream answered 401 to a Google login; refreshing it before passing the \
+                     401 on"
+                );
+                binding
+                    .logins
+                    .upstream_rejected(&binding.account, &binding.login, generation)
+                    .await;
+            }
+            None => {}
         }
     }
 
@@ -563,11 +701,29 @@ pub enum InjectionError {
         /// Names the agent, the account and the reason.
         message: String,
     },
+    /// Google rejected the refresh of a Google login (decision Q32).
+    #[error("{message}")]
+    GoogleNeedsLogin {
+        /// The account name.
+        account: String,
+        /// Names the account, the reason and the fix.
+        message: String,
+    },
+    /// A Google login cannot be refreshed now; retry later.
+    #[error("{message}")]
+    GoogleRefreshUnavailable {
+        /// The account name.
+        account: String,
+        /// Seconds until the next attempt.
+        retry_after_secs: u64,
+        /// Names the account and the reason.
+        message: String,
+    },
 }
 
 impl InjectionError {
     /// The refusal of a held login that cannot be served
-    /// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).
+    /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins).
     pub fn held(account: &Account, failure: &HeldFailure) -> Self {
         let message = failure.message(account.agent, &account.name);
         let account = account.name.clone();
@@ -583,12 +739,31 @@ impl InjectionError {
         }
     }
 
-    /// The HTTP status the refusal is answered with: `503` for a held login
-    /// that cannot be refreshed now (with [`InjectionError::retry_after_secs`]),
-    /// `502` for everything else.
+    /// The refusal of a Google login that cannot be served
+    /// (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy)).
+    pub fn google(account: &str, failure: &GoogleFailure) -> Self {
+        let message = failure.message(account);
+        let account = account.to_string();
+        match failure {
+            GoogleFailure::NeedsLogin { .. } => Self::GoogleNeedsLogin { account, message },
+            GoogleFailure::RefreshUnavailable { retry_after, .. } => {
+                Self::GoogleRefreshUnavailable {
+                    account,
+                    // Rounded up: an agent that retries at once is refused again.
+                    retry_after_secs: retry_after.as_secs()
+                        + u64::from(retry_after.subsec_nanos() > 0),
+                    message,
+                }
+            }
+        }
+    }
+
+    /// The HTTP status the refusal is answered with: `503` for a held or
+    /// Google login that cannot be refreshed now (with
+    /// [`InjectionError::retry_after_secs`]), `502` for everything else.
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::HeldRefreshUnavailable { .. } => 503,
+            Self::HeldRefreshUnavailable { .. } | Self::GoogleRefreshUnavailable { .. } => 503,
             _ => 502,
         }
     }
@@ -597,6 +772,9 @@ impl InjectionError {
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
             Self::HeldRefreshUnavailable {
+                retry_after_secs, ..
+            }
+            | Self::GoogleRefreshUnavailable {
                 retry_after_secs, ..
             } => Some((*retry_after_secs).max(1)),
             _ => None,
@@ -614,6 +792,10 @@ impl InjectionError {
             Self::HeldNeedsLogin { .. } => ah_credentials::held::NEEDS_LOGIN,
             Self::HeldReuseDetected { .. } => ah_credentials::held::REUSE_DETECTED,
             Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
+            Self::GoogleNeedsLogin { .. } => ah_credentials::google_login::NEEDS_LOGIN,
+            Self::GoogleRefreshUnavailable { .. } => {
+                ah_credentials::google_login::REFRESH_UNAVAILABLE
+            }
             Self::NoAccount { .. } => "remote_proxy_no_account",
             Self::AccountNotFound { .. } => "remote_proxy_account_not_found",
             Self::AccountInactive { .. } => "remote_proxy_account_inactive",
@@ -654,6 +836,7 @@ pub struct RegistryCredentialSource {
     config_file: Option<PathBuf>,
     storage_dir: Option<PathBuf>,
     held: Option<Arc<HeldLogins>>,
+    google: Option<Arc<GoogleLogins>>,
 }
 
 impl RegistryCredentialSource {
@@ -667,24 +850,31 @@ impl RegistryCredentialSource {
     /// Held logins are refreshed against the real token endpoints; see
     /// [`RegistryCredentialSource::with_refresh_endpoints`].
     pub fn new(config_file: Option<PathBuf>, storage_dir: Option<PathBuf>) -> Self {
-        let held = match RefreshEndpoints::new(None) {
-            Ok(endpoints) => Some(Arc::new(HeldLogins::new(endpoints))),
+        let (held, google) = match RefreshEndpoints::new(None) {
+            Ok(endpoints) => (
+                Some(Arc::new(HeldLogins::new(endpoints.clone()))),
+                Some(Arc::new(GoogleLogins::new(endpoints))),
+            ),
             Err(error) => {
                 tracing::warn!(%error, "cannot build the held-login refresh client");
-                None
+                (None, None)
             }
         };
         Self {
             config_file,
             storage_dir,
             held,
+            google,
         }
     }
 
     /// Refresh held logins through `endpoints` (for example with the token
     /// endpoint hosts redirected to simulated providers).
+    /// The same endpoints refresh agy's Google logins (an override of
+    /// `oauth2.googleapis.com` redirects those).
     pub fn with_refresh_endpoints(mut self, endpoints: RefreshEndpoints) -> Self {
-        self.held = Some(Arc::new(HeldLogins::new(endpoints)));
+        self.held = Some(Arc::new(HeldLogins::new(endpoints.clone())));
+        self.google = Some(Arc::new(GoogleLogins::new(endpoints)));
         self
     }
 
@@ -702,7 +892,7 @@ impl RegistryCredentialSource {
     }
 
     /// Recover the refresh journal of every login this host holds (at
-    /// `serve-remote` start; `specs/Remote-LLM-Proxy.md` § Refreshing a held
+    /// `serve-remote` start; `specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held
     /// login, "Recovery runs under the lock whenever a journal is found").
     /// Failures are logged; the next request for the account retries.
     pub async fn recover_held_logins(&self) {
@@ -775,6 +965,23 @@ impl RegistryCredentialSource {
         let payload = ah_credentials::storage::read_account_credentials(&config, &account, None)
             .await
             .map_err(|_| InjectionError::CredentialStoreUnavailable)?;
+        // Decision Q32: a Google login's refresh token does not rotate, so
+        // the rotation guard below does not apply to it, whatever kind an
+        // earlier release recorded for the account.
+        match GoogleLogin::of(account.agent, &payload) {
+            Some(Ok(login)) => return self.resolve_google(account.name, login).await,
+            Some(Err(unsupported)) => {
+                tracing::info!(
+                    account = %account.name,
+                    auth_method = %unsupported.auth_method,
+                    "an agy login of this auth_method is not served"
+                );
+                return Err(InjectionError::UnsupportedCredential {
+                    account: account.name,
+                });
+            }
+            None => {}
+        }
         if CredentialKind::rotates_on_use(account.credential_kind, &payload) {
             let holdable = HeldLoginShape::of(account.agent, &payload).is_some();
             return match (&self.held, held_here && holdable) {
@@ -792,6 +999,30 @@ impl RegistryCredentialSource {
             };
         }
         credential_from_payload(&account, &payload)
+    }
+
+    /// The credential of a Google login: its current access token, refreshed
+    /// first when due (so a dead login fails the capture session).
+    async fn resolve_google(
+        &self,
+        account: String,
+        login: GoogleLogin,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        let Some(logins) = &self.google else {
+            return Err(InjectionError::google(
+                &account,
+                &GoogleFailure::RefreshUnavailable {
+                    retry_after: ah_credentials::held::TRANSIENT_RETRY_INTERVAL,
+                    reason: "the refresh client is unavailable".into(),
+                },
+            ));
+        };
+        let binding = Arc::new(GoogleBinding {
+            logins: logins.clone(),
+            account,
+            login,
+        });
+        binding.current().await.map(|(credential, _)| credential)
     }
 
     /// The credential of a login this host holds: the cache is brought in
@@ -904,6 +1135,43 @@ impl ConnectionInjection {
 impl UpstreamRequestHooks for ConnectionInjection {
     fn rewrite_upstream_url(&self, url: &mut reqwest::Url) {
         strip_query_credentials(url);
+    }
+
+    /// On an identity host only the identity lookup is forwarded
+    /// ([`is_identity_request`]); everything else is refused here, before
+    /// any credential is looked up.
+    fn answer_locally<'a>(
+        &'a self,
+        origin_host: &'a str,
+        method: &'a str,
+        target: &'a str,
+        _headers: &'a [(String, String)],
+        _body: &'a [u8],
+    ) -> BoxFuture<'a, Option<UpstreamRefusal>> {
+        Box::pin(async move {
+            if !is_identity_host(origin_host) || is_identity_request(method, target) {
+                return None;
+            }
+            tracing::info!(
+                capture_session_id = %self.session.id(),
+                host = %origin_host,
+                method = %method,
+                path = %target.split(['?', '#']).next().unwrap_or(""),
+                code = IDENTITY_PATH_REFUSED,
+                "refused a request to an identity host that is not an identity lookup"
+            );
+            Some(UpstreamRefusal {
+                status: 403,
+                retry_after_secs: None,
+                content_type: "application/json",
+                body: serde_json::json!({
+                    "error": IDENTITY_PATH_REFUSED,
+                    "message": "the remote LLM proxy forwards only the user-info lookup to this \
+                                host",
+                })
+                .to_string(),
+            })
+        })
     }
 
     fn rewrite_upstream_headers<'a>(
@@ -1118,14 +1386,13 @@ mod tests {
         assert_eq!(
             uncovered,
             vec![
-                // The token endpoint hosts of held logins: the proxy answers
-                // them itself and presents no credential there
-                // (`super::super::auth_host`).
+                // The token endpoint hosts of the logins the proxy refreshes:
+                // it answers them itself and presents no credential there
+                // (`super::super::auth_host`). agy's Cloud Code hosts have
+                // the Google login's rule (decision Q32).
                 "auth.openai.com",
                 "auth.x.ai",
-                "businessaicode.googleapis.com",
-                "cloudcode-pa.googleapis.com",
-                "daily-cloudcode-pa.googleapis.com",
+                "oauth2.googleapis.com",
                 // The registry stores no OpenCode accounts, so the proxy never
                 // holds OpenCode's own key.
                 OPENCODE_GATEWAY_HOST,
@@ -1134,6 +1401,26 @@ mod tests {
         assert!(!AgentSoftware::Opencode.supports_credentials());
         assert!(has_injection_rule("API.Anthropic.com"));
         assert!(!has_injection_rule("example.com"));
+        assert_eq!(
+            agy_google_hosts(),
+            vec![
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
+                "businessaicode.googleapis.com",
+                "www.googleapis.com",
+            ],
+            "an agy Google access token goes to agy's Cloud Code hosts and its identity host"
+        );
+        assert!(is_identity_request("GET", "/oauth2/v2/userinfo?alt=json"));
+        assert!(is_identity_request("get", "/oauth2/v3/userinfo"));
+        for (method, target) in [
+            ("POST", "/oauth2/v2/userinfo"),
+            ("GET", "/drive/v3/files"),
+            ("GET", "/oauth2/v3/tokeninfo?access_token=x"),
+            ("GET", "/oauth2/v2/userinfo/../../drive/v3/files"),
+        ] {
+            assert!(!is_identity_request(method, target), "{method} {target}");
+        }
     }
 
     #[test]

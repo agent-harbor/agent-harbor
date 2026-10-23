@@ -89,6 +89,7 @@ The anchors below ensure existing cross-references from specs, contributor guide
 - <a id="ah-session-branches"></a>**ah session branches**: see [session.md](CLI/session.md#the-session-dag-and-the-branch-dag-are-two-different-graphs)
 - <a id="ah-branch"></a>**ah branch**: see [snapshot.md](CLI/snapshot.md#ah-branch)
 - <a id="ah-health"></a>**ah health**: see [repo.md](CLI/repo.md#ah-health)
+- <a id="ah-health-fix-proxy-trust"></a>**ah health fix-proxy-trust**: see [repo.md](CLI/repo.md#ah-health-fix-proxy-trust)
 - <a id="ah-browser-profiles"></a>**ah browser-profiles**: see [browser.md](CLI/browser.md#ah-browser-profiles)
 - <a id="ah-bundle"></a>**ah bundle**: see [ai-workflow.md](CLI/ai-workflow.md#ah-bundle)
 - <a id="ah-spec"></a>**ah spec**: see [ai-workflow.md](CLI/ai-workflow.md#ah-spec)

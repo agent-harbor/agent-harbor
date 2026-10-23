@@ -217,7 +217,7 @@ impl VaultSyncClient {
     /// Push only the local objects `ids` (as [`push`](Self::push) does for
     /// all of them). A `pull` that took custody of a handed-over login uses
     /// it to upload the tombstones it wrote at once, without uploading
-    /// anything else (`specs/Remote-LLM-Proxy.md` § How a login reaches the
+    /// anything else (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the
     /// proxy host).
     pub async fn push_objects(
         &self,

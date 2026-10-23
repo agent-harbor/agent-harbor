@@ -1752,6 +1752,9 @@ pub(crate) async fn read_native_session(
         if let Some(database) = &agy_database {
             identity = identity.with_agy_database(database);
         }
+        // A database that records no workspace: `agy`'s prompt history may
+        // (FSA2w; R4). The audit's provenance reads this same identity.
+        identity = identity.with_agy_prompt_history(agy_database.as_deref().unwrap_or(path));
     }
     // A Windsurf Cascade names its conversation and workspaces as an
     // AntiGravity `.pb` does.
@@ -5045,6 +5048,39 @@ mod tests {
                 log.hint()
             );
         }
+        Ok(())
+    }
+
+    /// FSA2w: a Claude Code 2.1.280 session that never got a prompt holds
+    /// one each of `system/informational`, `agent-setting`, `cost-state`,
+    /// `last-prompt`, `mode` and `permission-mode`. The read is an empty
+    /// session (R2, FSA1 class 2), not a refusal; before `agent-setting`
+    /// was a known Claude Code record type it was refused with "parsed no
+    /// events" (`read:no-events` in the audit).
+    #[tokio::test]
+    async fn fsa2w_a_metadata_only_transcript_with_an_agent_setting_is_an_empty_session()
+    -> Result<()> {
+        let log = SessionFileTestLog::new("fsa2w-metadata-only-agent-setting")?;
+        let session = read_claude_fixture("metadata-only-agent-setting.jsonl", &log).await?;
+
+        assert_eq!(
+            session.events.len(),
+            6,
+            "every record is read; {}",
+            log.hint()
+        );
+        assert_eq!(session.skipped_lines, 0, "{}", log.hint());
+        assert!(
+            timeline_conversation(&session.timeline).is_empty(),
+            "nothing to convert; {}",
+            log.hint()
+        );
+        assert_eq!(
+            session.identity.metadata_session_id.as_deref(),
+            Some("0b0e2f8e-9999-4999-8999-0000000000a1"),
+            "{}",
+            log.hint()
+        );
         Ok(())
     }
 

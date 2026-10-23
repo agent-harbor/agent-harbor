@@ -117,7 +117,7 @@ impl Candidate {
 /// stable choice, so re-running the resolver is idempotent and a no-op pull does
 /// not thrash the local copy).
 pub fn resolve(local: &Candidate, remote: &Candidate) -> Winner {
-    // 0. A holder tombstone (`specs/Remote-LLM-Proxy.md` § Sync of held
+    // 0. A holder tombstone (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
     //    logins) always beats a sealed copy: a single holder took custody,
     //    and reviving the copy it replaced would hand the rotating token to
     //    every device again. A deletion tombstone beats any copy of the account

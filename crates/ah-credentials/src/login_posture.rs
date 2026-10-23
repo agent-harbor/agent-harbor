@@ -13,8 +13,8 @@
 //!
 //! * the launch flags and the default flags to drop come from
 //!   `data/login-browser-posture.json`, which the Playwright cred-harness reads
-//!   too, so the hermetic browser test and a future Rust launcher cannot disagree (no Rust
-//!   launcher consumes this yet; see the issue on the missing Rust login transport);
+//!   too, and by [`crate::cdp_login::CdpLoginTransport`] (the browser `ah credentials login`
+//!   starts), so the three cannot disagree;
 //! * [`LoginBrowserPosture::user_agent_for`] turns a browser's reported user
 //!   agent into one with no forbidden token, and refuses to when nothing is left
 //!   to present;

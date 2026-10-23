@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Storage of the remote LLM proxy's authority on the Agent Harbor server
-//! (`specs/Remote-LLM-Proxy.md` § Device authentication and § Certificate
+//! (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication and § Certificate
 //! distribution; milestone M3 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
@@ -188,7 +188,7 @@ pub struct ProxyRegistrationRow {
     pub updated_at: i64,
     /// The custody fields (`vault_device`, `vault_fingerprint`,
     /// `held_accounts`), JSON as reported, or `None` when the proxy reported
-    /// none (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+    /// none (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
     pub custody: Option<String>,
 }
 
