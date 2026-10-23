@@ -63,15 +63,10 @@ use serde_json::{Map, Value, json};
 
 use super::paths::{CopilotChatSourceKind, WorkspaceFolder};
 
-/// One rendered record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CopilotChatRecord {
-    /// A key stable across re-reads of a growing session (the request id
-    /// and the part's position), so that a watcher emits each record once.
-    pub key: String,
-    /// The record as one line of JSON, without a newline.
-    pub json: String,
-}
+/// One rendered record: a key stable across re-reads of a growing session
+/// (the request id and the part's position), so that a watcher emits each
+/// record once, and the record as one line of JSON.
+pub type CopilotChatRecord = crate::session_watchers::rendered::RenderedRecord;
 
 /// What the session file says beyond the document.
 #[derive(Debug, Clone, Default)]

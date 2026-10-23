@@ -55,8 +55,8 @@ use ah_agents::cursor_session::{self, CursorSourceKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     CursorSessionWatcher, GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
-    grok_sessions_without_transcript, is_migrated_legacy_session_document, non_session_store_file,
-    recorded_time_span_ms,
+    ZedSessionWatcher, grok_sessions_without_transcript, is_migrated_legacy_session_document,
+    non_session_store_file, recorded_time_span_ms,
 };
 use ah_agents::windsurf_session;
 use ah_agents::zed_session::{self, ZedStoreFile};
@@ -542,6 +542,9 @@ fn copilot_chat_session_is_empty(path: &Path) -> bool {
 fn is_sqlite_store(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "db")
         || CursorSourceKind::of_path(path) == Some(CursorSourceKind::IdeStore)
+        // Zed's legacy LMDB store holds many threads too, read by id
+        // (`ah_agents::zed_session`).
+        || ZedStoreFile::of_path(path) == Some(ZedStoreFile::LegacyThreadsLmdb)
 }
 
 fn plan_file(
@@ -597,6 +600,26 @@ fn plan_file(
         });
         return;
     }
+    if agent == SessionFileAgent::Zed
+        && ZedStoreFile::of_path(&path) == Some(ZedStoreFile::TextThread)
+        && zed_session::read_session(&path, None).is_ok_and(|read| read.message_count == 0)
+    {
+        // A text thread with no message text has nothing to convert:
+        // empty, not failed (it records no working directory). One that
+        // cannot be read is left to its worker, which reports why.
+        plan.settled.push(AuditedSession {
+            agent,
+            path: path.clone(),
+            bytes: metadata.len(),
+            lossy: false,
+            audit: SessionAudit::ended(
+                UNRECORDED_VERSION.to_string(),
+                context.roots.classify(&PollutionFacts::default()),
+                SessionOutcome::Empty,
+            ),
+        });
+        return;
+    }
     if !is_store {
         plan.jobs.push(job(None, None, Vec::new()));
         return;
@@ -644,6 +667,13 @@ fn plan_file(
             CursorSessionWatcher::list_sqlite_sessions(&path)
                 .map_err(|error| error.class().to_string())
         }
+        // Zed's `threads.db` and legacy LMDB store: one session per thread.
+        // An LMDB thread that `threads.db` beside it also holds is the
+        // original of the copy Zed's migration made, which is the one read
+        // (`ah_agents::zed_session`).
+        SessionFileAgent::Zed => ZedSessionWatcher::list_sqlite_sessions(&path)
+            .map(|sessions| without_migrated_zed_threads(plan, &path, sessions))
+            .map_err(|error| error.class().to_string()),
         // No other agent keeps a multi-session SQLite store here (OpenCode's
         // are planned by `plan_opencode`); its converter decides what a
         // `.db` is.
@@ -717,22 +747,18 @@ fn census_store_files(plan: &mut Plan, agent: SessionFileAgent, dir: &Path) {
     }
 }
 
-/// Count what a Zed store file holds as skipped (`ah_agents::zed_session`:
-/// Zed threads are found, never converted): each row of `threads.db` as
-/// `unsupported-format:zed-agent-thread` (a store with none as
-/// `empty-store`, one that cannot be counted as
-/// `unsupported-format:zed-agent-thread-store`), and each LMDB environment
-/// and text thread as `unsupported-format:<its kind>`.
+/// Count the threads of Zed's abandoned bincode LMDB store
+/// (`threads-db.0.mdb`, `ah_agents::zed_session`: counted, never converted)
+/// as `unsupported-format:zed-bincode-thread` each (a store with none as
+/// `empty-store`, one that cannot be parsed as
+/// `unsupported-format:zed-bincode-thread-store`). Every other Zed store is
+/// read by the workers.
 fn census_zed_store_file(plan: &mut Plan, path: &Path, kind: ZedStoreFile) {
     let agent = SessionFileAgent::Zed;
     let Some(format) = kind.unsupported_format() else {
         return;
     };
-    if kind != ZedStoreFile::ThreadsDatabase {
-        plan.skip(agent, format!("unsupported-format:{format}"));
-        return;
-    }
-    match zed_session::count_threads(path) {
+    match zed_session::count_lmdb_threads(path) {
         Ok(0) => plan.skip(agent, "empty-store"),
         Ok(threads) => {
             for _ in 0..threads {
@@ -741,6 +767,39 @@ fn census_zed_store_file(plan: &mut Plan, path: &Path, kind: ZedStoreFile) {
         }
         Err(_) => plan.skip(agent, format!("unsupported-format:{format}-store")),
     }
+}
+
+/// `sessions` of the Zed store at `path` without the legacy LMDB threads
+/// that the `threads.db` beside it also holds: Zed's migration copied them
+/// there (`ah_agents::zed_session`), and that copy is the one audited. Each
+/// one left out is counted as `duplicate-copy`. A `threads.db` that cannot
+/// be read leaves every LMDB thread in, so that a damaged store never costs
+/// a thread.
+fn without_migrated_zed_threads(
+    plan: &mut Plan,
+    path: &Path,
+    sessions: Vec<ah_agents::session_watchers::SqliteStoreSession>,
+) -> Vec<ah_agents::session_watchers::SqliteStoreSession> {
+    if ZedStoreFile::of_path(path) != Some(ZedStoreFile::LegacyThreadsLmdb) {
+        return sessions;
+    }
+    let migrated = path
+        .parent()
+        .and_then(Path::parent)
+        .map(|threads| threads.join("threads.db"))
+        .filter(|db| db.is_file())
+        .and_then(|db| zed_session::thread_ids(&db).ok())
+        .unwrap_or_default();
+    sessions
+        .into_iter()
+        .filter(|session| {
+            let copied = migrated.contains(&session.id);
+            if copied {
+                plan.skip(SessionFileAgent::Zed, "duplicate-copy");
+            }
+            !copied
+        })
+        .collect()
 }
 
 /// Plan Grok's session directories that hold a `summary.json` and no

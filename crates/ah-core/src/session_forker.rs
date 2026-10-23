@@ -610,11 +610,11 @@ impl AgentLaunchConfig {
                         // Cursor sessions are read (`cursor_session`), but
                         // there is no Cursor session writer to resume from.
                     }
-                    AgentType::CopilotChat | AgentType::Windsurf => {
+                    AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
                         // IDE chat stores Agent Harbor reads
                         // (`copilot_chat_session`, the Windsurf Cascade
-                        // trajectories) but has no writer for: there is no
-                        // CLI to resume them with.
+                        // trajectories, `zed_session`) but has no writer
+                        // for: there is no CLI to resume them with.
                     }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
@@ -1057,6 +1057,11 @@ pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
         AgentType::Windsurf => AgentRestoreSupport::Stateless {
             reason: "Agent Harbor has no Windsurf Cascade writer; Cascade conversations are \
                      reopened in Windsurf",
+        },
+        // Zed reopens a thread from its own `threads.db`; Agent Harbor reads
+        // it and writes none.
+        AgentType::Zed => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Zed thread writer; agent threads are reopened in Zed",
         },
     }
 }
@@ -1852,7 +1857,7 @@ impl SessionForker {
             AgentType::Cursor => {
                 return Err(ForkError::UnsupportedAgent(AgentType::Cursor));
             }
-            AgentType::CopilotChat | AgentType::Windsurf => {
+            AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
                 return Err(ForkError::UnsupportedAgent(agent_type.clone()));
             }
             AgentType::AntiGravity => {

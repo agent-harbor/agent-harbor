@@ -8,9 +8,15 @@ use std::io::Write as _;
 
 use anyhow::Context as _;
 
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
 use super::*;
 use crate::copilot_chat_session::fixture::{self, SESSION_ID};
-use crate::session_watchers::{infer_agent_type_from_path, read_complete_session_file};
+use crate::session_watchers::{
+    DEFAULT_POLL_INTERVAL, SessionFileEvent, SessionFileWatcher, infer_agent_type_from_path,
+    read_complete_session_file,
+};
 
 /// A per-test log under `target/test-logs/copilot-chat-session-watcher`,
 /// quiet unless the test fails (`failure_hint` names it).

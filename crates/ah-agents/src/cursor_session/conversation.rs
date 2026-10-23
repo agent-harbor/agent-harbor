@@ -73,15 +73,11 @@ use super::wire;
 /// cycle in a corrupt store would otherwise recurse forever).
 const MAX_SUBAGENT_DEPTH: usize = 4;
 
-/// One rendered record: a JSON object, serialized as one line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CursorRecord {
-    /// A stable key for the record within its conversation (a live reader
-    /// emits each key once). Never part of the record.
-    pub key: String,
-    /// The record, as one line of JSON.
-    pub json: String,
-}
+/// One rendered record: a JSON object, serialized as one line, under a key
+/// stable within its conversation (the Cursor watcher emits each key once).
+/// The record type every read-whole source renders
+/// ([`crate::session_watchers::rendered`]).
+pub type CursorRecord = crate::session_watchers::rendered::RenderedRecord;
 
 /// Why a conversation could not be read.
 #[derive(Debug, thiserror::Error)]

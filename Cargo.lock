@@ -905,6 +905,7 @@ dependencies = [
  "vt100",
  "which 6.0.3",
  "windows 0.52.0",
+ "zstd",
 ]
 
 [[package]]

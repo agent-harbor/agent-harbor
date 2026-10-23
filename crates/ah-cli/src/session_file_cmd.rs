@@ -44,11 +44,12 @@ use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotChatSessionWatcher, CopilotSessionWatcher, CursorSessionWatcher, GeminiSessionWatcher,
     GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionIndex, OpenCodeSessionWatcher,
-    QwenSessionWatcher, SessionEntryType, SessionFileEvent, SessionFileWatcher,
+    QwenSessionWatcher, SessionEntryType, SessionFileEvent, SessionFileWatcher, ZedSessionWatcher,
     create_watcher_for_path, holds_recognized_records, infer_agent_type_from_path,
     jsonl_record_text, non_session_store_file, opencode_index::json_session_storage_dir,
     read_complete_session_file,
 };
+use ah_agents::zed_session::ZedStoreFile;
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
     GooseSessionWriter, GrokSessionWriter, OpenCodeSessionWriter, QwenSessionWriter,
@@ -273,8 +274,9 @@ pub enum SessionFileAgent {
     /// Windsurf's Cascade conversations, `~/.codeium/windsurf/cascade/<id>.pb`
     /// (read-only; `ah_agents::windsurf_session`).
     Windsurf,
-    /// Zed's agent threads (`threads/threads.db`): found and counted by
-    /// `ah session-file audit`, never converted (`ah_agents::zed_session`).
+    /// Zed's agent threads (`threads/threads.db`, many threads, and the
+    /// legacy LMDB `threads/threads-db.1.mdb/data.mdb`) and text threads
+    /// (`conversations/*.zed.json`) (read-only; `ah_agents::zed_session`).
     Zed,
 }
 
@@ -1626,6 +1628,35 @@ pub(crate) async fn read_native_session(
             }
         }
     }
+    // Zed's thread stores hold many threads, likewise: a requested thread
+    // pins the parser to it; otherwise it reads the most recently updated
+    // thread with messages, and a store with none is refused here.
+    if source_agent == SessionFileAgent::Zed
+        && ZedStoreFile::of_file(path).is_some_and(ZedStoreFile::holds_many_threads)
+    {
+        match options.sqlite_session_id {
+            Some(id) => {
+                watcher = Box::new(ZedSessionWatcher::new_pinned(
+                    path.to_path_buf(),
+                    id.to_string(),
+                ));
+            }
+            None => {
+                let threads = ZedSessionWatcher::list_sqlite_sessions(path)
+                    .with_context(|| format!("failed to list the threads of {}", path.display()))?;
+                if threads.iter().all(|thread| thread.message_count == 0) {
+                    return Err(read_failure(
+                        NativeReadFailure::SqliteSessionMissing,
+                        format!(
+                            "{} holds no Zed thread with messages ({} empty threads)",
+                            path.display(),
+                            threads.len()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     // R2: refuse input that is not what a JSONL parser expects before it runs.
     let scan = if reads_jsonl(source_agent, path) {
         Some(scan_jsonl_input(path, source_agent, options.agy_data_dirs)?)
@@ -1826,7 +1857,8 @@ pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
             CursorSourceKind::of_path(path).is_none_or(|kind| kind == CursorSourceKind::Transcript)
         }
         // A whole JSON document, or a log replayed whole
-        // (`ah_agents::copilot_chat_session`); a sealed protobuf; no reader.
+        // (`ah_agents::copilot_chat_session`); a sealed protobuf; a SQLite
+        // or LMDB store, or a whole JSON text thread (`ah_agents::zed_session`).
         SessionFileAgent::CopilotChat | SessionFileAgent::Windsurf | SessionFileAgent::Zed => false,
         _ => true,
     }
@@ -1980,10 +2012,7 @@ async fn create_watcher(
             SessionFileAgent::Windsurf => {
                 Box::new(AntiGravitySessionWatcher::for_windsurf(path.to_path_buf()))
             }
-            SessionFileAgent::Zed => bail!(
-                "Zed agent threads are not converted (see docs/research/Zed-Agent-Thread-Format.md); \
-                 `ah session-file audit --agents zed` counts them"
-            ),
+            SessionFileAgent::Zed => Box::new(ZedSessionWatcher::new(path.to_path_buf())),
         };
         return Ok((watcher, agent));
     }
@@ -2747,8 +2776,12 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         SessionFileAgent::Cursor => CursorSourceKind::of_path(path).is_some(),
         SessionFileAgent::CopilotChat => CopilotChatSourceKind::of_path(path).is_some(),
         SessionFileAgent::Windsurf => ah_agents::windsurf_session::is_cascade_path(path),
-        // Zed's stores are counted by the audit's census, never read.
-        SessionFileAgent::Zed => false,
+        // `threads.db`, the legacy LMDB `data.mdb` and text threads; not the
+        // abandoned bincode store (`threads-db.0.mdb`), which the audit's
+        // census counts.
+        SessionFileAgent::Zed => {
+            ZedStoreFile::of_path(path).is_some_and(ZedStoreFile::is_session_source)
+        }
     }
 }
 
@@ -2815,7 +2848,10 @@ fn writer_for_agent(
             )
         }
         SessionFileAgent::Zed => {
-            bail!("Zed agent threads are not read or written by Agent Harbor")
+            bail!(
+                "Zed agent threads are a read-only native format; converting or exporting to Zed \
+                 is not supported"
+            )
         }
     };
     Ok(writer)
@@ -3207,7 +3243,9 @@ impl SessionFileAgent {
                 "Windsurf Cascade conversations are a read-only native format; AHR export to \
                  Windsurf is not supported"
             ),
-            "zed" => bail!("Zed agent threads are not read or written by Agent Harbor"),
+            "zed" => bail!(
+                "Zed agent threads are a read-only native format; AHR export to Zed is not supported"
+            ),
             _ => bail!(
                 "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, gemini, qwen, or antigravity"
             ),
@@ -3265,8 +3303,9 @@ impl SessionFileAgent {
                 "expected cascade/<id>.pb files (as under ~/.codeium/windsurf/)"
             }
             SessionFileAgent::Zed => {
-                "Zed agent threads (threads/threads.db) are counted by `ah session-file audit` \
-                 and never read"
+                "expected threads/threads.db, threads/threads-db.1.mdb/data.mdb or \
+                 conversations/*.zed.json files (as under ~/Library/Application Support/Zed/ or \
+                 ~/.local/share/zed/)"
             }
         }
     }
@@ -3312,7 +3351,7 @@ impl SessionFileAgent {
             SessionFileAgent::Cursor => AgentType::Cursor,
             SessionFileAgent::CopilotChat => AgentType::CopilotChat,
             SessionFileAgent::Windsurf => AgentType::Windsurf,
-            SessionFileAgent::Zed => AgentType::Unknown(ah_agents::zed_session::AGENT_NAME.into()),
+            SessionFileAgent::Zed => AgentType::Zed,
         }
     }
 
@@ -3330,9 +3369,7 @@ impl SessionFileAgent {
             AgentType::Cursor => Some(SessionFileAgent::Cursor),
             AgentType::CopilotChat => Some(SessionFileAgent::CopilotChat),
             AgentType::Windsurf => Some(SessionFileAgent::Windsurf),
-            AgentType::Unknown(name) if name == ah_agents::zed_session::AGENT_NAME => {
-                Some(SessionFileAgent::Zed)
-            }
+            AgentType::Zed => Some(SessionFileAgent::Zed),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }

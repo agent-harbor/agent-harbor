@@ -34,7 +34,7 @@ use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
     CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher, CopilotSessionWatcher,
     CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher,
-    GrokSessionWatcher, IgnoredRecordReason, jsonl_record_text,
+    GrokSessionWatcher, IgnoredRecordReason, ZedSessionWatcher, jsonl_record_text,
 };
 use serde_json::Value;
 
@@ -251,7 +251,8 @@ fn version_pointers(agent: SessionFileAgent) -> &'static [&'static str] {
         // agent version.
         // Cursor's stores and transcripts record no agent version either,
         // nor do VS Code's chat sessions (only their format's, `version`
-        // 3) or Windsurf's trajectories; Zed's threads are never read.
+        // 3), Windsurf's trajectories or Zed's threads (only their
+        // format's, `version` 0.3.0).
         SessionFileAgent::Gemini
         | SessionFileAgent::Grok
         | SessionFileAgent::Goose
@@ -440,6 +441,9 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
         }
         SessionFileAgent::CopilotChat => {
             CopilotChatSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::Zed => {
+            ZedSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
         }
         _ => None,
     }

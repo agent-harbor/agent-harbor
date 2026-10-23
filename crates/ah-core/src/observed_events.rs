@@ -663,6 +663,10 @@ pub enum AgentType {
     /// Codeium's Windsurf IDE: its Cascade conversations,
     /// `~/.codeium/windsurf/cascade/<id>.pb` (read-only native session format)
     Windsurf,
+    /// Zed's agent panel: its threads in `threads/threads.db` (and the
+    /// legacy LMDB store before it) and its text threads (read-only native
+    /// session format)
+    Zed,
     /// Mock agent for testing purposes
     MockAgent,
     /// Unknown or custom agent type
@@ -685,6 +689,7 @@ impl AgentType {
             AgentType::Cursor => "Cursor",
             AgentType::CopilotChat => "GitHub Copilot Chat",
             AgentType::Windsurf => "Windsurf",
+            AgentType::Zed => "Zed",
             AgentType::MockAgent => "Mock Agent",
             AgentType::Unknown(name) => name,
         }

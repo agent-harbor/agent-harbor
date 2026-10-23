@@ -49,7 +49,7 @@ use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution
 use ah_agents::session_watchers::store_layout::GROK_SUMMARY_FILE;
 use ah_agents::session_watchers::{
     CodexNoEventReason, CopilotChatSessionWatcher, CursorSessionWatcher, SessionEntryType,
-    SessionFileEvent, SessionWatcherError, is_legacy_session_document,
+    SessionFileEvent, SessionWatcherError, ZedSessionWatcher, is_legacy_session_document,
     legacy_session_document_records,
 };
 use ah_recorder::AhrEvent;
@@ -292,6 +292,19 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         let records = CopilotChatSessionWatcher::read_records(&job.path)
             .map_err(|error| format!("read:{}", error.class()))?;
         return scan_rendered_records(job.agent, records.iter().map(|record| &record.json));
+    }
+    if job.agent == SessionFileAgent::Zed {
+        // A Zed thread (one of `threads.db` or of the legacy LMDB store, or
+        // a text thread): its records rendered as the converter reads them.
+        let records = ZedSessionWatcher::read_records(&job.path, job.sqlite_session_id.as_deref())
+            .map_err(|error| format!("store:{}", error.class()))?;
+        let mut scanned =
+            scan_rendered_records(job.agent, records.iter().map(|record| &record.json))?;
+        if let Some(cwd) = &job.store_cwd {
+            scanned.pollution.add_cwd(Path::new(cwd));
+        }
+        observe_store_times(&mut scanned, job);
+        return Ok(scanned);
     }
     if job.agent == SessionFileAgent::Gemini && is_legacy_session_document(&job.path) {
         // A pre-0.4x Gemini CLI session document: its records are rendered as

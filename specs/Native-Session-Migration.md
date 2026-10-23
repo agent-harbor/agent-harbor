@@ -172,7 +172,8 @@ for AntiGravity, names the transcript that R1 resolves it to. Formats whose
 native store really is SQLite (OpenCode, Goose's `sessions.db`, Cursor's
 `store.db` and the Cursor IDE's `state.vscdb`) are exempt, as are the
 formats read whole rather than line by line (a VS Code Copilot Chat session,
-flat or replayed from its log, and a Windsurf Cascade's sealed `.pb`).
+flat or replayed from its log, a Windsurf Cascade's sealed `.pb`, and Zed's
+`threads.db`, legacy LMDB `data.mdb` and `*.zed.json` text threads).
 
 A parse is a hard error when it yields zero events, or when more than half of
 the non-empty lines fail to parse. Per-line parse failures are counted and
@@ -241,6 +242,12 @@ kind shows up there until it is decided. The decisions, by format:
 | Copilot Chat | `warning` part, `result.errorDetails`                                                                                                                                                                                           | `error-notice`                                                                              | An error or warning the chat view showed                                                                                                                                                               |
 | Copilot Chat | `contentReferences`                                                                                                                                                                                                             | `injected-context`                                                                          | The files given to the model as context                                                                                                                                                                |
 | Copilot Chat | an empty `thinking` part (the end of a reasoning block)                                                                                                                                                                         | `empty-content`                                                                             | Nothing to convert                                                                                                                                                                                     |
+| Zed          | `RedactedThinking`, a `Thinking` part without text                                                                                                                                                                              | `unreadable-reasoning`                                                                      | Reasoning the provider returned encrypted                                                                                                                                                              |
+| Zed          | `Resume`                                                                                                                                                                                                                        | `turn-boundary`                                                                             | The "Continue where you left off" turn Zed sends when the user resumes a stopped turn                                                                                                                  |
+| Zed          | `Compaction`                                                                                                                                                                                                                    | `compaction-summary`                                                                        | A summary Zed inserts after the messages it summarizes, which the thread still holds and the reader converts                                                                                           |
+| Zed          | a legacy `system` message; a text thread's `system` message                                                                                                                                                                     | `instructions`                                                                              | The model's instructions                                                                                                                                                                               |
+| Zed          | a text thread's slash command output section                                                                                                                                                                                    | `injected-context`                                                                          | A file, page or other output a slash command inserted into the message                                                                                                                                 |
+| Zed          | an empty user or agent message (a manual compaction's marker)                                                                                                                                                                   | `empty-content`                                                                             | Nothing to convert                                                                                                                                                                                     |
 
 Claude Code's `queued_command` attachment (a prompt the user typed, or a
 background task's notification, that reached the model while a turn ran)
@@ -560,9 +567,15 @@ target's tools.
   refused): the editors reopen them from their own stores
   ([docs/research/VSCode-Copilot-Chat-Session-Format.md](../docs/research/VSCode-Copilot-Chat-Session-Format.md),
   [docs/research/Windsurf-Session-Format.md](../docs/research/Windsurf-Session-Format.md)).
-- Reading Zed's agent threads. Zed's stores are located and counted by the
-  audit, not converted
+- Writing Zed threads. Zed is a read-only source (`convert --to zed` is
+  refused): Zed reopens a thread from its own `threads.db`
   ([docs/research/Zed-Agent-Thread-Format.md](../docs/research/Zed-Agent-Thread-Format.md)).
+  The threads of Zed's abandoned bincode store (`threads-db.0.mdb`) are
+  counted by the audit, not read. This is a permanent non-goal, not pending
+  work: Zed gave the store up in commit `81ff6f7a3c6f`, and its bincode has
+  no field names to read it by
+  ([docs/research/Zed-Agent-Thread-Format.md](../docs/research/Zed-Agent-Thread-Format.md),
+  "Whether a reader is needed").
 - Migrating sub-agent conversations: AntiGravity `invoke_subagent` children
   remain separate conversations.
 - Live two-way sync between agents.
@@ -628,6 +641,12 @@ All in this repository:
   converted by [session_watchers/copilot_chat.rs](../crates/ah-agents/src/session_watchers/copilot_chat.rs).
 - Windsurf Cascades: [windsurf_session.rs](../crates/ah-agents/src/windsurf_session.rs),
   converted by the AntiGravity watcher (`AntiGravitySessionWatcher::for_windsurf`).
+- Zed threads (`threads.db`, the legacy LMDB store read by a pure-Rust parser,
+  text threads): [zed_session/](../crates/ah-agents/src/zed_session/), converted by
+  [session_watchers/zed.rs](../crates/ah-agents/src/session_watchers/zed.rs).
+  It and the Copilot Chat watcher share
+  [session_watchers/rendered.rs](../crates/ah-agents/src/session_watchers/rendered.rs),
+  the watcher of a session read whole and rendered as records.
 - CLI: [session_file_cmd.rs](../crates/ah-cli/src/session_file_cmd.rs)
   (`ah session-file`: resolution, sniffing, conversion) and
   [session_migrate_cmd.rs](../crates/ah-cli/src/session_migrate_cmd.rs)

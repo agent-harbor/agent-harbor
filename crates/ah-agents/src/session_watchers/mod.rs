@@ -44,6 +44,7 @@
 //! | Cursor | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI store), `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` (lossy transcript), or one conversation of `<Cursor user dir>/globalStorage/state.vscdb` (IDE); see `crate::cursor_session` |
 //! | VS Code Copilot Chat | `<VS Code user dir>/workspaceStorage/<window>/chatSessions/<id>.json` (flat, before 1.109) or `.jsonl` (mutation log), or `globalStorage/emptyWindowChatSessions/<id>.json[l]`; see `crate::copilot_chat_session` |
 //! | Windsurf | `~/.codeium/windsurf/cascade/<id>.pb` (a sealed Cascade trajectory, read as AntiGravity's IDE `.pb`; `crate::windsurf_session`) |
+//! | Zed | `<Zed data dir>/threads/threads.db` (many threads), the legacy `threads/threads-db.1.mdb/data.mdb` (LMDB), or a text thread `conversations/*.zed.json`; see `crate::zed_session` |
 //! | AntiGravity (`agy`) | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` (complete) or `transcript.jsonl` (lossy: long fields elided); `<root>` is `antigravity-cli` by default, else the `--app_data_dir` value (`antigravity-cli/brain/<id>` is then a symlink into it) |
 //!
 //! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
@@ -94,7 +95,9 @@ pub mod opencode;
 pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
+pub mod rendered;
 pub mod store_layout;
+pub mod zed;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -133,6 +136,7 @@ pub use store_layout::{
     GrokSessionSummary, GrokTranscriptlessSession, NonSessionStoreFile,
     grok_sessions_without_transcript, non_session_store_file, read_grok_session_summary,
 };
+pub use zed::ZedSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -1255,6 +1259,13 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     if crate::windsurf_session::is_cascade_path(path) {
         return AgentType::Windsurf;
     }
+
+    // Zed: `threads/threads.db`, the legacy `threads/threads-db.<n>.mdb/data.mdb`
+    // and `conversations/*.zed.json` (`crate::zed_session`).
+    if crate::zed_session::ZedStoreFile::of_path(path).is_some_and(|kind| kind.is_session_source())
+    {
+        return AgentType::Zed;
+    }
     if crate::agy_session::source::is_agy_transcript_path(path)
         || (path_str.contains("antigravity-cli/brain/")
             && path
@@ -1301,6 +1312,7 @@ pub async fn create_watcher_for_path(
         AgentType::Windsurf => {
             Box::new(AntiGravitySessionWatcher::for_windsurf(path.to_path_buf()))
         }
+        AgentType::Zed => Box::new(ZedSessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }

@@ -117,6 +117,9 @@ url = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
 which = "6.0"
+# Zed stores its agent threads zstd-compressed (`zed_session`,
+# `threads/threads.db` rows with `data_type = 'zstd'`).
+zstd = { workspace = true }
 
 # Additional dependencies for agent management
 [dependencies.agent-client-protocol]

@@ -68,6 +68,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
+use super::rendered::Conversion;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
@@ -77,51 +78,9 @@ use crate::cursor_session::{
     self, CliReadMode, CursorRecord, CursorSourceKind, CursorStoreError, message,
 };
 
-/// What one record converts to.
-#[derive(Debug, Clone, PartialEq)]
-struct Conversion {
-    entries: Vec<SessionEntryType>,
-    /// Why the record converts to no event, when that is by design.
-    reason: Option<IgnoredRecordReason>,
-}
-
-impl Conversion {
-    fn events(entries: Vec<SessionEntryType>) -> Self {
-        Self {
-            entries,
-            reason: None,
-        }
-    }
-
-    /// A record not converted by design: one `Unknown` event keeps it.
-    fn ignored(reason: IgnoredRecordReason) -> Self {
-        Self {
-            entries: vec![SessionEntryType::Unknown {
-                description: format!("cursor record not converted: {}", reason.as_str()),
-            }],
-            reason: Some(reason),
-        }
-    }
-
-    /// A record the reader does not convert, without a reason.
-    fn unknown(description: impl Into<String>) -> Self {
-        Self {
-            entries: vec![SessionEntryType::Unknown {
-                description: description.into(),
-            }],
-            reason: None,
-        }
-    }
-
-    /// `entries`, or `reason` when there are none.
-    fn or_ignored(entries: Vec<SessionEntryType>, reason: IgnoredRecordReason) -> Self {
-        if entries.is_empty() {
-            Self::ignored(reason)
-        } else {
-            Self::events(entries)
-        }
-    }
-}
+/// The format name the shared [`Conversion`] helpers put in the
+/// description of a record not converted by design.
+const FORMAT: &str = "cursor";
 
 fn text_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str).filter(|text| !text.trim().is_empty())
@@ -152,19 +111,19 @@ fn value_text(value: &Value) -> String {
 fn convert_message(message: &Value) -> Conversion {
     let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
     if role == "system" {
-        return Conversion::ignored(IgnoredRecordReason::Instructions);
+        return Conversion::ignored(FORMAT, IgnoredRecordReason::Instructions);
     }
     if message::is_summary(message) {
-        return Conversion::ignored(IgnoredRecordReason::CompactionSummary);
+        return Conversion::ignored(FORMAT, IgnoredRecordReason::CompactionSummary);
     }
     match role {
         "user" => {
             let text = message::user_text(message);
             if text.only_injected_context {
-                return Conversion::ignored(IgnoredRecordReason::InjectedContext);
+                return Conversion::ignored(FORMAT, IgnoredRecordReason::InjectedContext);
             }
             if text.text.trim().is_empty() {
-                return Conversion::ignored(IgnoredRecordReason::EmptyContent);
+                return Conversion::ignored(FORMAT, IgnoredRecordReason::EmptyContent);
             }
             Conversion::events(vec![SessionEntryType::UserMessage { content: text.text }])
         }
@@ -188,7 +147,7 @@ fn convert_message(message: &Value) -> Conversion {
                     is_error: message::tool_result_is_error(message, part),
                 });
             }
-            Conversion::or_ignored(entries, IgnoredRecordReason::EmptyContent)
+            Conversion::or_ignored(FORMAT, entries, IgnoredRecordReason::EmptyContent)
         }
         _ => Conversion::unknown(format!("cursor message with role {role:?}")),
     }
@@ -236,9 +195,9 @@ fn convert_assistant_content(content: Option<&Value>) -> Conversion {
         }
     }
     if entries.is_empty() && redacted {
-        return Conversion::ignored(IgnoredRecordReason::UnreadableReasoning);
+        return Conversion::ignored(FORMAT, IgnoredRecordReason::UnreadableReasoning);
     }
-    Conversion::or_ignored(entries, IgnoredRecordReason::EmptyContent)
+    Conversion::or_ignored(FORMAT, entries, IgnoredRecordReason::EmptyContent)
 }
 
 /// Convert an IDE bubble (see the module docs).
@@ -251,7 +210,7 @@ fn convert_bubble(bubble: &Value) -> Conversion {
                 })
                 .into_iter()
                 .collect();
-            Conversion::or_ignored(entries, IgnoredRecordReason::EmptyContent)
+            Conversion::or_ignored(FORMAT, entries, IgnoredRecordReason::EmptyContent)
         }
         Some(2) => {
             let mut entries = Vec::new();
@@ -288,7 +247,7 @@ fn convert_bubble(bubble: &Value) -> Conversion {
                     });
                 }
             }
-            Conversion::or_ignored(entries, IgnoredRecordReason::EmptyContent)
+            Conversion::or_ignored(FORMAT, entries, IgnoredRecordReason::EmptyContent)
         }
         other => Conversion::unknown(format!("cursor bubble of type {other:?}")),
     }
@@ -303,13 +262,13 @@ fn convert_transcript_line(record: &Value) -> Conversion {
             let text =
                 message::user_text(&json!({"content": content.cloned().unwrap_or(Value::Null)}));
             if text.only_injected_context {
-                return Conversion::ignored(IgnoredRecordReason::InjectedContext);
+                return Conversion::ignored(FORMAT, IgnoredRecordReason::InjectedContext);
             }
             let entries = (!text.text.trim().is_empty())
                 .then(|| SessionEntryType::UserMessage { content: text.text })
                 .into_iter()
                 .collect();
-            Conversion::or_ignored(entries, IgnoredRecordReason::EmptyContent)
+            Conversion::or_ignored(FORMAT, entries, IgnoredRecordReason::EmptyContent)
         }
         "assistant" => {
             let mut entries = Vec::new();
@@ -331,7 +290,7 @@ fn convert_transcript_line(record: &Value) -> Conversion {
                     _ => {}
                 }
             }
-            Conversion::or_ignored(entries, IgnoredRecordReason::EmptyContent)
+            Conversion::or_ignored(FORMAT, entries, IgnoredRecordReason::EmptyContent)
         }
         _ => Conversion::unknown(format!("cursor transcript line with role {role:?}")),
     }
@@ -366,7 +325,7 @@ fn convert_record(record: &Value) -> Conversion {
         }
         Some("message") => {
             if record.get("origin").and_then(Value::as_str) == Some("unreferenced") {
-                return Conversion::ignored(IgnoredRecordReason::Superseded);
+                return Conversion::ignored(FORMAT, IgnoredRecordReason::Superseded);
             }
             match record.get("message") {
                 Some(message) => convert_message(message),
@@ -377,8 +336,8 @@ fn convert_record(record: &Value) -> Conversion {
             Some(bubble) => convert_bubble(bubble),
             None => Conversion::unknown("cursor bubble record without a bubble"),
         },
-        Some("subagent") => Conversion::ignored(IgnoredRecordReason::SessionMetadata),
-        Some("turn_ended") => Conversion::ignored(IgnoredRecordReason::TurnBoundary),
+        Some("subagent") => Conversion::ignored(FORMAT, IgnoredRecordReason::SessionMetadata),
+        Some("turn_ended") => Conversion::ignored(FORMAT, IgnoredRecordReason::TurnBoundary),
         Some(kind @ ("missing_blob" | "undecodable_blob" | "missing_bubble")) => {
             Conversion::unknown(format!(
                 "cursor store lost part of the conversation: {kind}"

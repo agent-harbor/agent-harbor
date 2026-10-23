@@ -251,7 +251,8 @@ pub mod vscode_user_dirs;
 /// read as AntiGravity trajectories.
 pub mod windsurf_session;
 
-/// Zed's agent thread stores: located and counted, not converted.
+/// Zed's agent threads (`threads/threads.db`, the legacy LMDB store) and
+/// text threads, read as session records.
 pub mod zed_session;
 
 #[cfg(feature = "copilot-cli")]

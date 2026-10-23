@@ -191,6 +191,9 @@ impl TargetIdentityRules {
     /// - VS Code Copilot Chat and Windsurf: read-only sources too; the session
     ///   id is the file stem (`chatSessions/<id>.json[l]`, `cascade/<id>.pb`),
     ///   and the workspace folder is recorded.
+    /// - Zed: a read-only source; the thread id is the store's (a UUID), and
+    ///   the first folder of the thread is recorded (a text thread records
+    ///   none).
     /// - AntiGravity: conversation IDs are UUIDs; the transcript writer
     ///   records no working directory.
     pub fn for_agent(agent: &AgentType) -> Self {
@@ -213,6 +216,7 @@ impl TargetIdentityRules {
             | AgentType::Cursor
             | AgentType::CopilotChat
             | AgentType::Windsurf
+            | AgentType::Zed
             | AgentType::MockAgent
             | AgentType::Unknown(_) => rules(SessionIdFormat::Any, false, CwdUse::Recorded),
         }

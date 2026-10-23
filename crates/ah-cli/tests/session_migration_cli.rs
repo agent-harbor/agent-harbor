@@ -4681,6 +4681,7 @@ fn test_cursor_sources_inspect_list_and_convert() {
 fn test_ide_chat_sources_inspect_list_and_convert() {
     use ah_agents::agy_session::trajectory::fixture::{FixtureStep, step_type, write_protobuf};
     use ah_agents::copilot_chat_session::fixture as copilot_chat;
+    use ah_agents::zed_session::fixture as zed;
 
     let env = MigrationEnv::new();
     let mut log = FailureLog::new(SUITE, "ide-chat-sources");
@@ -4858,20 +4859,143 @@ fn test_ide_chat_sources_inspect_list_and_convert() {
         assert!(!refused.status.success(), "{label} is refused");
         assert!(combined(&refused).contains("read-only"), "{label} says why");
     }
-    let refused = env.ah(
+    // Zed: `threads.db` (many threads; unpinned, the newest with messages),
+    // the legacy LMDB store and a text thread, each inspected by its path.
+    let zed_threads = home.join("Library/Application Support/Zed/threads");
+    let zed_db = zed::write_threads_db(&zed_threads);
+    let zed_lmdb = zed::write_lmdb_store(&zed_threads);
+    let zed_text = zed::write_text_thread(
+        &home.join(".config/zed/conversations"),
+        "Synthetic - 1",
+        &zed::text_thread(),
+    );
+    for (label, path, session_id, users, tools, results) in [
+        ("inspect-zed-db", &zed_db, zed::THREAD_ID, 1, 2, 3),
+        (
+            "inspect-zed-lmdb",
+            &zed_lmdb,
+            zed::LMDB_THREAD_IDS[0],
+            1,
+            1,
+            1,
+        ),
+        ("inspect-zed-text", &zed_text, zed::TEXT_THREAD_ID, 1, 0, 0),
+    ] {
+        let inspect = env.ah(
+            &mut log,
+            label,
+            &["--json", "session-file", "inspect", path_str(path)],
+        );
+        assert!(inspect.status.success(), "{label} succeeds");
+        let summary = stdout_json(&inspect);
+        assert_eq!(summary["agent"], "zed", "{label}");
+        assert_eq!(summary["session_id"], session_id, "{label}");
+        let count = |kind: &str| summary["entry_type_counts"][kind].as_u64().unwrap_or(0);
+        assert_eq!(count("user_message"), users, "{label}");
+        assert_eq!(count("tool_use"), tools, "{label}");
+        assert_eq!(count("tool_result"), results, "{label}");
+        if label != "inspect-zed-text" {
+            #[cfg(unix)]
+            assert_eq!(summary["cwd"], zed::WORKSPACE, "{label}");
+        }
+    }
+    let list = env.ah(
         &mut log,
-        "inspect-as-zed",
+        "list-zed",
         &[
+            "--json",
             "session-file",
-            "inspect",
+            "list",
+            path_str(&home),
             "--agent",
             "zed",
-            path_str(&logged),
         ],
     );
-    assert!(!refused.status.success(), "Zed threads are not read");
-    assert!(
-        combined(&refused).contains("Zed agent threads are not converted"),
-        "and says so"
+    assert!(list.status.success(), "list --agent zed succeeds");
+    let mut listed: Vec<String> = stdout_json(&list)
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|file| file["path"].as_str().unwrap_or_default().to_string())
+        .collect();
+    listed.sort();
+    let mut expected: Vec<String> = [&zed_db, &zed_lmdb, &zed_text]
+        .iter()
+        .map(|path| path_str(path).to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(
+        listed, expected,
+        "the stores and the text thread, not lock.mdb"
     );
+
+    let out = env.out_dir("zed-to-claude");
+    let convert = env.ah(
+        &mut log,
+        "convert-zed-lmdb",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "zed",
+            path_str(&zed_lmdb),
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+            "--target-version",
+            "2.1.300",
+            "--cwd",
+            path_str(&env.root),
+        ],
+    );
+    assert!(
+        convert.status.success(),
+        "a Zed LMDB thread converts to claude-code"
+    );
+    let (_, records) = single_converted(&out);
+    let text = serde_json::to_string(&records).expect("records serialize");
+    assert!(
+        text.contains("Synthetic legacy question"),
+        "the prompt is converted"
+    );
+    assert!(
+        text.contains("synthetic listing"),
+        "the tool result is converted"
+    );
+    let ids = |kind: &str, key: &str| -> Vec<String> {
+        records
+            .iter()
+            .flat_map(|record| record["message"]["content"].as_array().into_iter().flatten())
+            .filter(|block| block["type"] == kind)
+            .filter_map(|block| block[key].as_str().map(str::to_string))
+            .collect()
+    };
+    let tool_use_ids = ids("tool_use", "id");
+    assert_eq!(tool_use_ids.len(), 1, "one tool call: {text}");
+    assert_eq!(
+        tool_use_ids,
+        ids("tool_result", "tool_use_id"),
+        "the call stays paired with its result"
+    );
+
+    let refused = env.ah(
+        &mut log,
+        "convert-to-zed",
+        &[
+            "session-file",
+            "convert",
+            "--from",
+            "zed",
+            path_str(&zed_db),
+            "--to",
+            "zed",
+            "--output",
+            path_str(&env.out_dir("convert-to-zed")),
+            "--allow-missing-cwd",
+        ],
+    );
+    assert!(!refused.status.success(), "converting to Zed is refused");
+    assert!(combined(&refused).contains("read-only"), "and says why");
 }

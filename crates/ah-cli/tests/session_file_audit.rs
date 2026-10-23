@@ -2779,6 +2779,7 @@ fn cursor_stores_are_discovered_once_and_every_record_is_accounted() {
 fn ide_chat_stores_are_discovered_and_every_record_is_accounted() {
     use ah_agents::agy_session::trajectory::fixture::{FixtureStep, step_type, write_protobuf};
     use ah_agents::copilot_chat_session::fixture as copilot_chat;
+    use ah_agents::zed_session::fixture as zed;
 
     let mut log = FailureLog::new("session_file_audit", "ide_chat_stores");
     let fixture = Fixture::new();
@@ -2847,24 +2848,40 @@ fn ide_chat_stores_are_discovered_and_every_record_is_accounted() {
         &steps,
     );
 
-    let zed = fixture.root.join("Library/Application Support/Zed/threads");
-    std::fs::create_dir_all(zed.join("threads-db.1.mdb")).expect("create the Zed stores");
+    // Zed: `threads.db` (a current thread, a plain-JSON legacy one and an
+    // empty one), the legacy LMDB store (a thread no Zed migrated, and the
+    // original of the legacy one, which `threads.db` holds), the abandoned
+    // bincode store, a text thread and an empty one.
+    let zed_threads = fixture.root.join("Library/Application Support/Zed/threads");
+    let zed_db = zed::write_threads_db(&zed_threads);
     {
-        let conn = rusqlite::Connection::open(zed.join("threads.db")).expect("create threads.db");
-        conn.execute_batch(
-            "CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT NOT NULL, \
-             updated_at TEXT NOT NULL, data_type TEXT NOT NULL, data BLOB NOT NULL);\
-             INSERT INTO threads VALUES ('t1', 'Synthetic', '2026-01-01T00:00:00Z', 'json', x'7b7d');\
-             INSERT INTO threads VALUES ('t2', 'Synthetic', '2026-01-01T00:00:00Z', 'zstd', x'00');",
+        // The current thread carries the secret marker, which no report
+        // may show.
+        let mut thread = zed::db_thread();
+        thread["messages"][0]["User"]["content"][0]["Text"] =
+            serde_json::json!(format!("Rename the synthetic helper {SECRET}"));
+        let conn = rusqlite::Connection::open(&zed_db).expect("open threads.db");
+        conn.execute(
+            "UPDATE threads SET data = ?1 WHERE id = ?2",
+            rusqlite::params![zed::zstd_json(&thread), zed::THREAD_ID],
         )
-        .expect("fill threads.db");
+        .expect("mark the Zed thread");
     }
-    for name in ["data.mdb", "lock.mdb"] {
-        std::fs::write(zed.join("threads-db.1.mdb").join(name), [0u8; 64]).expect("write LMDB");
-    }
+    zed::write_lmdb_store(&zed_threads);
+    zed::write_lmdb(
+        &zed_threads.join("threads-db.0.mdb/data.mdb"),
+        4096,
+        Some("threads"),
+        &[(zed::bincode_key("bincode-thread"), vec![1, 2, 3])],
+    );
     let conversations = fixture.root.join(".config/zed/conversations");
-    std::fs::create_dir_all(&conversations).expect("create Zed conversations");
-    std::fs::write(conversations.join("Synthetic - 1.zed.json"), "{}").expect("write text thread");
+    zed::write_text_thread(&conversations, "Synthetic - 1", &zed::text_thread());
+    zed::write_text_thread(
+        &conversations,
+        "Empty - 2",
+        &serde_json::json!({"id": null, "zed": "context", "version": "0.4.0", "text": "",
+                            "messages": [], "summary": "", "slash_command_output_sections": []}),
+    );
     fixture.settle();
 
     let (output, report) =
@@ -2945,27 +2962,64 @@ fn ide_chat_stores_are_discovered_and_every_record_is_accounted() {
         "{report:#}"
     );
 
-    // Zed: found and counted, never converted.
+    // Zed: the current thread (13 records: its header, the user message,
+    // the agent message's thinking, redacted thinking, text, two tool calls
+    // and unknown part, the result whose call is in no message, the resume,
+    // the compaction, the second agent message and the unknown message),
+    // the legacy thread of `threads.db` and the LMDB thread no Zed migrated
+    // (7 each: header, system prompt, question, thinking, redacted thinking,
+    // answer, tool call) and the text thread (6: header, question, slash
+    // command output, thinking, answer, system note). The empty thread and
+    // text thread are empty sessions.
+    let zed_counts = agent_counts(&report, "zed");
+    assert_eq!(zed_counts["sessions"], 6, "{report:#}");
+    assert_eq!(zed_counts["empty_sessions"], 2, "{report:#}");
+    assert_eq!(zed_counts["records"], 33, "{report:#}");
+    // The result whose call is in no message is counted as an orphan tool
+    // result, not as converted.
+    assert_eq!(zed_counts["converted_records"], 21, "{report:#}");
+    assert_eq!(zed_counts["ignored_records"], 9, "{report:#}");
     assert_eq!(
-        skipped_files("zed", "unsupported-format:zed-agent-thread"),
-        2,
+        zed_counts["unknown_records"], 2,
+        "a message and a content variant the reader does not know are counted: {report:#}"
+    );
+    assert_eq!(
+        zed_counts["sessions_with_unaccounted_records"], 1,
         "{report:#}"
     );
     assert_eq!(
-        skipped_files("zed", "unsupported-format:zed-lmdb-thread-store"),
+        zed_counts["orphan_tool_results"], 1,
+        "a result whose call is in no message is kept, and counted: {report:#}"
+    );
+    assert_eq!(
+        zed_counts["sessions_without_cwd"], 1,
+        "a text thread records no project: {report:#}"
+    );
+    for key in zero_keys.iter().filter(|key| {
+        !matches!(
+            **key,
+            "sessions_with_unaccounted_records" | "orphan_tool_results" | "sessions_without_cwd"
+        )
+    }) {
+        assert_eq!(zed_counts[*key], 0, "zed {key}: {report:#}");
+    }
+    assert_eq!(
+        skipped_files("zed", "duplicate-copy"),
+        1,
+        "the LMDB original of a migrated thread: {report:#}"
+    );
+    assert_eq!(
+        skipped_files("zed", "unsupported-format:zed-bincode-thread"),
         1,
         "{report:#}"
     );
-    assert_eq!(
-        skipped_files("zed", "unsupported-format:zed-text-thread"),
-        1,
-        "{report:#}"
-    );
-    assert_eq!(
-        agent_counts(&report, "zed").get("sessions"),
-        None,
-        "{report:#}"
-    );
+    for gone in [
+        "unsupported-format:zed-agent-thread",
+        "unsupported-format:zed-lmdb-thread-store",
+        "unsupported-format:zed-text-thread",
+    ] {
+        assert_eq!(skipped_files("zed", gone), 0, "{gone}: {report:#}");
+    }
 
     let mut reasons: Vec<String> = report["classes"]
         .as_array()
@@ -2989,6 +3043,31 @@ fn ide_chat_stores_are_discovered_and_every_record_is_accounted() {
             "file-history",
             "injected-context",
             "ui-notice"
+        ],
+        "{report:#}"
+    );
+    let mut zed_reasons: Vec<String> = report["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .filter(|class| class["agent"] == "zed" && class["kind"] == "ignored")
+        .filter_map(|class| {
+            class["signature"]
+                .as_str()
+                .and_then(|signature| signature.split(" reason=").nth(1))
+                .map(str::to_string)
+        })
+        .collect();
+    zed_reasons.sort();
+    zed_reasons.dedup();
+    assert_eq!(
+        zed_reasons,
+        [
+            "compaction-summary",
+            "injected-context",
+            "instructions",
+            "turn-boundary",
+            "unreadable-reasoning"
         ],
         "{report:#}"
     );
