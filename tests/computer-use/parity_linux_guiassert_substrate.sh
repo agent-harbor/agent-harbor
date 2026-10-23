@@ -329,7 +329,7 @@ scenario_pointer() {
   if [[ -n "$b" ]]; then
     IFS=, read -r x y w h <<<"$b"
     expect "no Slider status before the drag (negative control)" \
-      jq -e 'all(.. | objects; ((.name? // "") | startswith("Status: Slider ")) | not)' "$RUN_DIR/wait-tree.json"
+      jq -e 'all(.. | objects; ((.name? // "") | startswith("Status: Slider ")) | not)' "$RUN_DIR/nb.json"
     expect "desktop drag reports success" ah_g "$RUN_DIR/drag.json" drag --json \
       --from "$((x + w / 2)),$((y + h / 2))" --to "$((x + w - 2)),$((y + h / 2))"
     expect "the drag moves the slider" wait_tree \
@@ -508,6 +508,15 @@ scenario_capture() {
   chk "the PNG is the session's display, as the manifest reports" \
     "$(jq --argjson w "${w:-0}" --argjson h "${h:-0}" '$w == 1280 and $h == 800 and (.artifacts[0].dimensions == [$w, $h])' "$RUN_DIR/shot.json")" \
     "${w}x${h}"
+  # Negative control: a region capture (x1,y1,x2,y2) is the region's size,
+  # not the display's, so the size check above is not met by any PNG.
+  local rpng="$RUN_DIR/shot-region.png" rw rh
+  expect "desktop screenshot --region succeeds" ah_g "$RUN_DIR/shot-region.json" screenshot --json \
+    --region 100,100,400,250 --output "$rpng"
+  rw=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$rpng" 2>/dev/null || echo 0)
+  rh=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$rpng" 2>/dev/null || echo 0)
+  chk "a region capture is the region's size (300x150), not the display's (negative control)" \
+    "$(bool test "${rw:-0}x${rh:-0}" = 300x150)" "${rw}x${rh}"
   expect "desktop record --duration 3 succeeds" ah_g "$RUN_DIR/rec.json" record --duration 3 --output "$mp4" --json
   d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$mp4" 2>/dev/null || echo 0)
   w=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$mp4" 2>/dev/null || echo 0)
