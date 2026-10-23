@@ -4945,11 +4945,83 @@ impl FsCore {
 
     /// Update node timestamps
     fn update_node_times(&self, nscope: BranchId, node_id: NodeId, times: FileTimes) {
-        let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(nscope, &node_id) {
-            node.times = times;
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(nscope, &node_id) {
+                node.times = times;
+            }
         }
+        self.settle_blob_mtime(nscope, node_id);
     }
+
+    /// A persistent core reports a file's modification time from its blob
+    /// when the blob's is later than the node's: a process may have written
+    /// through a forwarded descriptor since the core last saw the stream
+    /// (`get_node_attributes` overlay; `AgentHarborFS-Persistence.md` § The
+    /// interpose transport). Times set through the core would then be lost
+    /// to the blob's own, so the blob is given the node's modification time
+    /// when it is later. A blob another version still shares is first
+    /// replaced by this branch's own (Eager Upperization), so the times
+    /// never reach a snapshot or another branch. Best effort: a blob that
+    /// cannot be updated leaves the blob's time reported.
+    #[cfg(unix)]
+    fn settle_blob_mtime(&self, nscope: BranchId, node_id: NodeId) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        if self.persistence.is_none() {
+            return;
+        }
+        let stream = |core: &Self| {
+            let nodes = core.nodes.lock().unwrap();
+            let node = nodes.get(nscope, &node_id)?;
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .get("")
+                    .map(|s| (s.content_id, (node.times.mtime, node.times.mtime_nsec))),
+                _ => None,
+            }
+        };
+        let Some((content_id, mtime)) = stream(self) else {
+            return;
+        };
+        let later = |content_id| {
+            self.storage
+                .get_content_path(content_id)
+                .and_then(|p| fs::metadata(&p).ok().map(|m| (p, m)))
+                .filter(|(_, m)| (m.mtime(), m.mtime_nsec() as u32) > mtime)
+                .map(|(p, _)| p)
+        };
+        if later(content_id).is_none() {
+            return;
+        }
+        if self.eager_upperize_for_write(nscope, node_id).is_err() {
+            return;
+        }
+        let Some((content_id, mtime)) = stream(self) else {
+            return;
+        };
+        let Some(blob) = later(content_id) else {
+            return;
+        };
+        let Ok(blob) = std::ffi::CString::new(blob.as_os_str().as_bytes()) else {
+            return;
+        };
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: mtime.0 as libc::time_t,
+                tv_nsec: mtime.1 as _,
+            },
+        ];
+        // SAFETY: `blob` is a NUL-terminated path and `times` two timespecs.
+        unsafe { libc::utimensat(libc::AT_FDCWD, blob.as_ptr(), times.as_ptr(), 0) };
+    }
+
+    #[cfg(not(unix))]
+    fn settle_blob_mtime(&self, _nscope: BranchId, _node_id: NodeId) {}
 
     fn getattr_with_node_id(
         &self,
@@ -16237,6 +16309,10 @@ impl FsCore {
         if changed {
             node.times.ctime = now.0;
             node.times.ctime_nsec = now.1;
+        }
+        drop(nodes);
+        if changed {
+            self.settle_blob_mtime(nscope, node_id);
         }
 
         // On-disk propagation for interpose-mode workspace files is

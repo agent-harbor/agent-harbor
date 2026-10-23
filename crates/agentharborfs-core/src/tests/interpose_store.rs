@@ -243,3 +243,62 @@ fn the_branch_view_creates_in_a_session_branch() {
         assert!(core.getattr_in_branch(branch, &pid, Path::new("/src/lib.rs")).is_ok());
     });
 }
+
+/// Times set through the core stand after an interposed write: the core
+/// reports a file's modification time from its blob when that is later (a
+/// process may have written through its descriptor), so a time set into the
+/// past must reach the blob too, and must not reach a snapshot that shares
+/// it. Found by `interpose_end_to_end_metadata_operations` on a persistent
+/// store: `utimes` after a write reported the write's time.
+#[test]
+fn times_set_after_an_interposed_write_stand_and_stay_out_of_snapshots() {
+    use agentharborfs_proto::messages::TimespecData;
+    let session = Session::new();
+    let pid = PID::new(PID_NUM);
+    let lib = session.path("src/lib.rs");
+    let set = |core: &FsCore| {
+        let at = TimespecData {
+            tv_sec: 1_609_459_200,
+            tv_nsec: 0,
+        };
+        let mt = TimespecData {
+            tv_sec: 1_609_545_600,
+            tv_nsec: 0,
+        };
+        core.utimensat(&pid, &lib, Some((at, mt)), 0).expect("utimensat");
+    };
+    {
+        let core = session.open();
+        write_through(&core, &lib, libc::O_WRONLY | libc::O_TRUNC, b"written");
+        let written = core.stat(&pid, &lib).unwrap().st_mtime;
+        assert!(written > 1_609_545_600);
+        // The snapshot shares the blob the branch then sets times on.
+        let snap = core.snapshot_create(Some("written")).unwrap();
+        set(&core);
+        assert_eq!(core.stat(&pid, &lib).unwrap().st_mtime, 1_609_545_600);
+        assert_eq!(read_through(&core, &lib), b"written");
+
+        let other = core.branch_create_from_snapshot(snap, None).unwrap();
+        core.bind_process_to_branch_for_interpose_with_pid(other, PID_NUM).unwrap();
+        assert_eq!(
+            core.stat(&pid, &lib).unwrap().st_mtime,
+            written,
+            "the times reached the snapshot"
+        );
+        assert_eq!(read_through(&core, &lib), b"written");
+        core.unbind_process_for_interpose_with_pid(PID_NUM).unwrap();
+
+        // A write after the times were set is reported again.
+        set(&core);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_through(&core, &lib, libc::O_WRONLY | libc::O_APPEND, b"+more");
+        assert!(core.stat(&pid, &lib).unwrap().st_mtime > 1_609_545_600);
+        set(&core);
+    }
+    let core = session.open();
+    assert_eq!(
+        core.stat(&pid, &lib).unwrap().st_mtime,
+        1_609_545_600,
+        "the times were lost when the store was reopened"
+    );
+}
