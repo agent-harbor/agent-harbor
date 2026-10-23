@@ -2942,6 +2942,10 @@ m1, m3 and m1-mini reports show zero failures and no =unknown=,
   A forked Claude Code transcript names its parent in a =fork-context-ref=
   record (=parentSessionId=), which the converter ignores as
   =session-metadata=; the parent link reads it from the raw record.
+  Claude Code 2.1.280's =continued-in= record (=continuedInSessionId=,
+  FSA2w) is the forward link of the same kind: the session that continued
+  this one. It is ignored and carried raw the same way, so the import can
+  link the two sessions from it.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_import_fidelity
