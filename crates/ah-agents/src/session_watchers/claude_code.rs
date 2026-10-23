@@ -93,12 +93,15 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "api-request",
     "api-request-blob",
     "api-request-shape",
+    "artifact-autoreact-ledger",
+    "artifact-comment-monitor",
     "atis-latch",
     "bridge-session",
     "cost-state",
     "file-history-delta",
     "file-history-snapshot",
     "fork-context-ref",
+    "frame-link",
     "history-suppression",
     "last-prompt",
     "mode",
@@ -133,6 +136,21 @@ const CLAUDE_IGNORED_RECORD_TYPES: &[(&str, IgnoredRecordReason)] = &[
     ("history-suppression", IgnoredRecordReason::SessionMetadata),
     ("fork-context-ref", IgnoredRecordReason::SessionMetadata),
     ("last-prompt", IgnoredRecordReason::SessionMetadata),
+    // The artifact panel's bookkeeping (Claude Code 2.1.220): `frame-link`
+    // links the session to an artifact it made ("accumulate" in the bundle's
+    // table; `artifactCount`, and `frameUrl`, `path`, `title` once the
+    // artifact is published), `artifact-autoreact-ledger` ("last wins") and
+    // `artifact-comment-monitor` ("accumulate") track each artifact's comment
+    // threads. The conversation that made the artifact is the thread's own.
+    ("frame-link", IgnoredRecordReason::SessionMetadata),
+    (
+        "artifact-autoreact-ledger",
+        IgnoredRecordReason::SessionMetadata,
+    ),
+    (
+        "artifact-comment-monitor",
+        IgnoredRecordReason::SessionMetadata,
+    ),
     ("file-history-snapshot", IgnoredRecordReason::FileHistory),
     ("file-history-delta", IgnoredRecordReason::FileHistory),
     ("api-request", IgnoredRecordReason::ApiRequestLog),
@@ -199,6 +217,18 @@ const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
         "read_truncation_notice",
         IgnoredRecordReason::InjectedContext,
     ),
+    // The plan file Claude Code re-injects after a compaction ("A plan file
+    // exists from plan mode at … Plan contents: …"); the UI shows only "Plan
+    // file referenced". The plan is the input of the session's
+    // `ExitPlanMode` call, which converts: on m4 every one of the nine
+    // references' contents is also in such a call of its transcript.
+    ("plan_file_reference", IgnoredRecordReason::InjectedContext),
+    // The IDE's or language server's diagnostics for the files the turn
+    // touched (`files[].uri`, `files[].diagnostics[]`), rendered for the model
+    // as a meta `<new-diagnostics>` message; the UI shows only a "Found N new
+    // diagnostic issues" line. Written by the IDE, not a turn; the raw line
+    // keeps it.
+    ("diagnostics", IgnoredRecordReason::InjectedContext),
     ("date", IgnoredRecordReason::RuntimeState),
     ("date_change", IgnoredRecordReason::RuntimeState),
     ("environment", IgnoredRecordReason::RuntimeState),
@@ -213,7 +243,23 @@ const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
     ("prompt_snapshot", IgnoredRecordReason::RuntimeState),
     ("batching_reminder_sent", IgnoredRecordReason::RuntimeState),
     ("ultrathink_effort", IgnoredRecordReason::RuntimeState),
+    // The plan-mode reminders: the session is in plan mode (`reminderType`,
+    // `planFilePath`, `planExists`, `isSubAgent`) or has left it.
+    ("plan_mode", IgnoredRecordReason::RuntimeState),
+    ("plan_mode_exit", IgnoredRecordReason::RuntimeState),
 ];
+
+/// What [`ClaudeCodeSessionWatcher::collect_record_uuids`] could not read
+/// a record `uuid` from.
+#[derive(Debug, Default)]
+struct RecordUuidScan {
+    /// Complete lines that are not JSON.
+    unparsed_lines: usize,
+    /// Whether the scan ended inside a line (no newline after the last
+    /// bytes read): a record still being written, or a file written without
+    /// its final newline.
+    trailing_partial_line: bool,
+}
 
 /// An attachment payload's `type`.
 fn attachment_type(attachment: Option<&serde_json::Value>) -> Option<&str> {
@@ -531,6 +577,54 @@ impl ClaudeCodeSessionWatcher {
         }
     }
 
+    /// The `uuid` of the assistant record that held the call a `user`
+    /// record's tool results answer: its `sourceToolAssistantUUID`, which
+    /// Claude Code 2.1.170 and later write on every tool-result record.
+    /// `None` for any other record, or one without it.
+    ///
+    /// A conversion uses it to say where the call of a result it cannot pair
+    /// is (`specs/Native-Session-Migration.md` R2, "Results without their
+    /// call"; `docs/research/Claude-Session-File-Format.md`, "Tool results
+    /// and their calls"): when the named record is not in the file, the call
+    /// is outside it.
+    pub fn call_record_uuid(record: &serde_json::Value) -> Option<&str> {
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("user") {
+            return None;
+        }
+        record
+            .get("sourceToolAssistantUUID")
+            .and_then(serde_json::Value::as_str)
+            .filter(|uuid| !uuid.is_empty())
+    }
+
+    /// Every non-empty record `uuid` of the complete transcript at
+    /// `session_path`, whether or not its record converts to an event.
+    ///
+    /// The set is returned only when it is provably every record's: a read
+    /// error, a line that is not JSON, or a last line without its newline
+    /// (a record that may be a call's, unreadable here) is an error, not a
+    /// partial set, so that a caller never concludes from it that a record
+    /// is absent from the file.
+    pub async fn transcript_record_uuids(session_path: &Path) -> std::io::Result<HashSet<String>> {
+        let mut uuids = HashSet::new();
+        let scan = Self::collect_record_uuids(session_path, None, &mut uuids).await?;
+        if scan.unparsed_lines > 0 || scan.trailing_partial_line {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} line(s) are not JSON{}, so the file's record IDs are not all known",
+                    scan.unparsed_lines,
+                    if scan.trailing_partial_line {
+                        " and the last line has no newline"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        Ok(uuids)
+    }
+
     /// The events of a record's content blocks, in block order (FSA2 round
     /// C2; `docs/research/Claude-Session-File-Format.md`, "Records with
     /// several content blocks").
@@ -676,40 +770,51 @@ impl ClaudeCodeSessionWatcher {
     /// a record pass the gate in file order instead of causal order.
     async fn record_uuids(session_path: &Path, end: Option<u64>) -> HashSet<String> {
         let mut uuids = HashSet::new();
-        let Ok(mut file) = File::open(session_path).await else {
-            return uuids;
-        };
+        if let Err(error) = Self::collect_record_uuids(session_path, end, &mut uuids).await {
+            warn!(
+                "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
+                session_path.display(),
+                error
+            );
+        }
+        uuids
+    }
+
+    /// Add to `uuids` every non-empty `uuid` among the complete records of
+    /// `session_path` up to byte `end`, stopping at the first I/O error,
+    /// which it returns (the set then holds what was read before it). Also
+    /// says which lines it could not read a `uuid` from at all.
+    async fn collect_record_uuids(
+        session_path: &Path,
+        end: Option<u64>,
+        uuids: &mut HashSet<String>,
+    ) -> std::io::Result<RecordUuidScan> {
+        let mut scan = RecordUuidScan::default();
+        let mut file = File::open(session_path).await?;
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 64 * 1024];
         let mut remaining = end.unwrap_or(u64::MAX);
         while remaining > 0 {
             let want = buffer.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
-            match file.read(&mut buffer[..want]).await {
-                Ok(0) => break,
-                Ok(read) => {
-                    remaining -= read as u64;
-                    for (_, line) in parser.parse_new_content(&buffer[..read]) {
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                            continue;
-                        };
-                        if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
-                            if !uuid.is_empty() {
-                                uuids.insert(uuid.to_string());
-                            }
-                        }
+            let read = file.read(&mut buffer[..want]).await?;
+            if read == 0 {
+                break;
+            }
+            remaining -= read as u64;
+            for (_, line) in parser.parse_new_content(&buffer[..read]) {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    scan.unparsed_lines += 1;
+                    continue;
+                };
+                if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
+                    if !uuid.is_empty() {
+                        uuids.insert(uuid.to_string());
                     }
-                }
-                Err(error) => {
-                    warn!(
-                        "ClaudeCodeSessionWatcher: Error collecting record uuids from {}: {}",
-                        session_path.display(),
-                        error
-                    );
-                    break;
                 }
             }
         }
-        uuids
+        scan.trailing_partial_line = parser.has_partial_line();
+        Ok(scan)
     }
 
     /// Hand a batch of released events to the channel.
@@ -1974,6 +2079,101 @@ mod tests {
         assert_eq!(
             ClaudeCodeSessionWatcher::ignored_reason(record),
             Some(IgnoredRecordReason::SessionMetadata)
+        );
+    }
+
+    // ========================================================================
+    // FSA2m residuals: artifact, plan-mode and diagnostics records
+    // ========================================================================
+
+    /// A synthetic Claude Code 2.1.220/2.1.280-shaped transcript: a prompt,
+    /// the plan-mode reminders around an `ExitPlanMode` call, the plan file
+    /// reference Claude Code re-injects after a compaction, IDE diagnostics,
+    /// the artifact-panel records (`frame-link` with and without a frame URL,
+    /// `artifact-autoreact-ledger`, `artifact-comment-monitor`) and a reply.
+    const ARTIFACT_PLAN_AND_DIAGNOSTICS: &str = include_str!(
+        "../../tests/fixtures/claude-code/fsa2m-artifact-plan-and-diagnostics-records.jsonl"
+    );
+
+    /// The m4 audit of 2026-10-23 counted these records as `unknown` without
+    /// a reason: no list of the reader named them. Each is now decided
+    /// (`docs/research/Claude-Session-File-Format.md`, "Records not
+    /// converted by design"): it is still handed on as one `Unknown` event
+    /// that keeps its raw line, and names its reason. The prompt, the
+    /// `ExitPlanMode` call (which holds the plan) and the reply convert as
+    /// before. Before the fix every one of these records named no reason.
+    #[test]
+    fn fsa2m_artifact_plan_and_diagnostics_records_name_their_reason() {
+        let mut decided: Vec<(String, &str)> = Vec::new();
+        let mut converted = Vec::new();
+        for (record, events) in parse_lines(ARTIFACT_PLAN_AND_DIAGNOSTICS) {
+            let label = match record.pointer("/attachment/type").and_then(|kind| kind.as_str()) {
+                Some(kind) => format!("attachment/{kind}"),
+                None => record["type"].as_str().unwrap_or_default().to_string(),
+            };
+            let unknown_only = !events.is_empty()
+                && events
+                    .iter()
+                    .all(|event| matches!(event.entry_type, SessionEntryType::Unknown { .. }));
+            if !unknown_only {
+                assert_eq!(
+                    ClaudeCodeSessionWatcher::ignored_reason(&record),
+                    None,
+                    "a converted record names no reason: {label}"
+                );
+                converted.push(label);
+                continue;
+            }
+            assert!(
+                events.iter().all(|event| event.raw_json.is_some()),
+                "an ignored record keeps its raw line: {label}"
+            );
+            let reason = ClaudeCodeSessionWatcher::ignored_reason(&record)
+                .map_or("<none>", IgnoredRecordReason::as_str);
+            decided.push((label, reason));
+        }
+        assert_eq!(converted, vec!["user", "assistant", "assistant"]);
+        let decided: Vec<(&str, &str)> =
+            decided.iter().map(|(label, reason)| (label.as_str(), *reason)).collect();
+        assert_eq!(
+            decided,
+            vec![
+                ("attachment/plan_mode", "runtime-state"),
+                ("attachment/plan_mode_exit", "runtime-state"),
+                ("attachment/plan_file_reference", "injected-context"),
+                ("attachment/diagnostics", "injected-context"),
+                ("frame-link", "session-metadata"),
+                ("frame-link", "session-metadata"),
+                ("artifact-autoreact-ledger", "session-metadata"),
+                ("artifact-comment-monitor", "session-metadata"),
+            ]
+        );
+        // A transcript of only these records is a Claude Code transcript
+        // with nothing to convert, not a file of another format.
+        for record_type in [
+            "frame-link",
+            "artifact-autoreact-ledger",
+            "artifact-comment-monitor",
+        ] {
+            assert!(is_claude_record_type(record_type), "{record_type}");
+        }
+        // An attachment kind that appears in a later release is still
+        // handed on with its raw line, and stays undecided (`unknown`).
+        let future = r#"{"type":"attachment","attachment":{"type":"a_later_kind"},"uuid":"u-later","parentUuid":null}"#;
+        let (events, _, _) = ClaudeCodeSessionWatcher::new(PathBuf::from("later.jsonl"))
+            .parse_record(0, future)
+            .expect("a later attachment kind parses");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [event] if matches!(event.entry_type, SessionEntryType::Unknown { .. })
+                    && event.raw_json.as_deref() == Some(future)
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            ClaudeCodeSessionWatcher::ignored_reason(&serde_json::from_str(future).expect("JSON")),
+            None
         );
     }
 }
