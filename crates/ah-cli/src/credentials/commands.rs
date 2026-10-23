@@ -687,6 +687,53 @@ pub enum TwofaCommands {
 /// `ah credentials device …` — vault device management (milestone M3).
 #[derive(Debug, Clone, Subcommand)]
 pub enum DeviceCommands {
+    /// Enroll THIS host as a device of the vault that already exists on your
+    /// other machines: generate this device's keys, ask the server's blind
+    /// relay for an approval, wait for you to approve it on an enrolled device
+    /// (`device approve <FINGERPRINT>`), then join, unlock and pull. Needs
+    /// `ah login` (or a catalog server) first. The vault stays protected by a
+    /// passphrase of this device's own.
+    Enroll {
+        /// Server to enroll against (a `[servers.<name>]` entry or URL)
+        #[arg(long)]
+        server: Option<String>,
+        /// Human-readable name of this device (default: this host's hostname)
+        #[arg(long)]
+        device_name: Option<String>,
+        /// Passphrase to protect the vault on this device (falls back to
+        /// AH_VAULT_PASSPHRASE / prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Seconds to wait for the approval
+        #[arg(long, default_value_t = 900)]
+        wait: u64,
+        /// The vault fingerprint to require (as `device list` shows it on an
+        /// enrolled device); a grant from another vault is refused
+        #[arg(long)]
+        vault_fingerprint: Option<String>,
+        /// Join only: skip the pull of the vault's credentials
+        #[arg(long)]
+        no_pull: bool,
+    },
+    /// List the device enrollment requests waiting for approval
+    Pending {
+        /// Server whose relay to read
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Approve a pending device enrollment by the fingerprint the joining
+    /// device shows. Run on an enrolled device; this wraps the vault key to the
+    /// new device, so compare the fingerprint with the joining screen first.
+    Approve {
+        /// The joining device's fingerprint (at least its first 16 hex digits)
+        fingerprint: String,
+        /// Server whose relay to use
+        #[arg(long)]
+        server: Option<String>,
+        /// Vault passphrase (falls back to AH_VAULT_PASSPHRASE / OS keystore / prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
     /// List the enrolled devices for this vault
     List,
     /// Rename an enrolled device (metadata only)
@@ -1274,7 +1321,7 @@ impl CredentialsArgs {
                 .await
             }
             CredentialCommands::Device { command } => {
-                run_device_command(&credentials_config, command, self.json)
+                run_device_command(config, &credentials_config, command, self.json).await
             }
             CredentialCommands::Sync {
                 push,
@@ -2218,7 +2265,63 @@ fn parse_duration(s: &str) -> Result<std::time::Duration> {
 }
 
 /// Dispatch `ah credentials device …` against the local vault.
-fn run_device_command(
+async fn run_device_command(
+    cli_config: &ConfigResult,
+    config: &CredentialsConfig,
+    command: DeviceCommands,
+    json: bool,
+) -> Result<()> {
+    // The three relay-backed commands (Self-Hosted-Fleet M7, G2) do their own
+    // vault checks: `enroll` needs NO vault yet, the other two need an
+    // unlocked one.
+    match command {
+        DeviceCommands::Enroll {
+            server,
+            device_name,
+            passphrase,
+            wait,
+            vault_fingerprint,
+            no_pull,
+        } => {
+            crate::credentials::device_enrollment::run_enroll(
+                cli_config,
+                config,
+                crate::credentials::device_enrollment::EnrollArgs {
+                    server,
+                    device_name,
+                    passphrase,
+                    wait: std::time::Duration::from_secs(wait),
+                    vault_fingerprint,
+                    pull: !no_pull,
+                    json,
+                },
+            )
+            .await
+        }
+        DeviceCommands::Pending { server } => {
+            crate::credentials::device_enrollment::run_pending(cli_config, config, server, json)
+                .await
+        }
+        DeviceCommands::Approve {
+            fingerprint,
+            server,
+            passphrase,
+        } => {
+            crate::credentials::device_enrollment::run_approve(
+                cli_config,
+                config,
+                &fingerprint,
+                server,
+                passphrase,
+                json,
+            )
+            .await
+        }
+        other => run_local_device_command(config, other, json),
+    }
+}
+
+fn run_local_device_command(
     config: &CredentialsConfig,
     command: DeviceCommands,
     json: bool,
@@ -2235,9 +2338,19 @@ fn run_device_command(
     }
 
     match command {
+        DeviceCommands::Enroll { .. }
+        | DeviceCommands::Pending { .. }
+        | DeviceCommands::Approve { .. } => {
+            anyhow::bail!("relay-backed device commands are dispatched by run_device_command")
+        }
         DeviceCommands::List => {
             let roster = vault.read_devices()?;
             let this_id = vault.read_this_device().ok().map(|d| d.id);
+            // The vault identity fingerprint: what a joining device pins with
+            // `device enroll --vault-fingerprint`.
+            let vault_fingerprint = vault.read_wrapped().ok().map(|w| {
+                ah_vault::Fingerprint::from_public_keys(&w.x25519_public, &w.ed25519_public).short
+            });
             if json {
                 let devices: Vec<_> = roster
                     .devices
@@ -2257,6 +2370,7 @@ fn run_device_command(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "umk_epoch": roster.umk_epoch,
+                        "vault_fingerprint": vault_fingerprint,
                         "devices": devices,
                     }))?
                 );
@@ -2264,6 +2378,9 @@ fn run_device_command(
                 println!("No enrolled devices.");
             } else {
                 println!("Enrolled devices (UMK epoch {}):", roster.umk_epoch);
+                if let Some(fp) = &vault_fingerprint {
+                    println!("  vault fingerprint: {fp}");
+                }
                 for d in &roster.devices {
                     let marker = if Some(&d.id) == this_id.as_ref() {
                         " (this device)"
@@ -3150,22 +3267,29 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
     registry.save().await?;
 
     // Remove credential files (both enc/plain variants if present)
-    for encrypted in [true, false] {
-        let path = credential_file_path(config, &target.name, &target.agent, encrypted)?;
-        if path.exists() {
-            let _ = tokio::fs::remove_file(&path).await;
-        }
-        // Try to remove account directory if empty
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::remove_dir(parent).await; // Only succeeds if empty
-        }
-    }
+    crate::credentials::vault_bridge::remove_credential_files(config, &target).await?;
+
+    // Tell the vault, so the removal reaches the other devices as a tombstone
+    // instead of coming back with their next pull (Self-Hosted-Fleet G9c). A
+    // vault failure never undoes the removal; it is reported.
+    let (vault_removal, vault_removal_note) =
+        match crate::credentials::vault_bridge::sync_removal(config, &target).await {
+            Ok(outcome) => {
+                let (word, note) = outcome.describe();
+                (word, note)
+            }
+            Err(error) => (
+                "failed",
+                format!("The removal could not be recorded in the vault: {error:#}"),
+            ),
+        };
 
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "removed": target.name,
+                "vault_removal": vault_removal,
                 "removed_retired_files": removed_retired
                     .iter()
                     .map(|path| path.display().to_string())
@@ -3174,6 +3298,9 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
         );
     } else {
         println!("Removed credentials for account '{}'", target.name);
+        if vault_removal != "not-synced" {
+            println!("{vault_removal_note}");
+        }
     }
     Ok(())
 }

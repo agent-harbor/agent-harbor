@@ -6,6 +6,12 @@
 //! These tests validate PRD-compliant behavior using the ViewModel architecture,
 //! testing draft editing, navigation, task creation, and auto-save functionality.
 
+// An `AH_HOME` of this test process's own, set before `main`: these tests
+// build the dashboard view model, whose Settings dialog saves to the User
+// scope.
+#[path = "support/user_config_home.rs"]
+mod user_config_home;
+
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

@@ -95,6 +95,58 @@ fn loop_driver_task_title_from_labels(
         .map(ToOwned::to_owned)
 }
 
+/// The most a sealed credential projection's envelope may carry, hex digits.
+const MAX_CREDENTIAL_PROJECTION_ENVELOPE_HEX: usize = 64 * 1024;
+
+/// Remove the sealed credential projection a client sent as the
+/// [`ah_executor_control_proto::CREDENTIAL_PROJECTION_LABEL`] label and return
+/// it, validated for shape only: the server cannot open it (it is addressed to
+/// the executor's vault device) and never tries. The label is removed so the
+/// ciphertext is not persisted with the task's labels or echoed to clients.
+fn take_credential_projection(
+    labels: &mut HashMap<String, String>,
+) -> Result<Option<ah_executor_control_proto::SealedCredentialProjection>, String> {
+    let Some(raw) = labels.remove(ah_executor_control_proto::CREDENTIAL_PROJECTION_LABEL) else {
+        return Ok(None);
+    };
+    let projection: ah_executor_control_proto::SealedCredentialProjection =
+        serde_json::from_str(&raw).map_err(|_| {
+            "the credential projection label is not a sealed projection".to_string()
+        })?;
+    let plain = |value: &str| {
+        !value.is_empty() && value.len() <= 64 && value.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    if !plain(&projection.device_id) || !plain(&projection.context) {
+        return Err("the credential projection names an invalid device or context".to_string());
+    }
+    if projection.envelope.is_empty()
+        || projection.envelope.len() > MAX_CREDENTIAL_PROJECTION_ENVELOPE_HEX
+        || !projection.envelope.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("the credential projection envelope is not bounded hex".to_string());
+    }
+    Ok(Some(projection))
+}
+
+/// `execute` with the sealed projection (if any) attached. The executor opens
+/// it before the agent runs; nothing on the server reads it.
+fn with_credential_projection(
+    mut execute: PullRpcRequest,
+    projection: Option<&ah_executor_control_proto::SealedCredentialProjection>,
+) -> PullRpcRequest {
+    if let (
+        PullRpcRequest::ExecuteAgent {
+            credential_projection,
+            ..
+        },
+        Some(projection),
+    ) = (&mut execute, projection)
+    {
+        *credential_projection = Some(Box::new(projection.clone()));
+    }
+    execute
+}
+
 fn session_role_from_labels(labels: &HashMap<String, String>) -> Option<String> {
     labels
         .get("sdk.role")
@@ -1151,6 +1203,11 @@ pub(crate) async fn create_task_from_body(
         ));
     }
 
+    // A sealed credential projection (Self-Hosted-Fleet M7) is taken OFF the
+    // label map first: it is ciphertext addressed to the executor, not task
+    // metadata, and labels are persisted and echoed on every session.
+    let credential_projection =
+        take_credential_projection(&mut request.labels).map_err(ServerError::BadRequest)?;
     // The spend ceiling is SET HERE and nowhere else
     // (`Task-Orchestration-SDK.md` §"Spend budget"; M17 built it, M27 moved its
     // entrance). It arrives as the TYPED `budget` field, is validated before any
@@ -1237,6 +1294,13 @@ pub(crate) async fn create_task_from_body(
     // executors in a hosted deployment; the manager harness then runs THERE,
     // as the executor's `manager-harness` agent, not in this process.
     let hosted_byo_native = hosted_byo_request;
+    if credential_projection.is_some() && !hosted_byo_native {
+        return Err(ServerError::BadRequest(
+            "a credential projection is delivered to a session placed on an executor; name \
+             one with `executor` / `requires`, or omit the projection"
+                .to_string(),
+        ));
+    }
 
     if matches!(
         executor_engine,
@@ -1582,6 +1646,8 @@ pub(crate) async fn create_task_from_body(
                             request.working_copy_mode.clone(),
                             Vec::new(),
                         );
+                        let execute =
+                            with_credential_projection(execute, credential_projection.as_ref());
                         let placed = place_hosted_task_session(
                             &state,
                             &tenant_ctx,

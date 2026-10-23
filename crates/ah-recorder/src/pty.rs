@@ -109,6 +109,16 @@ fn ambient_command_trace_env_keys() -> &'static [&'static str] {
     }
 }
 
+/// Variables that hold the credential vault's unlock secret for the daemon that
+/// launches recorded children. A daemon that must open its vault unattended (an
+/// executor opening a credential projection needs `AH_VAULT_PASSPHRASE`) has them
+/// in its environment, and the agent it launches runs model-chosen commands: a
+/// child that inherited the passphrase could unlock the vault on the same host.
+/// They are therefore never inherited, only passed when the caller names them.
+fn ambient_vault_secret_env_keys() -> &'static [&'static str] {
+    &["AH_VAULT_PASSPHRASE", "AH_VAULT_PASSPHRASE_FILE"]
+}
+
 fn should_inherit_ambient_env_var(
     key: &std::ffi::OsStr,
     explicit_env: &[(String, String)],
@@ -117,7 +127,9 @@ fn should_inherit_ambient_env_var(
         return true;
     };
 
-    !ambient_command_trace_env_keys().contains(&key) || has_env_var(explicit_env, key)
+    !(ambient_command_trace_env_keys().contains(&key)
+        || ambient_vault_secret_env_keys().contains(&key))
+        || has_env_var(explicit_env, key)
 }
 
 /// Add safe logging defaults for a recorded child process.
@@ -400,7 +412,7 @@ impl PtyRecorder {
         // Agent Harbor's own tracing controls unless this recording explicitly
         // requested them; otherwise a nested recorder/test harness can inherit
         // an unrelated LD_PRELOAD/DYLD shim and fail before the PTY child starts.
-        for key in ambient_command_trace_env_keys() {
+        for key in ambient_command_trace_env_keys().iter().chain(ambient_vault_secret_env_keys()) {
             if !has_env_var(&env_vars, key) {
                 cmd_builder.env_remove(key);
             }
@@ -1912,6 +1924,25 @@ mod tests {
             log_path.display(),
             std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or_default()
         );
+    }
+
+    #[test]
+    fn the_vault_unlock_secret_is_never_inherited_but_can_be_passed_explicitly() {
+        for key in ambient_vault_secret_env_keys() {
+            assert!(!should_inherit_ambient_env_var(
+                std::ffi::OsStr::new(key),
+                &[]
+            ));
+            let explicit = vec![((*key).to_string(), "named-by-the-caller".to_string())];
+            assert!(should_inherit_ambient_env_var(
+                std::ffi::OsStr::new(key),
+                &explicit
+            ));
+        }
+        assert!(should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("HOME"),
+            &[]
+        ));
     }
 
     #[test]

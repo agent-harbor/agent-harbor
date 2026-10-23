@@ -370,8 +370,10 @@ jobs:
       && startsWith(github.ref, 'refs/tags/v')
       && (needs.build-alpine-zfs.result == 'success' || needs.build-ubuntu-zfs.result == 'success')
       && needs.test-images.result == 'success'
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 60
     permissions:
       contents: write
