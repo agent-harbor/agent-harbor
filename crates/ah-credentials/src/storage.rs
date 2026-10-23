@@ -9,7 +9,10 @@ use crate::{
     error::{Error, Result},
     types::Account,
     types::AccountRegistry,
-    validation::{cleanup_stale_metadata, validate_account_name, validate_agent_type},
+    validation::{
+        cleanup_stale_metadata, validate_account_name, validate_agent_type,
+        validate_vault_object_agent_type,
+    },
 };
 use fs2::FileExt as _;
 use std::fs;
@@ -429,7 +432,7 @@ pub fn scoped_credential_file_path(
     encrypted: bool,
 ) -> Result<std::path::PathBuf> {
     validate_account_name(account_name)?;
-    validate_agent_type(agent)?;
+    validate_vault_object_agent_type(agent)?;
 
     let keys_dir = config.keys_dir()?;
     let extension = if encrypted { "enc" } else { "json" };

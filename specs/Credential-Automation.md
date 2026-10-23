@@ -435,6 +435,75 @@ providers block embedded frameworks; see [Browser-Automation/README.md](Browser-
    navigation controls wired over CDP (`Page.navigate`, `Page.goBack`/`goForward`, `Page.reload`)
    for any residual chromeless surface.
 
+### Per-Provider Login Adapters (M2)
+
+Serves: CRED-AREQ2, CRED-AREQ4.
+
+The login driver is one pipeline, `navigate -> login -> challenge hook -> capture`, run against a
+`LoginTransport` (a real browser through the Playwright harness, or the in-process HTTP transport
+the Rust tests use). A provider is a **page contract** (the `data-testid` hooks of each step page
+and the form-field names) plus a **capture step**; the step engine (`ProviderLoginRunner`) walks
+whatever page the browser is on and submits each form to the `action` the page names with the
+page's hidden fields, as a browser does. Adding a provider adds a contract value and a capture
+step, not flow code.
+
+| Provider (agent)         | Login shape the adapter drives                                                                                                                                                                                                                              | What one login captures                                                 | Kind (M1)                                                                                                                                                         |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OpenAI / ChatGPT (Codex) | OAuth authorization code with PKCE `S256`: identifier step, password step, optional second factor, consent, redirect to the CLI's loopback listener, code exchange                                                                                          | the `auth.json` login (`tokens.*`, `last_refresh`)                      | `RotatingToken`, per executor                                                                                                                                     |
+| xAI (Grok Build)         | OpenID Connect discovery, then authorization code with PKCE: one combined credentials form, optional second factor, consent, code exchange                                                                                                                  | the `auth.json` entry keyed `<issuer>::<client-id>`                     | `RotatingToken`, per executor                                                                                                                                     |
+| Google (Gemini CLI)      | **Escalation-first**: the adapter never types a Google credential. Signed out or refused as automated, it asks the operator to sign in in a real window, then runs the CLI's authorization code flow with the operator's session (account chooser, consent) | the CLI `oauth_creds.json` login, **and** the signed-in browser session | `LongLivedIssuedToken` (shared; Google's refresh token does not rotate) and `BrowserSession` (per executor; a device-bound cookie is recorded and never migrated) |
+| GitHub (Copilot CLI)     | Credentials form, optional second factor, "sudo" password re-entry, then the fine-grained personal-access-token form with only `Copilot Requests`                                                                                                           | `COPILOT_GITHUB_TOKEN` and its stated expiry                            | `LongLivedIssuedToken`, shared                                                                                                                                    |
+| Cursor                   | Credentials form, optional second factor, dashboard API-key creation; or the CLI native login (browser approval of a device, the CLI polling with a PKCE verifier)                                                                                          | `CURSOR_API_KEY`; or the access and refresh tokens                      | `LongLivedIssuedToken` shared (key); `RotatingToken` per executor (native login)                                                                                  |
+
+Every adapter fails closed:
+
+- **Second factors are never invented.** A second-factor page is handed to the challenge hook
+  (`AuthenticatorChallengeHook` when factors are enrolled, `DeferredChallengeHook` otherwise);
+  factor enrollment is [Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md)'s.
+- **Consent is checked, not clicked through.** A consent page is approved only when it names the
+  client the adapter started and lists no scope outside the adapter's allowed set. A Copilot token
+  that lists any permission but `copilot_requests` is not stored.
+- **OAuth is checked end to end.** The authorization request carries a fresh PKCE challenge and
+  `state`; the redirect is accepted only for the registered redirect URI with that `state`; the
+  token endpoint receives the verifier. Discovery endpoints must be on the origin the adapter was
+  pointed at.
+- **A vendor's refusal of an automated browser stops the run.** No signal is faked in the
+  adapter. For Google it becomes an escalation to the real browser.
+- **Scope is enforced before any write.** An executor-scoped capture without an executor id is a
+  scope violation and nothing is written; a capture whose declared kind disagrees with the
+  M1 classifier is not stored.
+- **No headless Google login exists.** Where the operator is absent the adapter returns the typed
+  `OperatorLoginRequired` error, which a caller turns into a durable login request
+  ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)); it is never retried silently.
+
+Re-running the adapter against the live identity session is the recovery action for every
+provider (`login_and_store_provider`, run again); a Google re-login with a live session needs no operator.
+
+**Grok CLI identity (D1 caveat, resolved).** AH targets xAI's official Grok Build CLI (`grok`, the
+`xai-org/grok-build` project; OAuth/OpenID Connect at `auth.x.ai`, `$GROK_HOME/auth.json`; see
+[3rd-Party-Agents/Grok-Build.md](3rd-Party-Agents/Grok-Build.md)), not the API-key-only community
+`@vibe-kit/grok-cli`. The adapter produces the `auth.json` shape recorded there, and the
+captured login is a per-executor rotating lineage until live evidence shows otherwise.
+`grok --version` and `grok login --help` on the operator's machine confirm the installed binary
+(NEEDS-LIVE, M2-grok).
+
+**Hermetic fixtures.** `ah-cred-test-server` serves one fixture per provider under
+`/vendor/<provider>/...` with invented content and generic markup that carries only the locator
+contract. The OAuth fixtures are strict relying parties (loopback redirect URIs, `S256` PKCE,
+single-use codes, scope subsets, `state`), the GitHub fixture has per-session anti-forgery tokens
+and sudo mode, and a toggle makes any fixture refuse automated browsers.
+
+**Automation posture (as implemented).** The login browser is to be launched with
+`--disable-blink-features=AutomationControlled`, without Playwright's `--enable-automation`, with
+a user agent free of `HeadlessChrome` and `Electron/` tokens, and with every login origin in the
+proxy bypass list so it never goes through the inspecting proxy. The definition is one file,
+`crates/ah-credentials/data/login-browser-posture.json`, read by the Rust `LoginBrowserPosture`
+and by the Playwright harness, which launches Chromium with it today. No Rust browser launcher
+consumes `LoginBrowserPosture` yet (there is no Rust browser transport; see
+`issues/2026-10-23-no-rust-login-transport-can-type-into-a-provider-page.org`). It suppresses those signals and nothing else:
+fingerprint stability, a warmed profile, human cadence and the stock-Chrome fallback for session
+use remain future work, and whether a real vendor accepts the posture is a live question.
+
 ## Escalation Surfaces
 
 Serves: CRED-AREQ5.
