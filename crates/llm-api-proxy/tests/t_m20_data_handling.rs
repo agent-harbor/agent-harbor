@@ -189,8 +189,8 @@ fn t_smoke_capture_preset_refused_under_grant() {
     );
     let wrote_entries = entries(dir4.path());
     assert!(
-        wrote_entries.iter().any(|name| name == "ca-key.pem"),
-        "a launch that passes every gate must write the CA key, or the zero-entry \
+        wrote_entries.iter().any(|name| name == "ca.pem"),
+        "a launch that passes every gate must write the CA certificate, or the zero-entry \
          assertions above are vacuous; got {wrote_entries:?} stderr={}",
         String::from_utf8_lossy(&wrote.stderr)
     );
@@ -306,7 +306,7 @@ fn t_third_party_sentinel_sweep() {
     //
     // So the sweep is given a tree with real artifacts in it: a TRUSTED-LOCAL
     // launch, with the same sentinel declared and `--plaintext-artifacts` asked
-    // for, which gets past every gate and writes a CA, a CA key, `launcher.json`,
+    // for, which gets past every gate and writes a CA certificate, `launcher.json`,
     // `captures.ndjson` and `plaintext/`. One variable separates it from Part A —
     // the grant marker — so the pair is also what shows the writer exists at all.
     let trusted = tempfile::tempdir().expect("tempdir");
@@ -326,7 +326,7 @@ fn t_third_party_sentinel_sweep() {
     let trusted_stdout = String::from_utf8_lossy(&trusted_out.stdout).into_owned();
     let trusted_stderr = String::from_utf8_lossy(&trusted_out.stderr).into_owned();
     assert!(
-        entries(trusted.path()).iter().any(|name| name == "ca-key.pem"),
+        entries(trusted.path()).iter().any(|name| name == "ca.pem"),
         "the trusted-local launch must write real artifacts, or the sweep below reads nothing \
          and its clean result is about the sweep; got {:?} stderr={trusted_stderr}",
         entries(trusted.path())
@@ -505,10 +505,10 @@ fn t_third_party_sentinel_sweep() {
     );
     // THE FIGURE THE FIRST VERSION OF THIS TEST DID NOT ASSERT. `read 0 files` is a
     // measurement that did not happen, and `hits.is_empty()` is satisfied by it.
-    // Four is the floor: the trusted-local launch writes `ca-cert.pem`,
-    // `ca-key.pem`, `launcher.json` and `captures.ndjson`.
+    // Three is the floor: the trusted-local launch writes `ca.pem`, `launcher.json`
+    // and `captures.ndjson` (the CA key stays in the proxy process, RLP-AREQ3).
     assert!(
-        budget.files >= 4,
+        budget.files >= 3,
         "the sweep read {} files; an empty result over too few files is not a clean bill",
         budget.files
     );
@@ -832,7 +832,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
 ///
 /// Every refused invocation supplies `--route`, the last check before
 /// `create_dir_all` + `generate_ca`, so the broker flag is the only thing that
-/// stops it. The positive control drops just that flag and must write the CA key;
+/// stops it. The positive control drops just that flag and must write the CA certificate;
 /// without it, the refusals are consistent with a launcher that refuses everything.
 #[cfg(not(unix))]
 #[test]
@@ -895,8 +895,8 @@ fn t_credential_broker_flags_are_refused_where_there_is_no_broker() {
         "a launch that names no broker must not be refused for one: {err}"
     );
     assert!(
-        entries(d.path()).iter().any(|name| name == "ca-key.pem"),
-        "the control must get far enough to write the CA key, or the refusals above prove \
+        entries(d.path()).iter().any(|name| name == "ca.pem"),
+        "the control must get far enough to write the CA certificate, or the refusals above prove \
          nothing; got {:?} stderr={err}",
         entries(d.path())
     );

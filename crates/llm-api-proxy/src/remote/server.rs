@@ -196,6 +196,10 @@ pub struct RemoteProxyConfig {
     pub listen_addr: SocketAddr,
     /// The CA state directory.
     pub state_dir: PathBuf,
+    /// Where the CA key is kept (RLP-AREQ3): the OS secret store, with
+    /// whether a host without one may fall back to `ca-key.pem`; `None`
+    /// keeps the key in `ca-key.pem` (a debug build under a test harness).
+    pub ca_key_store: Option<(Arc<dyn ah_proxy_ca_custody::CaKeyStore>, bool)>,
     /// Names the listener is reachable under; its certificate covers them
     /// and the CA permits them. At least one is required.
     pub public_names: Vec<PublicName>,
@@ -566,7 +570,12 @@ impl RemoteProxyServer {
             issuers: Arc::new(issuers),
         };
         let capture_root = config.state_dir.clone();
-        let state = CaStateDir::new(config.state_dir);
+        let state = match config.ca_key_store {
+            Some((store, file_fallback)) => {
+                CaStateDir::new(config.state_dir).with_key_store(store, file_fallback)
+            }
+            None => CaStateDir::new(config.state_dir),
+        };
         let (ca, generated_ca) = state.load_or_generate(&settings.public_names)?;
         // After the CA load: that checked the state directory is private.
         let capture_sessions = CaptureSessions::open(&capture_root, config.capture_session_limits)

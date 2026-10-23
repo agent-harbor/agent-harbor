@@ -2155,6 +2155,7 @@
     "posix",
     "postcard",
     "postexec",
+    "postflight",
     "Postgre",
     "postinst",
     "postmarkapp",

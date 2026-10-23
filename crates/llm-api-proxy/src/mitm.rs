@@ -886,6 +886,29 @@ impl TlsMitmProxy {
         })
     }
 
+    /// [`Self::bind`] with CA material the caller holds in memory:
+    /// `config.ca_cert_path` and `config.ca_key_path` are not read, so the
+    /// signing key never needs a file (RLP-AREQ3,
+    /// `specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody).
+    pub async fn bind_with_ca(
+        config: TlsMitmConfig,
+        ca_cert_pem: &str,
+        ca_key_pem: &str,
+    ) -> Result<Self> {
+        let listen_addr = config.listen_addr;
+        let task_tracker = config.task_tracker.clone();
+        let interceptor = MitmInterceptor::from_config_with_ca(config, ca_cert_pem, ca_key_pem)?;
+        let listener = TcpListener::bind(listen_addr)
+            .await
+            .with_context(|| format!("bind MITM listener {}", listen_addr))?;
+
+        Ok(Self {
+            listener,
+            interceptor,
+            task_tracker,
+        })
+    }
+
     /// Return the actual local address. This is useful when binding port 0.
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.listener.local_addr()?)
@@ -1129,12 +1152,20 @@ fn write_ca_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 /// function must not unilaterally make the directory owner-only; the `0600`
 /// on the key is what keeps the signing material private either way.
 pub fn write_ca_to_dir(ca: &GeneratedCa, dir: &Path) -> Result<(PathBuf, PathBuf)> {
-    std::fs::create_dir_all(dir)?;
-    let cert_path = dir.join("ca.pem");
+    let cert_path = write_ca_cert_to_dir(&ca.cert_pem, dir)?;
     let key_path = dir.join("ca-key.pem");
-    write_ca_file(&cert_path, ca.cert_pem.as_bytes(), 0o644)?;
     write_ca_file(&key_path, ca.key_pem.as_bytes(), 0o600)?;
     Ok((cert_path, key_path))
+}
+
+/// Write only the CA **certificate** to `dir` as `ca.pem` (mode `0644`), for
+/// a process that keeps the signing key in memory (`raw-tls-mitm-launch`,
+/// RLP-AREQ3). The child's trust environment needs the certificate alone.
+pub fn write_ca_cert_to_dir(cert_pem: &str, dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let cert_path = dir.join("ca.pem");
+    write_ca_file(&cert_path, cert_pem.as_bytes(), 0o644)?;
+    Ok(cert_path)
 }
 
 #[derive(Clone)]
