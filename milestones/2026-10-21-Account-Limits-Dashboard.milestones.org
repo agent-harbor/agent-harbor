@@ -1444,6 +1444,15 @@
       daemon_vault_sync_wiring, credentials_commands and the daemon and
       credentials unit tests 168 of 168. cargo clippy --all-targets of the
       five touched crates is clean.
+      Review rerun (2026-10-23, after merging =origin/agents= at
+      =0ba789c602=, same harness): the same selection plus the =ah-cli=
+      access-point unit tests, 1133 of 1137 (the 3 known
+      config_precedence_integration failures and the intermittent
+      =e2e_account_limits_responses_contain_no_secret_bytes=, see Review);
+      =hosted_boot_pg= under =scripts/with-ephemeral-postgres.sh= 43 of 43.
+      Both mutations of the review's fixes 1 and 3 fail their tests.
+      clippy of the touched crates, and of =ah-account-limits= with and
+      without =test-support=, is clean.
     - *Platform lock.* =platform/Cargo.lock= lists =ah-account-limits=, so
       it gains the crate's four new dependencies (async-trait, httpdate,
       reqwest, url; nothing else changes). Like AL1's, it lands as a
