@@ -1491,9 +1491,13 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
 /// control state, which only `MockServerDependencies` (the `mock_server`
 /// binary) sets; `DefaultServerDependencies`, which the daemon and every real
 /// server use, leaves it unset. This proves the real server does not answer
-/// them, whoever asks, and that its rows survive a "reset". The second half
-/// is the control: the same requests against the mock server succeed, so the
-/// 404s are not an artefact of a misspelled path.
+/// them, whoever asks, and that its rows survive a "reset". The seed carries
+/// a refresh script (AL11b), which on the mock server writes a credential and
+/// installs a refresh scheduler: on the real server the stored credential is
+/// unchanged after the seed and the reset, and no scheduler answers its
+/// refresh routes. The second half is the control: the same requests against
+/// the mock server succeed (the script stores its credential and the reset
+/// removes it), so the 404s are not an artefact of a misspelled path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
     let server = start_server(None).await;
@@ -1501,7 +1505,22 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
     let http = client();
     let gui = format!("AhUiToken {}", server.gui_token());
     let before = get_json(&http, &server.url(""), &gui).await;
-    let seed = serde_json::json!({ "windows": [], "credentials": [] });
+    // The seed carries a refresh script (AL11b): on the mock server it writes
+    // a credential into the registry and installs a refresh scheduler, so on
+    // a real server it must reach neither.
+    let seed = serde_json::json!({
+        "windows": [],
+        "credentials": [],
+        "registry": [{ "agent": "claude", "name": "work-a" }],
+        "refresh": {
+            "answers": { "claude:work-a": [{ "outcome": "ok", "windows": [] }] },
+        },
+    });
+    let work_a = account("work-a", AgentSoftware::Claude);
+    let stored_before =
+        ah_credentials::storage::read_account_credentials(&server.credentials, &work_a, None)
+            .await
+            .expect("the fixture credential");
 
     for authorization in [None, Some(gui.as_str())] {
         let requests = [
@@ -1548,10 +1567,39 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
         before["accounts"].to_string().matches("\"window_kind\"").count(),
         "every window is still there"
     );
+    // Neither the seed nor the reset touched the stored credential. The
+    // values are compared, never printed: they hold the secret markers.
+    let stored_after =
+        ah_credentials::storage::read_account_credentials(&server.credentials, &work_a, None)
+            .await
+            .expect("the fixture credential survives the reset");
+    assert!(
+        stored_after == stored_before,
+        "the stored credential of claude:work-a changed"
+    );
+    // And no refresh scheduler was installed: this server runs none, so its
+    // refresh routes still answer 503.
+    for route in ["/claude%3Awork-a/refresh", "/refresh"] {
+        let (status, _) = post_refresh(&http, &server.url(route), &gui).await;
+        log.record(format_args!("real server POST {route}: {status}"));
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{route}: a refresh scheduler was installed"
+        );
+    }
 
-    // Control: the mock server mounts the same routes.
+    // Control: the mock server mounts the same routes, and the same seed
+    // scripts a refresh there. Its registry is a temporary directory, as the
+    // `mock_server` binary's is.
+    let mock_registry_dir = tempfile::tempdir().expect("tempdir");
+    let mock_registry = CredentialsConfig {
+        storage_path: Some(mock_registry_dir.path().join("credentials")),
+        ..CredentialsConfig::default()
+    };
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        credential_registry: Some(mock_registry.clone()),
         ..ServerConfig::default()
     };
     let deps = ah_rest_server::mock_dependencies::MockServerDependencies::new(config.clone())
@@ -1586,7 +1634,7 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
         .expect("redeem request");
     log.record(format_args!("mock server redeem: {}", redeemed.status()));
     assert_eq!(redeemed.status(), StatusCode::SEE_OTHER);
-    let (status, _, _) = read(
+    let (status, body, _) = read(
         http.post(format!("{mock_base}/__mock__/account-limits"))
             .json(&seed)
             .send()
@@ -1595,6 +1643,17 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "the mock server seeds");
+    let seeded: Value = serde_json::from_str(&body).expect("JSON");
+    assert_eq!(
+        seeded["refresh_accounts"], 1,
+        "the mock server scripted the refresh"
+    );
+    assert!(
+        ah_credentials::storage::read_account_credentials(&mock_registry, &work_a, None)
+            .await
+            .is_ok(),
+        "the mock server stored the scripted credential"
+    );
     let (status, _, _) = read(
         http.delete(format!("{mock_base}/__mock__/account-limits"))
             .send()
@@ -1603,6 +1662,12 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "the mock server resets");
+    assert!(
+        ah_credentials::storage::read_account_credentials(&mock_registry, &work_a, None)
+            .await
+            .is_err(),
+        "the mock server's reset removed the scripted credential"
+    );
     mock_handle.abort();
 }
 
