@@ -352,10 +352,14 @@ mod tests {
     /// Tests should run against both modes to ensure full coverage:
     /// - InMemory: Pure in-memory operations, no host filesystem interaction
     /// - HostFs: Uses host filesystem for backstore, exercises LowerFs code paths
+    /// - Persistent: A persistent store served through the branch view, as a
+    ///   sandbox session uses it (`specs/AgentHarborFS/AgentHarborFS-Persistence.md`
+    ///   § The interpose transport). Needs FUSE for the branch view.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum BackstoreMode {
         InMemory,
         HostFs,
+        Persistent,
     }
 
     impl std::fmt::Display for BackstoreMode {
@@ -363,6 +367,7 @@ mod tests {
             match self {
                 BackstoreMode::InMemory => write!(f, "InMemory"),
                 BackstoreMode::HostFs => write!(f, "HostFs"),
+                BackstoreMode::Persistent => write!(f, "Persistent"),
             }
         }
     }
@@ -372,6 +377,9 @@ mod tests {
     struct DaemonHandle {
         daemon: std::process::Child,
         socket_path: std::path::PathBuf,
+        /// The branch view a `Persistent` daemon mounts; it is stopped with
+        /// SIGTERM so it unmounts the view and commits.
+        branch_view: Option<std::path::PathBuf>,
         #[allow(dead_code)]
         temp_dir: TempDir,
     }
@@ -384,10 +392,28 @@ mod tests {
 
     impl Drop for DaemonHandle {
         fn drop(&mut self) {
+            if self.branch_view.is_some() {
+                // SIGTERM: the daemon commits and unmounts its branch view.
+                unsafe { libc::kill(self.daemon.id() as i32, libc::SIGTERM) };
+                let _ = self.daemon.wait();
+                remove_env_var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW");
+                remove_env_var("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT");
+                return;
+            }
             // Stop daemon gracefully
             let _ = self.daemon.kill();
             let _ = self.daemon.wait();
         }
+    }
+
+    /// Whether `mode` cannot run on this host: a `Persistent` session needs
+    /// FUSE for its branch view. Records the skip.
+    fn mode_unavailable(mode: BackstoreMode, test_name: &str) -> bool {
+        if mode == BackstoreMode::Persistent && !Path::new("/dev/fuse").exists() {
+            ci_skip_tracker::record_skipped_test(test_name, "/dev/fuse is unavailable");
+            return true;
+        }
+        false
     }
 
     /// Start a daemon with the specified backstore mode and test directory.
@@ -424,6 +450,49 @@ mod tests {
                     .arg(test_dir)
                     .arg(&socket_path);
             }
+            BackstoreMode::Persistent => {
+                // A persistent store, mounted through the branch view the
+                // shim opens declined opens and runs exec through.
+                let store = temp_dir.path().join("store");
+                let view = temp_dir.path().join("view");
+                fs::create_dir(&view).unwrap();
+                cmd.arg("--backstore-mode")
+                    .arg("Persistent")
+                    .arg("--backstore-root")
+                    .arg(&store)
+                    .arg("--branch-view")
+                    .arg(&view)
+                    .arg("--lower-dir")
+                    .arg(test_dir)
+                    .arg(&socket_path);
+                let mut daemon = cmd.spawn().expect("failed to start daemon");
+                let branch_dir = view.join("branches").join("0000000000000000");
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                while !(socket_path.exists() && branch_dir.exists()) {
+                    if let Ok(Some(status)) = daemon.try_wait() {
+                        panic!("the daemon exited before serving its branch view: {status}");
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the daemon did not mount its branch view"
+                    );
+                    thread::sleep(Duration::from_millis(50));
+                }
+                set_env_var(
+                    "AGENTHARBORFS_INTERPOSE_BRANCH_VIEW",
+                    branch_dir.to_str().unwrap(),
+                );
+                set_env_var(
+                    "AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT",
+                    branch_dir.to_str().unwrap(),
+                );
+                return DaemonHandle {
+                    daemon,
+                    socket_path,
+                    branch_view: Some(view),
+                    temp_dir,
+                };
+            }
         }
 
         let daemon = cmd.spawn().expect("failed to start daemon");
@@ -434,6 +503,7 @@ mod tests {
         DaemonHandle {
             daemon,
             socket_path,
+            branch_view: None,
             temp_dir,
         }
     }
@@ -646,7 +716,11 @@ mod tests {
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
+    #[case(BackstoreMode::Persistent)]
     fn interpose_end_to_end_file_operations(#[case] mode: BackstoreMode) {
+        if mode_unavailable(mode, "interpose_end_to_end_file_operations") {
+            return;
+        }
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -764,7 +838,11 @@ mod tests {
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
+    #[case(BackstoreMode::Persistent)]
     fn interpose_end_to_end_directory_operations(#[case] mode: BackstoreMode) {
+        if mode_unavailable(mode, "interpose_end_to_end_directory_operations") {
+            return;
+        }
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -880,7 +958,11 @@ mod tests {
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
+    #[case(BackstoreMode::Persistent)]
     fn interpose_end_to_end_readlink_operations(#[case] mode: BackstoreMode) {
+        if mode_unavailable(mode, "interpose_end_to_end_readlink_operations") {
+            return;
+        }
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -977,7 +1059,11 @@ mod tests {
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
+    #[case(BackstoreMode::Persistent)]
     fn interpose_end_to_end_metadata_operations(#[case] mode: BackstoreMode) {
+        if mode_unavailable(mode, "interpose_end_to_end_metadata_operations") {
+            return;
+        }
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1058,7 +1144,11 @@ mod tests {
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
+    #[case(BackstoreMode::Persistent)]
     fn interpose_end_to_end_namespace_operations(#[case] mode: BackstoreMode) {
+        if mode_unavailable(mode, "interpose_end_to_end_namespace_operations") {
+            return;
+        }
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1266,6 +1356,152 @@ cat lower.txt
             "inner\n"
         );
         stop(daemon);
+    }
+
+    /// The persistent store an interpose session writes to survives the
+    /// daemon being killed, and has one owner
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md` § Testing, items 1
+    /// and 6, over the interpose transport): a shell under the shim writes,
+    /// the daemon is SIGKILLed past the commit interval, and a restarted
+    /// daemon serves what was written; while the first daemon runs, a second
+    /// one on the same store refuses to start. The real daemon, shim and
+    /// branch view; no mocks.
+    #[test]
+    fn interpose_persistent_store_survives_sigkill_and_has_one_owner() {
+        let _lock = match ENV_GUARD.lock() {
+            Ok(lock) => lock,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !std::path::Path::new("/dev/fuse").exists() {
+            ci_skip_tracker::record_skipped_test(
+                "interpose_persistent_store_survives_sigkill_and_has_one_owner",
+                "/dev/fuse is unavailable",
+            );
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("lower.txt"), "from the host\n").unwrap();
+        let store = dir.path().join("store");
+
+        let start = |name: &str, view: Option<&Path>| -> std::process::Child {
+            let socket = dir.path().join(format!("{name}.sock"));
+            let mut cmd = Command::new(find_daemon_path());
+            cmd.arg(&socket)
+                .arg("--lower-dir")
+                .arg(&workspace)
+                .arg("--backstore-mode")
+                .arg("Persistent")
+                .arg("--backstore-root")
+                .arg(&store);
+            if let Some(view) = view {
+                fs::create_dir_all(view).unwrap();
+                cmd.arg("--branch-view").arg(view);
+            }
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(fs::File::create(dir.path().join(format!("{name}.log"))).unwrap());
+            cmd.spawn().expect("start the daemon")
+        };
+        let wait_up = |name: &str, child: &mut std::process::Child, branch_dir: &Path| {
+            let socket = dir.path().join(format!("{name}.sock"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !(socket.exists() && branch_dir.exists()) {
+                let log = || {
+                    fs::read_to_string(dir.path().join(format!("{name}.log"))).unwrap_or_default()
+                };
+                if let Ok(Some(status)) = child.try_wait() {
+                    panic!("the daemon exited ({status}): {}", log());
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the daemon did not come up: {}",
+                    log()
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        let view1 = dir.path().join("view1");
+        let branch1 = view1.join("branches").join("0000000000000000");
+        let mut first = start("first", Some(&view1));
+        wait_up("first", &mut first, &branch1);
+
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; echo committed > after-kill.txt; mkdir kept; echo inner > kept/inner.txt")
+            .current_dir(&workspace)
+            .env("PWD", &workspace)
+            .env(PRELOAD_ENV, find_shim_path())
+            .env(
+                "AGENTHARBORFS_INTERPOSE_SOCKET",
+                dir.path().join("first.sock"),
+            )
+            .env("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT", &workspace)
+            .env("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", &branch1)
+            .env("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW", &branch1)
+            .env("AGENTHARBORFS_INTERPOSE_ALLOWLIST", "*")
+            .env("AGENTHARBORFS_INTERPOSE_FAIL_FAST", "1")
+            .output()
+            .expect("run a shell under the shim");
+        assert!(
+            output.status.success(),
+            "the shell failed: {}\nstderr: {}\ndaemon log: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            fs::read_to_string(dir.path().join("first.log")).unwrap_or_default()
+        );
+
+        // Single owner: a second daemon on the owned store refuses to start.
+        let mut second = start("second", None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let refused = loop {
+            if let Some(status) = second.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = second.kill();
+                let _ = second.wait();
+                panic!("a second daemon served an owned store");
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(!refused.success(), "a second daemon served an owned store");
+        let second_log = fs::read_to_string(dir.path().join("second.log")).unwrap_or_default();
+        assert!(
+            second_log.contains("owned by another process"),
+            "the second daemon failed for another reason: {second_log}"
+        );
+
+        // Past the commit interval, the daemon dies hard.
+        thread::sleep(Duration::from_secs(3));
+        first.kill().unwrap();
+        let _ = first.wait();
+        // The killed daemon's view is left mounted with no server; detach it.
+        let _ = Command::new("fusermount3").arg("-u").arg("-z").arg(&view1).status();
+
+        let view2 = dir.path().join("view2");
+        let branch2 = view2.join("branches").join("0000000000000000");
+        let mut third = start("third", Some(&view2));
+        wait_up("third", &mut third, &branch2);
+        let read = |rel: &str| fs::read_to_string(branch2.join(rel));
+        let after_kill = read("after-kill.txt");
+        let inner = read("kept/inner.txt");
+        let lower = read("lower.txt");
+        unsafe { libc::kill(third.id() as i32, libc::SIGTERM) };
+        let _ = third.wait();
+        assert_eq!(
+            after_kill.expect("a committed write was lost when the daemon was killed"),
+            "committed\n"
+        );
+        assert_eq!(inner.expect("a committed directory was lost"), "inner\n");
+        assert_eq!(lower.expect("the lower file"), "from the host\n");
+        for name in ["after-kill.txt", "kept"] {
+            assert!(
+                !workspace.join(name).exists(),
+                "{name} reached the workspace"
+            );
+        }
     }
 
     /// Start daemon for testing and return daemon process and socket path
