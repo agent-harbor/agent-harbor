@@ -238,14 +238,26 @@ impl AppState {
     }
 
     /// Script the usage endpoints (`GET /api/oauth/usage`,
-    /// `GET /backend-api/wham/usage`, `POST /v1internal:retrieveUserQuota`)
-    /// and reset their call counts.
+    /// `GET /backend-api/wham/usage`, `POST /v1internal:retrieveUserQuota`,
+    /// `POST /v1internal:loadCodeAssist`) and reset their call counts (the
+    /// token endpoints' counts too) and recorded requests.
     pub fn set_usage_script(&self, script: crate::usage::UsageScript) {
         self.with_usage(|usage| {
             usage.script = script;
             usage.calls.clear();
             usage.last_headers.clear();
+            usage.last_bodies.clear();
         });
+    }
+
+    /// The body of the last request `fixture` received, for the endpoints
+    /// that take one (the Gemini RPCs): parsed JSON, or a JSON string of the
+    /// raw text when it was not JSON. `None` before its first.
+    pub fn usage_request_body(
+        &self,
+        fixture: crate::usage::UsageFixture,
+    ) -> Option<serde_json::Value> {
+        self.with_usage(|usage| usage.last_bodies.get(fixture.as_str()).cloned())
     }
 
     /// The headers of the last request `fixture` received (names, and values
@@ -387,12 +399,22 @@ pub fn build_router(state: AppState) -> Router {
         // (Account Limits Dashboard AL8).
         .route("/api/oauth/usage", get(usage::anthropic_usage))
         .route("/backend-api/wham/usage", get(usage::chatgpt_usage))
-        .route("/v1internal:retrieveUserQuota", post(usage::gemini_quota))
+        // The Code Assist RPCs (`/v1internal:<method>`). The router reads a
+        // `:` in a path as the start of a parameter, so one route takes every
+        // `/v1internal…` path and `usage::code_assist_rpc` dispatches on the
+        // method name.
+        .route(
+            "/v1internal:rpc",
+            post(usage::code_assist_rpc).get(usage::code_assist_rpc_get),
+        )
         .route("/api/usage/script", post(usage::set_script))
         .route("/api/usage/calls", get(usage::calls))
-        // The Anthropic OAuth token endpoint, which only counts its calls:
-        // collectors must never refresh (Account Limits Dashboard AL12).
+        // The providers' OAuth token endpoints, which only count their calls:
+        // collectors must never refresh (Account Limits Dashboard AL12 and
+        // AL12b).
         .route("/v1/oauth/token", post(usage::anthropic_oauth_token))
+        .route("/oauth/token", post(usage::openai_oauth_token))
+        .route("/token", post(usage::google_oauth_token))
         // Soft-credential warm-start probe + login-ceremony witness
         // (Credential-Automation M15 Tier 2a hermetic counterpart).
         .route(

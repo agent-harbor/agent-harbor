@@ -509,8 +509,11 @@ pub mod refresh_reason {
     /// This device already made its calls to the provider host this minute;
     /// retry at `until_ms`.
     pub const HOST_CAP: &str = "host_cap";
-    /// No collector supports the account yet: a Claude setup token, a Codex
-    /// or Gemini account until their collectors land, an API key.
+    /// No collector supports the account: a Claude setup token, an API key,
+    /// a ChatGPT login without its account id, a Gemini login with no Code
+    /// Assist setup. With the `detail` `collectors_disabled`, a collector
+    /// would support it but this device's configuration
+    /// (`credentials.account-limits.collectors`) does not allow its class.
     pub const NO_COLLECTOR: &str = "no_collector";
     /// The account's access token has expired; the agent refreshes it the
     /// next time it runs (collectors never refresh a credential).

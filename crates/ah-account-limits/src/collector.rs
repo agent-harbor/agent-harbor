@@ -159,6 +159,13 @@ pub struct AccountRef {
     /// when it does not. A collector whose endpoint requires a scope does not
     /// call with a credential known to lack it.
     pub oauth_scopes: Option<Vec<String>>,
+    /// The Google Cloud project a Gemini CLI login is configured to use
+    /// (Gemini CLI reads it from `GOOGLE_CLOUD_PROJECT` or
+    /// `GOOGLE_CLOUD_PROJECT_ID`), when the stored credential states one;
+    /// `None` otherwise. An identifier, not a credential: the Code Assist
+    /// collector names it in `loadCodeAssist` and falls back to it when the
+    /// service names no project of its own.
+    pub google_cloud_project: Option<String>,
 }
 
 impl AccountRef {
@@ -286,6 +293,17 @@ pub trait AccountLimitCollector: Send + Sync {
     /// in-flight call and a bounded rate per host and device.
     fn host(&self, account: &AccountRef) -> String;
 
+    /// How many requests one collection of `account` sends to [`Self::host`]
+    /// at most. The per-host cap bounds *calls* to a provider host (spec §
+    /// Refresh scheduler, "at most 6 calls per minute per host"), so the
+    /// scheduler takes this many of the host's slots for one collection. The
+    /// default is one; a collector whose collection is several requests
+    /// (Code Assist's `loadCodeAssist` then `retrieveUserQuota`) says so.
+    fn calls_per_collection(&self, account: &AccountRef) -> usize {
+        let _ = account;
+        1
+    }
+
     /// The account-wide windows a collection of `account` produces, as
     /// `(kind, scope)`. When a fresh rank-1 observation of each already
     /// exists the scheduler skips the call (spec § Refresh scheduler, rule
@@ -328,6 +346,7 @@ mod tests {
             headers,
             access_expires_at_ms: Some(1_000),
             oauth_scopes: None,
+            google_cloud_project: None,
         };
         let printed = format!("{account:?}");
         assert!(

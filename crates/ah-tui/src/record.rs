@@ -1228,6 +1228,7 @@ mod session_metadata_tests {
             initial_input_submit_delay_ms: 500,
             native_tui_auto_answer: false,
             session_state_dir: None,
+            agent_home: None,
             auto_answer: None,
             safety_prompt_notifier: None,
         }
@@ -3594,6 +3595,33 @@ pub struct RecordArgs {
         env = "AH_AUTO_ANSWER"
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// The HOME the agent will really be presented, as the LAUNCHER resolved
+    /// it (milestone S4 of `specs/Agent-Safety-Prompts.md`).
+    ///
+    /// The recorder cannot see it otherwise, and that matters for exactly one
+    /// reason: a launcher that provisions an isolated home *inside* its own
+    /// launch (`AgentLaunchConfig::uses_isolated_home`) presents a home the
+    /// recorded child's `--env HOME=...` does not name, so the session's
+    /// removal policy would protect the recorder's home instead of the
+    /// agent's. The agent's home would then be covered only by the
+    /// writable-root rule — a removal outside every writable root is denied —
+    /// rather than as a critical path with its own criticality, which is what
+    /// the spec's `Criticality::Home` is for.
+    ///
+    /// It is the launcher's *resolved* path, not a flag: the launcher derives
+    /// it the same way `ah agent start` does
+    /// (`AgentStartArgs::managed_agent_home_path`), one level before it spawns
+    /// the recorder. Unset means the recorder falls back to what the child's
+    /// environment names, which is the right answer whenever the launcher is
+    /// told the home with `--env HOME=...`.
+    #[arg(
+        long = "agent-home",
+        value_name = "DIR",
+        hide = true,
+        env = "AH_AGENT_HOME"
+    )]
+    pub agent_home: Option<String>,
 
     /// The Class 1 publisher a safety prompt the gate refused is announced
     /// through, resolved by the launcher the way `anti_halting` is.
@@ -7129,10 +7157,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // attaching the policy have to happen together, which is why both are
     // decided here, before the bridge starts and long before the agent can
     // run anything. @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-    let mut session_safety = crate::session_safety::SessionSafety::prepare(
+    //
+    // The headless surface's transport is allocated here too, with the same
+    // allocator and the same `sun_path` budget as the session's other
+    // endpoints. It is only a PATH at this point: nothing listens on it until
+    // the enforcement self-test has run, because the gate the host-side server
+    // answers under has to carry that measurement
+    // (`SessionSafety::serve_headless_gate`). The owner must outlive the
+    // server, which is why it is bound to a name here rather than inlined.
+    let safety_prompt_socket_scope =
+        match allocate_scoped_recorder_socket("safety-", "safety-prompt.sock") {
+            Ok(scope) => Some(scope),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not allocate this session's safety-prompt endpoint; a headless agent \
+                     gets no permission-prompt host and its safety prompts are denied rather \
+                     than answered"
+                );
+                None
+            }
+        };
+    let mut session_safety = crate::session_safety::SessionSafety::prepare_with_headless_socket(
         &args,
         workspace_root.as_deref(),
         &cmdtrace_socket_path,
+        safety_prompt_socket_scope.as_ref().map(|scope| scope.path()),
     );
     let mut cmdtrace_bridge_config = CommandTraceBridgeConfig::new(cmdtrace_socket_path.clone());
     if let Some(policy) = session_safety.as_ref().map(|safety| safety.policy.clone()) {
@@ -7257,6 +7307,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         if inject_command_trace_shim {
             pty_config.env_vars.extend(safety.child_env());
             safety.run_self_test(&pty_config.env_vars);
+            // After the self-test, never before: the host-side gate answers
+            // under the gate this process built, and that gate carries the
+            // verdict measured just now rather than reading it back off a
+            // directory (specs/Agent-Safety-Prompts.md § "Who may write the
+            // evidence").
+            safety.serve_headless_gate();
         } else {
             warn!(
                 session_id = ?args.session_id,

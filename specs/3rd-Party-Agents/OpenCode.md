@@ -248,6 +248,34 @@ subscription_backed: true # ChatGPT, SuperGrok, Copilot, OpenCode Go
 multi_executor: per-executor # rotating logins; Zen/Go keys are shareable
 ```
 
+### Agent Harbor: stored accounts and the remote LLM proxy
+
+Implemented for gap G5 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md)
+(decision Q39 of [Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)):
+
+- `ah credentials import opencode [NAME]` reads `OPENCODE_AUTH_CONTENT` (when it holds JSON) or
+  `auth.json` and stores one account per servable login: Zen, Go and Copilot logins and
+  OpenAI/Anthropic/Google keys as `opencode` accounts (OpenCode's own entry); the ChatGPT login as
+  a held `codex` login and the SuperGrok login as a held `grok` login, on the remote LLM proxy host
+  only, where custody retires OpenCode's `auth.json` after a per-file confirmation
+  ([CLI/credentials.md § add / import](../CLI/credentials.md#ah-credentials-add--import)).
+  `ah credentials add opencode` is refused.
+- In remote mode the proxy selects an OpenCode session's account among its `opencode` accounts and
+  the held Codex and grok logins. The device's OpenCode receives a placeholder in its own
+  `auth.json` layout in `OPENCODE_AUTH_CONTENT` (refresh token and key `ah-proxy-managed`,
+  `expires` a year ahead in milliseconds, the held login's `accountId`), so nothing is read from
+  or written to its `auth.json` at launch. The proxy presents the Zen or Go key on `opencode.ai`
+  in whichever of `Authorization: Bearer`, `x-api-key` and `x-goog-api-key` the request carries,
+  the Copilot token on `api.githubcopilot.com` (routed for such a session only), and the held
+  ChatGPT and SuperGrok tokens on `chatgpt.com` and `api.x.ai`. OpenCode's own refresh of a
+  placeholder (`POST auth.openai.com/oauth/token` or `auth.x.ai/oauth2/token`, form-encoded) is
+  answered by the proxy and never reaches the provider.
+- Verified with the real OpenCode 1.19.0 on Linux (`held_login_remote_launch_e2e.rs`): a turn on a
+  held ChatGPT login with a forced placeholder refresh, and a turn on a Zen key. Hermetic runs set
+  `OPENCODE_DISABLE_MODELS_FETCH`, `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_LSP_DOWNLOAD`
+  and `OPENCODE_DISABLE_SHARE`; `OPENCODE_DISABLE_DEFAULT_PLUGINS` must not be set, because it also
+  disables the ChatGPT (`CodexAuthPlugin`) and SuperGrok plugins.
+
 ### Agent Harbor Output Options Mapping
 
 OpenCode has partial support for different output modes.

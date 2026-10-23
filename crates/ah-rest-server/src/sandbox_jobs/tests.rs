@@ -496,3 +496,6 @@ async fn capability_manifest_is_signed_and_labels_follow_availability() {
         .is_err()
     );
 }
+
+mod starting_points;
+mod starting_points_agentharborfs;

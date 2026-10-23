@@ -2879,6 +2879,14 @@ mod tests {
     /// Writes a synthetic app-bundle `Info.plist` (XML property list) into a
     /// fresh temp dir. `short_version` of `None` omits the
     /// `CFBundleShortVersionString` key altogether.
+    ///
+    /// Gated exactly as its two callers are
+    /// (`test_cursor_gui_version_from_synthetic_info_plist` and
+    /// `test_cursor_gui_version_falls_back_without_short_version_key`, both
+    /// `#[cfg(target_os = "macos")]`): an app bundle's `Info.plist` is a macOS
+    /// concept, so on every other host this helper has no caller and
+    /// `-D warnings` rejects it as dead code.
+    #[cfg(target_os = "macos")]
     fn synthetic_info_plist(short_version: Option<&str>) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let contents_dir = dir.path().join("Cursor.app/Contents");

@@ -2991,6 +2991,42 @@ pub struct AgentStartArgs {
     #[arg(long, default_value = "local")]
     pub sandbox_type: String,
 
+    /// Where this session's safety measurements live
+    /// (`specs/Agent-Safety-Prompts.md`).
+    ///
+    /// The recorder one level up chooses it and exports it as
+    /// `AH_SESSION_STATE_DIR`, because the party that BUILDS the sandbox is
+    /// this launcher and it is the only one that can measure the sandbox from
+    /// inside it. It is deliberately NOT forwarded into the sandbox's own
+    /// environment (`sandbox_parent_env_is_allowed` admits no `AH_SESSION_*`):
+    /// the gate's § "Who may write the evidence" rests on the sandboxed agent
+    /// never learning this path.
+    #[arg(
+        long = "session-state-dir",
+        value_name = "DIR",
+        hide = true,
+        env = "AH_SESSION_STATE_DIR"
+    )]
+    pub session_state_dir: Option<PathBuf>,
+
+    /// The posture a `--sandbox --sandbox-type local` launch builds.
+    ///
+    /// `dynamic` (the default, and the behaviour before this flag existed)
+    /// keeps the host's tree writable and gates reads interactively, which is
+    /// what an interactive agent keeping state under `$HOME` needs.
+    ///
+    /// `static` seals the whole mount tree read-only and re-opens only the
+    /// workspace, the private `/tmp` and the directories the launch binds
+    /// read-write. It is the posture the safety-prompt gate's third condition
+    /// is *satisfiable* in: the dynamic posture does not remount the host's
+    /// root read-only, so `ah_recorder::filesystem_sandbox`'s probe correctly
+    /// reports a writable host view there and every destructive-command prompt
+    /// parks (`specs/Agent-Safety-Prompts.md`, milestone S4). Choosing it
+    /// means the agent's `$HOME` is read-only unless the launch also isolates
+    /// it (`--home-isolation`), which binds the managed home read-write.
+    #[arg(long = "sandbox-mode", value_enum, default_value = "dynamic")]
+    pub sandbox_mode: crate::sandbox::SandboxModeArg,
+
     /// VM orchestrator backend to use when --sandbox-type vm is specified.
     ///
     /// Controls which hypervisor or VM management tool is used for VM-based
@@ -3594,6 +3630,205 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     "AH_STATIC_SYSCALL_INTERCEPTION_METHOD",
 ];
 
+// ---------------------------------------------------------------------------
+// The launcher-side safety preflight (milestone S4 of
+// specs/Agent-Safety-Prompts.md, deliverables (a) and (b))
+// ---------------------------------------------------------------------------
+
+/// Decide what sandbox verdict to record, given both measurements.
+///
+/// This is the one rule the S3 review demanded land together with the probe,
+/// and it is a pure function so it can be driven in both directions without
+/// building a sandbox: **a positive sandbox record must never coexist with a
+/// veto that is inert inside the sandbox.**
+///
+/// The recorder measures the veto from its own process, outside the sandbox.
+/// That proves the veto is live on the agent's *environment* — the shim is
+/// loaded, the socket answers, the policy refuses — and not that it is live in
+/// the agent's mount namespace, where the socket is reached across a
+/// read-only bind. If those two came apart, a session could be recorded as
+/// sandboxed while every destructive command the gate accepted ran with the
+/// sandbox as its only check. So when the in-sandbox measurement says the
+/// veto is not live, the probe's verdict is overridden to NEGATIVE with that
+/// reason, and the gate parks — which is the correct answer for a session
+/// whose veto does not reach inside it.
+///
+/// The override goes through `judge`'s own `launch_error` channel rather than
+/// through a second code path, so a negative recorded this way is
+/// indistinguishable, to every reader, from a probe that failed outright.
+#[cfg(target_os = "linux")]
+pub(crate) fn sandbox_verdict_to_record(
+    probe: &ah_recorder::filesystem_sandbox::FilesystemSandboxProbe,
+    report: &str,
+    timed_out: bool,
+    launch_error: Option<&str>,
+    veto: &ah_recorder::enforcement_self_test::SelfTestOutcome,
+) -> ah_recorder::filesystem_sandbox::SandboxProbeOutcome {
+    if veto.veto_live {
+        return probe.judge(report, timed_out, launch_error);
+    }
+    let reason = format!(
+        "the exec-time veto is NOT live inside this sandbox ({}), so a positive sandbox \
+         measurement must not be recorded: a safety prompt the gate accepted on it would run \
+         with the sandbox as its only check",
+        veto.reason
+    );
+    probe.judge(report, timed_out, Some(&reason))
+}
+
+/// Run the safety preflight **inside** `sandbox`, before the agent's own
+/// process configuration is installed, and record both verdicts on the
+/// session (milestone S4 of `specs/Agent-Safety-Prompts.md`, deliverables (a)
+/// and (b)).
+///
+/// Two measurements, one sandbox exec, because they have to be about the same
+/// sandbox:
+///
+/// 1. `ah_recorder::filesystem_sandbox`'s probe — the gate's third condition.
+///    It is run by whoever BUILDS the sandbox, which is this function and
+///    nobody else: `ah agent record` owns the PTY and the sockets the
+///    sandboxed agent connects back to, so it runs outside and cannot launch
+///    a command inside.
+/// 2. `ah_recorder::enforcement_self_test`'s canary, in the agent's own mount
+///    namespace. The recorder runs the same canary from its own process,
+///    which proves the veto is live on the agent's *environment*; this proves
+///    it is live where the agent will actually run, across the read-only bind
+///    the socket is reached over.
+///
+/// [`sandbox_verdict_to_record`] is what ties them together: a positive
+/// sandbox record is never written for a session whose veto is inert inside
+/// the sandbox.
+///
+/// Returns the sandbox, so the caller carries on with the agent's own launch.
+/// Nothing here is fatal: a preflight that could not run leaves no record,
+/// and a session with no record is not sandboxed as far as the gate is
+/// concerned — which is the same answer it gives today.
+#[cfg(target_os = "linux")]
+async fn record_safety_preflight(
+    mut sandbox: sandbox_core::Sandbox,
+    agent_process: &sandbox_core::ProcessConfig,
+    state_dir: &Path,
+    scratch: &Path,
+    host_home: &Path,
+    shell: &Path,
+) -> sandbox_core::Sandbox {
+    use ah_recorder::enforcement_self_test::EnforcementSelfTest;
+    use ah_recorder::filesystem_sandbox::FilesystemSandboxProbe;
+
+    if let Err(e) = fs::create_dir_all(scratch) {
+        tracing::warn!(
+            scratch = %scratch.display(),
+            error = %e,
+            "safety preflight: cannot create its scratch directory; no sandbox record will be \
+             written and every destructive-command prompt will park"
+        );
+        return sandbox;
+    }
+    let probe = match FilesystemSandboxProbe::prepare(scratch, host_home, shell) {
+        Ok(probe) => probe,
+        Err(e) => {
+            tracing::warn!(error = %e, "safety preflight: cannot prepare the sandbox probe");
+            return sandbox;
+        }
+    };
+    let canary = match EnforcementSelfTest::prepare(scratch, shell) {
+        Ok(canary) => canary,
+        Err(e) => {
+            tracing::warn!(error = %e, "safety preflight: cannot prepare the veto canary");
+            probe.clean_up();
+            return sandbox;
+        }
+    };
+    let canary_stderr = scratch.join("veto-canary.stderr");
+    let canary_status = scratch.join("veto-canary.status");
+    let _ = fs::remove_file(&canary_stderr);
+    let _ = fs::remove_file(&canary_status);
+    let (probe_script, canary_script) = match (probe.script(), canary.script()) {
+        (Ok(probe_script), Ok(canary_script)) => (probe_script, canary_script),
+        (probe_script, canary_script) => {
+            tracing::warn!(
+                probe = ?probe_script.err(),
+                canary = ?canary_script.err(),
+                "safety preflight: its own paths cannot be spelled in a shell script"
+            );
+            probe.clean_up();
+            return sandbox;
+        }
+    };
+    // The canary's stderr is captured to a file because this process execs the
+    // preflight as the sandbox's PID 1 with the launcher's own stdio: the
+    // refusal line has to be read back, not printed on the agent's terminal.
+    let script = format!(
+        "{probe_script}\n{{ {canary_script}; }} 2> '{stderr}'\nprintf '%s\\n' \"$?\" > \
+         '{status}'\n",
+        stderr = canary_stderr.display(),
+        status = canary_status.display(),
+    );
+
+    let mut preflight_process = agent_process.clone();
+    preflight_process.command = vec![
+        shell.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        script,
+    ];
+    sandbox = sandbox
+        .with_process_config(preflight_process)
+        .with_process_environment_policy(sandbox_core::ProcessEnvironmentPolicy::Clear);
+    let launch_error = match sandbox.exec_process_status().await {
+        Ok(status) => {
+            tracing::debug!(?status, "safety preflight: the in-sandbox run finished");
+            None
+        }
+        Err(e) => Some(e.to_string()),
+    };
+
+    let report = fs::read_to_string(probe.report_path()).unwrap_or_default();
+    let stderr = fs::read_to_string(&canary_stderr).unwrap_or_default();
+    let exit_code = fs::read_to_string(&canary_status)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok());
+    // `judge` is given `timed_out = false`: the sandbox exec has no bound of
+    // its own here, and a launch that failed is reported through
+    // `launch_error` instead, which `judge` already treats as "not
+    // sandboxed".
+    let veto = canary.judge(&stderr, exit_code, false);
+    let outcome = sandbox_verdict_to_record(&probe, &report, false, launch_error.as_deref(), &veto);
+    tracing::info!(
+        sandbox = %outcome.summary(),
+        veto = %veto.summary(),
+        state_dir = %state_dir.display(),
+        "safety preflight: measured this sandbox from inside it"
+    );
+    if let Err(e) = FilesystemSandboxProbe::record_on_session(state_dir, &outcome) {
+        tracing::warn!(error = %e, "safety preflight: cannot record the sandbox verdict");
+    }
+    if let Err(e) = EnforcementSelfTest::record_on_session(state_dir, &veto) {
+        tracing::warn!(error = %e, "safety preflight: cannot record the in-sandbox veto verdict");
+    }
+    probe.clean_up();
+    let _ = fs::remove_file(&canary_stderr);
+    let _ = fs::remove_file(&canary_status);
+    sandbox
+}
+
+/// The safety path's own variables that a sandboxed agent must be given, and
+/// the complete set of them (milestone S4 of
+/// `specs/Agent-Safety-Prompts.md`).
+///
+/// Two are what the command-trace shim inside the sandbox arms itself from;
+/// two are the headless surface's, and they cost nothing inside because the
+/// relay they point at holds no authority. Every other `AH_SAFETY_` variable
+/// in this repository belongs to the daemon's safety-action controller, not to
+/// this path, and one of those is a fleet secret — see
+/// [`sandbox_parent_env_is_allowed`] for why that makes this a list.
+#[cfg(target_os = "linux")]
+const SANDBOX_SAFETY_PATH_ENV_VARS: &[&str] = &[
+    ah_command_trace_proto::exec_veto::EXEC_VETO_ENV,
+    ah_command_trace_proto::exec_veto::EXEC_VETO_TIMEOUT_ENV,
+    ah_agents::safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV,
+    ah_agents::safety_permission_prompt::PERMISSION_PROMPT_RELAY_BIN_ENV,
+];
+
 #[cfg(target_os = "linux")]
 fn sandbox_parent_env_is_allowed(key: &str) -> bool {
     SANDBOX_RUNTIME_PARENT_ENV_VARS.contains(&key)
@@ -3603,6 +3838,35 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
         || crate::agent::managed_home_env::is_tool_cache_env_var(key)
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
+        // The exec-time veto's own switches (`AH_SAFETY_EXEC_VETO` and its
+        // timeout), so the command-trace shim inside the sandbox asks at all.
+        //
+        // Milestone S4 of specs/Agent-Safety-Prompts.md added this, and it had
+        // to be measured before it could be added rather than guessed at. The
+        // shim arms itself from `AH_SAFETY_EXEC_VETO` alone and fails CLOSED
+        // when it cannot get a verdict, so letting the variable cross while
+        // the socket was unreachable from inside would have refused every
+        // destructive-class command in every opt-in session — safe, and
+        // useless. The socket is reachable: its directory already crosses as
+        // one of the sandbox's IPC endpoint directories, and `connect(2)` to a
+        // socket inode is not turned into `EROFS` by a read-only mount, which
+        // `the_vetos_socket_is_reachable_from_inside_a_read_only_mount`
+        // (crates/ah-command-trace-shim/tests/exec_check.rs) measures with the
+        // real shim, the real server and a control write that IS refused.
+        //
+        // `AH_SESSION_STATE_DIR` is deliberately NOT here and must not be
+        // added: the gate's § "Who may write the evidence" rests on the
+        // sandboxed agent never learning that path.
+        //
+        // This is a LIST and not an `AH_SAFETY_` prefix rule, which is what it
+        // first was. The prefix is not this initiative's alone: the daemon's
+        // safety-action controller reads `AH_SAFETY_ACTION_STORE_DIR` and
+        // `AH_SAFETY_DESCRIPTOR_KEY` from its own environment
+        // (`crate::daemon::runtime`), and the second is a fleet secret — the
+        // descriptor sealing root. A prefix rule would hand it to any agent
+        // launched from a process that has it, and an agent can read its own
+        // environment. So the safety path names the four variables it needs.
+        || SANDBOX_SAFETY_PATH_ENV_VARS.contains(&key)
         || key.starts_with("AH_H5_FS_INTERPOSE_")
         || key.starts_with("AGENTHARBORFS_INTERPOSE_")
 }
@@ -8843,6 +9107,38 @@ impl AgentStartArgs {
                 // SDS7: a directory data source granted read-write is a writable
                 // area; the read-only ones and the hidden ones are passed below.
                 extended_mount_rw.extend(self.directory_exposure.read_write.iter().cloned());
+
+                // M-S4 (a)+(b): the safety preflight measures this sandbox
+                // from inside it, before the agent starts, and its probe
+                // writes a transient report that the host then reads. That
+                // report needs a directory writable INSIDE the sandbox, so it
+                // is bound here, before the mount plan is fixed.
+                //
+                // It is NOT the session's state directory and must not be:
+                // the state directory holds the verdicts the gate reads, and
+                // `specs/Agent-Safety-Prompts.md` § "Who may write the
+                // evidence" rests on the agent not being able to write those.
+                // This directory holds only the probe's own transient report,
+                // which the host consumes before the agent exists.
+                //
+                // Both are `None` on every launch that has not asked for
+                // this, and then no preflight runs and no record is written —
+                // which is exactly today's behaviour, and the gate parks.
+                let safety_preflight = self
+                    .session_state_dir
+                    .clone()
+                    .filter(|_| self.sandbox_mode == crate::sandbox::SandboxModeArg::Static)
+                    .and_then(|state_dir| {
+                        let scratch = ah_managed_state_root()
+                            .ok()?
+                            .join("safety-preflight")
+                            .join(self.session_id.as_deref().unwrap_or("session"));
+                        Some((state_dir, scratch))
+                    });
+                if let Some((_, scratch)) = &safety_preflight {
+                    extended_mount_rw.push(scratch.clone());
+                }
+
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
@@ -8856,6 +9152,7 @@ impl AgentStartArgs {
                     &self.directory_exposure.hidden,
                     &self.directory_exposure.read_only,
                     delegated_cgroup_root,
+                    self.sandbox_mode.into(),
                 )?;
 
                 tracing::debug!("Linux sandbox: sandbox configuration created successfully");
@@ -9111,6 +9408,31 @@ impl AgentStartArgs {
                     dns_min_ttl_secs: None,
                     resolver_control_fd,
                 };
+
+                // M-S4 (a)+(b): measure this sandbox from inside it, with the
+                // agent's own final environment, before the agent runs in it.
+                if let Some((state_dir, scratch)) = &safety_preflight {
+                    let host_home =
+                        ah_core::resolve_real_user_home().unwrap_or_else(|| PathBuf::from("/"));
+                    let shell = PathBuf::from(
+                        process_config
+                            .env
+                            .iter()
+                            .find(|(key, _)| key == "SHELL")
+                            .map(|(_, value)| value.clone())
+                            .filter(|shell| Path::new(shell).is_absolute())
+                            .unwrap_or_else(|| "/bin/sh".to_string()),
+                    );
+                    sandbox = record_safety_preflight(
+                        sandbox,
+                        &process_config,
+                        state_dir,
+                        scratch,
+                        &host_home,
+                        &shell,
+                    )
+                    .await;
+                }
 
                 sandbox = sandbox
                     .with_process_config(process_config)

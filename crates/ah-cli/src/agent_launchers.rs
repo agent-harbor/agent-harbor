@@ -2778,6 +2778,32 @@ impl AgentLaunch {
             ));
         }
 
+        // M-S4 (d): the home the agent will really be presented, resolved
+        // HERE — one level before the recorder is spawned — because the
+        // recorder cannot see it otherwise.
+        //
+        // `ah agent start` derives the same path in `build_agent_config`
+        // (`managed_agent_home_path` under the AH-managed state root when
+        // home isolation is on, the real user home otherwise), but it does so
+        // *inside* the recorded child, where the session's removal policy has
+        // already been built. Without this field that policy protects the
+        // recorder's home instead of the agent's, and the agent's is left to
+        // the writable-root rule — which is weaker exactly when the launcher
+        // binds the isolated home read-write.
+        //
+        // A failure to resolve it is not fatal: the recorder then falls back
+        // to the child's own `HOME`, which is what it did before.
+        let agent_home = if self.common.home_isolation.enabled() {
+            crate::agent::start::ah_managed_state_root()
+                .map(|root| {
+                    crate::agent::start::AgentStartArgs::managed_agent_home_path(&root, agent)
+                })
+                .ok()
+        } else {
+            ah_core::resolve_real_user_home()
+        }
+        .map(|home| home.display().to_string());
+
         let mut record_args = ah_tui::record::RecordArgs {
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {
                 ah_recorder::passthrough_recorder::SessionExitObserver {
@@ -2860,6 +2886,7 @@ impl AgentLaunch {
             // because `safety-prompts` is a category `all` does not include
             // (`specs/Agent-Safety-Prompts.md`).
             session_state_dir: None,
+            agent_home,
             auto_answer: self
                 .common
                 .auto_answer

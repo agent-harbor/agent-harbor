@@ -160,6 +160,13 @@ XAI_API_KEY=xai-... ah credentials add grok metered-xai
   `grok login --device-auth`, but AH's current `credentials add` command surface has no Grok-specific
   device-auth method flag; CI should use the API-key path or run native Grok login separately and
   then import the resulting `auth.json`.
+- **OpenCode**: no acquisition flow (`ah credentials add opencode` is refused); sign in with
+  `opencode auth login`, then `ah credentials import opencode` stores one account per login
+  OpenCode keeps in `auth.json` (or `OPENCODE_AUTH_CONTENT`): Zen and Go keys, the Copilot login
+  and provider API keys as `opencode` accounts; the ChatGPT and SuperGrok logins, which rotate, as
+  held `codex` and `grok` logins, on the remote LLM proxy host only (decision Q39). See
+  [CLI/credentials.md § add / import](CLI/credentials.md#ah-credentials-add--import) and
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G5.
 
 ### `ah credentials list`
 

@@ -999,6 +999,14 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub detach: bool,
 
+    /// Start the job's workspace as a writable branch of this starting point
+    /// instead of the current directory (implies `--via-daemon`; the same id
+    /// `ah task --from-snapshot` takes). The daemon needs a snapshot provider
+    /// that can branch (AgentHarborFS, ZFS, Btrfs).
+    #[arg(long = "from-snapshot", value_name = "STARTING_POINT_ID")]
+    #[serde(skip)]
+    pub from_snapshot: Option<String>,
+
     /// Job lifetime in seconds for `--via-daemon`/`--detach` (server default
     /// when omitted); the job is destroyed when it elapses.
     #[arg(long = "ttl", value_name = "SECONDS")]
@@ -4811,6 +4819,17 @@ pub(crate) const AH_ENDPOINT_ENV_VARS: &[&str] = &[
     // only the endpoint directories named here stay visible in its directory.
     "AH_RECORDER_IPC_SOCKET",
     "AH_NOTIFICATION_SOCKET",
+    // The headless safety-prompt gate (milestone S4 of
+    // specs/Agent-Safety-Prompts.md § "The headless surface cannot be a server
+    // inside the sandbox"). The party that answers a headless safety prompt
+    // runs OUTSIDE the sandbox, because the evidence it reads lives at a path
+    // the sandboxed agent must never learn; what runs inside is a relay that
+    // copies bytes, and this is the endpoint it copies them to. The variable
+    // itself crosses because `crate::agent::start::SANDBOX_SAFETY_PATH_ENV_VARS`
+    // names it; this list is
+    // what makes its DIRECTORY visible, read-only, so `connect(2)` can reach
+    // the socket inode while nothing inside can bind one in its place.
+    "AH_SAFETY_PROMPT_SOCKET",
 ];
 
 /// The directories of the endpoints [`AH_ENDPOINT_ENV_VARS`] name in this
@@ -5116,6 +5135,7 @@ pub fn create_sandbox_from_args(
         .hidden,
         &[],
         acquire_delegated_cgroup_root()?,
+        SandboxMode::Dynamic,
     )
 }
 
@@ -5158,6 +5178,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     data_source_hidden: &[PathBuf],
     data_source_read_only: &[PathBuf],
     delegated_cgroup_root: PathBuf,
+    mode: SandboxMode,
 ) -> Result<sandbox_core::Sandbox> {
     let (cgroup, tmpfs_size) =
         host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
@@ -5172,9 +5193,20 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         working_dir,
         tmpfs_size: Some(&tmpfs_size),
         cgroup,
-        // `ah agent start` runs interactive agents that keep state under
-        // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
-        static_mode: false,
+        // The posture `ah agent start` builds. It defaults to DYNAMIC, and
+        // for the reason this comment carried before it was a parameter:
+        // interactive agents keep state under `$HOME`, and the dynamic
+        // posture lets them (spec §5.4.1, last paragraph).
+        //
+        // Milestone S4 of specs/Agent-Safety-Prompts.md made it a parameter
+        // because the dynamic posture does NOT remount the host's root
+        // read-only, which makes the safety-prompt gate's third condition not
+        // merely unmet but *unsatisfiable* there — the probe reports a
+        // writable host view and every prompt parks, correctly. A session that
+        // wants Agent Harbor to answer those prompts has to ask for the
+        // static posture (`--sandbox-mode static`), and then live with a
+        // sealed `$HOME`.
+        static_mode: mode == SandboxMode::Static,
         blacklist: &[],
         ipc_endpoint_dirs,
         data_source_hidden,
@@ -8257,6 +8289,7 @@ mod tests {
             branch_id: None,
             via_daemon: false,
             detach: false,
+            from_snapshot: None,
             ttl: None,
             job_name: None,
             labels: Vec::new(),

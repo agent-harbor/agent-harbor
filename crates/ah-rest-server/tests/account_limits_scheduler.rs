@@ -18,9 +18,11 @@
 //!   operator's accounts), and scripting 429s, drift and sign-out from one
 //!   place is what makes every rule testable (duration reduction with the
 //!   injected clock).
-//! * Where a real collector is wanted (the signed-out test's invalid leg),
-//!   `ah-cred-test-server` replaces `api.anthropic.com` and the production
-//!   `AnthropicOauthUsageCollector` calls it.
+//! * Where a real collector is wanted (the signed-out test's invalid leg,
+//!   the never-refresh tests), `ah-cred-test-server` replaces
+//!   `api.anthropic.com`, `chatgpt.com` and `cloudcode-pa.googleapis.com`
+//!   (and the providers' token endpoints, which only count calls), and the
+//!   production collectors call it.
 //! * The account source is the production `RegistryAccountSource` over an
 //!   invented registry, except in the tests that need many accounts on one
 //!   host, which list invented `AccountRef`s directly.
@@ -36,9 +38,10 @@ use std::time::Duration;
 
 use ah_account_limits::{
     AccountHeaders, AccountLimitCollector, AccountRef, AnthropicOauthUsageCollector,
-    CollectContext, CollectError, CollectedLimits, CollectorId, CollectorOutcome, CollectorRank,
-    LimitProvider, LimitSource, ObservationId, ResetBasis, SignedInState, WindowKind,
-    WindowObservation, WindowStatus, WindowValues, model::CredentialKindFact,
+    ChatgptWhamUsageCollector, CollectContext, CollectError, CollectedLimits, CollectorId,
+    CollectorOutcome, CollectorRank, GoogleCodeAssistQuotaCollector, LimitProvider, LimitSource,
+    ObservationId, ResetBasis, SignedInState, WindowKind, WindowObservation, WindowStatus,
+    WindowValues, model::CredentialKindFact,
 };
 use ah_config_types::account_limits::AccountLimitsSettings;
 use ah_credentials::{Account, AgentSoftware, CredentialsConfig, types::AccountRegistry};
@@ -79,6 +82,9 @@ struct FixtureCollector {
     rank: CollectorRank,
     host: &'static str,
     expected: Vec<(WindowKind, String)>,
+    /// The requests one collection sends to the host (the per-host cap
+    /// takes as many slots).
+    calls_per_collection: usize,
     script: Mutex<HashMap<String, Vec<Answer>>>,
     calls: Mutex<Vec<(String, i64)>>,
     in_flight: AtomicUsize,
@@ -92,6 +98,7 @@ impl FixtureCollector {
             rank,
             host,
             expected: Vec::new(),
+            calls_per_collection: 1,
             script: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
             in_flight: AtomicUsize::new(0),
@@ -101,6 +108,11 @@ impl FixtureCollector {
 
     fn expecting(mut self, windows: &[WindowKind]) -> Self {
         self.expected = windows.iter().map(|kind| (*kind, String::new())).collect();
+        self
+    }
+
+    fn calling(mut self, calls_per_collection: usize) -> Self {
+        self.calls_per_collection = calls_per_collection;
         self
     }
 
@@ -133,6 +145,9 @@ impl AccountLimitCollector for FixtureCollector {
     }
     fn expected_windows(&self, _account: &AccountRef) -> Vec<(WindowKind, String)> {
         self.expected.clone()
+    }
+    fn calls_per_collection(&self, _account: &AccountRef) -> usize {
+        self.calls_per_collection
     }
     async fn collect(
         &self,
@@ -227,6 +242,7 @@ fn fixed_account(name: &str) -> ScheduledAccount {
             headers: AccountHeaders::default(),
             access_expires_at_ms: None,
             oauth_scopes: None,
+            google_cloud_project: None,
         },
         credential_generation: 7,
         credential_changed_at_ms: None,
@@ -1556,4 +1572,629 @@ async fn test_manual_refresh_dedupes_posts_for_a_running_refresh() {
     );
     manual_refresh_finished(&mut events, &next.refresh_id).await;
     assert_eq!(collector.calls.load(Ordering::SeqCst), 2);
+}
+
+/// An unsigned JWS whose claims are `claims`: the shape of a Codex access
+/// token, whose `exp` claim is its expiry (AL6). The signature part is a
+/// placeholder; nothing verifies it.
+fn unsigned_jwt(claims: serde_json::Value) -> String {
+    use base64::Engine as _;
+    let encode = |value: &serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+    };
+    format!(
+        "{}.{}.fixture-signature",
+        encode(&serde_json::json!({"alg": "none"})),
+        encode(&claims)
+    )
+}
+
+/// Milestone AL12b, the ChatGPT and Gemini legs of
+/// `test_api_collectors_never_use_refresh_tokens`. `account_ref_for`, the
+/// builder the daemon runtime uses, builds the `AccountRef` of a stored Codex
+/// ChatGPT login and of a stored Gemini CLI login, each with an access token
+/// that expired an hour before the test clock's now and a valid refresh
+/// token. Neither reference holds the refresh token; both production
+/// collectors answer `CredentialExpiredAwaitingAgentRefresh` without a
+/// request; a manual refresh of each is refused `AwaitingAgentRefresh` and a
+/// tick calls nothing; the fixture's usage endpoints and its OpenAI and
+/// Google token endpoints record zero calls (the counters are proven to count
+/// at the end); and both credential files are byte-identical afterwards.
+#[tokio::test]
+async fn test_api_collectors_never_use_refresh_tokens_chatgpt_and_gemini() {
+    use ah_cred_test_server::usage::{GOOGLE_OAUTH_TOKEN_CALLS, OPENAI_OAUTH_TOKEN_CALLS};
+    const CODEX_REFRESH: &str = "AL12BMARKER-scheduler-codex-refresh-9c8b";
+    const GEMINI_ACCESS: &str = "ya29.AL12BMARKER-scheduler-gemini-access-7d6e";
+    const GEMINI_REFRESH: &str = "1//AL12BMARKER-scheduler-gemini-refresh-5f4a";
+
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let base_url = format!("http://{address}");
+
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let codex = Account::new("work-c".to_string(), AgentSoftware::Codex);
+    let gemini = Account::new("work-g".to_string(), AgentSoftware::Gemini);
+    let mut accounts = AccountRegistry::new();
+    accounts.add_account(codex.clone());
+    accounts.add_account(gemini.clone());
+    ah_credentials::storage::save_registry(&registry, &accounts)
+        .await
+        .expect("write the fixture registry");
+    // Each access token expired an hour before the test clock's now; each
+    // refresh token is good.
+    let expired_ms = NOW - HOUR;
+    let codex_access = unsigned_jwt(serde_json::json!({ "exp": expired_ms / 1000 }));
+    let credentials = [
+        (
+            &codex,
+            serde_json::json!({ "auth_mode": "chatgpt", "tokens": {
+                "access_token": codex_access,
+                "refresh_token": CODEX_REFRESH,
+                "account_id": "acct-fixture-al12b-scheduler",
+            }}),
+        ),
+        (
+            &gemini,
+            serde_json::json!({ "oauth_creds.json": {
+                "access_token": GEMINI_ACCESS,
+                "refresh_token": GEMINI_REFRESH,
+                "token_type": "Bearer",
+                "expiry_date": expired_ms,
+            }}),
+        ),
+    ];
+    let mut before = Vec::new();
+    for (account, payload) in &credentials {
+        ah_credentials::storage::write_account_credentials(&registry, account, payload, None, None)
+            .await
+            .expect("write the fixture credential");
+        let path = ah_credentials::storage::credential_file_path(
+            &registry,
+            &account.name,
+            &account.agent,
+            false,
+        )
+        .expect("the credential path");
+        let bytes = std::fs::read(&path).expect("read the stored credential");
+        before.push((path, bytes));
+    }
+
+    let chatgpt_collector = Arc::new(ChatgptWhamUsageCollector::with_base_url(&base_url));
+    let gemini_collector = Arc::new(GoogleCodeAssistQuotaCollector::with_base_url(&base_url));
+    let ctx = CollectContext {
+        device_id: DEVICE.into(),
+        now_ms: NOW,
+    };
+    for (account, refresh_token, collector) in [
+        (
+            &codex,
+            CODEX_REFRESH,
+            chatgpt_collector.clone() as Arc<dyn AccountLimitCollector>,
+        ),
+        (
+            &gemini,
+            GEMINI_REFRESH,
+            gemini_collector.clone() as Arc<dyn AccountLimitCollector>,
+        ),
+    ] {
+        let reference = ah_credentials::account_limits::account_ref_for(&registry, account)
+            .await
+            .expect("a reference");
+        assert_eq!(
+            reference.access_expires_at_ms,
+            Some(expired_ms),
+            "{}",
+            account.name
+        );
+        assert!(
+            reference.headers.iter().all(|(_, value)| !value.contains(refresh_token)),
+            "{}: the refresh token is never in the reference",
+            account.name
+        );
+        assert!(collector.supports(&reference), "{}", account.name);
+        assert_eq!(
+            collector.collect(&reference, &ctx).await,
+            Err(CollectError::CredentialExpiredAwaitingAgentRefresh),
+            "{}",
+            account.name
+        );
+    }
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![chatgpt_collector, gemini_collector],
+    );
+    for account_id in ["codex:work-c", "gemini:work-g"] {
+        assert_eq!(
+            scheduler.refresh_account(account_id).await,
+            ManualRefreshOutcome::Refused(RefreshRefusal::AwaitingAgentRefresh),
+            "{account_id}: a manual refresh says the agent must refresh the credential"
+        );
+    }
+    harness.advance(HOUR);
+    scheduler.tick().await;
+
+    let calls = provider_state.usage_calls();
+    for key in [
+        "chatgpt",
+        "gemini",
+        "gemini_load_code_assist",
+        OPENAI_OAUTH_TOKEN_CALLS,
+        GOOGLE_OAUTH_TOKEN_CALLS,
+    ] {
+        assert_eq!(
+            calls.get(key).copied().unwrap_or(0),
+            0,
+            "no call under {key}"
+        );
+    }
+    for (path, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(path).expect("read the stored credential"),
+            bytes,
+            "the stored credential {} is untouched",
+            path.display()
+        );
+    }
+
+    // Positive control: each token endpoint's counter counts, under the key
+    // read above, so the zeros are evidence and not a misnamed key or a route
+    // the fixture does not serve.
+    let client = reqwest::Client::new();
+    for (path, key) in [
+        ("/oauth/token", OPENAI_OAUTH_TOKEN_CALLS),
+        ("/token", GOOGLE_OAUTH_TOKEN_CALLS),
+    ] {
+        let control = client
+            .post(format!("{base_url}{path}"))
+            .body("grant_type=refresh_token")
+            .send()
+            .await
+            .expect("reach the fixture token endpoint");
+        assert_eq!(control.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            provider_state.usage_calls().get(key).copied(),
+            Some(1),
+            "the token endpoint {path} counts a call"
+        );
+    }
+    provider.abort();
+}
+
+/// Review of milestone AL12b: the per-host cap bounds *calls* to a provider
+/// host (spec § Refresh scheduler, "at most 6 calls per minute per host"),
+/// and a Code Assist collection is two calls (`loadCodeAssist`, then
+/// `retrieveUserQuota`). A collector that declares two calls per collection
+/// therefore gets three collections a minute, unattended and manual alike;
+/// a refused manual refresh says when the two slots it needs are free.
+/// Before the fix every collection took one slot, so six two-call
+/// collections (twelve calls) went to one host in a minute.
+#[tokio::test]
+async fn test_scheduler_host_cap_counts_every_call_of_a_collection() {
+    use ah_account_limits::schedule::HOST_CALLS_PER_MINUTE;
+    use ah_rest_server::account_limits::manual::{ManualRefresh, RefreshError};
+
+    // Unattended: ten accounts behind a two-call collector on one host.
+    let crowded = Harness::new().await;
+    let collector = Arc::new(
+        FixtureCollector::new(
+            "fixture.two_calls",
+            CollectorRank::ProviderApi,
+            "rpc.example.com",
+        )
+        .calling(2),
+    );
+    let accounts: Vec<ScheduledAccount> =
+        (0..10).map(|index| fixed_account(&format!("work-{index:02}"))).collect();
+    let scheduler = crowded.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(accounts)),
+        vec![collector.clone()],
+    );
+    let first = scheduler.tick().await;
+    assert_eq!(
+        (first.calls, first.deferred_by_host_cap),
+        (HOST_CALLS_PER_MINUTE / 2, 10 - HOST_CALLS_PER_MINUTE / 2),
+        "two slots per collection: {first:?}"
+    );
+    crowded.advance(30_000);
+    assert_eq!(
+        scheduler.tick().await.calls,
+        0,
+        "the minute's calls are spent"
+    );
+    crowded.advance(30_000);
+    assert_eq!(scheduler.tick().await.calls, HOST_CALLS_PER_MINUTE / 2);
+    assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE);
+
+    // Manual: a POST storm gets three collections, then `host_cap` with
+    // the time both slots are free again.
+    let harness = Harness::new().await;
+    let collector = Arc::new(
+        FixtureCollector::new(
+            "fixture.two_calls",
+            CollectorRank::ProviderApi,
+            "rpc.example.com",
+        )
+        .calling(2),
+    );
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = Arc::new(harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+    let mut accepted = 0;
+    for _ in 0..10 {
+        match manual.refresh_account("claude:work-a", Default::default()).await {
+            Ok(started) => {
+                accepted += 1;
+                let finished = manual_refresh_finished(&mut events, &started.refresh_id).await;
+                assert_eq!(finished.outcome, "ok", "{finished:?}");
+            }
+            Err(RefreshError::Refused(refused)) => {
+                assert_eq!(refused.reason, "host_cap", "{refused:?}");
+                assert_eq!(refused.until_ms, Some(NOW + MINUTE), "{refused:?}");
+            }
+            Err(other) => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(accepted, HOST_CALLS_PER_MINUTE / 2);
+    assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE / 2);
+    harness.advance(MINUTE + 1);
+    let started = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("both slots are free again");
+    manual_refresh_finished(&mut events, &started.refresh_id).await;
+    assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE / 2 + 1);
+}
+
+/// A collector that reports the plan `pro` and, before it answers, has a
+/// concurrent writer hold this device's facts row of the account locked and
+/// change its access expiry, committing [`RACE_HOLD`] later: AL6's
+/// recomputation writing while the scheduler records the plan.
+struct RacingPlanCollector {
+    pool: sqlx::AnyPool,
+    writer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// How long the concurrent writer holds the row before it commits.
+const RACE_HOLD: Duration = Duration::from_millis(500);
+
+/// The access expiry the concurrent writer stores.
+const RACED_EXPIRY_MS: i64 = NOW + 9 * HOUR;
+
+#[async_trait]
+impl AccountLimitCollector for RacingPlanCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId("fixture.plan")
+    }
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+    fn supports(&self, _account: &AccountRef) -> bool {
+        true
+    }
+    fn host(&self, _account: &AccountRef) -> String {
+        "plan.example.com".to_string()
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let (locked_tx, locked) = tokio::sync::oneshot::channel();
+        let pool = self.pool.clone();
+        let account_id = account.account_id.clone();
+        let device_id = ctx.device_id.clone();
+        *self.writer.lock().unwrap() = Some(tokio::spawn(async move {
+            let mut tx = pool.begin().await.expect("begin the concurrent write");
+            sqlx::query(
+                "UPDATE account_credential_facts SET access_expires_at_ms = ?, \
+                 observed_at_ms = ? WHERE org_id = ? AND account_id = ? AND device_id = ?",
+            )
+            .bind(RACED_EXPIRY_MS)
+            .bind(NOW - 1)
+            .bind(DEFAULT_TENANT_ID)
+            .bind(account_id)
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await
+            .expect("the concurrent write");
+            locked_tx.send(()).expect("the collector waits");
+            tokio::time::sleep(RACE_HOLD).await;
+            tx.commit().await.expect("commit the concurrent write");
+        }));
+        locked.await.expect("the concurrent writer holds the row");
+        Ok(CollectedLimits {
+            windows: Vec::new(),
+            facts: Some(ah_account_limits::CredentialFacts {
+                account_id: account.account_id.clone(),
+                device_id: ctx.device_id.clone(),
+                signed_in: SignedInState::SignedIn,
+                credential_kind: Some(CredentialKindFact::RotatingToken),
+                access_expires_at_ms: None,
+                refresh_expires_at_ms: None,
+                issued_token_expires_at_ms: None,
+                session_expires_at_ms: None,
+                plan_tier: Some("pro".into()),
+                last_verified_at_ms: None,
+                last_verify_result: None,
+                refresh_urgency: None,
+                factors: Vec::new(),
+                observed_at_ms: ctx.now_ms,
+                source: LimitSource::ProviderApi,
+                observation_id: ObservationId::generate(ctx.now_ms),
+            }),
+            retry_after: None,
+        })
+    }
+}
+
+/// Review of milestone AL12b: the scheduler records a reported plan tier on
+/// this device's facts row, keeping the row's other facts, which AL6's
+/// recomputation writes. Here a concurrent writer changes the access expiry
+/// and holds the row while the scheduler records the plan. The stored row
+/// must end with both the plan and the concurrent expiry. Before the fix
+/// the scheduler read the row first and upserted its copy after the other
+/// writer committed, so the older expiry came back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scheduler_plan_write_keeps_a_concurrent_facts_change() {
+    let harness = Harness::new().await;
+    let seeded = ah_account_limits::CredentialFacts {
+        account_id: "claude:work-a".into(),
+        device_id: DEVICE.into(),
+        signed_in: SignedInState::SignedIn,
+        credential_kind: Some(CredentialKindFact::RotatingToken),
+        access_expires_at_ms: Some(NOW + HOUR),
+        refresh_expires_at_ms: None,
+        issued_token_expires_at_ms: None,
+        session_expires_at_ms: None,
+        plan_tier: None,
+        last_verified_at_ms: None,
+        last_verify_result: None,
+        refresh_urgency: None,
+        factors: Vec::new(),
+        observed_at_ms: NOW - HOUR,
+        source: LimitSource::CredentialMetadata,
+        observation_id: ObservationId::generate(NOW - HOUR),
+    };
+    assert!(
+        harness
+            .store()
+            .upsert_credential_facts(DEFAULT_TENANT_ID, &seeded, NOW - HOUR)
+            .await
+            .expect("seed the facts row")
+    );
+    let collector = Arc::new(RacingPlanCollector {
+        pool: harness.database.pool().clone(),
+        writer: Mutex::new(None),
+    });
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    );
+
+    let started = std::time::Instant::now();
+    let outcome = scheduler.refresh_account("claude:work-a").await;
+    assert!(
+        matches!(
+            outcome,
+            ManualRefreshOutcome::Called {
+                outcome: CollectorOutcome::Ok,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    // Vacuity guard: the scheduler's write waited for the concurrent one,
+    // so the two really overlapped.
+    assert!(
+        started.elapsed() >= RACE_HOLD / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    let writer = collector.writer.lock().unwrap().take().expect("the writer ran");
+    writer.await.expect("the concurrent writer committed");
+
+    let stored = harness
+        .store()
+        .credential_facts(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the facts")
+        .into_iter()
+        .find(|facts| facts.device_id == DEVICE)
+        .expect("this device's row");
+    assert_eq!(stored.plan_tier.as_deref(), Some("pro"), "{stored:?}");
+    assert_eq!(
+        stored.access_expires_at_ms,
+        Some(RACED_EXPIRY_MS),
+        "the concurrent writer's expiry survives the plan write: {stored:?}"
+    );
+    assert_eq!(stored.source, LimitSource::ProviderApi);
+}
+
+/// Review of milestone AL12b: when a collector this device has would serve
+/// the account but `credentials.account-limits.collectors` leaves its class
+/// out, a manual refresh is refused `no_collector` with the detail
+/// `collectors_disabled`, so the CLI and the WebUI blame the configuration
+/// rather than the credential; nothing is called. With the class allowed the
+/// same account refreshes, and an account no collector serves is still a
+/// plain `no_collector`.
+#[tokio::test]
+async fn test_manual_refresh_says_when_the_configuration_disables_the_collector() {
+    use ah_config_types::account_limits::AccountLimitsCollectorKind;
+    use ah_rest_server::account_limits::scheduler::COLLECTORS_DISABLED;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let browser_only = AccountLimitsSettings {
+        collectors: vec![AccountLimitsCollectorKind::BrowserPage],
+        ..AccountLimitsSettings::default()
+    };
+    let scheduler = harness.scheduler(
+        Arc::new(move || Ok(browser_only.clone())),
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    );
+    let refused = scheduler.refresh_account("claude:work-a").await;
+    assert_eq!(
+        refused,
+        ManualRefreshOutcome::Refused(RefreshRefusal::CollectorsDisabled)
+    );
+    let ManualRefreshOutcome::Refused(refusal) = refused else {
+        unreachable!()
+    };
+    assert_eq!(refusal.code(), "no_collector");
+    assert_eq!(refusal.detail(), Some(COLLECTORS_DISABLED));
+    assert_eq!(collector.calls(), 0, "nothing is called");
+
+    // The class allowed: the same account refreshes.
+    let allowed = harness.scheduler(
+        Arc::new(|| Ok(AccountLimitsSettings::default())),
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    );
+    assert!(matches!(
+        allowed.refresh_account("claude:work-a").await,
+        ManualRefreshOutcome::Called { .. }
+    ));
+
+    // No collector at all serves the account: a plain `no_collector`.
+    let none = harness.scheduler(
+        Arc::new(|| Ok(AccountLimitsSettings::default())),
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        Vec::new(),
+    );
+    let plain = none.refresh_account("claude:work-a").await;
+    assert_eq!(
+        plain,
+        ManualRefreshOutcome::Refused(RefreshRefusal::NoCollector)
+    );
+    let ManualRefreshOutcome::Refused(refusal) = plain else {
+        unreachable!()
+    };
+    assert_eq!(refusal.detail(), None);
+}
+
+/// Review of milestone AL12b, the other direction of
+/// `test_scheduler_plan_write_keeps_a_concurrent_facts_change`: AL6's
+/// recomputation keeps a plan a collector reported, and must not blank one
+/// the scheduler records while it runs. Here the credential's expiry changed
+/// (so the recomputation writes) and a concurrent writer holds this device's
+/// row while it records the plan `pro`. The stored row must end with both
+/// the new expiry and the plan. Before the fix the recomputation decided the
+/// plan from the rows it read first and upserted after the other writer
+/// committed, so the plan was lost until the next collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_facts_recomputation_keeps_a_plan_recorded_concurrently() {
+    use ah_rest_server::account_limits_facts::recompute_credential_facts;
+
+    let harness = Harness::new().await;
+    let config = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let account = Account::new("work-a".to_string(), AgentSoftware::Claude);
+    let mut registry = AccountRegistry::new();
+    registry.add_account(account.clone());
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("write the fixture registry");
+    let write = |expires_at_ms: i64| {
+        let config = config.clone();
+        let account = account.clone();
+        async move {
+            ah_credentials::storage::write_account_credentials(
+                &config,
+                &account,
+                &serde_json::json!({ "claudeAiOauth": {
+                    "accessToken": ACCESS_MARKER,
+                    "refreshToken": REFRESH_MARKER,
+                    "expiresAt": expires_at_ms,
+                }}),
+                None,
+                None,
+            )
+            .await
+            .expect("write the fixture credential");
+        }
+    };
+    write(NOW + 30 * 24 * HOUR).await;
+    let first = recompute_credential_facts(&harness.database, &config, DEVICE, DEFAULT_TENANT_ID)
+        .await
+        .expect("the first recomputation");
+    assert_eq!(first.stored, 1, "{first:?}");
+    // The credential changes, so the next recomputation writes the row.
+    let renewed_ms = NOW + 31 * 24 * HOUR;
+    write(renewed_ms).await;
+
+    let (locked_tx, locked) = tokio::sync::oneshot::channel();
+    let pool = harness.database.pool().clone();
+    let writer = tokio::spawn(async move {
+        let mut tx = pool.begin().await.expect("begin the concurrent write");
+        sqlx::query(
+            "UPDATE account_credential_facts SET plan_tier = 'pro', source = 'provider_api', \
+             observed_at_ms = ? WHERE org_id = ? AND account_id = ? AND device_id = ?",
+        )
+        .bind(chrono::Utc::now().timestamp_millis() - 1_000)
+        .bind(DEFAULT_TENANT_ID)
+        .bind("claude:work-a")
+        .bind(DEVICE)
+        .execute(&mut *tx)
+        .await
+        .expect("the concurrent write");
+        locked_tx.send(()).expect("the test waits");
+        tokio::time::sleep(RACE_HOLD).await;
+        tx.commit().await.expect("commit the concurrent write");
+    });
+    locked.await.expect("the concurrent writer holds the row");
+    let started = std::time::Instant::now();
+    let second = recompute_credential_facts(&harness.database, &config, DEVICE, DEFAULT_TENANT_ID)
+        .await
+        .expect("the second recomputation");
+    // Vacuity guard: the recomputation's write waited for the concurrent one.
+    assert!(
+        started.elapsed() >= RACE_HOLD / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    writer.await.expect("the concurrent writer committed");
+    assert_eq!(second.stored, 1, "{second:?}");
+
+    let stored = harness
+        .store()
+        .credential_facts(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the facts")
+        .into_iter()
+        .find(|facts| facts.device_id == DEVICE)
+        .expect("this device's row");
+    assert_eq!(stored.access_expires_at_ms, Some(renewed_ms), "{stored:?}");
+    assert_eq!(
+        stored.plan_tier.as_deref(),
+        Some("pro"),
+        "the concurrently recorded plan survives the recomputation: {stored:?}"
+    );
 }

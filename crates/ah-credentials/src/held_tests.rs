@@ -1001,3 +1001,51 @@ async fn stale_received_journal_is_not_merged_over_a_reauthenticated_login() {
     assert_eq!(report.outcome, RefreshOutcome::Recovered);
     assert_eq!(store.journal().await, None);
 }
+
+/// Decision Q39: a held ChatGPT or grok login serves OpenCode sessions too,
+/// a login without a holder record does not, and a name means the session's
+/// own agent's account first.
+#[test]
+fn held_codex_and_grok_logins_serve_opencode_sessions() {
+    let account = |name: &str, agent: AgentSoftware, held: bool| {
+        let mut account = Account::new(name.to_string(), agent);
+        if held {
+            account.holder = Some(HolderRecord::new(DEVICE, ""));
+        }
+        account
+    };
+    let accounts = vec![
+        account("work", AgentSoftware::Codex, true),
+        account("chatgpt", AgentSoftware::Codex, true),
+        account("unheld", AgentSoftware::Codex, false),
+        account("supergrok", AgentSoftware::Grok, true),
+        account("work", AgentSoftware::Opencode, false),
+        account("zen", AgentSoftware::Opencode, false),
+        account("claude", AgentSoftware::Claude, true),
+    ];
+    let names = |agent| {
+        accounts_serving(&accounts, agent)
+            .into_iter()
+            .map(|account| format!("{}:{}", account.agent.cli_arg(), account.name))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(AgentSoftware::Opencode),
+        vec![
+            "opencode:work",
+            "opencode:zen",
+            "codex:chatgpt",
+            "grok:supergrok"
+        ]
+    );
+    // The family's own agents see their own accounts only.
+    assert_eq!(
+        names(AgentSoftware::Codex),
+        vec!["codex:work", "codex:chatgpt", "codex:unheld"]
+    );
+    assert_eq!(names(AgentSoftware::Grok), vec!["grok:supergrok"]);
+    assert!(account_serves_agent(&accounts[1], AgentSoftware::Opencode));
+    assert!(!account_serves_agent(&accounts[2], AgentSoftware::Opencode));
+    assert!(!account_serves_agent(&accounts[6], AgentSoftware::Opencode));
+    assert!(!account_serves_agent(&accounts[5], AgentSoftware::Codex));
+}

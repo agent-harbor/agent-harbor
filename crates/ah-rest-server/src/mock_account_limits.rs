@@ -659,6 +659,7 @@ mod tests {
             headers: ah_account_limits::AccountHeaders::default(),
             access_expires_at_ms: None,
             oauth_scopes: None,
+            google_cloud_project: None,
         }
     }
 
