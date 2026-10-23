@@ -232,7 +232,7 @@ Agent Harbor launches `agy` with `HOME` set to the account's managed home and
 
 A remote proxy serves agy's Google login and refreshes it on the proxy host;
 the device's agy runs with a placeholder `StoredToken`
-([Remote-LLM-Proxy.md § Google OAuth logins (agy)](../Remote-LLM-Proxy.md#-google-oauth-logins-agy),
+([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](../Remote-LLM-Proxy-Google-Logins.md),
 decision Q32). The design rests on these observations of the released agy
 1.4.5 (Linux, musl build), run with a temporary `HOME`, no session bus and
 an intercepting test proxy:
@@ -252,7 +252,7 @@ an intercepting test proxy:
   secret: when an agy login is taken into custody on a remote-proxy store,
   `ah credentials add` / `import` scans the installed agy binary for it and
   records the client with the login
-  ([Remote-LLM-Proxy.md § Google OAuth logins (agy)](../Remote-LLM-Proxy.md#-google-oauth-logins-agy),
+  ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](../Remote-LLM-Proxy-Google-Logins.md),
   decision Q32). It stores `access_token` and the expiry from `expires_in`
   and keeps its refresh token when the answer has none. A Cloud Code `401`
   answered to an unexpired token is reported ("Eligibility check failed:
@@ -270,7 +270,7 @@ https://www.googleapis.com/oauth2/v2/userinfo` with its access token and
   it needs to complete a turn. Its first model request asks for a
   conversation title.
 - **Through the proxy** (`ah agent start --agent agy` in remote mode, the
-  real-binary test of Remote-LLM-Proxy.md): the turn completes with the
+  real-binary test of Remote-LLM-Proxy-Google-Logins.md): the turn completes with the
   placeholder, and with an expired placeholder agy sends two refresh grants
   (both answered by the proxy) and stores the answer.
 

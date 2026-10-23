@@ -1763,7 +1763,7 @@ bridge is the process that runs and it has no system-prompt flag of its own.
 ### `[llm-proxy]` Section
 
 The remote LLM API proxy agent launches route through
-([Remote-LLM-Proxy.md § "Client side"](Remote-LLM-Proxy.md#client-side);
+([Remote-LLM-Proxy-Launch.md § "Client side"](Remote-LLM-Proxy-Launch.md#client-side);
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
@@ -1805,13 +1805,13 @@ server = "home"
   store: `ah servers proxy register` writes it, and a launch that finds it empty registers the
   device itself. It is reused until it expires (then renewed); a token the proxy refuses fails
   the launch and is not replaced until `ah servers proxy register` runs again
-  ([Remote-LLM-Proxy.md § Device authentication](Remote-LLM-Proxy.md#device-authentication)).
+  ([Remote-LLM-Proxy-Trust.md § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication)).
 - `llm-proxy.allow-plain-http` is read by `ah servers proxy register`, `ah servers proxy
 service-token mint` and launches, whether or not remote mode is on; setting only this key
   does not turn remote mode on.
 - `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
   (decision Q31,
-  [Remote-LLM-Proxy.md § Which agents remote mode applies to](Remote-LLM-Proxy.md#which-agents-remote-mode-applies-to-decision-q31)).
+  [Remote-LLM-Proxy-Launch.md § Which agents remote mode applies to](Remote-LLM-Proxy-Launch.md#which-agents-remote-mode-applies-to-decision-q31)).
   Neither turns remote mode on. A direct launch they select is the launch `ah` makes without
   `llm-proxy.url`: the device's own login and the local capture proxy. Every other refusal
   (token, CA, reachability, an account the proxy has but cannot present, an `--account` it
@@ -1820,8 +1820,8 @@ service-token mint` and launches, whether or not remote mode is on; setting only
 
 ### `[llm-proxy]` Section (server)
 
-The REST server's side of the remote LLM proxy rules ([Remote-LLM-Proxy.md § Device
-authentication](Remote-LLM-Proxy.md#device-authentication)). The server reads the section
+The REST server's side of the remote LLM proxy rules ([Remote-LLM-Proxy-Trust.md § Device
+authentication](Remote-LLM-Proxy-Trust.md#device-authentication)). The server reads the section
 from its own TOML file (`ah-rest-server --config`; `TomlLlmProxyConfig`,
 `crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`).
 

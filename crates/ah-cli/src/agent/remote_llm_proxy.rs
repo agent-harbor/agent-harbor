@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Launching an agent through the remote LLM proxy
-//! (`specs/Remote-LLM-Proxy.md` § Client side and § Failure behaviour;
+//! (`specs/Remote-LLM-Proxy-Launch.md` § Client side and § Failure behaviour;
 //! milestone M5 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`,
 //! decisions Q5, Q6, Q11, Q12 and Q15).
 //!
@@ -33,7 +33,7 @@
 //!
 //! Every failure fails the launch with a diagnostic. There is no fallback to
 //! direct provider access, except the two the configuration asks for
-//! (decision Q31, `specs/Remote-LLM-Proxy.md` § "Which agents remote mode
+//! (decision Q31, `specs/Remote-LLM-Proxy-Launch.md` § "Which agents remote mode
 //! applies to"): an agent listed in `llm-proxy.direct-agents` is never routed
 //! ([`resolve_for_launch`]), and with `llm-proxy.unserved-agents = "direct"`
 //! an agent the proxy answers `remote_proxy_no_account` for launches directly

@@ -949,7 +949,7 @@ impl Vault {
 
     /// Seal `plaintext` (a registry credential envelope) as a **handover
     /// object** addressed to the enrolled device `target_device`
-    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host),
+    /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host),
     /// persist it under [`handover_object_id`](crate::object::handover_object_id)
     /// and record it in the sync ledger. Returns the object id.
     ///

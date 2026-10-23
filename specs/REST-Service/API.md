@@ -5131,7 +5131,7 @@ not a marketplace-specific RPC.
 #### Remote LLM Proxy
 
 The server is the authority a remote `llm-api-proxy serve-remote` defers to
-([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md) § Device authentication,
+([Remote-LLM-Proxy-Trust.md](../Remote-LLM-Proxy-Trust.md) § Device authentication,
 § Certificate distribution). Routes live under `/api/v1/llm-proxy`, on the
 open server only (a remote proxy serves one user's or one team's devices;
 hosted multi-tenant proxying is a non-goal). User routes need REST
@@ -5161,7 +5161,7 @@ SHA-256 of a token; its value appears once, in the issue response.
   of its own, so a TLS deployment terminates TLS in a front end on the same
   host. The server TOML key `llm-proxy.allow-plain-http = true` lifts the
   refusal for a network the operator trusts
-  ([Remote-LLM-Proxy.md § Device authentication](../Remote-LLM-Proxy.md#device-authentication),
+  ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication),
   decision Q29).
 - `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user
   session) → `{ "tokens": [LlmProxyTokenSummary] }`, newest first: id, kind,
@@ -5214,7 +5214,7 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   `vault_device` and `vault_fingerprint` is refused. A device hands its
   rotating logins to `vault_device` and compares `held_accounts` names with
   its own accounts only when `vault_fingerprint` is its own vault's
-  ([Remote-LLM-Proxy.md § Sync of held logins](../Remote-LLM-Proxy.md#sync-of-held-logins)).
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](../Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)).
 - `GET /api/v1/llm-proxy/registration` (user session) → `200`
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device

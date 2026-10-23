@@ -6,7 +6,7 @@
 #![cfg(target_os = "linux")]
 
 //! A device launches Codex and grok in remote mode with a login the proxy
-//! host holds (`specs/Remote-LLM-Proxy.md` § What the device's agent sees;
+//! host holds (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees;
 //! Verification 5 and 7, decisions Q20, Q21, Q26 and Q27), and agy with a
 //! Google login the proxy serves and refreshes (§ Google OAuth logins (agy),
 //! decision Q32).

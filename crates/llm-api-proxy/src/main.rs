@@ -1605,7 +1605,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     let credentials = Arc::new(credentials);
     // Mark the store this proxy serves, so `ah credentials add` / `import` /
     // `pull` on this host take rotating logins into custody there
-    // (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+    // (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host).
     llm_api_proxy::remote::mark_store(&credentials_config).await;
     tracing::info!(
         registry = %credentials_config
@@ -1648,7 +1648,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         let pusher = RegistrationPusher::start(client, advertised, custody);
         server.set_ca_change_sink(pusher.clone());
         // Push again when a held login is added or removed or its state
-        // changes (`specs/Remote-LLM-Proxy.md` § Sync of held logins). The
+        // changes (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins). The
         // registry and its configuration are re-read on every check, as for
         // every connection.
         let interval = optional_interval(args.ca_watch_interval).unwrap_or(CUSTODY_WATCH_INTERVAL);

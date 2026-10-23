@@ -857,7 +857,7 @@ async fn wait_for_held(server: &Server, accounts: &[&str], log: &mut TestLog) ->
 }
 
 /// `serve-remote` marks the store it serves and reports the logins it holds
-/// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host, § Sync
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host, § Sync
 /// of held logins): the marker names this host's vault device (mode 0600),
 /// the registration carries the vault device, the vault fingerprint and only
 /// the logins held here (not an unheld, another device's or a retired one),

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The `[llm-proxy]` section: a **remote** LLM API proxy the device's agents
-//! route through (`specs/Remote-LLM-Proxy.md` § "Client side";
+//! route through (`specs/Remote-LLM-Proxy-Launch.md` § "Client side";
 //! `specs/Configuration.md` § "`[llm-proxy]` Section"; milestone M4 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
@@ -25,7 +25,7 @@
 //!   a server whose URL is plain `http://` to a non-loopback host (decision
 //!   Q29); it does not take part in selecting remote mode.
 //! - `direct-agents` and `unserved-agents` scope remote mode per agent
-//!   (decision Q31, `specs/Remote-LLM-Proxy.md` § "Which agents remote mode
+//!   (decision Q31, `specs/Remote-LLM-Proxy-Launch.md` § "Which agents remote mode
 //!   applies to"): a listed agent always launches directly, and with
 //!   `unserved-agents = "direct"` an agent the proxy has no account for
 //!   falls back to a direct launch. Neither selects remote mode, and every
@@ -105,7 +105,7 @@ pub struct LlmProxyConfig {
 
     /// Allow requesting a device or service proxy token from a server whose
     /// URL is plain `http://` to a non-loopback host (decision Q29 of
-    /// `specs/Remote-LLM-Proxy.md` § Device authentication). The issue
+    /// `specs/Remote-LLM-Proxy-Trust.md` § Device authentication). The issue
     /// response carries the token, so this is only for a network that
     /// protects the traffic itself. Setting it alone does not turn remote
     /// mode on.
@@ -464,7 +464,7 @@ pub enum LlmProxyMode {
 /// | absent, or none of those keys       | given | `/prepare-session` at the flag (unchanged) |
 /// | no `url`                            | none  | off                                        |
 ///
-/// This follows `specs/Remote-LLM-Proxy.md` § "Client side" ("when
+/// This follows `specs/Remote-LLM-Proxy-Launch.md` § "Client side" ("when
 /// `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given)") while
 /// keeping the bare flag's `/prepare-session` behaviour, which benchmarks
 /// rely on: the flag means the remote proxy only where the configuration

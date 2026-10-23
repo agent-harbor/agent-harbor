@@ -11575,7 +11575,7 @@ impl AgentStartArgs {
         credentials: &serde_json::Value,
     ) -> bool {
         // The placeholder login of a login the remote proxy holds is never
-        // re-imported (`specs/Remote-LLM-Proxy.md` § What the device's agent
+        // re-imported (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent
         // sees, "The placeholder is never imported").
         if ah_credentials::held_placeholder::is_placeholder_login(agent, credentials) {
             return false;

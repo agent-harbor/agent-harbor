@@ -56,7 +56,7 @@
 //!
 //! A Codex ChatGPT or `grok login` OIDC login whose registry entry carries a
 //! holder record naming this host (`ah_credentials::held`) is the one
-//! rotating credential the proxy serves (`specs/Remote-LLM-Proxy.md`
+//! rotating credential the proxy serves (`specs/Remote-LLM-Proxy-Held-Logins.md`
 //! § Planned Changes, Q17-Q27). This host is its only holder: the proxy
 //! refreshes it itself, one refresh in flight per account, under the
 //! credential-file lock and through the write-ahead refresh journal
@@ -483,7 +483,7 @@ impl UpstreamCredential {
 
     /// For a login the proxy refreshes (one this host holds, or a Google
     /// login), the non-secret shape of the placeholder login a device's
-    /// agent runs with (`specs/Remote-LLM-Proxy.md` § What the device's
+    /// agent runs with (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
     /// agent sees; § Google OAuth logins (agy)).
     pub fn placeholder(&self) -> Option<&PlaceholderDescriptor> {
         self.placeholder.as_ref()
@@ -723,7 +723,7 @@ pub enum InjectionError {
 
 impl InjectionError {
     /// The refusal of a held login that cannot be served
-    /// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).
+    /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins).
     pub fn held(account: &Account, failure: &HeldFailure) -> Self {
         let message = failure.message(account.agent, &account.name);
         let account = account.name.clone();
@@ -740,7 +740,7 @@ impl InjectionError {
     }
 
     /// The refusal of a Google login that cannot be served
-    /// (`specs/Remote-LLM-Proxy.md` § Google OAuth logins (agy)).
+    /// (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy)).
     pub fn google(account: &str, failure: &GoogleFailure) -> Self {
         let message = failure.message(account);
         let account = account.to_string();
@@ -892,7 +892,7 @@ impl RegistryCredentialSource {
     }
 
     /// Recover the refresh journal of every login this host holds (at
-    /// `serve-remote` start; `specs/Remote-LLM-Proxy.md` § Refreshing a held
+    /// `serve-remote` start; `specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held
     /// login, "Recovery runs under the lock whenever a journal is found").
     /// Failures are logged; the next request for the account retries.
     pub async fn recover_held_logins(&self) {

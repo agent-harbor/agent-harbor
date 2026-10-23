@@ -2577,7 +2577,7 @@ async fn add_account(
     }
 
     // On the remote LLM proxy's credential store a Codex ChatGPT or Grok
-    // OIDC login is taken into custody (`specs/Remote-LLM-Proxy.md` § How a
+    // OIDC login is taken into custody (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a
     // login reaches the proxy host); the proxy cannot open an encrypted one.
     let proxy_device = proxy_store_device_for(config, agent_software);
     refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
@@ -2872,7 +2872,7 @@ async fn import_account(
     };
 
     // A remote-proxy placeholder login carries no credential: the proxy host
-    // holds the real one (`specs/Remote-LLM-Proxy.md` § What the device's
+    // holds the real one (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
     // agent sees, "The placeholder is never imported").
     if ah_credentials::held_placeholder::is_placeholder_login(agent_software, &credentials) {
         anyhow::bail!(
@@ -3237,7 +3237,7 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
-    // A retired copy (`specs/Remote-LLM-Proxy.md` § Retiring the other copies):
+    // A retired copy (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Retiring the other copies):
     // removing it is the operator's confirmation, so its renamed key file and
     // the AH-managed home copies carrying the handed-over token go too. A
     // held login's refresh journal goes with it; its vault tombstone stays.
@@ -3528,7 +3528,7 @@ async fn reauth_account(
     // A login the remote LLM proxy holds keeps its holder record; the new
     // login starts a new token family, so the recorded refresh failure is
     // cleared and a refresh journal of the replaced login is dropped under
-    // the credential-file lock (`specs/Remote-LLM-Proxy.md` § Refreshing a
+    // the credential-file lock (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a
     // held login: a stale `received` answer is never merged over it).
     if let Some(holder) = updated.holder.as_mut() {
         if updated.status != AccountStatus::Retired {
@@ -3785,7 +3785,7 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
 
 /// The status shown for `account` by `ah credentials list`: its status, and
 /// for a held or retired login its custody state
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins, "Where it
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, "Where it
 /// surfaces").
 fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String {
     let status = status_label(&account.status, compact);
@@ -3942,7 +3942,7 @@ mod tests {
     }
 
     /// `ah credentials list` shows a held login's custody state and a
-    /// retired copy's holder (`specs/Remote-LLM-Proxy.md` § Failure
+    /// retired copy's holder (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure
     /// behaviour of held logins).
     #[test]
     fn list_labels_show_held_and_retired_accounts() {
@@ -4220,7 +4220,7 @@ mod unlock_method_show_tests {
 
 /// This host's vault device when `config`'s store is the remote LLM proxy's
 /// credential store and `agent` has a login shape the proxy can hold
-/// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host).
 fn proxy_store_device_for(config: &CredentialsConfig, agent: AgentSoftware) -> Option<String> {
     if !crate::credentials::custody::holdable_agent(agent) {
         return None;
@@ -4231,7 +4231,7 @@ fn proxy_store_device_for(config: &CredentialsConfig, agent: AgentSoftware) -> O
 /// On the proxy's credential store, record the agy Google OAuth client
 /// (its secret candidates, scanned from the installed agy binary) alongside
 /// a stored agy `consumer` login, so the remote proxy can refresh the Google
-/// access token without a hard-coded secret (`specs/Remote-LLM-Proxy.md`
+/// access token without a hard-coded secret (`specs/Remote-LLM-Proxy-Google-Logins.md`
 /// § Google OAuth logins (agy), decision Q32). A no-op unless this is a proxy
 /// store and the stored login is a servable agy Google login. Never fails the
 /// command: when no agy binary or secret is found it prints a diagnostic and

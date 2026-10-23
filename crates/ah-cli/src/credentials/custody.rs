@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Single-holder custody of rotating logins through the existing credential
-//! commands (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy
+//! commands (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy
 //! host, § Retiring the other copies, § Sync of held logins; decision Q18 as
 //! revised).
 //!
@@ -45,7 +45,7 @@ use serde_json::Value;
 use crate::credentials::vault_bridge;
 
 /// The CLI error code of a refused local use or push of a held login
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins, Q23).
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins, Q23).
 pub const CREDENTIAL_HELD_BY_LLM_PROXY: &str = "credential_held_by_llm_proxy";
 
 /// Whether holding is defined for logins of `agent` at all.
@@ -522,7 +522,7 @@ pub async fn execute_handovers(
         let label = vault_bridge::account_label(&account.name, &account.agent);
         // A login this host holds (moving custody to another proxy host) may
         // have a refresh journal: recover it first, so the token that moves
-        // is the current one (`specs/Remote-LLM-Proxy.md` § How a login
+        // is the current one (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login
         // reaches the proxy host, "Moving custody"). A failure is not fatal
         // here: what matters is that no journal is left, checked under the
         // lock below.

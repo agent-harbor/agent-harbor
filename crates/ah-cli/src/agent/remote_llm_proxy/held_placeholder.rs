@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The device side of a login the remote proxy holds
-//! (`specs/Remote-LLM-Proxy.md` § What the device's agent sees, decisions
+//! (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees, decisions
 //! Q20 and Q27).
 //!
 //! When the capture session selects an account whose login the proxy host

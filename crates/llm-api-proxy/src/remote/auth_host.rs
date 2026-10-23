@@ -3,7 +3,7 @@
 
 //! The remote proxy's answers on the token endpoint hosts of the logins it
 //! refreshes (`auth.openai.com`, `auth.x.ai`, and `oauth2.googleapis.com`
-//! for agy's Google login; `specs/Remote-LLM-Proxy.md` § What the device's
+//! for agy's Google login; `specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
 //! agent sees, "The agent's own refresh never reaches the provider",
 //! decisions Q20, Q26 and Q32).
 //!
