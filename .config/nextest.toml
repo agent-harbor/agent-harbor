@@ -116,7 +116,10 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # no destructive command at all (one `printf x >` into a directory it
 # created), but it needs the real helper because the thing it measures IS the
 # helper's mount plan.
-filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox)'
+#
+# H1's `shim_propagation_cannot_be_escaped` launches every exec entry point
+# through that same proven sandbox, so it needs the helper (and the shim, below).
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-sbx-helper'
 
 # ── command-trace shim cdylib (exec-time veto tests) ─────────────────────
@@ -134,7 +137,7 @@ command = ['bash', 'scripts/build-cmdtrace-shim-for-tests.sh']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
 [[profile.default.scripts]]
-filter = 'binary(exec_check) | binary(enforcement_self_test)'
+filter = 'binary(exec_check) | binary(enforcement_self_test) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-cmdtrace-shim'
 
 [profile.default]

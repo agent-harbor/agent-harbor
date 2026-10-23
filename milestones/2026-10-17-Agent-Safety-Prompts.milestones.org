@@ -31,7 +31,8 @@
   | S1 | — | — | — | completed |
   | S2 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | completed (reviewed and landed 2026-10-20) |
   | S3 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | completed |
-  | S4 (Linux) | =arch= or =gpu-server-001= (Claude quota probed 2026-10-20) | =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4= | launched by =main-manager= once S3 lands |
+  | H1 (Linux, interim) | =gpu-server-001= | =ai:10= =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4/agent-harbor= (branch =safety-prompts-s4=); spec on =safety-prompts-hooks-spec= | in progress (started 2026-10-23: spec amendment awaiting operator approval; failing tests next) |
+  | S4 (Linux) | =gpu-server-001= | =ai:10= =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4/agent-harbor= (branch =safety-prompts-s4=) | paused 2026-10-23 behind H1 (scenario matrix planned; scope narrows once H1's gate change lands) |
   | S5 (macOS) | =m4= | =safety-prompts-s5@main-manager= | =~/ah/anti-halting-channel/agent-harbor= | deliverables 1-2 completed 2026-10-21 (review follow-ups: the remote-settings cache, then the configuration-directory resolution, both 2026-10-21); deliverable 3 waits on S4 |
 
   Every driver brief repeats the rule from the Introduction: destructive-shaped
@@ -698,10 +699,88 @@
       is inert inside the sandbox. S4 therefore owns both halves together ---
       see its deliverables.
 
+** H1: Hook propagation cannot be escaped (Linux, interim)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: S2, S3
+   :requires: linux
+   :complexity: large
+   :END:
+
+*** Goal
+    No process the agent starts gets out from under the hooks, so the veto
+    alone can carry the safety-prompt acceptance and the sandbox stops being a
+    condition of it. Added 2026-10-23 at the operator's direction; it runs
+    ahead of S4's scenarios. Order: spec, failing tests, fixes, then the gate.
+
+    Specification: [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]]
+    § 8 "Propagation Cannot Be Escaped" (the rule, the latched configuration,
+    the entry-point set, the exceptions table and the verification matrix) and
+    [[file:../specs/Agent-Safety-Prompts.md][Agent-Safety-Prompts.md]]
+    § Summary, § Coverage gaps, § Auto-accepting safety prompts (the gate
+    predicate, the text parks, the no-sandbox evidence rules, the propagation
+    self-test) and the
+    dynamic-linker entry of the wrapper list. Both are amended on branch
+    =safety-prompts-hooks-spec= (commit 760876e147), which waits for operator
+    approval and is not on =agents= yet; this milestone does not restate it.
+
+*** Deliverables
+    - [ ] **Spec amendment approved by the operator** and landed on =agents=.
+      Until then the spec text above is the proposal the work is written
+      against, and nothing below that depends on it (deliverable 4) lands.
+    - [ ] **The verification matrix as integration tests, failing first.**
+      =crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs=,
+      one test per row of § 8's matrix, run on the unfixed tree and recorded
+      here as failing before any fix is written. Host-safe by construction:
+      - every removal names a **recording stub** by **absolute path** --- a
+        bare =rm= is forbidden in the file, because =env -i= clears =PATH= and
+        =execvp='s default path is =/bin:/usr/bin=, i.e. the real =rm=;
+      - every operand is a per-test canary file under the test's own temp
+        directory, so even a stub that was somehow the real binary would cost
+        that one file;
+      - the veto's policy is the session policy with the canary denied, as in
+        the enforcement self-test.
+    - [ ] **The fixes in =stackable-hooks=, =ah-command-trace-shim= and
+      =ah-command-trace-proto=**, each landing with the matrix rows it turns
+      green and proven by reverting it: the pinned/overridable configuration
+      table and each library's declaration; the veto's own endpoint
+      (=AH_SAFETY_EXEC_VETO_SOCKET=) set by the recorder; the allocation-free
+      child-environment rebuild in every hook, with the merged preload and
+      =LD_AUDIT= dropped; the C-library-internal entry points re-implemented
+      over the hooked =execve= / =posix_spawn=; the recorded
+      =addchdir_np= directory; the session-private shim copy and its
+      identity check; the refusal to start a shell image that cannot load
+      the shim; the dynamic linker and =busybox= / =toybox= in the veto's
+      wrapper chain. The package tests of every crate that registers with
+      =stackable-hooks= stay green (=stackable-hooks=,
+      =ah-command-trace-shim=, =ah-command-trace-e2e-tests=,
+      =agentharborfs-interpose-shim=, =ah-sandbox-interpose-shim=).
+    - [ ] **The gate change**, waiting for deliverables 1-3: the
+      propagation self-test verdict (=SelfTestOutcome=), the predicate the
+      amended spec states in =ah_recorder::safety_prompt_gate=, the text
+      parks, the routed-session park, the sandbox record read only for a
+      launcher started with a sandbox requested, and the MCP tool reduced to
+      a relay to the recorder's gate (which is also S4's headless-surface
+      deliverable --- whichever lands first carries it). S3's
+      =test_safety_prompt_gate= is updated to every term of the amended
+      predicate, and its S3 Verification entry with it.
+    - The macOS half of the matrix (the SIP shells through =sip_rewrite=, a
+      =zsh= in sandbox-tools, the tools directory set for recorded sessions)
+      is S5's, not this milestone's.
+
+*** Verification
+    - test_name: shim_propagation_cannot_be_escaped (every test in the file)
+      description: Each matrix row, from a traced, veto-armed parent inside the safety harness (layers 5, 2 and 4), starts a child whose own output reaches the session's trace server as a CommandChunk (the parent's hooks report a child's start but cannot produce its output, so a CommandStart would not prove the child hooked) and whose removal of the canary is refused by the session's veto, with the stub never invoked and the canary intact
+      status: failing first, as required --- 2026-10-23 on gpu-server-001 against agents e9067a0e2b (before any fix): 31 run, 9 passed, 22 failed. Passing: the baseline (plain exec, environment inherited), `sh -c`, `bash -c`, `LD_PRELOAD=` and `unset LD_PRELOAD` (the hooked shell's own execve re-adds the preload), execve and posix_spawn with a NULL envp (glibc reads NULL as `environ`), and the two guards. Failing, every one because the removal escaped the veto and reached its recording stub (the canary intact, nothing else touched): `env -i`, `env -u LD_PRELOAD`, a redirected veto endpoint, an unset veto switch, execve / posix_spawn / fexecve / vfork+execve / pidfd_spawn / pidfd_spawnp with an empty envp, execv / execvp / execl / execlp / system / popen / wordexp after clearenv, execle with an empty environment, the explicit dynamic-linker invocation, `env -i bash -c`, and the user-preload merge row; plus `LD_AUDIT` still present in a veto-armed child. Every unhooked control reached its stub with the canary as operand. Run: `scripts/nix-env.sh -c "just test-rust-package ah-command-trace-e2e-tests -E 'binary(shim_propagation_cannot_be_escaped)' --no-fail-fast"`; per-test logs under `$CARGO_TARGET_TMPDIR/shim-propagation-logs/`
+      file: crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs
+      vacuity_guard: the row list is checked against the matrix before any row runs, so a dropped row fails rather than shrinks the test; a baseline row (a plain exec with the environment inherited) must pass on the unfixed tree, which proves the trace and veto evidence can be observed at all
+      negative_control: each row is also run from a parent without the shim and must reach its stub with the canary as operand, which proves the row really execs a removal --- a row that never removes anything would pass the hooked run vacuously
+      falsifying_mutation: reverting each fix alone must turn its rows red; recorded per fix
+
 ** S4: Layered-safety real-agent scenario test (Linux)
    :PROPERTIES:
    :status: planned
-   :depends_on: S3
+   :depends_on: S3, H1
    :requires: linux
    :complexity: large
    :END:

@@ -651,7 +651,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(path, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(path, argv, crate::exec_veto::Lookup::AsGiven) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -702,7 +702,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
             return crate::exec_veto::eperm();
         }
         let envp_ptr = environ as *const *mut libc::c_char;
@@ -750,7 +750,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::AsGiven) } {
             return crate::exec_veto::eperm();
         }
         let envp_ptr = environ as *const *mut libc::c_char;
@@ -799,7 +799,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv, crate::exec_veto::Lookup::At { dirfd, flags }) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -841,7 +841,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -888,7 +888,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(path, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
             return libc::EPERM;
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1017,7 +1017,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
             return libc::EPERM;
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1542,5 +1542,132 @@ stackable_hooks::hook! {
 
         // Continue with the real _exit
         stackable_hooks::call_next!(status)
+    }
+}
+
+// ── The directory a spawn changes into (Linux) ────────────────────────────
+//
+// Recorded against the file-actions object so the veto judges the spawn's
+// relative operands where the child will run (`crate::spawn_chdir`,
+// specs/Command-Execution-Tracing.md § 8).
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addchdir_np(file_actions: *mut libc::posix_spawn_file_actions_t, path: *const libc::c_char) -> libc::c_int => my_posix_spawn_file_actions_addchdir_np {
+        let result = stackable_hooks::call_next!(file_actions, path);
+        if result == 0 && !path.is_null() {
+            // SAFETY: the caller passed a C string, which the real call accepted.
+            let bytes = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+            crate::spawn_chdir::record_chdir(file_actions, bytes);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addfchdir_np(file_actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int) -> libc::c_int => my_posix_spawn_file_actions_addfchdir_np {
+        let result = stackable_hooks::call_next!(file_actions, fd);
+        if result == 0 {
+            crate::spawn_chdir::record_fchdir(file_actions, fd);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_init(file_actions: *mut libc::posix_spawn_file_actions_t) -> libc::c_int => my_posix_spawn_file_actions_init {
+        // Storage reused for a new object starts with no directory change.
+        crate::spawn_chdir::forget(file_actions);
+        stackable_hooks::call_next!(file_actions)
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_destroy(file_actions: *mut libc::posix_spawn_file_actions_t) -> libc::c_int => my_posix_spawn_file_actions_destroy {
+        crate::spawn_chdir::forget(file_actions);
+        stackable_hooks::call_next!(file_actions)
+    }
+}
+
+// The file actions an `addfchdir_np` descriptor may have been given another
+// file by, recorded in order with the directory changes above.
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addopen(file_actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int, path: *const libc::c_char, oflag: libc::c_int, mode: libc::mode_t) -> libc::c_int => my_posix_spawn_file_actions_addopen {
+        let result = stackable_hooks::call_next!(file_actions, fd, path, oflag, mode);
+        if result == 0 && !path.is_null() {
+            // SAFETY: the caller passed a C string, which the real call accepted.
+            let bytes = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+            crate::spawn_chdir::record_open(file_actions, fd, bytes);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_adddup2(file_actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int, newfd: libc::c_int) -> libc::c_int => my_posix_spawn_file_actions_adddup2 {
+        let result = stackable_hooks::call_next!(file_actions, fd, newfd);
+        if result == 0 {
+            crate::spawn_chdir::record_dup2(file_actions, fd, newfd);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addclose(file_actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int) -> libc::c_int => my_posix_spawn_file_actions_addclose {
+        let result = stackable_hooks::call_next!(file_actions, fd);
+        if result == 0 {
+            crate::spawn_chdir::record_close(file_actions, fd);
+        }
+        result
+    }
+}
+
+// glibc 2.34: https://man7.org/linux/man-pages/man3/posix_spawn_file_actions_addclosefrom_np.3.html
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addclosefrom_np(file_actions: *mut libc::posix_spawn_file_actions_t, from: libc::c_int) -> libc::c_int => my_posix_spawn_file_actions_addclosefrom_np {
+        let result = stackable_hooks::call_next!(file_actions, from);
+        if result == 0 {
+            crate::spawn_chdir::record_close_from(file_actions, from);
+        }
+        result
+    }
+}
+
+// ── pidfd_spawn / pidfd_spawnp (Linux, glibc 2.39) ────────────────────────
+//
+// https://man7.org/linux/man-pages/man3/pidfd_spawn.3.html: glibc runs them
+// through its internal `__spawni`, which no `posix_spawn` hook sees, so the
+// exec-time veto is applied here; the propagation layer supplies the rebuilt
+// environment (Command-Execution-Tracing.md § 8). The started child is not
+// reported as a `CommandStart` from here: it is hooked, and reports itself.
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn pidfd_spawn(pidfd: *mut libc::c_int, path: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_pidfd_spawn {
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
+            return libc::EPERM;
+        }
+        stackable_hooks::call_next!(pidfd, path, file_actions, attrp, argv, envp)
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn pidfd_spawnp(pidfd: *mut libc::c_int, file: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_pidfd_spawnp {
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
+            return libc::EPERM;
+        }
+        stackable_hooks::call_next!(pidfd, file, file_actions, attrp, argv, envp)
     }
 }

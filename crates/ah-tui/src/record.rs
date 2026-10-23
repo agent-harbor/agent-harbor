@@ -5084,15 +5084,27 @@ pub fn auto_answer_from_env() -> Option<Vec<ah_domain_types::AutoAnswerCategory>
 /// Merge a shim path into an existing preload env variable, avoiding duplicates.
 /// The environment that loads the command-trace shim into a recorded
 /// command's processes and points it at the bridge at `socket_path`:
-/// `AH_CMDTRACE_SOCKET`, the shim's own logging off unless the operator set
+/// `AH_CMDTRACE_SOCKET` and the veto's `AH_SAFETY_EXEC_VETO_SOCKET`, the shim's own logging off unless the operator set
 /// it, and the shim library prepended to `DYLD_INSERT_LIBRARIES` (macOS) or
 /// `LD_PRELOAD`. Without a built shim library the socket is still exported
 /// and nothing is preloaded (logged).
-fn command_trace_shim_env_vars(socket_path: &Path) -> Vec<(String, String)> {
-    let mut env_vars = vec![(
-        "AH_CMDTRACE_SOCKET".to_string(),
-        socket_path.to_string_lossy().into_owned(),
-    )];
+fn command_trace_shim_env_vars(
+    socket_path: &Path,
+    session_copy_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    let socket = socket_path.to_string_lossy().into_owned();
+    let mut env_vars = vec![
+        ("AH_CMDTRACE_SOCKET".to_string(), socket.clone()),
+        // The exec-time veto asks its own endpoint, never the trace socket,
+        // so the hooks can pin it for every descendant while a nested recorder
+        // still takes over tracing (specs/Command-Execution-Tracing.md § 8).
+        // This bridge serves the session's exec policy, so it is both. It has
+        // no effect unless the veto is switched on.
+        (
+            ah_command_trace_proto::exec_veto::EXEC_VETO_SOCKET_ENV.to_string(),
+            socket,
+        ),
+    ];
     if env::var_os("AH_CMDTRACE_LOG").is_none() {
         env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
     }
@@ -5104,6 +5116,15 @@ fn command_trace_shim_env_vars(socket_path: &Path) -> Vec<(String, String)> {
     // shim is loaded into agent child processes. This is a no-op if the
     // shim binary is not found (e.g. not built).
     if let Some(shim_lib) = find_command_trace_shim_lib() {
+        // A veto-armed session preloads its own copy, so no command it runs
+        // can unhook its later children by removing the build tree the shim
+        // was found in (`cargo clean`, `rm -rf target`): a child whose
+        // preload names a missing file loads nothing, and the shim refuses
+        // the exec once its own file is gone (Command-Execution-Tracing.md
+        // § 8). A copy that cannot be made falls back to the original.
+        let shim_lib = session_copy_dir
+            .and_then(|dir| session_copy_of_shim(&shim_lib, dir))
+            .unwrap_or(shim_lib);
         let preload_var = if cfg!(target_os = "macos") {
             "DYLD_INSERT_LIBRARIES"
         } else {
@@ -5120,6 +5141,86 @@ fn command_trace_shim_env_vars(socket_path: &Path) -> Vec<(String, String)> {
         debug!("Command trace shim library not found; shim injection skipped");
     }
     env_vars
+}
+
+/// Make `path` read-only for everyone (r-x on Unix).
+fn read_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions)
+    }
+}
+
+/// Copy the shim into `dir` (the session's state directory), read-only, and
+/// return the copy's path; `None` (logged) when it cannot be made.
+fn session_copy_of_shim(shim: &Path, dir: &Path) -> Option<PathBuf> {
+    let name = shim.file_name()?;
+    let copy = dir.join(name);
+    // Written beside the destination and renamed over it: a read-only copy
+    // from an earlier run of a reused state directory cannot be opened for
+    // writing, and a process that still maps the old file keeps its inode.
+    let mut staging_name = std::ffi::OsString::from(".");
+    staging_name.push(name);
+    staging_name.push(format!(".{}", std::process::id()));
+    let staging = dir.join(staging_name);
+    let made = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::copy(shim, &staging))
+        .and_then(|_| read_only(&staging))
+        .and_then(|()| std::fs::rename(&staging, &copy));
+    if made.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    match made {
+        Ok(()) => Some(copy),
+        Err(error) => {
+            warn!(shim = %shim.display(), dir = %dir.display(), %error, "could not make the session's copy of the command-trace shim; preloading the original");
+            None
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod session_copy_of_shim_tests {
+    use super::session_copy_of_shim;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// The session's copy is made read-only inside the session's directory,
+    /// and a reused directory — whose earlier copy cannot be opened for
+    /// writing — still gets a fresh one, so a second session neither fails
+    /// nor silently preloads the original from the build tree.
+    #[test]
+    fn the_session_copy_is_read_only_and_a_reused_directory_is_refreshed() {
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let shim = tmp.path().join("libshim.so");
+        std::fs::write(&shim, b"first").expect("a stand-in shim");
+        let state = tmp.path().join("state");
+
+        let copy = session_copy_of_shim(&shim, &state).expect("the first copy");
+        assert_eq!(copy, state.join("libshim.so"));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"first");
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555, "the copy must not be writable");
+
+        std::fs::write(&shim, b"second").expect("a rebuilt shim");
+        let again = session_copy_of_shim(&shim, &state).expect("a copy over a read-only one");
+        assert_eq!(std::fs::read(&again).unwrap(), b"second");
+        let leftovers: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging file may be left: {leftovers:?}"
+        );
+    }
 }
 
 fn prepend_preload_path(var: &str, shim_path: &Path) -> String {
@@ -5690,7 +5791,7 @@ async fn start_passthrough_anti_halting(
     let (trace_events, _) = broadcast::channel::<CoreSessionEvent>(16);
     match CommandTraceBridge::start(config, trace_events).await {
         Ok(bridge) => {
-            env_vars.extend(command_trace_shim_env_vars(socket.path()));
+            env_vars.extend(command_trace_shim_env_vars(socket.path(), None));
             if let Some(takeover) = &takeover {
                 env_vars.extend(takeover.agent_environment());
             }
@@ -7170,7 +7271,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         );
     }
     if inject_command_trace_shim {
-        pty_config.env_vars.extend(command_trace_shim_env_vars(&cmdtrace_socket_path));
+        pty_config.env_vars.extend(command_trace_shim_env_vars(
+            &cmdtrace_socket_path,
+            session_safety.as_ref().map(|safety| safety.state_dir.as_path()),
+        ));
         // The shim runs the agent's commands under the takeover relay.
         if let Some(takeover) = takeover_transport.as_ref().filter(|_| monitor_wants_shim) {
             pty_config.env_vars.extend(takeover.agent_environment());
