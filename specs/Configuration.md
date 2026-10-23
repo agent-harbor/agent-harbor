@@ -1479,6 +1479,56 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   configuration by `ah_credentials::routing::{repo_policy_layers_from_resolved,
 routing_layers_from_resolved}`.
 
+### `[credentials.account-limits]` Section
+
+The account limits dashboard's refresh scheduler
+([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § "Refresh
+scheduler"). It runs only in a **device daemon** (a workstation or an executor),
+never in `ah server start`, and it is **off by default**: with
+`refresh-enabled = false` the daemon makes no unattended provider call. The
+passive collectors (limit headers and usage bodies recorded by the LLM API proxy)
+do not depend on it.
+
+```toml
+[credentials.account-limits]
+refresh-enabled = false        # unattended refresh by this device's daemon
+base-interval = "30m"          # the adaptive interval starts here
+min-interval = "2m"            # and is clamped to [min-interval, max-interval]
+max-interval = "4h"
+collectors = ["provider_api", "browser_page"]   # collector classes this device may run
+browser-enabled = false        # the browser collector also needs this
+sync-server = ""               # a [servers.<name>] to sync with (empty = none)
+```
+
+- **Re-read on every tick.** The daemon reads this table at the start of every
+  scheduler tick (every 30 seconds), so
+  `ah config --user credentials.account-limits.refresh-enabled true` takes effect
+  without a restart, and setting it back to `false` stops unattended calls on the
+  next tick.
+- **Aliases.** `credentials.usage-refresh.enabled` is read as
+  `refresh-enabled`, and `credentials.usage-refresh.interval-seconds` as
+  `base-interval`, when the `account-limits` key is absent.
+- **Value forms.** The flags accept `true`/`false` or the strings `"true"`/`"false"`
+  (`ah config <key> <value>` writes strings). The intervals accept the
+  configuration duration syntax (`45s`, `30m`, `2h`, `1d`, or a bare number of
+  seconds) as a string or an integer. An interval shorter than one minute, a
+  malformed interval, or `min-interval` above `max-interval` makes the table
+  invalid: the scheduler logs the key and makes no call that tick.
+- **What the interval is.** For each account: the base interval; at most 10
+  minutes while any window is at least 75 % used, 5 minutes at 90 % or
+  `warning`; at least 2 hours for an account with no session in 24 hours and
+  every window below 50 %; clamped to the bounds; then ±20 % jitter. A window
+  resetting within the interval is collected 30 seconds after its reset.
+  Throttling (`Retry-After`, or 5-minute exponential backoff capped at 6 hours),
+  the per-host cap (one call in flight, at most 6 a minute), the signed-out stop
+  and the 6-hour drift backoff are not configurable.
+- **Manual refresh** (milestone AL11) works with `refresh-enabled = false`; it
+  is still subject to backoff, the signed-out stop and the per-host cap.
+- **Types.** `ah_config_types::account_limits::{AccountLimitsConfig,
+UsageRefreshAliasConfig}` (carried by `credential_storage::CredentialsConfig`),
+  resolved by `AccountLimitsSettings::resolve`; the scheduler reads them through
+  `ah_rest_server::account_limits::settings`.
+
 ### `[starting-point]` Section
 
 Starting-point selection and warm-cache policy

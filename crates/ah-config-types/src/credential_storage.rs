@@ -379,6 +379,18 @@ pub struct CredentialsConfig {
     /// automated credential switcher (`RAR-AREQ8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switching: Option<crate::llm_policy::CredentialSwitchingConfig>,
+
+    /// `[credentials.account-limits]`: the device daemon's account limits
+    /// refresh scheduler (`specs/Account-Limits-Dashboard.md` § Refresh
+    /// scheduler); see [`crate::account_limits::AccountLimitsConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_limits: Option<crate::account_limits::AccountLimitsConfig>,
+
+    /// `[credentials.usage-refresh]`: the browser usage refresh, whose keys are
+    /// read as aliases of `[credentials.account-limits]` keys; see
+    /// [`crate::account_limits::UsageRefreshAliasConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_refresh: Option<crate::account_limits::UsageRefreshAliasConfig>,
 }
 
 /// The dotted key carrying the explicit plaintext acknowledgement.

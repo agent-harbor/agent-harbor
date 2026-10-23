@@ -10,6 +10,7 @@
 //! The `UiRoot` struct gets flattened into the main schema, while other structs
 //! like `RepoConfig` remain as nested sections.
 
+pub mod account_limits;
 pub mod ask;
 pub mod branch;
 pub mod bundles;
