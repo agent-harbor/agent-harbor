@@ -1261,6 +1261,21 @@ fn find_node_connect_shim() -> Option<PathBuf> {
     None
 }
 
+/// The local proxy's device CA directory, on a platform that has one
+/// (macOS) and only when its certificate exists
+/// (`llm_api_proxy::device_ca`; `specs/Remote-LLM-Proxy-Trust.md` § CA trust
+/// and key custody).
+fn local_device_ca_dir() -> Option<PathBuf> {
+    if !llm_api_proxy::device_ca::platform_uses_device_ca(
+        ah_proxy_ca_custody::CustodyPlatform::current(),
+    ) {
+        return None;
+    }
+    let state_dir = crate::llm_proxy_client::default_state_dir().ok()?;
+    let dir = llm_api_proxy::device_ca::device_ca_dir(&state_dir);
+    dir.join(llm_api_proxy::remote::state::CA_CERT_FILE).is_file().then_some(dir)
+}
+
 fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
     // Node.js-based clients need the Node connect-redirection shim (the native
     // LD_PRELOAD connect hook does not reliably intercept Node's libuv TLS path).
@@ -1584,6 +1599,15 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    // RLP-AREQ2: on macOS the listener signs with the device CA that the
+    // installation trusted, so agents that verify only against the system
+    // trust settings (Go agents such as agy) accept it. The proxy falls back
+    // to a per-session CA, with a warning naming `ah health fix-proxy-trust`,
+    // when the device CA is unusable; nothing here changes any trust.
+    if let Some(dir) = local_device_ca_dir() {
+        wrapper_args.push("--device-ca-dir".to_string());
+        wrapper_args.push(dir.to_string_lossy().to_string());
+    }
     // TPWI **M20** deliverable 2. The plaintext request/response writer is no
     // longer on by default in the proxy — `monitoring.plaintext-artifacts`'s
     // declared default is off, which the launcher had never honoured — so a

@@ -19,6 +19,7 @@ pub mod converters;
 #[cfg(unix)]
 pub mod credential_broker;
 pub mod cursor_proto;
+pub mod device_ca;
 pub mod error;
 pub mod expected_events;
 pub mod metrics;

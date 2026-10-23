@@ -20,9 +20,7 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use futures::stream;
-use llm_api_proxy::mitm::{
-    MitmCapture, MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir,
-};
+use llm_api_proxy::mitm::{MitmCapture, MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca};
 use llm_api_proxy::notification_socket::QuestionEventData;
 use llm_api_proxy::notification_socket::{
     ExpectedEventRequest, NotificationSocketServer, SubAgentBoundaryData,
@@ -936,6 +934,21 @@ enum Commands {
         )]
         remote_proxy_session_hosts: Vec<String>,
 
+        /// The local proxy's persistent device CA directory (`ca.pem`,
+        /// `ca.json`; the key is in the OS secret store), on macOS
+        /// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody).
+        /// When the CA loads and permits every routed host, the listener signs
+        /// with it, so agents that verify only against the system trust settings
+        /// (Go agents) accept the interception; otherwise the launch uses a
+        /// per-session CA as without the flag. The device CA is never created
+        /// or modified here.
+        #[arg(
+            long = "device-ca-dir",
+            value_name = "DIR",
+            conflicts_with = "remote_proxy"
+        )]
+        device_ca_dir: Option<PathBuf>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1195,6 +1208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_credential_fifo,
             remote_proxy_dial,
             remote_proxy_session_hosts,
+            device_ca_dir,
             command,
         } => {
             if let Some(remote_proxy) = remote_proxy {
@@ -1274,6 +1288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 monitor_bootstrap,
                 proxy_note,
+                device_ca_dir,
                 command,
             )
             .await?;
@@ -1350,8 +1365,11 @@ struct ServeRemoteArgs {
     #[arg(long, default_value = "127.0.0.1:18443")]
     listen: SocketAddr,
 
-    /// CA state directory: `ca.pem`, `ca-key.pem` (0600) and `ca.json`,
-    /// generated on the first start and reused afterwards.
+    /// CA state directory: `ca.pem` and `ca.json`, generated on the first
+    /// start and reused afterwards. The CA private key is kept in the OS
+    /// secret store (RLP-AREQ3): the login Keychain on macOS; the Secret
+    /// Service on Linux, falling back to `ca-key.pem` (0600) with a warning
+    /// on a host without one.
     #[arg(long = "state-dir", required = true)]
     state_dir: Option<PathBuf>,
 
@@ -1474,6 +1492,34 @@ struct ServeRemoteArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     capture_sessions_per_device: u64,
+}
+
+/// Where `serve-remote` keeps its CA private key, for
+/// [`llm_api_proxy::remote::CaStateDir::with_key_store`] (RLP-AREQ3): the OS
+/// secret store with this binary and a sibling `ah` on the access list, and
+/// whether the platform falls back to `ca-key.pem` on a host without a store
+/// (Linux only).
+///
+/// `None` keeps the key in `ca-key.pem`. Only a test harness can ask for
+/// that, and only of a debug build
+/// ([`ah_proxy_ca_custody::test_harness_keeps_keys_in_files`]); a release
+/// build has no way to be told to.
+fn serve_remote_key_store() -> Option<(std::sync::Arc<dyn ah_proxy_ca_custody::CaKeyStore>, bool)> {
+    if ah_proxy_ca_custody::test_harness_keeps_keys_in_files() {
+        tracing::warn!(
+            "{}=1 (debug build, test harnesses only): the CA private key is kept in ca-key.pem",
+            ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV
+        );
+        return None;
+    }
+    Some((
+        llm_api_proxy::device_ca::os_key_store(
+            ah_proxy_ca_custody::KeystoreInteraction::of_command_line_process(),
+            "ah",
+            &[],
+        ),
+        ah_proxy_ca_custody::CustodyPlatform::current().allows_key_file_fallback(),
+    ))
 }
 
 /// `serve-remote` maintenance actions.
@@ -1635,6 +1681,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     let server = RemoteProxyServer::bind(RemoteProxyConfig {
         listen_addr: args.listen,
         state_dir,
+        ca_key_store: serve_remote_key_store(),
         public_names: args.public_names,
         route_overrides: routes,
         upstream_ca_cert_path: args.upstream_ca_cert,
@@ -1710,7 +1757,13 @@ fn run_rotate_ca(
     state_dir: PathBuf,
     public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let rotated = llm_api_proxy::remote::CaStateDir::new(state_dir).rotate(&public_names)?;
+    let state = match serve_remote_key_store() {
+        Some((store, file_fallback)) => {
+            llm_api_proxy::remote::CaStateDir::new(state_dir).with_key_store(store, file_fallback)
+        }
+        None => llm_api_proxy::remote::CaStateDir::new(state_dir),
+    };
+    let rotated = state.rotate(&public_names)?;
     let metadata = rotated.metadata();
     #[allow(clippy::disallowed_methods)]
     {
@@ -2332,6 +2385,7 @@ async fn run_raw_tls_mitm_launch(
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
     proxy_note_json: Option<String>,
+    device_ca_dir: Option<PathBuf>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -2625,13 +2679,31 @@ async fn run_raw_tls_mitm_launch(
     let account_cache = build_account_cache_capture(&account_cache_args, &out_dir)?;
     let account_cache_ledger = account_cache.ledger.clone();
     let account_limit_recorder = account_cache.limits.clone();
-    let generated_ca = generate_ca("agent-harbor-raw-tls-mitm-launcher-ca")?;
-    let (ca_cert_path, ca_key_path) = write_ca_to_dir(&generated_ca, &out_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ca_key_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // RLP-AREQ2/3: the listener's CA. On macOS the persistent device CA,
+    // trusted at installation, when it loads and covers every routed host;
+    // otherwise a per-session CA. Either way the signing key stays in this
+    // process: only `ca.pem` is written to `out_dir`, for the child's trust
+    // environment (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key
+    // custody).
+    let route_hosts: Vec<String> = routes.keys().cloned().collect();
+    let listener_ca = match device_ca_dir.as_deref() {
+        Some(dir) => llm_api_proxy::device_ca::load_for_launch(dir, &route_hosts),
+        None => None,
+    };
+    let (ca_cert_pem, ca_key_pem) = match listener_ca {
+        Some(device) => (
+            device.cert_pem().to_string(),
+            zeroize::Zeroizing::new(device.key_pem().to_string()),
+        ),
+        None => {
+            let generated = generate_ca("agent-harbor-raw-tls-mitm-launcher-ca")?;
+            (
+                generated.cert_pem.clone(),
+                zeroize::Zeroizing::new(generated.key_pem.clone()),
+            )
+        }
+    };
+    let ca_cert_path = llm_api_proxy::mitm::write_ca_cert_to_dir(&ca_cert_pem, &out_dir)?;
 
     let (capture_tx, capture_rx) = broadcast::channel(64);
     let capture_path = out_dir.join("captures.ndjson");
@@ -2797,29 +2869,34 @@ async fn run_raw_tls_mitm_launch(
         .is_none()
         .then(|| out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
 
-    let proxy = TlsMitmProxy::bind(TlsMitmConfig {
-        listen_addr: SocketAddr::new(bind_host, 0),
-        ca_cert_path: ca_cert_path.clone(),
-        ca_key_path,
-        routes: routes.clone(),
-        upstream_ca_cert_path: upstream_ca_cert,
-        enable_http2,
-        capture_tx: Some(capture_tx.clone()),
-        event_tx: notification_event_tx,
-        request_shield_runtime,
-        response_rehydrator,
-        shield_event_tx: None,
-        pattern_event_tx: None,
-        allowlist: allowlist_handle,
-        plaintext_artifacts,
-        credential_broker,
-        request_record_tee,
-        capture_attribution,
-        account_cache,
-        monitor_bootstrap: monitor_bootstrap.clone(),
-        notification_injector,
-        task_tracker: Some(mitm_connection_tracker.clone()),
-    })
+    let proxy = TlsMitmProxy::bind_with_ca(
+        TlsMitmConfig {
+            listen_addr: SocketAddr::new(bind_host, 0),
+            ca_cert_path: ca_cert_path.clone(),
+            // Unused by `bind_with_ca`: the key is passed in memory below.
+            ca_key_path: PathBuf::new(),
+            routes: routes.clone(),
+            upstream_ca_cert_path: upstream_ca_cert,
+            enable_http2,
+            capture_tx: Some(capture_tx.clone()),
+            event_tx: notification_event_tx,
+            request_shield_runtime,
+            response_rehydrator,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            allowlist: allowlist_handle,
+            plaintext_artifacts,
+            credential_broker,
+            request_record_tee,
+            capture_attribution,
+            account_cache,
+            monitor_bootstrap: monitor_bootstrap.clone(),
+            notification_injector,
+            task_tracker: Some(mitm_connection_tracker.clone()),
+        },
+        &ca_cert_pem,
+        &ca_key_pem,
+    )
     .await?;
     let proxy = match recorded_note_ledger {
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),

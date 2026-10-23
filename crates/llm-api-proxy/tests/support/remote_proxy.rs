@@ -522,6 +522,9 @@ impl ProxySetup {
         let mut command = Command::new(proxy_binary());
         command
             .arg("serve-remote")
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args(["--listen", "127.0.0.1:0"])
             .arg("--state-dir")
             .arg(&self.state_dir)
@@ -567,6 +570,7 @@ impl ProxySetup {
     /// `serve-remote rotate-ca` on this state directory.
     pub fn rotate_ca(&self, log: &mut TestLog) {
         let output = Command::new(proxy_binary())
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
