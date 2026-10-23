@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), run just test-guiassert-binding itself once this worktree's snapshot daemon can be started, and start GA4 (GuiAssert GS4 has landed). GA1 keeps its open lint-milestone-files task.
-:last_updated: 2026-10-21
-:current_milestone: GA3
-:executive_summary: GuiAssert Nix packaging verified complete; the binding and its fixture contract tests are reviewed and green, with session, recording-start/stop, capture-pass and script routing still open; native stays default.
+:next_steps: Run just test-guiassert-binding itself to close GA4 (reviewed; operator sudo is needed for the snapshot daemon), then tick the GS8 consumer follow-up in GuiAssert's ledger. Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), and run just test-guiassert-binding itself once this worktree's snapshot daemon can be started (operator sudo). GA1 keeps its open lint-milestone-files task.
+:last_updated: 2026-10-23
+:current_milestone: GA4
+:executive_summary: GuiAssert Nix packaging verified complete; the binding and its fixture contract tests are reviewed and green, with session, recording-start/stop, capture-pass and script routing still open; GA4 (vision verbs, archive change and window detection, X11 scroll units) is implemented and reviewed, awaiting only a run of its gate recipe; native stays default.
 :END:
 
 * Introduction
@@ -258,7 +258,8 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 
 ** GA4: Agent Harbor use of the vision verbs
 :PROPERTIES:
-:status: planned
+:status: in_progress
+:status_note: Implemented 2026-10-23 on x86_64-linux (NixOS, inside nix develop) with GuiAssert pinned at agents dfff95f (flake.lock bumped from 85b2dc3 so the production guiassert carries the Linux input backends, linux-xtest among them; contract guiassert-desktop/1.0 unchanged). The binding types vision-compare, vision-segment and vision-windows on both transports (session-less, bounded by a 120 s fallback --timeout-ms when nothing else sets one); the Screen Activity Archive's layer-1 change detection and pixel window detection consume them in the new crate ah-screen-activity (Agent Harbor has no Rust SSIM or window detection, so there was no native path to keep and none was added); and the GS8 consumer follow-up is fixed: a pixel scroll on a session whose selected input backend is linux-xtest is sent as --unit line at 15 px per notch. 54 tests of ah-desktop-guiassert and ah-screen-activity passed twice and the ah-cli selection test passed, all as plain cargo nextest with AH_TEST_RESOURCE_GUARD=1 and AH_REQUIRE_GUIASSERT_FIXTURE=1, because just test-guiassert-binding goes through scripts/run-test-suite.sh and this worktree's snapshot daemon cannot be started (sudo is unavailable to the agent: GA4 BLOCKED: snapshot daemon needs operator sudo). Eight mutations each turned the suite red. Reviewed 2026-10-23 on the same host: the vision argument names, result fields and bad-args mapping match GuiAssert dfff95f (cli/registry.nim, cli/verbs.nim); 15 px per notch matches its Wayland helpers; the X11 test runs a private Xvfb (-displayfd) and leaves no Xvfb or serve process behind. The review found the forgetting of the input backend after a failed scroll untested (removing it left the suite green) and added that check to the fixture scroll test, plus vision-compare to the session-less unit check. After merging origin/agents, 54 binding and screen-activity tests and the ah-cli selection test passed (twice across the review), clippy -D warnings, fmt, prek on every changed file and this file's lint are clean, the five guiassert-packaged-linux-* and tesseract checks of GuiAssert dfff95f build under Agent Harbor's nixpkgs (the same guiassert store path as the dev shell), and ten review mutations (session-scoped vision verbs, dropped --threshold, no notch-only backend, no caching, no forgetting, image boxes as desktop bounds, rounding 1 px to 0, a lost sign, an unescaped --path, no fallback deadline) each turned the suite red. Still in progress only because just test-guiassert-binding itself has not run (GA4 BLOCKED: snapshot daemon needs operator sudo).
 :depends_on: GA3
 :external_prereqs: GuiAssert/GS4
 :complexity: small
@@ -266,20 +267,90 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 
 *** Deliverables
 
-- [ ] Binding support for =vision-compare=, =vision-segment= and
-  =vision-windows= with typed results, on both transports.
-- [ ] The Screen Activity Archive's change detection and pixel window
+- [x] Binding support for =vision-compare=, =vision-segment= and
+  =vision-windows= with typed results, on both transports
+  (=GuiAssert::vision_compare=, =vision_segment=, =vision_windows=;
+  =VisionCompareData=, =VisionSegmentData=, =VisionWindowsData=). They never
+  send =--session=, run under =VISION_DEFAULT_TIMEOUT_MS= (120 s) when neither
+  the caller nor =AH_GUIASSERT_TIMEOUT_MS= sets a deadline, and pass a path
+  starting with =-= as =./-…=.
+- [x] The Screen Activity Archive's change detection and pixel window
   detection consume them through the binding (no SSIM or window detection
-  reimplemented in Rust).
+  reimplemented in Rust): =crates/ah-screen-activity= (=ChangeDetector=,
+  =segment_states=, =detect_windows=). The threshold (default 0.1,
+  provisional until SDS14), the keyframe rule and the image-to-desktop
+  mapping are Agent Harbor policy; every pixel computation is a GuiAssert
+  verb. The archive's capture tool (layer 2) does not exist yet
+  (specs/Screen-Activity-Archive.md is Proposed), so nothing calls these
+  building blocks outside their tests.
+- [x] Scroll units (GuiAssert ledger GS8, consumer follow-up of the
+  2026-10-23 review): =GuiAssert::scroll= reads the session's selected input
+  backend (=capabilities= =selected.input=, once per session, forgotten after
+  a failed scroll) and sends a pixel scroll as =--unit line= on =linux-xtest=
+  (=ScrollRequest::in_wheel_notches=, 15 px per notch, nearest notch, at least
+  one). The consumer spec's "Scroll units" section states it.
+- [x] =just test-guiassert-binding= also runs =ah-screen-activity=.
 
 *** Verification
 
 - test_name: test_ah_vision_compare_via_guiassert_fixture
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
   description: Identical fixture frames compare with ssim 1.0; a frame after the Submit click compares lower; differently sized frames are a bad-args error.
-  status: pending
+  status: passing 2026-10-23 (x86_64-linux, twice; CLI and serve, from a session-bound handle; every tile 1.0 for identical frames, the label's tile lowest after Submit, a missing image not-found)
+  falsifying_mutation: Leaving the vision verbs session-scoped (so a bound handle sends --session) turned it red (tried 2026-10-23).
 - test_name: test_ah_vision_segment_and_windows_via_guiassert_fixture
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
   description: A two-state PNG frame sequence yields two segments through the binding, and a two-window frame yields two window rects.
-  status: pending
+  status: passing 2026-10-23 (x86_64-linux, twice; CLI and serve; segments start at 0 s and 2 s under threshold 0.1, the two windows within 1 px of their scenario bounds, titles Ledger and Notes under --ocr)
+  negative_control: The same frames under threshold 0.9 are one segment.
+  falsifying_mutation: Dropping --threshold from the request turned it red (tried 2026-10-23).
+- test_name: test_ah_scroll_keeps_pixels_where_the_backend_takes_them
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
+  description: On the fixture's input backend a pixel scroll is sent unchanged as --unit pixel, and the session's input backend is read once for two scrolls; a failed scroll (GuiAssert bad-args) makes the next scroll read it again.
+  status: passing 2026-10-23 (x86_64-linux, twice; argv recorded by the shim)
+  falsifying_mutation: Not caching the session's input backend turned it red (tried 2026-10-23); so did not forgetting it after a failed scroll (review 2026-10-23, after the review added that check).
+- test_name: test_ah_scrolls_x11_sessions_in_wheel_notches
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
+  description: On a private Xvfb with the real Nix-pinned guiassert (linux-xtest), a 45 px scroll is sent as 3 notches and succeeds over CLI and serve, as does a -20 px horizontal one (1 notch).
+  status: passing 2026-10-23 (x86_64-linux, twice; Linux only)
+  negative_control: The same scroll sent in pixels is GuiAssert's genuine exit 4 / unsupported-option, mapped to capability-unavailable naming pointer-input.
+  falsifying_mutation: Sending the pixel request unchanged on linux-xtest turned it red (tried 2026-10-23); rounding a 1 px scroll to 0 notches turned requests::tests::pixel_scrolls_convert_to_the_nearest_notch red.
+- test_name: test_ah_screen_activity_change_detection_via_guiassert
+  file: crates/ah-screen-activity/tests/screen_activity_via_guiassert_fixture.rs
+  description: The first frame and a resized frame are new states; an identical frame is not and keeps the keyframe; the Submit label is a new state at the default threshold but not at 0.5; an unreadable frame is GuiAssert's error and keeps the keyframe. CLI and serve.
+  status: passing 2026-10-23 (x86_64-linux, twice)
+  falsifying_mutation: Replacing the keyframe on every frame turned it red; so did scoring the whole-frame SSIM instead of the most-changed tile (the label then scores 0.003) (tried 2026-10-23).
+- test_name: test_ah_screen_activity_segments_recordings_via_guiassert
+  file: crates/ah-screen-activity/tests/screen_activity_via_guiassert_fixture.rs
+  description: A recording's frames split into two states under the default threshold, the second at 1 s at 2 fps; an out-of-range threshold is refused before any verb runs.
+  status: passing 2026-10-23 (x86_64-linux, twice)
+- test_name: test_ah_screen_activity_window_detection_via_guiassert
+  file: crates/ah-screen-activity/tests/screen_activity_via_guiassert_fixture.rs
+  description: Two windows found from the pixels of a region capture with origin [20, 40] map back to their desktop bounds within 1 px, with titles and text read by OCR (serve).
+  status: passing 2026-10-23 (x86_64-linux, twice)
+  negative_control: The image-pixel boxes are not the desktop bounds.
+  falsifying_mutation: Reporting the image-pixel boxes as desktop bounds turned it red (tried 2026-10-23).
+- test_name: just test-guiassert-binding
+  description: The binding's gate (now with ah-screen-activity), with AH_REQUIRE_GUIASSERT_FIXTURE=1.
+  status: pending (its nextest selections passed 2026-10-23 with AH_TEST_RESOURCE_GUARD=1: 54 tests twice, and the ah-cli selection test; the recipe itself goes through scripts/run-test-suite.sh, which this worktree cannot run until its snapshot daemon is started with operator sudo)
+
+*** Key Source Files
+
+- crates/ah-desktop-guiassert/src/requests.rs - =VerbCall::vision_*=, =VisionSegmentRequest=, =ScrollRequest::in_wheel_notches=
+- crates/ah-desktop-guiassert/src/client.rs - the typed vision verbs, =scroll_request_for_session=
+- crates/ah-desktop-guiassert/src/contract.rs - the vision =data= shapes
+- crates/ah-screen-activity/src/lib.rs - change detection and pixel window detection over the vision verbs
+
+*** Outstanding Tasks
+
+- [ ] Run =just test-guiassert-binding= itself once this worktree's snapshot
+  daemon is running (=just clean-restart-ah-fs-snapshots-daemon= needs
+  operator sudo on the companion host).
+- [ ] macOS: run the gate on the macOS CI leg (the X11 scroll test is
+  Linux-only; the vision tests run there too).
+- [ ] Tick the consumer follow-up in GuiAssert's ledger (GS8 Deviations,
+  review 2026-10-23) when this lands; GuiAssert changes go through its own
+  milestones.
 
 ** GA5a: Default flip on Linux
 :PROPERTIES:
