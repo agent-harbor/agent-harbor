@@ -1236,24 +1236,27 @@ list-sandbox-repository-boundary-zfs-tests:
 test-gosti-binding *args: clean-ci-skipped-tests
     AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)"'"$({{quote-args}})"
 
-# GuiAssert Desktop Substrate GA3 gate (specs/Computer-Use/GuiAssert-Substrate.md
+# GuiAssert Desktop Substrate GA3/GA4 gate (specs/Computer-Use/GuiAssert-Substrate.md
 # § Correctness gate): the `ah-desktop-guiassert` binding's unit tests and its
 # contract tests against the Nix-pinned `guiassert-fixture` (CLI and
-# `guiassert serve`), then `ah-cli`'s substrate-selection test
+# `guiassert serve`; on Linux also the X11 scroll test against the real
+# `guiassert` on a private Xvfb), the `ah-screen-activity` building blocks over
+# the vision verbs, then `ah-cli`'s substrate-selection test
 # (`test_ah_desktop_substrate_defaults_to_native`). AH_REQUIRE_GUIASSERT_FIXTURE=1
-# turns a missing `guiassert-fixture` into a failure instead of a recorded skip.
+# turns a missing `guiassert-fixture` (or, on Linux, `guiassert` / `Xvfb`) into a
+# failure instead of a recorded skip.
 #
 # Unlike `test-gosti-binding` there is no ephemeral Postgres: nothing here opens
 # a database, mounts AgentHarborFS or takes a snapshot — the tests spawn only the
-# GuiAssert binary (and `ah` with the mock desktop backend). The run still goes
-# through scripts/run-test-suite.sh, because every nextest run in this repo does
-# (its resource guard refuses a bare `cargo nextest`). The two packages run as
-# two nextest invocations so only `ah-cli`'s one test binary is built, not its
-# whole integration suite. `--no-tests=fail`: a renamed test cannot turn the gate
-# into a run of nothing.
+# GuiAssert binaries (a private Xvfb for the X11 case, and `ah` with the mock
+# desktop backend). The run still goes through scripts/run-test-suite.sh,
+# because every nextest run in this repo does (its resource guard refuses a bare
+# `cargo nextest`). `ah-cli` runs in a second nextest invocation so only its one
+# test binary is built, not its whole integration suite. `--no-tests=fail`: a
+# renamed test cannot turn the gate into a run of nothing.
 [positional-arguments]
 test-guiassert-binding *args: clean-ci-skipped-tests
-    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
+    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert -p ah-screen-activity --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
 
 # Active Proxy M0 mutation gate. Run every generated semantic mutant in the
 # M0 architecture contract, cost harness, fixture, and report CLI. The

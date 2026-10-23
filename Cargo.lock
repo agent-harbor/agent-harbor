@@ -3696,6 +3696,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-screen-activity"
+version = "0.6.16"
+dependencies = [
+ "ah-desktop-guiassert",
+ "ci-skip-tracker",
+ "tempfile",
+ "thiserror 1.0.69",
+ "which 7.0.3",
+]
+
+[[package]]
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
