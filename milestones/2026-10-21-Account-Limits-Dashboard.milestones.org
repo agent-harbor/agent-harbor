@@ -2135,7 +2135,7 @@
 
 ** AL11b: The WebUI Refresh button
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL5 AL11
    :complexity: small
    :END:
@@ -2147,15 +2147,152 @@
     the CLI and REST paths first). =refreshAccountLimits= and the refresh
     events already exist in =js-libs/rest-client= (AL11).
 
+*** Status
+    Partially completed (2026-10-23). Every deliverable is implemented and
+    every automated verification below passes; only the NEEDS-LIVE step
+    waits on the operator (after the later batched re-pin). Nothing here
+    needed the snapshot daemon or PostgreSQL.
+
+    - *View model* (=webui/shared/src/viewmodel/account-limits-vm.ts=,
+      "Manual refresh (AL11b)"): pure reducers over =RefreshStates= (per
+      account: =requesting=, =running=, =finished=, =refused=, =failed=)
+      fed by the page's POST (=refreshRequested=, =refreshAccepted=,
+      =refreshRefused=, =refreshFailed=) and by the stream
+      (=applyRefreshStarted=, =applyRefreshFinished=). The POST and the
+      events race (a fast refresh can finish on the stream before its
+      =202= arrives), so an acceptance never replaces the finished state of
+      the same =refresh_id=. Refreshes another client started (the CLI,
+      another window) are followed the same way. =toRefreshButtonModel=
+      gives the label, accessible name ("Refresh limits of work-a
+      (claude)": two agents' accounts can share a name), disabled/busy and
+      the outcome line in plain words (=refreshPhrase=, after the CLI's
+      =refresh_phrase=: "Refreshed from the provider API (5 windows)",
+      "Backing off until 14:32", "This device made its calls to the
+      provider this minute; try again at 14:33", "The provider asked to
+      wait until 14:32", "No refresh source yet for this account", "No
+      refresh source: a Claude setup token can't read the usage API …",
+      "No refresh source yet: this credential can't read the provider's
+      usage" for an =unsupported= outcome (a usage endpoint's 403,
+      =no_usage_scope=), the =credential_unavailable= details, signed out,
+      invalid, drift, error, =settings_invalid=, =in_progress=, and "Not
+      refreshed (<code>)" for an unknown code). An unknown =detail= is
+      never rendered. =refreshFailureMessage= words a 401, 404, 503 or
+      network failure. =toRefreshAllModel= gives "Refresh all" and its
+      summary line.
+    - *Component and route.* Each card with a limit source has a Refresh
+      button and an outcome line; a "no limit source" card has none. The
+      toolbar has "Refresh all". The route posts through
+      =refreshAccountLimits= (=X-AH-Requested-With: webui=; the browser
+      adds =Sec-Fetch-Site=; the Electron main process attaches its GUI
+      token to =/api/v1/account-limits*= as before, POSTs included) and
+      now applies =refresh_started= / =refresh_finished=, which it used to
+      ignore. Cards keep their in-place update (AL5 review): the button and
+      its line live inside the keyed card and a non-keyed =Show=, so they
+      are the same elements across the one-second rebuilds.
+    - *Design decisions.*
+      1. The button is enabled until the daemon says otherwise. The spec
+         asks for it disabled "during backoff"; the page cannot tell from a
+         collector's bookkeeping which collector a refresh would use, so
+         the =409= is the authority, and after it (or after a =throttled=
+         outcome) the button waits until =until_ms= and then comes back
+         with the stale time dropped. The spec's WebUI section records
+         this ("As built (AL11b)").
+      2. =aria-disabled= rather than =disabled=, with the click ignored
+         while it is set: a refresh disables the very button just pressed,
+         and a =disabled= button drops keyboard focus in some browsers.
+         The outcome line is a =role="status"= (polite) live region that
+         is always rendered, and the button's =aria-describedby= points at
+         it; =aria-busy= while it runs.
+      3. A refresh that has not reported back within 120 s
+         (=REFRESH_RESULT_TIMEOUT_MS=, the CLI's default timeout) releases
+         the button with "No result reached this page": the stream can drop
+         (the page then polls) and lose the events.
+      4. "Refresh all" is disabled while its POST is out and while any
+         account's refresh runs; each skipped account's card shows its
+         reason.
+    - *CORS deliverable.* The WebUI calls =/api/v1= relative to its own
+      origin: the daemon serves it same-origin, and the dev server
+      (=webui/app/app.config.ts=) proxies =/api/v1= to the API, so the
+      browser never makes a cross-origin request and no CORS change is
+      needed. The e2e runs through exactly that proxy and the real cookie
+      rule accepts the POST (=202=), which shows =Sec-Fetch-Site:
+      same-origin= and the header survive it.
+    - *Mock server* (=crates/ah-rest-server/src/mock_account_limits.rs=).
+      The existing seed route =POST /__mock__/account-limits= gained a
+      =refresh= object (no new route): per registry account (Claude only),
+      the scripted answers of =ScriptedUsageCollector= (=ok= with windows,
+      =throttled=, =signed_out=, =invalid=, =no_usage_scope=, =drift=,
+      =error=; the last repeats) and a per-call delay (capped at 10 s). It
+      writes an invented credential for each scripted account into the
+      mock's own temporary registry and installs a real
+      =AccountLimitsScheduler= (production =RegistryAccountSource=,
+      default settings with unattended refresh off) into the server's
+      =ManualRefresh=, so the refresh routes, the =202= / =409= decisions
+      (backoff from seeded bookkeeping, host cap, a missing credential)
+      and the events are the daemon's own. The reset (=DELETE=) also
+      uninstalls the scheduler and removes the registry's stored
+      credentials. The seed already accepted collector bookkeeping; the e2e
+      helper now passes it (=collectors=) and =refresh=. The routes stay
+      mounted only with the mock control state, so
+      =e2e_mock_account_limits_routes_are_absent_from_the_real_server=
+      still covers them (re-run, passing).
+    - *Fixed in passing:* the two pre-existing =webui= type-check errors
+      (TS4111, =account-limits-vm.test.ts:1034-1035=, index-signature
+      access) in the file this milestone extends; =yarn type-check= is now
+      clean.
+    - *Not done:* the dashboard does not disable a button from the stored
+      collector backoff before a press (decision 1).
+
 *** Deliverables
-    - [ ] The Refresh button per card and Refresh all, with the backoff reason and the outcome, using =refreshAccountLimits=.
-    - [ ] The daemon's same-origin WebUI needs no CORS change; the dev server's default CORS list (=server.rs=, =http://localhost:3000=) does not allow =X-AH-Requested-With=, so a dev-server setup either proxies the API same-origin or adds the header there.
+    - [x] The Refresh button per card and Refresh all, with the backoff reason and the outcome, using =refreshAccountLimits=.
+    - [x] The daemon's same-origin WebUI needs no CORS change; the dev server's default CORS list (=server.rs=, =http://localhost:3000=) does not allow =X-AH-Requested-With=, so a dev-server setup either proxies the API same-origin or adds the header there. As built: the dev server already proxies =/api/v1= same-origin (=webui/app/app.config.ts=), so no CORS change was made (Status, "CORS deliverable").
 
 *** Verification
     - test_name: e2e_webui_account_limits_refresh_button_shows_backoff
       file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
-      description: The button sends the refresh, shows the outcome on refresh_finished, and shows the backoff reason on a 409.
-      status: pending
+      description: The button sends the refresh, shows the outcome on refresh_finished, and shows the backoff reason on a 409. As built, against the mock server running the daemon's real scheduler and refresh routes with a scripted collector: work-a's POST carries =X-AH-Requested-With: webui= and answers =202=; the button is =aria-disabled= and =aria-busy= with "Refreshing…" during the scripted 1.5 s call, then "Refreshed from the provider API (2 windows)", and the 5-hour (12 %) and weekly (30 %) meters appear in the same card element, "From provider API". work-b (seeded collector backoff) answers =409 {reason: backoff, until_ms}= and its line reads "Backing off until HH:MM" (the browser's clock) with the button held and a further press sending nothing; the Codex account (no stored credential) reads "No credential is stored for this account"; "Refresh all" reads "Refreshed 1 account; 2 accounts not refreshed (each card says why)". No secret-looking text on the page.
+      status: passing (2026-10-23, ./scripts/nix-env.sh -c 'just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts': 5 of 5, run twice; falsifying mutation: =refreshAccountLimits= sending =X-AH-Requested-With: mutated= turns it red at the header assertion, checked 2026-10-23)
+      allowed_mocks: =ScriptedUsageCollector= replaces the provider usage API (no test calls a real provider); the mock's control routes seed the store and mint the sign-in code (AL5).
+    - test_name: account-limits view model tracks a manual refresh (AL11b)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: Added. Idle button and accessible name; requested → accepted → started → finished; refresh_finished beating the 202 of the same refresh (and a newer refresh replacing it); a refresh another client started; a 409 backoff held until until_ms then released without the stale time; host cap and throttled with times; a backoff without an end not holding; "no refresh source" incl. the setup-token wording and the unsupported outcome; every other code and detail worded (it.each); failed requests by status; the 120 s result timeout; Refresh all accepted/skipped/in_progress; the Refresh all summary; no button on a no-limit-source card; an unknown detail never rendered.
+      status: passing (2026-10-23, yarn vitest run src/viewmodel/__tests__/account-limits-vm.test.ts in webui/app: 63 passed; falsifying mutation: dropping the finished-state guard in =runningUnlessFinished= makes "keeps the outcome when refresh_finished beats the 202" red, checked 2026-10-23)
+    - test_name: AccountLimitsDashboard Refresh buttons (AL11b)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: Added. The button's name, its live outcome line (=role="status"=, =aria-describedby=), none on a no-source card; the same focused element through running, finished and a 409 backoff, =aria-disabled= / =aria-busy=, and no callback while disabled; Refresh all calls back.
+      status: passing (2026-10-23: 7 passed in the file; falsifying mutation: removing the disabled guard in the button's click handler makes it red, checked 2026-10-23)
+    - test_name: the account limits page (refresh tests)
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: Added three. The real route, client, view model and component: the POST path and =X-AH-Requested-With: webui=, the busy button, no second POST while busy, the outcome from =refresh_started= / =refresh_finished=, a 409 backoff with its time; Refresh all with a skipped account; a 503 worded as "refresh runs in the Agent Harbor daemon".
+      status: passing (2026-10-23: 8 passed in the file; falsifying mutation: the route ignoring =refresh_finished= again makes the first refresh test red, checked 2026-10-23)
+    - test_name: the_scripted_collector_answers_in_order_and_repeats_the_last, a_script_names_its_outcomes_and_caps_the_delay
+      file: crates/ah-rest-server/src/mock_account_limits.rs
+      description: Added. The refresh script parses from the helper's JSON; answers come in order, the last repeating; windows are provider-API readings stamped at the call; an unscripted account is unsupported; every outcome tag parses, an unknown one is refused, the delay is capped.
+      status: passing (2026-10-23, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --lib mock_account_limits account_limits data_auth ui_login --test account_limits_api --test data_endpoint_auth inside scripts/nix-env.sh: 30 of 30, including e2e_mock_account_limits_routes_are_absent_from_the_real_server; cargo clippy -p ah-rest-server --all-targets -- -D warnings clean)
+    - test_name: just webui-test-unit
+      description: The WebUI vitest suite.
+      status: passing (2026-10-23: 264 files, 6786 passed; webui/shared vitest: 21 files, 153 passed; webui/app yarn type-check clean, eslint clean on the changed files)
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on the workstation, after the later batched
+    re-pin brings this change to the workstation's =ah= and Electron app,
+    not before):
+
+    1. Run =ah webui --open= and click "Account limits". On a Claude
+       account that holds a =/login= OAuth credential, press Refresh. The
+       button reads "Refreshing…", then the line under it says "Refreshed
+       from the provider API (N windows)" and the 5-hour and weekly meters
+       update in place, "From provider API".
+    2. Press Refresh again right away, then a few more times. Expect
+       either a fresh "Refreshed …", or, once the per-host cap of the minute
+       is spent or the provider throttled, "This device made its calls to
+       the provider this minute; try again at HH:MM" / "Backing off until
+       HH:MM" with the button held until then.
+    3. Press "Refresh all": the summary line counts the accounts refreshed
+       and not refreshed; a setup-token account says "No refresh source: a
+       Claude setup token can't read the usage API …".
+    4. Open Account limits in the Electron app and repeat step 1: it
+       works there too (the GUI token), with no sign-in notice.
 
 *** Modules to Study & Entry Points
     - =js-libs/rest-client/src/client.ts= =refreshAccountLimits=, =subscribeAccountLimits=.
