@@ -7187,7 +7187,17 @@ impl AgentStartArgs {
                     (session_record.as_ref(), remote.selected_account())
                 {
                     if let Err(error) =
-                        launch_affinity.record_remote_launch(record, account, self.agent).await
+                        // SDS7: a refusal by the governing set is enforced below
+                        // (`refuse_account_outside_governance`), which refuses a
+                        // remote launch while a granted directory restricts accounts.
+                        launch_affinity
+                            .record_remote_launch(
+                                record,
+                                account,
+                                self.agent,
+                                &self.directory_exposure.governance,
+                            )
+                            .await
                     {
                         tracing::warn!(
                             session_id = %record.id,

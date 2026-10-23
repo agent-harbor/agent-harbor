@@ -280,15 +280,19 @@ impl LaunchAccountAffinity {
     /// the session's associated account when the session has none yet
     /// (`RAR-AREQ6`; `specs/Remote-LLM-Proxy-Account-Selection.md`
     /// § Affinity). A later proxy-side switch is not mirrored here; the
-    /// proxy's own affinity record follows it.
+    /// proxy's own affinity record follows it. SDS7: the directories granted
+    /// at launch (`governing`) join the governing set with the binding, as
+    /// in [`Self::record_launch`], so the store refuses a proxy-host account
+    /// one of them does not allow.
     pub async fn record_remote_launch(
         &self,
         record: &SessionRecord,
         account: &str,
         agent: AgentSoftware,
+        governing: &[ah_domain_types::DataSourceGovernance],
     ) -> Result<()> {
         let account = Account::new(account.to_string(), agent);
-        self.record_launch(record, &account, None).await
+        self.record_launch(record, &account, None, governing).await
     }
 
     /// Complete `Resuming` → `Live` for a continuation this launch resumed.
