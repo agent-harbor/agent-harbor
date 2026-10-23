@@ -1282,6 +1282,50 @@ impl OpenCodeSessionWatcher {
         ToolLifecycle::of_status(part_json["state"]["status"].as_str()?)
     }
 
+    /// Project one OpenCode part, as stored (a SQLite `part.data` document, or
+    /// a `storage/part/<message>/<part>.json` file; both hold the same
+    /// `MessageV2.Part`), in a message of `role`, read once and whole.
+    ///
+    /// Unlike a polling watcher, which projects a tool part as it advances, a
+    /// one-shot reader sees each tool part once, so a finished call yields its
+    /// [`SessionEntryType::ToolUse`] and then its
+    /// [`SessionEntryType::ToolResult`], both keyed by the part's `callID` so
+    /// they pair. A part that maps to nothing (bookkeeping parts such as
+    /// `step-start`, empty text, a `pending` call) yields no entry, and a part
+    /// of an unknown type, or a tool part without a name, call id or known
+    /// status, yields [`SessionEntryType::Unknown`].
+    ///
+    /// `ah session import` converts a stored session part by part with it and
+    /// keeps every part that yields no event as a raw record
+    /// (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+    pub fn project_part(role: &str, part_json: &serde_json::Value) -> Vec<SessionEntryType> {
+        if part_json["type"].as_str() != Some("tool") {
+            return Self::sqlite_part_json_to_event(role, part_json, 0)
+                .map(|event| vec![event.entry_type])
+                .unwrap_or_default();
+        }
+        let call =
+            Self::sqlite_tool_lifecycle(part_json).zip(Self::sqlite_tool_use_entry(part_json));
+        let Some((lifecycle, call)) = call else {
+            return vec![SessionEntryType::Unknown {
+                description: "OpenCode tool part without a tool name, call id or known status"
+                    .to_string(),
+            }];
+        };
+        match lifecycle {
+            ToolLifecycle::Pending => Vec::new(),
+            ToolLifecycle::Use => vec![call],
+            // The result as the watcher projects a finished part, keyed by the
+            // call's own ID.
+            ToolLifecycle::Result => std::iter::once(call)
+                .chain(
+                    Self::sqlite_part_json_to_event(role, part_json, 0)
+                        .map(|event| event.entry_type),
+                )
+                .collect(),
+        }
+    }
+
     fn sqlite_part_identity(part_id: &str, part_json: &serde_json::Value) -> SqlitePartIdentity {
         match (
             part_json["type"].as_str(),

@@ -965,3 +965,392 @@ async fn test_backfill_cursor_status_columns_added_and_old_release_opens() {
     );
     log.record("status columns added idempotently; HBR6 queries read and write the table");
 }
+
+// ===========================================================================
+// HBR7: the automatic re-key of an email change (§4.1.2)
+// ===========================================================================
+
+/// Every table of the store, every row, every column (`quote()`d, blobs as
+/// hex), for "the store is byte-identical".
+async fn full_dump(database: &Database) -> Vec<String> {
+    let tables = strings(
+        database,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .await;
+    let mut out = Vec::new();
+    for table in tables {
+        let columns = strings(
+            database,
+            &format!("SELECT name FROM pragma_table_info('{table}')"),
+        )
+        .await;
+        let row = columns
+            .iter()
+            .map(|c| format!("quote(\"{c}\")"))
+            .collect::<Vec<_>>()
+            .join(" || '|' || ");
+        out.push(format!("== {table}"));
+        out.extend(
+            strings(
+                database,
+                &format!("SELECT {row} AS r FROM {table} ORDER BY r"),
+            )
+            .await,
+        );
+    }
+    out
+}
+
+fn envelope(id: &str) -> ah_local_db::chat_history::EnvelopeInput {
+    ah_local_db::chat_history::EnvelopeInput {
+        id: id.to_string(),
+        title: Some(format!("Invented {id}")),
+        model: None,
+        created_at: Some("2026-09-01T08:00:00.000Z".to_string()),
+        updated_at: Some("2026-09-02T08:00:00.000Z".to_string()),
+        archived: false,
+        account_context: "default".to_string(),
+        context_rank: 0,
+    }
+}
+
+/// HBR7, `specs/Chat-History-Sync-State.md` §4.1.2 at the store: re-keying
+/// (`chatgpt`, `email:O`) to `email:N` moves every chat session (the column;
+/// the sealed payload opens with `account_email` N and its `content_hash` is
+/// recomputed; session id, blind-index rows, `updated_at` and source capture
+/// unchanged), every sync row (the envelope opens under N's key and AAD; body
+/// state and times kept), its listing, account, throttle and
+/// `last_account_email` rows, and writes one `chat_account_rekeys` row. An
+/// envelope that does not open becomes NULL. A payload that does not open
+/// fails the re-key and leaves the store byte-identical. Conditions that
+/// change between the check and the lock (a second user id recorded; another
+/// re-key committed) make it write nothing.
+#[tokio::test]
+async fn test_account_rekey_moves_every_row_in_one_transaction() {
+    use ah_local_db::chat_history::{
+        AccountEmailChange, AccountRekeyRequest, AccountRekeyResult, BackfillSweepState,
+        EnvelopePage, RekeyAmbiguity, hmac_sha256,
+    };
+    let mut log = TestLog::new("test_account_rekey_moves_every_row_in_one_transaction");
+    const OLD: &str = AVERY;
+    const NEW: &str = "avery.renamed@example.org";
+    const USER: &str = "user-invented-avery";
+    let old_key = format!("email:{OLD}");
+    let new_key = format!("email:{NEW}");
+    let db = TestDb::new();
+    let (database, store) = db.open().await;
+
+    // A listing of three conversations under O through profile-a, with the
+    // user id recorded; two of them read (one captured), the third only listed.
+    let items = [
+        envelope("conv-r1"),
+        envelope("conv-r2"),
+        envelope("conv-r3"),
+    ];
+    let listed_at = chrono::Utc::now();
+    store
+        .apply_envelope_page(&EnvelopePage {
+            provider: "chatgpt",
+            account_key: &old_key,
+            profile_name: "profile-a",
+            account_email: Some(OLD),
+            items: &items,
+            listed_at,
+        })
+        .await
+        .expect("commit a listing page");
+    store
+        .record_sync_listing_started("chatgpt", &old_key, "default", listed_at, Some(USER))
+        .await
+        .expect("record the user id");
+    for (id, captured) in [("conv-r1", true), ("conv-r2", false)] {
+        let fixture = Fixture {
+            session_id: &format!("chatgpt:profile-a:{id}"),
+            profile: "profile-a",
+            conversation: id,
+            email: Some(OLD),
+            updated_at: "2026-09-02T08:00:00.000Z",
+            captured,
+            body: "an invented answer",
+        };
+        store.upsert_session(&request(&fixture, id)).await.expect("write a session");
+    }
+    store
+        .record_account_throttle(
+            "chatgpt",
+            &old_key,
+            &BackfillSweepState {
+                throttled_until: Some("2026-09-03T08:00:00Z".to_string()),
+                last_outcome: Some("throttled".to_string()),
+                deferred_count: 3,
+            },
+            listed_at,
+        )
+        .await
+        .expect("record a throttle");
+    store
+        .record_backfill_sweep_report(
+            "chatgpt",
+            "profile-a",
+            &BackfillOutcomeRecord {
+                outcome_at: listed_at,
+                reason: None,
+                timeout_secs: None,
+                error: None,
+                account_email: Some(OLD.to_string()),
+            },
+        )
+        .await
+        .expect("record the profile's outcome");
+    // The third row's envelope does not open (it is replaced by garbage).
+    sqlx::query(
+        "UPDATE chat_sync_conversations SET encrypted_envelope_blob = X'00010203' \
+         WHERE provider_conversation_id = 'conv-r3'",
+    )
+    .execute(database.pool())
+    .await
+    .expect("spoil an envelope");
+
+    let unchanged = |sql: &'static str| {
+        let database = &database;
+        async move { strings(database, sql).await }
+    };
+    let kept_sql = "SELECT session_id || '|' || updated_at || '|' || COALESCE(hex(encrypted_source_blob), '-') \
+                    || '|' || hex(encrypted_summary_blob) || '|' || aead_alg || '|' || schema_version \
+                    FROM chat_sessions ORDER BY session_id";
+    let index_sql = "SELECT session_id || '|' || hex(token_hmac) || '|' || token_kind FROM chat_blind_index \
+                     ORDER BY session_id, token_hmac, token_kind";
+    let rows_sql = "SELECT provider_conversation_id || '|' || body_state || '|' || COALESCE(first_listed_at, '-') \
+                    || '|' || COALESCE(last_listed_at, '-') || '|' || COALESCE(fetched_at, '-') || '|' \
+                    || COALESCE(fetched_remote_updated_at, '-') || '|' || COALESCE(session_id, '-') \
+                    FROM chat_sync_conversations ORDER BY provider_conversation_id";
+    let kept_before = unchanged(kept_sql).await;
+    let index_before = unchanged(index_sql).await;
+    let rows_before = unchanged(rows_sql).await;
+    let hashes_before = strings(
+        &database,
+        "SELECT hex(content_hash) FROM chat_sessions ORDER BY session_id",
+    )
+    .await;
+
+    assert_eq!(
+        store.account_email_change("chatgpt", USER, &new_key).await.expect("check"),
+        AccountEmailChange::Rekey {
+            from_account_key: old_key.clone()
+        }
+    );
+    let request = AccountRekeyRequest {
+        provider: "chatgpt",
+        provider_user_id: USER,
+        new_email: NEW,
+        profile_name: "profile-a",
+        now: chrono::Utc::now(),
+    };
+
+    // 1. A payload that does not open fails the re-key; nothing changes.
+    let good_payload = strings(
+        &database,
+        "SELECT hex(encrypted_payload_blob) FROM chat_sessions WHERE session_id = 'chatgpt:profile-a:conv-r2'",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE chat_sessions SET encrypted_payload_blob = X'0001020304050607' \
+         WHERE session_id = 'chatgpt:profile-a:conv-r2'",
+    )
+    .execute(database.pool())
+    .await
+    .expect("spoil a payload");
+    let spoiled = full_dump(&database).await;
+    assert!(
+        store.rekey_account(&request).await.is_err(),
+        "a payload that does not open fails the re-key"
+    );
+    assert_eq!(
+        full_dump(&database).await,
+        spoiled,
+        "a failed re-key writes nothing"
+    );
+    sqlx::query(&format!(
+        "UPDATE chat_sessions SET encrypted_payload_blob = X'{}' \
+         WHERE session_id = 'chatgpt:profile-a:conv-r2'",
+        good_payload[0]
+    ))
+    .execute(database.pool())
+    .await
+    .expect("restore the payload");
+
+    // 2. A second user id recorded under O after the check: nothing is written.
+    store
+        .record_sync_listing_started(
+            "chatgpt",
+            &old_key,
+            "workspace-2",
+            listed_at,
+            Some("user-invented-other"),
+        )
+        .await
+        .expect("record a second user id");
+    let before = full_dump(&database).await;
+    assert_eq!(
+        store.rekey_account(&request).await.expect("re-key"),
+        AccountRekeyResult::Ambiguous(RekeyAmbiguity::OldKeyHasAnotherUserId {
+            old_account_key: old_key.clone()
+        })
+    );
+    assert_eq!(
+        full_dump(&database).await,
+        before,
+        "an ambiguous re-key writes nothing"
+    );
+    sqlx::query("DELETE FROM chat_sync_accounts WHERE account_context = 'workspace-2'")
+        .execute(database.pool())
+        .await
+        .expect("forget the second user id");
+
+    // 3. The re-key.
+    let outcome = match store.rekey_account(&request).await.expect("re-key") {
+        AccountRekeyResult::Rekeyed(outcome) => outcome,
+        other => panic!("expected a re-key, got {other:?}"),
+    };
+    log.record(format!("{outcome:?}"));
+    assert_eq!(outcome.tied_profiles, vec!["profile-a".to_string()]);
+    assert_eq!(
+        (
+            outcome.record.sessions_moved,
+            outcome.record.conversations_moved,
+            outcome.record.sessions_merged
+        ),
+        (2, 3, 0)
+    );
+
+    // Sessions: the column and the sealed payload say N; everything that
+    // holds no email is unchanged.
+    assert_eq!(
+        strings(
+            &database,
+            "SELECT account_email FROM chat_sessions ORDER BY session_id"
+        )
+        .await,
+        vec![NEW.to_string(), NEW.to_string()]
+    );
+    assert_eq!(unchanged(kept_sql).await, kept_before);
+    assert_eq!(unchanged(index_sql).await, index_before);
+    let hashes_after = strings(
+        &database,
+        "SELECT hex(content_hash) FROM chat_sessions ORDER BY session_id",
+    )
+    .await;
+    for (id, (before, after)) in
+        ["conv-r1", "conv-r2"].iter().zip(hashes_before.iter().zip(&hashes_after))
+    {
+        let session_id = format!("chatgpt:profile-a:{id}");
+        let session = store
+            .get_session(&session_id)
+            .await
+            .expect("read the session")
+            .expect("the session exists");
+        assert_eq!(session.account_email(), Some(NEW), "{id}: the sealed email");
+        // The hash and size as `upsert_session` computes them.
+        let json = serde_json::to_vec(&session.payload).expect("serialize");
+        let expected = hmac_sha256(store.keys().payload_aead_key().as_bytes(), &json);
+        let hex: String = expected.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(after, &hex, "{id}: content_hash recomputed");
+        assert_ne!(before, after, "{id}: the payload changed");
+        assert_eq!(
+            session.uncompressed_bytes,
+            json.len(),
+            "{id}: uncompressed_bytes"
+        );
+    }
+
+    // Sync rows: re-keyed with their state and times; envelopes open under N.
+    assert_eq!(unchanged(rows_sql).await, rows_before);
+    assert_eq!(
+        strings(
+            &database,
+            "SELECT DISTINCT account_key FROM chat_sync_conversations"
+        )
+        .await,
+        vec![new_key.clone()]
+    );
+    for id in ["conv-r1", "conv-r2"] {
+        assert_eq!(
+            store
+                .sync_envelope_title("chatgpt", &new_key, id)
+                .await
+                .expect("open the envelope"),
+            Some(format!("Invented {id}")),
+            "{id}: the envelope opens under N's key and AAD"
+        );
+    }
+    assert_eq!(
+        count(
+            &database,
+            "SELECT COUNT(*) FROM chat_sync_conversations WHERE provider_conversation_id = 'conv-r3' \
+             AND encrypted_envelope_blob IS NULL"
+        )
+        .await,
+        1,
+        "an envelope that does not open becomes NULL"
+    );
+    // Listing, account, throttle and profile-outcome rows.
+    assert_eq!(
+        strings(
+            &database,
+            "SELECT DISTINCT account_key FROM chat_sync_listings"
+        )
+        .await,
+        vec![new_key.clone()]
+    );
+    assert_eq!(
+        strings(
+            &database,
+            "SELECT account_key || '|' || provider_user_id FROM chat_sync_accounts"
+        )
+        .await,
+        vec![format!("{new_key}|{USER}")]
+    );
+    assert_eq!(
+        strings(
+            &database,
+            "SELECT account_key || '|' || throttled_until || '|' || deferred_count FROM chat_sync_account_throttle"
+        )
+        .await,
+        vec![format!("{new_key}|2026-09-03T08:00:00Z|3")]
+    );
+    assert_eq!(
+        strings(
+            &database,
+            "SELECT last_account_email FROM chat_backfill_cursors"
+        )
+        .await,
+        vec![NEW.to_string()]
+    );
+    let records = store.list_account_rekeys().await.expect("list re-keys");
+    assert_eq!(records, vec![outcome.record.clone()]);
+    assert_eq!(records[0].from_email(), OLD);
+    assert_eq!(records[0].to_email(), NEW);
+
+    // 4. Another re-key committed first: the next one writes nothing.
+    let after = full_dump(&database).await;
+    assert_eq!(
+        store.account_email_change("chatgpt", USER, &new_key).await.expect("check"),
+        AccountEmailChange::Unchanged
+    );
+    assert_eq!(
+        store.rekey_account(&request).await.expect("re-key again"),
+        AccountRekeyResult::Unchanged
+    );
+    assert_eq!(
+        full_dump(&database).await,
+        after,
+        "a second re-key changes nothing"
+    );
+    drop(store);
+
+    // A reopen (the open-time merge and seeding) changes nothing either.
+    let (database, _store) = db.open().await;
+    assert_eq!(full_dump(&database).await, after);
+    log.record("re-key moved every row in one transaction");
+}

@@ -97,6 +97,7 @@ pub mod qwen;
 pub mod recorder_ingest;
 pub mod rendered;
 pub mod store_layout;
+pub mod store_records;
 pub mod zed;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

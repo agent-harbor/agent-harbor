@@ -1699,6 +1699,9 @@ impl EncryptedChatHistoryStore {
         for stmt in sync::SYNC_SCHEMA_STATEMENTS {
             sqlx::query(stmt).execute(pool).await?;
         }
+        // HBR7: the record of each automatic re-key of an email change
+        // (`specs/Chat-History-Sync-State.md` §4.1.2), an added table only.
+        sqlx::query(rekey::REKEY_SCHEMA_STATEMENT).execute(pool).await?;
         sync::run_open_maintenance(pool).await
     }
 
@@ -3283,6 +3286,13 @@ pub use status::{
     AccountSyncSummary, AccountThrottleRow, BackfillOutcomeRecord, BackfillProfileStatus,
     ChatSessionCount, ConflictingConversation, ConflictingSession, ERROR_DETAIL_MAX_CHARS,
     SweepReason, error_detail,
+};
+
+// The automatic re-key of an email change (HBR7), kept in its own file.
+mod rekey;
+pub use rekey::{
+    AccountEmailChange, AccountRekeyOutcome, AccountRekeyRecord, AccountRekeyRequest,
+    AccountRekeyResult, RekeyAmbiguity,
 };
 
 // `AHH1` export/import bundles (HBR4), kept in their own file.
