@@ -10753,6 +10753,46 @@ pub struct LoginSurfaceResponse {
     pub handle: Option<String>,
 }
 
+/// One hard credential's state in a login request's enrollment.
+///
+/// Metadata only: the kind and where it stands. Never a seed, code, key,
+/// token, credential id or mailbox address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginEnrollmentFactorStatus {
+    /// `passkey` | `totp` | `email_channel` | `setup_token`.
+    pub factor: String,
+    /// `pending` | `established` | `failed`.
+    pub status: String,
+}
+
+/// The enrollment step of a login request.
+///
+/// GET /api/v1/login-requests/{id}/enrollment response. `state` is `none` when
+/// the request recorded no enrollment, `pending` while a requested credential
+/// is not established, and `complete` once all are. The ceremonies run on the
+/// host that holds the account's Agent Browser Profile and vault, in a window
+/// the developer sees, never inside the server: the response names the command
+/// to run there ([`Self::command`]) and the page polls this route for progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginEnrollmentStatusResponse {
+    /// The login request id.
+    pub request_id: String,
+    /// `none` | `pending` | `complete`.
+    pub state: String,
+    /// The provider the account is for (empty when `state` is `none`).
+    pub provider: String,
+    /// The command to run on the host holding the profile and vault, or
+    /// absent when nothing is pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// One entry per requested credential, in the order they run.
+    pub factors: Vec<LoginEnrollmentFactorStatus>,
+}
+
 // =============================================================================
 // Fleet Availability API Types (M12.3)
 // =============================================================================
