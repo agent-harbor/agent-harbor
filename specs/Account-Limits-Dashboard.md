@@ -2167,10 +2167,18 @@ The page shows:
     `refresh_finished` arrives. As built (AL11b): the toolbar also has
     "Refresh all" (`POST /account-limits/refresh`), whose summary line counts
     the accounts it started and skipped while each card shows its own
-    outcome. The button is enabled until the daemon says otherwise: the page
-    cannot tell from a collector's bookkeeping which collector a refresh would
-    use, so the `409` is the authority, and the button then waits until its
-    `until_ms` (a `backoff`, `host_cap`, or a `throttled` outcome). It uses
+    outcome. The button is enabled until the daemon says otherwise. The list's
+    `collectors` are only those with bookkeeping (a collector that never ran
+    for the account has none), and it does not say which collectors the
+    daemon's settings allow; the daemon refuses with `backoff` only when every
+    collector that could serve the account is backing off, and AL12b and AL13
+    add a second collector per account. A backoff on the list therefore does
+    not mean a press would be refused, and disabling on it would block
+    refreshes another collector serves. The `409` is the authority, and the
+    button then waits until its `until_ms` (a `backoff`, `host_cap`, or a
+    `throttled` outcome). The card's collector note already shows a listed
+    backoff and its reason before any press ("Backoff until 14:20 (provider
+    throttled)"). It uses
     `aria-disabled` rather than `disabled`, so the pressed button keeps
     keyboard focus, and the outcome line under it is a polite live region.
     The words follow `ah credentials status --refresh` ("Backing off until
