@@ -1,10 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The remote proxy's answers on the token endpoint hosts of held logins
-//! (`auth.openai.com`, `auth.x.ai`; `specs/Remote-LLM-Proxy.md` § What the
-//! device's agent sees, "The agent's own refresh never reaches the
-//! provider", decisions Q20 and Q26).
+//! The remote proxy's answers on the token endpoint hosts of the logins it
+//! refreshes (`auth.openai.com`, `auth.x.ai`, and `oauth2.googleapis.com`
+//! for agy's Google login; `specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
+//! agent sees, "The agent's own refresh never reaches the provider",
+//! decisions Q20, Q26 and Q32).
 //!
 //! A device whose agent uses a login this proxy holds runs the agent with a
 //! placeholder login ([`ah_credentials::held_placeholder`]). Both agents still
@@ -57,9 +58,10 @@ pub const AUTH_HOST_REFUSED: &str = "remote_proxy_auth_host_refused";
 /// Error code: a refresh grant carrying a refresh token other than the
 /// placeholder.
 pub const DEVICE_REFRESH_TOKEN_REFUSED: &str = "remote_proxy_device_refresh_token_refused";
-/// Error code: the proxy's CA predates the auth hosts in its name
-/// constraints, so a held Codex or grok account cannot be served until the
-/// operator runs `serve-remote rotate-ca` (decision Q26).
+/// Error code: the proxy's CA predates an auth host in its name constraints,
+/// so an account whose placeholder refreshes there (a held Codex or grok
+/// login, an agy Google login) cannot be served until the operator runs
+/// `serve-remote rotate-ca` (decision Q26, per host since Q32).
 pub const CA_ROTATION_REQUIRED: &str = "remote_proxy_ca_rotation_required";
 
 /// How long the proxy waits for the issuer's discovery document or JWKS.
@@ -319,10 +321,11 @@ impl AuthHostHooks {
             .unwrap_or_else(|| "<host default>".to_string())
     }
 
-    /// Answer a refresh grant carrying the placeholder: the session's held
-    /// account's current pair is obtained (refreshed first when due), then a
-    /// placeholder pair is returned.
-    async fn answer_placeholder_refresh(&self) -> UpstreamRefusal {
+    /// Answer a refresh grant carrying the placeholder on `origin_host`: the
+    /// session's account's current token is obtained (refreshed first when
+    /// due), then a placeholder pair is returned. Only an account whose
+    /// placeholder refreshes on `origin_host` is answered.
+    async fn answer_placeholder_refresh(&self, origin_host: &str) -> UpstreamRefusal {
         let selection = self.session.selection();
         let credential = match self.credentials.resolve(selection).await {
             Ok(credential) => credential,
@@ -337,19 +340,25 @@ impl AuthHostHooks {
                 return injection_refusal(&error);
             }
         };
-        if !credential.is_held() {
+        let host = crate::mitm::normalize_host(origin_host);
+        let refreshes_here = credential
+            .placeholder()
+            .is_some_and(|placeholder| placeholder.auth_host() == host);
+        if !refreshes_here {
             tracing::info!(
                 device_id = %self.device_id,
                 capture_session_id = %self.session.id(),
                 account = %credential.account_name(),
-                "refused a placeholder refresh: the session's account is not a login this host holds"
+                host = %host,
+                "refused a placeholder refresh: the session's account is not a login the proxy \
+                 refreshes on this host"
             );
             return refusal(
                 403,
                 AUTH_HOST_REFUSED,
                 &format!(
-                    "the proxy host's account {:?} is not a login it holds, so there is nothing to \
-                     refresh",
+                    "the proxy host's account {:?} is not a login it refreshes on {host}, so \
+                     there is nothing to refresh",
                     credential.account_name()
                 ),
             );
@@ -430,7 +439,9 @@ impl UpstreamRequestHooks for AuthHostHooks {
                 return Some(refusal(502, error.code(), &error.to_string()));
             }
             let answer = match classify(method, target, headers, body) {
-                AuthRequest::PlaceholderRefresh => self.answer_placeholder_refresh().await,
+                AuthRequest::PlaceholderRefresh => {
+                    self.answer_placeholder_refresh(origin_host).await
+                }
                 AuthRequest::OtherRefresh => {
                     tracing::warn!(
                         device_id = %self.device_id,
@@ -522,15 +533,13 @@ mod tests {
         vec![("content-type".to_string(), content_type.to_string())]
     }
 
-    /// One classification case: the request headers, its body, and the
-    /// classification expected.
-    type AuthCase<'a> = (&'a [(String, String)], &'a str, AuthRequest);
-
     #[test]
     fn refresh_grants_are_classified_by_their_refresh_token_in_both_encodings() {
+        // (request headers, request body, expected classification)
+        type Case<'a> = (&'a [(String, String)], &'a str, AuthRequest);
         let json = headers("application/json");
         let form = headers("application/x-www-form-urlencoded");
-        let cases: &[AuthCase<'_>] = &[
+        let cases: &[Case<'_>] = &[
             (
                 &json,
                 r#"{"client_id":"c","grant_type":"refresh_token","refresh_token":"ah-proxy-managed"}"#,

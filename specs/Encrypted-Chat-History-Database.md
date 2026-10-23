@@ -876,6 +876,46 @@ conversations earlier chunks failed to read, so one sweep reads each
 conversation at most once; a conversation that fails in one chunk and is read
 in a later one is not counted as failed.
 
+#### Reasons
+
+> **Status:** ✓ Implemented (HBR7, 2026-10-23). Consumed by `ah
+chat-history status` ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+> §7.1).
+
+Every outcome other than `ok` also carries a **reason**: a stable code that
+says why, so that a report can group sweeps by cause and name one remedy
+per cause without showing the error text. The CLI decides the reason from
+where the failure arose and from the RPC error code, never by matching
+message text.
+
+| `reason`                | Outcome             | Decided by                                                                                                                                                                                                   | Data          |
+| ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
+| `signed-out`            | `not-authenticated` | RPC `-32003`                                                                                                                                                                                                 |               |
+| `no-cookies`            | `no-cookies`        | the profile holds no cookies for the provider                                                                                                                                                                |               |
+| `throttled`             | `throttled`         | a throttle stop, throttled reads, or an open window (§6.6)                                                                                                                                                   | `until`       |
+| `incomplete`            | `partial`           | failed reads, deferred reads, scraped conversations or a page listing (the `partial` row above)                                                                                                              |               |
+| `browser-unreachable`   | `error`             | the CLI could not start the automation host, the host did not report ready in time, or exited; or the host answered `-32006` (below)                                                                         | `timeoutSecs` |
+| `timed-out`             | `error`             | a request to the host was not answered within the CLI's `--timeout`                                                                                                                                          | `timeoutSecs` |
+| `listing-failed`        | `error`             | RPC `-32603` from a listing on a page the re-check sees as signed in (§6.5 "Login check after the listing")                                                                                                  |               |
+| `account-unknown`       | `error`             | no account email could be resolved (Chat-History-Sync-State.md §4.1.1)                                                                                                                                       |               |
+| `account-email-changed` | `error`             | the provider user id is recorded under another email (Chat-History-Sync-State.md §4.1); planned: only when that match is ambiguous, since an unambiguous one is re-keyed (Chat-History-Sync-State.md §4.1.2) |               |
+| `store-error`           | `error`             | a store read or write failed, including a sweep state not recorded (§6.6)                                                                                                                                    |               |
+| `host-error`            | `error`             | any other failure                                                                                                                                                                                            |               |
+
+The automation host answers **`-32006` (`BrowserUnavailable`)** when it
+cannot launch the profile's browser, attach to it, or load the
+provider's page within its timeout, with `data: {"stage": "launch" |
+"attach" | "page-load", "timeoutMs"}`; `timeoutSecs` is `timeoutMs`
+rounded up. It is the next free code of the host's `JsonRpcErrorCode` (`automation-rpc.ts`; `-32005` is `StreamingError`); the `-32006` of Agent-Messaging-and-Presence-Adapters.md §14.2 belongs to another protocol. The CLI's own
+start-up, ready and call timeouts are told apart by the type of the error
+its RPC client returns, not by its message.
+
+Each `backfill --json` sweep entry gains `reason` (null for `ok`) and
+`timeoutSecs` (null when not applicable); the text line of a sweep names
+the reason in place of the first line of the error. The `error` field is
+unchanged. The newest reason of each `(provider, profile)` is recorded
+with its outcome (Chat-History-Sync-State.md §7.1).
+
 **Report.** `--json` prints one object whose `sweeps` array has an entry per
 sweep, printed even when a single-profile sweep fails:
 

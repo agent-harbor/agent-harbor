@@ -59,7 +59,10 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
                     .map(PathBuf::from)
                     .unwrap_or_else(|| config.home_dir.join(".config/opencode/opencode.json")),
                 config.home_dir.join(".config/opencode/opencode.jsonc"),
-                config.home_dir.join(".local/share/opencode/auth.json"),
+                config
+                    .home_dir
+                    .join(ah_core::agent_paths::opencode_data_dir_relative())
+                    .join("auth.json"),
             ]
             .into_iter()
             .chain(
@@ -105,7 +108,14 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
     }
     let mut paths = paths;
     if config.copy_credentials {
-        if let Some(home) = dirs::home_dir() {
+        // The launcher's own home, whose configuration a launch that copies
+        // credentials inherits. `resolve_effective_user_home`, not
+        // `dirs::home_dir()`: on Windows the latter is the profile known
+        // folder, which ignores `HOME` and `USERPROFILE`, so a launch (or a
+        // test) that redirects its home would still have its model choice
+        // decided by the real profile's configuration (see
+        // `ah_core::user_home`).
+        if let Some(home) = ah_core::resolve_effective_user_home() {
             let inherited: Vec<_> = paths
                 .iter()
                 .filter_map(|path| {
@@ -175,5 +185,172 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
             ah_domain_types::model_defaults::provider_model("anthropic")
         ));
     }
-    ah_domain_types::model_defaults::agent_model(agent)
+    let policy = ah_domain_types::model_defaults::agent_model(agent);
+    if agent == AgentSoftware::Opencode {
+        // OpenCode talks to many providers, and a `provider/model` it has no
+        // credential for fails the launch ("Unexpected server error") where
+        // OpenCode's own default would have run. So the policy model is passed
+        // only when the provider it names has a credential OpenCode reads from
+        // the environment; otherwise the choice stays native
+        // (specs/Configuration.md §"Quality-first model defaults").
+        return policy.filter(|model| {
+            let provider = model.split_once('/').map_or(model.as_str(), |(provider, _)| provider);
+            opencode_provider_env_keys(provider).iter().any(|key| native_env(key).is_some())
+        });
+    }
+    policy
+}
+
+/// The environment variables OpenCode reads a provider's API key from.
+///
+/// OpenCode takes each provider's key variables from the models.dev catalog
+/// (`env` of the provider entry, <https://models.dev/api.json>); these are
+/// the providers Agent Harbor's policy can name for it. A provider not listed
+/// here has no environment credential Agent Harbor can see, so its policy
+/// model is never passed.
+fn opencode_provider_env_keys(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "google" => &["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+        "xai" => &["XAI_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{EnvVarGuard, HomeGuard};
+
+    /// The launcher's native configuration that a credential-copying launch
+    /// inherits is read from the home the launcher resolves (`HOME`, or the
+    /// test override), on every platform: a Claude Code model chosen there
+    /// is left to Claude Code, and an empty home gets the shared default.
+    ///
+    /// Fails on Windows if the home is resolved with `dirs::home_dir()`, which
+    /// reads the real profile whatever `HOME` says: one of the two answers
+    /// then comes from the developer's own `~/.claude/settings.json`.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_inherited_configuration_is_read_from_the_launchers_resolved_home() {
+        let _model = EnvVarGuard::remove("ANTHROPIC_MODEL");
+        let agent_home = tempfile::tempdir().expect("agent home");
+        let config = AgentLaunchConfig::new(agent_home.path()).copy_credentials(true);
+
+        let configured = tempfile::tempdir().expect("launcher home with a model");
+        let settings = configured.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&settings, r#"{"model":"fixture-model"}"#).expect("settings");
+        {
+            let _home = HomeGuard::new(configured.path());
+            assert_eq!(
+                native_policy_model(AgentSoftware::Claude, &config),
+                None,
+                "the model configured in the launcher's home is Claude Code's choice"
+            );
+        }
+
+        let empty = tempfile::tempdir().expect("launcher home without configuration");
+        let _home = HomeGuard::new(empty.path());
+        assert_eq!(
+            native_policy_model(AgentSoftware::Claude, &config),
+            ah_domain_types::model_defaults::agent_model(AgentSoftware::Claude),
+            "nothing configured in the launcher's home: the shared default applies"
+        );
+    }
+
+    /// HL8: OpenCode with no native configuration gets the policy model only
+    /// when it has a credential for the provider that model names. Without
+    /// one, the launch carries no `--model` and OpenCode picks its own
+    /// default; `openai/<model>` with no OpenAI key made the launch fail.
+    ///
+    /// Fails with the unconditional fallback restored (the first assertion
+    /// gets `Some("openai/…")`).
+    #[test]
+    #[serial_test::serial(env)]
+    fn opencode_policy_model_requires_matching_credential() {
+        let _guards: Vec<EnvVarGuard> = [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "GEMINI_API_KEY",
+            "XAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_MODEL",
+            "AH_MODEL_DEFAULT_OPENROUTER",
+            "AH_MODEL_DEFAULT_OPENAI",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::remove)
+        .collect();
+        let home = tempfile::tempdir().expect("agent home");
+        let work = tempfile::tempdir().expect("working dir");
+        let bare = AgentLaunchConfig::new(home.path())
+            .working_dir(work.path())
+            .copy_credentials(false);
+
+        assert_eq!(
+            native_policy_model(AgentSoftware::Opencode, &bare),
+            None,
+            "no native configuration and no provider credential: no policy model"
+        );
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::Opencode,
+                &bare.clone().env("OPENAI_API_KEY", "   ")
+            ),
+            None,
+            "a blank key is no credential"
+        );
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::Opencode,
+                &bare.clone().env("XAI_API_KEY", "test-key-not-a-real-credential")
+            ),
+            None,
+            "a credential for another provider does not license an `openai/` model"
+        );
+
+        let policy = ah_domain_types::model_defaults::agent_model(AgentSoftware::Opencode)
+            .expect("OpenCode has a policy model");
+        assert!(policy.starts_with("openai/"), "policy model: {policy}");
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::Opencode,
+                &bare.clone().env("OPENAI_API_KEY", "test-key-not-a-real-credential")
+            ),
+            Some(policy.clone()),
+            "an OpenAI key in the launch environment admits the `openai/` policy model"
+        );
+        {
+            let _process_key = EnvVarGuard::set("OPENAI_API_KEY", "test-key-not-a-real-credential");
+            assert_eq!(
+                native_policy_model(AgentSoftware::Opencode, &bare),
+                Some(policy),
+                "an inherited OpenAI key counts as well"
+            );
+        }
+
+        // A deployment override that names another provider needs that
+        // provider's key.
+        let _override = EnvVarGuard::set("AH_MODEL_DEFAULT_OPENROUTER", "xai/fixture-model");
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::Opencode,
+                &bare.clone().env("OPENAI_API_KEY", "test-key-not-a-real-credential")
+            ),
+            None
+        );
+        assert_eq!(
+            native_policy_model(
+                AgentSoftware::Opencode,
+                &bare.clone().env("XAI_API_KEY", "test-key-not-a-real-credential")
+            ),
+            Some("xai/fixture-model".to_string())
+        );
+    }
 }

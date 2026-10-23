@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Held rotating logins on the remote proxy (`specs/Remote-LLM-Proxy.md`
+//! Held rotating logins on the remote proxy (`specs/Remote-LLM-Proxy-Held-Logins.md`
 //! § Planned Changes, "Single-holder ownership of rotating logins",
 //! § Verification items 1-3, and the Q10 refusal that stays for logins this
 //! host does not hold).
@@ -1581,7 +1581,6 @@ fn files_text(dir: &Path) -> String {
 /// `auth.openai.com` and `auth.x.ai`.
 fn write_pre_q26_ca(state_dir: &Path) -> String {
     use llm_api_proxy::remote::ca;
-    use std::os::unix::fs::PermissionsExt as _;
     let public: ca::PublicName = PUBLIC_NAME.parse().expect("public name");
     let mut constraints = ca::name_constraints_for(std::slice::from_ref(&public));
     constraints
@@ -1597,10 +1596,16 @@ fn write_pre_q26_ca(state_dir: &Path) -> String {
         name_constraints: inspected.name_constraints.expect("constraints").constraints,
     };
     std::fs::create_dir_all(state_dir).expect("state dir");
-    std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let key = state_dir.join("ca-key.pem");
     std::fs::write(&key, &generated.key_pem).expect("key");
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    // Owner-only, as the proxy keeps its CA, where the platform has modes;
+    // a Windows file keeps its directory's ACL.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
     std::fs::write(state_dir.join("ca.pem"), &generated.cert_pem).expect("cert");
     std::fs::write(
         state_dir.join("ca.json"),

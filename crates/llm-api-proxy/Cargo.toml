@@ -137,6 +137,9 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # M3 (remote LLM proxy): the server-introspection tests run the real Agent
 # Harbor server in-process (`test_harness::rest_harness::RestHarness`).
 ah-rest-server = { workspace = true }
+# Test fixtures spelled absolute on every platform (`platform_absolute`): a
+# rooted Unix path is not absolute on Windows.
+ah-test-paths = { workspace = true }
 base64 = "0.22"
 # Encodes the `br` fixture bodies of the usage-body decoding tests (AL8).
 brotli = "8.0"
@@ -158,6 +161,9 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 tempfile = "3.0"
 tokio-test = "0.4"
+# Muse M1: the capture test resolves the real `muse` binary (and python3 for
+# the capture harness) from PATH, and skips with a recorded reason without it.
+which = { workspace = true }
 
 # TPWI M18: the credential isolation profile, so this launcher can REFUSE to serve a
 # third-party grant from a single-uid process tree rather than silently doing it.

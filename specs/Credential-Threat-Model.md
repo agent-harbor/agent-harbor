@@ -130,3 +130,32 @@ rotating it everywhere.
     secret-revealing windows from screen capture where the OS supports it
     (T4c). The screen activity archive excludes Agent Harbor windows by default
     so it cannot carry their content past these controls.
+12. **Device enrollment through a relay that cannot approve.** A device joins the
+    vault only when an already-enrolled device wraps the vault key to it after the
+    operator typed the joining screen's fingerprint. The hub's enrollment relay
+    carries two opaque documents (a request of public keys and a grant of
+    ciphertext), holds no key and has no approve action; each side re-verifies
+    what it receives. A relay can therefore delay or drop an enrollment, and
+    cannot add a device to the vault or read it: the approver wraps the key to the
+    keys whose fingerprint the operator typed, recomputed from the request. What
+    the joining side cannot check by itself is _which vault_ answered: a relay
+    could answer a request with a grant from a vault of its own making, whose
+    signature verifies against its own identity key. `--vault-fingerprint` (the
+    value `device list` shows on a trusted device) makes the joiner refuse such a
+    grant; without it the join prints the vault fingerprint for the operator to
+    compare, and the relay is trusted to that extent (it is the user's own
+    server)
+    ([Self-Hosted-Fleet.md §3.6.1](Self-Hosted-Fleet.md#361-enrolling-a-device-into-an-existing-vault-g2); T6).
+13. **Credentials reach a remote executor sealed for it.** A launching device
+    seals a setup token for the executor's vault device; the hub, its database
+    and its logs carry the envelope and can neither open nor forge it, and the
+    executor holds the token in plaintext only in the agent's environment for the
+    run. The residual risk is a hub that is itself malicious and replays the
+    envelope within its ten-minute lifetime in a session of its own choosing; the
+    hub is the user's own server. The executor daemon must hold
+    `AH_VAULT_PASSPHRASE` to open the envelope (its device key is sealed under
+    the passphrase-derived key), so that passphrase is part of the executor
+    host's trust boundary and is withheld from the agent processes it starts
+    ([Self-Hosted-Fleet.md
+    §3.6.5](Self-Hosted-Fleet.md#365-launcher-projection-to-a-remote-executor);
+    T6).

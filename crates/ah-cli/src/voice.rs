@@ -1236,21 +1236,23 @@ mod tests {
     #[test]
     fn parses_voice_transcribe_backend_and_file_flags() {
         let log = TestLog::new("parses_voice_transcribe_backend_and_file_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "transcribe",
-            "--backend",
-            "whisper-local",
-            "--file",
-            "prompt.wav",
-            "--model",
-            "base",
-            "--language",
-            "auto",
-            "--prompt",
-            "Agent Harbor context",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "transcribe",
+                "--backend",
+                "whisper-local",
+                "--file",
+                "prompt.wav",
+                "--model",
+                "base",
+                "--language",
+                "auto",
+                "--prompt",
+                "Agent Harbor context",
+            ])
+        })
         .expect("parse ah voice transcribe flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1280,20 +1282,22 @@ mod tests {
     #[test]
     fn parses_voice_synthesize_fixture_flags() {
         let log = TestLog::new("parses_voice_synthesize_fixture_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "synthesize",
-            "--backend",
-            "fixture-tts",
-            "--output",
-            "reply.wav",
-            "--voice",
-            "fixture-voice",
-            "Run",
-            "AgentHarborFS",
-            "tests",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "synthesize",
+                "--backend",
+                "fixture-tts",
+                "--output",
+                "reply.wav",
+                "--voice",
+                "fixture-voice",
+                "Run",
+                "AgentHarborFS",
+                "tests",
+            ])
+        })
         .expect("parse ah voice synthesize flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1319,24 +1323,26 @@ mod tests {
     #[test]
     fn parses_voice_say_playback_flags() {
         let log = TestLog::new("parses_voice_say_playback_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "say",
-            "--backend",
-            "fixture-tts",
-            "--output",
-            "reply.wav",
-            "--voice",
-            "fixture-voice",
-            "--sample-rate-hz",
-            "22050",
-            "--player-command",
-            "true",
-            "Hello",
-            "from",
-            "voice",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "say",
+                "--backend",
+                "fixture-tts",
+                "--output",
+                "reply.wav",
+                "--voice",
+                "fixture-voice",
+                "--sample-rate-hz",
+                "22050",
+                "--player-command",
+                "true",
+                "Hello",
+                "from",
+                "voice",
+            ])
+        })
         .expect("parse ah voice say flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1366,20 +1372,22 @@ mod tests {
     #[test]
     fn parses_voice_samples_flags() {
         let log = TestLog::new("parses_voice_samples_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "samples",
-            "--config",
-            "voice.toml",
-            "--output-dir",
-            "samples-out",
-            "--json-report",
-            "samples.json",
-            "--text",
-            "sample text",
-            "--no-adapt",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "samples",
+                "--config",
+                "voice.toml",
+                "--output-dir",
+                "samples-out",
+                "--json-report",
+                "samples.json",
+                "--text",
+                "sample text",
+                "--no-adapt",
+            ])
+        })
         .expect("parse ah voice samples flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1531,21 +1539,23 @@ voice = "missing-piper-model"
     #[test]
     fn parses_voice_bench_flags() {
         let log = TestLog::new("parses_voice_bench_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "bench",
-            "--config",
-            "voice.toml",
-            "--output-dir",
-            "bench-out",
-            "--json-report",
-            "bench.json",
-            "--markdown",
-            "bench.md",
-            "--measurement-mode",
-            "deterministic",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "bench",
+                "--config",
+                "voice.toml",
+                "--output-dir",
+                "bench-out",
+                "--json-report",
+                "bench.json",
+                "--markdown",
+                "bench.md",
+                "--measurement-mode",
+                "deterministic",
+            ])
+        })
         .expect("parse ah voice bench flags");
 
         let Some(Commands::Voice(args)) = cli.command else {
@@ -1572,21 +1582,23 @@ voice = "missing-piper-model"
     #[test]
     fn parses_voice_budget_flags() {
         let log = TestLog::new("parses_voice_budget_flags");
-        let cli = Cli::try_parse_from([
-            "ah",
-            "voice",
-            "budget",
-            "--config",
-            "voice.toml",
-            "--output-dir",
-            "budget-out",
-            "--json-report",
-            "budget.json",
-            "--markdown",
-            "budget.md",
-            "--measurement-mode",
-            "deterministic",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            Cli::try_parse_from([
+                "ah",
+                "voice",
+                "budget",
+                "--config",
+                "voice.toml",
+                "--output-dir",
+                "budget-out",
+                "--json-report",
+                "budget.json",
+                "--markdown",
+                "budget.md",
+                "--measurement-mode",
+                "deterministic",
+            ])
+        })
         .expect("parse ah voice budget flags");
 
         let Some(Commands::Voice(args)) = cli.command else {

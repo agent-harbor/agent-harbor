@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Taking custody of a rotating login and retiring its other copies
-//! (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host and
+//! (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host and
 //! § Retiring the other copies).
 //!
 //! The holder record ([`HolderRecord`]) is the whole model on the proxy host

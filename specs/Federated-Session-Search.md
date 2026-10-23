@@ -205,37 +205,54 @@ As each executor finishes or streams back hits, the server immediately forwards 
 
 Every node in Agent Harbor—whether the local developer workstation running the local resident daemon or a remote enrolled executor running `ah server enrollment-agent`—executes the exact same native discovery logic:
 
-| Agent Software         | Standard Discovery Locations                                                                                                                                                                                                                                         | Format         |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| **Claude Code**        | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents)<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` (a workflow's sub-agents) | JSONL events   |
-| **OpenAI Codex CLI**   | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                                                                                                                                                         | JSONL records  |
-| **OpenCode**           | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`                                                                                                                                                            | SQLite / JSON  |
-| **Google Gemini CLI**  | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl`                                                                                                                                                                                                                   | JSONL          |
-| **Goose**              | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                                                                                                                                                      | SQLite / JSONL |
-| **Grok (xAI)**         | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                                                                                                                                                 | JSONL          |
-| **Qwen Code**          | `~/.qwen/projects/<cwd-slug>/chats/<session-uuid>.jsonl`                                                                                                                                                                                                             | JSONL          |
-| **GitHub Copilot CLI** | `~/.copilot/session-state/<session-uuid>/events.jsonl`<br>`~/.copilot/session-state/<session-uuid>.jsonl` (older layout)                                                                                                                                             | JSONL          |
-| **AntiGravity**        | `~/.gemini/antigravity{,-cli}/brain/*/…/transcript{_full,}.jsonl`                                                                                                                                                                                                    | JSONL          |
-| **Cursor CLI**         | `~/.cursor/` (not parsed: `ah session-file` has no Cursor agent yet)                                                                                                                                                                                                 | n/a            |
+| Agent Software           | Standard Discovery Locations                                                                                                                                                                                                                                                                                 | Format               |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------- |
+| **Claude Code**          | `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl` (sub-agents)<br>`~/.claude/projects/<cwd-slug>/<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` (a workflow's sub-agents)                                         | JSONL events         |
+| **OpenAI Codex CLI**     | `~/.codex/sessions/**/rollout-*.jsonl`<br>`~/.codex/archived_sessions/**/rollout-*.jsonl` (archived threads)                                                                                                                                                                                                 | JSONL records        |
+| **OpenCode**             | `~/.local/share/opencode/opencode{,-<channel>}.db`<br>`~/.local/share/opencode/storage/session/**/*.json`<br>`%LOCALAPPDATA%\opencode\` (Windows)                                                                                                                                                            | SQLite / JSON        |
+| **Google Gemini CLI**    | `~/.gemini/tmp/<project-id>/chats/session-*.jsonl` (before 0.4x `session-*.json`)                                                                                                                                                                                                                            | JSONL                |
+| **Goose**                | `~/.local/share/goose/sessions/sessions.db`<br>`~/.local/share/goose/sessions/*.jsonl` (legacy)                                                                                                                                                                                                              | SQLite / JSONL       |
+| **Grok (xAI)**           | `~/.grok/sessions/<url-encoded-cwd>/<session-id>/chat_history.jsonl`                                                                                                                                                                                                                                         | JSONL                |
+| **Qwen Code**            | `~/.qwen/projects/<cwd-slug>/chats/<session-uuid>.jsonl`                                                                                                                                                                                                                                                     | JSONL                |
+| **GitHub Copilot CLI**   | `~/.copilot/session-state/<session-uuid>/events.jsonl`<br>`~/.copilot/session-state/<session-uuid>.jsonl` (older layout)                                                                                                                                                                                     | JSONL                |
+| **AntiGravity**          | `~/.gemini/antigravity{,-cli}/brain/*/…/transcript{_full,}.jsonl`                                                                                                                                                                                                                                            | JSONL                |
+| **Cursor**               | `~/.cursor/chats/<md5(cwd)>/<id>/store.db` (CLI)<br>`~/.cursor/projects/<cwd-slug>/agent-transcripts/<id>/<id>.jsonl` (lossy projection; a sub-agent's under `<parent>/subagents/`)<br>`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (IDE)                                           | SQLite / JSONL       |
+| **VS Code Copilot Chat** | `~/Library/Application Support/Code/User/workspaceStorage/<window>/chatSessions/<id>.json` (flat, before VS Code 1.109) or `.jsonl` (mutation log)<br>`…/User/globalStorage/emptyWindowChatSessions/<id>.json[l]`<br>`Code - Insiders` alike; `~/.config/Code/User` (Linux), `%APPDATA%\Code\User` (Windows) | JSON / JSONL         |
+| **Windsurf**             | `~/.codeium/windsurf/cascade/<id>.pb` (sealed protobuf trajectory, read as AntiGravity's IDE `.pb`)                                                                                                                                                                                                          | Protobuf             |
+| **Zed**                  | `~/Library/Application Support/Zed/threads/threads.db` (many threads; zstd-compressed JSON rows)<br>`…/Zed/threads/threads-db.1.mdb/data.mdb` (legacy LMDB store)<br>`~/.config/zed/conversations/*.zed.json` (text threads); `~/.local/share/zed` (Linux), `%LOCALAPPDATA%\Zed` (Windows)                   | SQLite / LMDB / JSON |
 
 These are the default paths. The parsers honour each agent's own overrides:
 `CLAUDE_CONFIG_DIR` replaces `~/.claude`, `CODEX_HOME` replaces `~/.codex`,
-`XDG_DATA_HOME` moves OpenCode, `GOOSE_PATH_ROOT` and the platform data
+`XDG_DATA_HOME` moves OpenCode (on every platform: OpenCode has no Windows or
+macOS data directory of its own, and on Windows `%LOCALAPPDATA%\opencode`, where
+the conventional `XDG_DATA_HOME=%LOCALAPPDATA%` puts it, is read as well, so
+that a reader running without the environment OpenCode ran with, such as a
+service or a daemon, still finds that store;
+`opencode_data_dir_candidates` in `crates/ah-core/src/agent_paths.rs`),
+`GOOSE_PATH_ROOT` and the platform data
 directory move Goose (`%APPDATA%/Block/goose/data` on Windows), and
 `GROK_HOME`, `GEMINI_CLI_HOME`, `QWEN_RUNTIME_DIR` / `QWEN_HOME`,
-`COPILOT_HOME` and `GEMINI_DIR` (AntiGravity) do the same for theirs. The
+`COPILOT_HOME` and `GEMINI_DIR` (AntiGravity) do the same for theirs, and
+Cursor keeps its CLI stores under `$CURSOR_CONFIG_DIR` (else
+`$XDG_CONFIG_HOME/cursor`) and its transcripts under `$CURSOR_DATA_DIR`; the
+IDE store is `$XDG_CONFIG_HOME/Cursor/User` (default `~/.config`) on Linux and
+`%APPDATA%\Cursor\User` on Windows. The
 table follows the store roots and file filters the parsers are tested
 against: `native_session_watch_roots` and `is_native_session_file` in
 `crates/ah-agents/src/session_watchers/recorder_ingest.rs`, and
-`AgyDataRoots` in `crates/ah-agents/src/agy_session/source.rs`.
+`AgyDataRoots` in `crates/ah-agents/src/agy_session/source.rs`; for Cursor,
+which the recorder does not tail (Agent Harbor reads Cursor sessions but does
+not record its launches through them), `crates/ah-agents/src/cursor_session/paths.rs`.
+The Cursor formats are in `docs/research/Cursor-Session-File-Format.md`.
 
 A reader that covers whole stores, such as the import's dry run
 (`ah session-file audit`, Fleet-Session-Archive.md §6), also reads Codex
 `archived_sessions/`, where Codex moves archived threads, and splits each
 SQLite store that holds many sessions (OpenCode `opencode.db`, Goose
-`sessions.db`) into one session per row (`list_sqlite_sessions` in the
-OpenCode and Goose watchers), where `ah session-file inspect` and `convert`
-read only the most recently updated one. A store session without messages is
+`sessions.db`, the Cursor IDE's `state.vscdb`) into one session per row
+(`list_sqlite_sessions` in the OpenCode, Goose and Cursor watchers), where
+`ah session-file inspect` and `convert` read only the most recently updated
+one. A store session without messages is
 empty, not a session to convert. OpenCode can hold one session several times:
 its JSON-to-SQLite migration leaves the JSON storage in place, and each
 release channel keeps its own store (`opencode.db`, `opencode-<channel>.db`).
@@ -244,9 +261,21 @@ reads one copy (`OpenCodeSessionIndex` in
 `crates/ah-agents/src/session_watchers/opencode_index.rs`; the rule is in
 `docs/research/OpenCode-Session-File-Format.md` § "Storage Migration"), and
 `ah session-file list` leaves out a JSON session file whose session it lists
-as a store. A JSON session without messages is empty too. Of the overrides above, the audit honours
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR`; it reads
-the other agents' default paths.
+as a store. A JSON session without messages is empty too. A Cursor
+conversation is read once as well: an agent transcript is a projection Cursor
+writes from the CLI store of its conversation, so a transcript whose
+conversation (or, for a sub-agent's transcript, whose parent conversation)
+has a readable store is a duplicate copy
+(`ah_agents::cursor_session::keep_one_copy_per_conversation`). Of the overrides above, the audit honours
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`, Cursor's
+`CURSOR_CONFIG_DIR`, `XDG_CONFIG_HOME`, `CURSOR_DATA_DIR` and `APPDATA` (reading
+Cursor's default `~/.cursor` too) and, for
+OpenCode, `XDG_DATA_HOME` (and `LOCALAPPDATA` on Windows), reading OpenCode's
+default directory as well, since a store written before the variable changed
+stays where it was; it reads the other agents' default paths. A store that
+OpenCode wrote under some other `XDG_DATA_HOME` (a per-project value set by
+direnv, say) is read by running the audit, or the import, with
+`XDG_DATA_HOME` set to that value.
 
 Some store files are no sessions, although they sit among the session files
 or share their extension. Discovery recognizes them by name and place
@@ -262,7 +291,9 @@ watches or converts them:
   derives it from its transcripts, and it holds no transcript of its own.
 - Gemini CLI's `~/.gemini/tmp/<project>/.project_root`, which Gemini CLI
   writes for every project directory, whether or not a chat is ever saved
-  under `chats/`.
+  under `chats/`; its prompt log `logs.json`, whose prompts are also messages
+  of their session files; and its `/chat save` copies,
+  `checkpoint-<tag>.json`, of a conversation its session file holds.
 
 A Grok session directory has a `summary.json` from the moment the session
 starts, and a `chat_history.jsonl` only once it has a message. A directory
@@ -295,7 +326,15 @@ Local search (and executor search) is tailored to the exact storage format of ea
    - Reads compact `transcript.jsonl` matching user turns and planner responses, reading `transcript_full.jsonl` only when hit snippets require expansion. Conversion, inspection and migration always resolve to `transcript_full.jsonl` when it exists, since `transcript.jsonl` elides long fields ([Native-Session-Migration.md](Native-Session-Migration.md) R1).
 5. **Gemini CLI, Qwen Code, GitHub Copilot, Grok (JSONL)**:
    - Scans the per-session JSONL files of the table above (`~/.gemini/tmp/*/chats/`, `~/.qwen/projects/*/chats/`, `~/.copilot/session-state/`, `~/.grok/sessions/`) with the same line scanner as Claude Code and Codex.
-   - Targets message records and user interaction objects. Cursor stores are not scanned until a Cursor parser exists.
+   - Targets message records and user interaction objects.
+6. **Cursor (SQLite and JSONL)**:
+   - Reads each CLI `store.db` (its model messages, compacted ones included) and each Cursor IDE conversation of `state.vscdb` through the Cursor reader, and the agent transcripts of conversations no readable store holds with the line scanner. A transcript whose conversation has a store is a copy of it, and is skipped.
+7. **VS Code Copilot Chat (JSON and JSONL)**:
+   - Reads each session through the Copilot Chat reader: a flat document whole, a `.jsonl` log replayed to the document it describes. A session's flat file beside its log, and a transferred copy, are copies, and are skipped; `chatEditingSessions/` holds editor state, no session (`docs/research/VSCode-Copilot-Chat-Session-Format.md`).
+8. **Windsurf (sealed protobuf)**:
+   - Reads each Cascade through the AntiGravity trajectory decoder; `implicit/<id>.pb` is a merged copy of the Cascades' steps, no session (`docs/research/Windsurf-Session-Format.md`).
+9. **Zed (SQLite, LMDB and JSON)**:
+   - Reads each thread of `threads.db` (opened without side files) and of the legacy LMDB store (parsed in place, no LMDB library, no lock file) through the Zed reader, and each text thread whole. An LMDB thread that `threads.db` also holds is the original of the copy Zed's migration made, and is skipped; the abandoned bincode store `threads-db.0.mdb` is counted, not read (`docs/research/Zed-Agent-Thread-Format.md`).
 
 ### 4.2 Agent Harbor Unified Encrypted Session & Chat History Index
 

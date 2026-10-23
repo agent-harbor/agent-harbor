@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-22
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -37,17 +37,17 @@ so the body is in the session that opened the PR.
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                         |
-| ---------------------------------------------------------------------- | ------ | --------------------------------------------- |
-| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21 |
-| Converter fixes found by importing real stores                         | ☐      | Planned (FSA2, FSA2m, FSA2w)                  |
-| Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                          |
-| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                |
-| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                |
-| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                |
-| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                |
-| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                               |
-| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                |
+| Component                                                              | Status | Notes                                                       |
+| ---------------------------------------------------------------------- | ------ | ----------------------------------------------------------- |
+| Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21               |
+| Converter fixes found by importing real stores                         | ☐      | FSA2 (Linux) completed 2026-10-22; FSA2m, FSA2w in progress |
+| Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                                        |
+| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                              |
+| Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                              |
+| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
+| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                              |
+| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                                             |
+| Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
 
 Plan: [2026-10-21-Fleet-Session-Archive.milestones.org](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
 
@@ -240,6 +240,11 @@ for each session file:
       place and a trajectory store rewrites steps. The conversion result
       says so (`prefix_stable: false`), and such a session is re-imported in
       full whenever it changes, never appended to (FSA6).
+    - The read-only sources (Cursor, VS Code Copilot Chat, Windsurf, Zed) and
+      a pre-0.4x Gemini CLI session (one JSON document) are converted from the events their readers hand on, which include every
+      record they do not convert as an `Unknown` event with its raw record
+      (Native-Session-Migration.md R2); those are carried raw. Such a
+      conversion is not prefix-stable either.
   - The registration request carries `native_len` (u64, the length in bytes
     of the covered bytes now) and `native_sha256` (lowercase hex SHA-256 of
     them). When the client knows the length the server stored for this key
@@ -292,8 +297,9 @@ for each session file:
     the fields: `converter_version`, `agent`, `origin_host`, `native_path`,
     `native_session_id`, `parent_native_session_id`, `parent_relation`,
     `cwd`, `git_branch`, `agent_version`, `model`. Frame 1 is always one,
-    with every field known before the first record is read; another follows
-    whenever a record reveals or changes a field, carrying only the changed
+    written with the first record, with every field known before it and
+    every field it states; another follows whenever a later record reveals
+    or changes a field, carrying only the changed
     fields. A branch switch part-way is therefore kept.
     A pull request the session links (a Claude Code `pr-link`) is session
     information too: `pr_url`, `pr_number`, `pr_repository`, the keys of the
@@ -398,7 +404,14 @@ for each session file:
     - a working directory inside a test dataset: a path with an
       `AH_test_zfs` or `AH_test_apfs` component, or under
       `.cache/agent-harbor/btrfs_mount` or `.cache/agent-harbor/fskit_mount`
-      (the filesystems of Test-Filesystem.md);
+      (the filesystems of Test-Filesystem.md), or a branch of the Windows
+      AgentHarborFS test drive, `T:\branches\<branch-id>\…` (`T:` and the
+      drive `AH_WIN_TEST_DRIVE` names on the importing host; `<branch-id>`
+      is 16 lower-case hex digits, optionally `@<letter>`). Old transcripts
+      are read offline, so whether the drive was an AgentHarborFS mount
+      cannot be checked; only this AgentHarborFS-specific shape counts, so
+      the operator's own directories on the drive are never excluded, and a
+      test session started outside a branch is not recognized;
     - a working directory inside a temporary root: `/tmp`, `/var/tmp`,
       `/dev/shm`, `/var/folders`, their `/private/…` forms, the importing
       process's own temporary directory, `…\AppData\Local\Temp` or
@@ -407,7 +420,9 @@ for each session file:
     The working directory is the first one the session records, the one
     the agent started in (a later `cd /tmp` does not count); for a session
     of a SQLite store it is the session row's. Paths are compared lexically,
-    with `\` read as `/`.
+    with `\` read as `/` and a Windows verbatim or device prefix ignored
+    (`\\?\C:\Windows\Temp` is `C:\Windows\Temp`, `\\?\UNC\server\share` is
+    `\\server\share`).
 
   - Sessions that Agent Harbor itself recorded, which are already on the
     server. Two rules find them:
@@ -527,6 +542,30 @@ Converters are tested on synthetic fixtures only; real transcripts are never
 committed (Native-Session-Migration.md). Importing the fleet's real stores is
 still the best way to find their bugs, so:
 
+- **Read-only on native stores.** A real store is read in place and left
+  exactly as it was found: no file in it is modified, moved or deleted, and
+  no file is added beside it. SQLite needs care here. A read-only connection
+  to a WAL-mode database creates its `-wal` and `-shm` files when they are
+  missing, and writes the WAL index into an existing `-shm`
+  (<https://www.sqlite.org/wal.html#readonly>). An `sqlite3 "file:…?mode=ro"`
+  survey of the Cursor stores on m4 did both (FSA2m class M6). Every reader of
+  a native SQLite store (OpenCode `opencode*.db`, Goose `sessions.db`,
+  AntiGravity `conversations/*.db`, Cursor's `store.db` and `state.vscdb`,
+  Zed's `threads.db`)
+  therefore opens it through `ah_foreign_sqlite` with
+  `ForeignOpenMode::NoSideFiles`. With a `-wal` beside the store, that mode
+  reads the WAL through the existing `-shm` and never writes it
+  (`readonly_shm=1`). A WAL-mode store without one is read as an immutable
+  snapshot. A rollback-journal store gets a plain read-only open. The
+  trade-off is staleness in one case only. A `-wal` whose `-shm` is gone
+  cannot be read without creating one, so that store's main file is read
+  as a snapshot without the WAL frames. A writer always keeps its `-shm`.
+  The tests are `crates/ah-foreign-sqlite/tests/no_side_files.rs`, which
+  covers every state, a live writer in another process included, and one
+  per store kind in `ah-agents`
+  (`test_support::assert_reads_leave_store_untouched`). Surveys of real
+  stores follow the same rule. An ad-hoc `sqlite3` open of a WAL store uses
+  `immutable=1`, never plain `mode=ro`.
 - `ah session-file audit [--agents …] [--json] [--root <dir>] [--jobs <n>]
 [--file-timeout-secs <s>]` runs the import in dry run over every native
   session on a machine (FSA1; command reference in
@@ -562,7 +601,9 @@ still the best way to find their bugs, so:
     `Unknown` events), `no-event`, `ignored` (a record the converter knows
     and deliberately does not convert, for a documented reason),
     `orphan-tool-result` (a tool result whose
-    call no record of the session converted to), `rejected` (valid JSON the
+    call no record of the session converted to), `result-call-outside-file`
+    (such a result whose source names the record that held its call, which
+    the file does not hold), `rejected` (valid JSON the
     converter refused), `malformed`, `not-an-object`, `unterminated` (the
     last line, without a newline), or `unread` (in a session the read
     refused). `rejected`, `malformed`, `not-an-object` and `unterminated` are
@@ -576,13 +617,22 @@ still the best way to find their bugs, so:
     lost. An
     `orphan-tool-result` reaches the AHR as a tool result without its call
     (Native-Session-Migration.md R2) and is counted apart, because its call
-    must be found in another file. Records are matched to events by their
+    must be found in another file and nothing says which. A
+    `result-call-outside-file` reaches the AHR the same way, with its call's
+    provenance (`call_location` `outside-this-file` and `call_record`), and
+    is counted apart from the orphans (`results_with_call_outside_file`):
+    it is explained. Records are matched to events by their
     line, which every line-oriented converter keeps as the event's
     `raw_json`; a SQLite store's session counts each parsed entry as a
-    record. A record that produced several events (a Claude Code record
+    record, except the stores whose records the converter renders as JSONL
+    lines and parses (an AntiGravity trajectory store's steps, a Cursor
+    `store.db`'s or IDE conversation's records,
+    `docs/research/Cursor-Session-File-Format.md`), which are scanned like
+    transcript lines. A record that produced several events (a Claude Code record
     with several content blocks) is `orphan-tool-result` when one of them
     is an orphan tool result, so that an orphan is never hidden behind a
-    sibling that converted; otherwise `converted` when any of them
+    sibling that converted; otherwise `result-call-outside-file` when one
+    of them is such a result; otherwise `converted` when any of them
     converted, and `unknown` when all of them are `Unknown`.
   - **Report.** Per agent and agent version: sessions (empty ones apart),
     files, bytes, records and the counts above; then each failure,
@@ -598,18 +648,21 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     `parentUuid` chain reaches a record the file does not hold, and
     `position=after-last-read` when it lies after the last record the
     converter read. An orphan tool result says `call=already-paired` when a
-    call with its ID converted and took another result (a duplicate
-    result), `call=absent` when no record that produced a call holds its
+    call with its ID converted and took another result (only AntiGravity,
+    whose positional IDs repeat across calls: elsewhere such a result is a
+    further output of its call and converts, Native-Session-Migration.md
+    R2, FSA2 round F), `call=absent` when no record that produced a call holds its
     call ID (the call is in another file), and `call=unread-block` when one
     does (the reader skipped the block that carries it; since every block
     converts, FSA2 round C2, this marks a reader defect), plus
-    `parentUuid-chain=broken` as above. A record that the converter does
+    `parentUuid-chain=broken` as above. A `result-call-outside-file` says
+    `call=outside-file`, plus `parentUuid-chain=broken` when it applies. A record that the converter does
     not convert by design is `ignored`, and its signature says
     `reason=<name>`, the converter's fixed name for the decision, whether
     the record projects to no event (Codex: `CodexNoEventReason`;
-    AntiGravity: `AntiGravityNoEventReason`; Grok and Copilot) or only to
-    `Unknown` events that keep its raw line (Claude Code, and Codex's turn,
-    rollback and error markers: `IgnoredRecordReason`). A record with a
+    AntiGravity: `AntiGravityNoEventReason`; Grok, Copilot and Qwen Code) or only to
+    `Unknown` events that keep its raw line (Claude Code, Cursor, and
+    Codex's turn, rollback and error markers: `IgnoredRecordReason`). A record with a
     reason is `ignored` even when it also carries one of the markers above,
     which stay in its signature: a read that lost it would have had nothing
     to convert, and the records such a loss costs are `no-event` without a
@@ -634,15 +687,43 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     reason; files written within 60 seconds are left out as `active`; a
     session that discovery found in more than one copy (an OpenCode
     session in its JSON storage and a store, an AntiGravity conversation
-    as a transcript and a store or in several data roots) is audited once
-    and every other copy counted as `duplicate-copy`. The
+    as a transcript and a store or in several data roots, a legacy Goose
+    JSONL session that Goose 1.10+ imported into `sessions.db`, a pre-0.4x
+    Gemini CLI `session-*.json` migrated to the `.jsonl` beside it, a Cursor
+    agent transcript of a conversation whose CLI `store.db` is readable, a
+    VS Code Copilot Chat session's flat `<id>.json` beside its `<id>.jsonl`
+    log, or a transferred copy, a thread of Zed's legacy LMDB store that
+    Zed's migration copied into the `threads.db` beside it) is
+    audited once and every other copy counted as `duplicate-copy`. The
+    Cursor IDE's `state.vscdb` is split into one session per conversation,
+    as Goose's `sessions.db` is, and so are Zed's `threads.db` and its
+    legacy LMDB store, one session per thread; a draft conversation, a CLI
+    `store.db` without a message, a Copilot Chat session with no request, and
+    a Zed thread or text thread without a message are `empty`. The
     audit does not yet apply the "recorded by Agent Harbor" rules, which
     FSA6 builds with the upload.
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is
     counted with the files left out, under the reason
     `not-a-session:<kind>`. The kinds are `workflow-journal` (Claude
-    Code), `search-index` (Grok) and `project-root-marker` (Gemini CLI).
+    Code), `search-index` (Grok), and `project-root-marker`, `prompt-log`
+    (`logs.json`) and `chat-checkpoint` (`checkpoint-<tag>.json`) (Gemini
+    CLI; specs/3rd-Party-Agents/Gemini-CLI.md, "Session store layout"),
+    `chat-editing-state` (VS Code's `chatEditingSessions/<id>/state.json`
+    and snapshots, docs/research/VSCode-Copilot-Chat-Session-Format.md) and
+    `implicit-trajectory` (Windsurf's `implicit/<id>.pb`, a merged copy of
+    its Cascades' steps, docs/research/Windsurf-Session-Format.md).
+  - **Stores found and not converted** are counted too, never left out of
+    the report, under `unsupported-format:<kind>`: each thread of Zed's
+    abandoned bincode LMDB store `threads/threads-db.0.mdb` (2025-01 to
+    2025-03, which no Zed reads; docs/research/Zed-Agent-Thread-Format.md)
+    as `zed-bincode-thread` (a store with none as `empty-store`). Not
+    converting that store is a permanent non-goal, not pending work: Zed
+    gave it up in commit `81ff6f7a3c6f`, and its bincode has no field names
+    to read it by (the research doc gives the reasons). Zed's
+    `threads.db`, its JSON LMDB store `threads-db.1.mdb` (read by a parse of
+    the file in place, which opens no lock file) and its text threads are
+    converted.
     A Grok session directory that holds a `summary.json` and no transcript
     is a session, and the audit reads its summary. When the summary's message counts (`num_messages`,
     `num_chat_messages`) are zero, the session is `empty`, and its working
@@ -727,8 +808,8 @@ names what does not exist yet and the milestone that builds it.
   Code session's sub-agents, and `CONVERTER_VERSION` is defined there. It
   converts record by record with the agents' own parsers in
   `crates/ah-agents/src/session_watchers/` (`CodexSessionEventParser`,
-  `AntiGravitySessionWatcher::convert_line`, the Gemini, Qwen and Copilot
-  `parse_line`, the Grok and Goose `parse_entry`,
+  `AntiGravitySessionWatcher::convert_line`, `GeminiRecordReader`, the
+  Qwen and Copilot `parse_line`, the Grok and Goose `parse_entry`,
   `GooseSessionWatcher::project_sqlite_block`,
   `OpenCodeSessionWatcher::project_part`), reads a store session's records
   with `store_records.rs` there, and reads Claude Code records itself; the payload's kind tag is `session_event_kind_tag` in
@@ -736,7 +817,9 @@ names what does not exist yet and the milestone that builds it.
   too. `crates/ah-cli/src/session_file_cmd.rs` holds
   `import_native_session_file_to_ahr` (and `…_with`), `read_native_session`,
   `events_to_timeline`, `SessionFileAgent` (Claude Code, Codex, Goose,
-  OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity; no Cursor), and the
+  OpenCode, Grok, Gemini, Qwen, Copilot, AntiGravity, Cursor, CopilotChat
+  (VS Code), Windsurf, Zed; Copilot, Cursor, CopilotChat, Windsurf and Zed
+  are read-only sources), and the
   `ah session-file` subcommands `list`, `inspect`, `convert`, `inspect-ahr`
   and `audit` (FSA1, `crates/ah-cli/src/session_file_audit/`, whose AHR
   phase runs this pipeline through `convert_native_read`). `ah session import` and `resume-ahr` are `SessionCommands`
@@ -749,7 +832,14 @@ names what does not exist yet and the milestone that builds it.
   `native_session_watch_roots` and `is_native_session_file` in
   `crates/ah-agents/src/session_watchers/recorder_ingest.rs` (private,
   per agent, driven by a child's environment); `AgyDataRoots` in
-  `crates/ah-agents/src/agy_session/source.rs`. Agent Harbor's own agent
+  `crates/ah-agents/src/agy_session/source.rs`; Cursor's in
+  `crates/ah-agents/src/cursor_session/paths.rs`, with its store readers and
+  the one-copy-per-conversation rule in `crates/ah-agents/src/cursor_session/`
+  (FSA2m class M6); VS Code Copilot Chat's in
+  `crates/ah-agents/src/copilot_chat_session/` (with the shared VS Code user
+  directories of `crates/ah-agents/src/vscode_user_dirs.rs`), Windsurf's in
+  `crates/ah-agents/src/windsurf_session.rs` and Zed's in
+  `crates/ah-agents/src/zed_session/` (FSA2m class M7). Agent Harbor's own agent
   homes are `$AH_HOME/agents/<agent>/`. Codex `originator` is read in
   `crates/ah-agents/src/session_watchers/codex.rs`; the mock writers are
   `tests/tools/mock-agent/src/session_io.py` (`mock-agent`) and

@@ -143,6 +143,19 @@ pub fn conversation_id_from_path(path: &Path) -> Option<String> {
     db.data_root.is_some().then_some(db.id)
 }
 
+/// The data root a conversation's file is in, by the layout alone: `<root>`
+/// of `<root>/brain/<id>/` (the directory, its logs directory or a
+/// transcript in it) or of a trajectory store `<root>/conversations/<id>.db`
+/// (or `.pb`). Purely structural: it never reads the filesystem.
+pub fn data_root_of_conversation_path(path: &Path) -> Option<PathBuf> {
+    if let Some(brain_dir) = brain_dir_of_layout_path(path) {
+        return brain_dir.parent()?.parent().map(Path::to_path_buf);
+    }
+    is_conversation_store_path(path)
+        .then(|| path.parent()?.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 /// The conversation database next to a transcript (or a `brain/<id>/`
 /// directory): `<root>/conversations/<id>.db` for `<root>/brain/<id>/`,
 /// after resolving symlinks, when that file exists.
@@ -1750,6 +1763,40 @@ mod tests {
             database_of_transcript(&logs.join(TRANSCRIPT_FULL_FILE_NAME)),
             None
         );
+    }
+
+    /// The data root of every file of a conversation, by layout alone.
+    #[test]
+    fn data_root_of_conversation_path_reads_the_layout() {
+        let root = Path::new("/g/antigravity-cli");
+        let id = "0b0e2f8e-6666-4666-8666-000000000001";
+        let logs = logs_dir_of_brain_dir(&root.join("brain").join(id));
+        for path in [
+            root.join("brain").join(id),
+            logs.clone(),
+            logs.join(TRANSCRIPT_FULL_FILE_NAME),
+            root.join("conversations").join(format!("{id}.db")),
+            root.join("conversations").join(format!("{id}.pb")),
+        ] {
+            assert_eq!(
+                data_root_of_conversation_path(&path).as_deref(),
+                Some(root),
+                "{}",
+                path.display()
+            );
+        }
+        for path in [
+            root.join(format!("{id}.db")),
+            root.join("conversation_summaries.db"),
+            root.join("history.jsonl"),
+        ] {
+            assert_eq!(
+                data_root_of_conversation_path(&path),
+                None,
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]

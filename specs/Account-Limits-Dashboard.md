@@ -78,7 +78,7 @@ wait-out, which today read the merged snapshot.
 | Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet                                                      |
 | Passive recording of the agents' usage-call bodies      | ⚠     | AL8 implemented: `ah_account_limits::bodies` (the three body parsers, which AL12 reuses), recording in the MITM paths with `source = proxy_body` (`record_account_usage_body` in `mitm.rs`), and the usage fixtures in `ah-cred-test-server`. The live step is pending                                                                                                                              |
 | Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Refresh scheduler in the daemon                         | ☐      | AL10. Today: `ah credentials refresh-usage` loops in the foreground                                                                                                                                                                                                                                                                                                                                 |
+| Refresh scheduler in the daemon                         | ⚠     | AL10 implemented: `ah_rest_server::account_limits::scheduler` (opt-in, re-read every tick, adaptive jittered interval, `Retry-After` and backoff, the per-host cap, the signed-out stop), the collector framework in `ah-account-limits` with `anthropic.oauth_usage`, spawned by the daemon runtime only. The `just` recipe legs have not run yet                                                  |
 | Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                                                                                                                                                                                                                |
 | Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                                                                                                                 |
 | Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                                                                                                                         |
@@ -174,6 +174,18 @@ Their fixtures change, because they set `telemetry.rate_limits` directly
 1131-1243). AL9 rewrites those fixtures to seed per-window values through
 `LimitSnapshotSource`, and keeps every expected score and weight.
 
+Reading a window's unused share from its `used_percent` when it reports no
+counts is an input, not a change of policy. The selection formulas and
+weights are defined over fractions
+([Credentials-Management.md](Credentials-Management.md) § Multi-Account
+Selection Policy), and counts take precedence. So every reading that
+carries counts scores as before
+(`test_al9_rewritten_fixtures_keep_their_scores`), and a percent-only
+window, which gave the policy no input before, now feeds `weekly_pressure`
+and `five_hour_risk` (`test_percent_only_windows_rank_accounts`). Most
+provider windows report only a percentage. The M11 planner's at-limit test
+decides when a reset is spent, so it still requires counts.
+
 ## Current state
 
 What exists today, verified on `agents` @ `c7326da697`:
@@ -193,8 +205,9 @@ What exists today, verified on `agents` @ `c7326da697`:
   and drops `model_breakdown` and `metadata`.
   - The Claude collector sums used and limit across all meters, takes the
     largest window, and takes the first meter's reset. So the 5-hour and
-    weekly windows are merged
-    ([issue](../issues/2026-10-21-usage-observations-merge-the-5-hour-and-weekly-windows-into-one-record.org)).
+    weekly windows are merged. AL9 fixed this: the runtime reports one
+    window per meter (`UsageRecord::windows`), and each is recorded as its
+    own store observation.
   - `LimitWindow::{FiveHour, SevenDay, Other}` exists, but only transiently
     inside `limit_reset.rs`.
 - **Collection.**
@@ -632,9 +645,15 @@ Serves: AL-AREQ1; compatibility with
   from a `LimitSnapshotSource` trait backed by the store:
   - `score_account` and the M11 planner: `weekly_pressure` and
     `new_window_bonus` read the account-wide `weekly` window, and
-    `five_hour_risk` reads `rolling_5h`;
-  - the proxy's `cached_rate_limits`: the window the fault names, or the
-    latest `limited` window;
+    `five_hour_risk` reads `rolling_5h`. A window's unused share comes from
+    its counts, else from its `used_percent` when it reports only a
+    percentage ([Credentials-Management.md](Credentials-Management.md)
+    § Multi-Account Selection Policy, "Window inputs");
+  - the proxy's `cached_rate_limits`: the window whose limit holds longest
+    (`latest_held_window`, the rule `availability` uses), read from the
+    daemon database the session binding names. The launcher names it
+    whenever it exists, also for a launch without a daemon session row,
+    and the read needs no device id;
   - `plan_quota_from_rate_limits` (`session_cost.rs`) and
     `compute_remaining_quota` (`agent/credential_selection.rs`): the window
     each reads today, chosen explicitly;
@@ -647,8 +666,16 @@ Serves: AL-AREQ1; compatibility with
   [Current state](#current-state)).
 
 - **The field remains readable.** `HealthTelemetry::rate_limits` keeps its
-  serde default, so older files still parse. After the import, `save_registry`
-  writes it as absent. Fields that are not usage (`last_verified`,
+  serde default, so older files still parse. After the import, the daemon
+  removes each recorded `rate-limits` table from `accounts.toml`
+  (`clear_imported_snapshots`). Other processes write the file concurrently,
+  so the removal is a format-preserving edit that holds the registry lock
+  across its read and its write: every other byte stays as it was,
+  including comments and fields a newer build wrote, and a save that lands
+  meanwhile is never overwritten. A snapshot replaced since the import read
+  it is kept for the next start, and a re-run changes nothing. Since nothing
+  writes the field any more, a saved registry has no `rate-limits` table.
+  Fields that are not usage (`last_verified`,
   `expires_at`, `consecutive_failures`, `next_verify_after`) stay in
   `accounts.toml`, because selection's hard exclusions read them
   synchronously. Their values are _copied_ into
@@ -682,6 +709,10 @@ pub trait AccountLimitCollector: Send + Sync {
     fn id(&self) -> CollectorId; // e.g. "anthropic.oauth_usage"
     fn rank(&self) -> CollectorRank;
     fn supports(&self, account: &AccountRef) -> bool;
+    /// The host its calls go to, for the per-host cap.
+    fn host(&self, account: &AccountRef) -> String;
+    /// The windows a collection produces, for rule 5 (empty: never skipped).
+    fn expected_windows(&self, account: &AccountRef) -> Vec<(WindowKind, String)>;
     /// Never logs in, never prompts, never opens a visible window.
     async fn collect(&self, account: &AccountRef, ctx: &CollectContext)
         -> Result<CollectedLimits, CollectError>;
@@ -817,7 +848,21 @@ trait, with three implementations:
   (`Database::open_sqlite_path` in `rate_limit_wait.rs`). A MITM capture
   process has no session binding; its launcher passes the same three facts
   as `raw-tls-mitm-launch --account-limits-database`,
-  `--account-limits-device-id` and `--account-limits-agent`.
+  `--account-limits-device-id` and `--account-limits-agent`. Every
+  capture-wrapped launch on the host (the `ah <agent>` launchers and
+  `ah agent start`) enables the recorder this way (AL2b), and names the
+  stored account whose credential it projected into the agent's home, named
+  or selected, with `--credential-account`, so that its observations are
+  attributed to `<agent>:<account>`. A launch that projects no stored account
+  (environment credentials or the host login, or an implicit account whose
+  credential is unreadable; a `--home-isolation host` launch projects its
+  account into an AH-owned projection home and records it), for which no daemon database exists or no
+  device id resolves, or whose wrapper runs in a sandbox, devcontainer or VM
+  (where `daemon.sqlite` is hidden or absent) passes none of these options
+  and records nothing rather than guess; a sandboxed launch records through
+  sink (b) once AL15 lands. Before it exits, `raw-tls-mitm-launch` waits a
+  bounded time (2 s) for the recorder's outstanding writes, so the last
+  response of a one-prompt session is kept.
 - **(b) A bounded in-memory buffer (AL15).** Used when no database is known.
   The proxy flushes it to the daemon's
   `POST /api/v1/account-limits/observations:batch` on its loopback session
@@ -983,7 +1028,11 @@ a second time. So it is not spawned beside `RateLimitWakeWorker` in
 (`crates/ah-cli/src/daemon/runtime.rs`) spawns it, next to the background
 credential-sync driver, and stops it on daemon exit in the same way. `ah
 server start` (`AccessPointArgs::run`, `crates/ah-cli/src/server/mod.rs`)
-never spawns it. Its interval driver follows `spawn_periodic_sync` in
+never spawns it. Neither do the server roles that reuse the daemon's
+`--no-access-point-loop` mode, the fleet hub and `ah server
+executor-gateway`: a durable fleet database, a durable or operator-managed
+fleet identity, or `--no-rest` marks a server
+(`AccessPointArgs::is_device_daemon`). Its interval driver follows `spawn_periodic_sync` in
 `crates/ah-server/src/vault_sync.rs`. The daemon runtime injects the
 collectors, including those that need the `ah` binary (the browser
 collector).
@@ -1050,7 +1099,10 @@ from other devices count):
   changes. It detects the change from the registry's modification time and
   the vault sync generation; it does not poll the provider to find out.
 - **Drift.** `Drift` records `last_outcome = drift`, backs off 6 h, and
-  surfaces as "collector needs update" on the dashboard.
+  surfaces as "collector needs update" on the dashboard. Once the opt-in
+  breakage telemetry entry of [Planned Changes](#planned-changes) lands, an
+  operator who has opted in also reports it, payload-free, through the
+  [Breakage Ingestion API](Breakage-Ingestion-API.md).
 
 **Manual refresh** (AL11: REST, CLI, the WebUI button) enqueues the account at the
 head of the queue. It is still subject to `backoff_until` and to the global
@@ -1867,3 +1919,19 @@ When the milestones complete, the following follow-ups apply:
 - The stale `x-codex-*-reset-after-seconds` wording in that spec and in the
   `limit_reset.rs` module documentation is updated to `-reset-at`, which
   Codex sends today.
+
+Backlog (enhancement, deferrable milestone AL22):
+
+- ☐ **Opt-in breakage telemetry (AL22).** Report collector drift (and the
+  persistent HTTP failures listed there) through the
+  [Breakage Ingestion API](Breakage-Ingestion-API.md), so maintainers see a
+  provider change fleet-wide instead of waiting for an operator to file it
+  by hand. The contract, the validator and the client outbox belong to that
+  spec (milestones BI1, BI1b, BI5 and BI5b); this campaign implements the
+  wiring against its § Account limits handoff: `DriftDetail` on `Drift`, a
+  typed status class on the HTTP failures, the scheduler, the proxy
+  recorder and the browser collector submitting to the daemon outbox, and
+  never forwarding the browser runtime's value-bearing `details`. Until
+  it lands, and on installations that have not opted in, parser drift is
+  still recorded by hand as an issue with the response shape (values
+  replaced).

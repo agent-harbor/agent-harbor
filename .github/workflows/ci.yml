@@ -2196,8 +2196,10 @@ jobs:
   verify-deb-packages:
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2243,8 +2245,10 @@ jobs:
   verify-rpm-packages:
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2288,8 +2292,10 @@ jobs:
   verify-archlinux-packages:
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     steps:
@@ -2324,8 +2330,10 @@ jobs:
   verify-alpine-packages:
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     steps:
@@ -2362,8 +2370,10 @@ jobs:
   verify-install-script:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false

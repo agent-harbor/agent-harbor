@@ -53,15 +53,16 @@ pub mod unlock;
 pub mod vault;
 
 pub use device::{
-    DeviceKeypair, DeviceRecord, DeviceRoster, EnrollmentRequest, EnrollmentUpload, Fingerprint,
-    GeneratedDevice, PassphraseBackend, ThisDevice, UnlockBackend, generate_device,
-    new_enrollment_request, sign_device_invite, verify_device_invite,
+    DeviceKeypair, DeviceRecord, DeviceRoster, ENROLLMENT_GRANT_FORMAT, EnrollmentGrant,
+    EnrollmentRequest, EnrollmentUpload, Fingerprint, GeneratedDevice, PassphraseBackend,
+    ThisDevice, UnlockBackend, generate_device, new_enrollment_request, sign_device_invite,
+    verify_device_invite,
 };
 pub use error::{Result, VaultError};
 pub use object::{
     HANDOVER_PREFIX, ObjectState, SealedObject, ServiceCredentialKind, SyncState,
-    handover_account_object_id, handover_object_id, handover_target, object_id, secret_id,
-    svc_object_id, svc_secret_id, validate_object_id,
+    handover_account_object_id, handover_object_id, handover_target, object_id,
+    projection_object_id, secret_id, svc_object_id, svc_secret_id, validate_object_id,
 };
 pub use paths::VaultPaths;
 pub use provenance::{RefresherDesignation, SharedProvenance};

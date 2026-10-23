@@ -58,10 +58,21 @@ pub struct AccountResolutionConfig {
     /// registry: the scored policy weighs each candidate by its real load.
     /// Empty when no registry is reachable.
     pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// The accounts' usage windows (the account limits store of the daemon
+    /// database, `specs/Account-Limits-Dashboard.md`, milestone AL9), which
+    /// the scored and highest-limit strategies read. Empty when no database
+    /// is reachable ([`no_limit_snapshots`]).
+    pub limit_snapshots: std::sync::Arc<dyn ah_credentials::LimitSnapshotSource>,
     /// The session's persisted account affinity, for a continuation of a
     /// session that already ran (`RAR4`): its cumulative repository LLM policy
     /// narrows every choice here exactly like [`Self::repo_policy`] does.
     pub persisted_affinity: Option<ah_domain_types::SessionAccountAffinity>,
+}
+
+/// A usage source with no window: what account resolution reads when no
+/// account limits store is reachable.
+pub fn no_limit_snapshots() -> std::sync::Arc<dyn ah_credentials::LimitSnapshotSource> {
+    std::sync::Arc::new(ah_credentials::StoreLimitSnapshots::default())
 }
 
 impl AccountResolutionConfig {
@@ -236,7 +247,7 @@ pub async fn resolve_account(
         if let Some(account) = found {
             // A held login is never used for a local launch, and never
             // projected into an AH-managed agent home, because the agent there
-            // would refresh it too (`specs/Remote-LLM-Proxy.md` Q25).
+            // would refresh it too (`specs/Remote-LLM-Proxy-Held-Login-Custody.md`, Q25).
             refuse_held_account(&account)?;
             // An explicit account outside the governed repositories' permitted
             // set is refused (`RAR-AREQ4`): pinning an identity never bypasses
@@ -458,6 +469,7 @@ pub async fn resolve_account(
                 &sorted,
                 resolution_config.repo_policy.as_ref(),
                 &resolution_config.live_session_counts,
+                resolution_config.limit_snapshots.as_ref(),
             )
             .await
             .context("Failed to select credential")?;
@@ -512,8 +524,19 @@ async fn has_launch_readable_credential_file(
 
     match tokio::fs::metadata(&path).await {
         Ok(metadata) if metadata.is_file() => {
+            // A launch reads the registry without a passphrase, so an
+            // encrypted account would fail it ("Passphrase required for
+            // encrypted account"). An implicit choice skips it for the next
+            // account, or the environment / host login, rather than turn a
+            // launch that would have run into one that fails. An explicit
+            // `--account` never reaches this check and keeps its error.
             if account.encrypted {
-                return true;
+                info!(
+                    "Skipping {} account '{}' for {:?}: it is encrypted, and a launch cannot \
+                     read it without a passphrase",
+                    source, account.name, account.agent
+                );
+                return false;
             }
 
             match ah_credentials::storage::read_account_credentials(
@@ -703,6 +726,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -776,6 +800,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
         assert!(
@@ -911,6 +936,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -931,6 +957,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -956,6 +983,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -985,6 +1013,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
         let error = resolve_account(&config, &resolution(Some("held")))
@@ -1018,6 +1047,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -1051,6 +1081,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -1091,6 +1122,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -1128,6 +1160,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 

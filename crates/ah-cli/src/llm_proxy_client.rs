@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The device side of the remote LLM proxy: [`RemoteProxyClient`]
-//! (`specs/Remote-LLM-Proxy.md` § "Certificate distribution" and § "Client
-//! side"; milestone M4 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`,
+//! (`specs/Remote-LLM-Proxy-Trust.md` § "Certificate distribution" and
+//! `specs/Remote-LLM-Proxy-Launch.md` § "Client side"; milestone M4 of
+//! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`,
 //! decisions Q4, Q5, Q13, Q14, Q15).
 //!
 //! Before a launch in remote mode ([`ah_config_types::llm_proxy::LlmProxyMode::Remote`]),
@@ -550,7 +551,7 @@ fn server_refused(server_url: &str, status: StatusCode, text: String) -> RemoteP
 }
 
 /// The device's proxy token for one vouching server (decision Q28,
-/// `specs/Remote-LLM-Proxy.md` § Device authentication): one owner-only file,
+/// `specs/Remote-LLM-Proxy-Trust.md` § Device authentication): one owner-only file,
 /// `<state>/<server key>/device-token.json`, written by
 /// `ah servers proxy register` ([`DeviceTokenStore::register`]) and read by
 /// every remote-mode launch ([`DeviceTokenStore::usable_or_register`]).

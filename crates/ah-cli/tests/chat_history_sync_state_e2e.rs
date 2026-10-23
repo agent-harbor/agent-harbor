@@ -163,7 +163,13 @@ impl Device {
             let mut value: Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).expect("read metadata"))
                     .expect("metadata is JSON");
+            // `providerEmails` is what a sweep records and the only field
+            // the backfill reads (`specs/Chat-History-Sync-State.md`
+            // §4.1.1); the top-level `email` stays, as older binaries wrote it.
             value["email"] = json!(email);
+            value["providerEmails"] = json!({
+                "chatgpt": email, "claude": email, "gemini": email, "grok": email,
+            });
             std::fs::write(&path, value.to_string()).expect("write metadata");
         }
     }
@@ -1766,8 +1772,7 @@ fn e2e_sync_state_accounts_do_not_share_listings() {
     host.answer_list("anonymous-profile", "first", &anonymous[0].1);
     let before = device.rows(
         "SELECT (SELECT COUNT(*) FROM chat_sync_conversations), (SELECT COUNT(*) FROM chat_sync_listings), \
-         (SELECT COUNT(*) FROM chat_sync_accounts), (SELECT COUNT(*) FROM chat_sync_account_throttle), \
-         (SELECT COUNT(*) FROM chat_backfill_cursors)",
+         (SELECT COUNT(*) FROM chat_sync_accounts), (SELECT COUNT(*) FROM chat_sync_account_throttle)",
     );
     let output = device.backfill(
         &mut log,
@@ -1792,11 +1797,18 @@ fn e2e_sync_state_accounts_do_not_share_listings() {
     assert_eq!(
         device.rows(
             "SELECT (SELECT COUNT(*) FROM chat_sync_conversations), (SELECT COUNT(*) FROM chat_sync_listings), \
-             (SELECT COUNT(*) FROM chat_sync_accounts), (SELECT COUNT(*) FROM chat_sync_account_throttle), \
-             (SELECT COUNT(*) FROM chat_backfill_cursors)",
+             (SELECT COUNT(*) FROM chat_sync_accounts), (SELECT COUNT(*) FROM chat_sync_account_throttle)",
         ),
         before,
-        "a sweep of an unknown account writes nothing"
+        "a sweep of an unknown account writes no account or sync state"
+    );
+    // HBR7 (§7.1): it still records its outcome for the profile.
+    assert_eq!(
+        device.scalar(
+            "SELECT last_reason FROM chat_backfill_cursors WHERE profile_name = 'anonymous-profile'"
+        )
+        .as_deref(),
+        Some("account-unknown")
     );
 }
 
@@ -1976,5 +1988,316 @@ fn e2e_sync_state_user_activity_during_listing_is_not_a_shift() {
         device.account_state("chatgpt", "default")["watermark"],
         watermark,
         "a shifted listing does not move the watermark"
+    );
+}
+
+/// A ChatGPT listing of `items` whose first page reports `email` and
+/// `user_id` as the session gives them (either may be absent).
+fn install_chatgpt_identity(
+    host: &SyncHost,
+    profile: &str,
+    email: Option<&str>,
+    user_id: Option<&str>,
+    items: &[Conv],
+) {
+    host.clear_listing(profile);
+    let pages = chatgpt_pages(&sorted(items), 100);
+    install_listing(host, profile, "default", false, &pages, None);
+    install_listing(
+        host,
+        profile,
+        "default",
+        true,
+        &chatgpt_pages(&[], 100),
+        None,
+    );
+    let mut first = pages[0].1.clone();
+    first["contexts"] = json!(["default"]);
+    if let Some(email) = email {
+        first["accountEmail"] = json!(email);
+    }
+    if let Some(user_id) = user_id {
+        first["providerUserId"] = json!(user_id);
+    }
+    host.answer_list(profile, "first", &first);
+    host.answer_fetch_default(profile, &captured_template("chatgpt"));
+}
+
+impl Device {
+    fn metadata_path(&self, profile: &str) -> PathBuf {
+        self.profiles_dir().join(profile).join("metadata.json")
+    }
+
+    fn metadata(&self, profile: &str) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(self.metadata_path(profile)).expect("read metadata"),
+        )
+        .expect("metadata is JSON")
+    }
+
+    /// Replace `profile`'s recorded emails: the top-level `email` and
+    /// `providerEmails` as given (each removed when `None`).
+    fn set_recorded_emails(&self, profile: &str, email: Option<&str>, providers: Option<Value>) {
+        let mut value = self.metadata(profile);
+        let obj = value.as_object_mut().expect("metadata object");
+        obj.remove("email");
+        obj.remove("providerEmails");
+        if let Some(email) = email {
+            obj.insert("email".to_string(), json!(email));
+        }
+        if let Some(providers) = providers {
+            obj.insert("providerEmails".to_string(), providers);
+        }
+        std::fs::write(self.metadata_path(profile), value.to_string()).expect("write metadata");
+    }
+}
+
+/// HBR7, `specs/Chat-History-Sync-State.md` §4.1.1: ChatGPT takes its email
+/// only from the provider session, or a recorded one when the session's
+/// provider user id is recorded for that email and no other; Gemini takes
+/// the login label, else the recorded email; the top-level `email` is never
+/// read, and only a reported email is recorded.
+#[test]
+fn e2e_sync_state_email_comes_only_from_the_provider_session() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "e2e_sync_state_email_comes_only_from_the_provider_session",
+    );
+    let device = Device::new();
+    let host = SyncHost::new(device.root.path());
+    let items = convs("conv-id", 2, base(), 20);
+
+    // 1. No email from the session: neither the top-level `email` nor the
+    // Claude account's recorded email is taken (the cross-provider fallback).
+    device.write_profile("cross", None);
+    device.set_recorded_emails("cross", Some(AVERY), Some(json!({ "claude": AVERY })));
+    let before = std::fs::read(device.metadata_path("cross")).expect("metadata bytes");
+    install_chatgpt_identity(&host, "cross", None, None, &items);
+    let output = device.backfill(&mut log, "cross", &host, "chatgpt", "cross", &[]);
+    assert!(
+        !output.status.success(),
+        "an unknown account fails (see the test log)"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    let swept = &report["sweeps"][0];
+    assert_eq!(swept["reason"], "account-unknown", "{report}");
+    assert_eq!(swept["accountEmail"], Value::Null, "{report}");
+    assert!(host.fetched_ids().is_empty(), "nothing is read");
+    assert_eq!(
+        device
+            .scalar("SELECT COUNT(*) FROM chat_sync_accounts WHERE provider = 'chatgpt'")
+            .as_deref(),
+        Some("0"),
+        "nothing is recorded for an unknown account"
+    );
+    assert_eq!(
+        std::fs::read(device.metadata_path("cross")).expect("metadata bytes"),
+        before,
+        "nothing is written back to metadata.json"
+    );
+
+    // 2. A sweep that reports BLAKE with a user id records both.
+    device.write_profile("recorder", None);
+    install_chatgpt_identity(
+        &host,
+        "recorder",
+        Some(BLAKE),
+        Some("user-invented-blake"),
+        &items,
+    );
+    let recorded = device.sweep(&mut log, "recorder", &host, "chatgpt", "recorder", &[]);
+    assert_eq!(recorded["outcome"], "ok", "{recorded}");
+    assert_eq!(
+        device.metadata("recorder")["providerEmails"]["chatgpt"],
+        BLAKE,
+        "a reported email is recorded"
+    );
+    assert_eq!(
+        device.metadata("recorder").get("email"),
+        None,
+        "the top-level email is no longer written"
+    );
+
+    // 3. No email from the session, but the user id is recorded for the
+    // profile's recorded email (and no other): the sweep proceeds, and the
+    // fallback is not written back.
+    device.write_profile("fallback", None);
+    device.set_recorded_emails("fallback", None, Some(json!({ "chatgpt": BLAKE })));
+    let before = std::fs::read(device.metadata_path("fallback")).expect("metadata bytes");
+    install_chatgpt_identity(&host, "fallback", None, Some("user-invented-blake"), &items);
+    let fallback = device.sweep(&mut log, "fallback", &host, "chatgpt", "fallback", &[]);
+    assert_eq!(fallback["outcome"], "ok", "{fallback}");
+    assert_eq!(fallback["accountEmail"], BLAKE, "{fallback}");
+    assert_eq!(
+        std::fs::read(device.metadata_path("fallback")).expect("metadata bytes"),
+        before,
+        "a fallback result is never written to providerEmails"
+    );
+
+    // 4. The user id is recorded for another email: the recorded email is
+    // not evidence of this session's account.
+    device.write_profile("mismatch", None);
+    device.set_recorded_emails("mismatch", None, Some(json!({ "chatgpt": AVERY })));
+    install_chatgpt_identity(&host, "mismatch", None, Some("user-invented-blake"), &items);
+    let output = device.backfill(&mut log, "mismatch", &host, "chatgpt", "mismatch", &[]);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    assert_eq!(report["sweeps"][0]["reason"], "account-unknown", "{report}");
+
+    // 5. Gemini takes the login label, recorded for Gemini only; a later
+    // sweep whose label gives none falls back to it.
+    device.write_profile("gem", None);
+    device.set_recorded_emails("gem", Some(AVERY), Some(json!({ "chatgpt": AVERY })));
+    let gemini = convs("gem-conv", 2, base(), 20);
+    host.clear_listing("gem");
+    let mut first = whole_page(&gemini);
+    first["accountEmail"] = json!(BLAKE);
+    host.answer_list("gem", "first", &first);
+    host.answer_fetch_default("gem", &captured_template("gemini"));
+    let labelled = device.sweep(&mut log, "gem (label)", &host, "gemini", "gem", &[]);
+    assert_eq!(labelled["accountEmail"], BLAKE, "{labelled}");
+    let meta = device.metadata("gem");
+    assert_eq!(meta["providerEmails"]["gemini"], BLAKE);
+    assert_eq!(
+        meta["providerEmails"]["chatgpt"], AVERY,
+        "other providers stay"
+    );
+    assert_eq!(
+        meta["email"], AVERY,
+        "the top-level email is left as it was"
+    );
+    host.answer_list("gem", "first", &whole_page(&gemini));
+    let unlabelled = device.sweep(&mut log, "gem (no label)", &host, "gemini", "gem", &[]);
+    assert_eq!(unlabelled["accountEmail"], BLAKE, "{unlabelled}");
+
+    // 6. Gemini without a label and with only the top-level `email` (and
+    // another provider's record): the top-level `email` is never read.
+    device.write_profile("gem-top", None);
+    device.set_recorded_emails("gem-top", Some(AVERY), Some(json!({ "chatgpt": AVERY })));
+    host.clear_listing("gem-top");
+    host.answer_list("gem-top", "first", &whole_page(&gemini));
+    let output = device.backfill(&mut log, "gem-top", &host, "gemini", "gem-top", &[]);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    assert_eq!(report["sweeps"][0]["reason"], "account-unknown", "{report}");
+}
+
+/// HBR7, `specs/Chat-History-Sync-State.md` §4.1.1 "Replacing a session
+/// clears its email": `ah browser-profiles import-cookies` and `copy-cookies`
+/// remove the recorded email of each provider whose cookies they write (and
+/// the top-level `email`), keep the others, and the next sweep records what
+/// the provider reports. The source browser is a real Chromium cookie
+/// database under the device's home. `ah desktop login-session` needs the
+/// Linux login harness (a compositor and a real sign-in), which this suite
+/// does not have; its call of the same clearing routine is covered here only
+/// through that routine.
+#[test]
+fn e2e_replacing_a_session_clears_the_recorded_email() {
+    use browser_credentials_migration::{
+        Cookie, CookieExpiry, CookieValue, CookieWriter, SameSite, chromium::ChromiumCookieStore,
+    };
+    let mut log = FailureLog::new(SUITE, "e2e_replacing_a_session_clears_the_recorded_email");
+    let device = Device::new();
+    let created = Utc::now().timestamp() - 600;
+    let cookie = |domain: &str, name: &str| Cookie {
+        domain: domain.to_string(),
+        name: name.to_string(),
+        path: "/".to_string(),
+        value: CookieValue::Plaintext(format!("invented-{name}")),
+        expires: CookieExpiry::AtUnixSeconds(created + 30 * 86_400),
+        secure: true,
+        http_only: true,
+        same_site: SameSite::Lax,
+        created,
+        last_accessed: created,
+    };
+    let all = json!({ "chatgpt": AVERY, "claude": AVERY, "gemini": AVERY, "grok": AVERY });
+
+    // import-cookies: the source browser holds a ChatGPT session only.
+    let source = device.home().join(".config/google-chrome/Default");
+    std::fs::create_dir_all(&source).expect("mkdir source chrome");
+    ChromiumCookieStore::new(&source)
+        .write_cookies(&[cookie(".chatgpt.com", "__Secure-next-auth.session-token")])
+        .expect("write source cookies");
+    device.write_profile("imported", None);
+    device.set_recorded_emails("imported", Some(AVERY), Some(all.clone()));
+    let output = device.run(
+        &mut log,
+        "import-cookies",
+        &[
+            "browser-profiles",
+            "--json",
+            "import-cookies",
+            "--profile",
+            "imported",
+            "--from",
+            "Google Chrome:Default",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "import-cookies failed (see the test log)"
+    );
+    let meta = device.metadata("imported");
+    assert_eq!(meta.get("email"), None, "{meta}");
+    assert_eq!(
+        meta["providerEmails"],
+        json!({ "claude": AVERY, "gemini": AVERY, "grok": AVERY }),
+        "{meta}"
+    );
+
+    // copy-cookies: a managed profile holding a Claude session only.
+    device.write_profile("claude-source", None);
+    for dir in ["browsers/chromium/Default", "browsers/chromium"] {
+        ChromiumCookieStore::new(device.profiles_dir().join("claude-source").join(dir))
+            .write_cookies(&[cookie(".claude.ai", "sessionKey")])
+            .expect("write profile cookies");
+    }
+    device.write_profile("copied", None);
+    device.set_recorded_emails("copied", Some(AVERY), Some(all));
+    let output = device.run(
+        &mut log,
+        "copy-cookies",
+        &[
+            "browser-profiles",
+            "--json",
+            "copy-cookies",
+            "--from",
+            "claude-source",
+            "--to",
+            "copied",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "copy-cookies failed (see the test log)"
+    );
+    let meta = device.metadata("copied");
+    assert_eq!(meta.get("email"), None, "{meta}");
+    assert_eq!(
+        meta["providerEmails"],
+        json!({ "chatgpt": AVERY, "gemini": AVERY, "grok": AVERY }),
+        "{meta}"
+    );
+
+    // The next sweep records what the provider reports for the new session.
+    let host = SyncHost::new(device.root.path());
+    install_chatgpt_identity(
+        &host,
+        "imported",
+        Some(BLAKE),
+        None,
+        &convs("conv-new", 1, base(), 20),
+    );
+    let swept = device.sweep(
+        &mut log,
+        "imported sweep",
+        &host,
+        "chatgpt",
+        "imported",
+        &[],
+    );
+    assert_eq!(swept["accountEmail"], BLAKE, "{swept}");
+    assert_eq!(
+        device.metadata("imported")["providerEmails"]["chatgpt"],
+        BLAKE
     );
 }

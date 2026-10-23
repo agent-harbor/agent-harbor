@@ -108,7 +108,7 @@ pub struct RegistryVaultPayload {
     /// Freshness mirror: the credential's expiry, when it carries one.
     #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
-    /// A **holder tombstone** (`specs/Remote-LLM-Proxy.md` § Sync of held
+    /// A **holder tombstone** (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
     /// logins): the account is held by one device alone, and this object
     /// carries no credential (`credential` is `null`). It always wins a sync
     /// conflict (`ah_vault_sync_client::conflict::resolve`), and `pull`
@@ -120,6 +120,15 @@ pub struct RegistryVaultPayload {
     /// to retire (inside the vault encryption, never in a server field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<HolderRecord>,
+    /// A **deletion tombstone** (Self-Hosted-Fleet G9c,
+    /// `specs/Credential-Minting-and-Sync.md` § Deleting an account across
+    /// devices): when the account was removed by the operator. Set together with
+    /// `tombstone` (`credential` is `null`, no holder). It wins a sync conflict
+    /// against a copy of the account created before this moment, so a removed
+    /// account is not brought back by a device that has not seen the removal; an
+    /// account created after it (the operator re-added the name) wins instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<DateTime<Utc>>,
     /// The vault device a handover object is addressed to (§ How a login
     /// reaches the proxy host).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +171,7 @@ impl RegistryVaultPayload {
             tombstone: false,
             holder: None,
             handover_to: None,
+            deleted_at: None,
         }
     }
 
@@ -178,6 +188,26 @@ impl RegistryVaultPayload {
         payload.tombstone = true;
         payload.holder = Some(holder);
         payload
+    }
+
+    /// The deletion tombstone of `account`, removed by the operator at
+    /// `deleted_at`: the account metadata, no credential, no holder. Its
+    /// `last_refresh` is the removal time, so of two tombstones the later
+    /// removal wins a conflict.
+    pub fn deletion_tombstone(account: &Account, deleted_at: DateTime<Utc>) -> Self {
+        let mut payload = Self::from_account(account, Value::Null, None);
+        payload.account.status = AccountStatus::Active;
+        payload.last_refresh = Some(deleted_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        payload.expires_at = None;
+        payload.tombstone = true;
+        payload.deleted_at = Some(deleted_at);
+        payload
+    }
+
+    /// Whether this envelope is a deletion tombstone (as opposed to a holder
+    /// tombstone or a live credential).
+    pub fn is_deletion(&self) -> bool {
+        self.tombstone && self.deleted_at.is_some()
     }
 
     /// Parse sealed plaintext as an envelope. Returns `None` for anything that is
@@ -258,7 +288,7 @@ impl RegistryVaultPayload {
             // its own setup, not part of the synced credential.
             login_mailbox_server: None,
             // Custody is the receiving device's own state and is never synced
-            // (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+            // (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
             holder: None,
         }
     }

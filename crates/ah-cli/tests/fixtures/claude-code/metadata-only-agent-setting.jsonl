@@ -1,0 +1,6 @@
+{"parentUuid":null,"isSidechain":false,"userType":"external","entrypoint":"cli","cwd":"/work/proj","sessionId":"0b0e2f8e-9999-4999-8999-0000000000a1","version":"2.1.280","gitBranch":"main","type":"system","subtype":"informational","content":"Demo notice","level":"info","isMeta":false,"uuid":"0b0e2f8e-9999-4999-8999-0000000001a1","timestamp":"2026-10-01T10:00:00.000Z"}
+{"type":"agent-setting","agentSetting":"demo-agent","sessionId":"0b0e2f8e-9999-4999-8999-0000000000a1"}
+{"type":"cost-state","costUSD":0,"sessionId":"0b0e2f8e-9999-4999-8999-0000000000a1"}
+{"type":"last-prompt","lastPrompt":"demo","sessionId":"0b0e2f8e-9999-4999-8999-0000000000a1"}
+{"type":"mode","mode":"default","sessionId":"0b0e2f8e-9999-4999-8999-0000000000a1"}
+{"type":"permission-mode","permissionMode":"default","sessionId":"0b0e2f8e-9999-4999-8999-0000000000a1"}

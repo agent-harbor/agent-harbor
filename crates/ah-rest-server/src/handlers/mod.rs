@@ -92,6 +92,7 @@ pub mod switch_os;
 pub mod tasks;
 pub mod telegram_branded;
 pub mod user;
+pub mod vault_enrollments;
 pub mod vault_objects;
 pub mod vm_sessions;
 pub mod voice;

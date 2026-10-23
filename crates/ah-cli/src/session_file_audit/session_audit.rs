@@ -20,6 +20,7 @@
 //! | `unknown`            | produced only `Unknown` events (the converter did not know it) |
 //! | `no-event`           | produced no event at all                                   |
 //! | `orphan-tool-result` | produced a tool result whose call no record of the file converted to; kept without its call |
+//! | `result-call-outside-file` | produced such a result, but the source names the record that held its call, and the file does not hold it; kept with that provenance |
 //! | `rejected`           | is JSON the converter failed to parse                      |
 //! | `malformed`          | is not valid JSON                                          |
 //! | `not-an-object`      | is valid JSON but not an object                            |
@@ -32,7 +33,10 @@
 //! AHR record with the reason documented. An `orphan-tool-result` reaches
 //! the AHR as a tool result without its call
 //! ([`ah_core::ObservedEventKind::tool_result_without_call`]); it is counted
-//! apart because a reader must find its call in another file. SQLite stores
+//! apart because a reader must find its call in another file, and nothing
+//! says where. A `result-call-outside-file` reaches the AHR the same way,
+//! and says where its call is ([`ah_core::CALL_OUTSIDE_THIS_FILE`]): it is
+//! explained, and counted apart from the orphans. SQLite stores
 //! and JSON documents have no lines; for them each parsed entry counts as a
 //! record.
 //!
@@ -44,9 +48,13 @@ use std::time::Duration;
 
 use ah_agents::agy_session::overlay as agy_overlay;
 use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
+use ah_agents::cursor_session::CursorSourceKind;
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
+use ah_agents::session_watchers::store_layout::GROK_SUMMARY_FILE;
 use ah_agents::session_watchers::{
-    CodexNoEventReason, SessionEntryType, SessionFileEvent, SessionWatcherError,
+    CodexNoEventReason, CopilotChatSessionWatcher, CursorSessionWatcher, SessionEntryType,
+    SessionFileEvent, SessionWatcherError, ZedSessionWatcher, is_legacy_session_document,
+    legacy_session_document_records,
 };
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
@@ -81,6 +89,12 @@ pub(crate) struct AuditJob {
     /// carries its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) store_version: Option<String>,
+    /// The times a SQLite store's session row records, in milliseconds since
+    /// the Unix epoch (`SqliteStoreSession::recorded_times_ms`, OpenCode's
+    /// `time_created` and `time_updated`), for the provenance phase: the
+    /// rows are not records the audit scans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) store_times_ms: Vec<i64>,
     /// How long reading and converting may take.
     pub(crate) timeout_secs: u64,
 }
@@ -97,6 +111,10 @@ pub(crate) enum RecordKind {
     /// to no event, or only to `Unknown` events that keep its raw line.
     Ignored,
     OrphanToolResult,
+    /// A tool result whose call is outside the file, in the record the
+    /// source names ([`ah_core::CALL_OUTSIDE_THIS_FILE`]): kept like an
+    /// orphan, but with its call's provenance.
+    ResultCallOutsideFile,
     Rejected,
     Malformed,
     NotAnObject,
@@ -113,6 +131,7 @@ impl RecordKind {
             Self::NoEvent => "no-event",
             Self::Ignored => "ignored",
             Self::OrphanToolResult => "orphan-tool-result",
+            Self::ResultCallOutsideFile => "result-call-outside-file",
             Self::Rejected => "rejected",
             Self::Malformed => "malformed",
             Self::NotAnObject => "not-an-object",
@@ -247,18 +266,69 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
         // accounted for by signature.
         let (read, _) = agy_overlay::read_store_filled(&job.path)
             .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
-        let mut text = String::new();
-        for record in &read.records {
-            text.push_str(&record.json);
-            text.push('\n');
+        return scan_rendered_records(job.agent, read.records.iter().map(|record| &record.json));
+    }
+    if job.agent == SessionFileAgent::Cursor
+        && CursorSourceKind::of_path(&job.path)
+            .is_some_and(|kind| kind != CursorSourceKind::Transcript)
+    {
+        // A Cursor store (the CLI's `store.db`, or one conversation of the
+        // IDE's `state.vscdb`): its records are rendered as the converter
+        // reads them, so each one is accounted for by signature.
+        let records = CursorSessionWatcher::read_store_records(
+            &job.path,
+            job.sqlite_session_id.as_deref(),
+            true,
+        )
+        .map_err(|error| format!("store:{}", error.class()))?;
+        let mut scanned =
+            scan_rendered_records(job.agent, records.iter().map(|record| &record.json))?;
+        if let Some(cwd) = &job.store_cwd {
+            scanned.pollution.add_cwd(Path::new(cwd));
         }
-        let structure = scan_jsonl(job.agent, text.as_bytes()).map_err(|error| io_class(&error))?;
-        return Ok(ScannedSession {
-            version: structure.version.clone(),
-            pollution: structure.pollution.clone(),
-            provenance: structure.provenance.clone(),
-            structure: Some(structure),
-        });
+        observe_store_times(&mut scanned, job);
+        return Ok(scanned);
+    }
+    if job.agent == SessionFileAgent::Windsurf {
+        // A Windsurf Cascade (`cascade/<id>.pb`): its steps rendered as the
+        // AntiGravity trajectory records the converter parses.
+        let read = agy_trajectory::read_protobuf(&job.path)
+            .map_err(|error| format!("store:{}", agy_store_error_class(&error)))?;
+        return scan_rendered_records(job.agent, read.records.iter().map(|record| &record.json));
+    }
+    if job.agent == SessionFileAgent::CopilotChat {
+        // A VS Code chat session (a flat document, or a log replayed whole):
+        // its records rendered as the converter reads them.
+        let records = CopilotChatSessionWatcher::read_records(&job.path)
+            .map_err(|error| format!("read:{}", error.class()))?;
+        return scan_rendered_records(job.agent, records.iter().map(|record| &record.json));
+    }
+    if job.agent == SessionFileAgent::Zed {
+        // A Zed thread (one of `threads.db` or of the legacy LMDB store, or
+        // a text thread): its records rendered as the converter reads them.
+        let records = ZedSessionWatcher::read_records(&job.path, job.sqlite_session_id.as_deref())
+            .map_err(|error| format!("store:{}", error.class()))?;
+        let mut scanned =
+            scan_rendered_records(job.agent, records.iter().map(|record| &record.json))?;
+        if let Some(cwd) = &job.store_cwd {
+            scanned.pollution.add_cwd(Path::new(cwd));
+        }
+        observe_store_times(&mut scanned, job);
+        return Ok(scanned);
+    }
+    if job.agent == SessionFileAgent::Gemini && is_legacy_session_document(&job.path) {
+        // A pre-0.4x Gemini CLI session document: its records are rendered as
+        // the JSONL lines that replaced it, which the converter reads, so
+        // every message is accounted for by signature (FSA2m class M11).
+        let bytes = std::fs::read(&job.path).map_err(|error| io_class(&error))?;
+        let records = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|document| legacy_session_document_records(&document));
+        return match records {
+            Some(records) => scan_rendered_records(job.agent, records.iter()),
+            // Left for the converter, which reports it as its own failure.
+            None => Ok(ScannedSession::default()),
+        };
     }
     if job.sqlite_session_id.is_some() || is_sqlite_store(&job.path) {
         // A SQLite store has no lines; its records are rows the converter
@@ -268,11 +338,19 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
             scanned.pollution.add_cwd(Path::new(cwd));
         }
         scanned.version = job.store_version.as_deref().and_then(structure::version);
+        observe_store_times(&mut scanned, job);
         return Ok(scanned);
     }
     let file = std::fs::File::open(&job.path).map_err(|error| io_class(&error))?;
     let structure = if reads_jsonl(job.agent, &job.path) {
-        scan_jsonl(job.agent, std::io::BufReader::new(file)).map_err(|error| io_class(&error))?
+        let mut structure = scan_jsonl(job.agent, std::io::BufReader::new(file))
+            .map_err(|error| io_class(&error))?;
+        if job.agent == SessionFileAgent::Grok {
+            if let Some(summary) = grok_summary_beside(&job.path) {
+                structure.provenance.observe_record(&summary);
+            }
+        }
+        structure
     } else {
         // A single JSON document (OpenCode `storage/session/…/ses_*.json`).
         match serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file)) {
@@ -289,6 +367,69 @@ pub(crate) fn scan_session(job: &AuditJob) -> Result<ScannedSession, String> {
             Err(_) => return Ok(ScannedSession::default()),
         }
     };
+    Ok(ScannedSession {
+        version: structure.version.clone(),
+        pollution: structure.pollution.clone(),
+        provenance: structure.provenance.clone(),
+        structure: Some(structure),
+    })
+}
+
+/// Take the times a store's session row records (`AuditJob::store_times_ms`)
+/// into `scanned`'s provenance.
+fn observe_store_times(scanned: &mut ScannedSession, job: &AuditJob) {
+    for millis in &job.store_times_ms {
+        scanned.provenance.observe_epoch_millis(*millis);
+    }
+}
+
+/// The most of a Grok `summary.json` [`grok_summary_beside`] reads: it is a
+/// few hundred bytes of metadata, so a larger file is not one.
+const GROK_SUMMARY_MAX_BYTES: u64 = 1 << 20;
+
+/// The `summary.json` Grok keeps beside a session's `chat_history.jsonl`,
+/// whose records carry no time: the summary's `created_at` and `updated_at`
+/// are the session's (`docs/research/Grok-Session-File-Format.md`). `None`
+/// when there is none, it is not a regular file (a symlink is not followed
+/// out of the session directory), or it is not a JSON object of a plausible
+/// size; the provenance phase then counts the session as without
+/// timestamps. Only the provenance phase reads the value, for its times and
+/// git flags; nothing of it is reported.
+fn grok_summary_beside(transcript: &Path) -> Option<serde_json::Value> {
+    use std::io::Read as _;
+    let summary = transcript.with_file_name(GROK_SUMMARY_FILE);
+    let metadata = std::fs::symlink_metadata(&summary).ok()?;
+    if !metadata.is_file() || metadata.len() > GROK_SUMMARY_MAX_BYTES {
+        return None;
+    }
+    // Bounded by the read itself too, so a file that grew since its
+    // metadata was read cannot make this one read more.
+    let mut bytes = Vec::new();
+    std::fs::File::open(&summary)
+        .ok()?
+        .take(GROK_SUMMARY_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > GROK_SUMMARY_MAX_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.is_object().then_some(value)
+}
+
+/// The structure of a session whose records the audit renders as JSONL
+/// lines, as its converter reads them (an AntiGravity trajectory store's
+/// steps, a legacy Gemini CLI document's messages).
+fn scan_rendered_records<'a>(
+    agent: SessionFileAgent,
+    records: impl Iterator<Item = &'a String>,
+) -> Result<ScannedSession, String> {
+    let mut text = String::new();
+    for record in records {
+        text.push_str(record);
+        text.push('\n');
+    }
+    let structure = scan_jsonl(agent, text.as_bytes()).map_err(|error| io_class(&error))?;
     Ok(ScannedSession {
         version: structure.version.clone(),
         pollution: structure.pollution.clone(),
@@ -469,11 +610,13 @@ fn convert_to_ahr(session: &NativeSessionRead, scratch: &Path) -> anyhow::Result
     Ok((expected, read_back))
 }
 
-/// What one converter event amounts to.
-fn event_kind(event: &SessionFileEvent, orphan: bool) -> RecordKind {
-    match &event.entry_type {
-        SessionEntryType::Unknown { .. } => RecordKind::Unknown,
-        SessionEntryType::ToolResult { .. } if orphan => RecordKind::OrphanToolResult,
+/// What one converter event amounts to. `unpaired` is what became of it
+/// when it is a tool result that completed no call: an orphan, or a result
+/// whose call is outside the file.
+fn event_kind(event: &SessionFileEvent, unpaired: Option<RecordKind>) -> RecordKind {
+    match (&event.entry_type, unpaired) {
+        (SessionEntryType::Unknown { .. }, _) => RecordKind::Unknown,
+        (SessionEntryType::ToolResult { .. }, Some(kind)) => kind,
         _ => RecordKind::Converted,
     }
 }
@@ -482,13 +625,15 @@ fn event_kind(event: &SessionFileEvent, orphan: bool) -> RecordKind {
 /// reaches the timeline accounts for the record. An orphan tool result
 /// reaches it too, and outranks a converted event, so that the orphans a
 /// multi-block record holds (one of several results) are still counted
-/// apart (FSA2 round C2).
+/// apart (FSA2 round C2). A result whose call is outside the file ranks
+/// between the two: explained, but still counted apart.
 fn better(a: RecordKind, b: RecordKind) -> RecordKind {
     let rank = |kind| match kind {
         RecordKind::OrphanToolResult => 0,
-        RecordKind::Converted => 1,
-        RecordKind::Unknown => 2,
-        _ => 3,
+        RecordKind::ResultCallOutsideFile => 1,
+        RecordKind::Converted => 2,
+        RecordKind::Unknown => 3,
+        _ => 4,
     };
     if rank(b) < rank(a) { b } else { a }
 }
@@ -498,8 +643,18 @@ pub(crate) fn account_records(
     structure: Option<&JsonlStructure>,
     session: &NativeSessionRead,
 ) -> (BTreeMap<RecordKind, u64>, Vec<RecordClass>) {
-    let orphans: std::collections::HashSet<usize> =
-        session.orphan_tool_results.iter().copied().collect();
+    // What became of each tool result that completed no call.
+    let unpaired: HashMap<usize, RecordKind> = session
+        .orphan_tool_results
+        .iter()
+        .map(|index| (*index, RecordKind::OrphanToolResult))
+        .chain(
+            session
+                .results_with_call_outside_file
+                .iter()
+                .map(|index| (*index, RecordKind::ResultCallOutsideFile)),
+        )
+        .collect();
     let mut tally = ClassTally::default();
     match structure {
         Some(structure) => {
@@ -532,7 +687,7 @@ pub(crate) fn account_records(
                 let Some(raw) = event.raw_json.as_deref() else {
                     continue;
                 };
-                let kind = event_kind(event, orphans.contains(&index));
+                let kind = event_kind(event, unpaired.get(&index).copied());
                 let hash = structure::line_hash(raw);
                 if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
                     prompt_lines.insert(hash);
@@ -578,6 +733,15 @@ pub(crate) fn account_records(
                         // design: for a prompt's UI copy, also whether the
                         // prompt it copies converted before it.
                         let mut context = String::new();
+                        if kind == RecordKind::ResultCallOutsideFile {
+                            // The source names the record that held the call,
+                            // and the file does not hold it (FSA2m): another
+                            // transcript, or a record the agent removed.
+                            if broken[index] {
+                                context.push_str(" parentUuid-chain=broken");
+                            }
+                            context.push_str(" call=outside-file");
+                        }
                         if kind == RecordKind::OrphanToolResult {
                             // Where the call is (FSA2 class 8): converted, but
                             // it already took another result with its ID (a
@@ -654,7 +818,7 @@ pub(crate) fn account_records(
         }
         None => {
             for (index, event) in session.events.iter().enumerate() {
-                let kind = event_kind(event, orphans.contains(&index));
+                let kind = event_kind(event, unpaired.get(&index).copied());
                 if kind == RecordKind::Converted {
                     tally.add(kind, None);
                 } else {
@@ -798,25 +962,83 @@ fn io_class(error: &std::io::Error) -> String {
     format!("io:{:?}", error.kind())
 }
 
-/// A test-only way to make the audit of one file panic or abort, compiled
-/// into every build and inert unless `AH_SESSION_AUDIT_FAULT` is set.
+/// A test-only way to make the audit of one file panic, abort or crash,
+/// compiled into every build and inert unless `AH_SESSION_AUDIT_FAULT` is
+/// set.
 ///
 /// `ah session-file audit` promises that a panicking converter costs one
 /// file, not the run. No input is known that makes a converter panic (each
 /// one found is fixed, FSA2), so the integration test
 /// `crates/ah-cli/tests/session_file_audit.rs` plants one: it sets
-/// `AH_SESSION_AUDIT_FAULT` to `panic:<marker>` or `abort:<marker>`, and the audit of a
-/// file containing `<marker>` panics, or aborts its worker process as a
-/// `panic = "abort"` release build does, the way a converter bug would. The
-/// panic message deliberately quotes the record, as a real slicing panic
-/// would, so the test also proves that panic messages never reach a report.
+/// `AH_SESSION_AUDIT_FAULT` to `<mode>:<marker>`, and the audit of a file
+/// containing `<marker>` fails the way a converter bug would:
+///
+/// - `panic`: panics. The panic message deliberately quotes the record, as a
+///   real slicing panic would, so the test also proves that panic messages
+///   never reach a report.
+/// - `abort`: aborts the worker process (a fail-fast on Windows), as an
+///   allocation failure or a panic while panicking does.
+/// - `segfault`: writes through an invalid pointer, as a fault in C code
+///   (SQLite, SQLCipher) would: `SIGSEGV`, or an access violation on
+///   Windows.
+/// - `stack-overflow`: recurses until the stack overflows.
+/// - `unguarded-segfault`: first takes away the worker's own guards against
+///   Windows Error Reporting (its error mode and exception filter, see
+///   `crash_dumps`), then faults, to show that the parent's job object
+///   alone keeps WER away; elsewhere it is `segfault`.
+///
+/// Every crash mode is reported as a dead worker, and none may leave a core
+/// dump or a WER dump of the worker's memory.
+///
+/// Two more modes crash the *parent* instead, while it plans the audit
+/// ([`inject_while_planning_if_requested`], called by discovery for each
+/// session file it plans, so with the stores it listed in memory):
+///
+/// - `planning-segfault`: writes through an invalid pointer, as a fault in
+///   the SQLite code that lists a store's sessions would.
+/// - `planning-abort`: aborts the parent (a fail-fast on Windows).
+///
+/// The parent has no worker to report it, so the audit ends with the crash;
+/// it must still leave no core dump or WER dump of the parent's memory. The
+/// worker ignores these two modes, and the parent ignores the others.
 pub(crate) mod fault_injection {
     use std::path::Path;
 
-    /// `panic:<marker>` or `abort:<marker>`, several separated by `;`.
+    /// `<mode>:<marker>`, several separated by `;`.
     pub(crate) const FAULT_ENV: &str = "AH_SESSION_AUDIT_FAULT";
 
+    /// Worker side: run each worker mode whose marker `path` contains.
     pub(crate) fn inject_if_requested(path: &Path) {
+        for_each_requested(path, |mode, line| match mode {
+            "panic" => panic!("injected session-file audit fault on record {line}"),
+            "abort" => std::process::abort(),
+            "segfault" => write_through_an_invalid_pointer(),
+            "stack-overflow" => {
+                std::hint::black_box(overflow_the_stack(0));
+            }
+            "unguarded-segfault" => {
+                #[cfg(windows)]
+                super::super::crash_dumps::drop_in_process_guards();
+                write_through_an_invalid_pointer();
+            }
+            _ => {}
+        });
+    }
+
+    /// Parent side, during discovery: run each `planning-*` mode whose
+    /// marker `path` contains.
+    pub(crate) fn inject_while_planning_if_requested(path: &Path) {
+        for_each_requested(path, |mode, _line| match mode {
+            "planning-segfault" => write_through_an_invalid_pointer(),
+            "planning-abort" => std::process::abort(),
+            _ => {}
+        });
+    }
+
+    /// Call `fault(mode, line)` for each `<mode>:<marker>` directive of
+    /// [`FAULT_ENV`] whose marker is on a line of `path`, with the first
+    /// such line. Does nothing (reads no file) unless the variable is set.
+    fn for_each_requested(path: &Path, mut fault: impl FnMut(&str, &str)) {
         let Ok(spec) = std::env::var(FAULT_ENV) else {
             return;
         };
@@ -831,14 +1053,35 @@ pub(crate) mod fault_injection {
             if marker.is_empty() {
                 continue;
             }
-            let Some(line) = content.lines().find(|line| line.contains(marker)) else {
-                continue;
-            };
-            match mode {
-                "panic" => panic!("injected session-file audit fault on record {line}"),
-                "abort" => std::process::abort(),
-                _ => {}
+            if let Some(line) = content.lines().find(|line| line.contains(marker)) {
+                fault(mode, line);
             }
+        }
+    }
+
+    /// Fault the way invalid memory access in C code does.
+    fn write_through_an_invalid_pointer() {
+        // Not null: the standard library's debug assertions would catch a
+        // null pointer and abort before the write. Address 16 is in the
+        // first page, which no platform maps.
+        let invalid = std::ptr::without_provenance_mut::<u8>(16);
+        // SAFETY: none; this is undefined behaviour on purpose, and the
+        // process dies of it (SIGSEGV, or an access violation), which is
+        // what the test checks. Reached only when the test sets
+        // `AH_SESSION_AUDIT_FAULT`.
+        unsafe { std::ptr::write_volatile(invalid, 0) };
+    }
+
+    /// Recurse with a frame the optimiser cannot drop until the stack
+    /// overflows. `black_box(true)` keeps the recursion conditional to the
+    /// compiler, so it is neither a loop nor `unconditional_recursion`.
+    #[inline(never)]
+    fn overflow_the_stack(depth: u64) -> u64 {
+        let frame = std::hint::black_box([depth; 64]);
+        if std::hint::black_box(true) {
+            overflow_the_stack(depth + 1).wrapping_add(frame[(depth % 64) as usize])
+        } else {
+            frame[0]
         }
     }
 }
@@ -871,6 +1114,98 @@ mod tests {
             rejected,
             SourceIdentity::default(),
         )
+    }
+
+    fn job(agent: SessionFileAgent, path: &Path) -> AuditJob {
+        AuditJob {
+            agent,
+            path: path.to_path_buf(),
+            sqlite_session_id: None,
+            store_cwd: None,
+            store_version: None,
+            store_times_ms: Vec::new(),
+            timeout_secs: 60,
+        }
+    }
+
+    /// Grok's transcript records no time; the `summary.json` beside it does,
+    /// and a session without one has none.
+    #[test]
+    fn grok_sessions_take_their_times_from_the_summary_beside_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let transcript = dir.path().join("chat_history.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"user\",\"content\":\"hi\"}\n").expect("write");
+        let scanned = scan_session(&job(SessionFileAgent::Grok, &transcript)).expect("scan");
+        assert_eq!(scanned.provenance.first_timestamp, None);
+
+        std::fs::write(
+            dir.path().join(GROK_SUMMARY_FILE),
+            r#"{"info": {"id": "s"}, "created_at": "2026-06-29T13:42:28Z",
+                "updated_at": "2026-06-29T13:42:38Z", "num_messages": 1, "num_chat_messages": 1}"#,
+        )
+        .expect("write summary");
+        let scanned = scan_session(&job(SessionFileAgent::Grok, &transcript)).expect("scan");
+        assert_eq!(
+            scanned.provenance.first_timestamp.map(|time| time.to_rfc3339()),
+            Some("2026-06-29T13:42:28+00:00".to_string())
+        );
+        assert_eq!(
+            scanned.provenance.last_timestamp.map(|time| time.to_rfc3339()),
+            Some("2026-06-29T13:42:38+00:00".to_string())
+        );
+        // Another agent's transcript does not read a Grok summary.
+        let scanned = scan_session(&job(SessionFileAgent::Copilot, &transcript)).expect("scan");
+        assert_eq!(scanned.provenance.first_timestamp, None);
+
+        // A summary too large to be one is not read.
+        let padding = " ".repeat(GROK_SUMMARY_MAX_BYTES as usize);
+        std::fs::write(
+            dir.path().join(GROK_SUMMARY_FILE),
+            format!(r#"{{"created_at": "2026-06-29T13:42:28Z"{padding}}}"#),
+        )
+        .expect("write an oversized summary");
+        let scanned = scan_session(&job(SessionFileAgent::Grok, &transcript)).expect("scan");
+        assert_eq!(scanned.provenance.first_timestamp, None);
+    }
+
+    /// A `summary.json` that is a symlink is not followed: it could point
+    /// anywhere outside the session directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_grok_summary_is_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let transcript = dir.path().join("chat_history.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"user\",\"content\":\"hi\"}\n").expect("write");
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, r#"{"created_at": "2026-06-29T13:42:28Z"}"#).expect("write");
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join(GROK_SUMMARY_FILE))
+            .expect("symlink the summary");
+        let scanned = scan_session(&job(SessionFileAgent::Grok, &transcript)).expect("scan");
+        assert_eq!(scanned.provenance.first_timestamp, None);
+    }
+
+    /// A SQLite store session's times come with its job, from its row.
+    #[test]
+    fn store_sessions_take_their_times_from_the_job() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = dir.path().join("sessions.db");
+        std::fs::write(&store, b"SQLite format 3\0").expect("write");
+        let mut store_job = job(SessionFileAgent::Goose, &store);
+        store_job.sqlite_session_id = Some("s".to_string());
+        assert_eq!(
+            scan_session(&store_job).expect("scan").provenance.first_timestamp,
+            None
+        );
+        store_job.store_times_ms = vec![1_740_823_000_000, 1_740_823_005_000];
+        let provenance = scan_session(&store_job).expect("scan").provenance;
+        assert_eq!(
+            provenance.first_timestamp.map(|time| time.timestamp_millis()),
+            Some(1_740_823_000_000)
+        );
+        assert_eq!(
+            provenance.last_timestamp.map(|time| time.timestamp_millis()),
+            Some(1_740_823_005_000)
+        );
     }
 
     #[test]

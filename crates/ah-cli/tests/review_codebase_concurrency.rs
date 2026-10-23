@@ -23,10 +23,12 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+use ah_credentials::account_limits::{WindowKind, rate_limit_observation};
 use ah_credentials::{
     Account, AccountStatus, AgentSoftware, CredentialsConfig, RateLimitInfo,
     storage::save_registry, types::AccountRegistry,
 };
+use ah_local_db::{AccountLimitStore, DEFAULT_TENANT_ID, Database, PoolConfig};
 
 fn ah_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah"))
@@ -119,6 +121,12 @@ fn run_codebase_dry_run_with_env(repo: &Path, args: &[&str], envs: &[(&str, &Pat
     combined
 }
 
+/// Two Claude accounts with equal headroom whose usage windows differ only in
+/// how soon they reset, saved to the registry under `home`, their windows
+/// recorded in the account limits store of the daemon database under `home`
+/// (`daemon_db`), where `ah review` reads them (Account Limits Dashboard
+/// AL9). Each reading is seeded as the weekly and the rolling 5-hour window:
+/// before AL9 one merged `accounts.toml` snapshot fed both.
 fn save_claude_accounts_with_window_pressure(home: &TempDir) {
     let config = CredentialsConfig {
         storage_path: Some(home.path().join("credentials")),
@@ -129,7 +137,7 @@ fn save_claude_accounts_with_window_pressure(home: &TempDir) {
     urgent.status = AccountStatus::Active;
     urgent.last_used = now;
     urgent.created = now - chrono::Duration::hours(1);
-    urgent.telemetry.rate_limits = Some(RateLimitInfo {
+    let urgent_reading = RateLimitInfo {
         requests_used: Some(10),
         requests_limit: Some(100),
         requests_remaining: Some(90),
@@ -138,13 +146,13 @@ fn save_claude_accounts_with_window_pressure(home: &TempDir) {
         observed_at: now,
         usage_percent: Some(10),
         ..Default::default()
-    });
+    };
 
     let mut relaxed = Account::new("relaxed-window".to_string(), AgentSoftware::Claude);
     relaxed.status = AccountStatus::Active;
     relaxed.last_used = now - chrono::Duration::minutes(1);
     relaxed.created = now - chrono::Duration::hours(1);
-    relaxed.telemetry.rate_limits = Some(RateLimitInfo {
+    let relaxed_reading = RateLimitInfo {
         requests_used: Some(10),
         requests_limit: Some(100),
         requests_remaining: Some(90),
@@ -153,7 +161,21 @@ fn save_claude_accounts_with_window_pressure(home: &TempDir) {
         observed_at: now,
         usage_percent: Some(10),
         ..Default::default()
-    });
+    };
+
+    let mut observations = Vec::new();
+    for (account, reading) in [(&urgent, &urgent_reading), (&relaxed, &relaxed_reading)] {
+        for kind in [WindowKind::Weekly, WindowKind::Rolling5h] {
+            observations.push(rate_limit_observation(
+                account,
+                kind,
+                "",
+                reading,
+                ah_account_limits::LimitSource::ProxyHeader,
+                "dev-review-fixture",
+            ));
+        }
+    }
 
     let mut registry = AccountRegistry::new();
     registry.add_account(urgent);
@@ -161,7 +183,23 @@ fn save_claude_accounts_with_window_pressure(home: &TempDir) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     rt.block_on(async {
         save_registry(&config, &registry).await.expect("save account registry");
+        let database = Database::open_sqlite_path(&daemon_db(home), &PoolConfig::default())
+            .await
+            .expect("daemon database");
+        let store = AccountLimitStore::new(database.pool());
+        for observation in &observations {
+            store
+                .record_observation(DEFAULT_TENANT_ID, observation, None, now.timestamp_millis())
+                .await
+                .expect("record a usage window");
+        }
+        database.close().await;
     });
+}
+
+/// The daemon database `ah` reads under `home`.
+fn daemon_db(home: &TempDir) -> std::path::PathBuf {
+    home.path().join("daemon.sqlite")
 }
 
 fn extract_concurrency(output: &str) -> u64 {
@@ -273,7 +311,10 @@ fn e2e_review_codebase_default_strategy_auto() {
             "git",
             "--dry-run",
         ],
-        &[("AH_HOME", home.path())],
+        &[
+            ("AH_HOME", home.path()),
+            ("AH_DAEMON_DB_PATH", daemon_db(&home).as_path()),
+        ],
     );
 
     let goal_line = output

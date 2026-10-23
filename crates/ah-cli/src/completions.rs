@@ -214,13 +214,21 @@ mod tests {
         std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
     }
 
+    /// The `shell` completion script `ah completions` would print, generated
+    /// on the stack `ah` runs Clap on ([`crate::on_ah_main_stack`]).
+    fn generated_completions(shell: clap_complete::Shell) -> String {
+        crate::on_ah_main_stack(move || {
+            let mut buf = Vec::new();
+            let mut cmd = crate::Cli::command();
+            clap_complete::generate(shell, &mut cmd, "ah", &mut buf);
+            String::from_utf8(buf).expect("completions should be valid UTF-8")
+        })
+    }
+
     #[test]
     fn test_completions_generates_bash() {
         // Verify bash completion generation does not panic and produces output.
-        let mut buf = Vec::new();
-        let mut cmd = crate::Cli::command();
-        clap_complete::generate(clap_complete::Shell::Bash, &mut cmd, "ah", &mut buf);
-        let output = String::from_utf8(buf).expect("completions should be valid UTF-8");
+        let output = generated_completions(clap_complete::Shell::Bash);
         assert!(
             output.contains("ah"),
             "bash completions should reference the binary name"
@@ -230,10 +238,7 @@ mod tests {
 
     #[test]
     fn test_completions_generates_zsh() {
-        let mut buf = Vec::new();
-        let mut cmd = crate::Cli::command();
-        clap_complete::generate(clap_complete::Shell::Zsh, &mut cmd, "ah", &mut buf);
-        let output = String::from_utf8(buf).expect("completions should be valid UTF-8");
+        let output = generated_completions(clap_complete::Shell::Zsh);
         assert!(
             output.contains("ah"),
             "zsh completions should reference the binary name"
@@ -242,10 +247,7 @@ mod tests {
 
     #[test]
     fn test_completions_generates_fish() {
-        let mut buf = Vec::new();
-        let mut cmd = crate::Cli::command();
-        clap_complete::generate(clap_complete::Shell::Fish, &mut cmd, "ah", &mut buf);
-        let output = String::from_utf8(buf).expect("completions should be valid UTF-8");
+        let output = generated_completions(clap_complete::Shell::Fish);
         assert!(
             output.contains("ah"),
             "fish completions should reference the binary name"

@@ -427,6 +427,9 @@ async fn drain_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The job's working directory must be absolute: a rooted Unix path is
+    // not on Windows, so the fixtures are spelled absolute on every platform.
+    use ah_test_paths::platform_absolute as abs;
     use clap::Parser as _;
 
     #[derive(clap::Parser)]
@@ -461,7 +464,7 @@ mod tests {
         assert!(wants_daemon(&args));
         let req = job_request_from_args(
             &args,
-            Path::new("/work"),
+            Path::new(&abs("/work")),
             vec![
                 ("K".to_string(), "V".to_string()),
                 (VIA_DAEMON_ENV.into(), "1".into()),
@@ -541,7 +544,7 @@ mod tests {
             let mut argv = vec!["--via-daemon"];
             argv.extend_from_slice(extra);
             argv.extend_from_slice(&["--", "true"]);
-            let err = job_request_from_args(&parse(&argv), Path::new("/w"), Vec::new(), None)
+            let err = job_request_from_args(&parse(&argv), Path::new(&abs("/w")), Vec::new(), None)
                 .expect_err("must reject");
             assert!(
                 err.to_string().contains("cannot be combined with --via-daemon"),
@@ -565,7 +568,7 @@ mod tests {
     fn the_session_id_flag_reaches_the_job_as_its_declaration() {
         let declared = job_request_from_args(
             &parse(&["--via-daemon", "--session-id", " ses-1 ", "--", "true"]),
-            Path::new("/w"),
+            Path::new(&abs("/w")),
             Vec::new(),
             None,
         )
@@ -580,7 +583,7 @@ mod tests {
 
         let blank = job_request_from_args(
             &parse(&["--via-daemon", "--session-id", "  ", "--", "true"]),
-            Path::new("/w"),
+            Path::new(&abs("/w")),
             Vec::new(),
             None,
         )

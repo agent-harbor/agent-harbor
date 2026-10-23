@@ -842,7 +842,15 @@ async fn run() -> Result<()> {
         Some(Commands::Open(args)) => args.run(&config_result.config).await,
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
-        Some(Commands::Credentials(args)) => args.run(&config_result).await,
+        Some(Commands::Credentials(args)) => match args.run(&config_result).await {
+            // `credentials login` printed why it failed; exit with its status
+            // rather than adding a second, vaguer line under it.
+            Err(error) => match error.downcast_ref::<ah_cli::credentials::login::LoginExit>() {
+                Some(exit) => std::process::exit(exit.code),
+                None => Err(error),
+            },
+            Ok(()) => Ok(()),
+        },
         Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,

@@ -3129,6 +3129,16 @@ build-sbx-helper:
 build-ah-macos-launcher:
     cargo build --bin ah-macos-launcher
 
+# Local consumers build the CLI through the producer and ask for its output
+# path. The dev shell may put Cargo artifacts outside this checkout.
+build-cli-dev:
+    {{CARGO_DEBUG_ENV}} cargo build --locked {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_AH_CLI}} --bin ah
+
+# Reprobuild's producer edge publishes the stable executable export. Cargo
+# remains responsible for compiler freshness; do not skip it when output exists.
+build-cli-repro: build-cli-dev
+    @python3 -c 'import os, pathlib, shutil, tempfile; source = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug" / ("ah.exe" if os.name == "nt" else "ah"); dest = pathlib.Path("build/bin") / source.name; dest.parent.mkdir(parents=True, exist_ok=True); fd, name = tempfile.mkstemp(prefix=".ah-", dir=dest.parent); os.close(fd); temp = pathlib.Path(name); shutil.copy2(source, temp); temp.replace(dest)'
+
 # Build the two PRODUCT binaries that the library-unit corpus resolves from the
 # target directory. Deliberately NOT `build-rust-test-binaries`: that set exists
 # for the integration suites and is exactly what `test-rust-unit-shard` declines
@@ -5560,6 +5570,10 @@ register-fskit-extension:
 # Download macOS sandbox documentation
 download-mac-sandbox-docs:
     {{nix}} run .#sosumi-docs-downloader -- fskit endpointsecurity -o resources
+
+# Download a research note's cited papers into resources/papers/ (gitignored), verifying pinned hashes
+download-research-papers manifest="docs/research/Evals/LLM-As-A-Judge.papers.json":
+    bash scripts/download-research-papers.sh "{{manifest}}"
 
 # Run a program with MITM proxy capturing all HTTP(S) traffic
 # Usage: just mitm claude

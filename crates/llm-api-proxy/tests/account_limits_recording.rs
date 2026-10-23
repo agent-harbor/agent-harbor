@@ -13,6 +13,11 @@
 //! proxy; and the test reads the windows back from that database with the
 //! real `AccountLimitStore`. The MITM test runs the real `TlsMitmProxy`
 //! listener in process (the `raw-tls-mitm-launch` listener), over real TLS.
+//! The AL2b drain test runs the **real `llm-api-proxy raw-tls-mitm-launch`
+//! process** around a stand-in agent, a short Python script, because a real
+//! agent needs a real login; it speaks TLS to the launch's MITM as an agent
+//! does, and exits right after its one response, which is the shape under
+//! test.
 //!
 //! # Why a fixture provider
 //!
@@ -1334,4 +1339,286 @@ async fn e2e_proxy_records_agent_usage_call_bodies() {
         "the first and the last reading only: neither the 401 nor the 403 recorded"
     );
     assert_no_body_text_stored(&database);
+}
+
+// ---------------------------------------------------------------------------
+// AL2b: a short `raw-tls-mitm-launch` session keeps its last write
+// ---------------------------------------------------------------------------
+
+/// The invented credential of the drained-launch account.
+const CREDENTIAL_WORK_DRAIN: &str = "invented-oauth-credential-work-drain";
+
+/// The exit code the stand-in agent ends with: the launch must report it as
+/// its own whatever the recorder does.
+const STAND_IN_EXIT_CODE: i32 = 7;
+
+/// The stand-in agent of the drained-launch test: one inference request to
+/// the MITM listener its `ANTHROPIC_BASE_URL` names (TLS server name and
+/// `Host` `api.anthropic.test`, trusting the MITM CA from
+/// `NODE_EXTRA_CA_CERTS`), then it writes the response's status line to
+/// `argv[1]` and exits at once with [`STAND_IN_EXIT_CODE`] — the shape of an
+/// operator's one-prompt `--non-interactive` session.
+const STAND_IN_AGENT_PY: &str = r#"
+import json, os, socket, ssl, sys, urllib.parse
+marker, token, code = sys.argv[1], sys.argv[2], int(sys.argv[3])
+listener = urllib.parse.urlsplit(os.environ["ANTHROPIC_BASE_URL"])
+context = ssl.create_default_context(cafile=os.environ["NODE_EXTRA_CA_CERTS"])
+body = json.dumps({"model": "claude-fixture", "max_tokens": 16, "messages": []}).encode()
+status = "no answer"
+try:
+    sock = socket.create_connection((listener.hostname, listener.port), timeout=30)
+    with context.wrap_socket(sock, server_hostname="api.anthropic.test") as tls:
+        tls.sendall((
+            "POST /v1/messages HTTP/1.1\r\n"
+            "Host: api.anthropic.test\r\n"
+            "Authorization: Bearer " + token + "\r\n"
+            "anthropic-version: 2023-06-01\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + str(len(body)) + "\r\n"
+            "Connection: close\r\n\r\n").encode() + body)
+        received = b""
+        while True:
+            chunk = tls.recv(65536)
+            if not chunk:
+                break
+            received += chunk
+    status = received.split(b"\r\n", 1)[0].decode("latin-1")
+except Exception as error:
+    status = type(error).__name__ + ": " + str(error)
+with open(marker + ".tmp", "w") as f:
+    f.write(status)
+os.rename(marker + ".tmp", marker)
+sys.exit(code)
+"#;
+
+/// One real `llm-api-proxy raw-tls-mitm-launch` of the stand-in agent, with
+/// the limit recorder configured as `ah agent start` configures it (AL2b).
+struct DrainedLaunch {
+    child: tokio::process::Child,
+    /// Where the stand-in writes the status line of its one response, the
+    /// moment before it exits.
+    marker: PathBuf,
+}
+
+impl DrainedLaunch {
+    fn start(dir: &Path, provider_url: &str, database: &Path) -> Self {
+        let script = dir.join("stand-in-agent.py");
+        std::fs::write(&script, STAND_IN_AGENT_PY).expect("write the stand-in agent");
+        let marker = dir.join("agent-finished");
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"));
+        // The wrapper must not see the ambient Agent Harbor or provider
+        // configuration of whoever runs the test (`AH_CREDENTIAL_ACCOUNT`
+        // would name another account).
+        for (name, _) in std::env::vars_os() {
+            if let Some(name) = name.to_str() {
+                let ambient = ["AH_", "ANTHROPIC_", "OPENAI_", "CLAUDE", "CODEX_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix));
+                if ambient {
+                    command.env_remove(name);
+                }
+            }
+        }
+        command
+            .arg("raw-tls-mitm-launch")
+            // A connect-redirect origin is required; nothing connects to it.
+            .args(["--origin", "127.0.0.1:443"])
+            .arg("--out-dir")
+            .arg(dir.join("capture"))
+            .args(["--route", &format!("api.anthropic.test={provider_url}")])
+            .args(["--child-env-template", "ANTHROPIC_BASE_URL={mitm_url}"])
+            .arg("--inject-node-extra-ca")
+            .arg(format!("--account-limits-database={}", database.display()))
+            .arg(format!("--account-limits-device-id={DEVICE}"))
+            .arg("--account-limits-agent=claude")
+            .arg("--credential-account=work-drain")
+            .arg("--")
+            .arg("python3")
+            .arg(&script)
+            .arg(&marker)
+            .arg(CREDENTIAL_WORK_DRAIN)
+            .arg(STAND_IN_EXIT_CODE.to_string())
+            .env("RUST_LOG", "info,llm_api_proxy=debug")
+            .stdout(std::fs::File::create(dir.join("proxy.stdout")).expect("stdout file"))
+            .stderr(std::fs::File::create(dir.join("proxy.stderr")).expect("stderr file"))
+            .kill_on_drop(true);
+        Self {
+            child: command.spawn().expect("start raw-tls-mitm-launch"),
+            marker,
+        }
+    }
+
+    /// Wait for the stand-in's response; its status line.
+    async fn agent_finished(&mut self) -> String {
+        let started = Instant::now();
+        loop {
+            if let Ok(status) = std::fs::read_to_string(&self.marker) {
+                return status;
+            }
+            if let Some(exit) = self.child.try_wait().expect("poll the launch") {
+                panic!("the launch exited ({exit}) before its agent answered");
+            }
+            assert!(
+                started.elapsed() < DEADLINE,
+                "the stand-in agent never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn exit_code(&mut self) -> Option<i32> {
+        tokio::time::timeout(DEADLINE, self.child.wait())
+            .await
+            .expect("the launch exits")
+            .expect("wait for the launch")
+            .code()
+    }
+}
+
+/// Hold the daemon database's write lock (`BEGIN EXCLUSIVE`) until dropped
+/// or [`WriteLock::release`]d: the recorder's write then waits on
+/// `busy_timeout`, deterministically, for as long as the test chooses.
+struct WriteLock(Option<sqlx::SqliteConnection>);
+
+impl WriteLock {
+    async fn take(database: &Path) -> Self {
+        use sqlx::Connection as _;
+        let mut connection =
+            sqlx::SqliteConnection::connect(&format!("sqlite:{}", database.display()))
+                .await
+                .expect("connect to the daemon database");
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut connection)
+            .await
+            .expect("take the write lock");
+        Self(Some(connection))
+    }
+
+    async fn release(mut self) {
+        use sqlx::Connection as _;
+        let mut connection = self.0.take().expect("held");
+        sqlx::query("ROLLBACK")
+            .execute(&mut connection)
+            .await
+            .expect("release the write lock");
+        connection.close().await.expect("close the lock connection");
+    }
+}
+
+/// Milestone AL2b, residual risk of AL2's fire-and-forget writes: a
+/// `raw-tls-mitm-launch` whose agent exits right after its one response (an
+/// operator's `--non-interactive` one-prompt session) still records that
+/// response's limit headers, because the launch drains the recorder's
+/// outstanding write before it exits — and the drain is bounded, so a
+/// database that stays locked cannot hold the agent's exit.
+///
+/// The test holds the daemon database's write lock while the agent runs, so
+/// the response's write is still waiting when the agent exits. Released
+/// 500 ms after the agent finished, the launch must still be running
+/// (draining) and the row must land; without the drain the launch has
+/// already exited and the write is gone. Held for good, the launch must
+/// exit within the drain bound with the agent's own exit code, and nothing
+/// is written. All names and credentials are invented.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_mitm_launch_drains_the_last_limit_write_before_it_exits() {
+    let dir = TestDir::new("drain");
+    let database = dir.path().join("daemon.sqlite");
+    drop(open_database(&database).await);
+    let now = now_secs();
+    let mut script = InferenceScript::default();
+    script.by_credential.insert(
+        CREDENTIAL_WORK_DRAIN.to_string(),
+        InferenceReply::ok(unified_headers(&[UnifiedWindow {
+            label: "5h",
+            utilization: 0.42,
+            reset_unix_secs: now + 3_600,
+            status: "allowed",
+        }]))
+        .for_account("work-drain"),
+    );
+    let provider = Provider::start(script).await;
+    let account = "claude:work-drain";
+    let rows = |database: PathBuf| async move {
+        let db = open_database(&database).await;
+        AccountLimitStore::new(db.pool())
+            .latest_windows(DEFAULT_TENANT_ID, Some(account))
+            .await
+            .expect("read the latest windows")
+    };
+
+    // ---- the lock is released while the launch drains: the write lands ----
+    let first = dir.path().join("released");
+    std::fs::create_dir_all(&first).expect("create the run directory");
+    let lock = WriteLock::take(&database).await;
+    let mut launch = DrainedLaunch::start(&first, &provider.url, &database);
+    let status = launch.agent_finished().await;
+    assert!(
+        status.contains(" 200 "),
+        "the agent's request succeeded: {status}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        launch.child.try_wait().expect("poll the launch").is_none(),
+        "500 ms after its agent exited, the launch is still waiting for the locked write \
+         (without the drain it has exited and the write is lost)"
+    );
+    lock.release().await;
+    assert_eq!(
+        launch.exit_code().await,
+        Some(STAND_IN_EXIT_CODE),
+        "the launch exits with its agent's exit code"
+    );
+    let recorded = rows(database.clone()).await;
+    let five_hour = window(&recorded, WindowKind::Rolling5h, "");
+    assert_proxy_provenance(five_hour, account);
+    assert_close(five_hour.values.used_percent, 42.0);
+    assert_eq!(provider.calls().get("work-drain"), Some(&1));
+
+    // ---- the lock is held for good: the drain gives up after its bound ----
+    let second = dir.path().join("held");
+    std::fs::create_dir_all(&second).expect("create the run directory");
+    let history_before = history_len(&database, account, WindowKind::Rolling5h).await;
+    provider.state.set_inference_script({
+        let mut script = InferenceScript::default();
+        script.by_credential.insert(
+            CREDENTIAL_WORK_DRAIN.to_string(),
+            InferenceReply::ok(unified_headers(&[UnifiedWindow {
+                label: "5h",
+                utilization: 0.77,
+                reset_unix_secs: now + 3_600,
+                status: "allowed",
+            }]))
+            .for_account("work-drain"),
+        );
+        script
+    });
+    let lock = WriteLock::take(&database).await;
+    let mut launch = DrainedLaunch::start(&second, &provider.url, &database);
+    let status = launch.agent_finished().await;
+    assert!(
+        status.contains(" 200 "),
+        "the agent's request succeeded: {status}"
+    );
+    let finished = Instant::now();
+    let exit_code = launch.exit_code().await;
+    let held_for = finished.elapsed();
+    assert_eq!(exit_code, Some(STAND_IN_EXIT_CODE));
+    // The drain bound is 2 s; the rest is the slack of a loaded machine. A
+    // drain without a bound waits out SQLite's 60 s busy timeout.
+    assert!(
+        held_for < Duration::from_secs(12),
+        "a locked database held the launch's exit for {held_for:?}"
+    );
+    lock.release().await;
+    assert_eq!(
+        history_len(&database, account, WindowKind::Rolling5h).await,
+        history_before,
+        "the write the bound cut off is lost, not left running"
+    );
+    let stored = format!("{:?}", rows(database.clone()).await);
+    assert!(
+        !stored.contains(CREDENTIAL_WORK_DRAIN),
+        "a stored row holds a credential"
+    );
 }

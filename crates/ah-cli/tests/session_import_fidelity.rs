@@ -952,7 +952,9 @@ fn gemini_lines() -> Vec<String> {
                               "result": OTHER_URL, "status": "success", "timestamp": t[2]}],
                "timestamp": t[2]}),
         json!({"id": "m3", "type": "info", "content": "GEMINI-INFO-MARKER", "timestamp": t[3]}),
-        json!({"id": "m4", "type": "fsa_synthetic_future", "content": "UNKNOWN-GEMINI-RECORD",
+        // A record of a shape Gemini CLI does not write (a message of an
+        // unknown `type` is a notice to the reader, FSA2).
+        json!({"type": "fsa_synthetic_future", "content": "UNKNOWN-GEMINI-RECORD",
                "timestamp": t[4]}),
     ]
     .iter()
@@ -1216,9 +1218,11 @@ fn goose_jsonl_lines() -> Vec<String> {
                "provider": "synthetic", "session_id": GOOSE_SESSION, "created": s(0)}),
         json!({"role": "user", "content": [{"type": "text", "text": "Open the PR."}],
                "created": s(1)}),
-        // The watcher keeps the call and drops the text beside it.
+        // The reader converts the text and the call, and projects a block
+        // of a type it does not model to nothing.
         json!({"role": "assistant", "content": [
-                  {"type": "text", "text": "GOOSE-PARTIAL-MARKER"},
+                  {"type": "text", "text": "Opening."},
+                  {"type": "fsaSyntheticPart", "marker": "GOOSE-PARTIAL-MARKER"},
                   {"type": "toolRequest", "id": "g1", "tool_name": "developer__shell",
                    "arguments": {"command": "gh pr create"}}],
                "created": s(2)}),

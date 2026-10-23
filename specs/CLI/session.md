@@ -415,9 +415,13 @@ ARGS
 OPTIONS
   --price-table <PATH>    Price with this table (TOML) instead of the one
                           built into the binary
-  --accounts-file <PATH>  The credentials registry (accounts.toml) to read
-                          plan-usage telemetry from; defaults to the
+  --accounts-file <PATH>  The credentials registry (accounts.toml) whose
+                          accounts the report lists; defaults to the
                           configured registry
+  --limits-db <PATH>      The daemon database whose account limits store
+                          holds the plan usage (each account's weekly
+                          window, else its 5-hour window); defaults to the
+                          daemon database
   --json                  (global) Print the report as JSON
 ```
 
@@ -690,8 +694,8 @@ BEHAVIOR:
 ### ah session-file
 
 ```text
-ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--json]
-ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--events] [--json]
+ah session-file list <PATH> [--agent <AGENT>] [--json]
+ah session-file inspect <PATH> [--agent <AGENT>] [--events] [--json]
 ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode|grok> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
 ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
 ah session-file audit [--agents <AGENT,...>] [--root <DIR>] [--jobs <N>] [--file-timeout-secs <SECS>] [--json]
@@ -707,6 +711,31 @@ target format through the existing per-agent `AgentSessionWriter`
 implementations. `inspect-ahr` decodes an Agent Harbor `.ahr` recording by
 path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
+
+`AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
+`gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
+`windsurf` and `zed`. Copilot, Cursor, Copilot Chat, Windsurf and Zed are
+read-only formats: they are sources of `convert`, never targets. A `zed`
+source is Zed's `threads/threads.db` or its legacy LMDB store
+`threads/threads-db.1.mdb/data.mdb`, each of which holds many threads (the
+most recently updated thread with messages is read), or a text thread
+`conversations/<title> - <n>.zed.json`
+([docs/research/Zed-Agent-Thread-Format.md](../../docs/research/Zed-Agent-Thread-Format.md)).
+A `copilot-chat` source is a VS Code (or
+Insiders) chat session, `User/workspaceStorage/<window>/chatSessions/<id>.json`
+or its `.jsonl` log, or `User/globalStorage/emptyWindowChatSessions/<id>.json`;
+discovery lists a session once, its log before its flat file
+([docs/research/VSCode-Copilot-Chat-Session-Format.md](../../docs/research/VSCode-Copilot-Chat-Session-Format.md)).
+It is not the Copilot CLI's `copilot` format. A `windsurf` source is a Cascade,
+`~/.codeium/windsurf/cascade/<id>.pb`
+([docs/research/Windsurf-Session-Format.md](../../docs/research/Windsurf-Session-Format.md)). A Cursor
+source is a CLI conversation store (`~/.cursor/chats/<hash>/<id>/store.db`),
+an agent transcript (`~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`),
+or the IDE's `Cursor/User/globalStorage/state.vscdb`, whose most recently
+updated conversation with messages is read
+([docs/research/Cursor-Session-File-Format.md](../../docs/research/Cursor-Session-File-Format.md)).
+Discovery lists a conversation's transcript only when no readable store of the
+conversation is among the files found.
 
 For an AntiGravity source, `inspect` and `convert` also report the
 conversation's still-active scheduled and background work (`live_state`; see
@@ -731,8 +760,13 @@ file names or working directories. Options:
 - `--agents`: only these formats (comma-separated or repeated); default all.
 - `--root <DIR>`: read the stores under `DIR`, laid out as a home directory
   (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's;
-  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `GEMINI_DIR` are then
-  ignored.
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`,
+  `XDG_DATA_HOME`, `LOCALAPPDATA` and Cursor's `CURSOR_CONFIG_DIR`,
+  `XDG_CONFIG_HOME`, `CURSOR_DATA_DIR` and `APPDATA` (which also place the VS
+  Code and Zed stores) are then ignored, and the Windows
+  per-user directories take their default places under `DIR`
+  (`%LOCALAPPDATA%` is `DIR\AppData\Local`, `%APPDATA%` is
+  `DIR\AppData\Roaming`).
 - `--jobs <N>` (default 4): sessions read at once, each in its own worker
   process, so that a converter panic costs one session even in builds that
   abort on panic.
@@ -740,6 +774,16 @@ file names or working directories. Options:
   conversion take longer is counted as a timeout.
 - `--json`: the report as one JSON document (schema
   `ah.session-file-audit.v1`).
+
+Without `--root`, OpenCode's stores are read from `$XDG_DATA_HOME/opencode`
+when `XDG_DATA_HOME` is set, from `~/.local/share/opencode` (OpenCode's
+default on every platform), and on Windows also from
+`%LOCALAPPDATA%\opencode`, where OpenCode writes under the conventional
+`XDG_DATA_HOME=%LOCALAPPDATA%`, even when the audit runs without that setting
+(from a service, say); a directory reached twice is read once. A store that
+OpenCode wrote under some other `XDG_DATA_HOME` (a per-project value set by
+direnv, say) is read by running the audit with `XDG_DATA_HOME` set to that
+value.
 
 The report gives, per agent and agent version, sessions (and empty ones),
 files, bytes, records, the failures of each phase (refused sessions, rejected

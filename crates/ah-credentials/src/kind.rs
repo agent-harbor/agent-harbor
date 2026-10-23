@@ -248,7 +248,9 @@ impl CredentialKind {
             || obj
                 .get("token_kind")
                 .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("setup-token"))
+                .map(|s| {
+                    s.eq_ignore_ascii_case("setup-token") || s.eq_ignore_ascii_case("issued-token")
+                })
                 .unwrap_or(false);
         if looks_setup_token {
             return CredentialKind::LongLivedIssuedToken;
@@ -292,7 +294,7 @@ impl CredentialKind {
     /// token and does not rotate.
     ///
     /// The remote LLM proxy refuses such credentials unless this host holds
-    /// them (`specs/Remote-LLM-Proxy.md` § Open Questions, "Subscription
+    /// them (`specs/Remote-LLM-Proxy-Held-Logins.md` § Decisions, "Subscription
     /// credentials"; held logins: [`crate::held`]): presenting one from a
     /// central host as well as from the device that refreshes it trips
     /// refresh-token reuse detection (RFC 9700 §4.14.2) and invalidates the
@@ -300,9 +302,11 @@ impl CredentialKind {
     ///
     /// This check deliberately does not consult [`RefreshTokenSemantics::of`]:
     /// single-holder ownership is defined only for Codex ChatGPT and `grok
-    /// login` logins, so the proxy keeps refusing every other login that
-    /// carries a refresh token, reusable or not. Sync decisions use
-    /// [`CredentialKind::refresh_token_rotates`] instead.
+    /// login` logins, and the only reusable login the proxy serves is agy's
+    /// Google login, which it recognises before this check
+    /// ([`crate::google_login::GoogleLogin::of`], decision Q32); every other
+    /// login that carries a refresh token stays refused, reusable or not.
+    /// Sync decisions use [`CredentialKind::refresh_token_rotates`] instead.
     pub fn rotates_on_use(declared: Option<CredentialKind>, data: &serde_json::Value) -> bool {
         if matches!(
             declared,
@@ -617,6 +621,26 @@ mod tests {
                 AgentSoftware::Claude,
                 json!({"CLAUDE_CODE_OAUTH_TOKEN": "fixture", "token_kind": "setup-token"}),
                 CredentialKind::LongLivedIssuedToken,
+            ),
+            (
+                "issued-token-marker",
+                AgentSoftware::Copilot,
+                json!({"COPILOT_GITHUB_TOKEN": "fixture", "token_kind": "issued-token"}),
+                CredentialKind::LongLivedIssuedToken,
+            ),
+            // The marker does not turn an unmarked or differently marked payload
+            // into a shared credential.
+            (
+                "serving-marker-is-not-issued",
+                AgentSoftware::Codex,
+                json!({"tokens": {"access_token": "a", "refresh_token": "r"}, "token_kind": "serving"}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "issued-token-prefix-is-not-the-marker",
+                AgentSoftware::Codex,
+                json!({"tokens": {"access_token": "a", "refresh_token": "r"}, "token_kind": "issued-token-x"}),
+                CredentialKind::RotatingToken,
             ),
             (
                 "empty-nested-refresh",

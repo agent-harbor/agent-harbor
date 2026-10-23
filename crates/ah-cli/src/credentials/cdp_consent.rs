@@ -72,12 +72,12 @@ pub enum ProfileSource {
 
 /// The profile for the duration of one mint: its browser directory and the
 /// lock that keeps every other Agent Harbor tool off it.
-struct OpenProfile {
-    user_data_dir: PathBuf,
+pub(crate) struct OpenProfile {
+    pub(crate) user_data_dir: PathBuf,
     _lock: Option<ReservedProfileLock>,
 }
 
-fn open_profile(source: &ProfileSource) -> Result<OpenProfile> {
+pub(crate) fn open_profile(source: &ProfileSource) -> Result<OpenProfile> {
     match source {
         ProfileSource::Managed(name) => {
             let dir = resolve_profile_dir(Some(name))
@@ -130,7 +130,7 @@ fn open_profile(source: &ProfileSource) -> Result<OpenProfile> {
 
 /// The browser executable: `--browser-bin`, else the first Chromium-family
 /// browser on `PATH`.
-fn browser_executable(requested: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn browser_executable(requested: Option<&str>) -> Result<PathBuf> {
     if let Some(requested) = requested {
         let path = Path::new(requested);
         return if path.components().count() > 1 {
@@ -152,7 +152,7 @@ fn browser_executable(requested: Option<&str>) -> Result<PathBuf> {
     })
 }
 
-fn parse_http_url(label: &str, value: &str) -> Result<Url> {
+pub(crate) fn parse_http_url(label: &str, value: &str) -> Result<Url> {
     let url = Url::parse(value).with_context(|| format!("{label} is not a valid URL"))?;
     if !matches!(url.scheme(), "http" | "https") {
         bail!("{label} must be an http or https URL");

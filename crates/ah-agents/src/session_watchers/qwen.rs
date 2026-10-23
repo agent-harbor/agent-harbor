@@ -33,7 +33,14 @@
 //! - `{"type":"tool_result","message":{"role":"user","parts":[{"functionResponse":
 //!    {"id":"…","name":"…","response":{"output":"…"}}}]}}`
 //! - `{"type":"system","subtype":"ui_telemetry"|"attribution_snapshot",…}` —
-//!   non-conversational, skipped.
+//!   non-conversational, skipped: `ui_telemetry` (`systemPayload.uiEvent`,
+//!   seen in 0.10.5 and 0.23.4) is telemetry about an API response or a tool
+//!   call that are records of their own, and `attribution_snapshot`
+//!   (`systemPayload.snapshot` with `fileStates` and prompt counts) the
+//!   checkpoint Qwen Code keeps to attribute file edits to the agent.
+//!   [`QwenSessionWatcher::no_event_reason`] names both reasons, so the
+//!   import audit counts them as `ignored`; any other record type or
+//!   subtype that yields no event names none.
 //!
 //! `message.parts[]` is a Google `Content`-style parts array; this is the same
 //! record shape a [`crate::qwen_session::QwenSessionWriter`]-synthesized file
@@ -52,8 +59,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, IgnoredRecordReason, IncrementalJsonlParser, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherResult,
 };
 
 /// Flatten a single Google `Content` part object into plain text. Only `text`
@@ -128,6 +135,28 @@ impl QwenSessionWatcher {
             return Vec::new();
         };
         Self::record_to_entries(&value)
+    }
+
+    /// Why this reader deliberately produces no event for `record`, one
+    /// parsed line, or `None` when it converts the record or does not know
+    /// it.
+    ///
+    /// Only the two `system` subtypes the module docs describe are decided:
+    /// `ui_telemetry` is [`IgnoredRecordReason::Telemetry`] and
+    /// `attribution_snapshot` [`IgnoredRecordReason::FileHistory`]. An
+    /// undecided type or subtype names none, so that the import audit
+    /// (`specs/Fleet-Session-Archive.md` §6) keeps counting it as
+    /// `no-event` until it is decided (`specs/Native-Session-Migration.md`
+    /// R2, "Records not converted by design").
+    pub fn no_event_reason(record: &serde_json::Value) -> Option<IgnoredRecordReason> {
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("system") {
+            return None;
+        }
+        match record.get("subtype").and_then(serde_json::Value::as_str)? {
+            "ui_telemetry" => Some(IgnoredRecordReason::Telemetry),
+            "attribution_snapshot" => Some(IgnoredRecordReason::FileHistory),
+            _ => None,
+        }
     }
 
     /// Convert a single record JSON object into observed entries.
@@ -463,6 +492,43 @@ mod tests {
     fn test_system_records_are_skipped() {
         let line = r#"{"type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{}}}"#;
         assert!(QwenSessionWatcher::parse_line(line, false).is_empty());
+    }
+
+    /// FSA2m residual (m4, Qwen Code 0.10.5): a `system/ui_telemetry`
+    /// record yields no event and the audit counted it as `no-event`
+    /// without a reason. The two `system` subtypes the reader skips by
+    /// design now name their reason; a `system` record of another subtype,
+    /// a record of an unknown type and a converted record name none.
+    #[test]
+    fn fsa2m_system_records_without_an_event_name_their_reason() {
+        let telemetry = serde_json::json!({"type": "system", "subtype": "ui_telemetry",
+            "systemPayload": {"uiEvent": {"event.name": "qwen-code.api_response",
+                "duration_ms": 1, "input_token_count": 1}}});
+        let attribution = serde_json::json!({"type": "system", "subtype": "attribution_snapshot",
+            "systemPayload": {"snapshot": {"version": 1, "fileStates": {}, "promptCount": 1}}});
+        for (record, reason) in [
+            (&telemetry, IgnoredRecordReason::Telemetry),
+            (&attribution, IgnoredRecordReason::FileHistory),
+        ] {
+            assert!(
+                QwenSessionWatcher::parse_line(&record.to_string(), false).is_empty(),
+                "{record}"
+            );
+            assert_eq!(QwenSessionWatcher::no_event_reason(record), Some(reason));
+        }
+        assert_eq!(IgnoredRecordReason::Telemetry.as_str(), "telemetry");
+        for undecided in [
+            serde_json::json!({"type": "system", "subtype": "a_later_subtype"}),
+            serde_json::json!({"type": "system"}),
+            serde_json::json!({"type": "a_later_type"}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "parts": [{"text": "hi"}]}}),
+        ] {
+            assert_eq!(
+                QwenSessionWatcher::no_event_reason(&undecided),
+                None,
+                "{undecided}"
+            );
+        }
     }
 
     #[test]

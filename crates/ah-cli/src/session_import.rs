@@ -73,6 +73,12 @@
 //!   update records in place, so this is not prefix-stable, and a session
 //!   whose store changed is re-imported in full.
 //!
+//! - A session of a read-only source (Cursor, VS Code Copilot Chat,
+//!   Windsurf, Zed), or a pre-0.4x Gemini CLI session (one JSON document), is converted from the events its reader hands on
+//!   ([`ConversionMode::Watcher`]); the reader hands on every record it does
+//!   not convert as an `Unknown` event with its raw record, which is carried
+//!   raw. Not prefix-stable.
+//!
 //! [`ConvertedSession::prefix_stable`] says which applies. The agents' own
 //! parsers map the records (the ones the live watchers use, so the import and
 //! a live recording agree); this module reads the session fields, the
@@ -109,11 +115,11 @@ use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_identity::{self, SourceIdentity};
 use ah_agents::session_watchers::claude_code::is_claude_record_type;
 use ah_agents::session_watchers::codex::CodexSessionEventParser;
+use ah_agents::session_watchers::gemini::{GeminiRecord, GeminiRecordReader};
 use ah_agents::session_watchers::store_records;
 use ah_agents::session_watchers::{
-    AntiGravitySessionWatcher, CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher,
-    GrokSessionWatcher, OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType,
-    SessionFileEvent,
+    AntiGravitySessionWatcher, CopilotSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
+    OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType, SessionFileEvent,
 };
 use ah_core::{SESSION_INFO_PR_NUMBER, SESSION_INFO_PR_REPOSITORY, SESSION_INFO_PR_URL};
 use ah_recorder::format::{RecAgentEvent, Record, session_event_kind_tag};
@@ -125,7 +131,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::session_file_cmd::{
-    NativeSessionRead, SessionFileAgent, create_watcher, reads_jsonl, scan_jsonl_input,
+    NativeReadOptions, NativeSessionRead, SessionFileAgent, create_watcher, read_native_session,
+    reads_jsonl, scan_jsonl_input, warn_skipped_lines,
 };
 
 /// The version of the conversion this module performs.
@@ -217,6 +224,15 @@ pub enum ConversionMode {
     /// From the records of a store session, read whole: lossless, not
     /// prefix-stable.
     StoreRecords,
+    /// From the events the agent's session reader hands on, for the
+    /// read-only sources whose records the import does not read itself
+    /// (Cursor, VS Code Copilot Chat, Windsurf, Zed) and for a pre-0.4x Gemini
+    /// CLI session (one JSON document); not prefix-stable.
+    /// Their readers hand on every record they do not convert as an
+    /// `Unknown` event with its raw record
+    /// (`specs/Native-Session-Migration.md` R2, "Records not converted by
+    /// design"), which is carried raw here.
+    Watcher,
 }
 
 /// Why a native record is carried raw.
@@ -320,6 +336,19 @@ pub async fn convert_native_session(
         None => create_watcher(path, None).await?.1,
     };
     let origin_host = options.origin_host.clone().unwrap_or_else(local_host_name);
+    if source_layout(agent, path) == SourceLayout::Watcher {
+        let session = read_native_session(
+            path,
+            NativeReadOptions {
+                source_agent: Some(agent),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await?;
+        warn_skipped_lines(&session);
+        let converted = convert_watcher_read(&session, origin_host);
+        return require_conversation_events(converted, agent, path);
+    }
     convert_source(agent, path, None, origin_host)
 }
 
@@ -331,6 +360,10 @@ pub(crate) fn convert_native_read(
     session: &NativeSessionRead,
     origin_host: String,
 ) -> Result<ConvertedSession> {
+    if source_layout(session.source_agent, &session.path) == SourceLayout::Watcher {
+        let converted = convert_watcher_read(session, origin_host);
+        return require_conversation_events(converted, session.source_agent, &session.path);
+    }
     convert_source(
         session.source_agent,
         &session.path,
@@ -352,6 +385,12 @@ fn convert_source(
         SourceLayout::Store(store) => {
             convert_store(agent, store, path, store_session_id, origin_host)?
         }
+        // `convert_native_session` and `convert_native_read` convert these
+        // from the session reader's events before they get here.
+        SourceLayout::Watcher => bail!(
+            "{} sessions are converted from their reader's events",
+            agent.as_str()
+        ),
     };
     require_conversation_events(converted, agent, path)
 }
@@ -661,13 +700,15 @@ impl FrameBuilder {
     fn push_record(&mut self, timestamp: Option<DateTime<Utc>>, projection: RecordProjection) {
         self.stats.native_records += 1;
         let timestamp = self.record_timestamp(timestamp);
-        if let Some(extension) = self.header_pending.take() {
-            self.push_session_info(timestamp, extension);
-        }
         self.first.fill_from(&projection.fields);
         let changes = self.current.take_changes(&projection.fields);
-        if !changes.is_empty() {
-            let mut extension = Map::new();
+        // Frame 1 is written with the first record, so it also holds what
+        // that record states (a Claude Code transcript has no header: its
+        // first record names the session and its cwd). It still depends on
+        // the first record alone, so the conversion stays prefix-stable.
+        let header = self.header_pending.take();
+        if header.is_some() || !changes.is_empty() {
+            let mut extension = header.unwrap_or_default();
             for (key, value) in changes.entries() {
                 extension.insert(key.into(), json!(value));
             }
@@ -965,6 +1006,8 @@ enum SourceLayout {
     Lines(RecordFormat),
     /// The records of a store, read whole ([`convert_store`]).
     Store(StoreKind),
+    /// The events of the agent's session reader ([`convert_watcher_read`]).
+    Watcher,
 }
 
 fn source_layout(agent: SessionFileAgent, path: &Path) -> SourceLayout {
@@ -974,7 +1017,11 @@ fn source_layout(agent: SessionFileAgent, path: &Path) -> SourceLayout {
             SourceLayout::Lines(RecordFormat::ClaudeCode { sub_agent: false })
         }
         SessionFileAgent::Codex => SourceLayout::Lines(RecordFormat::Codex),
-        SessionFileAgent::Gemini => SourceLayout::Lines(RecordFormat::Gemini),
+        SessionFileAgent::Gemini if reads_jsonl(agent, path) => {
+            SourceLayout::Lines(RecordFormat::Gemini)
+        }
+        // A pre-0.4x Gemini CLI session: one JSON document, read whole.
+        SessionFileAgent::Gemini => SourceLayout::Watcher,
         SessionFileAgent::Qwen => SourceLayout::Lines(RecordFormat::Qwen),
         SessionFileAgent::Copilot => SourceLayout::Lines(RecordFormat::Copilot),
         SessionFileAgent::Grok => SourceLayout::Lines(RecordFormat::Grok),
@@ -986,6 +1033,10 @@ fn source_layout(agent: SessionFileAgent, path: &Path) -> SourceLayout {
         SessionFileAgent::Goose => SourceLayout::Lines(RecordFormat::GooseJsonl),
         SessionFileAgent::Opencode if sqlite => SourceLayout::Store(StoreKind::OpenCodeSqlite),
         SessionFileAgent::Opencode => SourceLayout::Store(StoreKind::OpenCodeStorage),
+        SessionFileAgent::Cursor
+        | SessionFileAgent::CopilotChat
+        | SessionFileAgent::Windsurf
+        | SessionFileAgent::Zed => SourceLayout::Watcher,
     }
 }
 
@@ -1265,6 +1316,7 @@ struct RecordContext<'a> {
     records_seen: u64,
     codex: Option<CodexSessionEventParser>,
     agy: Option<AntiGravitySessionWatcher>,
+    gemini: Option<GeminiRecordReader>,
     grok: Option<GrokSessionWatcher>,
     goose: Option<GooseSessionWatcher>,
 }
@@ -1276,16 +1328,12 @@ impl<'a> RecordContext<'a> {
             records_seen: 0,
             codex: None,
             agy: None,
+            gemini: None,
             grok: None,
             goose: None,
         }
     }
 }
-
-/// Gemini CLI record types (`docs`: the module documentation of
-/// `ah_agents::session_watchers::gemini`); `info`, `error` and `warning` map
-/// to no event.
-const GEMINI_RECORD_TYPES: &[&str] = &["user", "gemini", "info", "error", "warning"];
 
 /// Qwen Code record types (`ah_agents::session_watchers::qwen`); `system`
 /// maps to no event.
@@ -1332,16 +1380,17 @@ fn project_record(
             parse_timestamp(value.get("created_at"))
         }
         RecordFormat::Gemini => {
-            projection.take_entries(GeminiSessionWatcher::parse_line(text, first_record));
-            let header = projection
-                .entries
-                .iter()
-                .any(|entry| matches!(entry, SessionEntryType::SessionHeader { .. }));
-            projection.understood = header
-                || projection
-                    .record_type
-                    .as_deref()
-                    .is_some_and(|kind| GEMINI_RECORD_TYPES.contains(&kind));
+            // One reader per conversion: a message Gemini CLI appends again
+            // converts only what is new in it.
+            let reader = context.gemini.get_or_insert_with(GeminiRecordReader::default);
+            match reader.read_line(text) {
+                GeminiRecord::Entries(entries) => projection.take_entries(entries),
+                // A record that converts to nothing by design (a metadata
+                // update, a rewind, a notice).
+                GeminiRecord::NoEvent(_) | GeminiRecord::Carried(..) => {
+                    projection.understood = true
+                }
+            }
             if let Some(model) = non_empty_str(value.get("model")) {
                 projection.fields.model = Some(model);
             }
@@ -1397,10 +1446,19 @@ fn project_record(
                 .goose
                 .get_or_insert_with(|| GooseSessionWatcher::new(context.path.to_path_buf()));
             match watcher.parse_entry(record_offset, text, first_record) {
-                Ok(event) => projection.take_events(vec![event]),
+                Ok(events) => projection.take_events(events),
                 Err(_) => projection.raw_reason = Some(RawRecordReason::NotUnderstood),
             }
-            if goose_message_is_lossy(&value) {
+            // The reader converts a message block by block, as a row's;
+            // a block it projects to nothing is kept with the line.
+            let role = value.get("role").and_then(Value::as_str).unwrap_or("assistant");
+            let blocks = value.get("content").and_then(Value::as_array);
+            let (lossy, unknown) =
+                goose_dropped_blocks(role, blocks.map_or(&[][..], Vec::as_slice));
+            if unknown {
+                projection.understood = false;
+            }
+            if lossy {
                 projection.mark_lossy();
             }
             // `created`: Unix seconds (`docs/research/Goose-Session-File-Format.md`).
@@ -1412,23 +1470,29 @@ fn project_record(
     (timestamp, projection)
 }
 
-/// Does the Goose JSONL message `value` hold content the watcher's message
-/// projection drops? It keeps the first tool block of a message, or else
-/// its text, so a second tool block, text beside a tool block, or a block of
-/// another type is lost.
-fn goose_message_is_lossy(value: &Value) -> bool {
-    let Some(blocks) = value.get("content").and_then(Value::as_array) else {
-        return false;
-    };
-    let (mut tools, mut texts, mut others) = (0, 0, 0);
+/// Whether a Goose message's `blocks` hold one the reader projects to
+/// nothing (`lossy`), and whether such a block is of a type the projection
+/// does not model (`unknown`), rather than one that maps to nothing by
+/// design (goose's own `<turn-context>` row).
+fn goose_dropped_blocks(role: &str, blocks: &[Value]) -> (bool, bool) {
+    let (mut lossy, mut unknown) = (false, false);
     for block in blocks {
-        match block.get("type").and_then(Value::as_str) {
-            Some("toolRequest" | "toolResponse") => tools += 1,
-            Some("text") => texts += 1,
-            _ => others += 1,
+        if GooseSessionWatcher::project_sqlite_block(block, role).is_none() {
+            lossy = true;
+            unknown |= !matches!(
+                block.get("type").and_then(Value::as_str),
+                Some(
+                    "text"
+                        | "toolRequest"
+                        | "toolResponse"
+                        | "thinking"
+                        | "reasoning"
+                        | "systemNotification"
+                )
+            );
         }
     }
-    others > 0 || tools > 1 || (tools == 1 && texts > 0)
+    (lossy, unknown)
 }
 
 /// Project a Goose `sessions.db` record ([`store_records`]): the session row
@@ -1453,35 +1517,15 @@ fn project_goose_store_record(
                 .and_then(|content| serde_json::from_str::<Vec<Value>>(content).ok());
             match blocks {
                 Some(blocks) => {
-                    let mut lossy = false;
-                    let mut unknown = false;
-                    let mut entries = Vec::new();
-                    for block in &blocks {
-                        match GooseSessionWatcher::project_sqlite_block(block, role) {
-                            Some(entry) => {
-                                lossy |= matches!(entry, SessionEntryType::Unknown { .. });
-                                entries.push(entry);
-                            }
-                            None => {
-                                lossy = true;
-                                // A block of a known type maps to nothing by
-                                // design (goose's own `<turn-context>` row);
-                                // any other type is one the projection does
-                                // not model.
-                                unknown |= !matches!(
-                                    block.get("type").and_then(Value::as_str),
-                                    Some(
-                                        "text"
-                                            | "toolRequest"
-                                            | "toolResponse"
-                                            | "thinking"
-                                            | "reasoning"
-                                            | "systemNotification"
-                                    )
-                                );
-                            }
-                        }
-                    }
+                    let entries: Vec<SessionEntryType> = blocks
+                        .iter()
+                        .filter_map(|block| GooseSessionWatcher::project_sqlite_block(block, role))
+                        .collect();
+                    let (dropped, unknown) = goose_dropped_blocks(role, &blocks);
+                    let lossy = dropped
+                        || entries
+                            .iter()
+                            .any(|entry| matches!(entry, SessionEntryType::Unknown { .. }));
                     projection.take_entries(entries);
                     if unknown {
                         projection.understood = false;
@@ -1792,6 +1836,82 @@ fn project_codex_line(
         }
         _ => {}
     }
+}
+
+// ---------------------------------------------------------------------------
+// Reader-event conversion (the read-only sources)
+// ---------------------------------------------------------------------------
+
+/// The keys a reader-handed record's own timestamp is looked up under.
+const READER_TIMESTAMP_KEYS: &[&str] = &["timestamp", "created_at", "createdAt", "time"];
+
+/// Convert a session from the events its reader handed on
+/// ([`ConversionMode::Watcher`]). The events of one native record share its
+/// offset and raw record, and are converted together, so a record's events
+/// and its raw copy stay together; an `Unknown` event (a record the reader
+/// does not convert) is carried raw.
+fn convert_watcher_read(session: &NativeSessionRead, origin_host: String) -> ConvertedSession {
+    let mut known = SessionFields {
+        native_session_id: session.identity.metadata_session_id.clone(),
+        model: session.timeline.session.model.clone(),
+        ..SessionFields::default()
+    };
+    if let [cwd] = session.identity.metadata_cwds.as_slice() {
+        known.cwd = Some(cwd.to_string_lossy().into_owned());
+    }
+    let header = ImportHeader {
+        agent: session.source_agent,
+        native_path: session.path.clone(),
+        origin_host,
+        path_session_id: session.identity.path_session_id.clone(),
+        known,
+        start_timestamp: None,
+    };
+    let mut builder = FrameBuilder::new(&header);
+    builder.stats.covered_bytes =
+        std::fs::metadata(&session.path).map(|metadata| metadata.len()).unwrap_or(0);
+    let mut events = session.events.iter().peekable();
+    while let Some(first) = events.next() {
+        let mut group = vec![first];
+        while let Some(next) = events.peek() {
+            if next.file_offset != first.file_offset || next.raw_json != first.raw_json {
+                break;
+            }
+            group.push(next);
+            events.next();
+        }
+        let (timestamp, projection) = project_reader_record(&group);
+        builder.push_record(timestamp, projection);
+    }
+    let mut converted = builder.finish(&header, ConversionMode::Watcher, false);
+    converted.warnings.extend(session.identity.warnings.clone());
+    converted
+}
+
+/// What one record a reader handed on converts to: its events, its raw
+/// record (or, when the reader kept none, what its `Unknown` events say),
+/// and its own timestamp when the raw record names one.
+fn project_reader_record(group: &[&SessionFileEvent]) -> (Option<DateTime<Utc>>, RecordProjection) {
+    let raw = group.iter().find_map(|event| event.raw_json.as_deref());
+    let offset = group.first().map_or(0, |event| event.file_offset);
+    let mut projection = RecordProjection::new(offset, raw.unwrap_or_default());
+    let value = raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    projection.record_type = value.as_ref().and_then(|value| non_empty_str(value.get("type")));
+    let timestamp = value.as_ref().and_then(|value| {
+        READER_TIMESTAMP_KEYS.iter().find_map(|key| parse_timestamp(value.get(*key)))
+    });
+    if raw.is_none() {
+        projection.raw_text = group
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::Unknown { description } => Some(description.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    projection.take_entries(group.iter().map(|event| event.entry_type.clone()).collect());
+    (timestamp, projection)
 }
 
 #[cfg(test)]

@@ -857,7 +857,7 @@ async fn wait_for_held(server: &Server, accounts: &[&str], log: &mut TestLog) ->
 }
 
 /// `serve-remote` marks the store it serves and reports the logins it holds
-/// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host, § Sync
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host, § Sync
 /// of held logins): the marker names this host's vault device (mode 0600),
 /// the registration carries the vault device, the vault fingerprint and only
 /// the logins held here (not an unheld, another device's or a retired one),
@@ -921,6 +921,9 @@ async fn serve_remote_marks_its_store_and_registers_held_accounts() {
             && marker["vault_device"] == CUSTODY_DEVICE,
         format!("the marker names this host's vault device: {marker}"),
     );
+    // The mode is a Unix permission (`support::mode_of` is Unix-only); a
+    // Windows file has an ACL instead.
+    #[cfg(unix)]
     log.check(
         mode_of(&marker_path) & 0o777 == 0o600,
         "the marker is mode 0600",

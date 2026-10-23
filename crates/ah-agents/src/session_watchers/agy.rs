@@ -151,9 +151,9 @@ pub enum AntiGravityNoEventReason {
     /// indexing it would make this session match the other sessions' text.
     PriorConversationDigest,
     /// `SYSTEM_MESSAGE`, `EPHEMERAL_MESSAGE`, `KNOWLEDGE_ARTIFACTS`,
-    /// `DIRECTORY_RULES`: prompt scaffolding and context the harness injects
-    /// for one model call (reminders, knowledge items, rule files), not a
-    /// turn.
+    /// `DIRECTORY_RULES`, `RETRIEVE_MEMORY`: prompt scaffolding and context
+    /// the harness injects for one model call (reminders, knowledge items,
+    /// rule files, the memories a lookup found), not a turn.
     InjectedContext,
     /// A user, planner or question step with no text and no calls: a step
     /// whose content was cleared (`status` `CLEARED`) or never generated.
@@ -305,6 +305,12 @@ pub struct AntiGravitySessionWatcher {
     /// ([`SessionFileWatcher::prepare_complete_read`]): a store that cannot
     /// be read then ends the read instead of being retried on the next poll.
     complete_read: bool,
+    /// Whose trajectory it is: AntiGravity's, or a Windsurf Cascade
+    /// ([`Self::for_windsurf`]), which the same decoder reads.
+    agent_type: AgentType,
+    /// A store's steps are filled from the AntiGravity transcript mirror
+    /// beside it ([`TranscriptOverlay`]); Windsurf writes no mirror.
+    transcript_overlay: bool,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -322,8 +328,23 @@ impl AntiGravitySessionWatcher {
             parse_failures: EntryParseFailures::new(),
             pairing: Arc::new(Mutex::new(PairingState::default())),
             complete_read: false,
+            agent_type: AgentType::AntiGravity,
+            transcript_overlay: true,
             shutdown_tx: None,
         }
+    }
+
+    /// A watcher for a Windsurf Cascade trajectory,
+    /// `~/.codeium/windsurf/cascade/<id>.pb`: the same sealed
+    /// `Trajectory` message as AntiGravity's IDE `.pb`, sealed with the same
+    /// language-server key ([`crate::windsurf_session`]). Its events are
+    /// Windsurf's, and no AntiGravity transcript mirror is looked for.
+    pub fn for_windsurf(session_path: PathBuf) -> Self {
+        let mut watcher = Self::new(session_path);
+        watcher.source = Source::Store(AgyStoreKind::Protobuf);
+        watcher.agent_type = AgentType::Windsurf;
+        watcher.transcript_overlay = false;
+        watcher
     }
 
     /// Why the converter projects `record` to no event by design, or `None`
@@ -336,9 +357,11 @@ impl AntiGravitySessionWatcher {
         }
         match kind {
             "CONVERSATION_HISTORY" => Some(AntiGravityNoEventReason::PriorConversationDigest),
-            "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" | "KNOWLEDGE_ARTIFACTS" | "DIRECTORY_RULES" => {
-                Some(AntiGravityNoEventReason::InjectedContext)
-            }
+            "SYSTEM_MESSAGE"
+            | "EPHEMERAL_MESSAGE"
+            | "KNOWLEDGE_ARTIFACTS"
+            | "DIRECTORY_RULES"
+            | "RETRIEVE_MEMORY" => Some(AntiGravityNoEventReason::InjectedContext),
             "CHECKPOINT" => Some(AntiGravityNoEventReason::CompactionSummary),
             "ERROR_MESSAGE" => Some(AntiGravityNoEventReason::ErrorNotice),
             "CODE_ACKNOWLEDGEMENT" if text_field(record, "content").is_none() => {
@@ -423,7 +446,7 @@ impl AntiGravitySessionWatcher {
         for entry in entries {
             let event_id = format!("agy-{}", Uuid::new_v4());
             let mut event =
-                SessionFileEvent::new(event_id, entry, line_offset, AgentType::AntiGravity);
+                SessionFileEvent::new(event_id, entry, line_offset, self.agent_type.clone());
             event.raw_json = Some(json_line.to_string());
             if let Some(created_at) = created_at {
                 event.detected_at = created_at;
@@ -558,7 +581,10 @@ impl AntiGravitySessionWatcher {
             | "CONVERSATION_HISTORY"
             | "EPHEMERAL_MESSAGE"
             | "KNOWLEDGE_ARTIFACTS"
-            | "DIRECTORY_RULES" => Vec::new(),
+            | "DIRECTORY_RULES"
+            // A memory lookup (Windsurf's Cascade): its payload holds no
+            // text; the memories reach the model as context.
+            | "RETRIEVE_MEMORY" => Vec::new(),
 
             other => vec![SessionEntryType::Unknown {
                 description: format!("Unknown AntiGravity transcript type: {other}"),
@@ -732,8 +758,12 @@ impl AntiGravitySessionWatcher {
         let path = watcher.session_path.clone();
         let mut skip_existing = start_from_end;
         let overlay_path = path.clone();
+        let transcript_overlay = watcher.transcript_overlay;
         let overlay = tokio::task::spawn_blocking(move || {
-            TranscriptOverlay::beside_store(&overlay_path).filter(|overlay| !overlay.is_empty())
+            transcript_overlay
+                .then(|| TranscriptOverlay::beside_store(&overlay_path))
+                .flatten()
+                .filter(|overlay| !overlay.is_empty())
         })
         .await
         .ok()
@@ -842,6 +872,8 @@ impl AntiGravitySessionWatcher {
             parse_failures: Arc::clone(&self.parse_failures),
             pairing: Arc::clone(&self.pairing),
             complete_read: self.complete_read,
+            agent_type: self.agent_type.clone(),
+            transcript_overlay: self.transcript_overlay,
             shutdown_tx: None,
         }
     }
@@ -981,7 +1013,7 @@ impl Drop for AntiGravitySessionWatcher {
 #[async_trait]
 impl SessionFileWatcher for AntiGravitySessionWatcher {
     fn agent_type(&self) -> AgentType {
-        AgentType::AntiGravity
+        self.agent_type.clone()
     }
 
     fn session_path(&self) -> &Path {
@@ -1434,6 +1466,25 @@ mod tests {
             events.is_empty(),
             "a cleared planner step converts to nothing; {}",
             log.hint()
+        );
+    }
+
+    /// FSA2m class M7: a `RETRIEVE_MEMORY` step (Windsurf's Cascade records
+    /// one whenever its memory system is consulted; its payload, step field
+    /// 43, holds counts and no text) is context the harness injects, named
+    /// as such, and converts to nothing rather than `Unknown`.
+    #[test]
+    fn m7_retrieve_memory_steps_are_injected_context() {
+        let line = r#"{"step_index":4,"source":"SYSTEM","type":"RETRIEVE_MEMORY","status":"DONE","record_origin":"conversation-protobuf"}"#;
+        assert_eq!(
+            AntiGravitySessionWatcher::no_event_reason(&serde_json::from_str(line).unwrap())
+                .map(AntiGravityNoEventReason::as_str),
+            Some("injected-context")
+        );
+        let watcher = AntiGravitySessionWatcher::for_windsurf(PathBuf::from("cascade.pb"));
+        assert!(
+            watcher.parse_entry_for_test(0, line).expect("parses").is_empty(),
+            "a memory retrieval converts to nothing"
         );
     }
 

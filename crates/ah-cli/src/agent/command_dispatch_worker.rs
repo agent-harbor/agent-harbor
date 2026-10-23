@@ -554,6 +554,7 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
                 credential_files,
                 credential_env,
                 credential_reference: s("credential_reference"),
+                credential_projection: None,
                 output_files: string_array("output_files"),
             })
         }
