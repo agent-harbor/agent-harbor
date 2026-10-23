@@ -2,7 +2,7 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL21 in
+> **Status:** ☐ Planned. Milestones AL1-AL24 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
@@ -67,27 +67,31 @@ wait-out, which today read the merged snapshot.
 
 ## Implementation Status
 
-| Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                               |
-| ------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet                                                                                                                                                                                                   |
-| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet                                                                                                                                                                                                 |
-| Read-only REST API and SSE                              | ⚠     | AL3 implemented: `/api/v1/account-limits` (list, one account, SSE) as an SDS5 data endpoint, cross-process change detection, the TypeScript client. The `just` recipe leg has not run yet                                                                                                                                                                                                           |
-| CLI `ah credentials status` (read-only)                 | ⚠     | AL4 implemented: the table, `--json`, `--watch` (NDJSON with `--json`), `--provider`, `--agent`, `--sort` and the read-only offline fallback; its CLI tests pass against a daemon the command starts. The `just` recipe leg has not run yet. AL4b revised the display (credential badges, SESSION · 2FA, no PROVIDER column, "no data yet", the single-account view) and added `credential_summary` |
-| WebUI dashboard (read-only)                             | ⚠     | AL5 implemented: `/portal/account-limits` (view model, component, nav entry), live over SSE with a 60 s polling fallback, the sign-in notice, and the Electron GUI token for `/api/v1/account-limits*`; its unit and Playwright tests pass. The live check has not run yet                                                                                                                          |
-| Credential expiry facts                                 | ⚠     | AL6 implemented: `ah_credentials::account_limits::facts` derives each account's facts from local metadata, and the daemon's server (`ah_rest_server::account_limits_facts`) keeps them current with `source = credential_metadata` (migration `20261021000200`). The `just` recipe leg has not run yet                                                                                              |
-| Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet                                                      |
-| Passive recording of the agents' usage-call bodies      | ⚠     | AL8 implemented: `ah_account_limits::bodies` (the three body parsers, which AL12 reuses), recording in the MITM paths with `source = proxy_body` (`record_account_usage_body` in `mitm.rs`), and the usage fixtures in `ah-cred-test-server`. The live step is pending                                                                                                                              |
-| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Refresh scheduler in the daemon                         | ⚠     | AL10 implemented: `ah_rest_server::account_limits::scheduler` (opt-in, re-read every tick, adaptive jittered interval, `Retry-After` and backoff, the per-host cap, the signed-out stop), the collector framework in `ah-account-limits` with `anthropic.oauth_usage`, spawned by the daemon runtime only. The `just` recipe legs have not run yet                                                  |
-| Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                                                                                                                                                                                                                |
-| Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                                                                                                                 |
-| Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                                                                                                                         |
-| Observation ingest endpoint and proxy buffer sink       | ⚠     | AL15 implemented (pulled ahead for AL2c): `POST /api/v1/account-limits/observations:batch` and sink (b) (`IngestBufferSink`); sandboxed launches record through it (AL2c). The `just` recipe leg and the live check have not run yet                                                                                                                                                                |
-| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                                                                                |
-| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                                                                                |
-| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                   |
-| Agent-output collector                                  | ☐      | AL19 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                   |
-| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                   |
+| Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet                                                                                                                                                                                                                                                                           |
+| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet                                                                                                                                                                                                                                                                         |
+| Read-only REST API and SSE                              | ⚠     | AL3 implemented: `/api/v1/account-limits` (list, one account, SSE) as an SDS5 data endpoint, cross-process change detection, the TypeScript client. The `just` recipe leg has not run yet                                                                                                                                                                                                                                                                                   |
+| CLI `ah credentials status` (read-only)                 | ⚠     | AL4 implemented: the table, `--json`, `--watch` (NDJSON with `--json`), `--provider`, `--agent`, `--sort` and the read-only offline fallback; its CLI tests pass against a daemon the command starts. The `just` recipe leg has not run yet. AL4b revised the display (credential badges, SESSION · 2FA, no PROVIDER column, "no data yet", the single-account view) and added `credential_summary`                                                                         |
+| WebUI dashboard (read-only)                             | ⚠     | AL5 implemented: `/portal/account-limits` (view model, component, nav entry), live over SSE with a 60 s polling fallback, the sign-in notice, and the Electron GUI token for `/api/v1/account-limits*`; its unit and Playwright tests pass. The live check has not run yet                                                                                                                                                                                                  |
+| Credential expiry facts                                 | ⚠     | AL6 implemented: `ah_credentials::account_limits::facts` derives each account's facts from local metadata, and the daemon's server (`ah_rest_server::account_limits_facts`) keeps them current with `source = credential_metadata` (migration `20261021000200`). The `just` recipe leg has not run yet                                                                                                                                                                      |
+| Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet                                                                                                                              |
+| Passive recording of the agents' usage-call bodies      | ⚠     | AL8 implemented: `ah_account_limits::bodies` (the three body parsers, which AL12 reuses), recording in the MITM paths with `source = proxy_body` (`record_account_usage_body` in `mitm.rs`), and the usage fixtures in `ah-cred-test-server`. The live step is pending                                                                                                                                                                                                      |
+| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Refresh scheduler in the daemon                         | ⚠     | AL10 implemented: `ah_rest_server::account_limits::scheduler` (opt-in, re-read every tick, adaptive jittered interval, `Retry-After` and backoff, the per-host cap, the signed-out stop), the collector framework in `ah-account-limits` with `anthropic.oauth_usage`, spawned by the daemon runtime only. The `just` recipe legs have not run yet                                                                                                                          |
+| Manual refresh on REST, the CLI and the WebUI           | ⚠     | AL11 implemented (REST and CLI): `POST /api/v1/account-limits/{account_id}/refresh` and `/refresh` on the daemon's scheduler (`ah_rest_server::account_limits::manual`), the `refresh_started`/`refresh_finished` events, the cookie rule of Open Question 1 as Option A behind a constant, `ah credentials status --refresh` and the `refresh-usage` alias, `refreshAccountLimits` in the TypeScript client. The WebUI button is AL11b; the live check waits for a re-pin. |
+| Provider API collectors                                 | ⚠     | AL12 (Claude) implemented: `anthropic.oauth_usage` with its client headers, the fixture scripting and the never-refresh test; a setup token is never sent (§ Provider sources). AL12b (ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                |
+| Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                                                                                                                                                                                                 |
+| Observation ingest endpoint and proxy buffer sink       | ⚠     | AL15 implemented (pulled ahead for AL2c): `POST /api/v1/account-limits/observations:batch` and sink (b) (`IngestBufferSink`); sandboxed launches record through it (AL2c). The `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                        |
+| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Agent screens (the agents' own usage screens)           | ☐      | AL19, the active agent-output fallback; pulled ahead of AL13 on 2026-10-23                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Variant recognition in the fallback and body parsers    | ☐      | AL24                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Opt-in breakage telemetry (client wiring)               | ☐      | AL22, against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b)                                                                                                                                                                                                                                                                                                                                                                              |
+| Fallback exercise                                       | ☐      | AL23                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Goals `[status:proposed]`
 
@@ -185,6 +189,47 @@ window, which gave the policy no input before, now feeds `weekly_pressure`
 and `five_hour_risk` (`test_percent_only_windows_rank_accounts`). Most
 provider windows report only a percentage. The M11 planner's at-limit test
 decides when a reset is spent, so it still requires counts.
+
+The operator added the next three goals on 2026-10-23, when the follow-ups
+of the Claude manual-refresh path were scheduled. None of them delays the
+first visible limits (AL1-AL12).
+
+### AL-AREQ9: A provider change is detected early and never produces a guessed reading
+
+Every collection path recognises the shapes it knows, and fails visibly on
+any other. A fallback path that is rarely needed is still checked often
+enough that its breakage is known before the primary path fails. Rationale:
+a fallback that has silently broken is discovered only on the day it is
+needed, and a reading guessed from an unknown page or screen misleads
+selection and the operator more than no reading does. Observed: a fixture
+of an unknown variant yields "collector needs update" and no window; with
+the exercise ratio at 1, a broken fallback is reported while the primary
+path still succeeds.
+
+### AL-AREQ10: Breakage reaches the maintainers when the operator opts in
+
+When the operator has opted in, a collector's breakage (on the proxy's
+header and body parsers, the provider API collectors, and the browser and
+agent-screen fallbacks) is reported to the Agent Harbor maintainers, with
+the field and shape deltas and the variant that matched, and never a body,
+a screen, a value or an identifier. Rationale: a provider change breaks
+every installation at once, and one operator filing it by hand is slow.
+The privacy rules are those of the
+[Breakage Ingestion API](Breakage-Ingestion-API.md) (BI-AREQ2, BI-AREQ3).
+Observed: with reporting on, a drifted fixture on each path yields one
+validated report; with it off, nothing leaves the device.
+
+### AL-AREQ11: Collecting limits spends no model quota
+
+No collector sends an inference request: reading a limit never consumes
+the limit it reads. Rationale: an operator near a limit reads the
+dashboard to decide whether to keep working, and a reading that costs
+quota defeats it. This holds for the fallbacks that start an agent
+process, which are guarded so that an inference request cannot reach the
+provider (see [Rank 3, active: the agents' own usage screens](#rank-3-active-the-agents-own-usage-screens)).
+Observed: the fixture provider's inference endpoints count zero calls
+across every collector test, and the operator's windows do not move across
+repeated fallback collections.
 
 ## Current state
 
@@ -536,6 +581,11 @@ never synchronized. Columns:
 - `last_outcome` (`ok`, `signed_out`, `invalid`, `throttled`, `drift`,
   `unsupported`, `error`)
 - `last_error_code` (a typed code, never a provider response body)
+- planned, see [Collector health](#collector-health): `last_variant`
+  (AL24); `last_exercise_outcome` (`agree`, `disagree`) and
+  `last_exercise_at_ms` (AL23); `refused_requests`, the agent-screen
+  collector's count of requests collection mode refused, by host and path
+  template (AL19). They arrive in one additive migration per milestone.
 
 #### `account_limit_sync_cursors` and `account_limit_sync_devices`: synchronization progress
 
@@ -694,6 +744,7 @@ cheaper one has produced a fresh observation for that account.
 | 1    | **Proxy bodies**  | Free: the agent made the call                       | When an agent's own usage call passes through the proxy |
 | 2    | **Provider API**  | One small authenticated HTTPS call; no inference    | By the scheduler                                        |
 | 3    | **Agent output**  | Free, but low fidelity                              | When an agent prints a limit message                    |
+| 3    | **Agent screens** | A headless agent process; no inference              | By the scheduler, paced, as a fallback                  |
 | 4    | **Browser page**  | A headless browser session on the account's profile | By the scheduler, paced, as a fallback                  |
 
 All collectors implement one trait in `ah-account-limits`. The caller (the
@@ -932,7 +983,7 @@ Agents print limit messages that include a reset time, for example:
 - Claude Code: a line of the form `<limit> · resets <time>`. The 2.1.300
   binary carries the templates `${…} · resets ${…}` and
   `${…} · limit resets ${…}`; the exact wording per limit is
-  **unconfirmed**, and AL19 takes it from recorded output;
+  **unconfirmed**, and AL19b takes it from recorded output;
 - Codex: "You've hit your usage limit. … Try again at 3:05 PM.", or
   "Try again at Mar 4th, 2026 3:05 PM." when the reset falls on another
   day, in local time (**C**, `retry_suffix` and `format_retry_timestamp` in
@@ -941,10 +992,131 @@ Agents print limit messages that include a reset time, for example:
 A parser in `ah_account_limits::text` turns a matched line into
 an observation with `status = limited` and a reset time, and nothing more.
 It is hooked where the daemon ingests session output events
-(`crates/ah-rest-server/src/ahr_events.rs`); AL19 names the exact
+(`crates/ah-rest-server/src/ahr_events.rs`); AL19b names the exact
 subscriber. The patterns are per agent version and tested against recorded
 output fixtures with invented values. A pattern that does not match records
 nothing. It never records a guessed value.
+
+#### Rank 3, active: the agents' own usage screens
+
+Serves: AL-AREQ1, AL-AREQ3, AL-AREQ7, AL-AREQ9, AL-AREQ11.
+
+Each subscription agent has a screen that shows the account's limits:
+Claude Code's `/usage`, Codex's `/status` and Gemini CLI's `/stats`. The
+**agent-screen collector** starts the agent headless, on the account's
+stored credential, opens that screen, reads it, and exits. It records
+`source = agent_output`, with `source_detail` naming the screen (for
+example `claude-code /usage`).
+
+Why it is worth having beside the provider API collectors: the agent's
+vendor updates its client together with its usage endpoint, so the screen
+keeps working through an endpoint change that breaks Agent Harbor's body
+parser, and it needs no browser profile. It drifts only when the vendor
+changes how the screen is rendered, which variant recognition detects
+(see [Variant recognition](#variant-recognition)).
+
+**Drivers.** Each agent has a driver with up to two routes. The first one
+the agent's version supports is used:
+
+| Agent       | Structured route (preferred)                                                                                                                                                                                                                                                                                                         | Screen route                                                                                                                                                                                                                                |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | `claude -p /usage`. The 2.1.300 bundle defines a second `usage` command of type `local` with `supportsNonInteractive`, enabled when the session is not interactive (**C** that it exists; **U** that `-p` runs it without a model call and what it prints)                                                                           | `/usage` in the interactive TUI (**C** command; **U** layout)                                                                                                                                                                               |
+| Codex       | `codex app-server`, JSON-RPC `account/rateLimits/read`, which answers `rateLimits` and `rateLimitsByLimitId` (**C**, `third-party/codex/codex-rs/app-server-protocol/src/protocol/v2/account.rs` `GetAccountRateLimitsResponse`). Agent Harbor already drives the app server (`crates/ah-agents/src/agent_fork/codex_app_server.rs`) | `/status`: a "Limits" block with one row per window, labelled from the window length (`5h`, `weekly`, …) with "(resets …)" (**C**, `tui/src/status/card.rs`, `status/rate_limits.rs`, `chatwidget/rate_limits.rs` `limit_label_for_window`) |
+| Gemini CLI  | none known                                                                                                                                                                                                                                                                                                                           | `/stats`, which refreshes the quota (`refreshUserQuota`) before rendering; the per-model quota rows are on `/stats model` or `/model` depending on the version (**C**, `packages/cli/src/ui/commands/statsCommand.ts`; **U** layout)        |
+
+A structured route is still agent output: the agent makes the usage call
+and Agent Harbor reads the agent's answer, not the provider's.
+
+**The run.**
+
+- **Credential.** The agent is launched through the same projection as
+  `ah <agent> --credential-account <name>` (AL2b): the account's stored
+  credential is projected into an Agent Harbor-owned throwaway home, in an
+  empty, Agent Harbor-owned working directory. Nothing of the operator's
+  own agent home is read or written. A credential the agent rotates during
+  the run is written back by the projection's existing write-back, as for
+  any launch.
+- **Never refreshes.** Like a rank-2 collector, the run does not start
+  when the access credential has expired or expires within 10 minutes; it
+  returns `CredentialExpiredAwaitingAgentRefresh`. So the agent has no
+  reason to refresh a rotating token during a collection, and the
+  write-back above is a safeguard, not a path the collector relies on.
+- **No model quota.** The agent runs behind the transparent capture proxy
+  in **collection mode** (`raw-tls-mitm-launch --collection-mode`): the
+  proxy forwards only the requests on that agent's allow-list of
+  non-inference endpoints (its usage endpoint, and the account, profile,
+  feature-flag and quota calls its startup needs), and answers every other
+  request locally with an error, without contacting the provider. The
+  allow-list is per agent and is a constant beside the driver, cited to the
+  client source. It is default-deny on purpose: a deny-list of inference
+  paths would miss an inference endpoint the vendor adds. A refused
+  request is counted by host and path template in the collector state
+  (`refused_requests`), never with a body, so a maintainer can extend the
+  allow-list when an agent version needs a new startup call.
+- **Never logs in, never prompts.** The driver types only the screen's
+  command and the keys that close it. A login screen, an OAuth or
+  device-code prompt, or a "credential expired" screen yields `SignedOut`
+  (or `Invalid`) with no further input. First-run dialogs (folder trust,
+  theme, onboarding) are recognised as known screens and answered only
+  where the driver has an explicit rule for that screen and version; any
+  other screen is an unknown variant and yields `Drift`.
+- **Headless and bounded.** The agent runs in a pseudo-terminal of a fixed
+  size (120×40) with a terminal emulator in the daemon (`vt100`, as
+  `crates/ah-recorder` and `crates/tui-testing` already use), never on the
+  operator's display. The whole run is bounded at 60 s, after which its
+  process group is killed and the outcome is `Transport { code: timeout }`.
+- **Not recorded.** The run is not an agent session: it writes no `.ahr`
+  recording, no session row and no chat history, and the screen buffer
+  never leaves the parser. The screen can show the account's email or
+  organization name; only the parsed window fields are kept.
+- **Paced.** At most one agent-screen collection runs per device at a time,
+  and each account waits at least 15 minutes between them, as for the
+  browser collector.
+- **Opt-in.** The collector runs only when
+  `credentials.account-limits.agent-screen-enabled` is true and
+  `agent_screen` is in `collectors` (see [Refresh scheduler](#refresh-scheduler)),
+  because it starts agent processes on the device and needs the agent's
+  binary installed. A manual refresh is bound by the same keys.
+
+The agent's usage call passes through the capture proxy, so when the
+proxy's body parser can read it, the same run also records a `proxy_body`
+observation (AL8). The two are separate observations of one call; the
+merge rule ranks `proxy_body` above `agent_output`.
+
+**What counts as no quota, and how it is verified.** None of the three
+screens sends a prompt: each reads the agent's usage endpoint, which is not
+an inference call (see [Provider sources](#provider-sources)). That alone
+is not trusted, because an agent makes other calls at startup, and a
+version may add a model call there (to check a credential, warm a cache or
+name a session) without notice. Collection mode makes the guarantee
+structural: an inference
+request cannot leave the device. The tests check it three ways:
+
+1. Hermetically, against the fixture provider, which counts calls per
+   endpoint: every agent-screen test asserts that the inference endpoints
+   counted zero calls, and that the usage endpoint counted one.
+2. A falsifying run of the same test with collection mode off and a test
+   agent that sends one prompt at startup turns the zero-count assertion
+   red, which shows that the guard, not luck, holds the count at zero.
+3. Live (AL19's NEEDS-LIVE step): the operator reads an account's windows
+   through the provider API collector, runs several agent-screen
+   collections, reads them again, and finds no window moved beyond its
+   ordinary drift; `refused_requests` lists any inference request an agent
+   attempted.
+
+**Claude setup-token accounts.** This collector was proposed as the
+natural route for Claude accounts that hold only a `claude setup-token`
+credential, which cannot read `/api/oauth/usage` (see
+[Open Questions](#open-questions), item 2). The client source does not
+support that yet. Claude Code's `/usage` reads its utilization through the
+same `fetchUtilization` that returns without a request unless the
+credential's scopes include `user:profile`, and a setup token has
+`user:inference` only. So under a setup token, `/usage` most likely shows
+no plan usage, or only what the process learned from the limit headers of
+its own earlier responses, and a collection run makes none. AL19's live
+step settles what `/usage` prints under a setup token. Until then the
+driver's `supports` is false for setup-token-only Claude accounts, and the
+choice of a route for them is [Open Question 7](#open-questions).
 
 #### Rank 4: browser pages
 
@@ -1011,24 +1183,24 @@ tools, inference, or names without a confirmed layout). Paths under
 approximate anchors as of 2026-10-21; the symbol names are the durable
 identifiers.
 
-| Limit provider (agents)                                                       | Rank 1: headers                                                                                                                                                                                                   | Rank 1/2: usage endpoint                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Rank 4: browser                                                                                                                                                                                                                                                                                                                     | Windows produced                                                                                                                                                                                              |
-| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `anthropic` (Claude subscription)                                             | `anthropic-ratelimit-unified-*` (**C** names, the 0-1 utilization scale and Unix-second resets, from the Claude Code 2.1.300 bundle `RS()` and `limit_reset.rs`)                                                  | `GET https://api.anthropic.com/api/oauth/usage` with `anthropic-beta: oauth-2025-04-20` and the OAuth bearer (**C** path and header; **C** layout, from the Claude Code 2.1.300 bundle's response schema and `/usage` renderer: windows `five_hour`, `seven_day`, `seven_day_oauth_apps`, `seven_day_opus`, `seven_day_sonnet` as `{utilization, resets_at}`, `utilization` a **percentage** (rendered `Math.floor(utilization)% used`) and `resets_at` an ISO 8601 string or null; `limits[]` `{kind, group, percent, resets_at, severity, is_active, scope.model.display_name}`, whose `weekly_scoped` entries are per-model weekly windows; `extra_usage` `{is_enabled, monthly_limit, used_credits, utilization, currency}` in minor units of the currency. AL8's live step confirms the values). **U**: whether a `setup-token` (inference-scoped) may call it | claude.ai Settings > Usage: the page's own JSON (**U** path), then the DOM                                                                                                                                                                                                                                                          | `rolling_5h`, `weekly`, `weekly/opus`, `weekly/sonnet`, other `seven_day_*` scopes, `credits` (extra usage)                                                                                                   |
-| `anthropic-api` (API key)                                                     | `anthropic-ratelimit-{requests,tokens,…}-*` (**C**, Anthropic docs; `health.rs` already parses them)                                                                                                              | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `per_minute/*`                                                                                                                                                                                                |
-| `openai-chatgpt` (Codex, ChatGPT)                                             | `x-codex-*` (**C**, `codex-api/src/rate_limits.rs` `parse_rate_limit_for_limit`, about lines 57-96); the in-stream `codex.rate_limits` event (**C**, `responses_websocket.rs`, `protocol.rs` `RateLimitSnapshot`) | `GET https://chatgpt.com/backend-api/wham/usage` with the bearer and `ChatGPT-Account-Id` (**C**, `backend-client/src/client/rate_limit_resets.rs` about lines 124-129; payload `codex-backend-openapi-models/src/models/rate_limit_status_payload.rs`, `rate_limit_window_snapshot.rs`): `plan_type`, `rate_limit.{primary,secondary}_window.{used_percent, limit_window_seconds, reset_after_seconds, reset_at}`, `credits`, `additional_rate_limits[]`                                                                                                                                                                                                                                                                                                                                                                                                           | chatgpt.com: the same endpoint fetched from the page with the session's access token (**U**)                                                                                                                                                                                                                                        | `rolling_5h`, `weekly`, per-limit scopes, `credits`                                                                                                                                                           |
-| `google-code-assist` (Gemini CLI OAuth)                                       | none known                                                                                                                                                                                                        | `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`, body `{project}`, Google OAuth (**C**, `gemini-cli/packages/core/src/code_assist/server.ts` `retrieveUserQuota`; `types.ts` `buckets[]{remainingAmount, remainingFraction, resetTime, tokenType, modelId}`); tier from `loadCodeAssist` `currentTier`/`paidTier` (**C**)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | gemini.google.com: none known (**U**)                                                                                                                                                                                                                                                                                               | `other/<modelId>/<tokenType>` until the bucket period is confirmed                                                                                                                                            |
-| `google-code-assist` (Antigravity)                                            | none known                                                                                                                                                                                                        | `v1internal:retrieveUserQuotaSummary` (**U**: appears only in the proxy's route allowlist, `mitm.rs` `is_known_llm_backend_support_endpoint`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | none                                                                                                                                                                                                                                                                                                                                | `other/*`                                                                                                                                                                                                     |
-| `google-api` (Gemini API key)                                                 | none known (**U**)                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | none: the dashboard shows "no limit source"                                                                                                                                                                   |
-| `github-copilot` (Copilot CLI)                                                | none known                                                                                                                                                                                                        | `GET https://api.github.com/copilot_internal/user`, GitHub OAuth (**U**: community `copilot-api`; only a mock in `scripts/probe_agent_credential_reload.py`): `copilot_plan`, `quota_reset_date`, `quota_snapshots.{chat,completions,premium_interactions}.{entitlement, remaining, percent_remaining, unlimited}`. Monthly reset on the 1st at 00:00 UTC (**C**, GitHub docs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | github.com/settings/copilot (**U**)                                                                                                                                                                                                                                                                                                 | `monthly/premium_interactions`, `monthly/chat`, `monthly/completions`                                                                                                                                         |
-| `cursor` (Cursor, Cursor CLI)                                                 | none known                                                                                                                                                                                                        | `cursor.com/api/usage?user=…` with the `WorkosCursorSessionToken` cookie (**U**, community notes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | cursor.com dashboard: the page's own JSON, then the DOM (**U**)                                                                                                                                                                                                                                                                     | `monthly` (billing cycle), per-model scopes when given                                                                                                                                                        |
-| `xai` (Grok)                                                                  | none documented; 429 / `RESOURCE_EXHAUSTED` only (**C** absence, xAI docs)                                                                                                                                        | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | grok.com: the web app's own rate-limits JSON call, `POST https://grok.com/rest/rate-limits` (**U**: named only by community browser extensions; reported fields `remainingQueries`, `totalQueries`, `windowSizeSeconds`; one extension reports that grok.com stopped returning remaining counts). AL13 confirms it in its live step | `other` with `window_seconds` (kind by window length) if the call is confirmed; otherwise "no limit source" and the signed-in state. Agent output and 429 faults can still record `limited` with a reset time |
-| `openrouter` (OpenCode, Goose with an OpenRouter key)                         | none                                                                                                                                                                                                              | `GET https://openrouter.ai/api/v1/key` (**C**, OpenRouter docs, <https://openrouter.ai/docs/api-reference/limits>, re-checked 2026-10-21; aider reads `is_free_tier` in `third-party/aider/aider/onboarding.py`): `limit`, `limit_remaining`, `limit_reset`, `usage_daily/weekly/monthly`, `is_free_tier`, `free_model_daily_requests.{used, limit, remaining}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | none                                                                                                                                                                                                                                                                                                                                | `credits`, `daily`/`weekly`/`monthly` usage, `daily/free_requests`                                                                                                                                            |
-| `deepseek`                                                                    | none                                                                                                                                                                                                              | `GET https://api.deepseek.com/user/balance` (**C**, DeepSeek docs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | none                                                                                                                                                                                                                                                                                                                                | `credits`                                                                                                                                                                                                     |
-| `moonshot` (Kimi)                                                             | none                                                                                                                                                                                                              | `GET https://api.moonshot.ai/v1/users/me/balance` (**C**, Kimi docs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `credits`                                                                                                                                                                                                     |
-| `zai` (GLM coding plan)                                                       | none known                                                                                                                                                                                                        | `GET https://api.z.ai/api/monitor/usage/quota/limit` (**U** endpoint, community; **C** that the plan uses 5-hour and weekly windows, docs.z.ai)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | none                                                                                                                                                                                                                                                                                                                                | `rolling_5h`, `weekly`                                                                                                                                                                                        |
-| `openai-api` (Codex or OpenCode with an API key)                              | `x-ratelimit-*` (**C**, OpenAI docs; `third-party/continue/core/llm/utils/retry.ts`)                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `per_minute/*`                                                                                                                                                                                                |
-| `qwen` (Qwen OAuth)                                                           | none; only a 429 "free allocated quota exceeded" (**U**)                                                                                                                                                          | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `daily` from faults only                                                                                                                                                                                      |
-| Amp; cloud agents (`CloudCodex`, `CloudCopilot`, `CloudCursor`, `CloudJules`) | unknown                                                                                                                                                                                                           | unknown                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | unknown                                                                                                                                                                                                                                                                                                                             | not collected in this initiative; listed as "no limit source"                                                                                                                                                 |
+| Limit provider (agents)                                                       | Rank 1: headers                                                                                                                                                                                                   | Rank 1/2: usage endpoint                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Rank 4: browser                                                                                                                                                                                                                                                                                                                     | Windows produced                                                                                                                                                                                              |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `anthropic` (Claude subscription)                                             | `anthropic-ratelimit-unified-*` (**C** names, the 0-1 utilization scale and Unix-second resets, from the Claude Code 2.1.300 bundle `RS()` and `limit_reset.rs`)                                                  | `GET https://api.anthropic.com/api/oauth/usage` with `anthropic-beta: oauth-2025-04-20` and the OAuth bearer (**C** path and header; **C** layout, from the Claude Code 2.1.300 bundle's response schema and `/usage` renderer: windows `five_hour`, `seven_day`, `seven_day_oauth_apps`, `seven_day_opus`, `seven_day_sonnet` as `{utilization, resets_at}`, `utilization` a **percentage** (rendered `Math.floor(utilization)% used`) and `resets_at` an ISO 8601 string or null; `limits[]` `{kind, group, percent, resets_at, severity, is_active, scope.model.display_name}`, whose `weekly_scoped` entries are per-model weekly windows; `extra_usage` `{is_enabled, monthly_limit, used_credits, utilization, currency}` in minor units of the currency. AL8's live step confirms the values). **C** (AL12, client source): Claude Code calls it only with a credential whose scopes include `user:profile`; a `setup-token` credential has `user:inference` only, so the collector never sends one (whether the server would accept it stays untested by design); nor a login whose stored scopes lack `user:profile`, and a `403` from the endpoint is `no_usage_scope`, never a verdict on the credential | claude.ai Settings > Usage: the page's own JSON (**U** path), then the DOM                                                                                                                                                                                                                                                          | `rolling_5h`, `weekly`, `weekly/opus`, `weekly/sonnet`, other `seven_day_*` scopes, `credits` (extra usage)                                                                                                   |
+| `anthropic-api` (API key)                                                     | `anthropic-ratelimit-{requests,tokens,…}-*` (**C**, Anthropic docs; `health.rs` already parses them)                                                                                                              | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `per_minute/*`                                                                                                                                                                                                |
+| `openai-chatgpt` (Codex, ChatGPT)                                             | `x-codex-*` (**C**, `codex-api/src/rate_limits.rs` `parse_rate_limit_for_limit`, about lines 57-96); the in-stream `codex.rate_limits` event (**C**, `responses_websocket.rs`, `protocol.rs` `RateLimitSnapshot`) | `GET https://chatgpt.com/backend-api/wham/usage` with the bearer and `ChatGPT-Account-Id` (**C**, `backend-client/src/client/rate_limit_resets.rs` about lines 124-129; payload `codex-backend-openapi-models/src/models/rate_limit_status_payload.rs`, `rate_limit_window_snapshot.rs`): `plan_type`, `rate_limit.{primary,secondary}_window.{used_percent, limit_window_seconds, reset_after_seconds, reset_at}`, `credits`, `additional_rate_limits[]`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | chatgpt.com: the same endpoint fetched from the page with the session's access token (**U**)                                                                                                                                                                                                                                        | `rolling_5h`, `weekly`, per-limit scopes, `credits`                                                                                                                                                           |
+| `google-code-assist` (Gemini CLI OAuth)                                       | none known                                                                                                                                                                                                        | `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`, body `{project}`, Google OAuth (**C**, `gemini-cli/packages/core/src/code_assist/server.ts` `retrieveUserQuota`; `types.ts` `buckets[]{remainingAmount, remainingFraction, resetTime, tokenType, modelId}`); tier from `loadCodeAssist` `currentTier`/`paidTier` (**C**)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | gemini.google.com: none known (**U**)                                                                                                                                                                                                                                                                                               | `other/<modelId>/<tokenType>` until the bucket period is confirmed                                                                                                                                            |
+| `google-code-assist` (Antigravity)                                            | none known                                                                                                                                                                                                        | `v1internal:retrieveUserQuotaSummary` (**U**: appears only in the proxy's route allowlist, `mitm.rs` `is_known_llm_backend_support_endpoint`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | none                                                                                                                                                                                                                                                                                                                                | `other/*`                                                                                                                                                                                                     |
+| `google-api` (Gemini API key)                                                 | none known (**U**)                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | none: the dashboard shows "no limit source"                                                                                                                                                                   |
+| `github-copilot` (Copilot CLI)                                                | none known                                                                                                                                                                                                        | `GET https://api.github.com/copilot_internal/user`, GitHub OAuth (**U**: community `copilot-api`; only a mock in `scripts/probe_agent_credential_reload.py`): `copilot_plan`, `quota_reset_date`, `quota_snapshots.{chat,completions,premium_interactions}.{entitlement, remaining, percent_remaining, unlimited}`. Monthly reset on the 1st at 00:00 UTC (**C**, GitHub docs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | github.com/settings/copilot (**U**)                                                                                                                                                                                                                                                                                                 | `monthly/premium_interactions`, `monthly/chat`, `monthly/completions`                                                                                                                                         |
+| `cursor` (Cursor, Cursor CLI)                                                 | none known                                                                                                                                                                                                        | `cursor.com/api/usage?user=…` with the `WorkosCursorSessionToken` cookie (**U**, community notes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | cursor.com dashboard: the page's own JSON, then the DOM (**U**)                                                                                                                                                                                                                                                                     | `monthly` (billing cycle), per-model scopes when given                                                                                                                                                        |
+| `xai` (Grok)                                                                  | none documented; 429 / `RESOURCE_EXHAUSTED` only (**C** absence, xAI docs)                                                                                                                                        | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | grok.com: the web app's own rate-limits JSON call, `POST https://grok.com/rest/rate-limits` (**U**: named only by community browser extensions; reported fields `remainingQueries`, `totalQueries`, `windowSizeSeconds`; one extension reports that grok.com stopped returning remaining counts). AL13 confirms it in its live step | `other` with `window_seconds` (kind by window length) if the call is confirmed; otherwise "no limit source" and the signed-in state. Agent output and 429 faults can still record `limited` with a reset time |
+| `openrouter` (OpenCode, Goose with an OpenRouter key)                         | none                                                                                                                                                                                                              | `GET https://openrouter.ai/api/v1/key` (**C**, OpenRouter docs, <https://openrouter.ai/docs/api-reference/limits>, re-checked 2026-10-21; aider reads `is_free_tier` in `third-party/aider/aider/onboarding.py`): `limit`, `limit_remaining`, `limit_reset`, `usage_daily/weekly/monthly`, `is_free_tier`, `free_model_daily_requests.{used, limit, remaining}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | none                                                                                                                                                                                                                                                                                                                                | `credits`, `daily`/`weekly`/`monthly` usage, `daily/free_requests`                                                                                                                                            |
+| `deepseek`                                                                    | none                                                                                                                                                                                                              | `GET https://api.deepseek.com/user/balance` (**C**, DeepSeek docs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | none                                                                                                                                                                                                                                                                                                                                | `credits`                                                                                                                                                                                                     |
+| `moonshot` (Kimi)                                                             | none                                                                                                                                                                                                              | `GET https://api.moonshot.ai/v1/users/me/balance` (**C**, Kimi docs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `credits`                                                                                                                                                                                                     |
+| `zai` (GLM coding plan)                                                       | none known                                                                                                                                                                                                        | `GET https://api.z.ai/api/monitor/usage/quota/limit` (**U** endpoint, community; **C** that the plan uses 5-hour and weekly windows, docs.z.ai)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | none                                                                                                                                                                                                                                                                                                                                | `rolling_5h`, `weekly`                                                                                                                                                                                        |
+| `openai-api` (Codex or OpenCode with an API key)                              | `x-ratelimit-*` (**C**, OpenAI docs; `third-party/continue/core/llm/utils/retry.ts`)                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `per_minute/*`                                                                                                                                                                                                |
+| `qwen` (Qwen OAuth)                                                           | none; only a 429 "free allocated quota exceeded" (**U**)                                                                                                                                                          | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `daily` from faults only                                                                                                                                                                                      |
+| Amp; cloud agents (`CloudCodex`, `CloudCopilot`, `CloudCursor`, `CloudJules`) | unknown                                                                                                                                                                                                           | unknown                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | unknown                                                                                                                                                                                                                                                                                                                             | not collected in this initiative; listed as "no limit source"                                                                                                                                                 |
 
 None of the usage endpoints is an inference call, so polling them costs no
 tokens. Whether the providers count usage-endpoint calls against any rate
@@ -1077,8 +1249,10 @@ min-interval = "2m"
 max-interval = "4h"
 # Collectors this device may run, cheapest first. Browser is opt-in on its own,
 # because it needs authenticated browser profiles on this device.
-collectors = ["provider_api", "browser_page"]
+collectors = ["provider_api", "agent_screen", "browser_page"]
 browser-enabled = false
+# The agent-screen collector (AL19) starts agent processes; opt-in on its own.
+agent-screen-enabled = false
 # Sync with a server from the [servers.<name>] catalog (see Multi-device).
 sync-server = ""               # empty = no sync
 ```
@@ -1113,16 +1287,21 @@ from other devices count):
   or a 429 sets `backoff_until`. Without a header, the backoff is
   exponential: 5 min doubling, capped at 6 h. `consecutive_failures` is
   kept in `account_limit_collector_state`.
-- **Signed out or invalid.** `SignedOut` or `Invalid` (401/403) records
+- **Signed out or invalid.** `SignedOut` or `Invalid` (a 401) records
   `signed_in = signed_out/invalid` in `account_credential_facts`. The
   scheduler then stops that collector for the account until the credential
   changes. It detects the change from the registry's modification time and
   the vault sync generation; it does not poll the provider to find out.
+- **No usage scope.** A `403` from a usage endpoint (`NoUsageScope`: the
+  credential may not read it, though it may still serve inference) is not
+  a verdict on the credential. It records `last_outcome = unsupported` with
+  `last_error_code = no_usage_scope` and looks again after `max-interval`;
+  nothing is stopped and no signed-in state is written.
 - **Drift.** `Drift` records `last_outcome = drift`, backs off 6 h, and
-  surfaces as "collector needs update" on the dashboard. Once the opt-in
-  breakage telemetry entry of [Planned Changes](#planned-changes) lands, an
-  operator who has opted in also reports it, payload-free, through the
-  [Breakage Ingestion API](Breakage-Ingestion-API.md).
+  surfaces as "collector needs update" on the dashboard. An operator who
+  has opted in also reports it, payload-free, through the
+  [Breakage Ingestion API](Breakage-Ingestion-API.md) (see
+  [Breakage telemetry](#breakage-telemetry), AL22).
 
 **Manual refresh** (AL11: REST, CLI, the WebUI button) enqueues the account at the
 head of the queue. It is still subject to `backoff_until` and to the global
@@ -1130,6 +1309,23 @@ cap. A refresh blocked by backoff answers with that reason and the time it
 ends; it does not call. Manual refresh works when `refresh-enabled` is off.
 Enabling refresh means enabling the _unattended_ part only; a manual
 refresh is an explicit operator action.
+
+As built (AL11): the daemon runtime installs its scheduler into
+`ah_rest_server::account_limits::manual::ManualRefresh`, which the REST
+routes drive. A POST decides without any provider call whether the refresh
+can run (`AccountLimitsScheduler::prepare_refresh`): `409` with the reason
+when the collector is backing off or stopped, when this device has spent the
+per-host cap of the current minute (`host_cap`, with the time a call frees
+up, so a looping client is refused before anything runs), when no collector supports the
+account (`no_collector`), or when its credential cannot be handed to one
+(`credential_unavailable`, with a detail such as `credential_encrypted`).
+Otherwise it answers `202 {refresh_id}` and makes the call on a background
+task (`run_refresh`), cheapest collector first, under the per-host cap. A
+manual refresh does not apply rule 5: the operator asked for the provider's
+own reading, so fresh proxy observations do not suppress the call. An expired
+access token ends as `awaiting_agent_refresh`; nothing renews it. A second
+POST for an account whose refresh is still running answers that refresh's
+id. A server has no scheduler, so its refresh routes answer `503`.
 
 #### Never logs in
 
@@ -1145,15 +1341,224 @@ say which is which.
   `ah-account-limits` contains `ah-credentials` or any crate that depends
   on it. A collector in that crate cannot name a login driver, and it never
   receives a refresh token (see [Collectors](#collectors)).
-- **Behavioural, for the scheduler and the browser collector.** The
-  scheduler (in `ah-rest-server`) and the browser collector (in `ah-cli`)
-  live in crates that can reach the login drivers. Their guarantee is that
+- **Behavioural, for the scheduler, the browser collector and the
+  agent-screen collector.** The scheduler (in `ah-rest-server`) and the
+  browser and agent-screen collectors (in `ah-cli`, which launches the
+  agents) live in crates that can reach the login drivers. Their guarantee is that
   they never call them: the scheduler holds no `RefreshOrchestrator` and no
   escalation surface, and the tests drive them against fixtures that answer
   with a login page or a 401 and assert that no login flow, input event or
   form submission happened. These tests catch a regression on the paths
   they drive. They do not prove that no other path exists, and the spec
   does not claim they do.
+
+### Collector health
+
+Serves: AL-AREQ9, AL-AREQ10, AL-AREQ11.
+
+Providers change their pages, screens and response bodies without notice,
+and they run A/B tests and canaries, so two accounts can see different
+shapes on the same day. Three mechanisms keep the collectors honest about
+this: each parser recognises the variants it knows and refuses the rest
+(AL24); a small share of refreshes also exercises a fallback, so that a
+broken fallback is found before it is needed (AL23); and an operator who
+opts in reports breakage to the maintainers (AL22).
+
+#### Variant recognition
+
+A **variant** is one known shape of a surface: a version of a page, a
+screen layout of an agent version, a form of a response body. It applies
+to:
+
+- the browser collectors (the in-page JSON and the DOM, AL13);
+- the agent-screen collectors, both routes (AL19);
+- the three usage body parsers (AL8), which today know one variant each.
+
+The header parser has no variants: a header's name is its schema, and an
+absent family yields no reading rather than a different one. The
+agent-message patterns of AL19b do not either: a line that matches no
+pattern is ordinary output, not drift.
+
+The rules:
+
+1. **Declared.** Each parser declares its known variants as a static list,
+   each with an id, a recogniser and a parse function. Each id is
+   registered for its surface in the breakage registry
+   (`ah_breakage_report::registry`, variant grammar `^[a-z][a-z0-9_]{0,23}$`),
+   server first ([Breakage-Ingestion-API.md § Registry](Breakage-Ingestion-API.md#registry)).
+2. **Recognised by structure, before any value is read.** A recogniser
+   looks only at anchors: which JSON members are present and their types,
+   which of the collector's logical page elements exist, the fixed labels
+   and layout markers of a screen. It never reads a value. An agent's
+   version is a hint for which variant to try first, never a proof: a
+   version with no variant of its own still parses when the anchors of a
+   known variant match, because vendors often leave a screen unchanged.
+3. **Exactly one.** If no variant matches, the collection yields
+   `Drift` with `error_class = unknown_variant`. If more than one matches,
+   it yields the same: an ambiguity is never resolved by list order. A
+   test proves that the fixture of each known variant matches exactly one
+   recogniser.
+4. **Then parsed strictly.** A recognised variant whose parse fails yields
+   `Drift` with the field class (`missing_field`, `type_mismatch`, …) and
+   `variant = <id>`.
+5. **No partial reading.** A collection that ends in `Drift` records no
+   window, not even the windows that parsed: a window read from an
+   shape that did not parse in full may carry the wrong label. This extends the existing
+   body-parser rule ("yields `Drift` and records nothing").
+6. **Visible.** The collector state gains `last_variant` (the id, or
+   `unknown`). REST lists it in `collectors[]`, and
+   `ah credentials status <account>` prints it beside the collector's
+   outcome. A change of variant for an account is logged at info level,
+   with the two ids only.
+7. **A/B tests and canaries.** Each shape a provider serves to some
+   accounts becomes a known variant once it is added, so accounts on
+   different arms both parse. An unknown variant on one account affects
+   only that account's collector. Variants are never removed
+   automatically; the registry is append-only, and retiring one is a code
+   change that deletes its fixture.
+8. **Adding a variant** is one fixture (the recorded shape with invented
+   values), one recogniser, one parse function and one registry entry.
+
+#### Fallback exercise
+
+A fallback that runs only when the primary path fails is tested only on
+the day it is needed. With a configured probability, a successful
+scheduled refresh therefore also runs one lower-ranked fallback for the
+same account, compares the two readings, and records the result.
+
+```toml
+[credentials.account-limits.fallback-exercise]
+# This device's class. Set it explicitly; it is never inferred from the build
+# profile, a source checkout or the environment.
+device-class = "production"    # or "development"
+# Probability that a successful scheduled refresh also exercises one fallback.
+# Unset: 0.0 on a production device, 0.2 on a development device.
+# ratio = 0.0
+# At most this many exercise runs per device per day.
+max-per-day = 12
+```
+
+`device-class` is the only thing that makes a device a development
+machine. An operator (or a developer's dotfiles) sets it on the machines
+where they want early warning. `ratio` overrides the class default; a value
+outside `[0, 1]` is a configuration error, and the resolved ratio is then 0. A repository's `.agents/config.toml` must not raise either, because a
+raised ratio means more unattended provider traffic from the operator's
+accounts. Both are declared with `security_critical_keys!` in
+`crates/ah-config-types/src/policy_floor.rs`, as the `[breakage-reports]`
+keys are: `device-class` as `Monotonicity::Ladder(&["development",
+"production"])`, so an untrusted scope may only set `production`, and
+`ratio` as `Monotonicity::TrustedScopesOnly` (the macro has no numeric
+order), so an untrusted scope's value is ignored and reported. `max-per-day`
+is an ordinary key.
+
+**Which refreshes.** Only a scheduled refresh whose primary collector (the
+highest-ranked collector that ran for the account) succeeded. A manual
+refresh never exercises: the operator is waiting for it. One Bernoulli
+draw per qualifying refresh, from an injected random source.
+
+**Which fallback.** The candidates are the lower-ranked active collectors
+(`agent_screen`, `browser_page`) that are enabled on this device
+(`collectors`, `agent-screen-enabled`, `browser-enabled`), support the
+account, and are not backing off. The least recently exercised candidate
+for the account runs. An exercise never enables a disabled collector and
+never bypasses pacing, the per-host cap, the profile lock or the shared
+throttle state; when pacing defers it for more than an hour, it is
+dropped rather than queued.
+
+**What happens to the reading.** The fallback's observation is compared
+with the primary's and then discarded: it is written to neither
+`account_limit_windows` nor the history. An exercise must not change what
+selection and the dashboard read. The fallback's own collector state is
+updated as for any run (`last_outcome`, `last_success_at_ms`,
+`last_variant`), so the dashboard shows the fallback's health, and a
+`Drift` backs it off and is reported like any other drift.
+
+**Comparison.** For every `(window_kind, scope)` that the fallback's
+`expected_windows` names:
+
+- a window present in both readings agrees when `used_percent` differs by
+  at most 3 percentage points, the reset times differ by at most the
+  fallback variant's declared reset precision (at least 2 minutes; a screen
+  that prints "in 3 hr" has hour precision), and both or neither are
+  `limited`;
+- a window whose reset falls between the two observations is skipped (it
+  rolled over in between);
+- a window the fallback should have produced and did not is a
+  disagreement.
+
+The outcome, `agree` or `disagree`, is stored as `last_exercise_outcome`
+and `last_exercise_at_ms` in the fallback's collector state, and a
+disagreement is logged at warn level with the window kind, the scope and
+the name of the field that differed, never the values. Usage can move
+between two readings, so one disagreement means little; after three
+consecutive disagreements the dashboard shows "disagrees with
+<primary collector>" on the fallback. Report contract v1 has no class for
+a disagreement, so disagreements are not reported to the maintainers until
+one is added ([Open Question 8](#open-questions)).
+
+**Cost.** An exercise spends no model quota (AL-AREQ11). It does add
+traffic: an agent-screen exercise makes one usage call through the agent,
+and a browser exercise loads a page, which counts toward the provider's
+anti-abuse budget for the profile. That is why the production default is 0.
+
+#### Breakage telemetry
+
+The contract, the consent gate, the daemon outbox and the sender belong to
+[Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (§ Client, BI5 and
+BI5b), and § Account limits handoff there is what this campaign implements
+against (AL22). Reporting is configured only by that spec's
+`[breakage-reports]` keys; account limits adds no key. With reporting off,
+no event is built or submitted. This section names, per collection path,
+what account limits reports and from where, including the two paths that
+postdate the handoff (the header parser and the agent screens).
+
+| Collection path | Surfaces                                                                                                                    | Field paths                                                                                   | Submitted by                                                                 |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `proxy_header`  | One per header family the parser reads (Anthropic unified, Anthropic API key, Codex, OpenAI-compatible), registered by AL22 | The header name from the parser's table, lower-cased                                          | The proxy recorder, over the daemon's local outbox route                     |
+| `proxy_body`    | `anthropic.oauth_usage`, `openai_chatgpt.wham_usage`, `google_code_assist.retrieve_user_quota` (registered by BI1)          | Expected members only, built through `FieldPath`                                              | The proxy recorder (`record_usage_body`), over the local outbox route        |
+| `provider_api`  | The same three, and the AL12b, AL14 and AL20 collectors' surfaces as they land                                              | Expected members only                                                                         | The scheduler, in process                                                    |
+| `browser_page`  | Named by AL13                                                                                                               | The collector's logical field (`usage_meter.used`), never a selector                          | The browser collector, over the local outbox route                           |
+| `agent_output`  | One per agent screen (AL19), for example `anthropic.claude_code_usage`                                                      | The driver's anchor or pattern id, one segment (`codex_status_limits_row`); never screen text | The scheduler, in process; `client.component_version` is the agent's version |
+
+What is reported:
+
+- every `Drift`, on every path, including one found by a fallback
+  exercise (an exercise is not marked as such: no field exists for it and
+  none is needed);
+- on `proxy_header`, only a value the parser reads and rejects: a
+  `-utilization` outside `[0, 1.5]` (`value_out_of_range`), a reset that is
+  not a number (`type_mismatch`). Labels and `-status` values the parser
+  deliberately ignores (see [Rank 1](#rank-1-passive-recording-in-the-proxy))
+  are not breakage;
+- the persistent HTTP classes, under the handoff's rules.
+
+What is never reported: the outcomes the handoff excludes (`SignedOut`,
+`Invalid` other than its persistent rule, `Unsupported`,
+`CredentialExpiredAwaitingAgentRefresh`, transport failures without a
+status), the requests collection mode refused (they stay in the local
+collector state), and fallback disagreements (until
+[Open Question 8](#open-questions) is answered).
+
+Privacy rules, which restate the Breakage Ingestion API's non-negotiable
+constraint (BI-AREQ2) in this subsystem's terms:
+
+1. A drift detail is built by the parser at the point it fails, from its
+   own static knowledge (`FieldPath::push_key` takes a `&'static str`).
+   Nothing is derived from the body, the page or the screen afterwards.
+2. No report carries a body, a header value, page or screen text, a CSS
+   selector, a URL or query, an account id, an email, an organization
+   name, a device id, a usage value, a reset time or a refused request
+   path. The browser runtime's value-bearing `details` are never
+   forwarded.
+3. Events are submitted only by unsandboxed processes. A capture wrapper
+   inside a sandbox (sink (b)) holds a session capability token, which the
+   outbox route refuses so that an agent cannot fabricate reports under
+   the operator's installation; such a wrapper's drift is therefore not
+   reported, and the same drift is seen by unsandboxed launches and by the
+   active collectors.
+4. Volume is bounded by the client's hourly aggregation (at most 32 keys
+   an hour, `occurrences` rounded down to a power of ten), so a passive
+   path that fails on every response sends one report an hour.
 
 ### Multi-device synchronization
 
@@ -1365,9 +1770,9 @@ server alike:
 | `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms}], no_limit_source: bool, credential_summary?}]}`. Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3 |
 | `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `GET /account-limits/{account_id}/history`  | History rows. Query: `window_kind`, `scope`, `since_ms`, `until_ms`, `limit` (≤ 5000). AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started`, `refresh_finished` (`{account_id, outcome}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                                                                                   |
-| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}`. Answers `202 {refresh_id}`, or `409 {reason: "backoff", until_ms}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                 |
+| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                                                                                                                                                          |
+| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`. AL15                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
@@ -1572,8 +1977,19 @@ OPTIONS
 ```
 
 AL4 delivers the read-only command: the table, `--json`, `--watch`,
-`--provider`, `--agent` and `--sort`. AL11 adds `--refresh` and the
-`refresh-usage` alias; AL18 adds `--history`.
+`--provider`, `--agent` and `--sort`. AL11 adds `--refresh` (with
+`--timeout-seconds`) and the `refresh-usage` alias; AL18 adds `--history`.
+
+As built (AL11): `--refresh` lists the selected accounts, opens the event
+stream, posts one `POST /account-limits/{account_id}/refresh` per account
+(retrying a `503` while a daemon it has just started brings its scheduler
+up: one grace of at most 20 s for the whole command, never past the
+timeout), waits for each `refresh_finished` within the timeout, and then
+prints the view as without `--refresh`. Each account's outcome is one
+line on stderr in plain words, so `--json` stays the list alone; an account
+that cannot be refreshed (no collector, a setup token, a backoff, an
+expired access token) is reported, not an error. With no daemon reachable it
+prints the stored state and exits non-zero.
 
 The default table has one row per account and one column per common window
 (as revised by AL4b, below):
@@ -1586,7 +2002,7 @@ claude:ci-key (anthropic-api)  -     —           —          —             
 codex:team-1                   -     12% ↺4h40m  97% ↺18h   -                now          OAuth access · 6h left   -                  28m api
 grok:web                       -     —           —          —                no data yet  session · 9d left        9d · none          —
 amp:main                       -     -           -          no limit source  unknown      -                        -                  -
-— no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh` once AL11 lands
+— no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh`
 ```
 
 `↺` precedes the time until reset. A rolled-over window prints
@@ -1662,7 +2078,9 @@ A Claude setup token (`CLAUDE_CODE_OAUTH_TOKEN`) carries no
 no tier until a collector reports one. The provider API collectors (AL12;
 for example Gemini's `currentTier`) and the browser collectors (AL13, the
 provider's plan page) store the plan they read in their facts rows; until
-then the PLAN column is hidden when no listed account has a tier.
+then the PLAN column is hidden when no listed account has a tier. The
+Anthropic usage body names no plan, so `anthropic.oauth_usage` stores none:
+a Claude login's tier stays the stored `subscriptionType`.
 
 **Transport.** The command connects to the local daemon. If the daemon is
 not running, it is started by the existing auto-daemonization path
@@ -1694,8 +2112,8 @@ is an error that says so; the reader never migrates it.
 **`ah credentials refresh-usage`** stays as a compatibility alias for
 `ah credentials status --refresh [ACCOUNT]`. Its foreground loop is removed.
 The `--once` flag is accepted and ignored. A manual pass no longer requires
-the opt-in
-([issue](../issues/2026-10-21-cli-credentials-spec-omits-refresh-usage.org)).
+the opt-in (milestone AL11 resolved the issue that recorded the old
+behaviour).
 `ah credentials verify --json` keeps its `usage` object, now read from the
 store.
 
@@ -1804,9 +2222,27 @@ Provider endpoints are replaced by **fixture providers** in
 - `/api/monitor/usage/quota/limit` (Z.ai);
 - HTML fixture pages for claude.ai Settings > Usage, chatgpt.com and the
   Cursor dashboard, each including a "signed out" variant that redirects to
-  a login page;
+  a login page, and one fixture per known page variant plus an unknown one
+  (AL24);
 - inference endpoints that return the Anthropic unified and Codex header
-  families on 200 responses, for the proxy tests.
+  families on 200 responses, for the proxy tests. They count their calls,
+  and every agent-screen test asserts that count is zero (AL-AREQ11).
+
+The agent-screen collector (AL19) has two kinds of fixture. **Screen
+fixtures** are terminal snapshots (the emulator's text grid) of each known
+variant of each screen, and of an unknown one, with invented values; the
+screen parsers are tested on them directly. A **fixture agent**
+(`crates/mock-agent`, extended) renders a scripted screen in a
+pseudo-terminal, makes its usage call to the fixture provider, and can be
+told to show a login screen, an unknown screen, or to send a prompt at
+startup; the driver, collection mode and the pacing are tested against it.
+Where the real agent binaries are installed (the development shell), a
+further test drives each real agent against the fixture provider through
+its base-URL override and asserts the same zero inference count. The
+fixture agent stands in for the real agents in the required tests because
+the real agents are not installed on every runner, and their screens and
+startup calls change with each release (external determinism); the
+real-agent test is what catches such a change before the operator does.
 
 Each fixture is scriptable through a control endpoint. It can be told to
 answer 429 with `Retry-After`, 401, a drifted body or a login redirect, and
@@ -1849,7 +2285,9 @@ pass is not feasible (duration reduction).
 
 Each item below needs a decision. The first five are design decisions,
 proposed here and open to the developer. The sixth names facts that the
-milestones must confirm before their parsers ship.
+milestones must confirm before their parsers ship. Items 7 to 10 came with
+the 2026-10-23 follow-ups ([Collector health](#collector-health) and the
+agent-screen collector).
 
 1. **Decision Needed (SDS owner): the WebUI cookie on the refresh `POST`s.**
    Should the WebUI cookie be accepted for the two refresh `POST`s?
@@ -1859,11 +2297,28 @@ milestones must confirm before their parsers ship.
      authenticated `GET`.
    - Option C: refresh is not offered in the WebUI, only in the Electron app
      and the CLI.
-2. **Decision Needed: a setup token for `/api/oauth/usage`.** Should the
-   Anthropic usage endpoint be called with a `claude setup-token`
-   credential? It is unconfirmed whether that inference-scoped token is
-   accepted. If it is not, Claude accounts that hold only a setup token rely
-   on proxy headers and the browser page.
+
+   Until it is decided, AL11 implements Option A behind the constant
+   `OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS` in
+   `crates/ah-rest-server/src/data_auth.rs` (`RefreshPostCookieRule`;
+   Option C is the other variant, so either decision is a one-line change).
+
+2. **Answered (AL12, 2026-10-23): a setup token for `/api/oauth/usage`.**
+   The collector never calls the endpoint with a `claude setup-token`
+   credential, because Claude Code does not either. In the Claude Code
+   2.1.300 client, `fetchUtilization` returns without a request unless the
+   credential's scopes include `user:profile`; a `/login` credential is
+   granted `user:profile`, `user:inference` and more, while the
+   `CLAUDE_CODE_OAUTH_TOKEN` credential is built with the default scopes
+   `["user:inference"]`. Whether the server would accept one is therefore
+   not tested, deliberately: an unexpected 401 would mark a working
+   inference credential invalid. A login whose stored scopes lack
+   `user:profile` is not called either, and a `403` from the endpoint is
+   recorded as `no_usage_scope` (like an unsupported collector), never as
+   `invalid`: such a credential still serves inference. Claude accounts that hold only a setup
+   token rely on proxy headers and, later, the browser page; `ah
+credentials status --refresh` says so for each such account. Whether the
+   agent-screen collector can read them is item 7.
 3. **Decision Needed: the `refresh-enabled` default.** It is off here,
    following the existing `credentials.usage-refresh.enabled` and the
    operator's "opt-in". Rank-2 collectors cost no tokens, so the developer
@@ -1906,11 +2361,72 @@ milestones must confirm before their parsers ship.
    - the Copilot and Cursor endpoints;
    - the claude.ai and chatgpt.com in-page JSON paths;
    - the grok.com rate-limits call;
-   - the Z.ai quota endpoint.
+   - the Z.ai quota endpoint;
+   - the layouts of Claude Code's `/usage` and Gemini CLI's `/stats`
+     screens, whether `claude -p /usage` runs without a model call, and
+     each agent's startup calls (the collection-mode allow-lists), all
+     from AL19's runs.
+
+7. **Decision Needed: a route for Claude setup-token-only accounts.** A
+   setup token cannot read `/api/oauth/usage` (item 2), and Claude Code's
+   `/usage` reads through the same scope gate, so the agent-screen
+   collector most likely cannot read such an account either (see
+   [Rank 3, active](#rank-3-active-the-agents-own-usage-screens); AL19's
+   live step confirms it).
+   - Option A (proposed): accept the gap. Such an account is read from the
+     proxy's headers whenever it is used, and from the browser page when it
+     has a browser session; the dashboard says "no refresh source" for it
+     otherwise, as today.
+   - Option B: an opt-in, per-account probe that sends one minimal
+     inference request (the smallest model, one output token) and reads
+     the unified limit headers of its response. It spends a little model
+     quota, so it is an explicit exception to AL-AREQ11 that the operator
+     enables per account.
+   - Option C: the operator also signs the account in with `/login`, and
+     the usage collectors use that credential while agents keep the setup
+     token. A login's access token expires within hours and the collectors
+     never refresh it, so this works only while an agent on the device
+     keeps that login fresh.
+   - Option D (to investigate, **U**): a non-inference Messages API call
+     whose response may carry the unified headers, such as token counting.
+     Whether it carries them, accepts a setup token and is free of rate
+     limit cost is unconfirmed; finding out needs one live call.
+
+8. **Decision Needed (owner of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md)):
+   reporting a fallback disagreement.** Report contract v1 has no error
+   class for "two collection paths read different values", and an
+   `agent_output` report may name only a single-segment pattern id, so a
+   disagreement cannot be sent today without misusing a class.
+   - Option A (proposed): an additive v1 class, `source_disagreement`,
+     with `changed_fields` naming the window's logical field (for example
+     `weekly.used_percent`) and `observed = out_of_range`, on the exercised
+     fallback's surface, with the path rule for each collection path stated
+     by that spec. It carries no value and no delta. Deployed server first;
+     AL23 reports through it once it is deployed.
+   - Option B: disagreements stay local (the collector state and the
+     dashboard), and only drift is reported.
+
+   This spec does not edit the Breakage Ingestion API; the class is that
+   spec's to add.
+
+9. **Decision Needed: the exercise defaults.** Proposed: a ratio of 0 on a
+   production device and 0.2 on a development device, at most 12 exercise
+   runs per device per day. A development device with 6 accounts on the
+   30-minute base interval makes up to about 288 scheduled refreshes a
+   day, so it draws up to about 58 exercises, and the daily cap holds it
+   at 12; the
+   operator may prefer a lower ratio, a per-collector ratio (agent screens
+   cost less than the browser), or a higher cap.
+
+10. **Decision Needed: the `agent-screen-enabled` default.** Proposed: off,
+    like `browser-enabled`, because it starts agent processes on the device.
+    The agent-screen collector spends no model quota and needs no browser
+    profile, so the developer may prefer it on whenever `refresh-enabled`
+    is on.
 
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL21 in
+All of this document is planned work. Milestones AL1-AL24 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -1924,16 +2440,28 @@ the collectors follow:
    link to the dashboard (AL7), passive recording of the agents' own
    usage-call bodies (AL8), and selection and the wait-out reading the
    store (AL9).
-3. **Active collection (AL10-AL14).** The scheduler in device daemons
-   (AL10), manual refresh on every surface (AL11), the provider API
-   collectors for Claude, ChatGPT and Gemini (AL12), the browser collectors
-   (AL13), and Copilot and OpenRouter with the coverage table (AL14).
-4. **Multi-device synchronization (AL15-AL17).** The ingest endpoint and
-   the proxy buffer sink (AL15), workstation sync with the server (AL16),
-   and executor and remote-proxy reporting (AL17).
-5. **Deferrable (AL18-AL21).** History retention tiers and `--history`
-   (AL18), the agent-output collector (AL19), the DeepSeek, Kimi and Z.ai
-   collectors (AL20), and the Electron menu entry and notifications (AL21).
+3. **Active collection (AL10-AL14, AL19).** The scheduler in device
+   daemons (AL10), manual refresh on REST and the CLI (AL11) and the WebUI
+   button (AL11b), the provider API collectors for Claude (AL12) and
+   ChatGPT and Gemini (AL12b), the agent-screen collector (AL19, pulled
+   ahead of AL13 on 2026-10-23), the browser collectors (AL13), and Copilot
+   and OpenRouter with the coverage table (AL14).
+4. **Collector health (AL24, AL22, AL23).** Variant recognition in the
+   fallback and body parsers (AL24), the opt-in breakage telemetry client
+   (AL22) and the fallback exercise (AL23); see
+   [Collector health](#collector-health).
+5. **Multi-device synchronization (AL15-AL17).** The ingest endpoint and
+   the proxy buffer sink (AL15, pulled ahead for AL2c), workstation sync
+   with the server (AL16), and executor and remote-proxy reporting (AL17).
+6. **Deferrable (AL18, AL19b, AL20, AL21).** History retention tiers and
+   `--history` (AL18), the passive agent limit messages (AL19b), the
+   DeepSeek, Kimi and Z.ai collectors (AL20), and the Electron menu entry
+   and notifications (AL21).
+
+The 2026-10-23 re-prioritization set the queue after the Claude
+manual-refresh path as AL11b, AL12b, AL19, AL13, AL14, AL24, AL22, AL23,
+AL16, AL17, AL18, AL19b, AL20, AL21. None of these delays the first visible
+limits, which AL1-AL12 already provide.
 
 As each milestone lands, the corresponding section here moves to
 present-tense description, and the Implementation Status table is updated.
@@ -1949,7 +2477,7 @@ When the milestones complete, the following follow-ups apply:
   `limit_reset.rs` module documentation is updated to `-reset-at`, which
   Codex sends today.
 
-Backlog (enhancement, deferrable milestone AL22):
+Opt-in breakage telemetry (milestone AL22):
 
 - ☐ **Opt-in breakage telemetry (AL22).** Report collector drift (and the
   persistent HTTP failures listed there) through the
@@ -1957,10 +2485,11 @@ Backlog (enhancement, deferrable milestone AL22):
   provider change fleet-wide instead of waiting for an operator to file it
   by hand. The contract, the validator and the client outbox belong to that
   spec (milestones BI1, BI1b, BI5 and BI5b); this campaign implements the
-  wiring against its § Account limits handoff: `DriftDetail` on `Drift`, a
-  typed status class on the HTTP failures, the scheduler, the proxy
-  recorder and the browser collector submitting to the daemon outbox, and
-  never forwarding the browser runtime's value-bearing `details`. Until
-  it lands, and on installations that have not opted in, parser drift is
-  still recorded by hand as an issue with the response shape (values
-  replaced).
+  wiring against its § Account limits handoff, extended here to the header
+  parser and the agent screens ([Breakage telemetry](#breakage-telemetry)):
+  `DriftDetail` on `Drift`, a typed status class on the HTTP failures, the
+  scheduler, the proxy recorder and the browser collector submitting to
+  the daemon outbox, and never forwarding the browser runtime's
+  value-bearing `details`. Until it lands, and on installations that have
+  not opted in, parser drift is still recorded by hand as an issue with the
+  response shape (values replaced).

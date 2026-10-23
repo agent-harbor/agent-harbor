@@ -6764,7 +6764,7 @@ impl AgentStartArgs {
     /// capture stack read. Under a grant that is sound for an *explicit*
     /// relaxation, because the launch is refused outright; it is **not** sound for
     /// an *absent* key the grant floor merely pins. See M17 residual 1 in
-    /// `platform/specs/Third-Party-Web-Integration.milestones.org`.
+    /// `platform/specs/Third-Party-Web-Integration.part3-M16-M20a.milestones.org` §M17 "Third-party-grant policy floor in the configuration engine".
     fn enforce_third_party_policy_floor(&self) -> anyhow::Result<()> {
         use ah_config_types::policy_floor::{
             KeyRequest, ScopeRef, SecurityCriticalKey, SecurityValue, SessionPolicy,

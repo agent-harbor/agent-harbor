@@ -1,0 +1,25 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-screen-activity"
+description = "Screen Activity Archive building blocks: change detection and pixel-only window detection through GuiAssert's vision verbs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Every pixel computation (SSIM, segmentation, window detection) is a
+# GuiAssert vision verb run through the binding; this crate holds only Agent
+# Harbor's policy over the results.
+ah-desktop-guiassert = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The tests run the real `guiassert-fixture` and record a skip when it is
+# absent (and fail instead under AH_REQUIRE_GUIASSERT_FIXTURE=1).
+ci-skip-tracker = { workspace = true }
+tempfile = { workspace = true }
+which = { workspace = true }

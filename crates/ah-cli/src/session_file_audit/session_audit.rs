@@ -68,8 +68,9 @@ use super::structure::{
 };
 use crate::session_file_cmd::{
     NativeReadError, NativeReadOptions, NativeSessionRead, SessionFileAgent, read_ahr_events,
-    read_native_session, reads_jsonl, write_timeline_to_ahr,
+    read_native_session, reads_jsonl,
 };
+use crate::session_import::{convert_native_read, write_frames_to_ahr};
 
 /// One session to audit: a file, or one session of a SQLite store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,19 +588,19 @@ pub(crate) async fn audit_session(
     }
 }
 
-/// Write the session's timeline as AHR and read it back. Returns the number
-/// of events the timeline should yield (its events, plus the `SessionInfo`
-/// the writer adds when none of them names the session) and the number read
-/// back.
+/// Convert the session with the import pipeline
+/// ([`crate::session_import::convert_native_read`], the conversion `ah
+/// session import` writes), write its frames as AHR and read them back.
+/// Returns the number of frames the conversion produced and the number of
+/// agent events read back. The origin host is a fixed placeholder: the dry
+/// run reports no provenance values.
 fn convert_to_ahr(session: &NativeSessionRead, scratch: &Path) -> anyhow::Result<(u64, u64)> {
     let output = scratch.join("audit.ahr");
     // A leftover from a session that died mid-conversion.
     let _ = std::fs::remove_file(&output);
-    let expected = session.timeline.events.len() as u64
-        + u64::from(!crate::session_file_cmd::timeline_names_session(
-            &session.timeline,
-        ));
-    let written = write_timeline_to_ahr(&session.timeline, &output);
+    let converted = convert_native_read(session, "audit".to_string())?;
+    let expected = converted.frames.len() as u64;
+    let written = write_frames_to_ahr(&converted.frames, &output);
     let read_back = written.and_then(|_| read_ahr_events(&output));
     let _ = std::fs::remove_file(&output);
     let read_back = read_back?

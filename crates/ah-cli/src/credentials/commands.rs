@@ -230,6 +230,14 @@ pub enum CredentialCommands {
         /// Keep the view live over the daemon's event stream until Ctrl-C.
         #[arg(long)]
         watch: bool,
+        /// Ask the daemon to refresh the listed accounts from their providers
+        /// first (even with unattended refresh off), wait for it, then print
+        /// the refreshed view. Says per account why one was not refreshed.
+        #[arg(long)]
+        refresh: bool,
+        /// The longest wait for `--refresh`, in seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
     },
     /// Remove an account and its credentials, or (with `--service`) a named
     /// service credential from the vault. An account whose login mailbox was
@@ -267,20 +275,25 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
     },
-    /// Refresh browser-backed usage telemetry for stored accounts
+    /// Refresh the usage limits of every account (or one) now: an alias of
+    /// `ah credentials status --refresh [ACCOUNT]`.
     #[command(name = "refresh-usage")]
     RefreshUsage {
-        /// Optional account name or alias to refresh
+        /// Optional account: `<agent>:<name>`, a registry name or an alias
         account: Option<String>,
-        /// Run one refresh pass and exit
+        /// Accepted for compatibility and ignored: a refresh is always one pass
         #[arg(long)]
         once: bool,
-        /// UsageRecord fixture JSON for deterministic tests
+        /// UsageRecord fixture JSON: records the fixture's readings as a
+        /// browser reading would (tests only; makes no refresh)
         #[arg(long, hide = true)]
         fixture_json: Option<PathBuf>,
         /// Emit JSON instead of human output
         #[arg(long)]
         json: bool,
+        /// The longest wait for the refresh, in seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
     },
     /// Re-authenticate an account by re-running acquisition
     Reauth {
@@ -1147,6 +1160,8 @@ impl CredentialsArgs {
                 sort,
                 json,
                 watch,
+                refresh,
+                timeout_seconds,
             } => {
                 crate::credentials::status::run_status(
                     &credentials_config,
@@ -1157,6 +1172,8 @@ impl CredentialsArgs {
                         sort,
                         json: json || self.json,
                         watch,
+                        refresh,
+                        refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
                     },
                 )
                 .await
@@ -1218,19 +1235,39 @@ impl CredentialsArgs {
             }
             CredentialCommands::RefreshUsage {
                 account,
-                once,
+                // Accepted and ignored (`specs/Account-Limits-Dashboard.md`
+                // § CLI): the foreground loop it selected against is gone.
+                once: _,
                 fixture_json,
                 json,
-            } => {
-                crate::credentials::usage_refresh::run_refresh_usage_command(
-                    &credentials_config,
-                    account.as_deref(),
-                    once,
-                    fixture_json.as_deref(),
-                    self.json || json,
-                )
-                .await
-            }
+                timeout_seconds,
+            } => match fixture_json {
+                Some(fixture_json) => {
+                    crate::credentials::usage_refresh::record_fixture_usage(
+                        &credentials_config,
+                        account.as_deref(),
+                        &fixture_json,
+                        self.json || json,
+                    )
+                    .await
+                }
+                None => {
+                    crate::credentials::status::run_status(
+                        &credentials_config,
+                        crate::credentials::status::StatusOptions {
+                            account,
+                            provider: None,
+                            agent: None,
+                            sort: crate::credentials::status::StatusSort::Provider,
+                            json: self.json || json,
+                            watch: false,
+                            refresh: true,
+                            refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
+                        },
+                    )
+                    .await
+                }
+            },
             CredentialCommands::Reauth {
                 account,
                 passphrase,

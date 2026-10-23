@@ -363,7 +363,7 @@ impl GooseSessionWatcher {
     /// A line that is not a JSON object, or a message without a `role` or a
     /// `content` array, fails to parse (`specs/Native-Session-Migration.md`
     /// R2).
-    fn parse_entry(
+    pub fn parse_entry(
         &self,
         line_offset: u64,
         json_line: &str,
@@ -570,6 +570,9 @@ impl GooseSessionWatcher {
     ///
     /// A `user` row holding only goose's own `<turn-context>` envelope is not
     /// projected at all; see [`Self::is_turn_context_envelope`].
+    ///
+    /// [`Self::project_sqlite_block`] is the same projection for a block the
+    /// caller has not deserialized.
     fn content_block_to_entry(
         block: GooseStoredContentBlock,
         role: &str,
@@ -640,6 +643,24 @@ impl GooseSessionWatcher {
                 })
             }
             GooseStoredContentBlock::Unsupported => None,
+        }
+    }
+
+    /// Project one block of a Goose SQLite `messages.content_json` array, as
+    /// the SQLite watcher does: `None` for a block that maps to no entry (a
+    /// variant this projection does not model, or goose's own
+    /// `<turn-context>` row), and [`SessionEntryType::Unknown`] for a block
+    /// that does not deserialize.
+    ///
+    /// `ah session import` converts a stored session block by block with it,
+    /// and keeps a block that yields `None` or `Unknown` as a raw record
+    /// (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+    pub fn project_sqlite_block(block: &serde_json::Value, role: &str) -> Option<SessionEntryType> {
+        match serde_json::from_value::<GooseStoredContentBlock>(block.clone()) {
+            Ok(block) => Self::content_block_to_entry(block, role),
+            Err(error) => Some(SessionEntryType::Unknown {
+                description: format!("Malformed Goose SQLite content block: {error}"),
+            }),
         }
     }
 

@@ -17,7 +17,11 @@
 //!
 //! # Mocks
 //!
-//! None. UI credentials are minted from the server's own `UiAuth` store (the
+//! Only the provider, in the manual-refresh tests (AL11): `ah-cred-test-server`
+//! replaces `api.anthropic.com` (no real accounts in CI, external determinism,
+//! blast radius on the operator's accounts), and the production refresh
+//! scheduler and Anthropic usage collector call it. Nothing else is mocked.
+//! UI credentials are minted from the server's own `UiAuth` store (the
 //! store the control socket mints into; the control socket's peer checks are
 //! tested against a real daemon in `crates/ah-cli/tests/daemon_rest.rs`), and
 //! session capability tokens from the server's own issuer, for a session
@@ -30,16 +34,23 @@ mod failure_log;
 
 use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
 
+use ah_account_limits::AnthropicOauthUsageCollector;
 use ah_account_limits::{
     CollectorOutcome, CredentialFacts, CredentialKindFact, FactorFact, LimitProvider, LimitSource,
     ObservationId, RefreshUrgencyFact, ResetBasis, SignedInState, VerifyResultFact, WindowKind,
     WindowObservation, WindowStatus, WindowValues,
 };
+use ah_config_types::account_limits::AccountLimitsSettings;
 use ah_credentials::{Account, CredentialsConfig, kind::CredentialKind, types::AccountRegistry};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{AccountLimitStore, CollectorStateRow, DEFAULT_TENANT_ID, Database, PoolConfig};
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+};
+use ah_rest_server::account_limits::manual::ManualRefresh;
+use ah_rest_server::account_limits::scheduler::{
+    AccountLimitsScheduler, DatabaseSessionActivity, FixedJitter, RegistryAccountSource,
+    SchedulerDeps, SettingsSource, SystemClock,
 };
 use ah_rest_server::{
     Server, ServerConfig,
@@ -76,6 +87,9 @@ const SECRET_MARKERS: [&str; 5] = [
 
 /// The device the "proxy" observes from.
 const PROXY_DEVICE: &str = "dev-al3-proxy-fixture";
+
+/// The device a manual refresh observes from (AL11).
+const REFRESH_DEVICE: &str = "dev-al11-daemon-fixture";
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -157,7 +171,9 @@ async fn seed_registry(credentials: &CredentialsConfig) {
                 "accessToken": SECRET_MARKERS[0],
                 "refreshToken": SECRET_MARKERS[1],
                 "expiresAt": 4_102_444_800_000_u64,
-                "scopes": ["user:inference"]
+                // A `claude /login` grant always includes `user:profile`,
+                // which the usage collector requires (AL12).
+                "scopes": ["user:inference", "user:profile"]
             }}),
         ),
         (
@@ -428,6 +444,22 @@ async fn start_server(api_key: Option<&str>) -> RunningServer {
 /// A server whose registry facts are derived on `facts_device` (AL6), when
 /// given; `None` derives nothing, as the AL3 tests expect.
 async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) -> RunningServer {
+    start_server_full(api_key, facts_device, None).await
+}
+
+/// A server like a device daemon's (AL11): its manual refresh runs on a real
+/// refresh scheduler, with `refresh-enabled` off (the default settings), the
+/// registry's accounts, and the production Anthropic usage collector pointed
+/// at `provider_url`.
+async fn start_server_with_refresh(provider_url: &str) -> RunningServer {
+    start_server_full(None, None, Some(provider_url)).await
+}
+
+async fn start_server_full(
+    api_key: Option<&str>,
+    facts_device: Option<&str>,
+    provider_url: Option<&str>,
+) -> RunningServer {
     let temp = tempfile::tempdir().expect("tempdir");
     let credentials = CredentialsConfig {
         storage_path: Some(temp.path().join("credentials")),
@@ -438,19 +470,43 @@ async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) ->
     let credentials_for_test = credentials.clone();
 
     let database_path = temp.path().join("daemon.sqlite");
+    let manual_refresh = ManualRefresh::default();
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
         database_path: database_path.to_string_lossy().to_string(),
         recordings_dir: Some(temp.path().join("recordings")),
-        credential_registry: Some(credentials),
+        credential_registry: Some(credentials.clone()),
         account_limits_device_id: facts_device.map(str::to_string),
         api_key: api_key.map(str::to_string),
+        account_limits_manual_refresh: manual_refresh.clone(),
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone())
         .await
         .expect("dependencies");
     let (state, _abort_handles) = deps.into_state_with_abort_handles();
+    if let Some(provider_url) = provider_url {
+        // What the daemon runtime installs (`crate::daemon::account_limits_scheduler`
+        // in ah-cli), over this server's own database.
+        let disabled: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+        let scheduler = AccountLimitsScheduler::new(SchedulerDeps {
+            database: Arc::clone(&state.db),
+            org_id: DEFAULT_TENANT_ID.to_string(),
+            device_id: REFRESH_DEVICE.to_string(),
+            settings: disabled,
+            accounts: Arc::new(RegistryAccountSource::new(credentials)),
+            sessions: Arc::new(DatabaseSessionActivity::new(
+                Arc::clone(&state.db),
+                DEFAULT_TENANT_ID,
+            )),
+            collectors: vec![Arc::new(AnthropicOauthUsageCollector::with_base_url(
+                provider_url,
+            ))],
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(FixedJitter(0.0)),
+        });
+        manual_refresh.install(Arc::new(scheduler));
+    }
 
     // The "proxy process": its own database handle on the migrated file.
     let proxy_db = Database::open_sqlite_path(&database_path, &PoolConfig::default())
@@ -2151,5 +2207,369 @@ async fn e2e_observations_batch_refuses_ui_unscoped_and_deviceless_credentials()
             .count(),
         0,
         "nothing was written"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// `ah-cred-test-server` as `api.anthropic.com`, on loopback.
+struct UsageProvider {
+    state: ah_cred_test_server::AppState,
+    url: String,
+    task: JoinHandle<()>,
+}
+
+impl UsageProvider {
+    async fn start() -> Self {
+        let state =
+            ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+        let (address, task) = ah_cred_test_server::serve(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            state.clone(),
+        )
+        .await
+        .expect("serve the usage fixture");
+        Self {
+            state,
+            url: format!("http://{address}"),
+            task,
+        }
+    }
+
+    fn calls(&self) -> u64 {
+        self.state.usage_calls().get("anthropic").copied().unwrap_or(0)
+    }
+
+    /// Answer `/api/oauth/usage` with the fixture body, its resets moved so
+    /// the windows are current (the stock body's resets are fixed dates,
+    /// which a real clock passes): the 5-hour window to `five_hour_reset_ms`,
+    /// the weekly windows to three days from now.
+    ///
+    /// The 5-hour reset must be the seeded proxy reading's (`seed_store`:
+    /// `seeded_at_ms + 3 h`). The merge rule orders readings by window
+    /// instance, `floor(reset_at / 5 h)`, before observation time, so a reset
+    /// an hour earlier than the seeded one falls in the previous instance
+    /// whenever a 5-hour boundary of the epoch lies between the two (one hour
+    /// in five), and the older proxy reading then stays the latest.
+    fn answer_with_current_windows(&self, five_hour_reset_ms: i64) {
+        let mut body = ah_cred_test_server::usage::anthropic_usage_body();
+        let five_hour_reset = chrono::DateTime::from_timestamp_millis(five_hour_reset_ms)
+            .expect("a representable reset")
+            .to_rfc3339();
+        let in_three_days = (chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339();
+        body["five_hour"]["resets_at"] = five_hour_reset.into();
+        for key in ["seven_day", "seven_day_opus", "seven_day_sonnet"] {
+            body[key]["resets_at"] = in_three_days.clone().into();
+        }
+        self.state
+            .set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+                ah_cred_test_server::usage::UsageFixture::Anthropic,
+                ah_cred_test_server::usage::UsageReply::json(body),
+            ));
+    }
+}
+
+impl Drop for UsageProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// `POST <url>` with `authorization` and an empty body.
+async fn post_refresh(
+    http: &reqwest::Client,
+    url: &str,
+    authorization: &str,
+) -> (StatusCode, Value) {
+    let (status, body, _) = read(
+        http.post(url)
+            .header(header::AUTHORIZATION, authorization)
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    let json = serde_json::from_str(&body).unwrap_or(Value::Null);
+    (status, json)
+}
+
+/// The next `refresh_finished` of `refresh_id` on `events`, after its
+/// `refresh_started`.
+async fn refresh_finished(events: &mut SseReader, refresh_id: &str, log: &mut FailureLog) -> Value {
+    let mut started = false;
+    loop {
+        let frame = events
+            .next_event(Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|| panic!("no refresh_finished for {refresh_id}"));
+        log.record(format_args!("{}", frame.raw));
+        let data = || frame_json(&frame);
+        match frame.event.as_deref() {
+            Some("refresh_started") if data()["refresh_id"] == refresh_id => started = true,
+            Some("refresh_finished") if data()["refresh_id"] == refresh_id => {
+                assert!(started, "refresh_started precedes refresh_finished");
+                return data();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// With `refresh-enabled` off, a manual refresh over REST reaches the usage
+/// fixture: `202 {refresh_id}`, then `refresh_started` and `refresh_finished`
+/// on the event stream, and the account's windows are the provider's
+/// (`provider_api`). A 429 with `Retry-After` backs the collector off, and a
+/// refresh during the backoff answers `409 {reason: "backoff", until_ms}` and
+/// calls nothing. An account no collector supports answers `409
+/// no_collector`; the all-accounts POST lists every account it skipped with
+/// its reason; a server with no scheduler answers `503`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_manual_refresh_over_rest() {
+    let provider = UsageProvider::start().await;
+    let server = start_server_with_refresh(&provider.url).await;
+    let mut log = FailureLog::new("account_limits_api", "manual_refresh_over_rest");
+    provider.answer_with_current_windows(server.seeded_at_ms + 3 * HOUR_MS);
+    let http = client();
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let mut events = SseReader::open(&http, &server.url("/events"), &gui).await;
+    let snapshot = events.next_event(Duration::from_secs(10)).await.expect("snapshot");
+    assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+
+    // A refresh with unattended refresh off.
+    let before = now_ms();
+    let (status, accepted) =
+        post_refresh(&http, &server.url("/claude%3Awork-a/refresh"), &gui).await;
+    log.record(format_args!("first refresh: {status} {accepted}"));
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let refresh_id = accepted["refresh_id"].as_str().expect("refresh_id").to_string();
+    assert_eq!(accepted["accounts"], serde_json::json!(["claude:work-a"]));
+    let finished = refresh_finished(&mut events, &refresh_id, &mut log).await;
+    assert_eq!(finished["account_id"], "claude:work-a");
+    assert_eq!(finished["outcome"], "ok", "{finished}");
+    assert_eq!(finished["collector"], "anthropic.oauth_usage");
+    assert!(finished["windows"].as_u64().unwrap_or(0) >= 5, "{finished}");
+    assert_eq!(provider.calls(), 1, "one call to the provider");
+
+    let account = get_json(&http, &server.url("/claude%3Awork-a"), &gui).await;
+    let five_hour = account["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .find(|window| window["window_kind"] == "rolling_5h" && window["source"] == "provider_api")
+        .unwrap_or_else(|| panic!("a provider_api 5-hour window: {account}"));
+    assert_eq!(five_hour["used_percent"], 31.0);
+    assert_eq!(five_hour["device_id"], REFRESH_DEVICE);
+    assert!(five_hour["observed_at_ms"].as_i64().unwrap_or(0) >= before);
+    let collector = account["collectors"]
+        .as_array()
+        .expect("collectors")
+        .iter()
+        .find(|collector| collector["collector"] == "anthropic.oauth_usage")
+        .unwrap_or_else(|| panic!("the collector's row: {account}"));
+    assert_eq!(collector["last_outcome"], "ok");
+
+    // The provider throttles: the refresh ends `throttled`, and backs off.
+    provider
+        .state
+        .set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+            ah_cred_test_server::usage::UsageFixture::Anthropic,
+            ah_cred_test_server::usage::UsageReply::throttled(300),
+        ));
+    let throttled_at = now_ms();
+    let (status, accepted) =
+        post_refresh(&http, &server.url("/claude%3Awork-a/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let refresh_id = accepted["refresh_id"].as_str().expect("refresh_id").to_string();
+    let finished = refresh_finished(&mut events, &refresh_id, &mut log).await;
+    assert_eq!(finished["outcome"], "throttled", "{finished}");
+    assert_eq!(
+        provider.calls(),
+        1,
+        "the throttled call (counts reset by the script)"
+    );
+
+    // During the backoff: 409 with its end, and no call.
+    let (status, refused) =
+        post_refresh(&http, &server.url("/claude%3Awork-a/refresh"), &gui).await;
+    log.record(format_args!("during backoff: {status} {refused}"));
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "backoff");
+    let until_ms = refused["until_ms"].as_i64().expect("until_ms");
+    assert!(
+        (throttled_at + 299_000..=now_ms() + 300_000).contains(&until_ms),
+        "Retry-After 300 s from the throttled call: {until_ms}"
+    );
+    assert_eq!(provider.calls(), 1, "a refused refresh calls nothing");
+
+    // No collector supports a Codex account yet (AL12b).
+    let (status, refused) = post_refresh(&http, &server.url("/codex%3Awork-b/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "no_collector");
+    let (status, _) = post_refresh(&http, &server.url("/claude%3Anobody/refresh"), &gui).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "an account not in the registry"
+    );
+
+    // All accounts: what cannot run now is listed with its reason.
+    let (status, all) = post_refresh(&http, &server.url("/refresh"), &gui).await;
+    log.record(format_args!("all: {status} {all}"));
+    assert_eq!(status, StatusCode::ACCEPTED, "{all}");
+    let skipped = |account_id: &str| {
+        all["skipped"]
+            .as_array()
+            .expect("skipped")
+            .iter()
+            .find(|skipped| skipped["account_id"] == account_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{account_id} skipped: {all}"))
+    };
+    assert_eq!(skipped("claude:work-a")["reason"], "backoff");
+    assert_eq!(skipped("claude:work-a")["until_ms"], until_ms);
+    assert_eq!(skipped("codex:work-b")["reason"], "no_collector");
+    assert_eq!(skipped("gemini:api-key")["reason"], "no_collector");
+    assert_eq!(skipped("codex:quiet")["reason"], "credential_unavailable");
+    assert_eq!(skipped("codex:quiet")["detail"], "credential_missing");
+    let accounts: Vec<&str> = all["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!accounts.contains(&"claude:work-a"), "{all}");
+    let refresh_id = all["refresh_id"].as_str().expect("refresh_id").to_string();
+    for account_id in &accounts {
+        // Each account the POST started finishes on the stream.
+        let finished = refresh_finished(&mut events, &refresh_id, &mut log).await;
+        assert!(accounts.contains(&finished["account_id"].as_str().unwrap_or("")));
+        log.record(format_args!("{account_id}: {finished}"));
+    }
+
+    // A server runs no scheduler: 503.
+    let plain = start_server(None).await;
+    let gui = format!("AhUiToken {}", plain.gui_token());
+    let (status, _) = post_refresh(&http, &plain.url("/claude%3Awork-a/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = post_refresh(&http, &plain.url("/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The refresh POSTs' cookie rule (spec § Open Questions 1, Option A behind
+/// `OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`): the WebUI cookie is
+/// accepted with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With:
+/// webui`, and refused without either; a GUI token is accepted; the cookie
+/// still cannot post to any other data endpoint route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_refresh_post_cookie_rule() {
+    let provider = UsageProvider::start().await;
+    let server = start_server_with_refresh(&provider.url).await;
+    let mut log = FailureLog::new("account_limits_api", "refresh_post_cookie_rule");
+    let http = client();
+    let code = server.ui_auth.mint(UiCredentialKind::LoginCode).expect("login code");
+    let secret = server
+        .ui_auth
+        .exchange_login_code(&code)
+        .expect("exchange")
+        .expect("a WebUI session");
+    let cookie = format!("ah_ui_session={secret}");
+    let url = server.url("/codex%3Awork-b/refresh");
+
+    let attempt = |site: Option<&'static str>, requested_with: Option<&'static str>| {
+        let mut request = http.post(&url).header(header::COOKIE, &cookie);
+        if let Some(site) = site {
+            request = request.header("sec-fetch-site", site);
+        }
+        if let Some(value) = requested_with {
+            request = request.header("x-ah-requested-with", value);
+        }
+        request
+    };
+    // Accepted: the refresh is decided (Codex has no collector: 409), which
+    // proves the request got past authentication.
+    let (status, body, _) =
+        read(attempt(Some("same-origin"), Some("webui")).send().await.expect("request")).await;
+    log.record(format_args!("cookie with both: {status} {body}"));
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    for (site, requested_with, what) in [
+        (Some("same-origin"), None, "without X-AH-Requested-With"),
+        (None, Some("webui"), "without Sec-Fetch-Site"),
+        (
+            Some("same-site"),
+            Some("webui"),
+            "from another loopback origin",
+        ),
+        (Some("cross-site"), Some("webui"), "from another site"),
+        (
+            Some("same-origin"),
+            Some("other"),
+            "with another X-AH-Requested-With",
+        ),
+    ] {
+        let (status, body, problem) =
+            read(attempt(site, requested_with).send().await.expect("request")).await;
+        log.record(format_args!("cookie {what}: {status} {body}"));
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "cookie {what}: {body}");
+        assert_eq!(
+            problem.as_deref(),
+            Some("https://docs.example.com/errors/data-auth-required"),
+            "{what}"
+        );
+    }
+    // The all-accounts route follows the same rule.
+    let (status, body, _) = read(
+        http.post(server.url("/refresh"))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "all accounts without the header: {body}"
+    );
+    let (status, body, _) = read(
+        http.post(server.url("/refresh"))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-ah-requested-with", "webui")
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "all accounts with both: {body}"
+    );
+
+    // The GUI token needs neither header.
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let (status, body) = post_refresh(&http, &url, &gui).await;
+    assert_eq!(status, StatusCode::CONFLICT, "GUI token: {body}");
+
+    // The rule opens the refresh routes only: the ingest still refuses the
+    // cookie with both headers.
+    let (status, body, _) = read(
+        http.post(server.url("/observations:batch"))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-ah-requested-with", "webui")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{\"observations\": []}")
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert!(
+        matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        "the ingest refuses the cookie: {status} {body}"
     );
 }

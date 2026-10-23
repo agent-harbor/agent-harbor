@@ -13,6 +13,133 @@ run_test_zfs_privileged() {
   fi
 }
 
+# Name who is holding a test dataset, for the "could not remove" report.
+#
+# WHY THIS EXISTS
+#   `zfs destroy` answers EBUSY without saying what holds the dataset, and the
+#   two causes that actually occur here look identical in the output:
+#
+#     1. a sibling worktree's `ah-fs-snapshots-daemon` is serving the shared
+#        tree (issues/2026-10-23-a-clean-restart-in-one-worktree-destroys-
+#        the-zfs-test-tree-every-other-worktree-is-using.org), and
+#     2. a leaked test process still has the dataset mounted in a mount
+#        namespace of its own -- measured on gpu-server-002 on 2026-10-23
+#        with no daemon running anywhere on the host: two
+#        `agent-harbor-sandbox-setup` processes and their busy-wait children,
+#        orphaned since the previous day, held `AH_test_zfs/test_dataset`
+#        read-only. Killing them cleared the EBUSY.
+#
+#   Without this report the reader sees only "could not remove" and reaches
+#   for the previous failure they remember -- on that host the permission bug
+#   fixed in 78173518026 produced a message in the same place, so the
+#   identical-looking line read as a regression of it for half an hour.
+#
+#   `/proc/<pid>/mounts` is only readable for a process you can ptrace, so an
+#   unprivileged scan reports *no holder at all* for a root-owned or
+#   user-namespaced one. That is why this escalates, and why it says so when
+#   it could not. `sudo -n` keeps it from blocking on a password prompt on a
+#   host without passwordless sudo: a diagnostic may not turn a cleanup
+#   failure into a hang.
+#
+#   Everything here is best-effort and read-only, and it must never change the
+#   exit status of the cleanup it is explaining.
+report_zfs_test_dataset_holders() {
+  local dataset="$1"
+  local sudo_prefix=() found=0 mounts pid owner cmd dependent clones daemon
+  local own_ns ns seen_ns=":" shown=0 mountpoint users
+
+  [ -n "$dataset" ] || return 0
+  if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo_prefix=(sudo -n)
+  fi
+
+  echo "  who holds $dataset:" >&2
+
+  mountpoint="$(zfs get -H -o value mountpoint "$dataset" 2>/dev/null)"
+  own_ns="$(readlink /proc/self/ns/mnt 2>/dev/null)"
+
+  if grep -qsE "(^|[[:space:]])$dataset[[:space:]]" /proc/self/mounts; then
+    # Mounted in our own namespace. Do NOT scan namespaces here: every
+    # namespace cloned from this one carries the same mount, so the scan
+    # would name every container and runner on the host and discriminate
+    # nothing. What helps is who holds files under it.
+    echo "    it is mounted here, at ${mountpoint:-an unknown mountpoint}; the" >&2
+    echo "    cleanup unmounts before destroying, so a holder blocks that." >&2
+    found=1
+    if [ -n "$mountpoint" ] && [ -d "$mountpoint" ] && command -v fuser >/dev/null 2>&1; then
+      users="$("${sudo_prefix[@]}" fuser -vm "$mountpoint" 2>&1 |
+        grep -avE 'kernel mount|^[[:space:]]*USER' | grep -avFx "$mountpoint:" | head -8)"
+      [ -n "$users" ] && printf '    %s\n' "$users" >&2
+    fi
+  else
+    # Not mounted here, so anything that still has it mounted is in a mount
+    # namespace of its own and is invisible to `mount` -- the leaked-sandbox
+    # case above. One line per namespace, named by a representative process,
+    # because one sandbox can hold dozens.
+    for mounts in /proc/[0-9]*/mounts; do
+      pid="${mounts#/proc/}"
+      pid="${pid%/mounts}"
+      ns="$("${sudo_prefix[@]}" readlink "/proc/$pid/ns/mnt" 2>/dev/null)"
+      [ -n "$ns" ] || continue
+      [ "$ns" != "$own_ns" ] || continue
+      case "$seen_ns" in *":$ns:"*) continue ;; esac
+      "${sudo_prefix[@]}" grep -qsE "(^|[[:space:]])$dataset[[:space:]]" "$mounts" 2>/dev/null || continue
+      seen_ns="$seen_ns$ns:"
+      owner="$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ')"
+      cmd="$("${sudo_prefix[@]}" tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-80)"
+      echo "    $ns: pid $pid (${owner:-unknown}) ${cmd:-<no cmdline>}" >&2
+      echo "      it is mounted there but not here, so SIGTERM may be ignored:" >&2
+      echo "      a namespace's init ignores signals it has no handler for." >&2
+      found=1
+      shown=$((shown + 1))
+      if [ "$shown" -ge 10 ]; then
+        echo "    (further namespaces not listed)" >&2
+        break
+      fi
+    done
+  fi
+
+  # ZFS's own dependents, which EBUSY can mean just as well.
+  while read -r dependent; do
+    [ -n "$dependent" ] || continue
+    echo "    dependent dataset or snapshot: $dependent" >&2
+    found=1
+  done < <(zfs list -H -o name -r -t snapshot,filesystem "$dataset" 2>/dev/null | grep -vFx "$dataset")
+  clones="$(zfs get -H -o value clones "$dataset" 2>/dev/null)"
+  if [ -n "$clones" ] && [ "$clones" != "-" ]; then
+    echo "    clones: $clones" >&2
+    found=1
+  fi
+
+  # The sibling-daemon case, named by socket so the reader can tell which
+  # worktree it belongs to. This is context, not proof: it deliberately does
+  # NOT count as a holder, because a daemon runs on this host whenever any
+  # worktree is up, and letting it satisfy the search would suppress the
+  # "nothing found" note below in exactly the case that note is for.
+  while read -r daemon; do
+    [ -n "$daemon" ] || continue
+    echo "    context: a daemon is serving a test tree: $daemon" >&2
+  done < <(pgrep -a -f 'ah-fs-snapshots-daemon --socket-path' 2>/dev/null |
+    sed -E 's/.*--socket-path[[:space:]]+([^[:space:]]+).*/\1/' | sort -u)
+
+  if [ "$found" -eq 0 ]; then
+    echo "    no holder found: no process has it mounted, here or in a" >&2
+    echo "    namespace of its own, and it has no snapshot, clone or" >&2
+    echo "    dependent dataset. Any daemon listed above serves a test tree," >&2
+    echo "    which is normal and is not by itself a hold on this one." >&2
+    if [ "${#sudo_prefix[@]}" -eq 0 ] && [ "$(id -u)" != "0" ]; then
+      echo "    NOTE: this scan ran unprivileged, so a holder owned by another" >&2
+      echo "    user or living in a user namespace would not be visible here." >&2
+    else
+      echo "    This state has been observed to persist and to clear only on" >&2
+      echo "    reboot, and is unexplained. Add what you find to" >&2
+      echo "    issues/2026-10-23-a-clean-restart-in-one-worktree-destroys-" >&2
+      echo "    the-zfs-test-tree-every-other-worktree-is-using.org" >&2
+    fi
+  fi
+  return 0
+}
+
 zfs_test_dataset_is_confirmed_absent() {
   local dataset="$1"
   local inventory
@@ -84,6 +211,12 @@ destroy_zfs_test_tree_exact() {
       printf 'WARNING: exact ZFS test cleanup could not remove:' >&2
       printf ' %s' "${remaining[@]}" >&2
       printf '\n' >&2
+      # Say what is holding them. The causes look identical in the line
+      # above, and guessing between them has cost real time; see
+      # report_zfs_test_dataset_holders.
+      for resource in "${remaining[@]}"; do
+        [[ "$resource" == *@* ]] || report_zfs_test_dataset_holders "$resource"
+      done
       return 1
     fi
     resources=("${remaining[@]}")

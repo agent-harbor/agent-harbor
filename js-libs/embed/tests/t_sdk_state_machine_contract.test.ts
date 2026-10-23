@@ -17,7 +17,8 @@
  *
  * A state enumerated in the type and reachable by no event is the shape M11's
  * verification pass recorded as "a dead control that read as enforcement"
- * (Third-Party-Web-Integration.milestones.org, M11). This is what makes it a
+ * (Third-Party-Web-Integration.part2-M11-M15.milestones.org §M11 "Embed relay iframe and the postMessage protocol").
+ * This is what makes it a
  * failure rather than a nice-looking union.
  *
  * # Observability is separate, and asserted separately

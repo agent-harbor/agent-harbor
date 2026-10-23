@@ -125,9 +125,27 @@ impl Fixture {
 
     /// `ah credentials status <args>` in this namespace.
     fn command(&self, args: &[&str]) -> tokio::process::Command {
+        self.ah_command(&["credentials", "status"], args, None)
+    }
+
+    /// `ah <prefix> <args>` in this namespace. With `usage_provider`, the
+    /// daemon the command starts sends its Anthropic usage calls there
+    /// (`AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL`, read only by the
+    /// `test-support` build these tests spawn, and only for a loopback URL).
+    fn ah_command(
+        &self,
+        prefix: &[&str],
+        args: &[&str],
+        usage_provider: Option<&str>,
+    ) -> tokio::process::Command {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
         self.daemon.configure(&mut command);
         let home = self.home();
+        if let Some(url) = usage_provider {
+            command.env("AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL", url);
+        } else {
+            command.env_remove("AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL");
+        }
         command
             .env("HOME", home.join("h"))
             .env("XDG_CONFIG_HOME", home.join("xdg-config"))
@@ -135,7 +153,7 @@ impl Fixture {
             .env("XDG_DATA_HOME", home.join("xdg-data"))
             .env("XDG_CACHE_HOME", home.join("xdg-cache"))
             .env_remove("RUST_LOG")
-            .args(["credentials", "status"])
+            .args(prefix)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1229,4 +1247,199 @@ async fn next_json_line(
 /// The note, as the command prints it.
 fn status_note() -> &'static str {
     "daemon not running; showing stored observations"
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// `ah-cred-test-server` as `api.anthropic.com`, on loopback: the provider
+/// the daemon's Anthropic usage collector calls in the refresh test (no real
+/// accounts in CI, external determinism, blast radius on the operator's
+/// accounts). Its answer is the fixture body with resets moved into the
+/// future, so the windows are current.
+struct UsageProvider {
+    state: ah_cred_test_server::AppState,
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UsageProvider {
+    async fn start() -> Self {
+        let state =
+            ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+        let (address, task) = ah_cred_test_server::serve(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            state.clone(),
+        )
+        .await
+        .expect("serve the usage fixture");
+        let mut body = ah_cred_test_server::usage::anthropic_usage_body();
+        let in_two_hours = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let in_three_days = (chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339();
+        body["five_hour"]["resets_at"] = in_two_hours.into();
+        for key in ["seven_day", "seven_day_opus", "seven_day_sonnet"] {
+            body[key]["resets_at"] = in_three_days.clone().into();
+        }
+        state.set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+            ah_cred_test_server::usage::UsageFixture::Anthropic,
+            ah_cred_test_server::usage::UsageReply::json(body),
+        ));
+        Self {
+            state,
+            url: format!("http://{address}"),
+            task,
+        }
+    }
+
+    fn calls(&self) -> u64 {
+        self.state.usage_calls().get("anthropic").copied().unwrap_or(0)
+    }
+}
+
+impl Drop for UsageProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// `refresh-usage <account>` triggers one manual refresh through the daemon it
+/// starts, with `refresh-enabled` off (no configuration sets it), and returns
+/// (`--once` accepted and ignored): the provider is called once and the table
+/// shows the provider's windows with AGE "api". `status --refresh` then
+/// prints the refreshed windows for every account, and says plainly that the
+/// Codex account has no refresh source yet instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_refresh_usage_alias_runs_one_manual_pass() {
+    let mut log = TestLog::new("refresh_usage_alias");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al11-r-").await;
+    let alias_args = ["work-a", "--once", "--timeout-seconds", "90"];
+    let alias = fixture
+        .run_command(
+            fixture.ah_command(
+                &["credentials", "refresh-usage"],
+                &alias_args,
+                Some(&provider.url),
+            ),
+            &alias_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        alias.success,
+        "refresh-usage failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(provider.calls(), 1, "one manual refresh, one provider call");
+    assert!(
+        alias.stderr.contains("refresh claude:work-a: refreshed from the provider API"),
+        "the refresh is reported: {}",
+        alias.stderr
+    );
+    // One ACCOUNT prints the single-account view: each window with its
+    // source and age.
+    let view = &alias.stdout;
+    assert!(
+        view.contains("31% ↺"),
+        "the provider's 5-hour reading: {view}"
+    );
+    assert!(
+        view.contains("58% ↺"),
+        "the provider's weekly reading: {view}"
+    );
+    assert!(
+        view.contains("(api, "),
+        "the windows come from the API: {view}"
+    );
+    assert!(
+        !alias.stdout.contains("codex:work-b"),
+        "the alias refreshed and showed only the named account"
+    );
+
+    // The operator's command: the table, AGE "api".
+    let table_args = ["--refresh", "--provider", "anthropic"];
+    let table = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &table_args, Some(&provider.url)),
+            &table_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        table.success,
+        "status --refresh --provider anthropic failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(provider.calls(), 2, "refreshed again");
+    let work_a = row(&table.stdout, "claude:work-a");
+    assert!(work_a.contains("31% ↺"), "5H: {work_a}");
+    assert!(work_a.contains("58% ↺"), "WEEKLY: {work_a}");
+    assert!(
+        work_a.trim_end().ends_with(" api"),
+        "AGE reads api: {work_a}"
+    );
+    assert!(
+        !table.stdout.contains("codex:work-b"),
+        "--provider narrows the refresh and the table"
+    );
+
+    let refresh_args = ["--refresh", "--json", "--timeout-seconds", "90"];
+    let all = fixture
+        .run_command(
+            fixture.ah_command(
+                &["credentials", "status"],
+                &refresh_args,
+                Some(&provider.url),
+            ),
+            &refresh_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        all.success,
+        "status --refresh failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(
+        provider.calls(),
+        3,
+        "the Claude account was refreshed again"
+    );
+    assert!(
+        all.stderr.contains("refresh codex:work-b: no refresh source yet"),
+        "an account without a collector is reported, not an error: {}",
+        all.stderr
+    );
+    let list: AccountLimitsList =
+        serde_json::from_str(&all.stdout).expect("--json prints the list alone on stdout");
+    let work_a = list
+        .accounts
+        .iter()
+        .find(|account| account.account_id == "claude:work-a")
+        .expect("claude:work-a is listed");
+    let five_hour = work_a
+        .windows
+        .iter()
+        .find(|window| window.window_kind == "rolling_5h")
+        .expect("a 5-hour window");
+    assert_eq!(five_hour.source, "provider_api");
+    assert_eq!(five_hour.used_percent, Some(31.0));
+    assert!(
+        work_a
+            .windows
+            .iter()
+            .any(|window| window.window_kind == "weekly" && window.scope == "opus"),
+        "the per-model weekly window"
+    );
+
+    // Unattended refresh stays off: no further call over a few ticks' worth
+    // of the scheduler's polling.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(provider.calls(), 3, "no unattended call");
+    for run in [&alias, &table, &all] {
+        assert_no_secret("refresh", &run.stdout);
+        assert_no_secret("refresh", &run.stderr);
+        assert_no_token_shaped_word("refresh", &run.stdout);
+    }
 }

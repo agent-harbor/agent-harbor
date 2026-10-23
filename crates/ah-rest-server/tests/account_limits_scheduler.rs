@@ -226,6 +226,7 @@ fn fixed_account(name: &str) -> ScheduledAccount {
             credential_kind: Some(CredentialKindFact::RotatingToken),
             headers: AccountHeaders::default(),
             access_expires_at_ms: None,
+            oauth_scopes: None,
         },
         credential_generation: 7,
         credential_changed_at_ms: None,
@@ -1107,4 +1108,452 @@ async fn test_scheduler_survives_a_panicking_tick_and_shuts_down_during_a_hung_c
         .await
         .expect("shutdown does not wait for the hung call");
     assert!(ticks >= 1, "the panicking tick was counted: {ticks}");
+}
+
+/// The Claude leg of milestone AL12's guarantee that collectors never use a
+/// refresh token. `account_ref_for`, the builder the daemon runtime uses,
+/// builds the `AccountRef` of a stored Claude login whose access token has
+/// expired and whose refresh token is valid. The production Anthropic
+/// collector answers `CredentialExpiredAwaitingAgentRefresh` without a
+/// request; a manual refresh and an unattended tick report the same and make
+/// no call either; the fixture's token endpoint (`POST /v1/oauth/token`)
+/// records zero calls; and the stored credential file is byte-identical
+/// afterwards. The ChatGPT and Gemini legs are milestone AL12b.
+#[tokio::test]
+async fn test_api_collectors_never_use_refresh_tokens() {
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let account = Account::new("work-a".to_string(), AgentSoftware::Claude);
+    let mut accounts = AccountRegistry::new();
+    accounts.add_account(account.clone());
+    ah_credentials::storage::save_registry(&registry, &accounts)
+        .await
+        .expect("write the fixture registry");
+    // Expired an hour before the test clock's now; the refresh token is good.
+    ah_credentials::storage::write_account_credentials(
+        &registry,
+        &account,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": ACCESS_MARKER,
+            "refreshToken": REFRESH_MARKER,
+            "expiresAt": NOW - HOUR,
+            "scopes": ["user:inference", "user:profile"],
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the fixture credential");
+    let path = ah_credentials::storage::credential_file_path(
+        &registry,
+        &account.name,
+        &account.agent,
+        false,
+    )
+    .expect("the credential path");
+    let before = std::fs::read(&path).expect("read the stored credential");
+
+    let reference = ah_credentials::account_limits::account_ref_for(&registry, &account)
+        .await
+        .expect("a reference");
+    assert_eq!(reference.access_expires_at_ms, Some(NOW - HOUR));
+    assert!(
+        reference.headers.iter().all(|(_, value)| !value.contains(REFRESH_MARKER)),
+        "the refresh token is never in the reference"
+    );
+    let collector = Arc::new(AnthropicOauthUsageCollector::with_base_url(&format!(
+        "http://{address}"
+    )));
+    assert_eq!(
+        collector
+            .collect(
+                &reference,
+                &CollectContext {
+                    device_id: DEVICE.into(),
+                    now_ms: NOW,
+                },
+            )
+            .await,
+        Err(CollectError::CredentialExpiredAwaitingAgentRefresh)
+    );
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![collector],
+    );
+    assert_eq!(
+        scheduler.refresh_account("claude:work-a").await,
+        ManualRefreshOutcome::Refused(RefreshRefusal::AwaitingAgentRefresh),
+        "a manual refresh says the agent must refresh the credential"
+    );
+    harness.advance(HOUR);
+    scheduler.tick().await;
+
+    let calls = provider_state.usage_calls();
+    assert_eq!(
+        calls.get("anthropic").copied().unwrap_or(0),
+        0,
+        "no usage call"
+    );
+    assert_eq!(
+        calls
+            .get(ah_cred_test_server::usage::ANTHROPIC_OAUTH_TOKEN_CALLS)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "no call to the token endpoint"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read the stored credential"),
+        before,
+        "the stored credential is untouched"
+    );
+
+    // Positive control: the token endpoint's counter does count, under the
+    // key read above, so the zero is evidence and not a misnamed key or a
+    // route the fixture does not serve. A collector that refreshed (for
+    // example `collect` posting to `/v1/oauth/token` when the access token
+    // has expired; checked 2026-10-23 by a temporary patch) is caught here.
+    let control = reqwest::Client::new()
+        .post(format!("http://{address}/v1/oauth/token"))
+        .body("grant_type=refresh_token")
+        .send()
+        .await
+        .expect("reach the fixture token endpoint");
+    assert_eq!(control.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        provider_state
+            .usage_calls()
+            .get(ah_cred_test_server::usage::ANTHROPIC_OAUTH_TOKEN_CALLS)
+            .copied(),
+        Some(1),
+        "the token endpoint counts a call"
+    );
+    provider.abort();
+}
+
+/// A 403 from the usage endpoint says the credential may not read it, not
+/// that the credential is bad: a login granted `user:inference` but not
+/// `user:profile` still serves inference. The production Anthropic collector
+/// against the fixture provider answering 403 records `unsupported` with the
+/// code `no_usage_scope`; no signed-in verdict is written and nothing stops
+/// the account, so a manual refresh is not refused as `invalid`. A login
+/// whose stored scopes are known to lack `user:profile` is never called at
+/// all, by a tick or a manual refresh (Claude Code does not call the
+/// endpoint with one either).
+#[tokio::test]
+async fn test_scheduler_keeps_an_inference_credential_on_a_usage_403() {
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    provider_state.set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+        ah_cred_test_server::usage::UsageFixture::Anthropic,
+        ah_cred_test_server::usage::UsageReply::forbidden(),
+    ));
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let usage_calls = || provider_state.usage_calls().get("anthropic").copied().unwrap_or(0);
+
+    // A login whose scopes are not stored: called, and the 403 is kept apart
+    // from a credential verdict.
+    let harness = Harness::new().await;
+    let (registry, account) = seed_registry(harness.dir.path()).await;
+    let api = Arc::new(AnthropicOauthUsageCollector::with_base_url(&format!(
+        "http://{address}"
+    )));
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![api],
+    );
+    scheduler.tick().await;
+    assert_eq!(usage_calls(), 1, "one call");
+    let state = harness.state("claude:work-a", "anthropic.oauth_usage").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Unsupported));
+    assert_eq!(state.last_error_code.as_deref(), Some("no_usage_scope"));
+    let facts = harness
+        .store()
+        .credential_facts(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the facts");
+    assert!(
+        facts.iter().all(|facts| !matches!(
+            facts.signed_in,
+            SignedInState::Invalid | SignedInState::SignedOut
+        )),
+        "no credential verdict: {facts:?}"
+    );
+    let outcome = scheduler.refresh_account("claude:work-a").await;
+    assert!(
+        !matches!(
+            outcome,
+            ManualRefreshOutcome::Refused(RefreshRefusal::Stopped { .. })
+        ),
+        "the account is not stopped: {outcome:?}"
+    );
+
+    // The same login, now stating it lacks `user:profile`: never called.
+    ah_credentials::storage::write_account_credentials(
+        &registry,
+        &account,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": ACCESS_MARKER,
+            "refreshToken": REFRESH_MARKER,
+            "expiresAt": NOW + 365 * 24 * HOUR,
+            "scopes": ["user:inference"],
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("rewrite the fixture credential");
+    let before = usage_calls();
+    assert_eq!(
+        scheduler.prepare_refresh("claude:work-a", None).await.map(|_| ()),
+        Err(RefreshRefusal::NoCollector),
+        "a manual refresh has no collector for it"
+    );
+    harness.advance(7 * 24 * HOUR);
+    scheduler.tick().await;
+    assert_eq!(
+        usage_calls(),
+        before,
+        "no call with a known scopeless login"
+    );
+    provider.abort();
+}
+
+/// The `refresh_finished` event of `refresh_id` for `account_id` on `events`
+/// (bounded wait).
+async fn manual_refresh_finished(
+    events: &mut tokio::sync::broadcast::Receiver<
+        ah_rest_server::account_limits::manual::RefreshEvent,
+    >,
+    refresh_id: &str,
+) -> ah_rest_api_contract::AccountLimitsRefreshFinished {
+    use ah_rest_server::account_limits::manual::RefreshEvent;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await.expect("the refresh event channel") {
+                RefreshEvent::Finished(finished) if finished.refresh_id == refresh_id => {
+                    return finished;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("refresh_finished within 30 s")
+}
+
+/// A looping client cannot hammer the provider through the manual-refresh
+/// POSTs (`ManualRefresh`, which both REST routes drive). With the clock
+/// held still and unattended refresh off, 20 POSTs for one account, each
+/// awaited to its `refresh_finished`, make exactly `HOST_CALLS_PER_MINUTE`
+/// calls; the rest are refused before anything runs with `host_cap` and the
+/// time a slot frees up. The all-accounts route is refused the same way.
+/// Once the provider throttles, every POST during the backoff is refused
+/// `backoff` and calls nothing.
+#[tokio::test]
+async fn test_manual_refresh_post_storm_respects_the_host_cap_and_backoff() {
+    use ah_rest_server::account_limits::manual::{ManualRefresh, RefreshError};
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = Arc::new(harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+
+    let mut accepted = 0;
+    let mut host_capped = 0;
+    for _ in 0..20 {
+        match manual.refresh_account("claude:work-a", Default::default()).await {
+            Ok(started) => {
+                accepted += 1;
+                let finished = manual_refresh_finished(&mut events, &started.refresh_id).await;
+                assert_eq!(finished.outcome, "ok", "{finished:?}");
+            }
+            Err(RefreshError::Refused(refused)) => {
+                host_capped += 1;
+                assert_eq!(refused.reason, "host_cap", "{refused:?}");
+                let until_ms = refused.until_ms.expect("when a slot frees up");
+                assert!(
+                    (NOW..=NOW + MINUTE).contains(&(until_ms - MINUTE)),
+                    "{until_ms}"
+                );
+            }
+            Err(other) => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        collector.calls(),
+        ah_account_limits::schedule::HOST_CALLS_PER_MINUTE,
+        "the per-host cap holds against a POST storm"
+    );
+    assert_eq!(accepted, ah_account_limits::schedule::HOST_CALLS_PER_MINUTE);
+    assert_eq!(
+        host_capped,
+        20 - ah_account_limits::schedule::HOST_CALLS_PER_MINUTE
+    );
+    let all = manual.refresh_all(Default::default()).await.expect("always 202");
+    assert!(all.accounts.is_empty(), "{all:?}");
+    assert_eq!(all.skipped.len(), 1, "{all:?}");
+    assert_eq!(all.skipped[0].reason, "host_cap");
+
+    // A minute later the provider throttles for ten minutes.
+    harness.advance(MINUTE + 1);
+    collector.answer(
+        "claude:work-a",
+        vec![Answer::Error(CollectError::Throttled {
+            retry_after: Some(Duration::from_secs(600)),
+        })],
+    );
+    let started = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("a slot is free again");
+    let finished = manual_refresh_finished(&mut events, &started.refresh_id).await;
+    assert_eq!(finished.outcome, "throttled", "{finished:?}");
+    let calls = collector.calls();
+    for _ in 0..20 {
+        match manual.refresh_account("claude:work-a", Default::default()).await {
+            Err(RefreshError::Refused(refused)) => assert_eq!(refused.reason, "backoff"),
+            other => panic!("refused during the backoff, got {other:?}"),
+        }
+    }
+    assert_eq!(collector.calls(), calls, "no call during the backoff");
+}
+
+/// A collector whose calls wait until the test opens its gate.
+struct GatedCollector {
+    gate: tokio::sync::Semaphore,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl AccountLimitCollector for GatedCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId("fixture.gated")
+    }
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+    fn supports(&self, _account: &AccountRef) -> bool {
+        true
+    }
+    fn host(&self, _account: &AccountRef) -> String {
+        "gated.example.com".to_string()
+    }
+    fn expected_windows(&self, _account: &AccountRef) -> Vec<(WindowKind, String)> {
+        Vec::new()
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _permit = self.gate.acquire().await.expect("the gate");
+        Ok(CollectedLimits {
+            windows: vec![observation(
+                &account.account_id,
+                WindowKind::Rolling5h,
+                20.0,
+                LimitSource::ProviderApi,
+                ctx.now_ms,
+            )],
+            facts: None,
+            retry_after: None,
+        })
+    }
+}
+
+/// POSTs for an account whose refresh is still running, concurrent or
+/// sequential, answer that refresh's id and make no second call; the
+/// all-accounts route lists the account as `in_progress`. Once it finishes,
+/// a new POST starts a new refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_manual_refresh_dedupes_posts_for_a_running_refresh() {
+    use ah_rest_server::account_limits::manual::ManualRefresh;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(GatedCollector {
+        gate: tokio::sync::Semaphore::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let scheduler = Arc::new(harness.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+
+    let (first, second) = tokio::join!(
+        manual.refresh_account("claude:work-a", Default::default()),
+        manual.refresh_account("claude:work-a", Default::default()),
+    );
+    let first = first.expect("accepted");
+    let second = second.expect("accepted");
+    assert_eq!(first.refresh_id, second.refresh_id, "one refresh");
+    eventually("the call to start", || {
+        collector.calls.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let third = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("accepted");
+    assert_eq!(third.refresh_id, first.refresh_id, "still the running one");
+    let all = manual.refresh_all(Default::default()).await.expect("always 202");
+    assert!(all.accounts.is_empty(), "{all:?}");
+    assert_eq!(all.skipped[0].reason, "in_progress", "{all:?}");
+
+    collector.gate.add_permits(1);
+    let finished = manual_refresh_finished(&mut events, &first.refresh_id).await;
+    assert_eq!(finished.outcome, "ok", "{finished:?}");
+    assert_eq!(
+        collector.calls.load(Ordering::SeqCst),
+        1,
+        "one call for three POSTs"
+    );
+
+    collector.gate.add_permits(1);
+    let next = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("accepted");
+    assert_ne!(
+        next.refresh_id, first.refresh_id,
+        "a new refresh once it ended"
+    );
+    manual_refresh_finished(&mut events, &next.refresh_id).await;
+    assert_eq!(collector.calls.load(Ordering::SeqCst), 2);
 }
