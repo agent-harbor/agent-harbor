@@ -142,9 +142,20 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
   WebUI [managers strip](WebUI-PRD.md#managers-strip). Enter on a manager opens its
   session; `a` attaches to it in a new multiplexer window
   (`ah session attach @<alias> --split none`).
-- `]` and `[` walk the inbox order (Next / Prev) through the waiting items, opening
-  each item's session view at its question, as the WebUI does
+- `keys:inbox-next` / `keys:inbox-prev` (`Alt+]` / `Alt+[`) walk the inbox order
+  (Next / Prev) through the waiting items, focusing or following each item's session
+  at its question, as the session TUI does
   ([Inbox-Prioritization.md → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
+
+### R12: Tree view of live work (☐ proposed 2026-10-23)
+
+- A dashboard view toggle (`keys:toggle-tree-view`, `F5`) replaces the card grid
+  with the tree of live work: managers, the fleet agents they started, their
+  sub-sessions, and observed third-party sub-agents
+  ([CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)).
+  Each row shows state and an inbox badge; Enter follows that session, per the
+  session TUI's navigation order
+  ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)).
 
 ## Verification
 

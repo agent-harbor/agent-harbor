@@ -114,6 +114,39 @@ Design choices and rationale
 - Discovery is best‑effort: Not all backends have robust enumeration APIs. We expose list methods with minimal filters and rely on higher layers to track handles/titles.
 - Sync Result API: Keeps CLI/TUI code straightforward. Implementations internally enforce timeouts and non‑blocking behavior.
 
+### Optional capabilities and the three navigation tiers
+
+☐ Proposed (2026-10-23; FM-AREQ21 in [Manager-Agent.md](../Manager-Agent.md#fm-areq21-every-multiplexer-gets-the-navigation-layer)).
+Operating many sessions needs a **navigation layer** as well as a way to show one
+session: the tree of live work, tab strips over the sessions in a group, and the
+"needs you" / "N active" groups of the inbox. In tmux that layer is built from native
+nesting and grouped sessions; most multiplexers cannot do that. So each backend
+declares what it supports, and the declaration decides how the layer is provided.
+
+A backend reports `fn capabilities(&self) -> MuxCapabilities`: `nested_sessions`,
+`grouped_sessions`, `linked_windows`, `floating_panes` and `pane_markers`, each a
+bool. The tier follows from it:
+
+| Tier                                                           | Backends (examples)                                             | Navigation layer                                                                                                                             | Session views                                                              |
+| -------------------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| **1. Rich** — `nested_sessions` and `grouped_sessions`         | tmux                                                            | Native: the sidebar and the groups are nested multiplexer sessions; each view is a grouped session that never changes what other clients see | Native windows and panes                                                   |
+| **2. Limited** — neither                                       | zellij, WezTerm, Kitty, iTerm2, Windows Terminal, GNU screen, … | Drawn by Agent Harbor in its own TUI pane: the tree sidebar, tab strips and inbox groups, in the same model as the WebUI sidebar             | The multiplexer hosts windows; Agent Harbor asks it to open and focus them |
+| **3. In-house** — Agent Harbor's own multiplexer (`ah-mux-ah`) | any terminal                                                    | Native to Agent Harbor: the tree sidebar, tab strips and inbox groups, identical in model to the WebUI sidebar                               | Native panes, splits and overlays                                          |
+
+- **Tier 3 is the reference implementation.** It offers the full experience on any
+  terminal; tiers 1 and 2 approximate it with what their multiplexer can do. A
+  behaviour is specified against tier 3 first, and each other tier states how it
+  maps or what it omits.
+- **Tier 2 never needs nesting.** The navigation pane is one session-TUI pane; the
+  session it shows can also be rendered from the server's recorded stream (as the
+  WebUI terminal panel does), so following sessions on other hosts needs no nested or
+  grouped multiplexer session. The multiplexer only opens windows or panes and
+  focuses one that already shows a session (found by its pane marker, else by window
+  title).
+- **A capability may improve a feature, never be required by it.** A tier-1 backend
+  that loses a capability (an older tmux) falls back to tier 2 for that feature,
+  without the feature disappearing.
+
 ### Pane output delivery (normative)
 
 A pane delivers **everything its child wrote**, including the bytes written

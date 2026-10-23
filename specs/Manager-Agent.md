@@ -139,6 +139,48 @@ automate this.
 The specifications describe Agent Harbor's capabilities. Details of any particular
 operator's machines and tooling stay out of them.
 
+### FM-AREQ16: CLI and streaming access to the inbox
+
+Other tools can build on the inbox instead of re-implementing it: they can follow
+inbox items as a stream (added, updated, resolved, with their priority) and ask which
+session to show next and previous by the inbox priority order. Managers receive
+streaming notifications when the sessions they manage need input.
+
+### FM-AREQ17: The session window is the task-details page of the terminal
+
+The window that follows a session offers what the WebUI task-details page offers for
+deciding: the progress trackers and their milestone-progress popups, and previous/next
+controls over the sessions that need attention, ordered by the server's inbox
+priorities.
+
+### FM-AREQ18: Navigation focuses the enclosing multiplexer
+
+Choosing a session from those controls focuses it in the enclosing terminal
+multiplexer through Agent Harbor's multiplexer abstraction. It works for every session
+the server knows, including agents started outside a task with the direct
+`ah <agent>` launchers.
+
+### FM-AREQ19: Managers self-organize
+
+Managers work with milestones files and dispatch work across the fleet. A manager may
+start other managers, and every manager can find and reach the others, so management
+keeps each manager's context on one goal. The point-of-contact manager is an ordinary
+session asked to take that role.
+
+### FM-AREQ20: Active sessions are visible as a tree
+
+Managers start fleet agents, which start sub-agents, so active work forms a tree. The
+WebUI sidebar and a TUI tree view show it, down to the sub-agents third-party agents
+start for themselves.
+
+### FM-AREQ21: Every multiplexer gets the navigation layer
+
+The navigation layer — the tree of live work, tab strips, and the inbox's "needs you"
+and "N active" groups — is available under every multiplexer: natively where the
+multiplexer can nest and group sessions, drawn by Agent Harbor in its own pane where
+it cannot, and in full in Agent Harbor's own multiplexer, which is the reference the
+others approximate. The multiplexer's declared capabilities decide which.
+
 ## Manager Roles
 
 ☐ Proposed (2026-10-21). In field use, one manager spread over about forty sessions
@@ -148,15 +190,42 @@ drove their campaigns to completion. The two roles below split the work along th
 line: depth belongs to campaign managers; breadth, and the operator's attention,
 belong to the fleet manager.
 
-| Role             | How many                                              | Goal it can be checked against                               | Started by                                         |
-| ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------- |
-| Fleet manager    | One per operator of a server                          | Every initiative has an owner; the fleet is used and healthy | The server, when `[fleet_manager] enabled`         |
-| Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, or the fleet manager assigning one |
+| Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                             |
+| ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| Fleet manager    | One per operator of a server                          | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
+| Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                |
 
 There is no third tier. `ah implement` already starts the Manager that drives a
 campaign, and that Manager reaches the whole fleet through sub-sessions placed on
 other executors ([Task-Orchestration-SDK.md → Requirements, not resources](Task-Orchestration-SDK.md#requirements-not-resources)),
 so a separate per-initiative manager would only relay between the two.
+
+### A role is something a session is given
+
+A manager is an ordinary session with the `manager` role and a job. Nothing about the
+agent it runs is special; what makes it the fleet manager or a campaign manager is the
+assignment, recorded on the session
+([CLI/manager.md → ah manager assign](CLI/manager.md#ah-manager-assign)): the role, the
+plans or scope it owns, and, for the fleet manager, the operator-scope grants below.
+So the operator can promote a session they have been talking to, hand a campaign from
+one manager to another, or retire a manager, without restarting anything
+(FM-AREQ19).
+
+**Managers start managers.** A manager whose context is being spread over several
+goals starts a campaign manager per goal — `ah implement` on a plan, or a new session
+assigned a plan — and keeps only the coordination. **Managers know each other**: the
+manager registry (`ah manager list`, the WebUI [managers strip](WebUI-PRD.md#managers-strip))
+lists every live manager with its alias, its plans and the manager that started it,
+and any manager can message another (`ah agent command message @<alias>`). A campaign
+manager that finds its plan overlapping another's tells that manager and the fleet
+manager rather than resolving it alone.
+
+**Active work is a tree.** Managers start fleet agents (implementers, reviewers,
+investigators) placed across the executors, and those start sub-agents of their own,
+so the live sessions form a tree rooted at the managers. It is shown down to the
+sub-agents that third-party agents start for themselves
+([CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)), in the
+WebUI sidebar and the TUI tree view (FM-AREQ20).
 
 ### The fleet manager
 

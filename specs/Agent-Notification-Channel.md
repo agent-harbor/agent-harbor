@@ -382,11 +382,12 @@ can decide, across arbitrary sessions, that a resource is "at risk". A category
 that cannot be implemented leaves each publisher to interpret it, which is exactly
 how this channel would fill up.
 
-| Kind                        | Detected by                                                                                                                                                          | Why it beats silence                                                                          |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)                                                                                                   | The parent is otherwise polling, or worse acting on the assumption that work is still running |
-| `session.slow`              | elapsed wall time passing a per-command soft threshold                                                                                                               | A nudge to go and check; the parent cannot tell slow from stuck from outside                  |
-| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) — the milestone integrity gate (`ah review milestone` / `ah milestone complete`) closing it | The parent's next decision depends on it, and the workflow already knows the boundary         |
+| Kind                        | Detected by                                                                                                                                                          | Why it beats silence                                                                                                 |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)                                                                                                   | The parent is otherwise polling, or worse acting on the assumption that work is still running                        |
+| `session.slow`              | elapsed wall time passing a per-command soft threshold                                                                                                               | A nudge to go and check; the parent cannot tell slow from stuck from outside                                         |
+| `session.awaiting_input` ☐  | an item of a session this agent launched (directly or transitively) entering the inbox: a blocked question, an ended turn awaiting input, a permission gate          | The session waits for someone and makes no progress meanwhile; a manager that is not told answers late or not at all |
+| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) — the milestone integrity gate (`ah review milestone` / `ah milestone complete`) closing it | The parent's next decision depends on it, and the workflow already knows the boundary                                |
 
 `workflow.milestone_landed` is published by the gate every `ah implement` loop mode
 closes a milestone through — the fixed loops run `ah review milestone`, the agentic
@@ -397,6 +398,15 @@ publishes to"); it names the milestone id, the plan file's name and the workflow
 session when there is one, never the milestone's title or deliverable text (plan prose),
 and its `follow_up` is `ah milestone status <plan>`. `correlation_id` is the milestone in
 its plan, so a re-run gate refreshes the one line.
+
+☐ `session.awaiting_input` (proposed 2026-10-23) is published once per inbox item, with
+`correlation_id` the item, and retracted when the item is resolved, so a reader is
+told once and told again only that it is over. It names the session, the item kind
+and the inbox item id, never the question's text (agent prose), and its
+`follow_up` is `ah session status <id>`. It goes to the session's launcher and to
+the campaign manager that owns the session, which is what lets a manager answer or
+draft without watching screens
+([Manager-Agent.md → Triggers](Manager-Agent.md#triggers)).
 
 `session.slow` is a **soft timeout**, not a diagnosis: it says "this has run longer
 than expected, look at it", and deliberately does not try to decide why. That

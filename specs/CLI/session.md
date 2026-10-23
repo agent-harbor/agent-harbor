@@ -1172,6 +1172,26 @@ session?", which is a question about the ledger, and a reader who needs to know
 what is _running_ must not read the count as that. The two coincide for every
 `ah`-mediated fan-out and can differ for an agent that brought its own.
 
+<a id="observed-sub-agents"></a>
+
+#### Observed sub-agents
+
+☐ Proposed (2026-10-23). The gap described above — a worker an agent starts through
+its own tooling is not in the DAG — is closed for display, not for control.
+`ah session tree --observed` adds, under each session, the sub-agents its
+third-party agent started for itself, as leaves marked `observed`:
+
+- they are recognized from the session's captured LLM traffic (the sub-agent marker
+  the proxy already reads, such as Claude Code's `x-claude-code-agent-id`) and from
+  the agent's native session files (sub-agent transcripts);
+- each shows its agent-given name or description, its state (active while its
+  requests continue, ended when its transcript closes) and its token usage;
+- they are not sessions: they have no id that `ah session` commands accept and cannot
+  be prompted or stopped; `--json` gives them `"kind": "observed"`.
+
+The WebUI sidebar and the TUI tree view show the same tree, rooted at the managers
+([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+
 #### Branching / Forking Agent-Native Sessions
 
 When branching or forking an `agent_native` session discovered via federated search, the session is treated as a regular session **without filesystem snapshots**. Because the external agent ran outside Agent Harbor, past filesystem states at historical turns cannot be restored.

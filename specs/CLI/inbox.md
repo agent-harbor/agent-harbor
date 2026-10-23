@@ -1,0 +1,118 @@
+# AH CLI: Inbox (`ah inbox`)
+
+[← Back to CLI Overview](README.md)
+
+---
+
+> **Status:** ☐ Proposed (2026-10-23). Nothing here is implemented. Behaviour is
+> specified in [Inbox-Prioritization.md](../Inbox-Prioritization.md); this page is
+> the command surface (FM-AREQ16 in
+> [Manager-Agent.md](../Manager-Agent.md#fm-areq16-cli-and-streaming-access-to-the-inbox)).
+
+The inbox is the server's ordered list of items waiting for the operator: blocked
+questions, ended turns, permission gates, login requests and async feedback
+requests. These commands expose it to scripts, terminal tooling and managers, so
+none of them has to re-derive what needs attention or in which order. Every command
+reads the order the server's [next-item selector](../Inbox-Prioritization.md#next-item-selector)
+computes; none computes its own.
+
+All commands accept `--server <NAME|URL>` and resolve and authenticate it as
+`ah session` does ([session.md](session.md#ah-session-list)). In Connected Servers
+Mode the local daemon federates the inbox across connected servers, and each item
+names its server.
+
+## ah inbox list
+
+```text
+ah inbox list [OPTIONS]
+
+DESCRIPTION
+  The inbox in selector order: one row per item with its position, kind, session
+  (alias, else id), priority, boost and its one-line explanation.
+
+OPTIONS
+  --launched-by <ALIAS|ID>   Only items of sessions that session launched,
+                             directly or transitively (a manager's campaign)
+  --kind <KIND>              Only items of this kind (repeatable)
+  --json                     One object per item (shape below)
+  --server <NAME|URL>        Target server
+```
+
+## ah inbox watch
+
+```text
+ah inbox watch [OPTIONS]
+
+DESCRIPTION
+  Stream inbox changes, one JSON object per line on stdout:
+  `item.added`, `item.updated` (its priority, boost, position or draft
+  changed) and `item.resolved` (answered, withdrawn, or its session ended).
+  Starts with one `item.added` per current item unless `--since` is given.
+  Exits when the connection ends, with a non-zero status the caller can restart
+  on.
+
+OPTIONS
+  --since <EVENT_ID>         Resume after an event id; nothing in the gap is lost
+  --until-event              Exit after printing the next change (or batch):
+                             the blocking-wait form, for a background command
+                             whose exit wakes its caller
+  --launched-by <ALIAS|ID>   Only items of sessions that session launched
+  --server <NAME|URL>        Target server
+```
+
+Event shape (the item object is the same as `ah inbox list --json`):
+
+```json
+{
+  "event": "item.added",
+  "eventId": 4182,
+  "item": {
+    "id": "inb-91c2",
+    "kind": "blocked_question",
+    "session": { "id": "…", "alias": "@vault-rework", "server": "hub" },
+    "priority": "normal",
+    "effectivePriority": "high",
+    "boost": { "reason": "cache_warm", "deadline": "2026-10-23T14:02:11Z" },
+    "position": 2,
+    "explanation": "Normal priority, raised · cache warm, 3:12 left",
+    "draft": false,
+    "enteredAt": "2026-10-23T13:41:05Z"
+  }
+}
+```
+
+Stdout carries only events; diagnostics go to the log file
+([Logging-Guidelines.md](../Logging-Guidelines.md)).
+
+## ah inbox next / ah inbox prev
+
+```text
+ah inbox next [OPTIONS]
+ah inbox prev [OPTIONS]
+
+DESCRIPTION
+  Move an inbox cursor and print the item it lands on. `next` is the top of the
+  selector's order excluding the item the cursor is on; `prev` walks back through
+  the items this cursor visited (Inbox-Prioritization.md, "Stability"). Exits 3
+  when the inbox is empty.
+
+OPTIONS
+  --cursor <NAME>            The cursor to move (default: one per user and
+                             client device). A tool that keeps its own place
+                             names its own cursor
+  --focus                    Also bring the item's session to the front in the
+                             enclosing terminal multiplexer: focus the window or
+                             pane already showing it, else open one per the launch
+                             split mode (Agent-Activity-TUI-PRD.md, "Inbox and
+                             progress in the status line")
+  --json                     Print the item object
+  --server <NAME|URL>        Target server
+```
+
+The cursor is server state, so the WebUI's buttons, the session TUI's status line and
+`ah inbox next` move the same cursor when they share a name, and different ones when
+they do not.
+
+---
+
+[← Back to CLI Overview](README.md)
