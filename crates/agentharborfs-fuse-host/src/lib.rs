@@ -39,5 +39,9 @@ pub mod adapter;
 #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 pub use adapter::AgentHarborFsFuse;
 
+/// Mounting a core that another transport of the same process also serves.
+#[cfg(all(feature = "fuse", target_os = "linux"))]
+pub mod branch_view;
+
 // Re-export agentharborfs_core types that users will need
 pub use agentharborfs_core::FsConfig;

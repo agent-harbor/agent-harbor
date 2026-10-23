@@ -1804,6 +1804,16 @@ impl SandboxRunArgs {
                 env_vars.push((key.to_string(), val));
             }
         }
+        // The branch view of a store-backed session; a session without one
+        // must not inherit a stale value. On Linux the sandbox binds the
+        // branch view over the workspace, so inside it the workspace path is
+        // the branch view (the view's own mount point is not visible there).
+        env_vars.retain(|(k, _)| k != "AGENTHARBORFS_INTERPOSE_BRANCH_VIEW");
+        if let Ok(view) = std::env::var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW") {
+            #[cfg(target_os = "linux")]
+            let view = std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT").unwrap_or(view);
+            env_vars.push(("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW".to_string(), view));
+        }
 
         #[cfg(target_os = "linux")]
         let result: Result<()> = {

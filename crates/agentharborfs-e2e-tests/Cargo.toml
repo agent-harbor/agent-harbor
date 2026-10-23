@@ -29,6 +29,7 @@ tracing = { workspace = true }
 unicode-normalization = { workspace = true }
 
 [dev-dependencies]
+ci-skip-tracker = { workspace = true }
 rstest = { workspace = true }
 tracing-subscriber = { workspace = true }
 

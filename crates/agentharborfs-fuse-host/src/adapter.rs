@@ -610,6 +610,15 @@ pub struct AgentHarborFsFuse {
 impl AgentHarborFsFuse {
     /// Create a new FUSE adapter with the given configuration
     pub fn new(config: FsConfig) -> FsResult<Self> {
+        let core = Arc::new(FsCore::new(config.clone())?);
+        Self::with_core(core, config)
+    }
+
+    /// A FUSE adapter serving an existing core, which other transports of
+    /// the same process also serve: one owner serves every transport of a
+    /// store (`AgentHarborFS-Persistence.md` § Ownership). `config` is the
+    /// configuration `core` was made with.
+    pub fn with_core(core: Arc<FsCore>, config: FsConfig) -> FsResult<Self> {
         info!(
             target = "agentharborfs::fuse",
             default_uid = config.security.default_uid,
@@ -634,27 +643,29 @@ impl AgentHarborFsFuse {
             || std::env::var("AGENTHARBORFS_FUSE_DIRECT_IO")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-        let core = Arc::new(FsCore::new(config.clone())?);
         let host_pid = std::process::id();
         let internal_pid = core.register_process_identity(host_pid, 0, 0, &[0]);
-        if let Err(err) = core.set_owner(
-            &internal_pid,
-            Path::new("/"),
-            config.security.default_uid,
-            config.security.default_gid,
-        ) {
-            warn!(
+        let root_owner = FsCore::with_vfs_paths(|| {
+            core.set_owner(
+                &internal_pid,
+                Path::new("/"),
+                config.security.default_uid,
+                config.security.default_gid,
+            )
+            .and_then(|()| core.getattr(&internal_pid, Path::new("/")))
+        });
+        match root_owner {
+            Err(err) => warn!(
                 target: "agentharborfs::fuse",
                 ?err,
                 "failed to set root directory owner"
-            );
-        } else if let Ok(attrs) = core.getattr(&internal_pid, Path::new("/")) {
-            info!(
+            ),
+            Ok(attrs) => info!(
                 target = "agentharborfs::fuse",
                 root_uid = attrs.uid,
                 root_gid = attrs.gid,
                 "root owner after init"
-            );
+            ),
         }
         let mut inodes = HashMap::new();
         let mut paths = HashMap::new();
@@ -2504,6 +2515,10 @@ impl Drop for AgentHarborFsFuse {
 
 impl fuser::Filesystem for AgentHarborFsFuse {
     fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> Result<(), c_int> {
+        // Every request is served on the session thread that calls `init`:
+        // this transport names objects by VFS path, also in a core that
+        // serves interposed processes too (a branch view).
+        FsCore::serve_vfs_paths_on_this_thread();
         // Linux-only passthrough capability negotiation
         #[cfg(target_os = "linux")]
         {
