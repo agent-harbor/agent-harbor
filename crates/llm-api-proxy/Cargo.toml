@@ -161,6 +161,9 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 tempfile = "3.0"
 tokio-test = "0.4"
+# Muse M1: the capture test resolves the real `muse` binary (and python3 for
+# the capture harness) from PATH, and skips with a recorded reason without it.
+which = { workspace = true }
 
 # TPWI M18: the credential isolation profile, so this launcher can REFUSE to serve a
 # third-party grant from a single-uid process tree rather than silently doing it.

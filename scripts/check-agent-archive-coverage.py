@@ -114,6 +114,12 @@ ALLOWLIST: dict[str, set[str]] = {
 # NO-JUNK check does not flag the (deliberately) mis-named survey fixture.
 ALLOWLIST_SLUGS: dict[str, set[str]] = {
     "gemini-cli": {"0.40.1"},
+    # Muse Code 1.4.8: the offline capture of the real binary's provider
+    # request (tools.json + request.json + the minimal models.json catalog the
+    # binary accepts) from milestones/Muse-Build-Integration.milestones.org M1.
+    # Muse has no rolling window in nix/agent-versions.nix until that
+    # campaign's M12; M12 moves `muse` into TOOLS and drops this entry.
+    "muse": {"1.4.8"},
 }
 
 # Agents intentionally EXEMPT from the archive gate entirely, with rationale.

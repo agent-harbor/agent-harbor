@@ -2,9 +2,10 @@
 
 # Breakage Ingestion API
 
-> **Status:** ✓ Implemented: the report contract (BI1: closed types,
-> registry, validator, detectors) in `crates/ah-breakage-report` | ☐ Planned:
-> BI1b-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
+> **Status:** ✓ Implemented: the report contract in
+> `crates/ah-breakage-report` (BI1: closed types, registry, validator,
+> detectors; BI1b: field path builder, event builder, fingerprint, hourly
+> aggregation) | ☐ Planned: BI2-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and
@@ -77,19 +78,19 @@ It has four parts:
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                                                    |
-| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------ |
-| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation)) |
-| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ☐      | BI1b                                                                     |
-| Ingest service: registration, ingest, storage, grouping                | ☐      | BI2                                                                      |
-| Ingest rate limits (`ah-auth` keyed limiter)                           | ☐      | BI2b                                                                     |
-| Operator triage REST and the triage CLI                                | ☐      | BI3                                                                      |
-| Retention jobs, regression reopening and service metrics               | ☐      | BI4                                                                      |
-| Client runtime: configuration, consent gate, outbox, sender, local log | ☐      | BI5                                                                      |
-| Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                     |
-| Admin WebUI triage page                                                | ☐      | BI6                                                                      |
-| End-to-end check and production deployment                             | ☐      | BI7                                                                      |
-| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                     |
+| Component                                                              | Status | Notes                                                                     |
+| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------- |
+| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation))  |
+| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ✓      | BI1b: `crates/ah-breakage-report` (see [Implementation](#implementation)) |
+| Ingest service: registration, ingest, storage, grouping                | ☐      | BI2                                                                       |
+| Ingest rate limits (`ah-auth` keyed limiter)                           | ☐      | BI2b                                                                      |
+| Operator triage REST and the triage CLI                                | ☐      | BI3                                                                       |
+| Retention jobs, regression reopening and service metrics               | ☐      | BI4                                                                       |
+| Client runtime: configuration, consent gate, outbox, sender, local log | ☐      | BI5                                                                       |
+| Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                      |
+| Admin WebUI triage page                                                | ☐      | BI6                                                                       |
+| End-to-end check and production deployment                             | ☐      | BI7                                                                       |
+| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                      |
 
 ## Goals `[status:proposed]`
 
@@ -250,7 +251,8 @@ new `agent-harbor` crate, `crates/ah-breakage-report`.**
   `serde`, `serde_json`, `thiserror`, `regex` and `ah-domain-types` (for the
   shared secret detector, see
   [Disguised data detectors](#disguised-data-detectors)), and, behind a
-  `utoipa` feature, `utoipa`; BI1b adds `sha2` for the fingerprint.
+  `utoipa` feature, `utoipa`; and `sha2` (the workspace's 0.10) for the
+  fingerprint.
   `ah-account-limits` already depends on `ah-domain-types`, so taking the
   default features adds no new crate of weight to it, and none of these
   reaches `ah-credentials`, which its dependency-closure test forbids
@@ -459,8 +461,15 @@ knowledge, not by echoing the document:
 2. A map key becomes `*` when the parser's schema declares that position
    dynamic (a map keyed by model, bucket or account), and also whenever the
    key fails the identifier grammar or any rule of
-   [Disguised data detectors](#disguised-data-detectors). The builder never
-   emits a segment the server would refuse.
+   [Disguised data detectors](#disguised-data-detectors). A key that passes
+   on its own but makes the whole path trip a detector (a host-like pair, a
+   credential word followed by a segment, a secret or 8 digits spread over
+   segments) becomes `*` too, and if the path still trips one, the earlier
+   named segments become `*` from the nearest backwards; a path of only `*`
+   and `[]` trips nothing, so this ends. A push that would exceed 8
+   segments or 160 bytes is dropped (a key is first tried as `*`), and the
+   path names the deepest ancestor that fits. The builder never emits a
+   segment the server would refuse.
 3. On every collection path a path names **only a member the parser
    expects**, never an unexpected member it observed. `observed` then says
    what was found at that expected location (`missing`, another type, …).
@@ -791,12 +800,31 @@ Serves: BI-AREQ2, BI-AREQ3, BI-AREQ4.
 ### Builder
 
 `ah_breakage_report::BreakageEvent::builder(subsystem, provider, collection_path, surface)`
-takes the variant, the error class and `ChangedField` values built from
-parser-side knowledge (`ChangedField::expected(path, Expected::Number)
-.observed(Observed::String)`). The path is built segment by segment through
+takes the variant (default `unknown`), the error class and changed fields
+built from parser-side knowledge (`ChangedField::expected(path, Expected::Number)
+.observed(Observed::String)`, which yields a `FieldChange` whose path is a
+`FieldPath`, not a string). The path is built segment by segment through
 `FieldPath::push_key`, `push_dynamic` and `push_array`, which apply the
 collapsing rules. `FieldPath` has no constructor from an arbitrary string,
-and nothing in the builder accepts a body, a header value or a DOM node.
+and `push_key` takes a `&'static str`: a member name from the parser's source
+or its static header table, never a key read out of a response at run time
+(rule 3 of [Field paths](#field-paths), enforced by the compiler; a doctest
+pins that a `String` does not compile). Nothing in the builder accepts a
+body, a header value or a DOM node.
+
+`build()` sorts the changed fields by path; where collapsing made two paths
+equal it keeps the entry first in `(path, expected, observed)` order, so the
+result does not depend on the order the parser added them; it keeps at most
+16 (the first in path order, flagged `changed_fields_truncated`). It drops a
+`component_version` that does not fit the version grammar or is given on
+another collection path than `agent_output`. It then runs the real
+validator (`validate_report_at`) over a probe report made of the event and a
+fixed valid envelope, and refuses the event (`BuildError::Refused` with the
+`Rejection`) if the validator does: an unregistered tuple, changed fields
+that disagree with the error class, a path shape the collection path does
+not accept. So an event that exists yields only reports the validator
+accepts, given the envelope the aggregator supplies (a grammar-checked
+`ReportingClient`, an hour formatted by the crate, a power of ten).
 
 ### Aggregation
 
@@ -815,6 +843,18 @@ Bounds:
   logged locally as `dropped_queue_full`;
 - the outbox is in memory. A daemon restart loses the current hour's counts,
   which is acceptable for the same reason a lost event is.
+
+`ah_breakage_report::HourlyAggregator` implements the counting and the
+bounds with an injected `Clock`; the random delay and the sending are the
+client runtime's (BI5). A window closes on the first `record` after its hour
+has ended or on `close_elapsed()`; each key becomes a report validated with
+the closing time as the clock and queued, in group-key order, so the same
+events at the same clock readings give byte-identical reports. A report the
+validator refuses at closing (a window more than 7 days old, after a long
+suspend) is counted (`refused_at_close`) and dropped. If the clock goes back
+into an earlier hour, events count in the open window; a closed hour is never
+reopened. Reports dropped from a full queue are kept for the local log
+(`take_dropped`, at most 256).
 
 ### Sending
 
@@ -1271,14 +1311,21 @@ destroyed, and the installation table holds no group reference.
 
 - **Shape fingerprint:** the service computes
   `hex(SHA-256("ahbr-shape-v1\n" ‖ canonical changed_fields))[0..32]`, where
-  the canonical form is one line `path\texpected\tobserved` per entry in the
-  validated (sorted) order. A report with no changed fields gets the
-  fingerprint of the empty list. The client computes it with the same
-  function (`ah_breakage_report::shape_fingerprint`) for its aggregation key
-  and its preview.
+  the canonical form is one line `path\texpected\tobserved`, terminated by
+  `\n`, per entry in the validated (sorted) order. A report with no changed
+  fields gets the fingerprint of the empty list (the prefix alone:
+  `e4b7cf5404ae65f74f960034ac7d800c`). The client computes it with the same
+  function (`ah_breakage_report::shape_fingerprint` over a `ValidatedReport`,
+  `event_shape_fingerprint` over a built event) for its aggregation key and
+  its preview. The spec example's fingerprint is
+  `43f5cd0e8ed0b58a6379379381184972`.
 - **Group key:** `SHA-256` over the canonical tuple
   `(subsystem, provider, collection_path, surface, variant, error_class, shape_fingerprint)`,
-  each field followed by `\n`.
+  each field followed by `\n` (32 bytes; `ah_breakage_report::group_key`).
+  None of these fields can hold `\t` or `\n`, so both encodings are
+  unambiguous. Both functions take only validated values, and the golden
+  vectors in `tests/fingerprint.rs` pin them: changing either regroups every
+  breakage.
 - **Accepting a report** runs in one transaction: the per-installation
   counters; the insert into `breakage_reports` (a conflict on the primary
   key is `duplicate`, and the transaction then changes nothing else but the
@@ -1675,6 +1722,20 @@ member and workspace dependency:
   (reason and RFC 6901 pointer only) and `ValidatedReport` (private fields,
   no public constructor).
 
+BI1b adds, in the same crate:
+
+- `src/path.rs`: `FieldPath` (`root`, `push_key`, `push_dynamic`,
+  `push_array`; no constructor from a string) with the
+  [collapsing rules](#field-paths).
+- `src/builder.rs`: `BreakageEvent` (private fields), `BreakageEventBuilder`,
+  `FieldChange`, `BuildError`; see [Builder](#builder).
+- `src/fingerprint.rs`: `shape_fingerprint`, `group_key` (over a
+  `ValidatedReport`) and `event_shape_fingerprint`, `event_group_key` (over a
+  built event).
+- `src/aggregate.rs`: `HourlyAggregator`, the `Clock` trait and
+  `SystemClock`, `ReportingClient` (grammar-checked client fields),
+  `round_occurrences`, `format_window_start`; see [Aggregation](#aggregation).
+
 Features: `default` (pure), `utoipa`, `test-registry`, and `client`, empty
 until BI5.
 
@@ -1700,8 +1761,19 @@ All in `crates/ah-breakage-report/tests/`, run with
 - `registry.rs`: `test_bi1_registry_matches_snapshot`,
   `test_bi1_registry_account_limits_entry_matches_the_model`.
 - `dependency_closure.rs`:
-  `test_bi1_default_features_reach_no_network_or_credentials`,
+  `test_bi1_default_features_reach_no_network_or_credentials` (since BI1b it
+  also requires `sha2` in the closure),
   `test_bi1_sources_name_no_io_or_network_api`.
+- `builder.rs` (BI1b): `test_bi1b_builder_output_always_validates` (5,000
+  seeded cases of arbitrary parser-side keys, dynamic markers, array
+  positions, error classes and expectations on every registered tuple:
+  honest input always builds, every key failing the grammar or a detector
+  becomes `*`, and every aggregated report passes `validate_report`),
+  `test_bi1b_builder_refuses_arbitrary_tuples_rather_than_emitting_them`.
+- `fingerprint.rs` (BI1b):
+  `test_bi1b_shape_fingerprint_and_group_key_are_canonical` (golden vectors
+  for the example and the empty list, computed independently).
+- `aggregate.rs` (BI1b): `test_bi1b_aggregation_is_bounded_per_hour`.
 
 ## Assumptions
 
@@ -1765,14 +1837,15 @@ All in `crates/ah-breakage-report/tests/`, run with
 
 ## Planned Changes
 
-All of this document except BI1 is planned work. The milestones in
+All of this document except BI1 and BI1b is planned work. The milestones in
 [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org)
 implement it in dependency order:
 
 1. **The contract (BI1, BI1b).** `ah-breakage-report`: the closed types, the
    registry, the validator and detectors with the privacy and corpus tests
    (BI1, implemented; see [Implementation](#implementation)); the field path
-   builder, the fingerprint and the aggregation (BI1b). No network.
+   builder, the fingerprint and the aggregation (BI1b, implemented). No
+   network.
 2. **The service (BI2-BI4).** Ingest with registration, authentication,
    storage and grouping (BI2); the rate limits (BI2b); operator triage REST
    and the triage CLI (BI3); retention, epoch rotation, the regression rule
