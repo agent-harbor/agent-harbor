@@ -4,13 +4,33 @@
 //! Rank-2 provider API collectors (`specs/Account-Limits-Dashboard.md`
 //! § Rank 2: provider API collectors).
 //!
-//! Milestone AL10 brings the first one, [`AnthropicOauthUsageCollector`]
+//! Milestone AL10 brought the first one, [`AnthropicOauthUsageCollector`]
 //! (`GET /api/oauth/usage`), so that the scheduler has a real collector to
-//! drive end to end; milestone AL12 adds the ChatGPT and Gemini collectors,
-//! moves the fixed client headers to `provider_headers.rs` and settles
-//! whether a setup token is accepted by the endpoint. Until then this
-//! collector supports only a Claude Code OAuth login (a rotating credential),
-//! the credential Claude Code itself sends to the endpoint.
+//! drive end to end; milestone AL12 (its Claude slice) fixed its client
+//! headers and settled what it does with a setup token (below). The ChatGPT
+//! and Gemini collectors are milestone AL12b.
+//!
+//! **Which Claude credentials it uses.** Only a Claude Code OAuth login (a
+//! rotating credential), never a setup token, because that is what Claude
+//! Code itself does. In the Claude Code 2.1.300 client, `fetchUtilization`
+//! (the `/usage` call) returns without making a request unless the
+//! credential's scopes include `user:profile`. A `claude /login` credential
+//! is granted `user:profile`, `user:inference`, `user:sessions:claude_code`
+//! and more, while a setup token (`CLAUDE_CODE_OAUTH_TOKEN`) is given
+//! `user:inference` only: the client builds its credential with the default
+//! scopes `["user:inference"]`. Whether `api.anthropic.com` would accept a
+//! setup token on this endpoint is therefore never exercised by the client,
+//! and it is not tried here either. A setup-token account has no API source;
+//! its limits come from the proxy's `anthropic-ratelimit-unified-*` headers
+//! when the account is used (rank 1) or, later, from the browser page (rank
+//! 4, milestone AL13).
+//!
+//! **Where the fixed client headers live.** `ah_credentials::provider_headers`
+//! supplies the account-bound headers ([`AccountRef::headers`]). The
+//! endpoint's fixed, non-secret client headers are this module's
+//! [`ANTHROPIC_OAUTH_USAGE_CLIENT_HEADERS`] rather than entries of
+//! `provider_headers.rs`: this crate must not depend on `ah-credentials`
+//! (the structural half of "never logs in", `tests/dependency_closure.rs`).
 //!
 //! Rules every collector here follows:
 //!
@@ -52,10 +72,22 @@ pub const ANTHROPIC_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_ANTHRO
 /// The Anthropic API origin.
 pub const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com";
 
-/// The beta feature Claude Code's OAuth requests carry
-/// (`llm_api_proxy::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE`; spec
-/// § Rank 2 names it for this endpoint).
+/// The beta feature Claude Code's OAuth requests carry: the client's
+/// `oauth-2025-04-20` constant (Claude Code 2.1.300, defined beside its OAuth
+/// scope constants). `llm_api_proxy::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE`
+/// is the same value for inference requests.
 pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// The fixed, non-secret headers of `GET /api/oauth/usage`, as Claude Code
+/// 2.1.300 sends them: its `fetchUtilization` issues the GET with
+/// `Content-Type: application/json` through its OAuth client, which adds the
+/// bearer (here: [`AccountRef::headers`]) and the OAuth beta. `accept` names
+/// the only body the parser reads.
+pub const ANTHROPIC_OAUTH_USAGE_CLIENT_HEADERS: &[(&str, &str)] = &[
+    ("anthropic-beta", ANTHROPIC_OAUTH_BETA),
+    ("content-type", "application/json"),
+    ("accept", "application/json"),
+];
 
 /// The largest usage body read (1 MiB). A real body is a few hundred bytes;
 /// anything larger is not the known shape.
@@ -177,11 +209,10 @@ impl AccountLimitCollector for AnthropicOauthUsageCollector {
             return Err(CollectError::CredentialExpiredAwaitingAgentRefresh);
         }
         let endpoint = UsageEndpoint::AnthropicOauthUsage;
-        let mut request = self
-            .client
-            .get(format!("{}{}", self.base_url, endpoint.path()))
-            .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
-            .header("accept", "application/json");
+        let mut request = self.client.get(format!("{}{}", self.base_url, endpoint.path()));
+        for (name, value) in ANTHROPIC_OAUTH_USAGE_CLIENT_HEADERS {
+            request = request.header(*name, *value);
+        }
         for (name, value) in account.headers.iter() {
             request = request.header(name, value);
         }

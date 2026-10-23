@@ -1108,3 +1108,117 @@ async fn test_scheduler_survives_a_panicking_tick_and_shuts_down_during_a_hung_c
         .expect("shutdown does not wait for the hung call");
     assert!(ticks >= 1, "the panicking tick was counted: {ticks}");
 }
+
+/// The Claude leg of milestone AL12's guarantee that collectors never use a
+/// refresh token. `account_ref_for`, the builder the daemon runtime uses,
+/// builds the `AccountRef` of a stored Claude login whose access token has
+/// expired and whose refresh token is valid. The production Anthropic
+/// collector answers `CredentialExpiredAwaitingAgentRefresh` without a
+/// request; a manual refresh and an unattended tick report the same and make
+/// no call either; the fixture's token endpoint (`POST /v1/oauth/token`)
+/// records zero calls; and the stored credential file is byte-identical
+/// afterwards. The ChatGPT and Gemini legs are milestone AL12b.
+#[tokio::test]
+async fn test_api_collectors_never_use_refresh_tokens() {
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let account = Account::new("work-a".to_string(), AgentSoftware::Claude);
+    let mut accounts = AccountRegistry::new();
+    accounts.add_account(account.clone());
+    ah_credentials::storage::save_registry(&registry, &accounts)
+        .await
+        .expect("write the fixture registry");
+    // Expired an hour before the test clock's now; the refresh token is good.
+    ah_credentials::storage::write_account_credentials(
+        &registry,
+        &account,
+        &serde_json::json!({ "claudeAiOauth": {
+            "accessToken": ACCESS_MARKER,
+            "refreshToken": REFRESH_MARKER,
+            "expiresAt": NOW - HOUR,
+            "scopes": ["user:inference", "user:profile"],
+        }}),
+        None,
+        None,
+    )
+    .await
+    .expect("write the fixture credential");
+    let path = ah_credentials::storage::credential_file_path(
+        &registry,
+        &account.name,
+        &account.agent,
+        false,
+    )
+    .expect("the credential path");
+    let before = std::fs::read(&path).expect("read the stored credential");
+
+    let reference = ah_credentials::account_limits::account_ref_for(&registry, &account)
+        .await
+        .expect("a reference");
+    assert_eq!(reference.access_expires_at_ms, Some(NOW - HOUR));
+    assert!(
+        reference.headers.iter().all(|(_, value)| !value.contains(REFRESH_MARKER)),
+        "the refresh token is never in the reference"
+    );
+    let collector = Arc::new(AnthropicOauthUsageCollector::with_base_url(&format!(
+        "http://{address}"
+    )));
+    assert_eq!(
+        collector
+            .collect(
+                &reference,
+                &CollectContext {
+                    device_id: DEVICE.into(),
+                    now_ms: NOW,
+                },
+            )
+            .await,
+        Err(CollectError::CredentialExpiredAwaitingAgentRefresh)
+    );
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![collector],
+    );
+    assert_eq!(
+        scheduler.refresh_account("claude:work-a").await,
+        ManualRefreshOutcome::Refused(RefreshRefusal::AwaitingAgentRefresh),
+        "a manual refresh says the agent must refresh the credential"
+    );
+    harness.advance(HOUR);
+    scheduler.tick().await;
+
+    let calls = provider_state.usage_calls();
+    assert_eq!(
+        calls.get("anthropic").copied().unwrap_or(0),
+        0,
+        "no usage call"
+    );
+    assert_eq!(
+        calls
+            .get(ah_cred_test_server::usage::ANTHROPIC_OAUTH_TOKEN_CALLS)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "no call to the token endpoint"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read the stored credential"),
+        before,
+        "the stored credential is untouched"
+    );
+    provider.abort();
+}

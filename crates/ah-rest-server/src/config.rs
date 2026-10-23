@@ -534,6 +534,16 @@ pub struct ServerConfig {
     /// registry's local metadata; `None` derives nothing.
     pub account_limits_device_id: Option<String>,
 
+    /// Manual refresh of the account limits (milestone AL11): the routes
+    /// `POST /api/v1/account-limits/{account_id}/refresh` and
+    /// `POST /api/v1/account-limits/refresh` run on the refresh scheduler the
+    /// daemon runtime installs here once it has started it
+    /// ([`crate::account_limits::manual::ManualRefresh::install`]). It is a
+    /// shared handle, so the daemon keeps a clone and installs into the same
+    /// one the REST state carries. Empty by default: a server runs no
+    /// scheduler, and its refresh routes answer `503`.
+    pub account_limits_manual_refresh: crate::account_limits::manual::ManualRefresh,
+
     /// AH rendezvous directory URL used to resolve cross-machine AgentHarborFS host IDs.
     pub rendezvous_url: Option<String>,
 
@@ -1126,6 +1136,7 @@ impl Default for ServerConfig {
             recordings_dir: None,
             credential_registry: None,
             account_limits_device_id: None,
+            account_limits_manual_refresh: Default::default(),
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,

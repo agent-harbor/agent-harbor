@@ -54,11 +54,12 @@ use std::time::Duration;
 use ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN;
 use ah_credentials::CredentialsConfig;
 use ah_rest_api_contract::{
-    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
-    ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor, AccountCredentialFacts,
-    AccountCredentialSummary, AccountCredentialsUpdated, AccountLimitWindow,
-    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
-    AccountLimitsSort,
+    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
+    ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor,
+    AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
+    AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
+    AccountLimitsQuery, AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished,
+    AccountLimitsRefreshRefused, AccountLimitsSort,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -113,6 +114,11 @@ pub struct StatusOptions {
     pub json: bool,
     /// Keep the view live.
     pub watch: bool,
+    /// Ask the daemon for a manual refresh of the listed accounts first, and
+    /// wait for it (milestone AL11).
+    pub refresh: bool,
+    /// The longest wait for a `refresh`.
+    pub refresh_timeout: Duration,
 }
 
 impl StatusOptions {
@@ -145,6 +151,18 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
     };
     match connection {
         Ok(connection) => {
+            if options.refresh {
+                let list = select_accounts(connection.list(&query).await?, selection.as_ref())?;
+                let outcomes = tokio::select! {
+                    outcomes = refresh_accounts(&connection, &list, options.refresh_timeout) => outcomes?,
+                    () = interrupt.recv() => return Ok(()),
+                };
+                // On stderr, so that `--json` output stays the list alone.
+                eprint!(
+                    "{}",
+                    render_refresh_report(&list, &outcomes, chrono::Utc::now().timestamp_millis())
+                );
+            }
             if options.watch {
                 watch_daemon(
                     connection,
@@ -165,6 +183,13 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
             tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
             eprintln!("{OFFLINE_NOTE}");
             let store = OfflineStore::open(credentials).await?;
+            if options.refresh {
+                // A refresh is the daemon's scheduler's: show what is stored,
+                // and fail, so a script does not take it for a refresh.
+                let list = select_accounts(store.list(&query).await?, selection.as_ref())?;
+                print_list(&mut out, &list, &held, options.json, selection.is_some())?;
+                bail!("{NO_REFRESH_OFFLINE}");
+            }
             if options.watch {
                 watch_offline(
                     &store,
@@ -821,6 +846,256 @@ async fn watch_offline(
 }
 
 // ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// The error of `--refresh` when no daemon can be reached.
+pub const NO_REFRESH_OFFLINE: &str =
+    "no refresh was made: a manual refresh runs in the daemon, and no daemon could be reached";
+
+/// How long `--refresh` keeps asking a daemon whose refresh scheduler is not
+/// installed yet (`503`): a daemon the command has just started binds its
+/// REST listener before its scheduler runs.
+const SCHEDULER_STARTUP_GRACE: Duration = Duration::from_secs(20);
+
+/// How one account's manual refresh ended, as the command saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefreshResult {
+    /// The daemon's `refresh_finished` event, or its `409` refusal (the
+    /// reason as `outcome`).
+    Ended {
+        outcome: String,
+        until_ms: Option<i64>,
+        detail: Option<String>,
+        windows: u32,
+    },
+    /// Accepted, but no `refresh_finished` arrived within the timeout.
+    StillRunning,
+    /// The request failed (an HTTP error other than a refusal).
+    Failed(String),
+}
+
+impl RefreshResult {
+    fn refused(refused: AccountLimitsRefreshRefused) -> Self {
+        RefreshResult::Ended {
+            outcome: refused.reason,
+            until_ms: refused.until_ms,
+            detail: refused.detail,
+            windows: 0,
+        }
+    }
+}
+
+/// What a refresh POST answered.
+enum PostAnswer {
+    Accepted(String),
+    Ended(RefreshResult),
+}
+
+impl DaemonConnection {
+    /// `POST /api/v1/account-limits/{account_id}/refresh`.
+    async fn post_refresh(&self, account_id: &str) -> Result<PostAnswer> {
+        let mut url = self.url("", &AccountLimitsQuery::default())?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow!("the daemon's REST address cannot take a path"))?
+            .push(account_id)
+            .push("refresh");
+        let deadline = tokio::time::Instant::now() + SCHEDULER_STARTUP_GRACE;
+        loop {
+            let response = self
+                .http
+                .post(url.clone())
+                .header(reqwest::header::AUTHORIZATION, self.authorization())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body("{}")
+                .timeout(REQUEST_TIMEOUT)
+                .send()
+                .await
+                .context("asking the daemon for a refresh")?;
+            match response.status() {
+                reqwest::StatusCode::ACCEPTED => {
+                    let accepted: AccountLimitsRefreshAccepted =
+                        response.json().await.context("decoding the refresh answer")?;
+                    return Ok(PostAnswer::Accepted(accepted.refresh_id));
+                }
+                reqwest::StatusCode::CONFLICT => {
+                    let refused: AccountLimitsRefreshRefused =
+                        response.json().await.context("decoding the refresh refusal")?;
+                    return Ok(PostAnswer::Ended(RefreshResult::refused(refused)));
+                }
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    if tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                _ => {
+                    let error = ensure_success(response).await.err();
+                    let message = error
+                        .map(|error| format!("{error:#}"))
+                        .unwrap_or_else(|| "unexpected answer".to_string());
+                    return Ok(PostAnswer::Ended(RefreshResult::Failed(message)));
+                }
+            }
+        }
+    }
+}
+
+/// Refresh every account of `list` through the daemon and wait (at most
+/// `timeout`) for each one's `refresh_finished`. The event stream is opened
+/// before the first POST, so no event can be missed.
+async fn refresh_accounts(
+    connection: &DaemonConnection,
+    list: &AccountLimitsList,
+    timeout: Duration,
+) -> Result<Vec<(String, RefreshResult)>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut events = connection.events(&AccountLimitsQuery::default()).await?;
+    let mut results: Vec<(String, RefreshResult)> = Vec::new();
+    // `(refresh_id, account_id)` still awaiting their `refresh_finished`.
+    let mut waiting: BTreeSet<(String, String)> = BTreeSet::new();
+    for account in &list.accounts {
+        match connection.post_refresh(&account.account_id).await? {
+            PostAnswer::Accepted(refresh_id) => {
+                waiting.insert((refresh_id, account.account_id.clone()));
+            }
+            PostAnswer::Ended(result) => results.push((account.account_id.clone(), result)),
+        }
+    }
+    let mut parser = SseParser::default();
+    while !waiting.is_empty() {
+        let chunk = match tokio::time::timeout_at(deadline, events.chunk()).await {
+            Err(_elapsed) => break,
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "account limits: the event stream broke during a refresh");
+                break;
+            }
+        };
+        for frame in parser.push(&chunk) {
+            if frame.event != ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT {
+                continue;
+            }
+            let Ok(finished) = serde_json::from_str::<AccountLimitsRefreshFinished>(&frame.data)
+            else {
+                continue;
+            };
+            let key = (finished.refresh_id.clone(), finished.account_id.clone());
+            if waiting.remove(&key) {
+                results.push((
+                    finished.account_id,
+                    RefreshResult::Ended {
+                        outcome: finished.outcome,
+                        until_ms: finished.until_ms,
+                        detail: finished.detail,
+                        windows: finished.windows,
+                    },
+                ));
+            }
+        }
+    }
+    results.extend(
+        waiting
+            .into_iter()
+            .map(|(_, account_id)| (account_id, RefreshResult::StillRunning)),
+    );
+    // In the list's order.
+    results.sort_by_key(|(account_id, _)| {
+        list.accounts
+            .iter()
+            .position(|account| &account.account_id == account_id)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(results)
+}
+
+/// One line per account saying how its refresh went, in plain words.
+fn render_refresh_report(
+    list: &AccountLimitsList,
+    results: &[(String, RefreshResult)],
+    now_ms: i64,
+) -> String {
+    let mut text = String::new();
+    for (account_id, result) in results {
+        let account = list.accounts.iter().find(|account| &account.account_id == account_id);
+        text.push_str(&format!(
+            "refresh {account_id}: {}\n",
+            refresh_phrase(account, result, now_ms)
+        ));
+    }
+    text
+}
+
+/// Whether the account's agent credential is a Claude setup token.
+fn is_setup_token(account: Option<&AccountLimits>) -> bool {
+    account.is_some_and(|account| {
+        credential_summary(account).agent_credential.kind.as_deref()
+            == Some(ah_rest_api_contract::agent_credential_kind::SETUP_TOKEN)
+    })
+}
+
+/// How one account's refresh went.
+fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_ms: i64) -> String {
+    use ah_rest_api_contract::refresh_reason as reason;
+    let (outcome, until_ms, detail, windows) = match result {
+        RefreshResult::StillRunning => {
+            return "still running when the timeout passed; the table shows what is stored so \
+                    far (raise --timeout-seconds to wait longer)"
+                .to_string();
+        }
+        RefreshResult::Failed(message) => return format!("failed: {message}"),
+        RefreshResult::Ended {
+            outcome,
+            until_ms,
+            detail,
+            windows,
+        } => (outcome.as_str(), *until_ms, detail.as_deref(), *windows),
+    };
+    let until = || {
+        until_ms.map_or_else(String::new, |at| {
+            format!(" until {}", local_clock(at, now_ms))
+        })
+    };
+    match outcome {
+        reason::OK => format!("refreshed from the provider API ({windows} windows)"),
+        reason::NO_COLLECTOR if is_setup_token(account) => "no refresh source: a Claude setup \
+             token cannot read the usage API (Claude Code itself never calls it with one); its \
+             limits appear when the proxy carries the account's traffic"
+            .to_string(),
+        reason::NO_COLLECTOR => "no refresh source yet for this account".to_string(),
+        reason::AWAITING_AGENT_REFRESH => "the access token has expired; it is renewed the next \
+             time the agent runs with this account (a refresh never renews a credential)"
+            .to_string(),
+        reason::CREDENTIAL_UNAVAILABLE => match detail {
+            Some("credential_encrypted") => "the stored credential is encrypted and the daemon \
+                 cannot open it"
+                .to_string(),
+            Some("credential_missing") => "no credential is stored for this account".to_string(),
+            _ => "the stored credential cannot be used for a refresh".to_string(),
+        },
+        reason::BACKOFF => format!("not refreshed: backing off{}", until()),
+        reason::HOST_CAP => format!(
+            "not refreshed: this device made its calls to the provider this minute; retry{}",
+            until()
+        ),
+        reason::THROTTLED => format!("the provider asked to wait{}", until()),
+        reason::SIGNED_OUT => "the provider says the account is signed out; refresh stops until \
+             its credential changes"
+            .to_string(),
+        reason::INVALID => {
+            "the provider refused the credential; refresh stops until it changes".to_string()
+        }
+        reason::DRIFT => {
+            "the provider's answer changed shape; the collector needs an update".to_string()
+        }
+        reason::ERROR => "the call failed (see the daemon log); try again later".to_string(),
+        reason::SETTINGS_INVALID => "the configuration could not be read".to_string(),
+        reason::IN_PROGRESS => "a refresh of it is already running".to_string(),
+        other => format!("not refreshed ({other})"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Server-Sent Events
 // ---------------------------------------------------------------------------
 
@@ -996,9 +1271,9 @@ pub const NO_DATA_AVAILABLE: &str = "no data yet";
 
 /// The footer printed under a table that has an account with no observation
 /// yet, so that empty cells do not read as a bug (AL4b; operator note 1).
-/// AL11 rewords it when `--refresh` exists.
+/// It names `--refresh` (AL11), which reads the provider when a collector can.
 pub const NO_DATA_FOOTER: &str = "— no data yet: run a prompt with the account to populate it, \
-                                  or `ah credentials status --refresh` once AL11 lands";
+                                  or `ah credentials status --refresh`";
 
 /// The table, or with `single_account` (an ACCOUNT argument) the
 /// single-account view of every selected account (spec § CLI, AL4b).
@@ -2456,7 +2731,7 @@ claude:ci-key (anthropic-api)  -     —           —          —             
 codex:team-1                   -     12% ↺4h40m  97% ↺18h   -                now          OAuth access · 6h left   -                  28m api
 grok:web                       -     —           —          —                no data yet  session · 9d left        9d · none          —
 amp:main                       -     -           -          no limit source  unknown      -                        -                  -
-— no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh` once AL11 lands
+— no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh`
 ";
         assert_eq!(table, expected, "\n{table}");
     }

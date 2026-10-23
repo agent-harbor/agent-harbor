@@ -669,6 +669,13 @@ export type {
   AccountLimitWindowUpdated,
   AccountCredentialsUpdated,
   AccountLimitsEvent,
+  AccountLimitsRefreshRequest,
+  AccountLimitsRefreshSkipped,
+  AccountLimitsRefreshAccepted,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshResult,
+  AccountLimitsRefreshStarted,
+  AccountLimitsRefreshFinished,
 } from './types.js';
 
 // EX16 — the removal → disabled fail-safe render model (disabled card + badge)

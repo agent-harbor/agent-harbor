@@ -312,6 +312,10 @@ import type {
   AccountLimitsEvent,
   AccountLimitsList,
   AccountLimitsQuery,
+  AccountLimitsRefreshAccepted,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshRequest,
+  AccountLimitsRefreshResult,
 } from './types.js';
 
 /**
@@ -1768,12 +1772,54 @@ export class ApiClient {
     listen('snapshot');
     listen('window_updated');
     listen('credentials_updated');
+    listen('refresh_started');
+    listen('refresh_finished');
     eventSource.onerror = () => {
       if (eventSource.readyState === EventSource.CLOSED) {
         console.error('Account limits stream closed');
       }
     };
     return eventSource;
+  }
+
+  /**
+   * Asks the daemon for a manual refresh (AL11): of one account
+   * (`POST /api/v1/account-limits/{account_id}/refresh`), or of every account
+   * (`POST /api/v1/account-limits/refresh`) when `accountId` is omitted. It
+   * resolves when the refresh is accepted (`202`, its progress arrives as
+   * `refresh_started` and `refresh_finished` events) or refused (`409`, with
+   * the reason and when it ends); other failures throw `ApiClientError`.
+   *
+   * It sends `X-AH-Requested-With: webui`, which the daemon requires before
+   * the WebUI's session cookie may authenticate a refresh
+   * (`specs/Account-Limits-Dashboard.md` § Open Questions 1, Option A).
+   */
+  async refreshAccountLimits(
+    accountId?: string,
+    request: AccountLimitsRefreshRequest = {},
+  ): Promise<AccountLimitsRefreshResult> {
+    const endpoint =
+      accountId === undefined
+        ? '/account-limits/refresh'
+        : `/account-limits/${encodeURIComponent(accountId)}/refresh`;
+    const response = await this.fetchResponse(
+      endpoint,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+        headers: { 'X-AH-Requested-With': 'webui' },
+      },
+      true,
+    );
+    if (response.status === 409) {
+      const refused = JSON.parse(await response.text()) as AccountLimitsRefreshRefused;
+      return { status: 'refused', refused };
+    }
+    if (!response.ok) {
+      throw await ApiClientError.fromResponse(response);
+    }
+    const accepted = JSON.parse(await response.text()) as AccountLimitsRefreshAccepted;
+    return { status: 'accepted', accepted };
   }
 
   // ===========================================================================

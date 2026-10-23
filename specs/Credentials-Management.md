@@ -239,24 +239,23 @@ the explicit window length, reset time, observation time, and usage percentage.
 
 ### `ah credentials refresh-usage [account-name]`
 
-Refresh browser-backed Claude and Gemini usage telemetry into the account limits store of the
-daemon database, one observation per limit window (`source = browser_page`; see
-[Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Only the plan tier a reading reports
-is written to `accounts.toml`:
+Specified in [Account-Limits-Dashboard.md § CLI](Account-Limits-Dashboard.md#cli) and
+[CLI/credentials.md § `ah credentials refresh-usage`](CLI/credentials.md#ah-credentials-refresh-usage)
+since milestone AL11. It is a compatibility alias of `ah credentials status --refresh
+[account-name]`: one manual refresh through the daemon's account limits refresh scheduler, whether
+or not unattended refresh (`credentials.account-limits.refresh-enabled`, aliased by
+`credentials.usage-refresh.enabled`) is on, followed by the refreshed table. `--once` is accepted
+and ignored; the foreground loop is gone. Which accounts a refresh can read, and how each one that
+cannot is reported, is in the dashboard spec.
 
 ```bash
-# Run one pass for every supported active account
-ah credentials refresh-usage --once
-
-# Run one pass for a single account and emit the refresh report as JSON
-ah credentials refresh-usage claude-work --once --json
+ah credentials refresh-usage                 # every account
+ah credentials refresh-usage claude-work     # one account
+ah credentials status --refresh --provider anthropic
 ```
 
-Unattended refresh is opt-in through `credentials.usage-refresh.enabled`, with a default interval
-of 30 minutes. Production refresh uses the account's persisted `browser_profile` binding when one
-exists, falling back to the account name only for legacy accounts whose browser profile intentionally
-shares the account name. Web re-authentication records this binding when run with
-`--method web --browser-profile <profile>`.
+The browser-page reading of Claude and Gemini usage that this command used to run is the browser
+collector of milestone AL13.
 
 Grok accounts can be verified as stored JSON, but AH does not refresh Grok/xAI usage telemetry until
 xAI exposes account-limit metadata through a stable browser or API surface.
@@ -1076,7 +1075,7 @@ decision are one joint optimization, not two. It is modeled behind a provider ca
 
 **Additional state** (extends `RateLimitInfo`): per account, `available_resets: u32` and, per
 reset, an `expires_at`, observed by the same usage-telemetry path that populates `rate_limits`
-(`ah credentials refresh-usage` / the usage loop). Concretely (D6, confirmed 2026-09-09): Codex/
+(the account limits collectors, [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Concretely (D6, confirmed 2026-09-09): Codex/
 ChatGPT "banked resets" — one granted to every Plus/Pro subscriber at launch, more earned via
 promotions/referrals — each **expire 30 days after grant** and vanish if unredeemed; that 30-day
 window is the `expires_at` the planner tracks. Triggering a reset is a provider **action** — a
@@ -1127,14 +1126,14 @@ recommendation.
   length for `weekly_pressure` and `new_window_bonus`. Legacy accounts without `window_seconds`
   still deserialize and keep those score components neutral.
 
-- **Usage-limit collector (shipped in AH-Browser M5/M6)**: Claude and Gemini browser adapters
-  populate `UsageRecord`, and `ah credentials refresh-usage` records each window of a reading
-  (one per meter) as an observation in the account limits store of the daemon database
-  ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md), milestone AL9). Selection reads
-  the account-wide `weekly` window for `weekly_pressure` and `new_window_bonus`, and `rolling_5h`
-  for `five_hour_risk`; `HealthTelemetry::rate_limits` is a legacy field the daemon imports once
-  and then removes. The refresh worker is intentionally opt-in because it depends on
-  authenticated browser profiles that may require human maintenance outside CI.
+- **Usage-limit collection** moved to the account limits dashboard
+  ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)), which tracks its own gaps there:
+  the store and passive proxy recording (AL1-AL2), the daemon's refresh scheduler (AL10), manual
+  refresh with `ah credentials status --refresh` and its `refresh-usage` alias (AL11), the Claude
+  usage-API collector (AL12) and the remaining provider and browser collectors (AL12b, AL13).
+  Selection reads the account-wide `weekly` window for `weekly_pressure` and `new_window_bonus`,
+  and `rolling_5h` for `five_hour_risk` (AL9); `HealthTelemetry::rate_limits` is a legacy field
+  the daemon imports once and then removes.
 
 - **Daemon-side `concurrent_sessions`**: the per-account concurrent-session count requires
   daemon visibility into which session is using which account. Today `concurrent_sessions` is

@@ -3834,8 +3834,9 @@ fn llm_proxy_routes() -> Router<AppState> {
         )
 }
 
-/// The account limits dashboard's read-only routes, relative to `/api/v1`
-/// (`specs/Account-Limits-Dashboard.md` § REST API, milestone AL3). An SDS5 data
+/// The account limits dashboard's routes, relative to `/api/v1`
+/// (`specs/Account-Limits-Dashboard.md` § REST API: the reads of milestone
+/// AL3, the ingest of AL15 and the manual refresh of AL11). An SDS5 data
 /// endpoint of the `account-limits` source (`crate::data_auth`). Open server
 /// only: its tables are among the real-hosted posture's unserved tenant
 /// tables (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`). Built in a
@@ -3859,6 +3860,17 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/:account_id",
             get(handlers::account_limits::get_account_limits)
                 .post(handlers::account_limits::post_account_limits_item),
+        )
+        // Manual refresh (AL11). `refresh` names no account (an account id
+        // always holds `:`), so the static route and the `{account_id}`
+        // pattern never overlap.
+        .route(
+            "/account-limits/refresh",
+            post(handlers::account_limits::refresh_all_account_limits),
+        )
+        .route(
+            "/account-limits/:account_id/refresh",
+            post(handlers::account_limits::refresh_account_limits),
         )
 }
 
