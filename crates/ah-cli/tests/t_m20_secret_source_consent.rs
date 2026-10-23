@@ -262,7 +262,8 @@ min-length = 8
 
 /// **The milestone's named verification test.**
 ///
-/// From `platform/specs/Third-Party-Web-Integration.milestones.org`: *"a USER-scope
+/// From `platform/specs/Third-Party-Web-Integration.part3-M16-M20a.milestones.org` §M20 "a USER-scope"
+/// (M17 residual 5, carried in M20's own blocks): *"a USER-scope
 /// `[[secret-shielding.secrets]] from-files = ["~/.ssh/id_rsa"]` is not loaded
 /// until consent is recorded, and the loaded source carries the introducing scope
 /// as its provenance audit field. Three fixtures, because "needs consent" has
