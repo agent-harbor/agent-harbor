@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The remote LLM proxy's server side (`specs/Remote-LLM-Proxy.md`
+//! The remote LLM proxy's server side (`specs/Remote-LLM-Proxy-Trust.md`
 //! § Device authentication, § Certificate distribution;
 //! `specs/REST-Service/API.md` § "Remote LLM Proxy"; milestone M3 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
@@ -110,7 +110,7 @@ const MAX_URL_LEN: usize = 2048;
 const MAX_CONSTRAINT_ENTRIES: usize = 256;
 const MAX_CONSTRAINT_LEN: usize = 253;
 /// Bounds of the custody fields of a registration
-/// (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
 const MAX_HELD_ACCOUNTS: usize = 512;
 const MAX_CUSTODY_NAME_LEN: usize = 128;
 
@@ -170,7 +170,7 @@ fn require_authenticated_deployment(state: &AppState) -> ServerResult<()> {
     }
 }
 
-/// Decision Q29 (`specs/Remote-LLM-Proxy.md` § Device authentication): refuse
+/// Decision Q29 (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication): refuse
 /// to put a token value in a response that would cross a network in plain
 /// HTTP, unless the server's `[llm-proxy] allow-plain-http` allows it.
 ///

@@ -247,7 +247,7 @@ pub async fn resolve_account(
         if let Some(account) = found {
             // A held login is never used for a local launch, and never
             // projected into an AH-managed agent home, because the agent there
-            // would refresh it too (`specs/Remote-LLM-Proxy.md` Q25).
+            // would refresh it too (`specs/Remote-LLM-Proxy-Held-Login-Custody.md`, Q25).
             refuse_held_account(&account)?;
             // An explicit account outside the governed repositories' permitted
             // set is refused (`RAR-AREQ4`): pinning an identity never bypasses

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The device relay (`llm-api-proxy raw-tls-mitm-launch --remote-proxy ...`;
-//! `specs/Remote-LLM-Proxy.md` § Client side, decisions Q6, Q8 and Q15 of
+//! `specs/Remote-LLM-Proxy-Launch.md` § Client side, decisions Q6, Q8 and Q15 of
 //! milestone M5 in `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
 //! Each test runs three real processes on `127.0.0.1` ports: the real

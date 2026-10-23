@@ -908,6 +908,20 @@ enum Commands {
         )]
         remote_proxy_dial: Option<SocketAddr>,
 
+        /// A session-scoped host the session's placeholder login needs
+        /// (repeatable): Google's token endpoint and identity host for an agy
+        /// Google login the proxy serves (decision Q32). Without it the relay
+        /// tunnels those hosts locally like any other, so the agent's
+        /// processes reach Google with the device's own credentials. A name
+        /// outside the session-scoped set is refused.
+        #[arg(
+            long = "remote-proxy-session-host",
+            value_name = "HOST",
+            action = clap::ArgAction::Append,
+            requires = "remote_proxy"
+        )]
+        remote_proxy_session_hosts: Vec<String>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1043,9 +1057,18 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init_tracing();
-
     let cli = Cli::parse();
+    // The device relay (`raw-tls-mitm-launch --remote-proxy`) shares its
+    // stdout with the agent it starts (`--inherit-child-stdio`), so its log
+    // goes to stderr: on stdout it would land inside the agent's own output,
+    // even in the middle of a line.
+    init_tracing(matches!(
+        cli.command,
+        Commands::RawTlsMitmLaunch {
+            remote_proxy: Some(_),
+            ..
+        }
+    ));
 
     match cli.command {
         Commands::Proxy {
@@ -1156,6 +1179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_ca_sha256,
             remote_proxy_credential_fifo,
             remote_proxy_dial,
+            remote_proxy_session_hosts,
             command,
         } => {
             if let Some(remote_proxy) = remote_proxy {
@@ -1166,6 +1190,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ca_sha256: remote_proxy_ca_sha256,
                         credential_fifo: remote_proxy_credential_fifo,
                         dial: remote_proxy_dial,
+                        session_hosts: remote_proxy_session_hosts,
                     },
                     host,
                     out_dir,
@@ -1549,11 +1574,12 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     // Upstream credentials come from this host's own registry (never from
     // the requests). A configuration that does not load is a start failure,
     // not a proxy that later refuses everything.
-    // Held logins are refreshed by this proxy against the token endpoint
-    // hosts; a `--route` for one of them (a simulated provider) redirects
-    // those refreshes, and the issuer documents the proxy fetches for
-    // devices (`llm_api_proxy::remote::auth_host`). Nothing a device sends
-    // to those hosts is forwarded.
+    // Held logins and agy's Google logins are refreshed by this proxy
+    // against the token endpoint hosts; a `--route` for one of them (a
+    // simulated provider) redirects those refreshes, and the issuer
+    // documents the proxy fetches for devices
+    // (`llm_api_proxy::remote::auth_host`). Nothing a device sends to those
+    // hosts is forwarded.
     let routes = args.routes;
     let auth_routes: Vec<_> = routes
         .iter()
@@ -1579,7 +1605,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     let credentials = Arc::new(credentials);
     // Mark the store this proxy serves, so `ah credentials add` / `import` /
     // `pull` on this host take rotating logins into custody there
-    // (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host).
+    // (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host).
     llm_api_proxy::remote::mark_store(&credentials_config).await;
     tracing::info!(
         registry = %credentials_config
@@ -1622,7 +1648,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         let pusher = RegistrationPusher::start(client, advertised, custody);
         server.set_ca_change_sink(pusher.clone());
         // Push again when a held login is added or removed or its state
-        // changes (`specs/Remote-LLM-Proxy.md` § Sync of held logins). The
+        // changes (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins). The
         // registry and its configuration are re-read on every check, as for
         // every connection.
         let interval = optional_interval(args.ca_watch_interval).unwrap_or(CUSTODY_WATCH_INTERVAL);
@@ -1688,7 +1714,8 @@ fn run_rotate_ca(
 /// WebSocket upgrades carrying the injected or rewritten account credential.
 const CREDENTIAL_BEARING_LOG_TARGETS: &[&str] = &["tungstenite::handshake::client=debug"];
 
-fn init_tracing() {
+/// Install the log subscriber: on stdout, or on stderr with `to_stderr`.
+fn init_tracing(to_stderr: bool) {
     let mut env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,llm_api_proxy=debug"));
     // The directives are constants checked by
@@ -1699,10 +1726,12 @@ fn init_tracing() {
         }
     }
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(true)
-        .try_init();
+    let builder = tracing_subscriber::fmt().with_env_filter(env_filter).with_target(true);
+    let _ = if to_stderr {
+        builder.with_writer(std::io::stderr).try_init()
+    } else {
+        builder.try_init()
+    };
 }
 
 /// Handle exposed by [`NotificationSocketServer`] for graceful shutdown
@@ -2102,6 +2131,7 @@ struct RemoteRelayCliArgs {
     ca_sha256: Option<String>,
     credential_fifo: Option<PathBuf>,
     dial: Option<SocketAddr>,
+    session_hosts: Vec<String>,
 }
 
 /// `raw-tls-mitm-launch --remote-proxy ...`: the device relay
@@ -2152,6 +2182,16 @@ async fn run_remote_relay_launch(
     if command.is_empty() {
         return Err(invalid("child command is required".into()));
     }
+    if let Some(unknown) = args.session_hosts.iter().find(|host| {
+        !ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS
+            .iter()
+            .any(|scoped| scoped.eq_ignore_ascii_case(host.trim()))
+    }) {
+        return Err(invalid(format!(
+            "--remote-proxy-session-host {unknown:?} is not a session-scoped host (one of {})",
+            ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.join(", ")
+        )));
+    }
     // Validate the templates before reading the credential, so a typo fails
     // without consuming the pipe.
     let placeholder: SocketAddr = SocketAddr::new(listen, 0);
@@ -2188,6 +2228,7 @@ async fn run_remote_relay_launch(
         }),
         inherit_child_stdio,
         strip_cmdtrace_skip_guard,
+        session_hosts: args.session_hosts,
         command,
     })
     .await?;

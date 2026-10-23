@@ -1,0 +1,47 @@
+#+TITLE: The provider login adapters hard-code the fixtures' endpoint paths, so no real vendor can be logged in to
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ credential-acquisition (Credential-Automation M2 product path, source reading and the =ah credentials login= tests)
+  :area: crates/ah-credentials/src/provider_login.rs (every adapter's =join(base_url, "vendor/<provider>/...")=); crates/ah-cli/src/credentials/login.rs (=--vendor-base=)
+  :END:
+
+* Observed
+
+  =ah credentials login= takes one =--vendor-base= and each adapter joins a fixed
+  path onto it: =vendor/openai/oauth/authorize=, =vendor/openai/oauth/token=,
+  =vendor/xai/.well-known/openid-configuration=, =vendor/google/signin=,
+  =vendor/google/oauth/authorize=, =vendor/github/settings/personal-access-tokens/new=,
+  =vendor/cursor/dashboard/api-keys=, =vendor/cursor/loginDeepControl= and
+  =vendor/cursor/auth/poll=. Those are the paths of the =ah-cred-test-server=
+  fixtures. A real vendor serves its pages elsewhere (Grok's discovery document
+  is at =/.well-known/openid-configuration= on the issuer; GitHub's token page is
+  not under =/vendor/github=). Pointed at a real host, every adapter requests a
+  path that does not exist and stops at the first page.
+
+* Expected
+
+  =specs/Credential-Automation.md= "Per-Provider Login Adapters": "A provider is a
+  page contract plus a capture step" and "a real vendor whose markup differs gets
+  its own value of this struct". The contract (=ProviderPageContract=) covers
+  page hooks and field names but not the entry URLs, so a surveyed vendor cannot
+  be described without editing flow code. The entry and endpoint URLs belong in
+  the contract (or an adapter constructor argument), set from the live survey the
+  milestone's NEEDS-LIVE notes ask for, with the fixture paths as the contract of
+  the hermetic fixtures.
+
+* Evidence
+
+  - =rg 'join\(base_url, "vendor/' crates/ah-credentials/src/provider_login.rs=
+    lists every site.
+  - The NEEDS-LIVE (M2-*) notes in =milestones/Credential-Automation.milestones.org=
+    say a live run is a smoke of the browser path only for this reason.
+
+* Notes
+
+  Not widened here: the survey that decides what the real values are is a live
+  step with the operator. Until then =ah credentials login= is exercised only
+  against the fixtures, and its first live use is expected to stop fail-closed at
+  the first page.

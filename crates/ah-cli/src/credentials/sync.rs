@@ -263,7 +263,7 @@ pub async fn run_sync_command(
     Ok(())
 }
 
-/// The push side of single-holder custody (`specs/Remote-LLM-Proxy.md`
+/// The push side of single-holder custody (`specs/Remote-LLM-Proxy-Held-Login-Custody.md`
 /// § How a login reaches the proxy host, § Sync of held logins), run before
 /// the registry is sealed:
 ///

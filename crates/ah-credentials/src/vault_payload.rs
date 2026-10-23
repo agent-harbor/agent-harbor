@@ -108,7 +108,7 @@ pub struct RegistryVaultPayload {
     /// Freshness mirror: the credential's expiry, when it carries one.
     #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
-    /// A **holder tombstone** (`specs/Remote-LLM-Proxy.md` § Sync of held
+    /// A **holder tombstone** (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
     /// logins): the account is held by one device alone, and this object
     /// carries no credential (`credential` is `null`). It always wins a sync
     /// conflict (`ah_vault_sync_client::conflict::resolve`), and `pull`
@@ -288,7 +288,7 @@ impl RegistryVaultPayload {
             // its own setup, not part of the synced credential.
             login_mailbox_server: None,
             // Custody is the receiving device's own state and is never synced
-            // (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+            // (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
             holder: None,
         }
     }

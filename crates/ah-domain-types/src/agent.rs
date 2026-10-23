@@ -1487,21 +1487,77 @@ pub enum ProviderHostScope {
     HermeticTestOnly,
 }
 
-/// The token endpoint hosts of the rotating logins a remote LLM proxy holds
-/// (Codex ChatGPT logins at `auth.openai.com`, `grok login` OIDC logins at
-/// `auth.x.ai`).
+/// The token endpoint hosts of the logins a remote LLM proxy refreshes for
+/// its devices: the rotating logins it holds (Codex ChatGPT logins at
+/// `auth.openai.com`, `grok login` OIDC logins at `auth.x.ai`) and agy's
+/// Google login (`oauth2.googleapis.com`, decision Q32).
 ///
 /// The remote proxy intercepts them although it injects no credential there:
 /// it answers a device agent's refresh grant that carries the placeholder
 /// refresh token itself and refuses every other login request
-/// (`specs/Remote-LLM-Proxy.md` § What the device's agent sees, decision
+/// (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees, decision
 /// Q26), so the agent's own refresh never reaches the provider.
-pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 2] = ["auth.openai.com", "auth.x.ai"];
+pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 3] =
+    ["auth.openai.com", "auth.x.ai", "oauth2.googleapis.com"];
+
+/// The hosts a remote LLM proxy intercepts so that an agent can look up the
+/// identity of the login the proxy serves, with that login's own token:
+/// Google's user info for agy (`GET /oauth2/v2/userinfo`, without which agy
+/// 1.4.5 refuses to start: "Eligibility check failed: failed to fetch user
+/// info"; decision Q32). The proxy forwards only those identity requests
+/// there and refuses every other path, because the host serves every Google
+/// API (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy)).
+pub const REMOTE_PROXY_IDENTITY_HOSTS: [&str; 1] = ["www.googleapis.com"];
+
+/// The intercepted hosts that joined the set after the first remote proxy
+/// CAs were generated ([`REMOTE_PROXY_AUTH_HOSTS`] and
+/// [`REMOTE_PROXY_IDENTITY_HOSTS`]). A CA may lack any of them: the proxy
+/// then does not route that host and refuses the logins that need it with
+/// `remote_proxy_ca_rotation_required` (decision Q26, per host since Q32),
+/// rather than refusing to start.
+pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
+    REMOTE_PROXY_AUTH_HOSTS.into_iter().chain(REMOTE_PROXY_IDENTITY_HOSTS)
+}
+
+/// The intercepted hosts the device relay forwards to the remote proxy only
+/// for a session whose placeholder login needs them (agy's Google login:
+/// its token endpoint and its identity host, decision Q32), and otherwise
+/// tunnels from the device like any other host.
+///
+/// Google's OAuth and API hosts are used by far more than the agents the
+/// proxy serves: any process the agent starts (`gcloud`, Google client
+/// libraries, a `curl` of a Google API) reaches them with the device's own
+/// Google credentials. The proxy answers only a placeholder refresh on
+/// `oauth2.googleapis.com` and only the user-info lookup on
+/// `www.googleapis.com`, so routing them for every session would break that
+/// traffic for every agent (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins
+/// (agy), "Hosts").
+pub const REMOTE_PROXY_SESSION_SCOPED_HOSTS: [&str; 2] =
+    ["oauth2.googleapis.com", "www.googleapis.com"];
+
+/// The hosts the device relay of one session forwards to the remote proxy:
+/// [`remote_proxy_intercept_hosts`] without the
+/// [`REMOTE_PROXY_SESSION_SCOPED_HOSTS`] the session does not name in
+/// `session_hosts` (the hosts its placeholder login needs). Sorted and
+/// deduplicated; a name outside the intercepted set is ignored, so the relay
+/// can never be made to forward a host the proxy's CA cannot sign for.
+pub fn remote_proxy_relay_hosts<S: AsRef<str>>(session_hosts: &[S]) -> Vec<&'static str> {
+    remote_proxy_intercept_hosts()
+        .into_iter()
+        .filter(|host| {
+            !REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(host)
+                || session_hosts
+                    .iter()
+                    .any(|named| named.as_ref().trim().eq_ignore_ascii_case(host))
+        })
+        .collect()
+}
 
 /// The provider hosts a remote LLM proxy intercepts: the single source for
 /// both its route table and the name constraints of its CA.
 ///
-/// This is [`remote_proxy_provider_hosts`] plus [`REMOTE_PROXY_AUTH_HOSTS`].
+/// This is [`remote_proxy_provider_hosts`] plus [`REMOTE_PROXY_AUTH_HOSTS`]
+/// and [`REMOTE_PROXY_IDENTITY_HOSTS`].
 /// Other forward-only hosts (OAuth and bootstrap endpoints) carry nothing
 /// the proxy injects or answers, so a remote proxy does not terminate TLS for
 /// them and its CA must not be able to impersonate them.
@@ -1515,7 +1571,7 @@ pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 2] = ["auth.openai.com", "auth.x.ai"];
 pub fn remote_proxy_intercept_hosts() -> Vec<&'static str> {
     let mut hosts: std::collections::BTreeSet<&'static str> =
         remote_proxy_provider_hosts().into_iter().collect();
-    hosts.extend(REMOTE_PROXY_AUTH_HOSTS);
+    hosts.extend(remote_proxy_optional_ca_hosts());
     hosts.into_iter().collect()
 }
 
@@ -2637,6 +2693,7 @@ mod tests {
         let all = super::remote_proxy_intercept_hosts();
         let mut expected_all = super::remote_proxy_provider_hosts();
         expected_all.extend(super::REMOTE_PROXY_AUTH_HOSTS);
+        expected_all.extend(super::REMOTE_PROXY_IDENTITY_HOSTS);
         expected_all.sort_unstable();
         assert_eq!(all, expected_all);
         let hosts = super::remote_proxy_provider_hosts();
@@ -2683,12 +2740,61 @@ mod tests {
                 );
             }
         }
-        for excluded in ["auth.x.ai", "oauth2.googleapis.com", "ampcode.com"] {
+        // Auth and identity hosts are intercepted (above) but are not
+        // provider hosts.
+        for excluded in [
+            "auth.x.ai",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+            "ampcode.com",
+        ] {
             assert!(
                 !hosts.contains(&excluded),
-                "{excluded} must not be intercepted"
+                "{excluded} must not be a provider host"
             );
         }
+        assert!(all.contains(&"oauth2.googleapis.com"));
+        assert!(all.contains(&"www.googleapis.com"));
+        assert!(
+            !all.contains(&"play.googleapis.com"),
+            "telemetry is never intercepted"
+        );
+    }
+
+    /// Decision Q32: Google's OAuth and API hosts reach the proxy only for a
+    /// session whose placeholder needs them; every other session's processes
+    /// keep reaching them directly with the device's own credentials.
+    #[test]
+    fn remote_proxy_relay_hosts_scope_the_google_hosts_to_the_sessions_that_need_them() {
+        let all = super::remote_proxy_intercept_hosts();
+        for scoped in super::REMOTE_PROXY_SESSION_SCOPED_HOSTS {
+            assert!(all.contains(&scoped), "{scoped} is intercepted when needed");
+        }
+        let none: [&str; 0] = [];
+        let unscoped = super::remote_proxy_relay_hosts(&none);
+        let mut expected: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|host| !super::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(host))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(unscoped, expected);
+        assert!(!unscoped.contains(&"www.googleapis.com"));
+        assert!(!unscoped.contains(&"oauth2.googleapis.com"));
+        // The rotating logins' token endpoints stay intercepted for every
+        // session (decision Q26).
+        assert!(unscoped.contains(&"auth.openai.com"));
+        assert!(unscoped.contains(&"auth.x.ai"));
+        assert!(unscoped.contains(&"cloudcode-pa.googleapis.com"));
+
+        let agy =
+            super::remote_proxy_relay_hosts(&[" OAuth2.googleapis.com", "www.googleapis.com"]);
+        assert_eq!(agy, all);
+        // A name outside the intercepted set never widens the relay's set.
+        assert_eq!(
+            super::remote_proxy_relay_hosts(&["example.com", "storage.googleapis.com"]),
+            expected
+        );
     }
 
     #[test]

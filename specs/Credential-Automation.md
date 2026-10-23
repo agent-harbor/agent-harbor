@@ -265,7 +265,7 @@ interactive login or `grok login`):**
   secret-free tombstone), and the Agent Harbor server records the holder in the proxy's
   registration. For a held login the proxy host is the one executor of the lineage, so this
   satisfies CRED-AREQ6 across the fleet rather than per executor
-  ([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
+  ([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)).
 
 ## Per-Executor Lineage and the Profile Model
 
@@ -434,6 +434,203 @@ providers block embedded frameworks; see [Browser-Automation/README.md](Browser-
    native chrome (back/forward/address bar) in the full-desktop `RemoteView`, or WebUI synthetic
    navigation controls wired over CDP (`Page.navigate`, `Page.goBack`/`goForward`, `Page.reload`)
    for any residual chromeless surface.
+
+### Per-Provider Login Adapters (M2)
+
+Serves: CRED-AREQ2, CRED-AREQ4.
+
+The login driver is one pipeline, `navigate -> login -> challenge hook -> capture`, run against a
+`LoginTransport` (a real browser through the Playwright harness, or the in-process HTTP transport
+the Rust tests use). A provider is a **page contract** (the `data-testid` hooks of each step page
+and the form-field names) plus a **capture step**; the step engine (`ProviderLoginRunner`) walks
+whatever page the browser is on and submits each form to the `action` the page names with the
+page's hidden fields, as a browser does. Adding a provider adds a contract value and a capture
+step, not flow code.
+
+| Provider (agent)         | Login shape the adapter drives                                                                                                                                                                                                                              | What one login captures                                                 | Kind (M1)                                                                                                                                                         |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OpenAI / ChatGPT (Codex) | OAuth authorization code with PKCE `S256`: identifier step, password step, optional second factor, consent, redirect to the CLI's loopback listener, code exchange                                                                                          | the `auth.json` login (`tokens.*`, `last_refresh`)                      | `RotatingToken`, per executor                                                                                                                                     |
+| xAI (Grok Build)         | OpenID Connect discovery, then authorization code with PKCE: one combined credentials form, optional second factor, consent, code exchange                                                                                                                  | the `auth.json` entry keyed `<issuer>::<client-id>`                     | `RotatingToken`, per executor                                                                                                                                     |
+| Google (Gemini CLI)      | **Escalation-first**: the adapter never types a Google credential. Signed out or refused as automated, it asks the operator to sign in in a real window, then runs the CLI's authorization code flow with the operator's session (account chooser, consent) | the CLI `oauth_creds.json` login, **and** the signed-in browser session | `LongLivedIssuedToken` (shared; Google's refresh token does not rotate) and `BrowserSession` (per executor; a device-bound cookie is recorded and never migrated) |
+| GitHub (Copilot CLI)     | Credentials form, optional second factor, "sudo" password re-entry, then the fine-grained personal-access-token form with only `Copilot Requests`                                                                                                           | `COPILOT_GITHUB_TOKEN` and its stated expiry                            | `LongLivedIssuedToken`, shared                                                                                                                                    |
+| Cursor                   | Credentials form, optional second factor, dashboard API-key creation; or the CLI native login (browser approval of a device, the CLI polling with a PKCE verifier)                                                                                          | `CURSOR_API_KEY`; or the access and refresh tokens                      | `LongLivedIssuedToken` shared (key); `RotatingToken` per executor (native login)                                                                                  |
+
+Every adapter fails closed:
+
+- **Second factors are never invented.** A second-factor page is handed to the challenge hook
+  (`AuthenticatorChallengeHook` when factors are enrolled, `DeferredChallengeHook` otherwise);
+  factor enrollment is [Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md)'s.
+- **Consent is checked, not clicked through.** A consent page is approved only when it names the
+  client the adapter started and lists no scope outside the adapter's allowed set. A Copilot token
+  that lists any permission but `copilot_requests` is not stored.
+- **OAuth is checked end to end.** The authorization request carries a fresh PKCE challenge and
+  `state`; the redirect is accepted only for the registered redirect URI with that `state`; the
+  token endpoint receives the verifier. Discovery endpoints must be on the origin the adapter was
+  pointed at.
+- **A vendor's refusal of an automated browser stops the run.** No signal is faked in the
+  adapter. For Google it becomes an escalation to the real browser.
+- **Scope is enforced before any write.** An executor-scoped capture without an executor id is a
+  scope violation and nothing is written; a capture whose declared kind disagrees with the
+  M1 classifier is not stored.
+- **No headless Google login exists.** Where the operator is absent the adapter returns the typed
+  `OperatorLoginRequired` error, which a caller turns into a durable login request
+  ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)); it is never retried silently.
+
+Re-running the adapter against the live identity session is the recovery action for every
+provider (`login_and_store_provider`, run again); a Google re-login with a live session needs no operator.
+
+**Grok CLI identity (D1 caveat, resolved).** AH targets xAI's official Grok Build CLI (`grok`, the
+`xai-org/grok-build` project; OAuth/OpenID Connect at `auth.x.ai`, `$GROK_HOME/auth.json`; see
+[3rd-Party-Agents/Grok-Build.md](3rd-Party-Agents/Grok-Build.md)), not the API-key-only community
+`@vibe-kit/grok-cli`. The adapter produces the `auth.json` shape recorded there, and the
+captured login is a per-executor rotating lineage until live evidence shows otherwise.
+`grok --version` and `grok login --help` on the operator's machine confirm the installed binary
+(NEEDS-LIVE, M2-grok).
+
+**Hermetic fixtures.** `ah-cred-test-server` serves one fixture per provider under
+`/vendor/<provider>/...` with invented content and generic markup that carries only the locator
+contract. The OAuth fixtures are strict relying parties (loopback redirect URIs, `S256` PKCE,
+single-use codes, scope subsets, `state`), the GitHub fixture has per-session anti-forgery tokens
+and sudo mode, and a toggle makes any fixture refuse automated browsers.
+
+**Automation posture (as implemented).** The login browser is to be launched with
+`--disable-blink-features=AutomationControlled`, without Playwright's `--enable-automation`, with
+a user agent free of `HeadlessChrome` and `Electron/` tokens, and with every login origin in the
+proxy bypass list so it never goes through the inspecting proxy. The definition is one file,
+`crates/ah-credentials/data/login-browser-posture.json`, read by the Rust `LoginBrowserPosture`
+and by the Playwright harness and by the Rust `CdpLoginTransport` that `ah credentials login` starts
+(see "Product Path" below). It suppresses those signals and nothing else:
+fingerprint stability, a warmed profile, human cadence and the stock-Chrome fallback for session
+use remain future work, and whether a real vendor accepts the posture is a live question.
+
+### Product Path: `ah credentials login` (M2)
+
+Serves: CRED-AREQ2, CRED-AREQ4, CRED-AREQ5.
+
+`ah credentials login --provider <codex|grok|gemini|copilot|cursor>` is the user-reachable path to
+the adapters above. It runs the provider's adapter in a real Chromium that the `ah` binary starts
+itself, and seals what the adapter captures. Only the operator's own accounts are logged in, on the
+operator's workstation, with the operator present. The command syntax is
+[CLI/credentials.md](CLI/credentials.md#ah-credentials-login); this section is its behaviour.
+
+**Transport.** `CdpLoginTransport` ([`cdp_login.rs`](../crates/ah-credentials/src/cdp_login.rs))
+implements `LoginTransport` over one Chromium tab. The browser launch, the DevTools client and the
+trusted-click primitive are the CDP consent mint's ([`cdp_mint.rs`](../crates/ah-credentials/src/cdp_mint.rs),
+M20) and are reused; the same `--browser-profile` / `--profile-dir` / `--headless` / `--browser-bin`
+flags select the profile and executable.
+
+- `navigate` is `Page.navigate`, then a wait for the new document (a marker set on the old `window`
+  disappears with it), then a read of the final URL and the DOM as serialized by the browser. A JSON
+  or plain-text document is returned as its raw text, like an HTTP body.
+- `submit_form` finds the page's first form, requires that it posts to the address the adapter
+  named, and fills it in as a person would: a click into a text field, trusted key events for the
+  value (the length of what the field holds is checked afterwards), a click on a checkbox, a click
+  on the submit control the adapter's field names (a consent page's `decision=allow`). Hidden fields
+  (flow ids, anti-forgery tokens) are the page's own state and are left alone. A page without that
+  form is an error: the fields are never sent anywhere else. The one exception is the OAuth token
+  request (a request carrying `grant_type`, to an origin the run was scoped to): a CLI makes it, a
+  browser does not, so it goes over plain HTTP.
+- `session_cookies` is `Network.getCookies` scoped to the vendor URL(s), filtered again by RFC 6265
+  domain-match: a cookie of a sibling or unrelated host is never read, so Gemini's captured browser
+  session holds the vendor's cookies only. No call sets a cookie.
+- The OAuth redirect lands on a **loopback listener** the command binds (Codex: `localhost:1455`,
+  as the CLI does; Grok and Gemini: a free port), which answers with a short page and keeps
+  nothing. The adapter reads the authorization code from the tab's URL and the existing `state`
+  and redirect-URI checks apply unchanged.
+- The transport records the _names_ of the fields it typed into (never the values). The result
+  reports them (`typedFields`), which is how a run shows that a Google sign-in was left to the
+  operator.
+
+**Posture.** The browser is launched with `LoginBrowserPosture`: `--disable-blink-features=AutomationControlled`,
+no `--enable-automation`, the reported user agent cleaned of `HeadlessChrome` / `Electron/` and
+presented through `Emulation.setUserAgentOverride` (the launch stops if nothing real is left), and
+the vendor host and `--login-host` hosts on the proxy bypass list. Client-hint brands are not
+rewritten and nothing else is spoofed. `--headless` is accepted only against a loopback vendor (a
+hermetic mock), the rule browser enrollment already follows: a provider's pages run in a window
+the operator sees.
+
+**Flow.**
+
+1. Validate everything that needs no browser: the account name, the vendor base (`https`, or `http`
+   on loopback only, since credentials are typed into its pages), the executor id, the vault
+   passphrase, the password source, and that the account name is not already a registry account
+   for the agent (both live under `keys/<account>/`). Gemini needs a profile.
+2. Resolve the profile (a managed Agent Browser Profile is locked for the run; a directory in use
+   by a browser is refused; with neither flag a throw-away profile is used and deleted) and start
+   the browser with the posture.
+3. Build the adapter for the provider and the challenge hook, and run
+   `login_and_store_provider`: the sign-in steps run in the tab, every capture is scope-checked
+   before any is written, and each is sealed as the vault object its kind decides (the table above;
+   executor-scoped kinds under `--executor`, default `local`).
+4. End the browser, release the profile, print the result.
+
+**Operator-present semantics.**
+
+- _Second factors._ A second-factor page goes to the challenge hook. If a TOTP factor is enrolled
+  in the vault for `--account` the real `AuthenticatorChallengeHook` solves it (one decryption audit
+  event); otherwise the fail-closed `DeferredChallengeHook` refuses. Nothing is invented. A run
+  stopped by a refused factor exits with code 4 and stores nothing.
+- _Google._ `--provider gemini` takes no password and types into no field. If the profile is not
+  signed in, or Google refuses the automated browser, the command brings the sign-in page to the
+  front of the visible window, writes a prompt to stderr naming what to do, and waits for the
+  operator to press Enter. It then re-reads the page itself; a sign-in that did not take is
+  `OperatorLoginRequired`. With standard input closed (nobody is at the terminal) it stops at once
+  with exit code 3, and with standard input open but unanswered it stops the same way after
+  `--operator-wait` seconds (default 600); it never continues on its own. It never types a Google credential, and never answers a Google challenge.
+  A profile that is already signed in needs no prompt, and a later login in the same profile needs
+  none either.
+- _Accounts._ The account identifier is `--email`; for Gemini it is the Google account the browser
+  must be signed in as, and a different account is refused, not captured. The password comes from
+  `--password-file`, `--password-stdin` or `AH_LOGIN_PASSWORD`, never from a flag value.
+- _Copilot_ is vault-object-only: the registry cannot hold Copilot accounts (product decision
+  pending; `issues/2026-10-23-the-credential-registry-cannot-hold-copilot-accounts.org`), so the
+  token is sealed through the vault-object allowlist and the command says that `ah credentials list`
+  and `ah agent start --account` cannot select it.
+
+**Exit codes.** `0` success. `1` any other failure: invalid arguments, a page outside the contract,
+a vendor rejection or automation refusal, a storage error. `2` usage error (the argument parser).
+`3` the operator has to act: the Google sign-in was not completed, or nobody was at the terminal.
+`4` a second factor was required and none could be used. On every non-zero exit nothing was stored.
+
+**Output.** Everything a human reads except the result goes to stderr. stdout carries the result:
+a line per sealed object, or with `--json` one document:
+
+```json
+{
+  "schema": "ah-credentials-login/v1",
+  "status": "ok",
+  "provider": "codex",
+  "account": "work",
+  "executor": "local",
+  "stored": [
+    {
+      "agent": "codex",
+      "kind": "rotating-token",
+      "scope": "executor",
+      "path": "<credentials dir>/keys/work/executors/local/codex.enc",
+      "expiresAt": null
+    }
+  ],
+  "registryAccount": false,
+  "challengesAnswered": 0,
+  "operatorEscalations": 0,
+  "typedFields": ["email", "password"],
+  "browser": { "headless": false, "profile": "managed" }
+}
+```
+
+A failure with `--json` prints `{"schema", "status": "failed", "exitCode", "reason", "message",
+"typedFields"}` (`typedFields` names the fields typed before it stopped, so a stop at the Google
+sign-in shows nothing was typed; `reason` is `login-failed`, `operator-login-required` or `second-factor-refused`). Neither form
+carries a token, cookie, password, passphrase, authorization code or URL.
+
+**Not yet.** A login is sealed as a vault object, not a registry account, so `ah credentials list`
+does not show it and `ah agent start --account` cannot select it; bridging the executor-scoped and
+shared objects into the registry and into `push`/`sync` is follow-up work. The page contracts are
+the hermetic fixtures', and so are the entry and endpoint paths each adapter joins onto
+`--vendor-base` (`issues/2026-10-23-login-adapters-hard-code-the-fixture-endpoint-paths.org`); a real
+vendor's pages are unsurveyed, so a live run is expected to stop fail-closed at the first page, which
+is the survey result the milestone's NEEDS-LIVE notes ask for.
 
 ## Escalation Surfaces
 
@@ -604,7 +801,7 @@ Serves: CRED-AREQ7.
   `grok login`): custody through the existing `add`/`import`/`push`/`pull` on the proxy's
   credential store, proxy-side refresh with a write-ahead journal, retirement
   of every other copy, holder tombstones in the vault and `held_accounts` in the proxy
-  registration. Specified in [Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)
+  registration. Specified in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)
   (decisions Q17-Q27).
 
 Execution is tracked in

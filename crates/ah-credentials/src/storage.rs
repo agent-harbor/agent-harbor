@@ -9,7 +9,10 @@ use crate::{
     error::{Error, Result},
     types::Account,
     types::AccountRegistry,
-    validation::{cleanup_stale_metadata, validate_account_name, validate_agent_type},
+    validation::{
+        cleanup_stale_metadata, validate_account_name, validate_agent_type,
+        validate_vault_object_agent_type,
+    },
 };
 use fs2::FileExt as _;
 use std::fs;
@@ -429,7 +432,7 @@ pub fn scoped_credential_file_path(
     encrypted: bool,
 ) -> Result<std::path::PathBuf> {
     validate_account_name(account_name)?;
-    validate_agent_type(agent)?;
+    validate_vault_object_agent_type(agent)?;
 
     let keys_dir = config.keys_dir()?;
     let extension = if encrypted { "enc" } else { "json" };
@@ -558,7 +561,7 @@ impl Drop for CredentialFileLock {
 /// How long [`lock_account_credentials`] waits for another holder before it
 /// fails with [`std::io::ErrorKind::TimedOut`]. Work done under the lock must
 /// stay well below this bound, or waiters time out (the remote LLM proxy
-/// bounds its provider call by it, `specs/Remote-LLM-Proxy.md` § Refreshing a
+/// bounds its provider call by it, `specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a
 /// held login).
 pub const CREDENTIAL_LOCK_WAIT: Duration = CREDENTIAL_LOCK_TIMEOUT;
 

@@ -40,6 +40,7 @@ pub mod quarantine;
 pub mod registry;
 pub mod soft_probe;
 pub mod usage;
+pub mod vendor;
 pub mod webauthn_rp;
 pub mod webmail;
 
@@ -146,12 +147,16 @@ pub struct AppState {
     /// The CLI-token consent fixture (kept apart from `Inner` so its state is
     /// independent of the login-page toggles).
     consent: Arc<Mutex<crate::consent::ConsentState>>,
+    /// The per-provider vendor login fixtures (Credential-Automation M2;
+    /// [`crate::vendor`]).
+    vendor: Arc<Mutex<crate::vendor::VendorState>>,
 }
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         Self {
             consent: Arc::new(Mutex::new(crate::consent::ConsentState::default())),
+            vendor: crate::vendor::new_state(),
             inner: Arc::new(Mutex::new(Inner {
                 config,
                 mint_count: 0,
@@ -384,6 +389,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ceremonies", get(soft_probe::ceremonies))
         // Hard-credential enrollment pages (Credential-Automation M17).
         .merge(enrollment::routes())
+        // Per-provider vendor login fixtures (Credential-Automation M2).
+        .merge(vendor::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             soft_probe::count_login_ceremonies,

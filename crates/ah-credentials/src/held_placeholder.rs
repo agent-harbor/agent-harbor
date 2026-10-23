@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The placeholder login a device's agent runs with while the remote LLM
-//! proxy holds the real login (`specs/Remote-LLM-Proxy.md` § What the
+//! proxy holds the real login (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the
 //! device's agent sees, decisions Q20 and Q27).
 //!
 //! The proxy host is the only holder of a Codex ChatGPT or `grok login` OIDC
@@ -24,6 +24,11 @@
 //! and builds the answer the proxy gives a placeholder refresh
 //! ([`refresh_answer`]), so the device and the proxy cannot disagree on the
 //! format. Nothing here reads or produces a real token.
+//!
+//! agy's Google login is not held (it does not rotate; [`crate::google_login`],
+//! decision Q32), but the device's agy runs with a placeholder of the same
+//! kind for the same reason, so its shape ([`PlaceholderDescriptor::AgyGoogle`])
+//! lives here too.
 
 use std::time::Duration;
 
@@ -105,6 +110,13 @@ pub enum PlaceholderDescriptor {
         /// The OAuth client id the login was issued to.
         client_id: String,
     },
+    /// An agy Google-account login the proxy serves and refreshes
+    /// (`{"shape": "agy-google", "auth_method": "consumer"}`; decision Q32).
+    #[serde(rename = "agy-google")]
+    AgyGoogle {
+        /// The login's `auth_method` (always `consumer`, the one served).
+        auth_method: String,
+    },
 }
 
 /// Why a [`PlaceholderDescriptor`] is refused.
@@ -153,11 +165,46 @@ impl PlaceholderDescriptor {
         }
     }
 
+    /// The descriptor of an agy Google login the proxy serves
+    /// ([`crate::google_login::GoogleLogin`]).
+    pub fn agy_google() -> Self {
+        Self::AgyGoogle {
+            auth_method: crate::google_login::AGY_CONSUMER_AUTH_METHOD.to_string(),
+        }
+    }
+
+    /// The token endpoint host the agent's own refresh of this placeholder
+    /// goes to. The proxy intercepts it and answers the refresh itself, so
+    /// it must be among the hosts the proxy's CA permits (decision Q26 as
+    /// amended by Q32).
+    pub fn auth_host(&self) -> &'static str {
+        match self {
+            Self::CodexChatgpt { .. } => "auth.openai.com",
+            Self::GrokOidc { .. } => "auth.x.ai",
+            Self::AgyGoogle { .. } => crate::google_login::GOOGLE_TOKEN_HOST,
+        }
+    }
+
+    /// Every host beyond the provider hosts the proxy must intercept for an
+    /// agent running with this placeholder: [`Self::auth_host`], and for agy
+    /// its identity host (`www.googleapis.com`, whose user info agy needs
+    /// before it starts; [`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]).
+    /// The proxy refuses the capture session when its CA does not permit one
+    /// of them (decision Q26, per host).
+    pub fn proxy_hosts(&self) -> Vec<&'static str> {
+        let mut hosts = vec![self.auth_host()];
+        if let Self::AgyGoogle { .. } = self {
+            hosts.extend(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS);
+        }
+        hosts
+    }
+
     /// The shape's name (`codex-chatgpt`, `grok-oidc`).
     pub fn shape(&self) -> &'static str {
         match self {
             Self::CodexChatgpt { .. } => "codex-chatgpt",
             Self::GrokOidc { .. } => "grok-oidc",
+            Self::AgyGoogle { .. } => "agy-google",
         }
     }
 
@@ -166,6 +213,7 @@ impl PlaceholderDescriptor {
         match self {
             Self::CodexChatgpt { .. } => AgentSoftware::Codex,
             Self::GrokOidc { .. } => AgentSoftware::Grok,
+            Self::AgyGoogle { .. } => AgentSoftware::AntiGravity,
         }
     }
 
@@ -202,14 +250,24 @@ impl PlaceholderDescriptor {
                     return Err(PlaceholderError::InvalidField { field: "client_id" });
                 }
             }
+            Self::AgyGoogle { auth_method } => {
+                if auth_method != crate::google_login::AGY_CONSUMER_AUTH_METHOD {
+                    return Err(PlaceholderError::InvalidField {
+                        field: "auth_method",
+                    });
+                }
+            }
         }
         Ok(())
     }
 
     /// The file name of the agent's login in its configuration directory
-    /// (`CODEX_HOME`, `GROK_HOME`).
+    /// (`CODEX_HOME`, `GROK_HOME`; agy's `~/.gemini/antigravity-cli`).
     pub fn native_login_file(&self) -> &'static str {
-        "auth.json"
+        match self {
+            Self::CodexChatgpt { .. } | Self::GrokOidc { .. } => "auth.json",
+            Self::AgyGoogle { .. } => "antigravity-oauth-token",
+        }
     }
 
     /// The placeholder login in the agent's own format, written at `now`:
@@ -227,6 +285,10 @@ impl PlaceholderDescriptor {
     ///   `create_time` `now`, the issuer and client id, and `user_id`
     ///   [`GROK_PLACEHOLDER_USER_ID`] (grok requires the field; Q27). No
     ///   e-mail, name or principal fields.
+    /// - **agy** `StoredToken`: `auth_method` `consumer`, and a `token` with
+    ///   a JWT-shaped `access_token`, `token_type` `Bearer`, `refresh_token`
+    ///   [`PLACEHOLDER_REFRESH_TOKEN`] and an RFC 3339 `expiry` a year ahead
+    ///   (agy refreshes only once `expiry` has passed; Q32).
     pub fn native_login(&self, now: DateTime<Utc>) -> Value {
         self.native_login_expiring(now, PLACEHOLDER_LIFETIME)
     }
@@ -276,6 +338,15 @@ impl PlaceholderDescriptor {
                     }
                 })
             }
+            Self::AgyGoogle { auth_method } => json!({
+                "auth_method": auth_method,
+                "token": {
+                    "access_token": jwt_until(now, expires, json!({})),
+                    "token_type": "Bearer",
+                    "refresh_token": PLACEHOLDER_REFRESH_TOKEN,
+                    "expiry": expires.to_rfc3339_opts(SecondsFormat::Secs, true),
+                }
+            }),
         }
     }
 }
@@ -388,7 +459,7 @@ pub fn refresh_answer(now: DateTime<Utc>) -> Value {
 /// Whether `payload`, an `agent` login (a native login file or a stored
 /// registry payload), is placeholder material: its refresh token is
 /// [`PLACEHOLDER_REFRESH_TOKEN`]. Such a login is never imported, re-imported
-/// from an agent home or projected (`specs/Remote-LLM-Proxy.md` § What the
+/// from an agent home or projected (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the
 /// device's agent sees, "The placeholder is never imported").
 pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
     let is_placeholder = |value: Option<&Value>| {
@@ -401,6 +472,9 @@ pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
         AgentSoftware::Grok => payload.as_object().is_some_and(|entries| {
             entries.values().any(|entry| is_placeholder(entry.get("refresh_token")))
         }),
+        AgentSoftware::AntiGravity => {
+            is_placeholder(payload.get("token").and_then(|token| token.get("refresh_token")))
+        }
         _ => false,
     }
 }
@@ -413,6 +487,41 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-10-22T09:00:00Z")
             .expect("time")
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn agy_placeholder_is_a_consumer_login_a_year_from_expiry() {
+        let descriptor = PlaceholderDescriptor::agy_google();
+        assert_eq!(
+            serde_json::to_value(&descriptor).expect("json"),
+            json!({"shape": "agy-google", "auth_method": "consumer"})
+        );
+        descriptor.validate_for(AgentSoftware::AntiGravity).expect("valid for agy");
+        assert!(descriptor.validate_for(AgentSoftware::Codex).is_err());
+        assert!(
+            PlaceholderDescriptor::AgyGoogle {
+                auth_method: "gcp".into()
+            }
+            .validate_for(AgentSoftware::AntiGravity)
+            .is_err()
+        );
+        assert_eq!(descriptor.auth_host(), "oauth2.googleapis.com");
+        assert_eq!(descriptor.native_login_file(), "antigravity-oauth-token");
+        let login = descriptor.native_login(now());
+        assert_eq!(login["auth_method"], "consumer");
+        assert_eq!(login["token"]["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(login["token"]["token_type"], "Bearer");
+        assert_eq!(login["token"]["expiry"], "2027-10-22T09:00:00Z");
+        assert!(is_placeholder_token(
+            login["token"]["access_token"].as_str().expect("access")
+        ));
+        assert!(is_placeholder_login(AgentSoftware::AntiGravity, &login));
+        // The proxy recognises the placeholder as a served Google shape, but
+        // its refresh token is the placeholder, never a real one.
+        assert!(
+            crate::google_login::GoogleLogin::of(AgentSoftware::AntiGravity, &login)
+                .is_some_and(|login| login.is_ok())
+        );
     }
 
     #[test]

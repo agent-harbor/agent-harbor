@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Single-holder custody through the existing credential commands
-//! (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host,
+//! (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host,
 //! § Retiring the other copies, § Sync of held logins; Verification 4 and 6).
 //!
 //! The real `ah` binary drives `push`, `pull`, `import` and `remove` on

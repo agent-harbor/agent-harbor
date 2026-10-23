@@ -169,7 +169,7 @@ pub struct Config {
     /// `url`, `server`, `ca-sha256`). Whether a launch uses it is
     /// [`ah_config_types::llm_proxy::select_llm_proxy_mode`] (decision Q5 of
     /// `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`). See
-    /// `specs/Remote-LLM-Proxy.md` § "Client side".
+    /// `specs/Remote-LLM-Proxy-Launch.md` § "Client side".
     #[serde(default, rename = "llm-proxy", skip_serializing_if = "Option::is_none")]
     pub llm_proxy: Option<ah_config_types::llm_proxy::LlmProxyConfig>,
 

@@ -330,6 +330,11 @@ impl LoginSessionArgs {
             None => LoginTarget::Service(self.service),
         };
         let browser = target.resolve_browser(self.browser);
+        let replaced = match &target {
+            LoginTarget::Service(service) => Some(service.display_name()),
+            LoginTarget::Url(_) => None,
+        };
+        let metadata_dir = profile_dir.clone();
         run_login_session_with_context(
             profile_dir,
             target,
@@ -342,7 +347,18 @@ impl LoginSessionArgs {
                 owner: self.owner.clone(),
             },
         )
-        .await
+        .await?;
+        // The login replaced the provider's session: forget the email
+        // recorded for the previous one (`specs/Chat-History-Sync-State.md`
+        // §4.1.1 "Replacing a session clears its email"). Best effort.
+        if let Some(provider) = replaced {
+            if let Err(e) =
+                crate::chat_history_cmd::clear_recorded_provider_emails(&metadata_dir, &[provider])
+            {
+                tracing::warn!(error = %format!("{e:#}"), "cannot clear the recorded account email");
+            }
+        }
+        Ok(())
     }
 }
 

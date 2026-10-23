@@ -58,17 +58,18 @@
 //! change the upstream of a host already in that table (tests point it at a
 //! loopback simulator); it can never add a host.
 //!
-//! The token endpoint hosts of held logins (`auth.openai.com`, `auth.x.ai`)
-//! are in that table, but nothing a device sends there is forwarded: their
+//! The token endpoint hosts of the logins the proxy refreshes
+//! (`auth.openai.com`, `auth.x.ai`, `oauth2.googleapis.com`) are in that
+//! table, but nothing a device sends there is forwarded: their
 //! connections get [`super::auth_host::AuthHostHooks`], which answer a
 //! placeholder refresh and the issuer's discovery document themselves and
 //! refuse everything else. A `--route` for one of them redirects the proxy's
 //! own refreshes (`serve-remote` hands it to the held-login refresher) and
-//! its issuer-document fetches. A CA generated before these hosts joined the
-//! table does not permit them: the listener then keeps serving every other
-//! host, routes neither auth host, and refuses a capture session for a held
-//! login with `remote_proxy_ca_rotation_required` until the CA is rotated
-//! (decision Q26).
+//! its issuer-document fetches. A CA generated before an auth host joined
+//! the table does not permit it: the listener then keeps serving every other
+//! host, does not route that auth host, and refuses a capture session whose
+//! placeholder refreshes there with `remote_proxy_ca_rotation_required`
+//! until the CA is rotated (decision Q26, per host since Q32).
 //!
 //! # Revocation
 //!
@@ -302,12 +303,15 @@ struct Generation {
     ca_json: Vec<u8>,
     listener_acceptor: TlsAcceptor,
     interceptor: MitmInterceptor,
-    /// Whether the CA permits the token endpoint hosts of held logins
-    /// ([`ah_domain_types::REMOTE_PROXY_AUTH_HOSTS`]). A CA generated before
-    /// they joined the intercepted set does not: the listener then routes
-    /// neither of them and refuses a capture session for a held login with
-    /// [`CA_ROTATION_REQUIRED`] until `serve-remote rotate-ca` (decision Q26).
-    auth_hosts_permitted: bool,
+    /// The hosts of [`ah_domain_types::remote_proxy_optional_ca_hosts`] (the
+    /// auth hosts and agy's identity host) the CA permits. A CA generated
+    /// before such a host joined the intercepted set does not permit it: the
+    /// listener then does not route it and refuses a capture session whose
+    /// placeholder needs it with [`CA_ROTATION_REQUIRED`] until `serve-remote
+    /// rotate-ca` (decision Q26; per host since Q32, so a CA rotated for the
+    /// Codex and grok hosts keeps serving them before the Google hosts are
+    /// permitted).
+    permitted_optional_hosts: Vec<&'static str>,
 }
 
 impl Generation {
@@ -318,16 +322,19 @@ impl Generation {
         // they joined the intercepted set keeps serving everything else, and
         // the auth hosts are not routed until the CA is rotated.
         let constraints = &ca.metadata().name_constraints;
-        let auth_hosts_permitted = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS
-            .iter()
-            .all(|host| dns_name_permitted(constraints, host));
+        let (permitted_optional_hosts, missing_optional_hosts): (
+            Vec<&'static str>,
+            Vec<&'static str>,
+        ) = ah_domain_types::remote_proxy_optional_ca_hosts()
+            .partition(|host| dns_name_permitted(constraints, host));
         let mut routes = settings.routes.clone();
-        if !auth_hosts_permitted {
-            routes.retain(|host, _| !is_auth_host(host));
+        if !missing_optional_hosts.is_empty() {
+            routes.retain(|host, _| !missing_optional_hosts.contains(&host.as_str()));
             tracing::warn!(
                 sha256 = %ca.metadata().sha256,
-                "the proxy CA predates the token endpoint hosts of held logins (auth.openai.com, \
-                 auth.x.ai) in its name constraints; held Codex and grok accounts are refused \
+                missing = %missing_optional_hosts.join(", "),
+                "the proxy CA predates these intercepted hosts in its name constraints; the \
+                 accounts whose placeholder needs them are refused \
                  ({CA_ROTATION_REQUIRED}) until `llm-api-proxy serve-remote rotate-ca`"
             );
         }
@@ -392,8 +399,16 @@ impl Generation {
             ca_json,
             listener_acceptor: TlsAcceptor::from(Arc::new(tls_config)),
             interceptor,
-            auth_hosts_permitted,
+            permitted_optional_hosts,
         })
+    }
+
+    /// Whether `host` may be served: any host but one of the optional CA
+    /// hosts the CA does not permit (decision Q26, per host).
+    fn host_permitted(&self, host: &str) -> bool {
+        let host = crate::mitm::normalize_host(host);
+        !ah_domain_types::remote_proxy_optional_ca_hosts().any(|optional| optional == host)
+            || self.permitted_optional_hosts.contains(&host.as_str())
     }
 }
 
@@ -884,18 +899,19 @@ fn bound_session(
     })
 }
 
-/// The refusal of a held login while the CA predates the auth hosts
-/// (decision Q26).
-fn ca_rotation_required() -> Refusal {
+/// The refusal of a login that needs `host` (its placeholder's token
+/// endpoint host, or agy's identity host) while the CA does not permit it
+/// (decision Q26, per host).
+fn ca_rotation_required(host: &str) -> Refusal {
     Refusal {
         status: 502,
         reason: "Bad Gateway",
         code: CA_ROTATION_REQUIRED,
-        message: "the remote LLM proxy's CA does not permit the token endpoint hosts of held \
-                  logins (auth.openai.com, auth.x.ai), so a held Codex or grok login cannot be \
-                  served; run `llm-api-proxy serve-remote rotate-ca` on the proxy host, then \
-                  launch again"
-            .to_string(),
+        message: format!(
+            "the remote LLM proxy's CA does not permit {host}, which the selected login needs \
+             (the agent's token endpoint or identity host), so it cannot be served; run \
+             `llm-api-proxy serve-remote rotate-ca` on the proxy host, then launch again"
+        ),
         retry_after_secs: None,
     }
 }
@@ -909,10 +925,10 @@ async fn connection_hooks(
     device: &AuthenticatedDevice,
     host: &str,
 ) -> Result<Arc<dyn crate::mitm::UpstreamRequestHooks>, Refusal> {
+    if !generation.host_permitted(host) {
+        return Err(ca_rotation_required(host));
+    }
     if is_auth_host(host) {
-        if !generation.auth_hosts_permitted {
-            return Err(ca_rotation_required());
-        }
         let session = bound_session(shared, device)?;
         return Ok(Arc::new(AuthHostHooks::new(
             session,
@@ -1014,15 +1030,21 @@ where
         }
     };
     let placeholder = credential.placeholder().cloned();
-    if placeholder.is_some() && !generation.auth_hosts_permitted {
+    if let Some(missing) = placeholder.as_ref().and_then(|placeholder| {
+        placeholder
+            .proxy_hosts()
+            .into_iter()
+            .find(|host| !generation.host_permitted(host))
+    }) {
         tracing::warn!(
             device_id = %device.identity.device_id,
             agent = %selection.agent.cli_arg(),
             account = %credential.account_name(),
+            host = missing,
             code = CA_ROTATION_REQUIRED,
-            "refused a capture session for a held login: the CA predates the auth hosts"
+            "refused a capture session: the CA predates a host the login needs"
         );
-        return ca_rotation_required().send(&mut stream).await;
+        return ca_rotation_required(missing).send(&mut stream).await;
     }
     let session = match shared.capture_sessions.issue(device, &body) {
         Ok(session) => session,
@@ -1095,10 +1117,10 @@ where
 {
     // An auth host the current CA cannot sign for is refused with the
     // reason, rather than as an unrouted host (decision Q26).
-    if connect_authority_host(&request.target).is_some_and(|host| is_auth_host(&host))
-        && !generation.auth_hosts_permitted
+    if let Some(host) =
+        connect_authority_host(&request.target).filter(|host| !generation.host_permitted(host))
     {
-        return ca_rotation_required().send(&mut stream).await;
+        return ca_rotation_required(&host).send(&mut stream).await;
     }
     let decision = decide_connect(
         generation.interceptor.routes(),
@@ -1178,8 +1200,8 @@ where
         )
         .await;
     };
-    if is_auth_host(&host) && !generation.auth_hosts_permitted {
-        return ca_rotation_required().send(&mut stream).await;
+    if !generation.host_permitted(&host) {
+        return ca_rotation_required(&host).send(&mut stream).await;
     }
     if !generation.interceptor.routes().contains_key(&host) {
         tracing::info!(

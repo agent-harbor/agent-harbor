@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 --
 -- The PostgreSQL half of the SQLite migration of the same version; see that
--- file for the model (specs/Remote-LLM-Proxy.md § Sync of held logins).
+-- file for the model (specs/Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins).
 --
 -- Hosted posture (Hosted-Tenant-Isolation.md): no hosted serving path reads
 -- or writes this table (`UNSERVED_TENANT_TABLES`); it keeps its forced tenant
