@@ -23,7 +23,12 @@
 //! (`POST /api/usage/script`, or [`crate::AppState::set_usage_script`] in
 //! process), else its default fixture body: a test can script a drifted body,
 //! a 401, a 429 with `Retry-After`, or a gzip-encoded answer. Each endpoint's
-//! calls are counted (`GET /api/usage/calls`), so tests can assert pacing.
+//! calls are counted (`GET /api/usage/calls`), so tests can assert pacing,
+//! and the headers of its last request are kept by name (values only for the
+//! fixed, non-secret client headers, [`RECORDED_HEADER_VALUES`]), so tests
+//! can assert what a collector sends. `POST /v1/oauth/token`, the Anthropic
+//! token endpoint, only counts its calls ([`ANTHROPIC_OAUTH_TOKEN_CALLS`]):
+//! a collector must never refresh a credential (milestone AL12).
 //! Presented credentials are only checked for presence, never stored, logged
 //! or echoed.
 //!
@@ -125,6 +130,17 @@ impl UsageReply {
         }
     }
 
+    /// The provider's answer to a credential that may not read the endpoint
+    /// (a 403: it lacks the scope the endpoint requires), though it may
+    /// still be valid for inference.
+    pub fn forbidden() -> Self {
+        Self {
+            status: 403,
+            ..Self::json(json!({"error": {"type": "permission_error",
+                "message": "Fixture credential lacks the required scope."}}))
+        }
+    }
+
     /// A 429 answer with `Retry-After: <seconds>`.
     pub fn throttled(retry_after_secs: u64) -> Self {
         Self {
@@ -159,11 +175,55 @@ impl UsageScript {
     }
 }
 
-/// The usage fixtures' state: the script and the call counts per endpoint.
+/// The usage fixtures' state: the script, the call counts per endpoint and
+/// the headers of each endpoint's last request (values only for
+/// [`RECORDED_HEADER_VALUES`]).
 #[derive(Debug, Default)]
 pub(crate) struct UsageState {
     pub(crate) script: UsageScript,
     pub(crate) calls: BTreeMap<String, u64>,
+    pub(crate) last_headers: BTreeMap<String, Vec<RecordedHeader>>,
+}
+
+/// The key the Anthropic OAuth token endpoint (`POST /v1/oauth/token`, the
+/// path the Claude Code 2.1.300 client refreshes against) counts its calls
+/// under in [`crate::AppState::usage_calls`]. A collector must never call it:
+/// collectors never refresh a credential
+/// (`specs/Account-Limits-Dashboard.md` § Collectors).
+pub const ANTHROPIC_OAUTH_TOKEN_CALLS: &str = "anthropic_oauth_token";
+
+/// The request headers whose values the fixture keeps: fixed, non-secret
+/// client headers. Every other header is recorded by name only, so a
+/// presented credential is never stored.
+pub const RECORDED_HEADER_VALUES: &[&str] = &[
+    "accept",
+    "anthropic-beta",
+    "anthropic-version",
+    "content-type",
+    "user-agent",
+];
+
+/// One header of a recorded request: its lower-case name, and its value
+/// when the name is in [`RECORDED_HEADER_VALUES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedHeader {
+    /// The lower-case header name.
+    pub name: String,
+    /// The value, for a non-secret header; `None` otherwise.
+    pub value: Option<String>,
+}
+
+fn recorded_headers(headers: &HeaderMap) -> Vec<RecordedHeader> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let name = name.as_str().to_ascii_lowercase();
+            let value = RECORDED_HEADER_VALUES
+                .contains(&name.as_str())
+                .then(|| value.to_str().unwrap_or_default().to_string());
+            RecordedHeader { name, value }
+        })
+        .collect()
 }
 
 /// Invented identifiers the fixture bodies carry in members no parser keeps
@@ -265,6 +325,9 @@ fn gzip(body: &[u8]) -> std::io::Result<Vec<u8>> {
 fn respond(state: &AppState, fixture: UsageFixture, headers: &HeaderMap) -> Response {
     let reply = state.with_usage(|usage| {
         *usage.calls.entry(fixture.as_str().to_string()).or_default() += 1;
+        usage
+            .last_headers
+            .insert(fixture.as_str().to_string(), recorded_headers(headers));
         usage.script.replies.get(&fixture).cloned()
     });
     let reply = if has_bearer(headers) {
@@ -310,6 +373,21 @@ pub(crate) async fn chatgpt_usage(State(state): State<AppState>, headers: Header
 
 pub(crate) async fn gemini_quota(State(state): State<AppState>, headers: HeaderMap) -> Response {
     respond(&state, UsageFixture::Gemini, &headers)
+}
+
+/// `POST /v1/oauth/token`: the Anthropic OAuth token endpoint. It only counts
+/// its calls ([`ANTHROPIC_OAUTH_TOKEN_CALLS`]) and refuses every grant, so a
+/// test can prove that nothing refreshed a credential against it.
+pub(crate) async fn anthropic_oauth_token(State(state): State<AppState>) -> Response {
+    state.with_usage(|usage| {
+        *usage.calls.entry(ANTHROPIC_OAUTH_TOKEN_CALLS.to_string()).or_default() += 1;
+    });
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({"error": "invalid_grant",
+            "error_description": "Fixture token endpoint refuses every grant."})),
+    )
+        .into_response()
 }
 
 pub(crate) async fn set_script(

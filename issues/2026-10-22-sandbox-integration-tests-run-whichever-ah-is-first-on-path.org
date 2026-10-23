@@ -1,0 +1,44 @@
+#+TITLE: Two =sandbox_integration_tests= fail with exit code 2, running whichever =ah= is first on =PATH=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ e79db663f1 (clean worktree of origin/agents; the same two failures on the FSA3 branch merged with it), NixOS x86_64; =ah= first on the dev shell's =PATH= is =~/.nix-profile/bin/ah= (the user's installed build), ahead of =$CARGO_TARGET_DIR/debug/ah=
+  :area: crates/ah-agents/tests/sandbox_integration_tests.rs (test_terminal_executor_sandbox_enforcement, test_sandboxed_terminal_with_network_enabled)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-agents --test sandbox_integration_tests=:
+
+  #+begin_example
+  FAIL test_terminal_executor_sandbox_enforcement
+    assertion `left == right` failed: Simple command should succeed in sandbox
+      left: Some(2)
+     right: Some(0)
+  FAIL test_sandboxed_terminal_with_network_enabled
+    assertion `left == right` failed: Network request should succeed when allow_network is enabled. Exit code: Some(2)
+  #+end_example
+
+  Even =sh -c 'echo hello'= exits 2 in the sandboxed terminal. The tests
+  look =ah= up with =which ah= and skip only when there is none, so they run
+  the sandbox through the first =ah= on =PATH=, which in this dev shell is
+  the user's installed build, not the one built from the checkout
+  (=.envrc= appends =$CARGO_TARGET_DIR/debug= after the inherited =PATH=).
+  Whether the installed build is the cause, or the sandbox fails on this
+  host either way, was not established.
+
+* Expected
+
+  Not specified by a spec. Proposed: the tests run the =ah= built from the
+  checkout (=assert_cmd::cargo::cargo_bin!("ah")=, or the path the test
+  harness provides), so a result reflects the code under test, and a host
+  that cannot create the sandbox is reported as such rather than as a
+  failed command.
+
+* Notes
+
+  Found in the Fleet Session Archive FSA3 review while running the
+  =ah-agents= package tests; FSA3 does not touch the sandbox, and both
+  failures reproduce on the clean =origin/agents= worktree.

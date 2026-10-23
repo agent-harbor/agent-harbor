@@ -922,10 +922,14 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
   never forwarded) opens a **capture session**. Its JSON body is
   `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with
-  `account` optional. The proxy checks at once that the selection resolves to
-  a credential it can inject (below), so a launch fails before its agent
-  starts, and answers `201` with
-  `{"capture_session_id", "ah_session_id", "agent", "account", "created_at"}`.
+  `account` optional, and the optional `associated_account` and
+  `llm_policy` of
+  [Remote-LLM-Proxy-Account-Selection.md § The capture-session request](Remote-LLM-Proxy-Account-Selection.md#the-capture-session-request)
+  (at most 64 KiB). The proxy selects the account and checks at once that it
+  resolves to a credential it can inject (below), so a launch fails before
+  its agent starts, and answers `201` with
+  `{"capture_session_id", "ah_session_id", "agent", "account",
+"selection_reason", "created_at"}`, `account` naming the bound account.
   The id is a UUIDv7. The session is bound to the device and to the token it
   was opened with.
 - Every `CONNECT` tunnel and base-URL request must name a capture session in
@@ -967,7 +971,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
   `remote_proxy_host_not_served_by_account`,
   `remote_proxy_credential_store_unavailable` or
-  `remote_proxy_no_injection_rule`. The last code is for an intercepted host
+  `remote_proxy_no_injection_rule`; a session whose repository LLM policy
+  admits no proxy-host account is refused `403`
+  `disjoint-repository-llm-policy`. The `no_injection_rule` code is for an intercepted host
   that no storable account's credential belongs to. Today those are
   `opencode.ai` and the Gemini and agy Cloud Code hosts. The registry stores
   no OpenCode accounts, so the proxy never holds OpenCode's own key; if one is
@@ -982,16 +988,19 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   logged; `RUST_LOG=trace` cannot enable the one third-party trace line that
   would print a forwarded WebSocket upgrade.
 - `--credentials-config FILE` names an Agent Harbor configuration file whose
-  `[credentials]` table (`storage-path`, `default-accounts`) locates the
-  registry and names each agent's default account; `--credentials-dir DIR`
-  overrides the registry directory. Both are re-read for every new
-  connection, so a changed default or a re-added account applies without a
-  restart. Without them the host's standard credentials directory is used and
-  no account is a default.
+  `[credentials]` table (`storage-path`, `default-accounts`,
+  `[credentials.selection]`, `[credentials.switching]`) locates the registry,
+  names each agent's preferred default account, the per-account cap and the
+  wait-out threshold; `--credentials-dir DIR` overrides the registry
+  directory. Both are re-read for every selection, so a changed setting or a
+  re-added account applies without a restart. Without them the host's
+  standard credentials directory and the defaults are used.
 - **Capture logs.** Each session has a directory
   `STATE_DIR/capture-sessions/<id>/` (`0700`) holding `session.json` (the
-  device id, the token's SHA-256, the AHR session id, the agent, the account
-  selection and the creation time) and `requests.jsonl`, one line per served
+  device id, the token's SHA-256, the AHR session id, the agent, the
+  bound account, its source, the session's portable LLM policy and the
+  creation time), `events.jsonl` (account selection, switches and limit
+  waits) and `requests.jsonl`, one line per served
   request: time, method, host, path without its query, status, request and
   response byte counts, latency and the account presented. No body and no
   header value is written; both files are `0600`. A restarted proxy reloads
@@ -1093,7 +1102,11 @@ provider traffic goes.
    resolves it, so an account that exists only on the proxy host works and
    one the proxy does not have fails the launch before the agent starts
    (`remote_proxy_account_not_found`). The device's own registry is not
-   consulted.
+   consulted. Without `--account` the proxy host selects the account
+   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+   A session under a repository LLM policy sends the policy in portable form
+   and is served within it on the proxy host
+   ([Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
 
    When the proxy's `201` answer carries a `placeholder` descriptor (the
    account is a Codex ChatGPT or grok login the proxy host holds), the
@@ -1193,11 +1206,8 @@ and would need the CA in the login keychain, which a launch never modifies;
 the ACP client and the browser-automation agents (no local agent process the
 relay could attribute); devcontainer and VM executors (the guest starts the
 agent outside this device's relay; ☐ served by the relay on the host,
-RLP-AREQ5); non-Unix hosts (no credential pipe); a
-session whose repository LLM policy (or persisted allow-lists) restricts
-providers or accounts (☐ served with the policy enforced on the proxy host,
-RLP-AREQ6,
-[Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)); and a launch whose configuration cannot say whether `[llm-proxy]` is set because
+RLP-AREQ5); non-Unix hosts (no credential pipe); and a launch whose
+configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,
 remote mode is ruled out and the launch proceeds as before.

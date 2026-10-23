@@ -119,6 +119,7 @@ pub mod session_file_audit;
 pub mod session_file_cmd;
 pub mod session_fork;
 pub mod session_id_resolve;
+pub mod session_import;
 pub mod session_join;
 pub mod session_migrate_cmd;
 pub mod session_progress;

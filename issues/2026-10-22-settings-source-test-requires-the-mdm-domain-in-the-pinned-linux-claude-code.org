@@ -1,0 +1,42 @@
+#+TITLE: The settings-source enumeration test fails against the pinned Claude Code 2.1.272 on Linux: the MDM domain literal is missing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 41c3e0b7eb and again @ e79db663f1 (clean worktrees of origin/agents), NixOS x86_64, dev-shell =claude= = =/nix/store/yd4w6bkqgzq15g0dsqp5pp2bzwf7160q-claude-code-2.1.272= (=nix/agent-versions.nix= =claude-code-default = "2.1.272"=)
+  :area: crates/ah-recorder/tests/claude_code_settings_sources.rs, crates/ah-recorder/src/claude_code_settings.rs (MANAGED_PREFERENCES_FILE)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-recorder every_enumerated_settings_source_is_still_in_the_pinned_claude_code=
+  fails on a clean =origin/agents= checkout:
+
+  #+begin_example
+  Claude Code 2.1.272 (Claude Code) (/nix/store/yd4w6bkqgzq15g0dsqp5pp2bzwf7160q-claude-code-2.1.272/bin/.claude-wrapped)
+  no longer carries the marker of 1 settings source(s) that `ah_recorder::claude_code_settings`
+  claims to cover: the macOS MDM preference domain ("com.anthropic.claudecode").
+  #+end_example
+
+  The test pushes the MDM-domain marker on every platform, while the
+  managed-preferences directory marker beside it is =#[cfg(target_os =
+  "macos")]=. The image it reads is the Linux build of the pinned version.
+  Whether the Linux bundle never carries the domain, or the module was
+  derived against a later version than the pin, was not established.
+
+* Expected
+
+  =specs/Agent-Safety-Prompts.md= § "Coverage gaps" and the test's own
+  contract: the test fails only when a source the module claims to cover
+  has moved in the pinned Claude Code. A literal the pinned build for this
+  platform cannot carry is not a moved source. Proposed: check the MDM
+  domain only where the enumeration claims it (macOS), or re-derive the
+  enumeration against the pinned version and update the pin, the module, the
+  test and the spec together, as the failure message asks.
+
+* Notes
+
+  Found while reviewing Fleet Session Archive FSA3, which does not touch
+  =ah-recorder='s settings enumeration; the failure reproduces on the clean
+  =origin/agents= worktree, so it is not an FSA3 regression.

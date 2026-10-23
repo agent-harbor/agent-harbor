@@ -134,6 +134,11 @@ export default function PortalAccountLimitsPage() {
       setData(stateFromList(event.data, receivedAt));
       return;
     }
+    // Manual-refresh progress (AL11): the refreshed windows arrive as
+    // `window_updated`; the Refresh button that shows the outcome is AL11b.
+    if (event.type === 'refresh_started' || event.type === 'refresh_finished') {
+      return;
+    }
     if (current === null) {
       void reload();
       return;

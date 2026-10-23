@@ -18,11 +18,7 @@
 //! recorder process) to avoid cross-process coordination.
 
 use ah_core::EventStoragePolicy;
-use ah_recorder::format::{
-    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_LINK_SPANS,
-    EVENT_TAG_SESSION_INFO, EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TOOL_EXECUTION,
-    EVENT_TAG_USER_MESSAGE, RecAgentEvent, Record,
-};
+use ah_recorder::format::{EVENT_TAG_SESSION_INFO, RecAgentEvent, Record, session_event_kind_tag};
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
 use ah_rest_api_contract::SessionEvent;
@@ -477,48 +473,6 @@ impl AhrEventWriterRegistry {
     }
 }
 
-/// Map a `SessionEvent` variant to an AHR event kind tag.
-fn session_event_kind_tag(event: &SessionEvent) -> u8 {
-    match event {
-        SessionEvent::Thought(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::ToolUse(_) => EVENT_TAG_TOOL_EXECUTION,
-        SessionEvent::ToolResult(_) => EVENT_TAG_TOOL_EXECUTION,
-        SessionEvent::FileEdit(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::FileRead(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::UserInput(_) => EVENT_TAG_USER_MESSAGE,
-        SessionEvent::Status(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::Log(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::Error(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::Diff(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::Plan(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::TurnComplete(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::Workspace(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::SubAgent(_) => EVENT_TAG_SUB_AGENT_START,
-        SessionEvent::Delegation(_) => EVENT_TAG_SUB_AGENT_START,
-        SessionEvent::Orchestration(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::FleetFence(_) | SessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::SessionStarted(_)
-        | SessionEvent::SessionAwaitingInput(_)
-        | SessionEvent::SessionResumed(_)
-        | SessionEvent::SessionEnded(_)
-        | SessionEvent::ProxyCredentialRotated(_)
-        | SessionEvent::ProxyRateLimitAbsorbed(_)
-        | SessionEvent::DispatcherRestarted(_)
-        | SessionEvent::AntiHaltingResumeConfirmed(_)
-        | SessionEvent::SessionLeadershipMigrated(_)
-        | SessionEvent::AgentQuestion(_)
-        | SessionEvent::Participant(_)
-        | SessionEvent::ContextInjection(_)
-        | SessionEvent::LoginRequired(_)
-        | SessionEvent::SessionWaitingForRateLimitReset(_)
-        | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
-    }
-}
-
 /// Convert a `SessionEvent` to an AHR `Record`.
 ///
 /// Serializes the full `SessionEvent` as JSON in the payload for maximum
@@ -800,6 +754,9 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use ah_recorder::format::{
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE,
+    };
     use ah_rest_api_contract::{SessionEvent, SessionStatus};
     use tempfile::TempDir;
 

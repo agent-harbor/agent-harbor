@@ -1006,7 +1006,7 @@
       a host below ABI 4 records a tracked skip, as before. The `deny_risky_filter` rename
       changes no rule; the only behavioural change is the close-on-exec memfd.
     - Follow-up outside this repository, resolved: TPWI M19 in
-      `platform/specs/Third-Party-Web-Integration.milestones.org` (the `platform`
+      `platform/specs/Third-Party-Web-Integration.part3-M16-M20a.milestones.org` (the `platform`
       submodule) named the `crates/ah-sandbox-linux/...` paths in its verification
       `location:` lines. Platform commit `e360c0f` (pushed to the platform `agents`
       branch) moved them to `crates/sandbox-third-party-profile`; its measurement and

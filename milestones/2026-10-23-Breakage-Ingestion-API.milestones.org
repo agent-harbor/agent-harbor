@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BI1 is implemented (crates/ah-breakage-report, on agents); BI1b (field path builder, event builder, fingerprint, hourly aggregation) is implemented in the same crate on top of agents @ 8c5fd14e2, reviewed. The goals BI-AREQ1..BI-AREQ10 and the Open Questions (ingest origin, operator token issuance, Sybil resistance, PRD role mapping, DO_NOT_TRACK, GUI opt-in, registry-closed field paths, occurrence precision) still await the developer. Next are BI2 (ingest service, platform) and BI5 (client runtime), which can proceed in parallel.
+  :next_steps: BI1 is implemented (crates/ah-breakage-report, on agents); BI1b (field path builder, event builder, fingerprint, hourly aggregation) is implemented in the same crate on top of agents @ 8c5fd14e2, reviewed. BI2 (platform/crates/ah-breakage-ingest: registration, authentication, storage, grouping) is implemented, reviewed and landed as platform agents @ 57ce57d, pinned here. The goals BI-AREQ1..BI-AREQ10 and the Open Questions (ingest origin, operator token issuance, Sybil resistance, PRD role mapping, DO_NOT_TRACK, GUI opt-in, registry-closed field paths, occurrence precision) still await the developer. BI2b (the ah-auth keyed limiter, the per-IP limits keyed by an HMAC of the IPv4 address or IPv6 /64, X-Forwarded-For from trusted proxies only, the bounded in-memory logs, the race-safe per-installation limits, 429 with Retry-After) is implemented, reviewed and landed as platform agents @ 1b69ced, pinned here. Next are BI3 (triage) and BI5 (client runtime).
   :last_updated: 2026-10-23
-  :current_milestone: BI2
-  :executive_summary: Opt-in, payload-free breakage reports (contract in agent-harbor, ingest + triage in platform). BI1 done: the contract crate's closed types, registry, validator and detectors DS1-DS8. BI1b done: FieldPath with client-side collapsing, the validating event builder, the shape fingerprint and group key (golden vectors), the bounded hourly aggregator. BI2-BI7 planned.
+  :current_milestone: BI3
+  :executive_summary: Opt-in, payload-free breakage reports (contract in agent-harbor, ingest + triage in platform). BI1 done: the contract crate's closed types, registry, validator and detectors DS1-DS8. BI1b done: FieldPath with client-side collapsing, the validating event builder, the shape fingerprint and group key (golden vectors), the bounded hourly aggregator. BI2 done: the ingest service crate (registration, installation tokens, the allow-list enforced server-side, the accept transaction with grouping and natural-key duplicates, refusal counters, its own append-only migrations and roles). BI2b done: the ah-auth keyed limiter, per-IP limits on an HMAC of the address (IPv6 by /64) with trusted-proxy X-Forwarded-For and bounded memory, per-installation hourly, daily and new-group limits, 429 with Retry-After. BI3-BI7 planned.
   :END:
 
 * Introduction
@@ -206,7 +206,7 @@
 
 ** BI2: Ingest service: registration, authentication, storage and grouping
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: BI1b
    :complexity: large
    :END:
@@ -224,42 +224,50 @@
       and the triage login cannot read installation rows or epoch keys.
 
 *** Deliverables
-    - [ ] Crate =platform/crates/ah-breakage-ingest= (added to =platform/Cargo.toml= members; =ah-breakage-report= by =path = "../../../crates/ah-breakage-report"= with the =utoipa= feature). Library-first: =ingest_router(state)=, =IngestState=, =BreakageStore=; a binary =ah-breakage-ingest= with the =serve-ingest= subcommand.
-    - [ ] Versioned, append-only sqlx migrations under =crates/ah-breakage-ingest/migrations/postgres/= with a checksum manifest; =platform/scripts/hooks/check-migrations-append-only.py= extended with the new root and manifest; the tables, the roles and the grants of spec § Storage (including =breakage_audit_log= and the revocation function's signature, filled in BI3).
-    - [ ] =POST /api/v1/breakage-reports/installations=, =DELETE /api/v1/breakage-reports/installations/self=, =POST /api/v1/breakage-reports= with the responses and reason codes of spec § Responses; body limit enforced while reading; the generated OpenAPI 3.1 document.
-    - [ ] Installation tokens (=ahbr1.<id>.<secret>=, SHA-256 of the secret stored, constant-time compare).
-    - [ ] The accept transaction: per-installation counters, raw report insert keyed by the natural key (duplicate), group upsert with hour-granular first and last seen, daily and reporter rows; the epoch containing =window_start= created on demand.
-    - [ ] Request logging without the client address or any request header; the refusal counter table.
+    - [x] Crate =platform/crates/ah-breakage-ingest= (added to =platform/Cargo.toml= members; =ah-breakage-report= by =path = "../../../crates/ah-breakage-report"= with the =utoipa= feature, =test-registry= only as a dev-dependency feature). Library-first: =ingest_router(state)=, =IngestState= (store, injected =Clock=, pause switch), =BreakageStore=; a binary =ah-breakage-ingest= with the =serve-ingest= subcommand, plus =migrate= and =openapi= (spec § Running the service records both). =platform/Cargo.lock= gains the two packages only; =cargo build --locked --workspace= passes.
+    - [x] Versioned, append-only sqlx migrations under =crates/ah-breakage-ingest/migrations/postgres/= (genesis =20261023000001=, up and down) with a checksum manifest (=tests/fixtures/migration_checksums.sha384=, pinned by =tests/migration_policy.rs=); =platform/scripts/hooks/check-migrations-append-only.py= extended with the new root and both manifests in its policy text, its unittest suite (=scripts/test_check_migrations_append_only.py=, 11 tests) and the pre-commit =files= pattern; the tables, the roles (created when missing) and the grants of spec § Storage, including =breakage_audit_log= with its immutability trigger and =breakage_revoke_reporter(bytea, text)= (SECURITY DEFINER, its body raises =feature_not_supported= until BI3).
+    - [x] =POST /api/v1/breakage-reports/installations=, =DELETE /api/v1/breakage-reports/installations/self=, =POST /api/v1/breakage-reports= with the responses and reason codes of spec § Responses (all but =429=, which is BI2b's, and =410 schema_version_retired=, which needs a retired version); body limit enforced while reading; the generated OpenAPI 3.1 document (=ingest_openapi()=). Validation precedes authentication (spec § Implementation records the order).
+    - [x] Installation tokens (=ahbr1.<id>.<secret>=, SHA-256 of the secret's 32 bytes stored, constant-time compare with =subtle=, strict one-spelling parse, no =Debug= of the secret).
+    - [x] The accept transaction: per-installation counters (duplicates counted; returned as =InstallationUsage= for BI2b), raw report insert keyed by the natural key (duplicate), group upsert with hour-granular first and last seen, daily and reporter rows (established = registered at least 4 dates earlier, spec § Implementation); the epoch containing =window_start= created on demand.
+    - [x] Request logging without the client address or any request header (a content-free middleware: request id, method, route template, status, latency, outcome); the refusal counter table.
 
 *** Verification
     - test_name: test_bi2_accepts_groups_and_counts_reports_pg
       file: platform/crates/ah-breakage-ingest/tests/ingest_pg.rs
       description: Two installations register; reports of the same breakage form one group with reports 2, distinct_reporters 2, the summed occurrences and one daily row per version; a different changed field forms a second group; first_seen_at and last_seen_at are whole hours.
-      status: pending
+      status: passing (two installations, two versions: one group with reports 2, occurrences 110, 2 reporters, 2 daily rows, the spec's fingerprint 43f5cd0e8ed0b58a6379379381184972; an earlier hour moves first_seen_at only; a second shape and the breakage-selftest subsystem form groups 2 and 3; 2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994; AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, the platform leg of just test-rust-package ah-breakage-ingest: 17 passed, 0 skipped, of which 7 *_pg tests ran against the ephemeral Postgres)
     - test_name: test_bi2_same_natural_key_is_duplicate_pg
       file: platform/crates/ah-breakage-ingest/tests/ingest_pg.rs
       description: Resending the same bytes answers 202 duplicate with counts unchanged; a report for the same (installation, group, hour) with other occurrences answers 202 duplicate with counts unchanged; the same report from another installation is accepted and counted.
-      status: pending
+      status: passing (same bytes and other occurrences both 202 duplicate with counts unchanged; another installation's identical report accepted; reports_in_hour 3; 2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994; AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, the platform leg of just test-rust-package ah-breakage-ingest: 17 passed, 0 skipped, of which 7 *_pg tests ran against the ephemeral Postgres)
     - test_name: test_bi2_refused_reports_persist_and_log_nothing_pg
       file: platform/crates/ah-breakage-ingest/tests/privacy_pg.rs
       description: Each forbidden fixture of BI1 is POSTed to the real router; each answers 422 with its reason and pointer and no value; afterwards every table's row count is unchanged except breakage_rejections_daily, and a scan of the captured service log and of pg_dump output finds 0 of the seeded markers and 0 occurrences of the installation token (counts only).
-      status: pending
+      status: passing (13 fixtures, each 422 with its reason and pointer, 0 echoes; tables unchanged but the counter, +1 per reason; log scan 0 markers and 0 token/secret/id hits, dump scan 0 markers and 0 secret hits; both vacuity guards found the marker (2 hits each); positive control: logging the body made the test fail with "the service log holds 31 marker(s)", reverted; 2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994; AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, the platform leg of just test-rust-package ah-breakage-ingest: 17 passed, 0 skipped, of which 7 *_pg tests ran against the ephemeral Postgres)
       vacuity_guard: The scan finds the marker when the test deliberately inserts it into a scratch table and writes it to the log first.
     - test_name: test_bi2_schema_has_no_identifying_columns_pg
       file: platform/crates/ah-breakage-ingest/tests/schema_pg.rs
       description: After migration, information_schema lists no column of type inet/cidr and no column whose name contains ip, email, account, device or user, except breakage_group_notes.author, status_changed_by and the audit log's operator_id (operator subjects); has_table_privilege shows breakage_triage with no privilege on breakage_installations, breakage_reporter_epochs and breakage_reports, and breakage_ingest with none on breakage_group_notes.
-      status: pending
+      status: passing (no inet/cidr/macaddr column, no identifying name but the three operator subjects; owner breakage_owner; has_table_privilege and real 42501 refusals for both logins; re-migration is a no-op; the audit log refuses UPDATE and DELETE; 2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994; AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, the platform leg of just test-rust-package ah-breakage-ingest: 17 passed, 0 skipped, of which 7 *_pg tests ran against the ephemeral Postgres)
     - test_name: test_bi2_body_limit_and_media_type
       file: platform/crates/ah-breakage-ingest/tests/http.rs
       description: An 8 KiB + 1 body answers 413 before parsing (the handler never sees it); text/plain answers 415; a non-JSON body answers 400 malformed_json.
-      status: pending
+      status: passing (against an unreachable database: 8 KiB passes to 401, 8 KiB + 1 answers 413 declared and chunked, oversized garbage 413; text/plain, none and application/json-seq 415; not JSON and a trailing document 400; 404 problem; 503 with Retry-After; 2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994; AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, the platform leg of just test-rust-package ah-breakage-ingest: 17 passed, 0 skipped, of which 7 *_pg tests ran against the ephemeral Postgres)
     - test_name: test_bi2_installation_token_lifecycle_pg
       file: platform/crates/ah-breakage-ingest/tests/installations_pg.rs
       description: A token authenticates; a wrong secret answers 401 installation_credential_invalid; DELETE self answers 204 twice and the next report answers 401 installation_unknown; the stored row holds only the SHA-256 of the secret and a registration date.
-      status: pending
+      status: passing (row holds SHA-256 of the secret and the date 2026-10-23 only; wrong secret, malformed, Basic: 401 installation_credential_invalid; none: 401 installation_credential_missing; revoked: 403; DELETE 204 twice then 401 installation_unknown; registration body refusals and 415, no row stored; 2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994; AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, the platform leg of just test-rust-package ah-breakage-ingest: 17 passed, 0 skipped, of which 7 *_pg tests ran against the ephemeral Postgres)
+    - test_name: test_bi2_established_needs_four_registration_days_pg
+      file: platform/crates/ah-breakage-ingest/tests/ingest_pg.rs
+      description: An installation registered on day D is not established for a group it first reports to on D+3, is on D+4, and a group's reporter row keeps the verdict of its first report.
+      status: passing (registered 2026-10-19; first report on 2026-10-22 not established, a new group on 2026-10-23 established, the first group still not established after a report on 2026-10-23; added in review, 2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994; AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, the platform leg of just test-rust-package ah-breakage-ingest: 17 passed, 0 skipped, of which 7 *_pg tests ran against the ephemeral Postgres)
+    - test_name: test_bi2_migrates_as_a_createrole_database_owner_pg
+      file: platform/crates/ah-breakage-ingest/tests/schema_pg.rs
+      description: A non-superuser migration login that owns its database and holds only the ADMIN option on breakage_owner (what CREATE ROLE leaves its creator on PostgreSQL 16) migrates, and every table is owned by breakage_owner; a login unrelated to breakage_owner is refused and leaves no table.
+      status: passing (added in review: the migration as first written failed this test with "must be able to SET ROLE breakage_owner" (positive control, reverted) and passes once it grants a non-superuser migrator the membership; 2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994; AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, the platform leg of just test-rust-package ah-breakage-ingest: 17 passed, 0 skipped, of which 7 *_pg tests ran against the ephemeral Postgres)
     - test_name: just test-rust-package ah-breakage-ingest
       description: The crate's tests against an ephemeral Postgres.
-      status: pending
+      status: passing (2026-10-23, after review, on the tree committed as platform agents @ 57ce57d with agent-harbor agents @ b00c13994: 17 passed, 0 skipped: the 8 named tests above (7 *_pg tests, each on its own database), test_bi2_openapi_document_lists_the_ingest_routes, the 3 tests of tests/migration_policy.rs and 5 unit tests. Run as the recipe's platform leg, AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest, because the host had under 10 GB free and the full recipe pre-builds the parent workspace's helper binaries, which this crate does not use. Also at 57ce57d: cargo clippy --locked -p ah-breakage-ingest --all-targets -- -D warnings clean; cargo fmt -p ah-breakage-ingest --check clean; cargo build --locked --workspace in platform/ passes; just check-cargo-lock passes; python3 scripts/hooks/check-migrations-append-only.py passes; python3 -m unittest scripts.test_check_migrations_append_only 11 passed; just test-rust-package-focused ah-breakage-report 48 passed (crate unchanged))
 
 *** Modules to Study & Entry Points
     - =platform/crates/ah-platform-api/src/lib.rs= (=admin_router=, =vault_router=, =platform_router=: router composition); =ah-vault-sync/src/lib.rs= (a router exported for another crate to mount).
@@ -269,7 +277,7 @@
 
 ** BI2b: Ingest rate limits and the keyed limiter
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: BI2
    :complexity: small
    :END:
@@ -281,29 +289,29 @@
     injected clock and the existing =ah-auth= limiter callers are unchanged.
 
 *** Deliverables
-    - [ ] =ah-auth=: =KeyedRateLimiter<K>= with =RateLimiter= kept as the =IpAddr= instantiation and a check that returns the retry time; existing callers unchanged.
-    - [ ] The per-IP limits keyed by =HMAC-SHA-256(process key, ip)=; the client address from the peer, or from =X-Forwarded-For= only when the peer is in =trusted-proxies=.
-    - [ ] The per-installation hourly, daily and new-group limits in the accept transaction (duplicates counted).
+    - [x] =ah-auth=: =KeyedRateLimiter<K>= with =RateLimiter= kept as the =IpAddr= instantiation (a type alias: =RateLimiter::new()=, =with_manual_clock()=, =check_rate_limit=, =cleanup= unchanged for every caller) and =check= / =check_limits= returning =RateLimitExceeded { retry_after }= (several limits recorded once, so "3 per hour and 10 per day" never records a request the second limit refuses); =now()=, =keys()=, =len()= / =is_empty()= / =contains_key()= (a caller's memory cap) and =with_clock()= for housekeeping, audits and tests.
+    - [x] The per-IP limits keyed by =HMAC-SHA-256(process key, ip)= (=src/limits.rs=: =IpLimiter=, =ClientKey=, a layer in front of every route and the fallback; registration limited after its body passes); IPv4 clients by the full address, IPv6 clients by their =/64= (IPv4-mapped is IPv4; change requested in review); two logs (every request, accepted registrations) swept at most a minute apart past their own longest window and capped at =MAX_TRACKED_KEYS= (200,000) clients each, a new client of a full log answering 429 until the next sweep (added in review); the client address from the peer, or from =X-Forwarded-For= (right-most untrusted entry; an unparsable or empty entry or a non-ASCII line stops at the peer, added in review) only when the peer is in =trusted-proxies= (=--trusted-proxies= / =BREAKAGE_INGEST_TRUSTED_PROXIES=, exact addresses). Served without =ConnectInfo=, every request answers 500.
+    - [x] The per-installation hourly, daily and new-group limits in the accept transaction (duplicates counted); an hourly/daily refusal rolls back (the window stays full), a new-group refusal commits the request counters only (no free oracle for whether a shape has a group); =429 rate_limited= Problem+JSON with =Retry-After= to the end of the full hour or day.
 
 *** Verification
     - test_name: test_bi2b_rate_limits_answer_429_with_retry_after_pg
       file: platform/crates/ah-breakage-ingest/tests/limits_pg.rs
       description: With a ManualClock and an injected database clock, the 61st request per IP per minute, the 4th registration per IP per hour, the 41st report per installation per hour (duplicates included) and the 21st new group per installation per day answer 429 with a Retry-After matching the window; advancing the clock restores service.
-      status: pending
+      status: passing (61st request per minute 429 Retry-After 60, also on registration and an unknown path, 1 at 59 s, served at 60 s; two refused registration bodies spend nothing, 4th registration 429 3600, 11th in a day 429 75600, served after; 41st and 42nd report of the hour 429 1800 with counters left at 40, the next hour 202; 201st of the day 429 66600, the next day 202; 21st new group 429 34200 with no group created and its request counted, an existing group still accepted, the next day created; positive control: raising the hourly threshold made it fail at the 41st report (202), reverted; 2026-10-23, after review, on the tree committed as platform agents @ 1b69ced with agent-harbor agents @ 839992c66 (ah-breakage-report and ah-db-migrations unchanged at 7eb4baa52); AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest: 25 passed, 0 skipped, of which 10 *_pg tests (7 of BI2, 3 of BI2b) ran against the ephemeral Postgres)
     - test_name: test_bi2b_forwarded_address_trusted_only_from_configured_proxy
       file: platform/crates/ah-breakage-ingest/tests/limits_pg.rs
       description: From an untrusted peer, a varying X-Forwarded-For does not escape the peer's per-IP limit; from a configured trusted proxy, two forwarded addresses get separate limits; the limiter's keys are never equal to an address's bytes.
-      status: pending
+      status: passing (an untrusted peer with 61 different X-Forwarded-For: 61st 429, one limiter key; from a trusted proxy two forwarded addresses get separate registration and request budgets, the right-most untrusted entry is used, no header keys the proxy; 3 keys, none containing an address's 4 or mapped 16 bytes; the captured log and pg_dump hold 0 text, byte or hex occurrences of any address, vacuity guards: the log holds the 429 outcomes, the dump the registration dates; added in review: from the trusted proxy 60 addresses rotating inside one IPv6 /64 then a 61st: 429 Retry-After 60, the next /64 served, one key per /64, none holding the 8 prefix octets (positive control: keying IPv6 by the full address made it fail, reverted); positive control: logging the client address in the layer made it fail, reverted; 2026-10-23, after review, on the tree committed as platform agents @ 1b69ced with agent-harbor agents @ 839992c66 (ah-breakage-report and ah-db-migrations unchanged at 7eb4baa52); AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest: 25 passed, 0 skipped, of which 10 *_pg tests (7 of BI2, 3 of BI2b) ran against the ephemeral Postgres)
     - test_name: test_keyed_rate_limiter_returns_retry_after
       file: platform/crates/ah-auth/src/rate_limit.rs
       description: The generic limiter keyed by a byte array returns the time until the oldest entry leaves the window; the existing IpAddr tests still pass unchanged.
-      status: pending
+      status: passing (retry 35 s then 1 ms (1 s rounded up) then 10 s; refusals not recorded; 3/hour + 5/day answers the hour then the day; zero limit answers the window; keys(), len(), contains_key(), is_empty() and cleanup; the 3 existing IpAddr tests unchanged; 2026-10-23, after review, on the tree committed as platform agents @ 1b69ced with agent-harbor agents @ 839992c66 (ah-breakage-report and ah-db-migrations unchanged at 7eb4baa52); just test-platform-package ah-auth: 108 passed, 0 skipped)
     - test_name: just test-rust-package ah-auth
       description: The ah-auth package tests after the limiter change.
-      status: pending
+      status: passing (2026-10-23, after review, on the tree committed as platform agents @ 1b69ced with agent-harbor agents @ 839992c66 (ah-breakage-report and ah-db-migrations unchanged at 7eb4baa52); run as the recipe's platform leg, AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-auth, because the host was low on disk and the full recipe pre-builds the parent workspace's helper binaries: 108 passed, 0 skipped; cargo build --locked --workspace in platform/ passes, so every ah-platform-api caller compiles unchanged)
     - test_name: just test-rust-package ah-breakage-ingest
       description: The crate's tests.
-      status: pending
+      status: passing (2026-10-23, after review, on the tree committed as platform agents @ 1b69ced with agent-harbor agents @ 839992c66 (ah-breakage-report and ah-db-migrations unchanged at 7eb4baa52); AH_TEST_MIN_FREE_DISK_GB=none nix develop --command just test-platform-package ah-breakage-ingest: 25 passed, 0 skipped, of which 10 *_pg tests (7 of BI2, 3 of BI2b) ran against the ephemeral Postgres: the 2 named tests, test_bi2b_installation_limits_hold_under_concurrent_reports_pg (added in review: 50 concurrent reports of 21 shapes from one installation, served 40, refused 10, counters (40, 40, 20), 20 groups; positive control: an hourly threshold of 45 made it fail), the 7 BI2 *_pg tests (unmodified, now served with ConnectInfo, through the real per-IP limits), http.rs's 2, migration_policy.rs's 3 and 10 unit tests (5 new: forwarded-for selection including the non-ASCII-line rule, per-process client keys, IPv6 /64 keying, the bounded per-IP memory, Retry-After to the window's end); cargo clippy --locked -p ah-breakage-ingest -p ah-auth --all-targets -- -D warnings clean; cargo fmt -p ah-breakage-ingest -p ah-auth --check clean; cargo build --locked --workspace in platform/ passes; just check-cargo-lock passes (platform/Cargo.lock gains the ah-auth edge only, no package); just test-rust-package-focused ah-breakage-report 48 passed; cargo check --locked -p ah-rest-server -p ah-m16-redteam-check -p ah-m0-hosted-cell-check (the agent-harbor consumers of ah-auth) passes at agent-harbor agents @ 7eb4baa52 with the platform gitlink at 1b69ced)
 
 *** Modules to Study & Entry Points
     - =platform/crates/ah-auth/src/rate_limit.rs= (=RateLimiter=, =ManualClock=); =ah-platform-api/src/auth_handlers.rs= (=enforce_public_rate_limit=, =client_ip_from_connect_info=, =PublicEndpoint::key=: the synthetic-IPv6 workaround the generic limiter replaces for new code).

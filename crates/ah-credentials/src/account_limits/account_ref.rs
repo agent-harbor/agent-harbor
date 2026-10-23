@@ -84,7 +84,24 @@ pub async fn account_ref_for(
         credential_kind,
         headers,
         access_expires_at_ms: stored.access_expires_at.map(|at| at.timestamp_millis()),
+        oauth_scopes: oauth_scopes(&payload),
     })
+}
+
+/// The OAuth scopes a Claude Code login states (`claudeAiOauth.scopes`, a list
+/// of strings, or one space-separated string as OAuth token responses carry
+/// it); `None` when the payload states none, so that nothing is assumed.
+fn oauth_scopes(payload: &serde_json::Value) -> Option<Vec<String>> {
+    let scopes = payload.get("claudeAiOauth")?.get("scopes")?;
+    match scopes {
+        serde_json::Value::Array(items) => {
+            Some(items.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+        }
+        serde_json::Value::String(joined) => {
+            Some(joined.split_whitespace().map(str::to_string).collect())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -158,5 +175,51 @@ mod tests {
             account_ref_for(&config, &sealed).await,
             Err(AccountRefUnavailable::Sealed)
         );
+    }
+
+    /// The stored login's OAuth scopes reach the reference (a list, or one
+    /// space-separated string); a credential that states none says nothing,
+    /// so a collector does not assume a scope is missing.
+    #[tokio::test]
+    async fn account_ref_carries_the_stored_oauth_scopes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        for (name, scopes, expected) in [
+            (
+                "listed",
+                serde_json::json!(["user:inference", "user:profile"]),
+                Some(vec![
+                    "user:inference".to_string(),
+                    "user:profile".to_string(),
+                ]),
+            ),
+            (
+                "joined",
+                serde_json::json!("user:inference"),
+                Some(vec!["user:inference".to_string()]),
+            ),
+            ("absent", serde_json::Value::Null, None),
+        ] {
+            let account = Account::new(name.to_string(), AgentSoftware::Claude);
+            let mut oauth = serde_json::json!({
+                "accessToken": ACCESS,
+                "refreshToken": REFRESH,
+                "expiresAt": 1_900_000_000_000_i64,
+            });
+            if !scopes.is_null() {
+                oauth["scopes"] = scopes;
+            }
+            crate::storage::write_account_credentials(
+                &config,
+                &account,
+                &serde_json::json!({ "claudeAiOauth": oauth }),
+                None,
+                None,
+            )
+            .await
+            .expect("write the fixture credential");
+            let reference = account_ref_for(&config, &account).await.expect("a reference");
+            assert_eq!(reference.oauth_scopes, expected, "{name}");
+        }
     }
 }

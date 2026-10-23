@@ -1400,6 +1400,11 @@ allowed-accounts  = ["personal"]
 # reset time is more than N minutes away, switch to an alternate account allowed by
 # the session's governed repository set.
 wait-out-session-limit-up-to = "15m"
+
+[credentials.selection]
+# Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
+# The remote LLM proxy host applies it across every device's capture sessions.
+max-concurrent-per-account = 2
 ```
 
 - **Types.** `ah_config_types::repo::RepoLlmPolicyConfig` (`[repo.llm-policy]`, also the
@@ -1413,11 +1418,20 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   `manager_agent` field of `config_core::SchemaRoot`; the rest of `[manager_agent]` stays
   untyped for the Manager loop driver); `CredentialSwitchingConfig` /
   `WaitOutThreshold` (`[credentials.switching]`, carried by
-  `CredentialsConfig::switching`). `[repo.llm-policy]` is in the checked-in
+  `CredentialsConfig::switching`); `CredentialSelectionConfig`
+  (`[credentials.selection]`, carried by `CredentialsConfig::selection`).
+  `[repo.llm-policy]` is in the checked-in
   `specs/config.schema.expected.json`. Every table rejects unknown keys. Provider,
   account, classification and tag values are plain strings rather than closed enums:
   an unknown spelling matches nothing and so narrows to nothing, whereas a closed enum
   would make the whole layer fail to load and contribute no narrowing at all.
+- **`max-concurrent-per-account`** (`[credentials.selection]`, a positive integer,
+  default 2) is the hard per-account cap of `SelectionStrategy::Auto`
+  (`PolicyWeights::max_concurrent_per_account`). The remote LLM proxy reads it from
+  the configuration file given to `serve-remote --credentials-config`, together with
+  that file's `[credentials.switching]` threshold, and applies both to every device's
+  capture sessions
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
 - **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
   of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
   values and malformed strings are schema/deserialization errors. Its default is

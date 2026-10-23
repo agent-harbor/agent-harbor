@@ -129,11 +129,12 @@ use super::auth::{
 use super::auth_host::{AuthHostHooks, CA_ROTATION_REQUIRED, IssuerUpstream, is_auth_host};
 use super::ca::PublicName;
 use super::capture::{
-    CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits, CaptureSessions,
-    WELL_KNOWN_CAPTURE_SESSIONS,
+    AccountEventLine, CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits,
+    CaptureSessions, WELL_KNOWN_CAPTURE_SESSIONS,
 };
 use super::injection::{
-    ConnectionInjection, InjectionError, UpstreamCredentialSource, has_injection_rule,
+    ConnectionInjection, InjectionError, RemoteAccounts, UpstreamCredentialSource,
+    has_injection_rule,
 };
 use super::server_verifier::CaChangeSink;
 use super::state::{CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted};
@@ -421,7 +422,9 @@ struct Shared {
     settings: Settings,
     verifier: Arc<dyn DeviceTokenVerifier>,
     credentials: Arc<dyn UpstreamCredentialSource>,
-    capture_sessions: CaptureSessions,
+    capture_sessions: Arc<CaptureSessions>,
+    /// Account selection and runtime switching (`super::selection`).
+    accounts: Arc<RemoteAccounts>,
     current: RwLock<Arc<Generation>>,
     /// Told the CA the listener serves (see
     /// [`RemoteProxyServer::set_ca_change_sink`]).
@@ -578,8 +581,16 @@ impl RemoteProxyServer {
         };
         let (ca, generated_ca) = state.load_or_generate(&settings.public_names)?;
         // After the CA load: that checked the state directory is private.
-        let capture_sessions = CaptureSessions::open(&capture_root, config.capture_session_limits)
-            .map_err(RemoteProxyError::CaptureLogs)?;
+        let capture_sessions = Arc::new(
+            CaptureSessions::open(&capture_root, config.capture_session_limits)
+                .map_err(RemoteProxyError::CaptureLogs)?,
+        );
+        let accounts = Arc::new(RemoteAccounts {
+            source: config.credentials.clone(),
+            book: Arc::default(),
+            sessions: capture_sessions.clone(),
+            selection_turn: tokio::sync::Mutex::new(()),
+        });
         let generation = Generation::build(ca, &settings).map_err(RemoteProxyError::Tls)?;
         let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {
             RemoteProxyError::Bind {
@@ -595,6 +606,7 @@ impl RemoteProxyServer {
                 verifier: config.verifier,
                 credentials: config.credentials,
                 capture_sessions,
+                accounts,
                 current: RwLock::new(Arc::new(generation)),
                 ca_change_sink: std::sync::OnceLock::new(),
                 live_tokens: Arc::default(),
@@ -841,10 +853,10 @@ impl Refusal {
         let status = error.http_status();
         Self {
             status,
-            reason: if status == 503 {
-                "Service Unavailable"
-            } else {
-                "Bad Gateway"
+            reason: match status {
+                503 => "Service Unavailable",
+                403 => "Forbidden",
+                _ => "Bad Gateway",
             },
             code: error.code(),
             message: error.to_string(),
@@ -977,7 +989,7 @@ async fn connection_injection(
             host: host.to_string(),
         }));
     }
-    let credential = shared.credentials.resolve(session.selection()).await.map_err(refuse)?;
+    let credential = shared.accounts.credential_for(&session).await.map_err(refuse)?;
     if !credential.serves_host(host) {
         return Err(refuse(InjectionError::HostNotServed {
             account: credential.account_name().to_string(),
@@ -987,6 +999,7 @@ async fn connection_injection(
     Ok(Arc::new(ConnectionInjection::new(
         credential,
         session.clone(),
+        shared.accounts.clone(),
     )))
 }
 
@@ -1025,8 +1038,18 @@ where
         Ok(parsed) => parsed,
         Err(error) => return Refusal::capture_session(&error).send(&mut stream).await,
     };
-    let credential = match shared.credentials.resolve(&selection).await {
-        Ok(credential) => credential,
+    // The account: named, the session's affinity, or the proxy host's
+    // selection (`specs/Remote-LLM-Proxy-Account-Selection.md`). An unnamed
+    // choice reads the live load, so it is serialized with the issue that
+    // adds to it: concurrent openings see each other's sessions and the
+    // per-account cap holds under concurrency, not only between sequential
+    // openings. A named account reads no load and takes no turn.
+    let selection_turn = match body.account {
+        None => Some(shared.accounts.selection_turn.lock().await),
+        Some(_) => None,
+    };
+    let selected = match shared.accounts.select_for(&body, selection.agent).await {
+        Ok(selected) => selected,
         Err(error) => {
             tracing::info!(
                 device_id = %device.identity.device_id,
@@ -1038,6 +1061,7 @@ where
             return Refusal::injection(&error).send(&mut stream).await;
         }
     };
+    let credential = selected.credential;
     let placeholder = credential.placeholder().cloned();
     if let Some(missing) = placeholder.as_ref().and_then(|placeholder| {
         placeholder
@@ -1055,19 +1079,36 @@ where
         );
         return ca_rotation_required(missing).send(&mut stream).await;
     }
-    let session = match shared.capture_sessions.issue(device, &body) {
+    let account = credential.account_name().to_string();
+    let session = match shared.capture_sessions.issue(device, &body, &account, selected.reason) {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(%error, "cannot issue a capture session");
             return Refusal::capture_session(&error).send(&mut stream).await;
         }
     };
+    // Decision Q34: the AH session's next capture session (a relay that
+    // reopens one, crash restore, `switch-os`) lands on the same account.
+    shared
+        .capture_sessions
+        .record_affinity(selection.agent, &body.ah_session_id, &account);
+    drop(selection_turn);
+    session.record_event(&AccountEventLine {
+        at: chrono::Utc::now(),
+        event: "account_selected".to_string(),
+        account: account.clone(),
+        from_account: None,
+        reason: selected.reason.as_str().to_string(),
+        reset_at_ms: None,
+        wait_seconds: None,
+    });
     let record = session.record();
     tracing::info!(
         device_id = %record.device_id,
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
-        account = record.account.as_deref().unwrap_or("<host default>"),
+        account = %account,
+        selection_reason = selected.reason.as_str(),
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
@@ -1076,6 +1117,7 @@ where
         ah_session_id: record.ah_session_id.clone(),
         agent: record.agent.clone(),
         account: record.account.clone(),
+        selection_reason: Some(selected.reason.as_str().to_string()),
         created_at: record.created_at,
         placeholder,
     };

@@ -27,7 +27,7 @@ use crate::rest_cli::{
 };
 use crate::session_file_cmd::{
     SessionFileAgent, SessionIdentityArgs, export_ahr_to_native_session_file,
-    format_convert_result, import_native_session_file_to_ahr,
+    format_convert_result, format_import_result, import_native_session_file_to_ahr,
 };
 
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
@@ -1465,14 +1465,7 @@ pub async fn handle_session_command(
             if json {
                 print_json(&result)
             } else {
-                write_stdout_line(format!(
-                    "{} -> {} ({}, {} events, {} bytes)",
-                    result.input.display(),
-                    result.output.display(),
-                    result.from.as_str(),
-                    result.output_events,
-                    result.output_bytes
-                ))
+                write_stdout(format_import_result(&result))
             }
         }
         SessionCommands::ResumeAhr(args) => {

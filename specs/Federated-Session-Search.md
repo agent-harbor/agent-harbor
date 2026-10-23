@@ -499,7 +499,7 @@ The on-the-fly streaming pipeline reuses Agent Harbor's battle-tested session co
      - `AntiGravitySessionWatcher` (`agy.rs`)
 2. **Timeline Generation (`crates/ah-cli/src/session_file_cmd.rs`)**:
    - Reuses `read_native_session` and `events_to_timeline` to translate parsed `SessionFileEvent` streams into unified `ObservedEventTimeline` records (`UserMessage`, `AgentMessage`, `ToolExecution`, `TerminalCommand`, `FileModification`).
-   - For AHR generation, `write_timeline_to_ahr` formats the timeline into canonical AHR byte records verified by `tests/e2e-tests/acp-client-runs-scenario/tests/session_format_roundtrip.rs`.
+   - For AHR generation, `ah session import` (`crates/ah-cli/src/session_import.rs`, Fleet-Session-Archive.md §3) converts the native file into `SessionEvent` AHR records, verified by `crates/ah-cli/tests/session_import_fidelity.rs`.
 3. **Streaming Wire Format**: As events are parsed, `rest_session_event_to_observed_kind` / `SessionEvent` records are streamed over a multiplexed QUIC/gRPC channel or SSE stream to the requesting client.
 4. **Client Rendering**: The TUI (`crates/ah-tui/src/viewer.rs`), WebUI session timeline component, and CLI (`ah session inspect`) receive standard `SessionEvent` payloads, rendering syntax-highlighted code blocks, tool executions, and diffs identically to first-class Agent Harbor sessions.
 
