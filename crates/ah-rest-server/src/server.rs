@@ -1202,6 +1202,12 @@ impl Server {
                 "/login-requests/:id",
                 get(handlers::login::get_login_request),
             )
+            // GET /login-requests/{id}/enrollment - hard-credential enrollment step
+            // status (metadata only; the ceremonies run on the profile's host).
+            .route(
+                "/login-requests/:id/enrollment",
+                get(handlers::login::get_login_enrollment),
+            )
             // GET /login-requests/{id}/surface - viewer-centric surface selection
             .route(
                 "/login-requests/:id/surface",

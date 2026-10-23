@@ -134,7 +134,7 @@ fn session_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The signed-in session of the request: `(token, username)`.
-fn session(state: &AppState, headers: &HeaderMap) -> Option<(String, String)> {
+pub(crate) fn session(state: &AppState, headers: &HeaderMap) -> Option<(String, String)> {
     let token = session_token(headers)?;
     let user = state.with_enrollment(|e| e.sessions.get(&token).cloned())?;
     Some((token, user))

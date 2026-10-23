@@ -1687,6 +1687,20 @@ principal, metadata-only on every path):
 - `POST /api/v1/credentials/:id/reset` — clear a provider-side usage meter
   (refused with `400` when the provider has no reset)
 
+**Add-account enrollment step** (M13/M17; design in
+[Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md) § 1.5.2).
+When a sign-in completes and its request recorded a hard-credential enrollment (passkey,
+authenticator code, email channel, long-lived token), the page shows an enrollment panel
+(`data-testid=enrollment-step`): one row per requested credential with its state
+(`Waiting` / `Set up` / `Failed - run the command again`, `data-status` =
+`pending` / `established` / `failed`) and the exact command `ah credentials enroll --request <id>`
+with a copy button. The ceremonies are run by that command on the computer holding the account's
+browser profile and vault, in a window the developer watches; the page never starts them. It polls
+`GET /api/v1/login-requests/:id/enrollment` (metadata only: factor kinds and states) every two
+seconds while pending and shows no seed, code, key, token, credential id or mailbox address. The
+command is shown only if it has exactly the `ah credentials enroll --request <id>` shape
+([enrollment-vm.ts](../webui/shared/src/viewmodel/enrollment-vm.ts)).
+
 ### Account Limits Page (`/portal/account-limits`)
 
 > **Full specification**: [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)
