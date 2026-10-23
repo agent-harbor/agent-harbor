@@ -311,11 +311,13 @@ for each one whether it is **pinned** or **overridable**. At load, `stackable-ho
 values it finds into a table that nothing in the process changes afterwards, next to the preload
 entries of the libraries that enabled propagation. For the command-trace shim:
 
-| Variable                                                                                               | Kind        | Why                                                                                                                                                                                                                        |
-| ------------------------------------------------------------------------------------------------------ | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AH_SAFETY_EXEC_VETO`, `AH_SAFETY_EXEC_VETO_SOCKET`, `AH_SAFETY_EXEC_VETO_TIMEOUT_MS`, `AH_SESSION_ID` | pinned      | The veto set. `AH_SESSION_ID` selects the session's policy on the server, so a caller-chosen value could select another session's                                                                                          |
-| `AH_CMDTRACE_SOCKET` and the other trace endpoints                                                     | overridable | A nested `ah agent record` points its child at its own bridge, which relays upstream; the PTY spawner strips ambient trace variables on purpose. A removed or emptied value is restored; a caller's non-empty value stands |
-| `AH_CMDTRACE_PASSTHROUGH`, `AH_CMDTRACE_SKIP_REWRITE`                                                  | not latched | Managed by the shim's own rewrite (§ Runtime Modes), which sets and clears them deliberately                                                                                                                               |
+| Variable                                                                                                                   | Kind        | Why                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AH_SAFETY_EXEC_VETO`, `AH_SAFETY_EXEC_VETO_SOCKET`, `AH_SAFETY_EXEC_VETO_TIMEOUT_MS`, `AH_SESSION_ID`                     | pinned      | The veto set. `AH_SESSION_ID` selects the session's policy on the server, so a caller-chosen value could select another session's                                                                                          |
+| `AH_CMDTRACE_DISABLE_SHIM`, `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION`                                                         | pinned      | In the veto set too: either switch, set by a caller, would leave a child unhooked. While the veto is armed, propagation is on whatever the second one said at load                                                         |
+| `AH_CMDTRACE_SOCKET`                                                                                                       | overridable | A nested `ah agent record` points its child at its own bridge, which relays upstream; the PTY spawner strips ambient trace variables on purpose. A removed or emptied value is restored; a caller's non-empty value stands |
+| `AH_CMDTRACE_SESSION_SOCKET`, `AH_CMDTRACE_PARENT_SOCKET`, `AH_CMDTRACE_ALLOWLIST_SOCKET`, `AH_REMOTE_COMMAND_EXEC_SOCKET` | not latched | Routing, not judgment: their presence selects how a command is relayed, and code removes them on purpose. The veto never reads them                                                                                        |
+| `AH_CMDTRACE_PASSTHROUGH`, `AH_CMDTRACE_SKIP_REWRITE`                                                                      | not latched | Managed by the shim's own rewrite (§ Runtime Modes), which sets and clears them deliberately                                                                                                                               |
 
 The veto has its **own** endpoint, `AH_SAFETY_EXEC_VETO_SOCKET`, so pinning it does not pin the
 trace socket with it: a nested recorder can take over tracing while every exec in its subtree is
@@ -325,8 +327,10 @@ still judged by the session's policy server. The veto reads only its own set, ne
 included, so a caller cannot add a socket or a session id the launcher left out — an armed veto with
 no socket refuses, as it does today. A process that loaded with the veto off may have one armed for
 its children by a caller (arming only adds a check), and its children then keep that one.
-AgentHarborFS and the sandbox interpose shim declare their own variables
-the same way, and on macOS `AH_SANDBOX_TOOLS_DIR` is pinned.
+AgentHarborFS and the sandbox interpose shim may declare their own variables the same way; until
+they do, theirs pass through as the caller leaves them, which weakens neither the veto nor the
+propagation of the libraries themselves. On macOS `AH_SANDBOX_TOOLS_DIR` is to be pinned with the
+macOS half of this section.
 
 **Every child environment is rebuilt from the table.** Whatever `envp` the caller passes — the
 process's `environ`, a modified copy, an empty one, `NULL` — the child receives it with:
@@ -337,28 +341,47 @@ process's `environ`, a modified copy, an empty one, `NULL` — the child receive
   caller listed there rather than replacing it, so a user's own preload entries survive;
 - in a veto-armed process, `LD_AUDIT` removed: an audit module can rebind `execve` around the shim.
 
-The rebuild runs in the child of a `vfork` too, so it allocates nothing: the table and a buffer
-sized for it are prepared at load. The two macOS withholdings in § 7 (an image that cannot take the
+The rebuild runs in the child of a `vfork`, and in the child of a `fork` from a multithreaded
+process, so it allocates nothing from the heap and takes no lock: the table and the shared registry
+of libraries are found at load and read lock-free, and each child's environment is measured and
+written into a block mapped for it (`mmap(2)`). In a veto-armed process a rebuild that cannot be
+made — the mapping fails, or the environment changes under it — **refuses** the exec with `ENOMEM`
+rather than passing the caller's environment on. The two macOS withholdings in § 7 (an image that cannot take the
 shim, and the `#!/usr/bin/env` rewrite) are decisions about the target image, taken after the
 rebuild; they are unchanged.
 
 **The library a child loads is the session's own copy.** An `LD_PRELOAD` entry the dynamic linker
 cannot open is skipped with a warning and the program runs unhooked, so the entry must not name a
 file the session's own commands can remove — a shim under `target/debug/deps` is one `cargo clean`
-from gone. The launcher copies each registered library into the session's state directory before
-the agent starts and latches those paths, and before every exec a veto-armed hook checks that the
-latched file is still the same file with the same content (device, inode, size and modification
-time, against what the hook recorded when it loaded) — a copy replaced or rewritten in place fails
-as surely as a removed one. If it is not, the exec is **refused** with a refusal line naming the
+from gone. The launcher copies the command-trace shim — the library the veto lives in — into the
+session's state directory, read-only, before the agent starts, and before every exec a veto-armed
+hook checks that the file it was loaded from is still the same file with the same content (device,
+inode, size, modification time and status-change time, against what the hook recorded when it
+loaded; the agent's user can restore a modification time with `touch -r`, but every write, `chmod`
+or link changes the status-change time, which only the kernel sets) — a copy replaced or rewritten
+in place fails as surely as a removed one, and so does a library whose file could not be named at
+load. If it is not, the exec is **refused** with a refusal line naming the
 library: a session that can no longer hook its children stops loudly rather than carrying on
 unchecked.
 
 **A veto-armed hook does not start a shell it cannot hook.** The `PATH` a session started with is
 not the one it keeps (`nix shell`, direnv, a new `~/.local/bin/sh`), so which image `sh` names can
-change after anything was measured. Before a veto-armed process execs a shell — an image whose name
-is `sh`, `bash`, `zsh`, `dash`, `ksh`, `ash` or `busybox` — the hook judges the target image the
-way § 7 does on macOS: on Linux, an image with no `PT_INTERP`, a `PT_INTERP` other than the dynamic
-linker this process was loaded by, or another ELF class or machine cannot load this library. Such an
+change after anything was measured. The hook first names the file the exec will really run — the
+`PATH` entry a bare name finds (the caller's `PATH`, as the C library searches it), the target of a
+`/proc/self/fd/N` path (how `fexecve` reaches `execve`), the file `execveat`'s descriptor and path
+give — and the exec-time veto classifies that file, not the name the call used, so a descriptor of
+`rm` opened under an innocent `argv[0]` is still `rm`. The shell an exec starts may be that file, the
+interpreter its `#!` line names (the kernel starts it with no hook in between, so it is followed
+here, a few levels deep), or `/bin/sh`, which the `exec*p` functions run a file through when the
+kernel will not. Before a veto-armed process starts a shell — a file whose name, or whose `argv[0]`,
+is a shell's by its base (`sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `ash`, `yash`, `csh`, `tcsh`,
+`fish`, `busybox`, `toybox` and their kin, with suffixes such as `bash-static` or `zsh-5.9`) — the
+hook judges its image the
+way § 7 does on macOS: on Linux, an image with no `PT_INTERP` (static), a `PT_INTERP` naming musl's
+loader (`ld-musl-*`), or another ELF class or machine cannot load this library. A `PT_INTERP` that
+names a different glibc dynamic linker path is **not** refused: on NixOS each package's `PT_INTERP`
+names a store path of its glibc loader, so a path comparison would refuse every shell the store
+provides, and a glibc loader of the same class and machine loads this library. Such an
 exec is **refused** with a refusal line naming the image, instead of starting a shell whose
 commands would meet no veto. On macOS the judgment is taken after the SIP rewrite (§ 7), so it refuses only a shell the rewrite has no replacement for.
 
