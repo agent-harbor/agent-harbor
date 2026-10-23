@@ -586,14 +586,24 @@ SEE ALSO
 
 ```text
 ah session run <SESSION_ID> <PROCESS> [ARGS...]
+ah session run <SESSION_ID> [--tty] -- <COMMAND>
 
 DESCRIPTION
   Launch a process (e.g., VS Code, debugger) inside the session namespace to
   inspect the filesystem and running processes safely.
 
+  ☐ The `--` form runs a shell command line in the session's runtime context,
+  with the session's workspace as its working directory: directly for a local
+  session, inside the container or VM for a devcontainer or VM session, and on
+  the session's executor over its terminal channel for a remote one. `--tty`
+  allocates a terminal for an interactive tool. It runs with the caller's
+  rights, not under the agent's sandbox policy. This is how the session TUI's
+  workspace tools run (TUI-PRD.md "Task Window and Workspace Tools").
+
 ARGS
   PROCESS   Process to launch (e.g., vscode, debugger)
   ARGS      Arguments to pass to the process
+  COMMAND   A command line, run by the user's shell
 ```
 
 ### ah session report
