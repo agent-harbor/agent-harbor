@@ -99,21 +99,44 @@ FIXTURE="$REPO_ROOT/fixtures/computer-use/gtk/fixture.py"
 exec 3>&1 4>&2
 exec >>"$LOG_FILE" 2>&1
 
-# Every session and process this script started, for the cleanup trap.
+# Every session this script started, for the cleanup trap; the processes it
+# launched are in "$RUN_DIR"/pids-<session> (see launch).
 STARTED_SESSIONS=()
-LAUNCHED_PIDS=()
 STATE_DIR="$RUN_DIR/guiassert-state"
 mkdir -p "$STATE_DIR"
 
 ga() { GUIASSERT_STATE_DIR="$STATE_DIR" "$GA" "$@"; }
 
+# proc_start PID: the process's start time in clock ticks since boot (field 22
+# of /proc/PID/stat, proc(5)), or nothing when it is gone. A pid together with
+# its start time names one process, so a recycled pid is never mistaken for
+# one this script launched.
+proc_start() {
+  local stat
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+  # Fields after the command name, which is in parentheses and may hold spaces.
+  local -a rest
+  read -r -a rest <<<"${stat##*) }"
+  printf '%s' "${rest[19]}"
+}
+
+# still_running PID START: the process launched as PID at START is alive (not
+# a zombie).
+still_running() {
+  local stat
+  [[ -n "$2" && "$(proc_start "$1")" == "$2" ]] || return 1
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  [[ "${stat##*) }" != Z* ]]
+}
+
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
   set +e
-  for pid in "${LAUNCHED_PIDS[@]}"; do
-    kill -TERM "$pid" 2>/dev/null
-  done
+  local pid start
+  while read -r pid start; do
+    still_running "$pid" "$start" && kill -TERM "$pid" 2>/dev/null
+  done < <(cat "$RUN_DIR"/pids-* 2>/dev/null)
   for name in "${STARTED_SESSIONS[@]}"; do
     ga session-stop "$name" >/dev/null 2>&1 || ga session-stop "$name" --force >/dev/null 2>&1
   done
@@ -216,8 +239,9 @@ node_path() {
 }
 
 # launch [ENV=VALUE...] -- ARGV: `ah desktop launch` into the session; sets
-# LAST_LAUNCH (its JSON) and LAST_PID. Not called in a command substitution,
-# so the pid reaches LAUNCHED_PIDS for the cleanup trap.
+# LAST_LAUNCH (its JSON) and LAST_PID, and appends the pid to the session's
+# pid file: the scenarios run in a subshell, so a shell variable would not
+# reach the cleanup trap or the teardown row.
 LAST_LAUNCH=""
 LAST_PID=""
 launch() {
@@ -234,7 +258,7 @@ launch() {
     AH_GUIASSERT_STATE_DIR="$STATE_DIR" AH_DESKTOP_SESSION="$SESSION" \
     "$AH" desktop launch --json --timeout 30 -- "$@" >"$out" 2>"$out.err" || return 1
   LAST_PID=$(jq -er '.data.app.pid' "$out") || return 1
-  LAUNCHED_PIDS+=("$LAST_PID")
+  printf '%s %s\n' "$LAST_PID" "$(proc_start "$LAST_PID")" >>"$RUN_DIR/pids-$SESSION"
 }
 
 # bool COMMAND...: "true" or "false" by the command's success (for chk).
@@ -606,7 +630,31 @@ for SESSION_BACKEND in "${SESSION_LIST[@]}"; do
     scenario_gaps
     quit_pid "${FIXTURE_PID:-0}"
   )
-  ga session-stop "$SESSION" >/dev/null || true
+  # Teardown (part of the zero-touch scenario): stopping the session leaves
+  # nothing of it, and nothing the scenarios launched into it, behind.
+  runtime_dir=$(jq -r '.data.session.env.XDG_RUNTIME_DIR // empty' "$RUN_DIR/session-$SESSION_BACKEND.json")
+  if ga session-stop "$SESSION" >"$RUN_DIR/stop-$SESSION_BACKEND.json"; then
+    chk "session-stop reports the session stopped" \
+      "$(jq '.data.session.state == "stopped"' "$RUN_DIR/stop-$SESSION_BACKEND.json")"
+  else
+    chk "session-stop reports the session stopped" false "$(jq -c '.error.reason?' "$RUN_DIR/stop-$SESSION_BACKEND.json")"
+  fi
+  info_status=0
+  ga session-info "$SESSION" >/dev/null 2>&1 || info_status=$?
+  chk "session-info no longer finds it (exit 3)" "$(bool test "$info_status" -eq 3)" "exit $info_status"
+  left=""
+  for _ in $(seq 1 100); do
+    left=""
+    while read -r pid start; do
+      still_running "$pid" "$start" && left+=" $pid"
+    done < <(cat "$RUN_DIR/pids-$SESSION" 2>/dev/null)
+    [[ -z "$left" ]] && break
+    sleep 0.1
+  done
+  chk "every process launched into the session is gone" "$(bool test -z "$left")" "${left:+left:$left}"
+  chk "the session's runtime directory is gone" \
+    "$(bool test -n "$runtime_dir" -a ! -e "$runtime_dir")" "$(basename "${runtime_dir:-none}")"
+  row "$SESSION_BACKEND" A9 e2e_linux_zero_touch_session_bootstrap "session teardown"
 done
 
 # --- the native suite, unchanged, for comparison ----------------------------------
