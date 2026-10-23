@@ -394,12 +394,19 @@ scenario_form() {
     'any(.. | objects; .role? == "text-field" and ((.value? // .text? // "") | contains("testuser")))'
   local login
   login=$(node_path '.name? == "Login" and (.actions? // [] | length) > 0') || login=""
+  # The fixture counts sign-ins ("Status: Logged in <n>") and the pointer
+  # scenario has already signed in, so the submit must be seen as the NEXT
+  # count, not as any "Logged in" status.
+  local before_count want
   ah_g "$RUN_DIR/form-before.json" find --role label --json
-  chk "the status does not read Logged in 3 before the submit (negative control)" \
-    "$(jq 'all(.name != "Status: Logged in 3")' "$RUN_DIR/form-before.json")"
+  before_count=$(jq -r 'first(.[] | .name // "" | capture("^Status: Logged in (?<n>[0-9]+)$").n) // "0"' \
+    "$RUN_DIR/form-before.json" 2>/dev/null || echo 0)
+  want="Status: Logged in $((before_count + 1))"
+  chk "the status does not read \"$want\" before the submit (negative control)" \
+    "$(jq --arg w "$want" 'all(.name != $w)' "$RUN_DIR/form-before.json")"
   expect "desktop action click on Login" ah_g "$RUN_DIR/submit.json" action "$login" click --json
-  expect "the status label reads Logged in after submit" wait_tree \
-    'any(.. | objects; .role? == "label" and ((.name? // "") | test("Logged in")))'
+  expect "the status label reads the next sign-in after submit" wait_tree \
+    "any(.. | objects; .role? == \"label\" and .name? == \"$want\")"
   expect "desktop key Tab" ah_g "$RUN_DIR/key.json" key Tab --json
   chk "key reports success" "$(jq '.success == true' "$RUN_DIR/key.json")"
   row "$SESSION_BACKEND" A3 e2e_linux_form_fill_submit_and_status_readback "form fill, submit and status readback"
