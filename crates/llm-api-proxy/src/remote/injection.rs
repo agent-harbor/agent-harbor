@@ -84,7 +84,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_credentials::google_login::{GoogleFailure, GoogleLogin, GoogleLogins};
-use ah_credentials::held::{HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints};
+use ah_credentials::held::{
+    HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints, accounts_serving,
+};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 use ah_credentials::provider_headers::{
     AuthMode, ProviderKind, credential_info_from_stored, opencode_provider_key_info,
@@ -160,7 +162,11 @@ pub fn injection_hosts(agent: AgentSoftware, provider: ProviderKind) -> Vec<&'st
         ProviderKind::OpenAi => &["api.openai.com", "chatgpt.com"],
         ProviderKind::Google => &["generativelanguage.googleapis.com"],
         ProviderKind::Cursor => &["api2.cursor.sh"],
-        ProviderKind::GitHub | ProviderKind::OpenRouter => &[],
+        // A GitHub token goes to Copilot's API only (OpenCode's Copilot
+        // login; the `copilot` agent does not route it, G9), never to
+        // `api.github.com`.
+        ProviderKind::GitHub => &[ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST],
+        ProviderKind::OpenRouter => &[],
     };
     let agent_hosts: BTreeSet<&str> = agent
         .provider_model()
@@ -242,14 +248,12 @@ impl CredentialAudience {
 /// An intercepted host without an injection rule is refused with
 /// `remote_proxy_no_injection_rule` before any upstream connection: the proxy
 /// has nothing to present there, and it never forwards the agent's own
-/// credential instead. Today these are OpenCode's gateway (`opencode.ai`:
-/// the registry stores no OpenCode accounts, so the proxy never holds
-/// OpenCode's own key). agy's Cloud Code hosts have a rule for agy's Google
-/// login ([`agy_google_hosts`], decision Q32); Gemini CLI's OAuth login is
-/// not presented there. The rule set follows the registry:
-/// once OpenCode accounts become storable, `opencode.ai` gains a rule for
-/// OpenCode's own key ([`CredentialAudience::OpenCodeGateway`]) without a
-/// change here.
+/// credential instead. OpenCode's gateway (`opencode.ai`) has the rule of
+/// OpenCode's own key ([`CredentialAudience::OpenCodeGateway`]) since
+/// OpenCode accounts are storable (G5), and Copilot's API that of
+/// OpenCode's Copilot login. agy's Cloud Code hosts have a rule for agy's
+/// Google login ([`agy_google_hosts`], decision Q32); Gemini CLI's OAuth
+/// login is not presented there. The rule set follows the registry.
 pub fn has_injection_rule(host: &str) -> bool {
     let host = crate::mitm::normalize_host(host);
     agy_google_hosts().contains(&host.as_str())
@@ -287,10 +291,22 @@ pub struct UpstreamCredential {
     /// For a login the proxy refreshes (held, or a Google login), how its
     /// current token is looked up per request.
     refreshed: Option<Refreshed>,
-    /// For a login the proxy refreshes, the non-secret shape the device's
-    /// placeholder login is written from.
+    /// For a login the proxy refreshes, and for an OpenCode key or Copilot
+    /// login, the non-secret shape the device's placeholder login is written
+    /// from.
     placeholder: Option<PlaceholderDescriptor>,
+    /// OpenCode's gateway key: presented in whichever credential header the
+    /// request carries ([`UpstreamCredential::apply`]), because OpenCode's
+    /// gateway serves the OpenAI-compatible, Anthropic and Gemini protocols
+    /// on one host, each with its own header.
+    mirror_request_header: bool,
 }
+
+/// The credential headers OpenCode's gateway takes, in the protocols that
+/// use them: `authorization` (`Bearer`; `chat/completions`, `responses`),
+/// `x-api-key` (`messages`, the Anthropic SDK) and `x-goog-api-key` (Gemini
+/// models).
+const GATEWAY_KEY_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 
 /// The cache a refreshed login's current token comes from.
 #[derive(Clone)]
@@ -432,6 +448,7 @@ fn google_credential(
         hosts,
         refreshed: None,
         placeholder: None,
+        mirror_request_header: false,
     })
 }
 
@@ -484,6 +501,7 @@ impl UpstreamCredential {
             hosts,
             refreshed: None,
             placeholder: None,
+            mirror_request_header: audience == CredentialAudience::OpenCodeGateway,
         })
     }
 
@@ -580,13 +598,26 @@ impl UpstreamCredential {
     /// (`llm_api_proxy::subscription_mode`), which an agent configured with a
     /// placeholder API key did not send; it is merged into the agent's
     /// `anthropic-beta` list.
+    ///
+    /// OpenCode's gateway key is presented in each of the gateway's
+    /// credential headers the request carried, with the shape of that header
+    /// (`authorization: Bearer <key>`, `x-api-key: <key>`,
+    /// `x-goog-api-key: <key>`), and as `Bearer` when it carried none.
     pub fn apply(&self, headers: &[(String, String)]) -> Vec<(String, String)> {
         let anthropic_oauth = self.provider == ProviderKind::Anthropic
             && self.auth_mode == AuthMode::OAuthSubscription;
         let mut beta_features: Vec<String> = Vec::new();
         let mut forwarded: Vec<(String, String)> = Vec::with_capacity(headers.len() + 2);
+        let mut carried: Vec<&'static str> = Vec::new();
         for (name, value) in headers {
             if is_agent_credential_header(name) {
+                if let Some(gateway_header) =
+                    GATEWAY_KEY_HEADERS.iter().find(|header| header.eq_ignore_ascii_case(name))
+                {
+                    if !carried.contains(gateway_header) {
+                        carried.push(gateway_header);
+                    }
+                }
                 continue;
             }
             if anthropic_oauth && name.eq_ignore_ascii_case("anthropic-beta") {
@@ -607,8 +638,39 @@ impl UpstreamCredential {
             }
             forwarded.push(("anthropic-beta".to_string(), beta_features.join(",")));
         }
-        forwarded.extend(self.headers.iter().cloned());
+        if self.mirror_request_header {
+            forwarded.extend(self.gateway_headers(&carried));
+        } else {
+            forwarded.extend(self.headers.iter().cloned());
+        }
         forwarded
+    }
+
+    /// OpenCode's gateway key in each header of `carried` (the gateway's
+    /// credential headers the request carried), else as `Bearer`.
+    fn gateway_headers(&self, carried: &[&'static str]) -> Vec<(String, String)> {
+        let key = self
+            .headers
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .and_then(|(_, value)| value.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        let carried = if carried.is_empty() {
+            &["authorization"][..]
+        } else {
+            carried
+        };
+        carried
+            .iter()
+            .map(|header| {
+                let value = if *header == "authorization" {
+                    format!("Bearer {key}")
+                } else {
+                    key.to_string()
+                };
+                (header.to_string(), value)
+            })
+            .collect()
     }
 }
 
@@ -862,8 +924,9 @@ pub struct SelectionRequest {
     pub associated_account: Option<String>,
     /// The session's portable repository LLM policy.
     pub policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
-    /// Live sessions per account name (every device).
-    pub live: ah_credentials::LiveSessionCounts,
+    /// Live sessions per session agent and bound account name (every
+    /// device); [`live_load`] turns it into the load of each candidate.
+    pub live: super::selection::LiveBindings,
     /// Accounts never to choose (a switch's current account).
     pub exclude: Vec<String>,
     /// A runtime switch: alternates only (no affinity, no load fallback,
@@ -880,7 +943,7 @@ impl SelectionRequest {
             session_affinity: None,
             associated_account: None,
             policy: None,
-            live: ah_credentials::LiveSessionCounts::new(),
+            live: super::selection::LiveBindings::new(),
             exclude: Vec::new(),
             alternates_only: false,
         }
@@ -1051,9 +1114,11 @@ impl RegistryCredentialSource {
         let config = self.config_or_unavailable()?;
         let registry = AccountRegistry::new(config.clone());
         registry.load().await.map_err(|_| InjectionError::CredentialStoreUnavailable)?;
-        let account = registry
-            .find_account_by_name_and_agent(account_name, &selection.agent)
-            .await
+        // The session's agent's own account, else a held login of a family
+        // that serves it (decision Q39).
+        let account = accounts_serving(&registry.all_accounts().await, selection.agent)
+            .into_iter()
+            .find(|account| &account.name == account_name)
             .ok_or_else(|| InjectionError::AccountNotFound {
                 agent: selection.agent.cli_arg().to_string(),
                 account: account_name.clone(),
@@ -1088,11 +1153,11 @@ impl RegistryCredentialSource {
             }
         };
 
+        // The session's agent's accounts, and for OpenCode the held logins of
+        // the ChatGPT and grok families, which serve it too (decision Q39).
+        let serving = accounts_serving(&all, agent);
         if let Some(name) = &request.named {
-            let account = all
-                .iter()
-                .find(|account| account.agent == agent && &account.name == name)
-                .cloned();
+            let account = serving.iter().find(|account| &account.name == name).cloned();
             let account = account.ok_or_else(|| InjectionError::AccountNotFound {
                 agent: agent.cli_arg().to_string(),
                 account: name.clone(),
@@ -1113,8 +1178,7 @@ impl RegistryCredentialSource {
             });
         }
 
-        let agent_accounts: Vec<Account> =
-            all.into_iter().filter(|account| account.agent == agent).collect();
+        let agent_accounts: Vec<Account> = serving;
         let no_account = || InjectionError::NoAccount {
             agent: agent.cli_arg().to_string(),
         };
@@ -1135,7 +1199,14 @@ impl RegistryCredentialSource {
         let rotation = ah_credentials::load_rotation_state(&config).await.unwrap_or_default();
         let now = chrono::Utc::now();
         let snapshots = book.snapshots();
-        let limited = book.limited_names(agent, now.timestamp_millis());
+        // Limits and load are per account, whichever agent's session met them
+        // or runs on it (decision Q39: the provider meters the account).
+        let limited: std::collections::HashSet<String> = agent_accounts
+            .iter()
+            .filter(|account| book.is_limited(account.agent, &account.name, now.timestamp_millis()))
+            .map(|account| account.name.clone())
+            .collect();
+        let live = live_load(&agent_accounts, &all, &request.live);
         let weights = settings.weights();
         let order = candidate_order(&OrderInputs {
             agent,
@@ -1146,7 +1217,7 @@ impl RegistryCredentialSource {
             associated_account: request.associated_account.as_deref(),
             exclude: &request.exclude,
             alternates_only: request.alternates_only,
-            live: &request.live,
+            live: &live,
             limited: &limited,
             limits: &snapshots,
             weights: &weights,
@@ -1299,13 +1370,75 @@ fn credential_from_payload(
         },
     )?;
     let audience = CredentialAudience::of_stored(account.agent, provider, payload);
-    UpstreamCredential::for_audience(
+    let mut upstream = UpstreamCredential::for_audience(
         account.name.clone(),
         account.agent,
         provider,
         audience,
         &credential,
-    )
+    )?;
+    upstream.placeholder = opencode_placeholder(account.agent, provider, audience, payload);
+    Ok(upstream)
+}
+
+/// The placeholder a device's OpenCode runs with for an OpenCode account
+/// presented as `provider` to `audience` (`specs/Remote-LLM-Proxy-Coverage.md`
+/// G5): its gateway's entry for a Zen or Go key, the Copilot entry for the
+/// Copilot login. A provider key needs none: the device's OpenCode is given
+/// the placeholder API key of every provider, as for every agent.
+fn opencode_placeholder(
+    agent: AgentSoftware,
+    provider: ProviderKind,
+    audience: CredentialAudience,
+    payload: &serde_json::Value,
+) -> Option<PlaceholderDescriptor> {
+    use ah_credentials::opencode_login::{COPILOT_PROVIDER, stored_gateway};
+    if agent != AgentSoftware::Opencode {
+        return None;
+    }
+    let provider_id = match (audience, provider) {
+        (CredentialAudience::OpenCodeGateway, _) => {
+            // A key stored as `OPENCODE_API_KEY` (or bare) is Zen's.
+            stored_gateway(payload)
+                .map_or(ah_credentials::opencode_login::ZEN_PROVIDER, |gateway| {
+                    gateway.provider_id()
+                })
+        }
+        (CredentialAudience::Provider(ProviderKind::GitHub), _) => COPILOT_PROVIDER,
+        _ => return None,
+    };
+    Some(PlaceholderDescriptor::OpencodeKey {
+        provider: provider_id.to_string(),
+    })
+}
+
+/// The live load of each of `candidates` (the accounts serving one agent),
+/// by name: every live session bound to that account, whichever agent's
+/// session it is. A binding names an account by name for its session's
+/// agent ([`accounts_serving`] over `all`), so an OpenCode session bound to
+/// a held Codex login counts toward that login, and so does a Codex session
+/// (decision Q39: selection counts load per account across both agents).
+pub fn live_load(
+    candidates: &[Account],
+    all: &[Account],
+    live: &super::selection::LiveBindings,
+) -> ah_credentials::LiveSessionCounts {
+    let mut load = ah_credentials::LiveSessionCounts::new();
+    for ((session_agent, name), count) in live {
+        let Some(bound) = accounts_serving(all, *session_agent)
+            .into_iter()
+            .find(|account| &account.name == name)
+        else {
+            continue;
+        };
+        if candidates
+            .iter()
+            .any(|candidate| candidate.agent == bound.agent && candidate.name == bound.name)
+        {
+            *load.entry(bound.name).or_insert(0) += count;
+        }
+    }
+    load
 }
 
 impl UpstreamCredentialSource for RegistryCredentialSource {
@@ -1377,7 +1510,7 @@ impl RemoteAccounts {
             session_affinity: self.sessions.affinity(agent, &request.ah_session_id),
             associated_account: request.associated_account.clone(),
             policy: request.llm_policy.clone(),
-            live: self.sessions.live_counts(agent, chrono::Utc::now()),
+            live: self.sessions.live_bindings(chrono::Utc::now()),
             exclude: Vec::new(),
             alternates_only: false,
         };
@@ -1398,7 +1531,7 @@ impl RemoteAccounts {
             .source
             .select(
                 &SelectionRequest {
-                    live: self.sessions.live_counts(agent, chrono::Utc::now()),
+                    live: self.sessions.live_bindings(chrono::Utc::now()),
                     policy: session.llm_policy().cloned(),
                     ..SelectionRequest::unnamed(agent)
                 },
@@ -1425,7 +1558,7 @@ impl RemoteAccounts {
         let agent = session.agent();
         let request = SelectionRequest {
             policy: session.llm_policy().cloned(),
-            live: self.sessions.live_counts(agent, chrono::Utc::now()),
+            live: self.sessions.live_bindings(chrono::Utc::now()),
             exclude: vec![current.to_string()],
             alternates_only: true,
             ..SelectionRequest::unnamed(agent)
@@ -1547,13 +1680,16 @@ impl ConnectionInjection {
             return ReplayDecision::PassOn;
         }
         let agent = self.session.agent();
+        // The account's own agent keys its limits: a held login of a family
+        // (decision Q39) is one account whichever agent's session met them.
+        let account_agent = credential.agent();
         let account = credential.account_name().to_string();
         let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
         let header_map: std::collections::HashMap<String, String> =
             headers.iter().cloned().collect();
         let cached = ah_credentials::LimitSnapshotSource::exhausted_window(
             &self.accounts.book.snapshots(),
-            &ah_account_limits::account_id(agent, &account),
+            &ah_account_limits::account_id(account_agent, &account),
             now_ms as i64,
         );
         let fault = ah_credentials::classify_upstream_fault(
@@ -1567,10 +1703,12 @@ impl ConnectionInjection {
             now_ms as i64 + i64::try_from(BACKOFF_WITHOUT_RESET.as_millis()).unwrap_or(i64::MAX);
         match &fault {
             UpstreamFault::TimeBoundedLimit(reset) => {
-                self.accounts.book.mark_limited(agent, &account, reset.reset_at_ms as i64);
+                self.accounts
+                    .book
+                    .mark_limited(account_agent, &account, reset.reset_at_ms as i64);
             }
             UpstreamFault::LimitWithoutReset | UpstreamFault::AuthFailure { .. } => {
-                self.accounts.book.mark_limited(agent, &account, backoff_until);
+                self.accounts.book.mark_limited(account_agent, &account, backoff_until);
             }
             UpstreamFault::Overload { .. } | UpstreamFault::Other => {
                 return ReplayDecision::PassOn;
@@ -1581,7 +1719,10 @@ impl ConnectionInjection {
         // is bound to now (it was chosen inside the policy), rather than
         // switching a second time and moving the session again.
         let moved_on = self.session.binding().account.is_some_and(|bound| {
-            bound != account && !self.accounts.book.is_limited(agent, &bound, now_ms as i64)
+            bound != account
+                && !ah_credentials::held::account_agents_serving(agent)
+                    .into_iter()
+                    .any(|serving| self.accounts.book.is_limited(serving, &bound, now_ms as i64))
         });
         if moved_on {
             return ReplayDecision::Replay {
@@ -1740,9 +1881,12 @@ impl UpstreamRequestHooks for ConnectionInjection {
         status: u16,
         headers: &[(String, String)],
     ) {
-        let account = self.credential().account_name().to_string();
+        // Recorded under the account's own agent: its limits are the
+        // account's, whichever agent's session met them (decision Q39).
+        let credential = self.credential();
+        let account = credential.account_name().to_string();
         self.accounts.book.observe_headers(
-            self.session.agent(),
+            credential.agent(),
             &account,
             headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
             chrono::Utc::now().timestamp_millis(),
@@ -1900,7 +2044,12 @@ mod tests {
         );
         assert_eq!(
             injection_hosts(AgentSoftware::Opencode, ProviderKind::OpenAi),
-            vec!["api.openai.com"]
+            vec!["api.openai.com", "chatgpt.com"]
+        );
+        // OpenCode's Copilot login goes to Copilot's API only.
+        assert_eq!(
+            injection_hosts(AgentSoftware::Opencode, ProviderKind::GitHub),
+            vec!["api.githubcopilot.com"]
         );
         // OpenCode's own key goes to its gateway only, and only OpenCode
         // presents it.
@@ -1951,12 +2100,13 @@ mod tests {
                 "auth.openai.com",
                 "auth.x.ai",
                 "oauth2.googleapis.com",
-                // The registry stores no OpenCode accounts, so the proxy never
-                // holds OpenCode's own key.
-                OPENCODE_GATEWAY_HOST,
             ]
         );
-        assert!(!AgentSoftware::Opencode.supports_credentials());
+        // OpenCode accounts are storable (G5): its gateway and Copilot's API
+        // have rules.
+        assert!(AgentSoftware::Opencode.supports_credentials());
+        assert!(has_injection_rule(OPENCODE_GATEWAY_HOST));
+        assert!(has_injection_rule("api.githubcopilot.com"));
         assert!(has_injection_rule("API.Anthropic.com"));
         assert!(!has_injection_rule("example.com"));
         assert_eq!(
@@ -2047,5 +2197,73 @@ mod tests {
         let debug = format!("{credential:?}");
         assert!(!debug.contains("sk-secret-value"), "{debug}");
         assert!(debug.contains("authorization"), "{debug}");
+    }
+
+    /// OpenCode's gateway takes its key in the header of the protocol the
+    /// request speaks; the proxy replaces exactly the credential headers the
+    /// request carried (G5).
+    #[test]
+    fn opencode_gateway_key_follows_the_header_shape_of_the_request() {
+        let payload = serde_json::json!({ "opencode-go": { "type": "api", "key": "fake-go" } });
+        let mut account = Account::new("go".to_string(), AgentSoftware::Opencode);
+        account.status = AccountStatus::Active;
+        let credential = credential_from_payload(&account, &payload).expect("credential");
+        assert!(credential.serves_host(OPENCODE_GATEWAY_HOST));
+        assert_eq!(
+            credential.placeholder(),
+            Some(&PlaceholderDescriptor::OpencodeKey {
+                provider: "opencode-go".into()
+            })
+        );
+        type Headers = &'static [(&'static str, &'static str)];
+        let shapes: [(Headers, Headers); 5] = [
+            (
+                &[("Authorization", "Bearer ah-proxy-managed")],
+                &[("authorization", "Bearer fake-go")],
+            ),
+            (
+                &[("x-api-key", "ah-proxy-managed")],
+                &[("x-api-key", "fake-go")],
+            ),
+            (
+                &[("X-Goog-Api-Key", "ah-proxy-managed")],
+                &[("x-goog-api-key", "fake-go")],
+            ),
+            // None: Bearer.
+            (&[], &[("authorization", "Bearer fake-go")]),
+            // Both: both replaced, nothing of the agent's forwarded.
+            (
+                &[
+                    ("x-api-key", "real-key-left-on-the-device"),
+                    ("authorization", "Bearer ah-proxy-managed"),
+                ],
+                &[
+                    ("x-api-key", "fake-go"),
+                    ("authorization", "Bearer fake-go"),
+                ],
+            ),
+        ];
+        for (sent, expected) in shapes {
+            let mut request = headers(sent);
+            request.push(("content-type".to_string(), "application/json".to_string()));
+            let applied = credential.apply(&request);
+            let credentials: Vec<(String, String)> = applied
+                .iter()
+                .filter(|(name, _)| is_agent_credential_header(name))
+                .cloned()
+                .collect();
+            assert_eq!(credentials, headers(expected), "{sent:?}");
+            assert!(
+                applied.contains(&("content-type".to_string(), "application/json".to_string()))
+            );
+        }
+        // A provider key of an OpenCode account keeps its provider's shape.
+        let anthropic = serde_json::json!({ "anthropic": { "type": "api", "key": "fake-a" } });
+        let credential = credential_from_payload(&account, &anthropic).expect("anthropic");
+        assert!(credential.placeholder().is_none());
+        assert_eq!(
+            credential.apply(&headers(&[("authorization", "Bearer x")])),
+            headers(&[("x-api-key", "fake-a")])
+        );
     }
 }

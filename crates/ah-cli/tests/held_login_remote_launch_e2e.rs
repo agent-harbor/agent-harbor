@@ -9,7 +9,8 @@
 //! host holds (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees;
 //! Verification 5 and 7, decisions Q20, Q21, Q26 and Q27), and agy with a
 //! Google login the proxy serves and refreshes (§ Google OAuth logins (agy),
-//! decision Q32).
+//! decision Q32), and OpenCode with a held ChatGPT login (decision Q39) and
+//! with an OpenCode Zen key (`specs/Remote-LLM-Proxy-Coverage.md` G5).
 //!
 //! Topology (as `remote_llm_proxy_e2e.rs`, decision Q16): separate processes
 //! on separate `127.0.0.1` ports.
@@ -56,10 +57,14 @@
 //!
 //! The real-binary test runs the real Codex CLI and the real grok CLI
 //! (`AH_CODEX_BINARY` / `AH_GROK_BINARY`, else `PATH`; grok must be 1.0 or
-//! newer) in place of the stand-in. A missing binary skips the test with a
-//! message naming it; `AH_TEST_REQUIRE_REAL_AGENTS=1` makes that a failure.
-//! Their homes and configuration directories are temporary: nothing reads or
-//! writes this host's real `~/.codex` or `~/.grok`.
+//! newer) in place of the stand-in, and the real OpenCode
+//! (`AH_OPENCODE_BINARY`, else `PATH`; 1.19 or newer). A missing binary skips
+//! the test with a message naming it; `AH_TEST_REQUIRE_REAL_AGENTS=1` makes
+//! that a failure. Their homes and configuration directories are temporary:
+//! nothing reads or writes this host's real `~/.codex`, `~/.grok` or
+//! `~/.local/share/opencode`. The OpenCode runs disable OpenCode's model
+//! catalogue fetch, update check and LSP downloads, and use the relay's
+//! local-tunnel seam, so they reach no real network.
 //!
 //! Every token here is a fake test value.
 
@@ -94,6 +99,10 @@ const HELD_GROK: &str = "held-grok";
 /// The agy Google login the proxy host serves (not held: Google refresh
 /// tokens do not rotate, decision Q32).
 const AGY_GOOGLE: &str = "agy-google";
+/// An OpenCode Zen key account (static; no custody).
+const OPENCODE_ZEN: &str = "opencode-zen";
+/// The Zen key it stores (a fake test value the simulated gateway accepts).
+const ZEN_KEY: &str = "fake-opencode-zen-key-for-tests";
 /// Keys the operator exported on the device; a held-login launch removes
 /// every one of them.
 const OPERATOR_KEYS: &[(&str, &str)] = &[
@@ -263,6 +272,12 @@ impl Proxy {
                 AGY_GOOGLE,
                 sim.new_login(Style::Google).agy_stored_token(),
             ),
+            // As `ah credentials import opencode` stores a Zen key.
+            (
+                ah_credentials::AgentSoftware::Opencode,
+                OPENCODE_ZEN,
+                json!({ "opencode": { "type": "api", "key": ZEN_KEY } }),
+            ),
         ] {
             let account = ah_credentials::Account::new(name.to_string(), agent);
             registry.add_account(account.clone()).await.expect("add account");
@@ -273,10 +288,13 @@ impl Proxy {
             .await
             .expect("write account credentials");
         }
+        sim.add_gateway_key(ZEN_KEY);
         let mut stored = ah_credentials::storage::load_registry(&config).await.expect("registry");
         for entry in &mut stored.accounts {
             entry.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
-            if entry.agent != ah_credentials::AgentSoftware::AntiGravity {
+            if entry.agent == ah_credentials::AgentSoftware::Opencode {
+                entry.credential_kind = None;
+            } else if entry.agent != ah_credentials::AgentSoftware::AntiGravity {
                 entry.holder = Some(ah_credentials::HolderRecord::new(THIS_DEVICE, ""));
             }
         }
@@ -312,7 +330,17 @@ impl Proxy {
             .arg(&credentials_dir)
             .arg("--upstream-ca-cert")
             .arg(&sim.ca_path);
-        for route in sim.route_args().into_iter().chain(sim.google_route_args()) {
+        // OpenCode's gateway, and `api.openai.com`, which an OpenCode request
+        // the ChatGPT plugin does not rewrite would reach: both stay on the
+        // simulator, never the internet.
+        let openai = format!("api.openai.com=https://localhost:{}", sim.addr.port());
+        for route in sim
+            .route_args()
+            .into_iter()
+            .chain(sim.google_route_args())
+            .chain(sim.gateway_route_args())
+            .chain([openai])
+        {
             command.args(["--route", &route]);
         }
         let child = command
@@ -535,6 +563,7 @@ async fn launch(
             "CODEX_",
             "GROK_",
             "XAI_",
+            "OPENCODE_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -547,6 +576,7 @@ async fn launch(
     let binary_var = match agent {
         "codex" => "AH_CODEX_BINARY",
         "agy" => "AH_AGY_BINARY",
+        "opencode" => "AH_OPENCODE_BINARY",
         _ => "AH_GROK_BINARY",
     };
     command
@@ -565,10 +595,14 @@ async fn launch(
         .args(["--account", account])
         // agy selects its model from the Cloud Code catalog; the test
         // server lists its deterministic fixture model.
-        .args(if agent == "agy" {
-            &["--model", "agent-harbor-test"][..]
-        } else {
-            &[][..]
+        .args(match (agent, account) {
+            ("agy", _) => &["--model", "agent-harbor-test"][..],
+            // OpenCode on a held ChatGPT login runs an `openai/` model (its
+            // ChatGPT plugin rewrites the request to chatgpt.com); on a Zen
+            // key an `opencode/` one (the gateway's Responses endpoint).
+            ("opencode", HELD_CODEX) => &["--model", "openai/gpt-5.5"][..],
+            ("opencode", _) => &["--model", "opencode/gpt-5.5"][..],
+            _ => &[][..],
         })
         .args([
             "--session-id",
@@ -1799,6 +1833,297 @@ async fn e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches
     assert_no_issued_token_on_device(
         &mut log,
         &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode (`specs/Remote-LLM-Proxy-Coverage.md` G5, decision Q39)
+// ---------------------------------------------------------------------------
+
+/// The OpenCode variables of a hermetic run: no model catalogue fetch, no
+/// update check, no LSP download (each would reach the internet), and the
+/// relay refuses every host the proxy does not intercept instead of
+/// tunnelling it (OpenCode's background traffic never leaves the test host;
+/// the relay still logs each such target).
+const OPENCODE_HERMETIC_ENV: &[(&str, &str)] = &[
+    ("OPENCODE_DISABLE_MODELS_FETCH", "1"),
+    ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
+    ("OPENCODE_DISABLE_LSP_DOWNLOAD", "1"),
+    ("OPENCODE_DISABLE_SHARE", "1"),
+    ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1"),
+];
+
+/// The real OpenCode (`AH_OPENCODE_BINARY`, else `PATH`), 1.19 or newer
+/// (the release whose logins G5 was designed from); `None` after skipping.
+fn real_opencode() -> Option<(PathBuf, String)> {
+    let (opencode, version) = match real_agent("AH_OPENCODE_BINARY", "opencode") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real OpenCode is unavailable: {reason}"));
+            return None;
+        }
+    };
+    if major_minor(&format!("opencode {version}")).is_none_or(|version| version < (1, 19)) {
+        missing_agent(&format!(
+            "the OpenCode at {} is {version:?}; G5 was designed from OpenCode 1.19.0 (set \
+             AH_OPENCODE_BINARY to an OpenCode 1.19 or newer)",
+            opencode.display()
+        ));
+        return None;
+    }
+    Some((opencode, version))
+}
+
+/// Fail if `needle` appears in any file under `dirs` (symbolic links
+/// followed) or in `extra`.
+fn assert_absent_on_device(
+    log: &mut TestLog,
+    label: &str,
+    needle: &str,
+    dirs: &[&Path],
+    extra: &str,
+) {
+    let mut stack: Vec<PathBuf> = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut scanned = 0;
+    while let Some(path) = stack.pop() {
+        let Ok(canonical) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        if canonical.is_dir() {
+            for entry in std::fs::read_dir(&canonical).into_iter().flatten().flatten() {
+                stack.push(entry.path());
+            }
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&canonical) else {
+            continue;
+        };
+        scanned += 1;
+        if String::from_utf8_lossy(&bytes).contains(needle) {
+            log.fail(format!(
+                "{label} is on the device in {}",
+                canonical.display()
+            ));
+        }
+    }
+    log.check(
+        scanned > 0,
+        format!("scanned {scanned} device files for {label}"),
+    );
+    log.check(
+        !extra.contains(needle),
+        format!("{label} is not in the agent's output"),
+    );
+}
+
+/// Hosts that carry a login or a model request: none may be tunnelled
+/// around the proxy.
+fn opencode_login_host(host: &str) -> bool {
+    [
+        "chatgpt.com",
+        "auth.openai.com",
+        "api.openai.com",
+        "opencode.ai",
+        "api.x.ai",
+        "auth.x.ai",
+        "api.githubcopilot.com",
+    ]
+    .contains(&host)
+}
+
+/// G5 (3) and decision Q39: the real OpenCode, launched in remote mode on a
+/// held ChatGPT login (a Codex account the proxy host holds), starts from
+/// the `codex-chatgpt` placeholder in OpenCode's `auth.json` layout
+/// (delivered in `OPENCODE_AUTH_CONTENT`) and completes its turn on the
+/// simulated ChatGPT backend with the proxy-held access token and account
+/// id. Its placeholder expires at once, so OpenCode's own refresh (triggered
+/// by the stored `expires`) runs: the proxy answers it, the simulated token
+/// endpoint never sees the placeholder, and no token the provider issued
+/// reaches the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_opencode_runs_on_a_held_chatgpt_login_and_its_refresh_never_reaches_the_provider()
+{
+    let Some((opencode, version)) = real_opencode() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_opencode_runs_on_a_held_chatgpt_login");
+    log.line(format!("opencode: {} ({version})", opencode.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+
+    let mut env = OPENCODE_HERMETIC_ENV.to_vec();
+    // The placeholder's `expires` is a second ahead: OpenCode refreshes it
+    // before its first model request.
+    env.push(("_AH_TEST_HELD_PLACEHOLDER_LIFETIME_SECS", "1"));
+    let launched = launch(
+        &device,
+        "opencode",
+        HELD_CODEX,
+        &opencode,
+        "opencode-chatgpt",
+        &env,
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success(),
+        format!("the real opencode launch succeeded ({})", launched.status),
+    );
+    log.check(
+        launched.stdout.contains(SIM_ANSWER_TEXT),
+        "opencode printed the simulated model's answer",
+    );
+    let served: Vec<_> = sim
+        .inferences()
+        .into_iter()
+        .filter(|record| record.method == "POST" && record.path == "/backend-api/codex/responses")
+        .collect();
+    log.check(
+        served.iter().any(|record| {
+            record.status == 200
+                && record.chatgpt_account_id.as_deref()
+                    == Some(rotating_provider::CHATGPT_ACCOUNT_ID)
+                && record.generation.is_some_and(|(used, newest)| used == newest)
+        }),
+        format!(
+            "opencode's model request reached chatgpt.com/backend-api/codex with the proxy's \
+             current access token and the held login's account id: {:?}",
+            served
+                .iter()
+                .map(|record| (record.status, record.generation))
+                .collect::<Vec<_>>()
+        ),
+    );
+    log.check(
+        !sim.inferences().iter().any(|record| record.authorization.contains(PLACEHOLDER)),
+        "the placeholder never reached the provider",
+    );
+    let refreshes = auth_host_requests(&proxy, "auth.openai.com", chrono::DateTime::UNIX_EPOCH);
+    log.check(
+        !refreshes.is_empty()
+            && refreshes.iter().all(|(method, path, status)| {
+                method == "POST" && path == "/oauth/token" && *status == 200
+            }),
+        format!("opencode refreshed its expired placeholder through the proxy: {refreshes:?}"),
+    );
+    log.check(
+        proxy.output().contains("answered a device agent's placeholder refresh"),
+        "the proxy log records the placeholder refresh it answered",
+    );
+    log.check(
+        sim.grants().iter().all(|grant| grant.presented != PLACEHOLDER),
+        "no grant at the simulated provider carried the placeholder (zero placeholder grants)",
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| opencode_login_host(host)),
+        "no host that carries the login was tunnelled around the proxy",
+    );
+    let stored = proxy.stored_login(HELD_CODEX).await;
+    log.check(
+        stored["tokens"]["refresh_token"].as_str() != Some(PLACEHOLDER),
+        "the proxy host's held login was never replaced by the placeholder",
+    );
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// G5 (2): the real OpenCode, launched in remote mode on an OpenCode Zen key
+/// account of the proxy host, runs with the placeholder `opencode` entry
+/// and completes its turn on the simulated gateway's `/zen/v1/responses`;
+/// the proxy presented the Zen key, which never reaches the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_opencode_runs_on_a_zen_key_account() {
+    let Some((opencode, version)) = real_opencode() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_opencode_runs_on_a_zen_key_account");
+    log.line(format!("opencode: {} ({version})", opencode.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+
+    let launched = launch(
+        &device,
+        "opencode",
+        OPENCODE_ZEN,
+        &opencode,
+        "opencode-zen",
+        OPENCODE_HERMETIC_ENV,
+        &mut log,
+    )
+    .await;
+    let gateway = sim.gateway_requests();
+    log.line(format!(
+        "gateway: {:?}",
+        gateway
+            .iter()
+            .map(|record| format!(
+                "{} {} {} {:?}",
+                record.method, record.path, record.status, record.header
+            ))
+            .collect::<Vec<_>>()
+    ));
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success(),
+        format!("the real opencode launch succeeded ({})", launched.status),
+    );
+    log.check(
+        launched.stdout.contains(SIM_ANSWER_TEXT),
+        "opencode printed the simulated model's answer",
+    );
+    log.check(
+        gateway.iter().any(|record| {
+            record.method == "POST"
+                && record.path == "/zen/v1/responses"
+                && record.status == 200
+                && record.header.as_deref() == Some("authorization")
+                && record.key == ZEN_KEY
+        }),
+        "opencode's model request reached opencode.ai/zen/v1/responses with the proxy's Zen key",
+    );
+    log.check(
+        !gateway.iter().any(|record| record.key == PLACEHOLDER),
+        "the placeholder key never reached the gateway",
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| opencode_login_host(host)),
+        "no host that carries the key was tunnelled around the proxy",
+    );
+    assert_absent_on_device(
+        &mut log,
+        "the Zen key",
+        ZEN_KEY,
         &[
             &device.relay_out,
             &device.home,

@@ -175,6 +175,61 @@ pub fn is_held_by(account: &Account, this_device: Option<&str>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Login families (decision Q39)
+// ---------------------------------------------------------------------------
+
+/// The agents whose registry accounts may serve a session of `agent`, in
+/// precedence order: the agent itself, and for OpenCode also Codex and grok,
+/// whose held ChatGPT and `grok login` OIDC logins are provider-level login
+/// families (decision Q39, `specs/Remote-LLM-Proxy-Held-Logins.md`). OpenCode
+/// signs in to ChatGPT with the Codex CLI's OAuth client and to SuperGrok
+/// with the grok CLI's, so one held login of either serves both agents.
+pub fn account_agents_serving(agent: AgentSoftware) -> Vec<AgentSoftware> {
+    if agent == AgentSoftware::Opencode {
+        vec![
+            AgentSoftware::Opencode,
+            AgentSoftware::Codex,
+            AgentSoftware::Grok,
+        ]
+    } else {
+        vec![agent]
+    }
+}
+
+/// Whether `account` may serve a session of `agent`: an account of the
+/// agent itself, or, for OpenCode, a Codex or grok account with a holder
+/// record (a held login of a family, decision Q39). Whether the login can be
+/// presented now (held by this host, of a holdable shape) is decided when it
+/// is resolved, as for the family's own agent.
+pub fn account_serves_agent(account: &Account, agent: AgentSoftware) -> bool {
+    account.agent == agent
+        || (agent == AgentSoftware::Opencode
+            && matches!(account.agent, AgentSoftware::Codex | AgentSoftware::Grok)
+            && account.holder.is_some())
+}
+
+/// The accounts among `accounts` that may serve a session of `agent`
+/// ([`account_serves_agent`]), in [`account_agents_serving`] order, each
+/// name once. A capture session names its account by name only, so where a
+/// family account has the name of an account earlier in that order (an
+/// OpenCode account and a Codex account both called `work`), the earlier one
+/// is the one the name means for `agent`, and the later one does not serve
+/// it.
+pub fn accounts_serving(accounts: &[Account], agent: AgentSoftware) -> Vec<Account> {
+    let mut serving: Vec<Account> = Vec::new();
+    for account_agent in account_agents_serving(agent) {
+        for account in accounts.iter().filter(|account| account.agent == account_agent) {
+            if account_serves_agent(account, agent)
+                && !serving.iter().any(|taken| taken.name == account.name)
+            {
+                serving.push(account.clone());
+            }
+        }
+    }
+    serving
+}
+
+// ---------------------------------------------------------------------------
 // Login shapes
 // ---------------------------------------------------------------------------
 

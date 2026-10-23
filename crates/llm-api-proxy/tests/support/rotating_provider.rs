@@ -27,6 +27,10 @@
 //!   valid token is forwarded to the Cloud Code backend when one is set
 //!   ([`RotatingProviderSim::set_cloud_code_backend`], the
 //!   `llm-api-proxy test-server` for a real agy), else answered `{"ok":true}`.
+//! - **OpenCode gateway** (`opencode.ai/zen/...`): a request whose credential
+//!   header carries a static key the test accepted
+//!   ([`RotatingProviderSim::add_gateway_key`]) is served like a model
+//!   request; the header and key are recorded.
 //! - **Inference**: every other path is a model request (`/backend-api/...`
 //!   is Codex's ChatGPT backend, anything else Grok's API). It answers `200`
 //!   only for an access token the simulator issued, whose family is not
@@ -238,6 +242,23 @@ struct State {
     /// extracted from the agy binary under test. Any other client is
     /// `invalid_client` (so the proxy's candidate-trying is exercised).
     google_client: Option<(String, HashSet<String>)>,
+    /// The static keys OpenCode's gateway (`/zen/...`) accepts.
+    gateway_keys: HashSet<String>,
+    /// Every gateway request received so far.
+    gateway_requests: Vec<GatewayRecord>,
+}
+
+/// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`).
+#[derive(Debug, Clone)]
+pub struct GatewayRecord {
+    pub method: String,
+    pub path: String,
+    /// The credential header that carried a key (`authorization`,
+    /// `x-api-key`, `x-goog-api-key`), if any.
+    pub header: Option<String>,
+    /// The key it carried (a fake test value).
+    pub key: String,
+    pub status: u16,
 }
 
 /// The simulator.
@@ -542,6 +563,84 @@ impl RotatingProviderSim {
         State::lock(&self.state).answers_released = true;
     }
 
+    /// The `--route` arguments sending OpenCode's gateway here.
+    pub fn gateway_route_args(&self) -> Vec<String> {
+        vec![format!(
+            "opencode.ai=https://localhost:{}",
+            self.addr.port()
+        )]
+    }
+
+    /// Accept `key` at OpenCode's gateway (`/zen/...`): a static key, as a
+    /// Zen or Go key is.
+    pub fn add_gateway_key(&self, key: &str) {
+        State::lock(&self.state).gateway_keys.insert(key.to_string());
+    }
+
+    /// Every gateway request received so far.
+    pub fn gateway_requests(&self) -> Vec<GatewayRecord> {
+        State::lock(&self.state).gateway_requests.clone()
+    }
+
+    /// OpenCode's gateway: a request whose credential header carries an
+    /// accepted static key is served (a `.../responses` `POST` with the
+    /// Responses SSE stream, a model list with one model, anything else with
+    /// a small JSON object); anything else is `401`.
+    fn gateway(
+        state: &Arc<Mutex<State>>,
+        request: &ObservedRequest,
+        path: &str,
+    ) -> (u16, &'static str, String) {
+        let method = request.request_line().split_whitespace().next().unwrap_or("").to_string();
+        let mut state = State::lock(state);
+        let mut header = None;
+        let mut key = String::new();
+        for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+            if let Some(value) = request.header_values(name).into_iter().next() {
+                key = value.strip_prefix("Bearer ").unwrap_or(&value).to_string();
+                header = Some(name.to_string());
+                break;
+            }
+        }
+        let status = if state.gateway_keys.contains(&key) {
+            200
+        } else {
+            401
+        };
+        state.gateway_requests.push(GatewayRecord {
+            method: method.clone(),
+            path: path.to_string(),
+            header,
+            key,
+            status,
+        });
+        match status {
+            200 if method == "POST" && path.ends_with("/responses") => {
+                state.serial += 1;
+                (200, "text/event-stream", responses_sse(state.serial))
+            }
+            200 if method == "GET" && path.ends_with("/models") => (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "object": "list",
+                    "data": [{ "id": "sim-model", "object": "model", "owned_by": "simulator" }],
+                })
+                .to_string(),
+            ),
+            200 => (
+                200,
+                "application/json",
+                serde_json::json!({ "ok": true, "source": "rotating-provider" }).to_string(),
+            ),
+            _ => (
+                401,
+                "application/json",
+                serde_json::json!({ "error": { "message": "invalid key" } }).to_string(),
+            ),
+        }
+    }
+
     async fn serve_one<S>(stream: &mut S, state: &Arc<Mutex<State>>)
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -748,6 +847,9 @@ impl RotatingProviderSim {
         request: &ObservedRequest,
         path: &str,
     ) -> (u16, &'static str, String) {
+        if path.starts_with("/zen/") {
+            return Self::gateway(state, request, path);
+        }
         let style = if path.starts_with("/backend-api/") {
             Style::Codex
         } else if path.starts_with("/v1internal:") || path.starts_with("/oauth2/") {

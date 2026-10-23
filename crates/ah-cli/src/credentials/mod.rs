@@ -17,6 +17,7 @@ pub mod email_login;
 pub mod enroll;
 pub mod enroll_token;
 pub mod import_browser;
+pub mod import_opencode;
 pub mod login;
 pub mod mint;
 pub mod projection;
