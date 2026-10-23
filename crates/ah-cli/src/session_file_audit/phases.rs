@@ -37,11 +37,81 @@ use crate::session_file_cmd::SessionFileAgent;
 /// dry run only needs a bound so a huge output cannot dominate it.
 pub(crate) const TOOL_OUTPUT_INDEX_BYTES: usize = 4096;
 
-/// Where the formats record an event's original time. Claude Code, Codex,
-/// Qwen Code, Copilot and Gemini CLI records carry `timestamp`; Gemini CLI's
-/// metadata line `startTime`/`lastUpdated`; every AntiGravity step
-/// `created_at` (the transcript's, and a trajectory store's rendering).
-const TIMESTAMP_POINTERS: &[&str] = &["/timestamp", "/startTime", "/lastUpdated", "/created_at"];
+/// How a format encodes a time it records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeEncoding {
+    /// An RFC 3339 string (<https://www.rfc-editor.org/rfc/rfc3339>) only: a
+    /// number there has no unit the format names.
+    Rfc3339,
+    /// Seconds since the Unix epoch, possibly fractional, or an RFC 3339
+    /// string.
+    EpochSeconds,
+    /// Milliseconds since the Unix epoch, or an RFC 3339 string.
+    EpochMillis,
+}
+
+/// Where the formats record an event's original time, and how:
+///
+/// - Claude Code, Codex, Qwen Code, Copilot and Gemini CLI records carry an
+///   RFC 3339 `timestamp`, as do the records the audit renders from a Cursor
+///   store (`ah_agents::cursor_session`);
+/// - Gemini CLI's metadata line `startTime`/`lastUpdated`, Copilot's
+///   `session.start` `data.startTime`;
+/// - every AntiGravity step `created_at` (the transcript's, and a trajectory
+///   store's rendering); Grok's `summary.json` `created_at`/`updated_at`
+///   (its transcript records no time; see `session_audit`);
+/// - Goose's legacy JSONL lines `created`, in epoch seconds
+///   (`docs/research/Goose-Session-File-Format.md`);
+/// - OpenCode's session and message documents `time.created` /
+///   `time.updated`, in epoch milliseconds
+///   (`ah_agents::session_watchers::opencode`).
+///
+/// A SQLite store's rows keep their times in columns, which discovery hands
+/// over with the job ([`RecordProvenance::observe_epoch_millis`]). Cursor's
+/// agent transcripts record no time at all
+/// (`docs/research/Cursor-Session-File-Format.md`).
+const TIMESTAMP_POINTERS: &[(&str, TimeEncoding)] = &[
+    ("/timestamp", TimeEncoding::Rfc3339),
+    ("/startTime", TimeEncoding::Rfc3339),
+    ("/lastUpdated", TimeEncoding::Rfc3339),
+    ("/data/startTime", TimeEncoding::Rfc3339),
+    ("/created_at", TimeEncoding::Rfc3339),
+    ("/updated_at", TimeEncoding::Rfc3339),
+    ("/created", TimeEncoding::EpochSeconds),
+    ("/time/created", TimeEncoding::EpochMillis),
+    ("/time/updated", TimeEncoding::EpochMillis),
+];
+
+/// The time `value` records in `encoding`; `None` for anything else, and for
+/// a time at or before the Unix epoch, which no session was written at (a
+/// zero is an unset field).
+fn recorded_time(value: &Value, encoding: TimeEncoding) -> Option<chrono::DateTime<chrono::Utc>> {
+    let millis = match (value, encoding) {
+        (Value::String(text), _) => {
+            return chrono::DateTime::parse_from_rfc3339(text.trim())
+                .ok()
+                .map(|time| time.with_timezone(&chrono::Utc))
+                .filter(|time| time.timestamp_millis() > 0);
+        }
+        (Value::Number(number), TimeEncoding::EpochMillis) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|millis| millis.is_finite())
+                .map(|millis| millis.round() as i64)
+        })?,
+        (Value::Number(number), TimeEncoding::EpochSeconds) => number
+            .as_f64()
+            .filter(|seconds| seconds.is_finite())
+            .map(|seconds| (seconds * 1000.0).round() as i64)?,
+        _ => return None,
+    };
+    epoch_millis_time(millis)
+}
+
+/// `millis` since the Unix epoch, when after it and representable.
+fn epoch_millis_time(millis: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    (millis > 0).then(|| chrono::DateTime::from_timestamp_millis(millis)).flatten()
+}
 
 /// Where the formats record the git branch: Claude Code `gitBranch`, Codex
 /// `session_meta.payload.git.branch`, and `git.branch` of the untyped header
@@ -65,16 +135,11 @@ pub(crate) struct RecordProvenance {
 impl RecordProvenance {
     /// Take what one native record says.
     pub(crate) fn observe_record(&mut self, record: &Value) {
-        for pointer in TIMESTAMP_POINTERS {
-            let parsed = record
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-                .map(|time| time.with_timezone(&chrono::Utc));
-            if let Some(time) = parsed {
-                self.first_timestamp =
-                    Some(self.first_timestamp.map_or(time, |first| first.min(time)));
-                self.last_timestamp = Some(self.last_timestamp.map_or(time, |last| last.max(time)));
+        for (pointer, encoding) in TIMESTAMP_POINTERS {
+            if let Some(time) =
+                record.pointer(pointer).and_then(|value| recorded_time(value, *encoding))
+            {
+                self.observe_time(time);
             }
         }
         let present = |pointers: &[&str]| {
@@ -87,6 +152,19 @@ impl RecordProvenance {
         };
         self.has_branch |= present(BRANCH_POINTERS);
         self.has_repository |= present(REPOSITORY_POINTERS);
+    }
+
+    /// Take a time a SQLite store's row records for the session, in
+    /// milliseconds since the Unix epoch (`AuditJob::store_times_ms`).
+    pub(crate) fn observe_epoch_millis(&mut self, millis: i64) {
+        if let Some(time) = epoch_millis_time(millis) {
+            self.observe_time(time);
+        }
+    }
+
+    fn observe_time(&mut self, time: chrono::DateTime<chrono::Utc>) {
+        self.first_timestamp = Some(self.first_timestamp.map_or(time, |first| first.min(time)));
+        self.last_timestamp = Some(self.last_timestamp.map_or(time, |last| last.max(time)));
     }
 }
 
@@ -132,8 +210,14 @@ pub(crate) fn store_session_id(
 
 /// Whether `path` is a sub-agent transcript whose parent session the path
 /// names: Claude Code writes them as `<session-id>/subagents/agent-*.jsonl`
-/// next to `<session-id>.jsonl`.
+/// next to `<session-id>.jsonl`, Cursor as
+/// `agent-transcripts/<parent>/subagents/<id>.jsonl`.
 pub(crate) fn has_path_parent(agent: SessionFileAgent, path: &std::path::Path) -> bool {
+    // Cursor writes a sub-agent's transcript as
+    // `agent-transcripts/<parent>/subagents/<id>.jsonl`.
+    if agent == SessionFileAgent::Cursor {
+        return ah_agents::cursor_session::paths::transcript_parent_conversation(path).is_some();
+    }
     agent == SessionFileAgent::ClaudeCode
         && path
             .parent()
@@ -286,6 +370,122 @@ mod tests {
             Some("2026-10-01T00:00:05+00:00".to_string())
         );
         assert!(provenance.has_branch && provenance.has_repository);
+    }
+
+    /// Every format's records say when they were written, each in its own
+    /// field and encoding; the audit reads them all. The eli-pc audit found
+    /// 241 of 242 OpenCode sessions "without timestamps": OpenCode records
+    /// `time.created` / `time.updated` in epoch milliseconds, and Goose's
+    /// legacy JSONL `created` in epoch seconds, which only RFC 3339 strings
+    /// were read as.
+    #[test]
+    fn every_formats_recorded_times_are_read() {
+        let time = |text: &str| Some(text.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
+        for (format, record, first, last) in [
+            (
+                "Claude Code, Qwen Code",
+                json!({"type": "user", "timestamp": "2026-10-01T00:00:01.000Z"}),
+                "2026-10-01T00:00:01Z",
+                "2026-10-01T00:00:01Z",
+            ),
+            (
+                "Codex",
+                json!({"timestamp": "2026-10-01T00:00:02Z", "type": "session_meta",
+                       "payload": {"timestamp": "2026-10-01T00:00:01Z"}}),
+                "2026-10-01T00:00:02Z",
+                "2026-10-01T00:00:02Z",
+            ),
+            (
+                "Copilot",
+                json!({"type": "session.start", "timestamp": "2026-10-01T00:00:03Z",
+                       "data": {"startTime": "2026-10-01T00:00:01Z"}}),
+                "2026-10-01T00:00:01Z",
+                "2026-10-01T00:00:03Z",
+            ),
+            (
+                "Gemini CLI",
+                json!({"sessionId": "s", "startTime": "2026-10-01T00:00:00Z",
+                       "lastUpdated": "2026-10-01T00:01:00Z"}),
+                "2026-10-01T00:00:00Z",
+                "2026-10-01T00:01:00Z",
+            ),
+            (
+                "AntiGravity",
+                json!({"type": "USER_INPUT", "created_at": "2026-10-01T00:00:04Z"}),
+                "2026-10-01T00:00:04Z",
+                "2026-10-01T00:00:04Z",
+            ),
+            (
+                "Grok summary.json",
+                json!({"created_at": "2026-06-29T13:42:28.471164872Z",
+                       "updated_at": "2026-06-29T13:42:38.962052050Z"}),
+                "2026-06-29T13:42:28.471164872Z",
+                "2026-06-29T13:42:38.962052050Z",
+            ),
+            (
+                "Cursor rendered store record",
+                json!({"type": "session", "timestamp": "2026-01-01T00:00:00.000Z"}),
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+            ),
+            (
+                "Goose legacy JSONL (epoch seconds)",
+                json!({"role": "user", "created": 1_740_823_000}),
+                "2025-03-01T09:56:40Z",
+                "2025-03-01T09:56:40Z",
+            ),
+            (
+                "Goose legacy JSONL header (fractional epoch seconds)",
+                json!({"working_dir": "/w", "created": 1_719_324_750.123}),
+                "2024-06-25T14:12:30.123Z",
+                "2024-06-25T14:12:30.123Z",
+            ),
+            (
+                "OpenCode session or message (epoch milliseconds)",
+                json!({"id": "ses_a", "time": {"created": 1_770_034_882_037_i64,
+                                               "updated": 1_770_034_882_126_i64}}),
+                "2026-02-02T12:21:22.037Z",
+                "2026-02-02T12:21:22.126Z",
+            ),
+        ] {
+            let mut provenance = RecordProvenance::default();
+            provenance.observe_record(&record);
+            assert_eq!(provenance.first_timestamp, time(first), "{format} first");
+            assert_eq!(provenance.last_timestamp, time(last), "{format} last");
+        }
+        // A number whose unit the format does not say, and a time at or
+        // before the epoch, are not times.
+        for record in [
+            json!({"timestamp": 1_770_034_882_037_i64}),
+            json!({"created": 0}),
+            json!({"time": {"created": -5}}),
+            json!({"time": {"created": "soon"}}),
+            json!({"created_at": ""}),
+        ] {
+            let mut provenance = RecordProvenance::default();
+            provenance.observe_record(&record);
+            assert_eq!(provenance.first_timestamp, None, "{record}");
+        }
+    }
+
+    /// A SQLite store's records are rows, whose times are columns the audit
+    /// is handed with the job: OpenCode's `time_created` / `time_updated` and
+    /// Goose's message `created_timestamp` span (milliseconds since the
+    /// epoch, as `SqliteStoreSession::recorded_times_ms` gives them).
+    #[test]
+    fn store_row_times_are_timestamps() {
+        let mut provenance = RecordProvenance::default();
+        provenance.observe_epoch_millis(1_770_034_882_126);
+        provenance.observe_epoch_millis(1_770_034_882_037);
+        provenance.observe_epoch_millis(0);
+        assert_eq!(
+            provenance.first_timestamp.map(|time| time.timestamp_millis()),
+            Some(1_770_034_882_037)
+        );
+        assert_eq!(
+            provenance.last_timestamp.map(|time| time.timestamp_millis()),
+            Some(1_770_034_882_126)
+        );
     }
 
     /// A pre-0.32 Codex rollout records its git state at the top level of

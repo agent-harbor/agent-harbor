@@ -70,6 +70,18 @@ pub enum NonSessionStoreFile {
     /// of a conversation whose session file holds it, kept to be restored by
     /// `/chat resume <tag>`, with no session identity of its own (`Logger`).
     GeminiChatCheckpoint,
+    /// A VS Code Copilot Chat editing session's state,
+    /// `workspaceStorage/<window>/chatEditingSessions/<session>/state.json`
+    /// and its snapshots `…/contents/<hash>`: the files a chat session
+    /// edited, their snapshots and undo stops (`ChatEditingSession`). The
+    /// conversation is the chat session's own file
+    /// (`crate::copilot_chat_session::paths`).
+    CopilotChatEditingState,
+    /// A Windsurf channel's implicit trajectory, `implicit/<id>.pb`: the
+    /// steps of its Cascade conversations merged into the context the
+    /// language server keeps, most of them cleared. The conversations are
+    /// the `cascade/<id>.pb` files (`crate::windsurf_session`).
+    WindsurfImplicitTrajectory,
 }
 
 impl NonSessionStoreFile {
@@ -81,6 +93,8 @@ impl NonSessionStoreFile {
             Self::GeminiProjectRoot | Self::GeminiPromptLog | Self::GeminiChatCheckpoint => {
                 AgentType::Gemini
             }
+            Self::CopilotChatEditingState => AgentType::CopilotChat,
+            Self::WindsurfImplicitTrajectory => AgentType::Windsurf,
         }
     }
 
@@ -92,6 +106,8 @@ impl NonSessionStoreFile {
             Self::GeminiProjectRoot => "project-root-marker",
             Self::GeminiPromptLog => "prompt-log",
             Self::GeminiChatCheckpoint => "chat-checkpoint",
+            Self::CopilotChatEditingState => "chat-editing-state",
+            Self::WindsurfImplicitTrajectory => "implicit-trajectory",
         }
     }
 }
@@ -106,6 +122,12 @@ fn ancestor_name(path: &Path, levels: usize) -> Option<&str> {
 /// is never opened.
 pub fn non_session_store_file(path: &Path) -> Option<NonSessionStoreFile> {
     let name = path.file_name()?.to_str()?;
+    if crate::copilot_chat_session::paths::is_editing_state_path(path) {
+        return Some(NonSessionStoreFile::CopilotChatEditingState);
+    }
+    if crate::windsurf_session::is_implicit_trajectory_path(path) {
+        return Some(NonSessionStoreFile::WindsurfImplicitTrajectory);
+    }
     match name {
         // `workflows/<workflow>/journal.jsonl`; the workflow directory's name
         // (`wf_<id>` on the fleet) is not relied on.

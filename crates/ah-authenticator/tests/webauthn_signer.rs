@@ -201,3 +201,19 @@ async fn test_soft_token_signature_counter_increments() {
     let count = |ad: &[u8]| u32::from_be_bytes([ad[33], ad[34], ad[35], ad[36]]);
     assert!(count(&b.authenticator_data) > count(&a.authenticator_data));
 }
+
+/// Adopting a PKCS#8 key from an external authenticator (the M17 CDP
+/// virtual-authenticator enrollment path) derives the same public key the
+/// authenticator reported, and refuses a document that is not a P-256 key.
+#[tokio::test]
+async fn test_soft_token_credential_adopts_an_external_pkcs8_key() {
+    let minted = SoftTokenCredential::generate().expect("generate credential");
+    let adopted = SoftTokenCredential::from_pkcs8_der(minted.private_key_pkcs8_der.clone())
+        .expect("adopt the PKCS#8 key");
+    assert_eq!(adopted.public_key_sec1, minted.public_key_sec1);
+
+    assert!(
+        SoftTokenCredential::from_pkcs8_der(zeroize::Zeroizing::new(b"not-a-key".to_vec()))
+            .is_err()
+    );
+}

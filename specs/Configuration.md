@@ -3222,6 +3222,12 @@ configuration (including provider/profile choices), then this policy. Native
 choices must not be displaced by a policy `--model` argument. The `default`
 sentinel requests that precedence chain. Custom ACP commands whose
 provider is unknown retain their own policy unless an explicit model is supplied.
+A policy model is also withheld when the agent has no credential for the
+provider it names: OpenCode, which serves many providers, gets the policy
+`provider/model` only when that provider has a credential OpenCode reads (its
+own `auth.json`, or the provider's key variable such as `OPENAI_API_KEY` in the
+launch environment). Otherwise OpenCode chooses its own default, since a model
+of a provider it cannot reach fails the launch.
 Proxy model mappings only route: they name the provider for a model pattern and
 no target model, so every request reaches the provider with the model it asked
 for — a family alias (`opus`, `sonnet`), a pinned dated ID

@@ -23,6 +23,7 @@ mod resource_unit_tests {
             active_process_limit: 10,
             process_memory_limit: 1024 * 1024,
             cpu_rate: Some(CpuRateLimit::HardCap(50)),
+            ..JobObjectConfig::default()
         };
         assert_eq!(config.cpu_rate, Some(CpuRateLimit::HardCap(50)));
     }
@@ -33,6 +34,7 @@ mod resource_unit_tests {
             active_process_limit: 0,
             process_memory_limit: 0,
             cpu_rate: Some(CpuRateLimit::Weight(3)),
+            ..JobObjectConfig::default()
         };
         assert_eq!(config.cpu_rate, Some(CpuRateLimit::Weight(3)));
     }
@@ -150,6 +152,7 @@ mod windows_resource_tests {
             active_process_limit: 10,
             process_memory_limit: 0,
             cpu_rate: Some(CpuRateLimit::HardCap(50)),
+            ..JobObjectConfig::default()
         };
 
         let job = JobObjectContainer::create("test-cpu-rate", &config)
@@ -182,6 +185,7 @@ mod windows_resource_tests {
             active_process_limit: 0,
             process_memory_limit: 0,
             cpu_rate: Some(CpuRateLimit::Weight(3)),
+            ..JobObjectConfig::default()
         };
 
         let job = JobObjectContainer::create("test-cpu-weight", &config)

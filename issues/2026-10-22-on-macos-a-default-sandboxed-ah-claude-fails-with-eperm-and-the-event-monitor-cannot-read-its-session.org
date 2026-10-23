@@ -1,0 +1,85 @@
+#+TITLE: On macOS a default sandboxed ah claude fails with EPERM, and the event monitor cannot read its session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 07c2485f07, live on the operator's macOS workstation (Apple silicon), installed app build
+  :area: crates/ah-cli direct launchers (default --sandbox-type local on macOS); the agent event monitor's session lookup against the daemon
+  :END:
+
+* Observed
+
+  Two failures in one live run of a stored Claude subscription account. The
+  account name is withheld here.
+
+  1. Under the default sandbox, the launch fails before the agent runs:
+
+     #+begin_example
+     ah claude "Reply with OK." --account <stored claude account> --non-interactive
+     ... Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+     Process exited with non-zero status: 1
+     #+end_example
+
+     The error was preceded by alternate-screen escape codes. With
+     =--no-sandbox= the same command succeeds: the agent answers "OK".
+
+  2. In the =--no-sandbox= run, the Agent Harbor event monitor fails on
+     startup, retries once and gives up:
+
+     #+begin_example
+     The Agent Harbor event monitor failed on startup. Its error said the
+     session id is not readable from this organization.
+     #+end_example
+
+     The daemon's organization id is the all-zeros default tenant
+     (=00000000-0000-0000-0000-000000000000=, =ah_local_db::DEFAULT_TENANT_ID=).
+     Over the same period the daemon log shows a stream of =GET
+     /api/v1/sessions/<id>/events= requests with that =org_id= and
+     =auth_mode= "none", each reporting "no live broadcaster".
+
+* Expected
+
+  - =specs/CLI/direct-launchers.md=, responsibility 3 ("Sandbox setup with
+    native bypass mirroring"): the local OS sandbox is *enabled by default* for =ah <agent>=
+    and is meant to let the agent run. A default sandboxed =ah claude
+    --non-interactive= launch on a supported macOS host completes, or names
+    the sandbox capability that is missing and how to grant it. It must not
+    fail with a bare EPERM.
+  - The event monitor reads the session it was started for. A session the
+    launch registered on this daemon is readable from the daemon's own
+    organization; the monitor and the session registration must agree on the
+    organization.
+
+* Evidence
+
+  - Live, measured by the operator at agent-harbor 07c2485f07: the two
+    command outputs quoted above, and the daemon log
+    (=~/Library/Logs/daemon.log=) around the run. The session id of the
+    failing monitor run is withheld here and available from the operator.
+  - Not yet reproduced here on Linux. Which sandbox step raises the EPERM
+    (the profile, the snapshot setup, or the alternate-screen recorder) is
+    *not* established. The text "not readable from this organization" does
+    not appear verbatim in =crates/=, so the message is a rendering of a
+    different error string. Both points need tracing.
+
+* Suggested direction
+
+  - EPERM: log the failing syscall and path at the sandbox setup boundary
+    and turn it into a named error. Then decide whether the macOS default
+    should fall back with a warning, or refuse with a remedy. Each choice
+    trades safety against usability differently.
+  - Monitor: compare the organization the launch registers the session
+    under with the organization the monitor's request is authorized for
+    (auth mode "none" on the default tenant). One of them may be taking a
+    non-default organization from a stale or misread setting.
+
+* Related
+
+  - =issues/2026-10-22-the-account-limit-recorder-is-never-enabled-on-the-default-launch-path.org=
+    (the same live run; =--no-sandbox= is the workaround there and does not
+    affect recording).
+  - =issues/2026-10-18-integration-test-codex-sandbox-cannot-exec-a-homebrew-codex-on-macos.org=
+    (another macOS sandbox failure; it may or may not share a cause).
+  - =specs/Sensitive-Data-Sources.md= SDS5 (daemon authentication and the
+    default tenant).

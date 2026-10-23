@@ -1161,14 +1161,9 @@ mod tests {
     fn review_changes_cli_accepts_grok_agent() {
         use clap::Parser;
 
-        let cli = crate::Cli::try_parse_from([
-            "ah",
-            "review",
-            "changes",
-            "--agent",
-            "grok",
-            "--security",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from(["ah", "review", "changes", "--agent", "grok", "--security"])
+        })
         .expect("ah review changes --agent grok should parse");
 
         let command = cli.command.expect("command");

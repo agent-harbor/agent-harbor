@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA2 (nixos-ci-bare-002): a synthetic fixture, a failing test and a fix for each of FSA1's classes 1–11 (class 12 is FSA6's), then re-run the audit (high-mem-server included); FSA2m (m4) and FSA2w (eli-pc) can start; FSA3 continues on gpu-server-002
-:last_updated: 2026-10-21
-:current_milestone: FSA2
+:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m (m4) and FSA2w (eli-pc) continue elsewhere; FSA3 continues on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
+:last_updated: 2026-10-22
+:current_milestone: FSA3
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
 
@@ -650,20 +650,34 @@ hosts.
 
 ** FSA2: Converter fixes from the Linux stores
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA1
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] For every failure class in FSA1's reports:
+- [x] For every failure class in FSA1's reports:
   - a minimal, anonymised synthetic fixture reproducing its essence;
   - a test that fails on it;
   - the fix, in =ah-agents= / =ah-cli=.
-- [ ] Unknown record types are converted, or carried as raw AHR records with
+
+  Done in rounds A–F. Classes 6 and 7 needed no fix: their tests pin the
+  decision, and the fleet re-run shows no =paired=no= prompt copy. Class 12
+  is FSA6's (FSA1). Round F added the three classes its first pass found.
+- [x] Unknown record types are converted, or carried as raw AHR records with
   the reason documented in Native-Session-Migration.md or the format's
   research doc. They are never silently dropped.
-- [ ] A re-run of the audit shows zero parse failures, panics and conversion
+
+  Met. Every unknown type is converted, or ignored under a reason
+  documented in Native-Session-Migration.md R2 ("Records not converted by
+  design") and the format's research doc, and the fleet re-run counts no
+  =unknown= record on any host (round F). Nothing is silently dropped: an
+  ignored record is still handed on live as an =Unknown= event that keeps
+  its raw line. The raw-record kind in the AHR, and the import carrying the
+  ignored records in it, are FSA3's deliverable in the operator's plan
+  (FSA3: "Records the converter does not understand become raw AHR
+  records"; its verification: "the unknown record carried raw").
+- [x] A re-run of the audit shows zero parse failures, panics and conversion
   failures on every Linux host audited in FSA1. The before and after tables
   go in Implementation Details.
 
@@ -671,11 +685,11 @@ hosts.
 - test_name: just test-rust-package-focused ah-agents
   file: Justfile
   description: The new per-signature fixture tests pass; the existing session parser and migration suites stay green
-  status: pending
+  status: passing 2026-10-22; 1663 of 1671 passed after the rebase onto 6cf868af2, the 8 failures the known baseline (6 live_anti_halting, 2 sandbox network)
 - test_name: just test-rust-package-focused ah-cli --test session_migration_cli
   file: Justfile
   description: Native-Session-Migration's trap and requirement tests still pass
-  status: pending
+  status: passing 2026-10-22; 50 passed, 0 failed (after the rebase onto 6cf868af2)
 
 *** Implementation Details
 
@@ -1892,6 +1906,276 @@ key paths and character-class skeletons, no value printed.
   linked PR is indexed session metadata) and §6 (the writer's identity
   =SessionInfo=); the Claude Code research doc.
 
+**** Round F (2026-10-22): fleet re-run
+
+*How it ran.* =nix build .#ah .#ah-musl= of =agents= =9e0a0c0de= (pass 1),
+then of the same tree with this round's fixes (final). The =ah= closure went
+to each Nix host with =nix copy --no-check-sigs --to ssh-ng://<host>=; arch
+(no Nix) got the static binary in a temporary directory, removed after each
+run. Every host ran =nice -n 19 ionice -c3 ah session-file audit --json=,
+read-only, detached, with =--jobs 2= on the loaded hosts (gpu-server-001/002,
+nixos-ci-bare-002 and, in pass 1, nixos-ci-bare-003) and =--jobs 4=
+elsewhere; the final run added =--file-timeout-secs 3600=. Each JSON report
+was checked on arrival for anything path- or content-shaped (no =/=, =\=,
+=~= or quote in any key or value; every token identifier-shaped, 64
+characters at most apart from the type-value unions of two Codex field
+paths, =payload.guardian_history[].type== and
+=payload.replacement_history[].type==, which list record type names and
+run to 150) and only then fetched to
+=~/.local/state/fsa-corpus/audit/final/<host>.json= (pass 1:
+=<host>-pass1.json=); the remote report was deleted. Free disk stayed at 59
+GB or more on every host during the final run (arch had 14 GB free from
+other use between the runs, and none was used on its disk: its binary and
+scratch files were in its =/tmp= tmpfs). SSH used a throw-away
+=known_hosts= in the session's scratch directory. All eight hosts were
+reached; none was skipped.
+
+*Before and after.* FSA1 is the first audit (its high-mem-server run used an
+earlier build); pass 1 is =9e0a0c0de=; final is this round. The stores grow
+between runs, and the 60-second quiet rule leaves out what is being written
+(=active=). =rec-fail= are rejected or malformed records; =unaccounted= the
+sessions with =unknown= or =no-event= records. Provenance and index-text
+failures are zero in every run. =ignored= did not exist in FSA1, which
+counted those records as =unknown= or =no-event=.
+
+| host | run | sessions | empty | records | converted | ignored | unknown | no-event | orphan | parse-fail | panics | conv-fail | timeouts | rec-fail | ahr-mismatch | unaccounted |
+|-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-|
+| nixos-ci-bare-002 | FSA1 | 369 | 89 | 189375 | 81993 | — | 107375 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 280 |
+| | pass 1 | 562 | 158 | 277841 | 119500 | 158341 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 568 | 158 | 288208 | 123454 | 164754 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| nixos-ci-bare-001 | FSA1 | 435 | 80 | 217712 | 100626 | — | 114836 | 2130 | 0 | 10 | 0 | 0 | 0 | 0 | 0 | 345 |
+| | pass 1 | 550 | 139 | 277198 | 127794 | 149403 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| | final | 557 | 139 | 282629 | 129722 | 152907 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| nixos-ci-bare-003 | FSA1 | 368 | 63 | 190663 | 92406 | — | 98246 | 7 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 304 |
+| | pass 1 | 513 | 106 | 252847 | 118018 | 134829 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 541 | 106 | 266825 | 123197 | 143628 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| nixos-ci-bare-004 | FSA1 | 422 | 43 | 634582 | 150370 | — | 123721 | 350572 | 0 | 0 | 0 | 0 | 0 | 9919 | 0 | 377 |
+| | pass 1 | 1384 | 76 | 964065 | 335686 | 610529 | 0 | 0 | 17850 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 1572 | 76 | 973455 | 356908 | 616547 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| gpu-server-001 | FSA1 | 2640 | 13 | 2154493 | 384723 | — | 286615 | 1460389 | 3 | 2 | 0 | 0 | 0 | 22374 | 0 | 2623 |
+| | pass 1 | 2656 | 24 | 1763380 | 698952 | 1064426 | 0 | 0 | 2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| | final | 2654 | 24 | 889224 | 444497 | 444727 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| gpu-server-002 | FSA1 | 1917 | 69 | 961811 | 500076 | — | 370650 | 90029 | 14 | 7 | 0 | 0 | 0 | 998 | 0 | 1834 |
+| | pass 1 | 8802 | 6747 | 965446 | 544793 | 420639 | 0 | 0 | 14 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 9383 | 7021 | 975166 | 550160 | 425006 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| arch | FSA1 | 8923 | 11 | 1618142 | 597138 | — | 325428 | 655481 | 84 | 41 | 0 | 0 | 0 | 19099 | 0 | 8864 |
+| | pass 1 | 8941 | 11 | 1629668 | 782737 | 846370 | 0 | 0 | 561 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| | final | 8947 | 11 | 1892028 | 872709 | 1019319 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| high-mem-server | FSA1 | 9753 | 52 | 76496038 | 1322971 | — | 488482 | 74680032 | 100 | 5 | 0 | 0 | 0 | 2765 | 0 | 9685 |
+| | pass 1 | 9848 | 52 | 75808028 | 1626602 | 74181329 | 0 | 0 | 97 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| | final | 9854 | 52 | 76575579 | 1992406 | 74583173 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Notes on the final run:
+- *Every host: zero parse failures, panics, conversion failures, timeouts,
+  record parse failures, AHR count mismatches, =unknown=, =no-event= and
+  orphan tool results.* Every record is converted or ignored under a
+  documented reason. No excluded session (test pollution) had a failure on
+  any host.
+- *gpu-server-001's records halved* between pass 1 and the final run:
+  four Codex 0.159.2 rollouts of 0.86–1.0 GB were being written throughout
+  the final run, so the quiet rule left them out (=codex active 5=). Pass 1
+  had read them, and one of them timed out (below). One of those rollouts
+  (1005 MiB) was imported in place with the final =ah= (=nice=d, =ah session
+  import= to a temporary file, removed): 25 s, against more than 600 s
+  before.
+- *The final run's zero timeouts are under =--file-timeout-secs 3600=*, six
+  times the default, and the report holds no per-session duration. So they
+  show that every session completed, not that each did so within the
+  default 600 s. The evidence for the timeout fix is the timed comparisons:
+  the 1005 MiB rollout above (25 s with the fix), and the synthetic 340 MB
+  rollout of fix 3 below (6 min 41 s before, 9.5 s after).
+- *high-mem-server* read every session in the final run, the Codex 0.144.1
+  rollout that timed out in pass 1 included (no Codex session was =active=
+  there).
+- *gpu-server-002's sessions* grew by Grok summary-only sessions
+  (=empty=, round D), 6,747 of them in pass 1.
+- *Class 9 confirmed* on nixos-ci-bare-001: its 10 workflow journals are
+  =not-a-session:workflow-journal= in both runs, and no other host has one.
+- Left out, final run (=active= and the class 9 and 11 store files apart):
+  test pollution per §3 on every host (e.g. arch: Codex =temporary-cwd=
+  319; gpu-server-001: Codex =temporary-cwd= 437), none with a failure.
+
+*Found by pass 1, and fixed.* Each was reduced to its structural signature
+(record type, field path, agent version; surveyed read-only with =jq=,
+counts only), recreated as a synthetic fixture, failed first, then fixed.
+1. *Codex code-mode =exec= outputs as orphans* (=orphan-tool-result
+   payload.type=custom_tool_call_output type=response_item
+   call=already-paired=; Codex 0.144.1, 0.159.2, 0.162.1;
+   nixos-ci-bare-004 17,850 records in 6 sessions, arch 559, high-mem-server
+   2). Codex's code mode (=tools/code_mode/delegate.rs=, =notify=; seen in 0.144.1–0.162.1) writes each later output of a running =exec= cell as one
+   more =custom_tool_call_output= with the cell's =call_id= and =name:
+   "exec"=. In one store (nixos-ci-bare-004): 120–1,591 calls per rollout,
+   every repeated output an =exec= one, up to ~18 outputs per call. The conversion paired the
+   first output and kept every further one as an orphan named =unknown=.
+   Claude Code's remaining orphans (below) had the same mechanism.
+   - Fix (=session_file_cmd.rs=, =ToolCallPairing::converted_call_name=): a
+     result that finds no call waiting for it, although a call of the read
+     has its ID, is a further output of that call: kept at its place, named
+     after the call's tool, with its ID, and not an orphan. AntiGravity's
+     positional IDs are left out (a repeated ID there is a different call).
+     This matches §6's definition of an orphan (a result whose call no
+     record converted to).
+   - Tests: =session_file_cmd::tests::f_further_results_of_a_converted_call_are_its_outputs=
+     (failed first: the two notifications named =unknown=);
+     =early_results_wait_only_for_calls_still_ahead= now expects the
+     duplicate named =Bash= and no orphan (failed first: =[1]=);
+     =session_file_audit::codex_code_mode_exec_notifications_are_outputs_of_their_call=
+     through the real =ah= (failed first: =converted_records= 5, not 7).
+2. *Claude Code =system/model_refusal_fallback=* (=unknown=; 2.1.300;
+   nixos-ci-bare-001, 1 record). The warning Claude Code shows when the API
+   refused a response and it retried on =fallbackModel=; the 2.1.300 bundle
+   writes it with =content=, =level: "warning"=, =trigger: "refusal"=,
+   =originalModel=, =fallbackModel=, =retractedMessageUuids=. Decision:
+   =ui-notice=, like =api_error=; the retracted response stays in the file
+   and converts as written. Fixture line (the real key set, synthetic
+   values) in =records-not-converted.jsonl=;
+   =class10_every_record_not_converted_names_its_reason= expects 11
+   =ui-notice= (failed first: "no reason for" the record).
+3. *Timeouts on large rollouts* (=timeout=, Codex 0.159.2 on gpu-server-001
+   and 0.144.1 on high-mem-server, one session each, at 600 s). The import
+   wrote every event as a block of its own and synced the file after each
+   (=append_record_sync=); on ZFS that is ~2 ms an event. FSA1 never saw it
+   because its reads stopped early (class 5). A synthetic 340 MB rollout
+   (300,001 records) took 6 min 41 s at 7 % CPU; with the fix, 9.5 s.
+   - Fix (=write_timeline_to_ahr=): ordinary size-bounded blocks and one
+     =finalize= (one sync) at the end.
+   - Test: =session_file_cmd::tests::f_an_imported_timeline_is_written_in_batched_blocks=
+     (failed first on the block bound: one block per event).
+
+*Settled: the Claude Code orphan tool results* (left open since round C).
+No =call=absent= and no =call=unread-block= result remains on the fleet:
+every Claude Code orphan of pass 1 was =call=already-paired=, 113 records
+(2.1.220 and 2.1.280: high-mem-server 95, gpu-server-002 14, gpu-server-001
+2, arch 2).
+On gpu-server-002 (structure only), 17 of its 18 repeated results repeat an
+earlier record whole (same =uuid= and =parentUuid=), appended again
+thousands of lines later, in 4 of them with the call record repeated too;
+one is a success five lines after an error result for the same call. Both
+are further outputs of a converted call and convert since this round
+(final: 0 orphans). That Claude Code re-appends a whole record, which then
+converts twice, is recorded as
+=issues/2026-10-22-a-re-appended-claude-code-record-converts-twice.org= (an
+FSA3 fidelity question; nothing is lost).
+
+*Settled: Codex classes 6 and 7, =paired=no=.* Final run, all hosts: zero
+=paired=no= records. Prompt copies (=reason=user-message-event=, all
+=paired=yes=, =ignored=): high-mem-server 28,003, gpu-server-002 512,
+gpu-server-001 18, arch 5. Class 7's user messages without an event are
+all =ignored= with a reason: =environment-context= (high-mem-server
+20,493, arch 7,709, gpu-server-001 1,934, -004 1,079, gpu-server-002 660)
+and =injected-context= (high-mem-server 7,783, arch 7,810, gpu-server-001
+1,968, -004 1,299, gpu-server-002 784, 1–2 on nixos-ci-bare-001/002/003);
+no =empty-content= one. So no prompt was lost: round B's
+reading of Codex's write order holds on every real rollout.
+
+*Specs and docs amended.*
+- Native-Session-Migration.md R2: a result whose call already took one is
+  a further output of that call, named after it (Codex code-mode =exec=
+  notifications, Claude Code's re-appended or second results; not
+  AntiGravity); the =ui-notice= row adds =model_refusal_fallback=.
+- Fleet-Session-Archive.md §6: phase 3 writes the AHR in ordinary blocks
+  with one sync; =call=already-paired= now arises only from AntiGravity's
+  positional IDs.
+- docs/research/Claude-Session-File-Format.md: =model_refusal_fallback=;
+  what the fleet's orphans were.
+- docs/research/Codex-Session-File-Format.md: further outputs of a
+  =custom_tool_call=.
+
+*Tests* (=MemoryMax=31G=; after fast-forwarding to =origin/agents=
+=72c1ab981=, which changed the audit's discovery and its integration test,
+no conflict):
+- FSA2's verification entries. =just test-rust-package-focused ah-agents=
+  (mock-agent built first): 1656 of 1664 on =9e0a0c0de= before this
+  round's changes, 1658 of 1666 on the final tree; the 8 failures are the
+  known ones (6 =live_anti_halting=, 2 sandbox network), none in a session
+  parser or migration suite. =just test-rust-package-focused ah-cli --test
+  session_migration_cli=: 50 of 50 on =9e0a0c0de= and on the final tree.
+- =ah-core=: 812 of 812.
+- =ah-cli= =--test session_file_audit --test session_migration_cli --test
+  fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test
+  direct_session_activity=: 69 of 69.
+- =ah-cli= lib, =session_=, =native_session=, =ahr=, =tool_result=,
+  =index_text=, =class9_= to =class11_=, =c2_=, =f_= and =early_results=:
+  523 of 524; the 1 failure is the known
+  =an_account_that_can_read_the_daemons_secrets_is_refused=.
+- clippy (=ah-agents=, =ah-cli=, all targets, =-D warnings=) and =prek= on
+  the changed files: clean.
+
+*Status.* The re-run deliverable is met: zero parse failures, panics and
+conversion failures (and zero timeouts, =unknown=, =no-event= and orphans)
+on all eight Linux hosts. The second deliverable is met as well: carrying
+the ignored records as raw AHR records is FSA3's deliverable in the
+operator's plan (manager's decision, 2026-10-22; see the deliverable).
+
+**** Round F review (2026-10-22)
+
+An adversarial review of round F, on the tree rebased onto =origin/agents=
+=6cf868af2= (Gemini, Goose and OpenCode converter fixes from other drivers;
+one conflict, the R2 table of Native-Session-Migration.md, resolved by
+adding =model_refusal_fallback= to the incoming table).
+
+- *Reports.* Every final and pass-1 JSON report was re-read with =jq=: the
+  table above matches them field for field (all 24 rows), =converted= plus
+  =ignored= equals =records= on every final report, and no key or value
+  holds =/=, =\=, =~= or a quote. The "64 characters at most" claim above
+  was corrected: two Codex type-value unions run to 150 characters.
+- *Fix 1.* Correct as far as the IDs go. A further output is recognised only
+  when a call of the same read has the ID, and the call already took a
+  result. Empty IDs (Gemini, Qwen without an =id=) never count, and
+  AntiGravity is left out: its pairing is built without call names, which
+  =early_results_wait_only_for_calls_still_ahead= checks (its AntiGravity
+  case still expects both results as orphans). The other readers' IDs are
+  native (=toolu_*=, =call_*=) or unique by construction (Codex
+  =user-shell-command-<offset>-<n>=), so an unrelated result cannot share
+  one. The change to =early_results_wait_only_for_calls_still_ahead= is not
+  a weakening: its pairing assertions (the duplicate does not take the
+  later call's result) are unchanged; only the duplicate's classification
+  follows the amended R2.
+- *Fix 3.* =finalize= flushes the last block, marks it last and syncs once.
+  Every AHR reader (=ah-recorder= =AhrReader=, =ah-tui= =record::=, the REST
+  server's =ahr_events=, =ah-local-db=) iterates the records of each block,
+  as it must for live recordings, and none reads the last-block flag. On an
+  error the import returns it, and the audit deletes its scratch file. A
+  failed =ah session import= leaves a partial file at the output path. It
+  did so before this change as well, and nothing presents that file as a
+  complete import. No spec asks for an atomic rename.
+- *Failing first, re-checked.* With all three fixes undone in place:
+  =f_further_results_of_a_converted_call_are_its_outputs=,
+  =early_results_wait_only_for_calls_still_ahead= (orphans =[1]=),
+  =codex_code_mode_exec_notifications_are_outputs_of_their_call=
+  (=converted_records= 5, not 7),
+  =f_an_imported_timeline_is_written_in_batched_blocks= (block bound) and
+  =class10_every_record_not_converted_names_its_reason= ("no reason for"
+  the =model_refusal_fallback= record) failed. Restored, the diff matched
+  the original byte for byte. No test was removed, ignored or loosened.
+- *Issue file.* =issues/2026-10-22-a-re-appended-claude-code-record-converts-twice.org=:
+  no earlier issue covers it (pickaxe over =issues/=); its expectation
+  says "Not specified. Proposed:", and it holds aggregates only.
+- *Tests after the rebase* (=MemoryMax=31G=):
+
+| suite | result |
+|-+-|
+| =ah-agents= (mock-agent built first) | 1663 of 1671; the 8 failures are the known baseline (6 =live_anti_halting=, 2 sandbox network) |
+| =ah-cli --test session_migration_cli= | 50 of 50 |
+| =ah-core= | 812 of 812 |
+| =ah-cli --test session_file_audit --test fm1_recorder_fusion_e2e --test sc8_in_vm_recording --test direct_session_activity= | 22 of 22 |
+| =ah-cli= lib (=session_=, =native_session=, =ahr=, =tool_result=, =index_text=, =class9_=–=class11_=, =f_=, =early_results=) | 523 of 524; the 1 failure is the known =an_account_that_can_read_the_daemons_secrets_is_refused= |
+| =ah-tui= lib =record::= | 130 of 130 |
+| clippy =-D warnings= (=ah-core=, =ah-agents=, =ah-cli=, =ah-tui=, all targets) | clean |
+
+FSA2 is completed. FSA2m and FSA2w, the macOS and Windows stores, continue
+as milestones of their own.
+
+*** Key Source Files
+- crates/ah-agents/src/session_watchers/one_shot.rs - the deterministic complete read (round A) and =stop_and_drain= (A2)
+- crates/ah-agents/src/session_watchers/claude_code.rs - every block of a record (C2), =queued_command=, =pr-link= and the reasons of records not converted (E, F)
+- crates/ah-agents/src/session_watchers/codex.rs - Codex record shapes and no-event reasons (B, E)
+- crates/ah-agents/src/session_watchers/store_layout.rs - store files that are no sessions (D)
+- crates/ah-agents/src/session_watchers/ignored.rs - the shared reason names (E)
+- crates/ah-cli/src/session_file_cmd.rs - tool-call pairing (C, F), the AHR writer (F)
+- crates/ah-cli/src/session_file_audit/session_audit.rs - record kinds and their signature markers
+- crates/ah-cli/tests/session_file_audit.rs - the audit's integration tests
+
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
 :status: in_progress
@@ -1912,6 +2196,63 @@ key paths and character-class skeletons, no value printed.
   file: Justfile
   description: New macOS-signature fixtures pass on m4
   status: pending
+
+*** Implementation Details
+
+**** Side files left under =~/.cursor= on m4 (operator to decide on clean-up)
+
+During the M6 survey on 2026-10-22, before the Cursor reader existed in its
+final form, the implementation agent opened m4's Cursor CLI stores
+(=~/.cursor/chats/<workspace-hash>/<chat-id>/store.db=, WAL mode) with a plain
+SQLite read-only open. A read-only connection to a WAL database creates a
+missing =-wal= and =-shm= and writes the WAL index into an existing =-shm=
+(https://www.sqlite.org/wal.html#readonly). Nothing else was written: no
+=store.db= and no non-empty =-wal= changed (sizes and modification times
+checked on 2026-10-23 with =stat=). The rule forbids deleting anything under
+=~/.cursor=, so the files are still in place. =fc5daba13= stops every
+native-store reader from doing this (=ForeignOpenMode::NoSideFiles=, see
+=specs/Fleet-Session-Archive.md= §6 "Read-only on native stores").
+
+Created (12 stores: a 0-byte =store.db-wal= and a 32 KiB =store.db-shm=, both
+dated 2026-10-22; nothing was there before). Deleting both files of a pair
+restores the directory, because a 0-byte =-wal= holds no frames. Paths are
+relative to =~/.cursor/chats/=:
+
+- =115ed9eccb21e974dd26a85c26420fdc/16680c3c-2647-4ff9-be71-36467258d141/store.db-{wal,shm}=
+- =2b37db29235e4f3b3390565530c3f734/72f64678-286e-499f-898d-38d76f42d38a/store.db-{wal,shm}=
+- =2c4067c1fabb00961c641d5b248e8d3c/1b87fd23-3c03-4e99-aa00-cff1c1fadaf8/store.db-{wal,shm}=
+- =3e1500f6070f4973bd420b7fa0b788da/d8ebe20c-f3a8-40c4-99dc-b15a974bd5aa/store.db-{wal,shm}=
+- =3e1500f6070f4973bd420b7fa0b788da/fc0a7114-67d5-4e8d-8b4a-921d4291fbee/store.db-{wal,shm}=
+- =73f8abcfa2d37adbefff36aed367724f/6a7cbb9f-2e8b-461c-b841-9a0e229e0010/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/66c39173-da7f-4ffc-9e00-4803c6fee6c7/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/791d0b78-793c-4a6f-bf3c-a1a0f9b065f5/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/8fcc787b-4e78-43f9-a8e4-38fcd6990835/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/9d9ed8d9-5770-4617-8ad3-468bf013d6ca/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/b8532368-efa6-4d22-8461-d87ceb150643/store.db-{wal,shm}=
+- =d8cd3965ea09492007a7fa9d4cbae71f/fc28c0f9-fa17-498e-9dc9-e546bd01c90a/store.db-{wal,shm}=
+
+Rewritten (8 stores: Cursor's own =-wal= with frames, from the date shown, is
+unchanged; the 32 KiB =store.db-shm= WAL index beside it was rewritten on
+2026-10-22). The =-shm= is a rebuildable index (SQLite rebuilds it from the
+=-wal=), so these need no clean-up; deleting the =-shm= would be the only
+way to reset its time stamp. Paths relative to =~/.cursor/chats/=:
+
+- =08eb45b211805bd67844d42df6611544/6a785650-aceb-430c-9329-98d904951e86/store.db-shm= (=-wal= dated 2025-12-09)
+- =3e1500f6070f4973bd420b7fa0b788da/7cde274b-3f42-4198-b864-9135a10e479e/store.db-shm= (=-wal= dated 2026-01-27)
+- =81957d8c29b309c4c3ee5d19fb68fcca/8553d82e-8ec1-46cc-af7b-9ca1927e609a/store.db-shm= (=-wal= dated 2025-08-13)
+- =90cfde6336e23e2deb4ea81859a3cd2b/185f4cba-d4ed-41ac-93af-725c54ffe919/store.db-shm= (=-wal= dated 2025-08-13)
+- =9521201c2899c5cefe4700b7d6732f48/15222507-95a8-4b22-a58a-98c2bfe7290e/store.db-shm= (=-wal= dated 2025-10-27)
+- =a9a9c41711b184015a23893d714f0991/1c85d2cc-5a7c-4d4c-b6d4-1b02bd37d9b6/store.db-shm= (=-wal= dated 2025-11-11)
+- =d3172f8ddaa6daab671e03e5edaabe54/2d2f7f3e-9dfd-4b9c-80b6-c59b0c28b190/store.db-shm= (=-wal= dated 2025-08-26)
+- =d8cd3965ea09492007a7fa9d4cbae71f/8a5c3979-c2e4-4853-b846-4e3821a413c0/store.db-shm= (=-wal= dated 2025-10-20)
+
+The Cursor IDE's =state.vscdb-wal=/=-shm= under
+=~/Library/Application Support/Cursor/User/globalStorage/= belong to the
+running IDE and are not in either list.
+
+The browser cookie readers open browser profiles the same way; that is
+outside FSA2m and is recorded as
+=issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=.
 
 ** FSA2w: Converter fixes from the Windows stores
 :PROPERTIES:

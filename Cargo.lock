@@ -880,6 +880,7 @@ dependencies = [
  "hex",
  "libc",
  "llm-api-proxy",
+ "md-5",
  "prost",
  "regex",
  "reqwest 0.12.28",
@@ -910,6 +911,7 @@ dependencies = [
  "vt100",
  "which 6.0.3",
  "windows 0.52.0",
+ "zstd",
 ]
 
 [[package]]
@@ -1223,6 +1225,7 @@ dependencies = [
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
+ "ah-authenticator",
  "ah-automation-sessions",
  "ah-background-proc",
  "ah-bot-manager",
@@ -1765,6 +1768,7 @@ dependencies = [
  "libc",
  "log",
  "mockall 0.12.1",
+ "percent-encoding",
  "proptest",
  "rand_core 0.6.4",
  "regex",
@@ -11930,6 +11934,7 @@ dependencies = [
  "ah-rest-server",
  "ah-scenario-format",
  "ah-static-inject",
+ "ah-test-paths",
  "aho-corasick",
  "amp-poc-backend",
  "anthropic-ai-sdk",
@@ -13717,8 +13722,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 [[package]]
 name = "openssl-src"
 version = "300.6.1+3.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+source = "git+https://github.com/agent-harbor/openssl-src-no-apps-windows-patch?rev=c506342c65ad0c77722627347cf707f7d1f522c8#c506342c65ad0c77722627347cf707f7d1f522c8"
 dependencies = [
  "cc",
 ]

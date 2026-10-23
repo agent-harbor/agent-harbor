@@ -900,6 +900,62 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # `just check-workspace-dep-alignment` is the guard against drifting apart again.
 sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-numidle-fix-3645" }
 
+# openssl-src 300.6.1+3.6.3 + a Windows fix: drop the `$` from --openssldir.
+#
+# `ah-local-db`'s `libsqlite3-sys` dependency enables
+# `bundled-sqlcipher-vendored-openssl` on every non-macOS target (SDS2,
+# specs/Encrypted-Chat-History-Database.md), which pulls in `openssl-sys`
+# with its `vendored` feature, which builds OpenSSL from source via
+# `openssl-src`. On Windows, `openssl-src` passes
+# `--openssldir=SYS$MANAGER:[OPENSSL]` to OpenSSL's `Configure` — its own
+# documented "do not install anywhere" sentinel (inert on VMS, where that
+# path shape is real; meaningless everywhere else). OpenSSL's Windows
+# makefile generator bakes that value into a `-D"OPENSSLDIR=..."` compiler
+# flag applied to EVERY compiled source (crypto/, ssl/, providers/ and
+# apps/ alike — not just apps/, which the first version of this patch
+# wrongly assumed), escaping the literal `$` as `\$` for `nmake`. `nmake`
+# does not honor `\` as an escape before `$`: it still reads `$M` as a
+# reference to an undefined single-letter macro named `M`, which expands
+# to nothing, leaving the backslash behind and corrupting the value to
+# `SYS\ANAGER:[OPENSSL]`. That malformed string then fails `cl.exe` on the
+# very first object file, with `NMAKE : fatal error U1077`, blocking every
+# from-scratch Windows build of `ah-cli` (or anything depending on
+# `ah-local-db`) with a clean `CARGO_TARGET_DIR` — see
+# agent-harbor-pm issues/2026-10-22-vendored-openssl-windows-nmake-three-
+# layer-build-break.md. This is an OpenSSL/nmake interaction bug, not an
+# `openssl-src`-specific one; `openssl-src` just happens to be the thing
+# that chooses to pass a `$`-bearing sentinel on Windows.
+#
+# The fix: never pass nmake a sentinel containing `$`. The patched
+# `src/lib.rs` uses a real, `$`-free directory under the crate's own
+# install_dir instead — exactly as inert as the VMS sentinel, since nothing
+# in a `no-shared no-tests` vendored static build ever runs
+# `nmake install`. `no-apps` is kept too (harmless: this workspace only
+# ever links `libssl`/`libcrypto`, never the `openssl` CLI applet).
+#
+# Checked both the pinned release (300.6.1+3.6.3) and the latest one on
+# crates.io as of 2026-10-22 (400.0.2+4.0.3, OpenSSL 4.0.3) via docs.rs's
+# rendered source: neither passes `no-apps`, and both still use the
+# `$`-bearing sentinel unconditionally on Windows, so there is no upstream
+# version to bump to that already carries either half of this fix.
+# openssl-sys's own build script (`find_vendored.rs`) exposes no env var to
+# inject extra `Configure` arguments or override this value (only
+# `OPENSSL_CONFIG_DIR`, which `openssl-src` itself ignores on Windows — see
+# the `else` branch this patch's windows branch sits beside in `src/lib.rs`).
+# A `[patch.crates-io]` fork is therefore the narrowest available fix,
+# following the same pattern as `sqlx-core` above.
+#
+# `agent-harbor/openssl-src-no-apps-windows-patch` is seeded from the exact
+# crates.io-published tree for 300.6.1+3.6.3 (which `.cargo_vcs_info.json`
+# records as alexcrichton/openssl-src-rs@64c38cc48205400720199476aff8a780f98d167d,
+# "Update to openssl 3.6.3 (#284)"). Pinned by commit so `cargo`'s automatic
+# git-submodule fetch (the vendored `openssl/` tree) resolves
+# deterministically; see that repo's commit history for the upstream-vs-
+# patch diff (first commit tried `no-apps` alone, confirmed insufficient by
+# a real build still failing on `crypto/aes/aes_cfb.c`; second commit is the
+# one referenced below).
+openssl-src = { git = "https://github.com/agent-harbor/openssl-src-no-apps-windows-patch", rev = "c506342c65ad0c77722627347cf707f7d1f522c8" }
+
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a
 # deliberately memory-hard, CPU-heavy KDF; compiled unoptimized it runs ~10-50x
 # slower (≈11s per 64 MiB derivation on an older core), so credential tests that

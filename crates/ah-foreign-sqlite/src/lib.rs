@@ -17,7 +17,10 @@
 //!
 //! - **Read-only** (`SQLITE_OPEN_READ_ONLY`), optionally **immutable**
 //!   (`immutable=1`, <https://www.sqlite.org/uri.html#uriimmutable>) for a
-//!   snapshot read that must not touch the `-wal`/`-shm` files. `ATTACH` is
+//!   snapshot read that must not touch the `-wal`/`-shm` files, or
+//!   **without side files** ([`ForeignOpenMode::NoSideFiles`]), for a
+//!   third-party agent's session store that must be left exactly as it was
+//!   found: no `-wal` or `-shm` file created, none written. `ATTACH` is
 //!   disabled (`SQLITE_LIMIT_ATTACHED = 0`), so the connection cannot reach a
 //!   second, writable file either.
 //! - **`SQLITE_DBCONFIG_DEFENSIVE`** on
@@ -86,6 +89,41 @@ pub enum ForeignOpenMode {
     /// an immutable read see an inconsistent file; the hardening still
     /// contains that, it only turns it into an error.
     Immutable,
+    /// Read-only, and leaving the directory exactly as it was: no file is
+    /// created beside the database and none is written. For a store a
+    /// third-party agent owns (its session stores), which Agent Harbor must
+    /// leave as it found it (`specs/Fleet-Session-Archive.md`, "read-only on
+    /// native stores").
+    ///
+    /// [`ForeignOpenMode::ReadOnly`] does not give that. A read-only
+    /// connection to a WAL-mode database creates the `-wal` and `-shm` files
+    /// when they are missing, and writes the WAL index into an existing
+    /// `-shm` (<https://www.sqlite.org/wal.html#readonly>). This mode picks
+    /// the open by what is beside the file:
+    ///
+    /// - **A `-wal` file**: a writer is running, or one stopped without a
+    ///   clean close. The file is opened read-only with `readonly_shm=1`
+    ///   (<https://www.sqlite.org/uri.html#urireadonlyshm>), which reads the
+    ///   WAL through the existing `-shm` without writing it (SQLite 3.22+
+    ///   rebuilds a stale index in private memory). The read is current,
+    ///   committed WAL frames included. When the `-shm` file is missing or
+    ///   cannot be opened, the connection falls back to an immutable
+    ///   snapshot of the main file. That snapshot misses the frames of that
+    ///   `-wal`. A writer always has its `-shm`, so this case is a store whose
+    ///   `-shm` was deleted.
+    /// - **No `-wal` file, WAL-mode header** (bytes 18 and 19 are 2,
+    ///   <https://www.sqlite.org/fileformat.html#file_format_version_numbers>):
+    ///   no connection is open, because every connection to a WAL database
+    ///   holds the `-wal` open. The main file is the whole database, read as
+    ///   an immutable snapshot, which opens no side file.
+    /// - **A rollback-journal database**: a plain read-only open, which
+    ///   creates nothing and honours the locks of a concurrent writer.
+    ///
+    /// The `-wal` check and the open are not atomic. A writer that starts in
+    /// between can make the immutable read see an inconsistent file, which
+    /// the hardening turns into an error; the next read sees the writer's
+    /// `-wal`.
+    NoSideFiles,
 }
 
 /// The whole-file structural scan run before the connection is returned.
@@ -137,6 +175,14 @@ impl ForeignOpenOptions {
     /// The same options, opened with `immutable=1`.
     pub const fn immutable(mut self) -> Self {
         self.mode = ForeignOpenMode::Immutable;
+        self
+    }
+
+    /// The same options, creating and writing no file beside the database
+    /// ([`ForeignOpenMode::NoSideFiles`]). Every reader of a third-party
+    /// agent's session store opens it this way.
+    pub const fn without_side_files(mut self) -> Self {
+        self.mode = ForeignOpenMode::NoSideFiles;
         self
     }
 
@@ -263,21 +309,17 @@ pub fn open_foreign_sqlite(
     options: ForeignOpenOptions,
 ) -> Result<Connection, ForeignSqliteError> {
     let absolute = begin_foreign_open(path)?;
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = match options.mode {
-        ForeignOpenMode::ReadOnly => Connection::open_with_flags(&absolute, flags),
-        ForeignOpenMode::Immutable => {
-            flags |= OpenFlags::SQLITE_OPEN_URI;
-            let uri = immutable_uri(&absolute)?;
-            Connection::open_with_flags(uri.as_str(), flags)
-        }
-    }
-    .map_err(|source| ForeignSqliteError::Open {
-        path: absolute.clone(),
-        source,
-    })?;
-
-    harden(&connection, &absolute, Access::ReadOnly)?;
+    let (connection, opened) = match options.mode {
+        ForeignOpenMode::ReadOnly => (
+            open_hardened_read_only(&absolute, ReadOnlyOpen::Plain)?,
+            ReadOnlyOpen::Plain,
+        ),
+        ForeignOpenMode::Immutable => (
+            open_hardened_read_only(&absolute, ReadOnlyOpen::Immutable)?,
+            ReadOnlyOpen::Immutable,
+        ),
+        ForeignOpenMode::NoSideFiles => open_without_side_files(&absolute)?,
+    };
     match options.integrity {
         // An empty list would check nothing; it falls back to the whole file
         // rather than silently becoming the polling setting.
@@ -309,10 +351,118 @@ pub fn open_foreign_sqlite(
     tracing::debug!(
         path = %absolute.display(),
         mode = ?options.mode,
+        opened = ?opened,
         integrity = ?options.integrity,
         "opened foreign SQLite database with untrusted-file hardening"
     );
     Ok(connection)
+}
+
+/// How a read-only connection addresses the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOnlyOpen {
+    /// `SQLITE_OPEN_READ_ONLY` on the path.
+    Plain,
+    /// `file:…?mode=ro&readonly_shm=1`: the WAL is read through the `-shm`
+    /// file, which is opened read-only and never created.
+    ReadOnlyShm,
+    /// `file:…?mode=ro&immutable=1`: no locks, no `-wal`, no `-shm`.
+    Immutable,
+}
+
+/// Open `absolute` read-only as `how` says, and apply the hardening.
+fn open_hardened_read_only(
+    absolute: &Path,
+    how: ReadOnlyOpen,
+) -> Result<Connection, ForeignSqliteError> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = match how {
+        ReadOnlyOpen::Plain => Connection::open_with_flags(absolute, flags),
+        ReadOnlyOpen::ReadOnlyShm | ReadOnlyOpen::Immutable => {
+            flags |= OpenFlags::SQLITE_OPEN_URI;
+            let query = if how == ReadOnlyOpen::Immutable {
+                "mode=ro&immutable=1"
+            } else {
+                "mode=ro&readonly_shm=1"
+            };
+            let uri = file_uri(absolute, query)?;
+            Connection::open_with_flags(uri.as_str(), flags)
+        }
+    }
+    .map_err(|source| ForeignSqliteError::Open {
+        path: absolute.to_path_buf(),
+        source,
+    })?;
+    harden(&connection, absolute, Access::ReadOnly)?;
+    Ok(connection)
+}
+
+/// `<absolute><suffix>`: the `-wal` or `-shm` file beside a database.
+fn side_file(absolute: &Path, suffix: &str) -> PathBuf {
+    let mut name = absolute.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Whether the database header says WAL mode: the file format write and
+/// read versions (bytes 18 and 19) are 2 in a WAL database and 1 in a
+/// rollback-journal one
+/// (<https://www.sqlite.org/fileformat.html#file_format_version_numbers>).
+/// A file too short to have a header, or that cannot be read, is not.
+fn has_wal_mode_header(absolute: &Path) -> bool {
+    use std::io::Read as _;
+    let mut header = [0u8; 20];
+    std::fs::File::open(absolute)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|()| header[18] == 2 || header[19] == 2)
+}
+
+/// The [`ForeignOpenMode::NoSideFiles`] open (its documentation gives the
+/// rules), hardened, with the way it was opened.
+fn open_without_side_files(
+    absolute: &Path,
+) -> Result<(Connection, ReadOnlyOpen), ForeignSqliteError> {
+    // `symlink_metadata`: a dangling `-wal` symlink is still a `-wal` SQLite
+    // would open (and refuse), so it must not select the snapshot.
+    if std::fs::symlink_metadata(side_file(absolute, "-wal")).is_err() {
+        let how = if has_wal_mode_header(absolute) {
+            ReadOnlyOpen::Immutable
+        } else {
+            ReadOnlyOpen::Plain
+        };
+        return Ok((open_hardened_read_only(absolute, how)?, how));
+    }
+    let connection = open_hardened_read_only(absolute, ReadOnlyOpen::ReadOnlyShm)?;
+    // SQLite opens the `-wal` and `-shm` at the first read, not at the open:
+    // read the header's schema cookie, which takes a read transaction and
+    // parses nothing, to learn whether the shared memory can be used.
+    match connection.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
+        Ok(_) => Ok((connection, ReadOnlyOpen::ReadOnlyShm)),
+        // A missing `-shm` (`SQLITE_CANTOPEN`, since `readonly_shm` never
+        // creates it), or one that cannot be used read-only
+        // (`SQLITE_READONLY_*`).
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::ReadOnly)
+            ) =>
+        {
+            drop(connection);
+            tracing::debug!(
+                path = %absolute.display(),
+                %error,
+                "the -shm of a WAL database is unusable read-only; reading an immutable snapshot"
+            );
+            Ok((
+                open_hardened_read_only(absolute, ReadOnlyOpen::Immutable)?,
+                ReadOnlyOpen::Immutable,
+            ))
+        }
+        Err(source) => Err(ForeignSqliteError::Open {
+            path: absolute.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 /// Open the foreign database at `path` **read-write**, with every setting of
@@ -388,9 +538,9 @@ fn absolute_path(path: &Path) -> Result<PathBuf, ForeignSqliteError> {
         })
 }
 
-/// `file:///…?mode=ro&immutable=1` for an absolute path
+/// `file:///…?<query>` for an absolute path
 /// (<https://www.sqlite.org/uri.html>).
-fn immutable_uri(absolute: &Path) -> Result<url::Url, ForeignSqliteError> {
+fn file_uri(absolute: &Path, query: &str) -> Result<url::Url, ForeignSqliteError> {
     let mut uri = url::Url::from_file_path(absolute).map_err(|()| ForeignSqliteError::Path {
         path: absolute.to_path_buf(),
         source: std::io::Error::new(
@@ -398,7 +548,7 @@ fn immutable_uri(absolute: &Path) -> Result<url::Url, ForeignSqliteError> {
             "the path cannot be expressed as a file: URI",
         ),
     })?;
-    uri.set_query(Some("mode=ro&immutable=1"));
+    uri.set_query(Some(query));
     Ok(uri)
 }
 

@@ -789,6 +789,9 @@ pub(crate) mod tests {
         assert!(!entry("session-sentinel", vec![0]).is_live());
         assert!(!entry("session-sentinel", vec![1]).is_live());
         assert!(!entry("session-sentinel", vec![]).is_live());
+        // A live host is probed only on Unix (`rustdesk_provider::pid_alive`,
+        // which counts no process live elsewhere).
+        #[cfg(unix)]
         assert!(entry("session-self", vec![std::process::id()]).is_live());
     }
 

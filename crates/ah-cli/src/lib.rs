@@ -154,6 +154,20 @@ pub mod workspace_enrollment;
 pub mod workspace_materialize;
 pub mod workspace_migrate;
 
+/// Run `f` on the stack `ah`'s own `main` parses its command line on
+/// (`ah_core::async_entrypoint::run_on_entrypoint_stack`), for a unit test
+/// that builds, parses or renders the whole `ah` command tree ([`Cli`]).
+///
+/// In a debug build that recursion needs more than the 2 MiB a test thread
+/// gets, and on Windows, whose frames are larger, such a test overflowed its
+/// stack and aborted; `ah` itself never runs Clap on a smaller stack. Panics
+/// inside `f` reach the test as they would have without the extra thread.
+#[cfg(test)]
+pub(crate) fn on_ah_main_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-test", f)
+        .expect("spawn the thread a test runs the ah command tree on")
+}
+
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;
     fn to_config_json(&self) -> serde_json::Value;
