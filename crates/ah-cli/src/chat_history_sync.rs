@@ -27,9 +27,10 @@ use std::time::Duration;
 use ah_local_db::chat_history::{
     BackfillSweepState, ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatSurface,
     CompleteListing, EncryptedChatHistoryStore, EnvelopeInput, EnvelopePage, PageComparison,
-    SyncAccountState, SyncFailureKind, SyncQueueOptions, SyncReadFailure, SyncReadStored,
-    SyncReadWrite, UpsertChatSessionRequest, account_key_for_email, canonical_remote_time,
-    email_of_account_key, format_chat_timestamp, parse_chat_timestamp, sync_conversation_id,
+    SweepReason, SyncAccountState, SyncFailureKind, SyncQueueOptions, SyncReadFailure,
+    SyncReadStored, SyncReadWrite, UpsertChatSessionRequest, account_key_for_email,
+    canonical_remote_time, email_of_account_key, format_chat_timestamp, parse_chat_timestamp,
+    sync_conversation_id,
 };
 use chrono::{DateTime, Utc};
 
@@ -40,6 +41,7 @@ use crate::chat_history_cmd::{
 use crate::cloud_coding::{
     self, BackfillFailure, BackfillHostSession, BackfillPacing, BackfillThrottleStop,
     EnvelopePageRequest, EnvelopePageResponse, FetchConversationsResponse, FetchItem,
+    HostFailureKind,
 };
 
 /// `δ`, the watermark margin (spec §5.2; a first guess, §10 question 7).
@@ -78,10 +80,60 @@ pub(crate) struct SweepSettings<'a> {
     pub(crate) progress: bool,
 }
 
+/// Which request of a sweep a failure came from: the reason of an RPC
+/// `-32603` depends on it (a failed listing is `listing-failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostRequest {
+    Listing,
+    Read,
+}
+
+/// The reason of a failed host request, and the limit that elapsed when one
+/// did (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons"). Decided
+/// from the JSON-RPC code the host answered with, or from the type of the
+/// RPC client's error, never from a message.
+pub(crate) fn reason_of_host_failure(
+    err: &anyhow::Error,
+    request: HostRequest,
+) -> (SweepReason, Option<u64>) {
+    if let Some(rpc) = cloud_coding::automation_rpc_error(err) {
+        return match rpc.code {
+            cloud_coding::RPC_AUTHENTICATION_FAILED => (SweepReason::SignedOut, None),
+            cloud_coding::RPC_BROWSER_UNAVAILABLE => {
+                // `data.timeoutMs`, rounded up to whole seconds.
+                let limit = rpc
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("timeoutMs"))
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|ms| ms.div_ceil(1000));
+                (SweepReason::BrowserUnreachable, limit)
+            }
+            cloud_coding::RPC_INTERNAL_ERROR if request == HostRequest::Listing => {
+                (SweepReason::ListingFailed, None)
+            }
+            _ => (SweepReason::HostError, None),
+        };
+    }
+    match cloud_coding::host_transport_error(err) {
+        Some(transport) => match transport.kind {
+            HostFailureKind::CallTimeout => (SweepReason::TimedOut, transport.timeout_secs),
+            HostFailureKind::Start | HostFailureKind::NotReady | HostFailureKind::Exited => {
+                (SweepReason::BrowserUnreachable, transport.timeout_secs)
+            }
+        },
+        None => (SweepReason::HostError, None),
+    }
+}
+
 /// Why a sweep ended early.
 #[derive(Debug, Clone)]
 pub(crate) struct SweepStop {
     pub(crate) outcome: SweepOutcome,
+    /// Why (never `None`: a stop is never `ok`).
+    pub(crate) reason: SweepReason,
+    /// The limit of a `browser-unreachable` or `timed-out` stop, when known.
+    pub(crate) timeout_secs: Option<u64>,
     pub(crate) message: String,
     /// The JSON-RPC code the automation host answered with, if it did.
     pub(crate) code: Option<i32>,
@@ -91,38 +143,38 @@ pub(crate) struct SweepStop {
 }
 
 impl SweepStop {
-    fn from_rpc(err: &anyhow::Error) -> Self {
-        let outcome = if cloud_coding::is_authentication_error(err) {
-            SweepOutcome::NotAuthenticated
-        } else {
-            SweepOutcome::Error
-        };
+    fn with_reason(reason: SweepReason, message: String) -> Self {
         Self {
-            outcome,
-            message: format!("{err:#}"),
-            code: cloud_coding::automation_rpc_error(err).map(|e| e.code),
-            write_nothing: false,
-        }
-    }
-
-    fn error(message: String) -> Self {
-        Self {
-            outcome: SweepOutcome::Error,
+            outcome: SweepOutcome::of_reason(Some(reason)),
+            reason,
+            timeout_secs: None,
             message,
             code: None,
             write_nothing: false,
         }
     }
 
-    fn identity(message: String) -> Self {
+    pub(crate) fn from_rpc(err: &anyhow::Error, request: HostRequest) -> Self {
+        let (reason, timeout_secs) = reason_of_host_failure(err, request);
+        Self {
+            timeout_secs,
+            code: cloud_coding::automation_rpc_error(err).map(|e| e.code),
+            ..Self::with_reason(reason, format!("{err:#}"))
+        }
+    }
+
+    fn identity(reason: SweepReason, message: String) -> Self {
         Self {
             write_nothing: true,
-            ..Self::error(message)
+            ..Self::with_reason(reason, message)
         }
     }
 
     fn store(what: &str, err: &ah_local_db::ChatHistoryError) -> Self {
-        Self::error(format!("Failed to {what}: {err:#}"))
+        Self::with_reason(
+            SweepReason::StoreError,
+            format!("Failed to {what}: {err:#}"),
+        )
     }
 }
 
@@ -130,6 +182,11 @@ impl SweepStop {
 #[derive(Debug, Default)]
 pub(crate) struct SyncSweep {
     pub(crate) account_email: Option<String>,
+    /// The email resolved under the rules of §4.1.1 (lowercased), for the
+    /// profile's recorded outcome (`last_account_email`, §7.1). `None` when
+    /// none was resolved, unlike [`Self::account_email`], which starts as the
+    /// profile's recorded email for the report.
+    pub(crate) resolved_email: Option<String>,
     /// The account key, once the account is known.
     pub(crate) account_key: Option<String>,
     /// Distinct conversations listed by this sweep.
@@ -188,6 +245,45 @@ fn open_window(state: &BackfillSweepState, now: DateTime<Utc>) -> Option<String>
     let until = state.throttled_until.as_deref()?;
     let parsed = DateTime::parse_from_rfc3339(until).ok()?.with_timezone(&Utc);
     (parsed > now).then(|| until.to_string())
+}
+
+/// Providers whose email comes only from the provider session
+/// (`specs/Chat-History-Sync-State.md` §4.1.1): ChatGPT `user.email`, Claude
+/// `account.email_address`.
+const SESSION_EMAIL_PROVIDERS: [&str; 2] = ["chatgpt", "claude"];
+
+/// The profile's recorded email for a sweep whose provider reported none,
+/// when §4.1.1 allows it.
+///
+/// - ChatGPT and Claude: only when the session gave a provider user id, and
+///   the `chat_sync_accounts` rows recording that user id for the provider
+///   all have the account key of the recorded email, and at least one does.
+///   A recorded email is otherwise not evidence of the signed-in account: it
+///   may be another provider's, or the previous session's.
+/// - Gemini and Grok: the recorded email (the login label is their only
+///   source, and it gave none this time).
+async fn recorded_email_fallback(
+    store: &EncryptedChatHistoryStore,
+    provider: &str,
+    recorded: Option<&str>,
+    provider_user_id: Option<&str>,
+) -> Result<Option<String>, SweepStop> {
+    let Some(recorded) = recorded.map(str::trim).filter(|e| !e.is_empty()) else {
+        return Ok(None);
+    };
+    if !SESSION_EMAIL_PROVIDERS.contains(&provider) {
+        return Ok(Some(recorded.to_string()));
+    }
+    let Some(user_id) = provider_user_id else {
+        return Ok(None);
+    };
+    let keys = store
+        .sync_accounts_with_user_id(provider, user_id)
+        .await
+        .map_err(|e| SweepStop::store("read the recorded accounts", &e))?;
+    let expected = account_key_for_email(Some(recorded));
+    let confirmed = !keys.is_empty() && keys.iter().all(|key| *key == expected);
+    Ok(confirmed.then(|| recorded.to_string()))
 }
 
 fn pacing(settings: &SweepSettings<'_>, sweep: &SyncSweep) -> BackfillPacing {
@@ -276,48 +372,69 @@ async fn sweep_with_host(
         pacing(settings, sweep),
     )
     .await
-    .map_err(|e| SweepStop::from_rpc(&e))?;
+    .map_err(|e| SweepStop::from_rpc(&e, HostRequest::Listing))?;
     sweep.listing_source = Some(first.listing_source.clone().unwrap_or_else(|| "api".into()));
-    let email = first
-        .account_email
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(String::from)
-        .or_else(|| settings.metadata_email.map(String::from));
-    sweep.account_email = email.clone();
-    let Some(email) = email else {
-        return Err(SweepStop::identity(
-            "account identity unknown: neither the provider session nor the profile's \
-             recorded email names the signed-in account, so nothing was read or recorded"
-                .to_string(),
-        ));
-    };
-    let key = account_key_for_email(Some(&email));
     let provider_user_id = first
         .provider_user_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(String::from);
+    // §4.1.1: the email the provider reported, else the profile's recorded
+    // one where the rules allow it. Only a reported email is recorded.
+    let reported = first
+        .account_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(String::from);
+    let email = match &reported {
+        Some(email) => Some(email.clone()),
+        None => {
+            recorded_email_fallback(
+                store,
+                provider,
+                settings.metadata_email,
+                provider_user_id.as_deref(),
+            )
+            .await?
+        }
+    };
+    sweep.account_email = email.clone();
+    let Some(email) = email else {
+        return Err(SweepStop::identity(
+            SweepReason::AccountUnknown,
+            "account identity unknown: the provider session names no account email, and the \
+             profile's recorded email cannot be confirmed for this session, so nothing was read \
+             or recorded"
+                .to_string(),
+        ));
+    };
+    sweep.resolved_email = Some(email.to_lowercase());
+    let key = account_key_for_email(Some(&email));
     if let Some(user_id) = &provider_user_id {
         let keys = store
             .sync_accounts_with_user_id(provider, user_id)
             .await
             .map_err(|e| SweepStop::store("read the recorded accounts", &e))?;
         if let Some(old) = keys.iter().find(|k| **k != key) {
-            return Err(SweepStop::identity(format!(
-                "the account's email changed: this {provider} account was recorded as {}, and \
-                 the session now reports {}; nothing was recorded (re-keying the earlier \
-                 conversations is an operator decision, specs/Chat-History-Sync-State.md §10 \
-                 question 5)",
-                email_of_account_key(old).unwrap_or(old),
-                email.to_lowercase()
-            )));
+            return Err(SweepStop::identity(
+                SweepReason::AccountEmailChanged,
+                format!(
+                    "the account's email changed: this {provider} account was recorded as {}, and \
+                     the session now reports {}; nothing was recorded (re-keying the earlier \
+                     conversations is an operator decision, specs/Chat-History-Sync-State.md §10 \
+                     question 5)",
+                    email_of_account_key(old).unwrap_or(old),
+                    email.to_lowercase()
+                ),
+            ));
         }
     }
     sweep.account_key = Some(key.clone());
-    persist_profile_metadata_email(settings.profile_path, provider, &email);
+    if let Some(reported) = &reported {
+        persist_profile_metadata_email(settings.profile_path, provider, reported);
+    }
     if initial_key.as_deref() != Some(key.as_str()) && !settings.ignore_throttle {
         let state = store
             .get_account_throttle(provider, &key)
@@ -407,7 +524,7 @@ async fn sweep_with_host(
             Ok(answer) => answer,
             Err(err) => {
                 sweep.deferred_count = queue.len() - settled;
-                return Err(SweepStop::from_rpc(&err));
+                return Err(SweepStop::from_rpc(&err, HostRequest::Read));
             }
         };
         let read_at = Utc::now();
@@ -735,8 +852,11 @@ async fn one_listing(
                 match list_page(host, settings, &request, pacing(settings, sweep)).await {
                     Ok(page) => page,
                     Err(err) => {
-                        if cloud_coding::is_authentication_error(&err) {
-                            return Err(SweepStop::from_rpc(&err));
+                        // A signed-out page ends the sweep; any other
+                        // failure of a later page ends only the listing.
+                        let stop = SweepStop::from_rpc(&err, HostRequest::Listing);
+                        if stop.reason == SweepReason::SignedOut {
+                            return Err(stop);
                         }
                         sweep.listing_error = Some(format!("{err:#}"));
                         return Ok(ListingEnd::Failed);
@@ -979,7 +1099,10 @@ async fn store_read(
             )
             .await
             .map_err(|e| {
-                SweepStop::error(format!("Failed to store session {session_id}: {e:#}"))
+                SweepStop::with_reason(
+                    SweepReason::StoreError,
+                    format!("Failed to store session {session_id}: {e:#}"),
+                )
             })?;
         match stored {
             SyncReadStored::Written { .. } => {
@@ -1047,6 +1170,102 @@ async fn store_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rpc(code: i32, message: &str, data: Option<serde_json::Value>) -> anyhow::Error {
+        anyhow::Error::new(cloud_coding::AutomationRpcError {
+            code,
+            message: message.to_string(),
+            data,
+        })
+        .context("invented call context")
+    }
+
+    fn transport(kind: HostFailureKind, message: &str, secs: Option<u64>) -> anyhow::Error {
+        anyhow::Error::new(cloud_coding::HostTransportError {
+            kind,
+            message: message.to_string(),
+            timeout_secs: secs,
+        })
+    }
+
+    /// HBR7 (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons"): the
+    /// reason comes from the code or the error's type; a message that names
+    /// another reason changes nothing.
+    #[test]
+    fn reasons_follow_codes_and_types_not_messages() {
+        use HostRequest::{Listing, Read};
+        let mimic = "Not authenticated: timed out; browser unavailable; AuthenticationFailed";
+        let cases = [
+            (
+                rpc(-32003, "invented signed-out page", None),
+                Listing,
+                SweepReason::SignedOut,
+                None,
+            ),
+            (
+                rpc(
+                    -32006,
+                    mimic,
+                    Some(serde_json::json!({"stage": "attach", "timeoutMs": 29_001})),
+                ),
+                Read,
+                SweepReason::BrowserUnreachable,
+                Some(30),
+            ),
+            (
+                rpc(-32603, mimic, None),
+                Listing,
+                SweepReason::ListingFailed,
+                None,
+            ),
+            (rpc(-32603, mimic, None), Read, SweepReason::HostError, None),
+            (
+                rpc(-32001, mimic, None),
+                Listing,
+                SweepReason::HostError,
+                None,
+            ),
+            (
+                transport(HostFailureKind::NotReady, mimic, Some(120)),
+                Listing,
+                SweepReason::BrowserUnreachable,
+                Some(120),
+            ),
+            (
+                transport(HostFailureKind::Start, mimic, None),
+                Read,
+                SweepReason::BrowserUnreachable,
+                None,
+            ),
+            (
+                transport(HostFailureKind::Exited, mimic, None),
+                Read,
+                SweepReason::BrowserUnreachable,
+                None,
+            ),
+            (
+                transport(HostFailureKind::CallTimeout, "Not authenticated", Some(240)),
+                Listing,
+                SweepReason::TimedOut,
+                Some(240),
+            ),
+            (
+                anyhow::anyhow!("{mimic}"),
+                Listing,
+                SweepReason::HostError,
+                None,
+            ),
+        ];
+        for (err, request, reason, limit) in cases {
+            assert_eq!(
+                reason_of_host_failure(&err, request),
+                (reason, limit),
+                "{err:#}"
+            );
+            let stop = SweepStop::from_rpc(&err, request);
+            assert_eq!(stop.outcome, SweepOutcome::of_reason(Some(reason)));
+        }
+    }
 
     #[test]
     fn watermark_margin_is_ten_minutes() {

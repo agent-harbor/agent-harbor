@@ -896,14 +896,14 @@ mod tests {
         ));
 
         // Negative control: forward-only hosts other than the token endpoint
-        // hosts of held logins (decision Q26) are in neither the set nor the
-        // constraints.
+        // hosts (decision Q26) and agy's identity host (Q32) are in neither
+        // the set nor the constraints.
         let forward_only: BTreeSet<&str> = AgentSoftware::all()
             .iter()
             .flat_map(|agent| agent.provider_model().production_redirect_hosts())
             .filter(|host| host.forward_only)
             .map(|host| host.host)
-            .filter(|host| !ah_domain_types::REMOTE_PROXY_AUTH_HOSTS.contains(host))
+            .filter(|host| !ah_domain_types::remote_proxy_optional_ca_hosts().any(|h| h == *host))
             .collect();
         assert!(!forward_only.is_empty(), "the table has forward-only hosts");
         for host in forward_only {
@@ -922,9 +922,15 @@ mod tests {
         assert!(verify_leaf(&ca, "api.anthropic.com").is_ok());
         assert!(verify_leaf(&ca, "auth.x.ai").is_ok());
         assert!(verify_leaf(&ca, "auth.openai.com").is_ok());
+        assert!(verify_leaf(&ca, "oauth2.googleapis.com").is_ok());
+        assert!(verify_leaf(&ca, "www.googleapis.com").is_ok());
         assert_name_constraint_violation(
-            verify_leaf(&ca, "oauth2.googleapis.com"),
-            "oauth2.googleapis.com leaf",
+            verify_leaf(&ca, "play.googleapis.com"),
+            "play.googleapis.com leaf",
+        );
+        assert_name_constraint_violation(
+            verify_leaf(&ca, "antigravity-unleash.goog"),
+            "antigravity-unleash.goog leaf",
         );
     }
 

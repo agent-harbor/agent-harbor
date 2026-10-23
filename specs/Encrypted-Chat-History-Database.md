@@ -878,7 +878,7 @@ in a later one is not counted as failed.
 
 #### Reasons
 
-> **Status:** ☐ Planned (HBR7). Consumed by `ah
+> **Status:** ✓ Implemented (HBR7, 2026-10-23). Consumed by `ah
 chat-history status` ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
 > §7.1).
 
@@ -888,19 +888,19 @@ per cause without showing the error text. The CLI decides the reason from
 where the failure arose and from the RPC error code, never by matching
 message text.
 
-| `reason`                | Outcome             | Decided by                                                                                                                           | Data          |
-| ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
-| `signed-out`            | `not-authenticated` | RPC `-32003`                                                                                                                         |               |
-| `no-cookies`            | `no-cookies`        | the profile holds no cookies for the provider                                                                                        |               |
-| `throttled`             | `throttled`         | a throttle stop, throttled reads, or an open window (§6.6)                                                                           | `until`       |
-| `incomplete`            | `partial`           | failed reads, deferred reads, scraped conversations or a page listing (the `partial` row above)                                      |               |
-| `browser-unreachable`   | `error`             | the CLI could not start the automation host, the host did not report ready in time, or exited; or the host answered `-32006` (below) | `timeoutSecs` |
-| `timed-out`             | `error`             | a request to the host was not answered within the CLI's `--timeout`                                                                  | `timeoutSecs` |
-| `listing-failed`        | `error`             | RPC `-32603` from a listing on a page the re-check sees as signed in (§6.5 "Login check after the listing")                          |               |
-| `account-unknown`       | `error`             | no account email could be resolved (Chat-History-Sync-State.md §4.1.1)                                                               |               |
-| `account-email-changed` | `error`             | the provider user id is recorded under another email (Chat-History-Sync-State.md §4.1)                                               |               |
-| `store-error`           | `error`             | a store read or write failed, including a sweep state not recorded (§6.6)                                                            |               |
-| `host-error`            | `error`             | any other failure                                                                                                                    |               |
+| `reason`                | Outcome             | Decided by                                                                                                                                                                                                   | Data          |
+| ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
+| `signed-out`            | `not-authenticated` | RPC `-32003`                                                                                                                                                                                                 |               |
+| `no-cookies`            | `no-cookies`        | the profile holds no cookies for the provider                                                                                                                                                                |               |
+| `throttled`             | `throttled`         | a throttle stop, throttled reads, or an open window (§6.6)                                                                                                                                                   | `until`       |
+| `incomplete`            | `partial`           | failed reads, deferred reads, scraped conversations or a page listing (the `partial` row above)                                                                                                              |               |
+| `browser-unreachable`   | `error`             | the CLI could not start the automation host, the host did not report ready in time, or exited; or the host answered `-32006` (below)                                                                         | `timeoutSecs` |
+| `timed-out`             | `error`             | a request to the host was not answered within the CLI's `--timeout`                                                                                                                                          | `timeoutSecs` |
+| `listing-failed`        | `error`             | RPC `-32603` from a listing on a page the re-check sees as signed in (§6.5 "Login check after the listing")                                                                                                  |               |
+| `account-unknown`       | `error`             | no account email could be resolved (Chat-History-Sync-State.md §4.1.1)                                                                                                                                       |               |
+| `account-email-changed` | `error`             | the provider user id is recorded under another email (Chat-History-Sync-State.md §4.1); planned: only when that match is ambiguous, since an unambiguous one is re-keyed (Chat-History-Sync-State.md §4.1.2) |               |
+| `store-error`           | `error`             | a store read or write failed, including a sweep state not recorded (§6.6)                                                                                                                                    |               |
+| `host-error`            | `error`             | any other failure                                                                                                                                                                                            |               |
 
 The automation host answers **`-32006` (`BrowserUnavailable`)** when it
 cannot launch the profile's browser, attach to it, or load the

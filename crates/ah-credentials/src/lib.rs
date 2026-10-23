@@ -24,6 +24,7 @@ pub mod email_link;
 pub mod enrollment;
 pub mod error;
 pub mod forwarding_setup;
+pub mod google_login;
 pub mod health;
 pub mod held;
 pub mod held_placeholder;

@@ -302,9 +302,11 @@ impl CredentialKind {
     ///
     /// This check deliberately does not consult [`RefreshTokenSemantics::of`]:
     /// single-holder ownership is defined only for Codex ChatGPT and `grok
-    /// login` logins, so the proxy keeps refusing every other login that
-    /// carries a refresh token, reusable or not. Sync decisions use
-    /// [`CredentialKind::refresh_token_rotates`] instead.
+    /// login` logins, and the only reusable login the proxy serves is agy's
+    /// Google login, which it recognises before this check
+    /// ([`crate::google_login::GoogleLogin::of`], decision Q32); every other
+    /// login that carries a refresh token stays refused, reusable or not.
+    /// Sync decisions use [`CredentialKind::refresh_token_rotates`] instead.
     pub fn rotates_on_use(declared: Option<CredentialKind>, data: &serde_json::Value) -> bool {
         if matches!(
             declared,

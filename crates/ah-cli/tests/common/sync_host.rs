@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 pub const SYNC_HOST_SCRIPT: &str = r#"#!/bin/sh
 dir="$(cd "$(dirname "$0")" && pwd)"
 printf 'start\n' >> "$dir/starts.log"
+if [ -f "$dir/no-ready" ]; then sleep 3600; exit 0; fi
 printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
 while IFS= read -r request; do
   case "$request" in
@@ -57,6 +58,14 @@ while IFS= read -r request; do
   prof="$(printf '%s\n' "$request" | sed -n 's/.*"profilePath":"\([^"]*\)".*/\1/p')"
   prof="${prof##*/}"
   adir="$dir/answers/$prof"
+  # Per-profile failures: an exit, a request never answered, or a
+  # scripted JSON-RPC error object, for every request of the profile.
+  if [ -f "$adir/exit" ]; then exit 0; fi
+  if [ -f "$adir/hang" ]; then sleep 3600; exit 0; fi
+  if [ -f "$adir/error.json" ]; then
+    printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$(cat "$adir/error.json")"
+    continue
+  fi
   if [ "$kind" = list ]; then
     ctx="$(printf '%s\n' "$request" | sed -n 's/.*"context":"\([^"]*\)".*/\1/p')"
     case "$request" in *'"archived":true'*) arc=1 ;; *) arc=0 ;; esac
@@ -141,6 +150,44 @@ impl SyncHost {
     /// Answer the listing request named by `key` with a JSON-RPC error.
     pub fn fail_list(&self, profile: &str, key: &str) {
         let _ = std::fs::remove_file(self.profile_dir(profile).join(format!("list-{key}.json")));
+    }
+
+    /// Answer every request of `profile` with the JSON-RPC error `error`
+    /// (`{"code", "message", "data"?}`), as the real host does for a
+    /// signed-out page (`-32003`) or a browser that cannot start (`-32006`).
+    pub fn fail_profile(&self, profile: &str, error: &Value) {
+        std::fs::write(
+            self.profile_dir(profile).join("error.json"),
+            error.to_string(),
+        )
+        .expect("write an error answer");
+    }
+
+    /// Never answer a request of `profile` (a hung host).
+    pub fn hang_profile(&self, profile: &str) {
+        std::fs::write(self.profile_dir(profile).join("hang"), "").expect("write the hang hook");
+    }
+
+    /// Exit when a request of `profile` arrives (a host that died).
+    pub fn exit_on_profile(&self, profile: &str) {
+        std::fs::write(self.profile_dir(profile).join("exit"), "").expect("write the exit hook");
+    }
+
+    /// Start without ever reporting ready (`true`), or as usual (`false`).
+    pub fn never_ready(&self, on: bool) {
+        let path = self.dir.join("no-ready");
+        if on {
+            std::fs::write(path, "").expect("write the no-ready hook");
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Remove the failure hooks of `profile`.
+    pub fn heal_profile(&self, profile: &str) {
+        for name in ["error.json", "hang", "exit"] {
+            let _ = std::fs::remove_file(self.profile_dir(profile).join(name));
+        }
     }
 
     /// Answer reads of `id` with `result`.

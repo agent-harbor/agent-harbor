@@ -1687,6 +1687,12 @@ impl EncryptedChatHistoryStore {
             let _ = sqlx::query(alter).execute(pool).await;
         }
 
+        // HBR7: the per-profile outcome `status` reads
+        // (`specs/Chat-History-Sync-State.md` §7.1), added the same way.
+        for alter in status::STATUS_COLUMN_ALTERS {
+            let _ = sqlx::query(alter).execute(pool).await;
+        }
+
         // HBR6: the per-conversation sync tables, appended (never edited in
         // place, `specs/Chat-History-Sync-State.md` §6.1), then the
         // idempotent, key-free merge and seeding in one write transaction.
@@ -3269,6 +3275,14 @@ pub use sync::{
     SyncReadStored, SyncReadWrite, SyncStatusBlock, account_key_for_email, canonical_remote_time,
     email_of_account_key, envelope_aad, final_backoff_secs, is_sync_provider, sync_conversation_id,
     time_is_newer,
+};
+
+// What `ah chat-history status` reads (HBR7), kept in its own file.
+mod status;
+pub use status::{
+    AccountSyncSummary, AccountThrottleRow, BackfillOutcomeRecord, BackfillProfileStatus,
+    ChatSessionCount, ConflictingConversation, ConflictingSession, ERROR_DETAIL_MAX_CHARS,
+    SweepReason, error_detail,
 };
 
 // `AHH1` export/import bundles (HBR4), kept in their own file.

@@ -1691,7 +1691,11 @@ async function claudeEnvelopePage(s: SyncSession): Promise<EnvelopePage> {
     };
   }
   if (!listing.answered) {
-    return { ...(await settleFirstListingFailure(s, listing.error)), accountEmail: listing.email };
+    return {
+      ...(await settleFirstListingFailure(s, listing.error)),
+      accountEmail: listing.email,
+      providerUserId: listing.userId,
+    };
   }
   if (items.length === 0 && listing.allOrgsAnswered) {
     await settleListing(s.ctx, 'claude', { kind: 'empty' });

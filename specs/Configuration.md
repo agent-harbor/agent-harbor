@@ -1767,18 +1767,22 @@ The remote LLM API proxy agent launches route through
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
-| Key                          | Type    | Purpose                                                                                                                                                                                                                               | Default                        |
-| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `llm-proxy.url`              | string  | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                        | none (remote mode off)         |
-| `llm-proxy.server`           | string  | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                   | the server `ah login` resolves |
-| `llm-proxy.ca-sha256`        | string  | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                  | none                           |
-| `llm-proxy.allow-plain-http` | boolean | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token. | `false`                        |
+| Key                          | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
+| ---------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `llm-proxy.url`              | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
+| `llm-proxy.server`           | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
+| `llm-proxy.ca-sha256`        | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
+| `llm-proxy.allow-plain-http` | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
+| `llm-proxy.direct-agents`    | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
+| `llm-proxy.unserved-agents`  | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
 
 ```toml
 [llm-proxy]
 url = "https://proxy.example.com:18443"
 server = "home"
 # ca-sha256 = "…"
+# direct-agents = ["cursor-cli"]
+# unserved-agents = "direct"
 ```
 
 - Remote mode is active when `llm-proxy.url` is set, or when `--llm-api-proxy-url` is given
@@ -1804,7 +1808,14 @@ server = "home"
   ([Remote-LLM-Proxy.md § Device authentication](Remote-LLM-Proxy.md#device-authentication)).
 - `llm-proxy.allow-plain-http` is read by `ah servers proxy register`, `ah servers proxy
 service-token mint` and launches, whether or not remote mode is on; setting only this key
-  does not turn remote mode on. The server has its own key of the same name
+  does not turn remote mode on.
+- `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
+  (decision Q31,
+  [Remote-LLM-Proxy.md § Which agents remote mode applies to](Remote-LLM-Proxy.md#which-agents-remote-mode-applies-to-decision-q31)).
+  Neither turns remote mode on. A direct launch they select is the launch `ah` makes without
+  `llm-proxy.url`: the device's own login and the local capture proxy. Every other refusal
+  (token, CA, reachability, an account the proxy has but cannot present, an `--account` it
+  lacks) still fails the launch. The server has its own key of the same name
   ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)).
 
 ### `[llm-proxy]` Section (server)

@@ -982,8 +982,10 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   upstream URL leaves the route's origin are not forwarded on either path.
 - The route table is exactly the intercepted host set, the same set the CA's
   name constraints come from: the provider hosts plus the token endpoint
-  hosts of held logins (`auth.openai.com`, `auth.x.ai`), on which nothing is
-  forwarded (below). `--route HOST=URL` changes the upstream of a host
+  hosts of the logins the proxy refreshes (`auth.openai.com`, `auth.x.ai`,
+  `oauth2.googleapis.com`), on which nothing is forwarded (below), and agy's
+  identity host `www.googleapis.com`, on which only the user-info lookup of
+  an agy Google login is forwarded. `--route HOST=URL` changes the upstream of a host
   already in that set (for simulated providers in tests) and is refused for
   any other host; for an auth host it redirects the proxy's own refreshes of
   held logins and its fetches of the issuer's discovery document.
@@ -1023,6 +1025,19 @@ while it keeps serving everything else
 ([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes);
 `device_agent_refresh_is_answered_by_the_proxy_and_never_forwarded`,
 `held_logins_need_a_ca_that_permits_the_auth_hosts`).
+
+✓ **agy's Google login.** The service also serves an agy Google-account
+login without custody (Google refresh tokens do not rotate): it refreshes the
+access token at `oauth2.googleapis.com` itself, keeps it in memory, injects
+it on agy's Cloud Code hosts and for the user-info lookup on
+`www.googleapis.com` (every other path there is refused, `403`
+`remote_proxy_identity_path_refused`), and answers agy's own placeholder
+refresh on `oauth2.googleapis.com` like the other auth hosts. The CA check of
+the hosts added after the first CAs is per host: a CA that lacks the Google
+hosts refuses an agy Google session with
+`remote_proxy_ca_rotation_required` and keeps serving held Codex and grok
+logins ([Remote-LLM-Proxy.md § Google OAuth logins (agy)](Remote-LLM-Proxy.md#-google-oauth-logins-agy);
+`crates/llm-api-proxy/tests/remote_google_login.rs`).
 
 ### Remote-mode launch (device relay)
 

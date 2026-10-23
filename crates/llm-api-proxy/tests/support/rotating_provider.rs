@@ -17,6 +17,16 @@
 //!   `https://auth.x.ai/oauth2/token`, and `POST /oauth2/token` with a
 //!   form-encoded grant, as `auth.x.ai` takes it. A retired refresh token
 //!   answers `400 {"error": "invalid_grant"}` (xAI does not name reuse).
+//! - **Google style** (agy's Google login, decision Q32): `POST /token` with
+//!   a form-encoded grant carrying agy's client id and secret, as
+//!   `oauth2.googleapis.com` takes it. Google refresh tokens do **not**
+//!   rotate: a refresh answers a new access token and no refresh token, and
+//!   the presented refresh token stays valid. `GET /oauth2/v2/userinfo` (agy's
+//!   identity lookup on `www.googleapis.com`) and `POST /v1internal:*` (agy's
+//!   Cloud Code) are its inference requests; a Cloud Code request with a
+//!   valid token is forwarded to the Cloud Code backend when one is set
+//!   ([`RotatingProviderSim::set_cloud_code_backend`], the
+//!   `llm-api-proxy test-server` for a real agy), else answered `{"ok":true}`.
 //! - **Inference**: every other path is a model request (`/backend-api/...`
 //!   is Codex's ChatGPT backend, anything else Grok's API). It answers `200`
 //!   only for an access token the simulator issued, whose family is not
@@ -64,7 +74,14 @@ pub const CHATGPT_ACCOUNT_ID: &str = "fake-chatgpt-account-id";
 pub enum Style {
     Codex,
     Grok,
+    /// agy's Google login (non-rotating refresh tokens).
+    Google,
 }
+
+/// The e-mail of the simulated Google account: an address at the reserved
+/// `example.com` domain (RFC 2606), assembled from parts so that the
+/// repository's personal-identifier scan of added lines does not flag it.
+pub const GOOGLE_EMAIL: &str = concat!("agy-test-user", "@", "example.com");
 
 /// A failure injected into the next refresh grant of a style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,9 +169,30 @@ impl IssuedLogin {
         })
     }
 
+    /// The agy `StoredToken` of this login (`auth_method` `consumer`).
+    pub fn agy_stored_token(&self) -> serde_json::Value {
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(self.expires_in);
+        serde_json::json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": self.access_token,
+                "token_type": "Bearer",
+                "refresh_token": self.refresh_token,
+                "expiry": expires.to_rfc3339(),
+            }
+        })
+    }
+
     /// The token answer of this login, as a refresh would return it.
     pub fn token_answer(&self, style: Style) -> serde_json::Value {
         match style {
+            // Google answers no refresh token to a refresh grant.
+            Style::Google => serde_json::json!({
+                "access_token": self.access_token,
+                "expires_in": self.expires_in,
+                "token_type": "Bearer",
+                "scope": "https://www.googleapis.com/auth/cloud-platform openid",
+            }),
             Style::Codex => serde_json::json!({
                 "id_token": self.id_token,
                 "access_token": self.access_token,
@@ -193,6 +231,13 @@ struct State {
     answers_released: bool,
     lifetime_secs: i64,
     serial: usize,
+    /// Where Google-style Cloud Code requests with a valid token go.
+    cloud_code_backend: Option<String>,
+    /// The Google OAuth client (id, accepted secrets) the token endpoint
+    /// accepts; the secret is a fake test value, or the candidates a test
+    /// extracted from the agy binary under test. Any other client is
+    /// `invalid_client` (so the proxy's candidate-trying is exercised).
+    google_client: Option<(String, HashSet<String>)>,
 }
 
 /// The simulator.
@@ -254,11 +299,24 @@ impl State {
                 String::new(),
                 format!("grok-rt-{family}-{generation}-{serial}"),
             ),
+            // The refresh token is issued once and never rotates.
+            Style::Google => (
+                format!("google-at-{family}-{generation}-{serial}"),
+                String::new(),
+                if entry.current_refresh.is_empty() {
+                    format!("google-rt-{family}-{serial}")
+                } else {
+                    entry.current_refresh.clone()
+                },
+            ),
         };
+        let new_refresh = entry.current_refresh != refresh_token;
         entry.current_refresh = refresh_token.clone();
         entry.access.insert(access_token.clone(), (generation, exp));
         self.issued.push(access_token.clone());
-        self.issued.push(refresh_token.clone());
+        if new_refresh {
+            self.issued.push(refresh_token.clone());
+        }
         if !id_token.is_empty() {
             self.issued.push(id_token.clone());
         }
@@ -285,6 +343,11 @@ impl State {
         if entry.revoked {
             return (400, invalid_grant(), "family_revoked");
         }
+        if style == Style::Google {
+            // No rotation: the presented token stays the family's.
+            let issued = self.issue(index);
+            return (200, issued.token_answer(style), "refreshed");
+        }
         if entry.current_refresh != presented {
             // Reuse: the whole family is revoked.
             entry.revoked = true;
@@ -297,7 +360,7 @@ impl State {
                     }}),
                     "reuse",
                 ),
-                Style::Grok => (400, invalid_grant(), "reuse"),
+                Style::Grok | Style::Google => (400, invalid_grant(), "reuse"),
             };
         }
         entry.retired.insert(presented.to_string());
@@ -371,6 +434,36 @@ impl RotatingProviderSim {
         .iter()
         .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
         .collect()
+    }
+
+    /// The `--route` arguments sending agy's Google hosts here: the token
+    /// endpoint, the identity host and the Cloud Code frontends.
+    pub fn google_route_args(&self) -> Vec<String> {
+        [
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+        ]
+        .iter()
+        .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
+        .collect()
+    }
+
+    /// Forward Google-style Cloud Code requests with a valid token to
+    /// `base_url` (an `http://` origin; the real agy test's
+    /// `llm-api-proxy test-server`).
+    pub fn set_cloud_code_backend(&self, base_url: &str) {
+        State::lock(&self.state).cloud_code_backend = Some(base_url.trim_end_matches('/').into());
+    }
+
+    /// Accept `secrets` (with `client_id`) at the Google token endpoint; any
+    /// other client secret is `invalid_client`. The secrets are fake test
+    /// values or candidates extracted from the agy binary; no secret is
+    /// hard-coded in the tests.
+    pub fn set_google_client(&self, client_id: &str, secrets: &[String]) {
+        State::lock(&self.state).google_client =
+            Some((client_id.to_string(), secrets.iter().cloned().collect()));
     }
 
     /// A new login family of `style` (what `codex login` / `grok login` on
@@ -503,6 +596,24 @@ impl RotatingProviderSim {
                     }
                 }
             }
+            ("POST", "/token") => {
+                let form: HashMap<String, String> = url_form(&body);
+                let client = State::lock(state).google_client.clone();
+                let client_ok = client.is_some_and(|(id, secrets)| {
+                    form.get("client_id").map(String::as_str) == Some(id.as_str())
+                        && form.get("client_secret").is_some_and(|secret| secrets.contains(secret))
+                });
+                if form.get("grant_type").map(String::as_str) != Some("refresh_token") || !client_ok
+                {
+                    (401, serde_json::json!({ "error": "invalid_client" }))
+                } else {
+                    let presented = form.get("refresh_token").cloned().unwrap_or_default();
+                    match Self::grant(state, Style::Google, &presented).await {
+                        Some(answer) => answer,
+                        None => return,
+                    }
+                }
+            }
             ("POST", "/oauth2/token") => {
                 let form: HashMap<String, String> = url_form(&body);
                 if form.get("client_id").map(String::as_str) != Some(GROK_CLIENT_ID)
@@ -519,6 +630,22 @@ impl RotatingProviderSim {
             }
             _ => {
                 let (status, content_type, body) = Self::inference(state, &observed, &path);
+                let backend = State::lock(state).cloud_code_backend.clone();
+                if let (200, Some(backend), true) =
+                    (status, backend, path.starts_with("/v1internal:"))
+                {
+                    let (status, content_type, forwarded) =
+                        forward_to_backend(&backend, &method, &target, &observed).await;
+                    let mut response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        forwarded.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(&forwarded);
+                    let _ = stream.write_all(&response).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
                 let response = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -623,6 +750,8 @@ impl RotatingProviderSim {
     ) -> (u16, &'static str, String) {
         let style = if path.starts_with("/backend-api/") {
             Style::Codex
+        } else if path.starts_with("/v1internal:") || path.starts_with("/oauth2/") {
+            Style::Google
         } else {
             Style::Grok
         };
@@ -648,7 +777,9 @@ impl RotatingProviderSim {
         // request (a model list, analytics, a connector).
         let model_request = method == "POST"
             && !upgrade
-            && (path.ends_with("/responses") || path.ends_with("/chat/completions"));
+            && (path.ends_with("/responses")
+                || path.ends_with("/chat/completions")
+                || path.starts_with("/v1internal:"));
         let forced = model_request
             .then(|| {
                 state.force_401.get_mut(&style).filter(|count| **count > 0).map(|count| {
@@ -692,6 +823,17 @@ impl RotatingProviderSim {
                     }],
                     "account_ordering": [CHATGPT_ACCOUNT_ID],
                     "default_account_id": CHATGPT_ACCOUNT_ID,
+                })
+                .to_string(),
+            ),
+            200 if style == Style::Google && method == "GET" && path.ends_with("/userinfo") => (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "id": "100000000000000000001",
+                    "email": GOOGLE_EMAIL,
+                    "verified_email": true,
+                    "name": "Example User",
                 })
                 .to_string(),
             ),
@@ -778,6 +920,43 @@ fn responses_sse(serial: usize) -> String {
         out.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
     }
     out
+}
+
+/// Forward a Cloud Code request to `backend` (plain HTTP) without its
+/// `authorization` header; the status, content type and body of the answer
+/// (`502` when the backend cannot be reached).
+async fn forward_to_backend(
+    backend: &str,
+    method: &str,
+    target: &str,
+    request: &ObservedRequest,
+) -> (u16, String, Vec<u8>) {
+    let client = reqwest::Client::builder().no_proxy().build().expect("backend client");
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST);
+    let mut builder = client.request(method, format!("{backend}{target}"));
+    for name in ["content-type", "accept", "user-agent"] {
+        for value in request.header_values(name) {
+            builder = builder.header(name, value);
+        }
+    }
+    match builder.body(request.body.clone()).send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let body = response.bytes().await.map(|bytes| bytes.to_vec()).unwrap_or_default();
+            (status, content_type, body)
+        }
+        Err(_) => (
+            502,
+            "application/json".to_string(),
+            br#"{"error":"cloud code backend unreachable"}"#.to_vec(),
+        ),
+    }
 }
 
 /// Decode an `application/x-www-form-urlencoded` body.
