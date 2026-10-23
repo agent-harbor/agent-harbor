@@ -1564,6 +1564,85 @@ mod tests {
         assert_eq!(agent.active_redirect().await, CommandRedirect::Local);
     }
 
+    /// Write a stand-in for the command-trace shim into `dir` and return its path.
+    ///
+    /// The file is really handed to the dynamic loader of the spawned `/bin/sh`,
+    /// so it must be something the loader tolerates:
+    ///
+    /// * glibc's `ld.so` reports an unloadable `LD_PRELOAD` entry and carries on
+    ///   ("cannot be preloaded ... ignored"), so a few junk bytes suffice on
+    ///   Linux and keep the test free of any build dependency.
+    /// * macOS `dyld` instead ABORTS the process ("terminating because inserted
+    ///   dylib ... could not be loaded"), which `wait_for_exit` reports as `-1`.
+    ///   SIP normally hides this by scrubbing `DYLD_*` from protected binaries
+    ///   such as `/bin/sh`, but on a host with SIP disabled the variable
+    ///   survives and a junk file kills the "agent" before it runs. So on macOS
+    ///   the stand-in is a copy of a small, dependency-free system dylib
+    ///   (only `libSystem`) whose initialisers do nothing observable, which
+    ///   `dyld` loads cleanly whether or not SIP is enabled.
+    ///   See dyld(1) for `DYLD_INSERT_LIBRARIES` and
+    ///   <https://developer.apple.com/library/archive/documentation/Security/Conceptual/System_Integrity_Protection_Guide/RuntimeProtections/RuntimeProtections.html>
+    ///   for SIP's scrubbing of `DYLD_*` variables.
+    #[cfg(unix)]
+    fn write_stand_in_shim(dir: &std::path::Path) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            // Both trampoline dylibs have shipped in /usr/lib (outside the
+            // dyld shared cache) on every supported macOS release.
+            const CANDIDATES: &[&str] = &[
+                "/usr/lib/libobjc-trampolines.dylib",
+                "/usr/lib/libffi-trampolines.dylib",
+            ];
+            let source = CANDIDATES
+                .iter()
+                .map(std::path::Path::new)
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no loadable stand-in dylib found among {CANDIDATES:?}; this test \
+                         needs one to stand in for the command-trace shim under dyld"
+                    )
+                });
+            let shim = dir.join("libah_command_trace_shim.dylib");
+            std::fs::copy(source, &shim).expect("copy stand-in shim dylib");
+            shim
+        } else {
+            let shim = dir.join("libah_command_trace_shim.so");
+            std::fs::write(&shim, b"\x7fELF fake shim").expect("write shim");
+            shim
+        }
+    }
+
+    /// Whether the preload variable `native_preload_var()` survives into a
+    /// child `/bin/sh`, probed directly with `std::process::Command` (no PTY).
+    ///
+    /// On Linux it always survives. On macOS, dyld removes every `DYLD_*`
+    /// variable from "restricted" processes, which with System Integrity
+    /// Protection enabled includes Apple-signed binaries such as `/bin/sh`;
+    /// with SIP disabled the variable survives. Probing the actual behaviour
+    /// (rather than parsing `csrutil status`, which also reports custom
+    /// configurations) tells the test exactly whether an empty `PRELOAD=` in
+    /// the agent's report is the platform scrubbing the variable or a product
+    /// regression that failed to inject it. `shim` must be loadable (see
+    /// [`write_stand_in_shim`]), because when the variable survives dyld really
+    /// inserts it into the probe shell.
+    #[cfg(unix)]
+    fn preload_var_reaches_protected_shell(shim: &std::path::Path) -> bool {
+        let var = native_preload_var();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s' \"${var}\""))
+            .env(var, shim)
+            .output()
+            .expect("run /bin/sh preload probe");
+        assert!(
+            output.status.success(),
+            "/bin/sh preload probe failed ({}); stderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        !output.stdout.is_empty()
+    }
+
     /// The core NATIVE-path proof: a spawn-owning `PtyRunningAgent` injects the
     /// command-trace shim `LD_PRELOAD` + `AH_REMOTE_COMMAND_EXEC_SOCKET` (from
     /// `CommandRedirect::agent_env()`) into the agent process at spawn time.
@@ -1578,10 +1657,9 @@ mod tests {
         use ah_running_agent::RunningAgent;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        // A fake shim file: the explicit `AH_CMDTRACE_SHIM_PATH` override only
-        // checks `is_file()`, so any path resolves deterministically in CI.
-        let shim = dir.path().join("libah_command_trace_shim.so");
-        std::fs::write(&shim, b"\x7fELF fake shim").expect("write shim");
+        // A stand-in shim file: the explicit `AH_CMDTRACE_SHIM_PATH` override
+        // only checks `is_file()`, so the path resolves deterministically in CI.
+        let shim = write_stand_in_shim(dir.path());
         // The (already-forwarded) command-exec socket the redirect targets.
         let sock = dir.path().join("cmd-exec.sock");
         let out = dir.path().join("agent-env.out");
@@ -1640,15 +1718,27 @@ mod tests {
         }
 
         let contents = std::fs::read_to_string(&out).expect("agent wrote env file");
-        // On macOS, protected system binaries such as `/bin/sh` scrub
-        // DYLD_INSERT_LIBRARIES before the script can print it. The direct
-        // `command_redirect_agent_env` assertion above verifies the spawn
-        // contract; this runtime check remains valid for preload variables that
-        // survive into the shell process.
-        if !cfg!(target_os = "macos") {
+        // On macOS with System Integrity Protection enabled, protected system
+        // binaries such as `/bin/sh` have DYLD_INSERT_LIBRARIES scrubbed before
+        // the script can print it, so an empty value is the expected outcome
+        // there; the direct `command_redirect_agent_env` assertion above
+        // verifies the spawn contract. Whether the platform scrubs is probed,
+        // not assumed: wherever the variable reaches `/bin/sh` (Linux, or
+        // macOS with SIP disabled) the child's preload must name the shim, so
+        // a product regression that drops the injection fails here.
+        let preload_line = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("PRELOAD="))
+            .unwrap_or_else(|| panic!("agent env file lacks a PRELOAD line; got:\n{contents}"));
+        if preload_var_reaches_protected_shell(&shim) {
             assert!(
-                contents.contains(&*shim.to_string_lossy()),
+                preload_line.split(':').any(|entry| entry == shim.to_string_lossy()),
                 "child preload must carry the command-trace shim; got:\n{contents}"
+            );
+        } else {
+            assert!(
+                cfg!(target_os = "macos"),
+                "only macOS dyld scrubs the preload variable from /bin/sh"
             );
         }
         // The redirect's command-exec socket reached the child.

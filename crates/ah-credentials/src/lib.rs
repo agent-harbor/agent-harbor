@@ -46,6 +46,7 @@ pub mod proxy_store;
 pub mod references;
 pub mod refresh;
 pub mod registry;
+pub mod remote_policy;
 pub mod reset;
 pub mod rotation;
 pub mod routing;
@@ -143,7 +144,7 @@ pub use selection::{
     ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
     plan_concentrate_to_unlock, plan_reset_spend, reset_spend_priority, score_account,
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
-    select_permitted_fallback,
+    select_assignments_with_tiers, select_permitted_fallback,
 };
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,

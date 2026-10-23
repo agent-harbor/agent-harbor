@@ -16,14 +16,20 @@
 > names. ✓ Two more are closed (decisions Q31-Q32): remote mode is scoped
 > per agent (`llm-proxy.direct-agents`, `llm-proxy.unserved-agents`), and
 > the proxy serves agy's Google OAuth login, refreshing its access token
-> itself, while the device's agy runs with a placeholder. ✗ Coverage is
+> itself, while the device's agy runs with a placeholder. ✓ The proxy host
+> selects the account of an unnamed capture session with the multi-account
+> selection policy, keeps it durably per session, waits limits out and
+> switches accounts at runtime, and enforces a session's repository LLM
+> policy (decisions Q33-Q38,
+> [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md);
+> gaps G1 and G12 closed). ✗ Coverage is
 > incomplete: [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) lists, per agent and launch path, what
 > the proxy serves, and the gaps against the requirement that credential
 > management, account selection and rollover work for every agent `ah`
 > launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
 > requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
-> their verification on a Mac; ☐ RLP-AREQ5 and RLP-AREQ6 are planned. Every
-> decision is indexed in [§ Decisions](#decisions).
+> their verification on a Mac; ✓ RLP-AREQ6 is implemented; ☐ RLP-AREQ5 is
+> planned. Every decision is indexed in [§ Decisions](#decisions).
 
 ## Overview
 
@@ -73,8 +79,10 @@ decision ([Spec-Driven-Development.md § Authoritative Requirements vs. Design](
 
 ### RLP-AREQ1: Every agent `ah` launches is covered
 
-✗ Not met; the gaps are G1-G13 of
-[Remote-LLM-Proxy-Coverage.md § Gaps](Remote-LLM-Proxy-Coverage.md#gaps).
+✗ Not met; the open gaps are G2-G11 and G13 of
+[Remote-LLM-Proxy-Coverage.md § Gaps](Remote-LLM-Proxy-Coverage.md#gaps)
+(account selection and rollover through the proxy, G1, is closed for every
+agent the proxy has accounts for).
 
 Credential management, account selection and account rollover work for every
 provider and every agent that `ah` launches, including when remote mode is
@@ -177,8 +185,10 @@ real provider credential enters the guest.
 
 ### RLP-AREQ6: Sessions under a repository LLM policy are served in remote mode
 
-☐ Planned (G12). Design:
-[Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts).
+✓ Implemented (G12 closed). Design:
+[Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)
+and [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#the-portable-policy)
+(decisions Q35-Q36).
 
 A session whose repository LLM policy restricts providers or accounts runs in
 remote mode. The policy holds for the proxy host's accounts as
@@ -207,6 +217,7 @@ host satisfies the policy.
 | [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md) | How a login reaches the proxy host, retiring the other copies, sync of held logins; decisions Q18, Q19, Q22, Q25                                    |
 | [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md) | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                          |
 | [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)           | agy's Google login, served without custody; decision Q32                                                                                            |
+| [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)   | Proxy-side account selection, session affinity, runtime switching and wait-out, the portable repository LLM policy (RLP-AREQ6); decisions Q33-Q38   |
 
 Related: [LLM-Request-Capture.md](LLM-Request-Capture.md) (the `serve-remote`
 and device-relay interfaces), [Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)
@@ -231,10 +242,12 @@ and device-relay interfaces), [Credentials-Management.md § Remote proxy account
   and agy's identity host `www.googleapis.com`). A leaked key then cannot impersonate other sites to the
   devices that trust it. The route table and the constraint list are generated
   from one source, so they cannot drift.
-- **Upstream credentials:** resolved from the server's credential store per
-  request, according to the device's account selection and the routing policy
-  ([Credentials-Management.md](Credentials-Management.md)). Placeholder
-  credentials sent by the agent are replaced, never forwarded.
+- **Upstream credentials:** resolved from the proxy host's credential
+  registry per request, for the account the proxy host selected for the
+  capture session (or the device named) within the session's repository LLM
+  policy ([Credentials-Management.md](Credentials-Management.md#remote-proxy-accounts),
+  [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+  Placeholder credentials sent by the agent are replaced, never forwarded.
 
 How devices authenticate and trust the CA is in
 [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md); how a launch uses the
@@ -283,6 +296,12 @@ in the file named.
 | Q30 | A proxy may have several public names                                                                                     | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
 | Q31 | Remote mode is scoped per agent (`direct-agents`, `unserved-agents`)                                                      | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q32 | The proxy serves agy's Google login without custody                                                                       | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
+| Q33 | Proxy-side scored selection replaces the configured default, which becomes a preference                                   | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q34 | Affinity: named account, then the proxy's record per AH session id, then the device's hint, then selection                | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q35 | The repository LLM policy travels in portable form and is evaluated against the proxy host's accounts                     | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q36 | The device's policy only narrows; an empty intersection is `disjoint-repository-llm-policy`                               | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q37 | Runtime switching and wait-out replay on the proxy; a park passes the `429` on; named sessions never switch               | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q38 | Limit telemetry is kept in memory on the proxy until AL17                                                                 | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 
 ## Open Questions
 
@@ -358,6 +377,15 @@ separate network namespaces, decision Q16):
   `e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents`,
   `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`; the classification of every
   refusal code: `only_an_unserved_agent_falls_back`).
+- Proxy-side account selection and repository policy (Q33-Q38,
+  `crates/llm-api-proxy/tests/remote_account_selection.rs`): twelve
+  sessions spread four per account over three accounts under a cap of four;
+  a session keeps its account across requests, a proxy restart, a new
+  capture session of the same AH session and a fork's hint; a named account
+  wins but not outside the policy; a governed session gets only permitted
+  accounts and the policy error when none is; a near limit is held and
+  replayed on the same account and a far one switches inside the policy
+  ([Account selection § Key Integration Tests](Remote-LLM-Proxy-Account-Selection.md#key-integration-tests)).
 - agy's Google login is served through the proxy and refreshed there; agy's
   own refresh never reaches Google (Q32,
   [Remote-LLM-Proxy-Google-Logins.md § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).

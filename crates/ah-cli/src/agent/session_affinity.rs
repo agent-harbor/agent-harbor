@@ -276,6 +276,21 @@ impl LaunchAccountAffinity {
         Ok(())
     }
 
+    /// Record the remote LLM proxy host's account `account` of `agent` as
+    /// the session's associated account when the session has none yet
+    /// (`RAR-AREQ6`; `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// § Affinity). A later proxy-side switch is not mirrored here; the
+    /// proxy's own affinity record follows it.
+    pub async fn record_remote_launch(
+        &self,
+        record: &SessionRecord,
+        account: &str,
+        agent: AgentSoftware,
+    ) -> Result<()> {
+        let account = Account::new(account.to_string(), agent);
+        self.record_launch(record, &account, None).await
+    }
+
     /// Complete `Resuming` → `Live` for a continuation this launch resumed.
     pub async fn mark_live(&self, session_id: &str) {
         let Some(store) = self.store() else {

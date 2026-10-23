@@ -6790,7 +6790,7 @@ impl AgentStartArgs {
     /// capture stack read. Under a grant that is sound for an *explicit*
     /// relaxation, because the launch is refused outright; it is **not** sound for
     /// an *absent* key the grant floor merely pins. See M17 residual 1 in
-    /// `platform/specs/Third-Party-Web-Integration.milestones.org`.
+    /// `platform/specs/Third-Party-Web-Integration.part3-M16-M20a.milestones.org` §M17 "Third-party-grant policy floor in the configuration engine".
     fn enforce_third_party_policy_floor(&self) -> anyhow::Result<()> {
         use ah_config_types::policy_floor::{
             KeyRequest, ScopeRef, SecurityCriticalKey, SecurityValue, SessionPolicy,
@@ -7054,23 +7054,19 @@ impl AgentStartArgs {
         let (prepared_workspace, handed_over_workspace) =
             self.settle_launch_workspace(attached_branch, delegated_scope).await?;
 
-        // The repository LLM policy of the session's governed repositories
-        // (RAR3): every credential choice below — the launch account, the
-        // proxy's provider and its switching alternates — stays inside it.
-        let repo_llm_policy = self.resolve_repo_llm_policy().await?;
-
         // Remote LLM proxy (milestone M5), decided before any account is
         // resolved, a continuation's re-binding below included: in remote
-        // mode `--account` names an account of the proxy host's registry
-        // (decision Q2), which travels in the capture-session request and is
-        // resolved there. The device's own registry is not consulted, and
-        // nothing of it is projected into the session home (decision Q12).
-        // Every remote-mode step lives in `super::remote_llm_proxy`.
+        // mode the account is one of the proxy host's (decision Q2), named by
+        // `--account` or selected there (decisions Q33-Q34,
+        // `specs/Remote-LLM-Proxy-Account-Selection.md`). The device's own
+        // registry is not consulted, and nothing of it is projected into the
+        // session home (decision Q12). Every remote-mode step lives in
+        // `super::remote_llm_proxy`.
         //
         // Decision Q31: an agent listed in `llm-proxy.direct-agents`, and with
         // `llm-proxy.unserved-agents = "direct"` an agent the proxy serves no
         // account of, launch directly instead; both print a line saying so.
-        self.remote_llm_proxy = match super::remote_llm_proxy::resolve_for_launch(
+        let remote_launch = super::remote_llm_proxy::resolve_for_launch(
             self.cwd.as_deref(),
             self.llm_api_proxy_url.as_deref(),
             self.agent,
@@ -7079,19 +7075,7 @@ impl AgentStartArgs {
                 ExecutionTarget::Devcontainer | ExecutionTarget::Vm
             ),
             true,
-        )? {
-            Some(launch) => {
-                super::remote_llm_proxy::settle_unserved_agent(
-                    launch,
-                    self.agent,
-                    self.session_id.as_deref(),
-                    self.account.as_deref(),
-                    true,
-                )
-                .await?
-            }
-            None => None,
-        };
+        )?;
 
         // SDS7: the launch's data-source grant (the daemon's
         // `AH_DATA_SOURCE_GRANT` and `--data-source`) and what it makes of the
@@ -7127,6 +7111,42 @@ impl AgentStartArgs {
         )
         .await;
         let session_record = launch_affinity.record().await;
+
+        // The repository LLM policy of the session's governed repositories
+        // (RAR3): every credential choice below — the launch account, the
+        // proxy's provider and its switching alternates — stays inside it. In
+        // remote mode the proxy host makes those choices over its own
+        // accounts, so the policy travels with the capture session in portable
+        // form, narrowed by the session's persisted allow-lists, together with
+        // the session's persisted account as the affinity hint (RLP-AREQ6,
+        // decisions Q34-Q35).
+        let mut repo_llm_policy = None;
+        self.remote_llm_proxy = match remote_launch {
+            Some(launch) => {
+                let persisted = session_record.as_ref().map(|record| record.account_affinity());
+                let llm_policy = self.resolve_remote_llm_policy(persisted.as_ref()).await?;
+                let hint = persisted.and_then(|persisted| persisted.associated_account);
+                let opened = super::remote_llm_proxy::open_capture_session(
+                    launch.with_session_context(llm_policy, hint),
+                    self.agent,
+                    self.session_id.as_deref(),
+                    self.account.as_deref(),
+                    true,
+                )
+                .await?;
+                if opened.is_none() {
+                    // A Q31 direct launch: it selects locally, under the policy
+                    // evaluated against this device's accounts.
+                    repo_llm_policy = self.resolve_repo_llm_policy().await?;
+                }
+                opened
+            }
+            None => {
+                repo_llm_policy = self.resolve_repo_llm_policy().await?;
+                None
+            }
+        };
+
         self.prepare_launch_affinity(&launch_affinity, session_record.as_ref()).await?;
         // SDS7: a granted directory joins the session's governing set at
         // launch (nothing observes which of its files the agent reads), so
@@ -7160,13 +7180,21 @@ impl AgentStartArgs {
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = match &self.remote_llm_proxy {
             Some(remote) => {
-                super::remote_llm_proxy::refuse_policy_restricted(
-                    repo_llm_policy.as_ref().is_some_and(|policy| policy.restricts())
-                        || crate::agent::session_affinity::persisted_restricts(
-                            self.launch_affinity.persisted.as_ref(),
-                        ),
-                    &remote.proxy,
-                )?;
+                // RAR-AREQ6: the proxy host's account becomes the session's
+                // associated account when it has none yet, so a fork or a
+                // continuation sends it back as the affinity hint.
+                if let (Some(record), Some(account)) =
+                    (session_record.as_ref(), remote.selected_account())
+                {
+                    if let Err(error) =
+                        launch_affinity.record_remote_launch(record, account, self.agent).await
+                    {
+                        tracing::warn!(
+                            session_id = %record.id,
+                            "Could not record the session's proxy-host account: {error:#}"
+                        );
+                    }
+                }
                 ResolvedCredentials::EnvironmentFallback
             }
             None => self.resolve_credentials(repo_llm_policy.as_ref()).await?,
@@ -11471,9 +11499,9 @@ impl AgentStartArgs {
             self.launch_affinity.persisted = Some(persisted);
         }
         // A remote-mode launch selects its account on the proxy host
-        // (decision Q2), so a continuation is not re-bound against the
-        // device's registry; its persisted allow-lists still reach
-        // `refuse_policy_restricted` through `persisted` above.
+        // (decisions Q2, Q33-Q34), so a continuation is not re-bound against
+        // the device's registry: its persisted account and allow-lists went
+        // to the proxy with the capture session (`resolve_remote_llm_policy`).
         if self.account.is_some()
             || self.should_skip_stored_credentials_for_custom_llm_api()
             || self.remote_llm_proxy.is_some()
@@ -11822,6 +11850,38 @@ impl AgentStartArgs {
             );
         }
         Ok(resolved.map(|resolved| resolved.session.policy))
+    }
+
+    /// The repository LLM policy of a remote-mode launch, in the portable
+    /// form the capture session carries (RLP-AREQ6, decision Q35), narrowed
+    /// by the session's persisted allow-lists (`RAR4`). `None` when nothing
+    /// restricts the session.
+    async fn resolve_remote_llm_policy(
+        &self,
+        persisted: Option<&ah_domain_types::SessionAccountAffinity>,
+    ) -> anyhow::Result<Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>> {
+        let start = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().context("reading the working directory")?,
+        };
+        let credentials_config = self.load_credentials_config()?;
+        let policy = crate::agent::repo_llm_policy::resolve_launch_remote_policy(
+            &start,
+            &credentials_config,
+        )
+        .await?
+        .unwrap_or_default()
+        .with_persisted_allow_lists(
+            persisted.and_then(|p| p.effective_allowed_providers.as_deref()),
+            persisted.and_then(|p| p.effective_allowed_accounts.as_deref()),
+        );
+        if policy.restricts() {
+            tracing::info!(
+                governed = policy.repositories.len(),
+                "Resolved the portable repository LLM policy for the remote LLM proxy"
+            );
+        }
+        Ok(policy.restricts().then_some(policy))
     }
 
     fn should_skip_stored_credentials_for_custom_llm_api(&self) -> bool {
