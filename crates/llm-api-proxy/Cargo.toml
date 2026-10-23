@@ -37,12 +37,15 @@ ah-local-db = { workspace = true }
 # (`MonitorPresence`). Already in this crate's dependency closure through
 # ah-credentials -> ah-authenticator, so this adds no build.
 ah-notification-routing = { workspace = true }
+# RLP-AREQ3: the OS secret store that holds the proxy CA private keys.
+ah-proxy-ca-custody = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }
 amp-poc-backend = { workspace = true }
+zeroize = "1.8"
 
 # Multi-pattern exact-match tokenization for outbound secret shielding.
 aho-corasick = "1.1"

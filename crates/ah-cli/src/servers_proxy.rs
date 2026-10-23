@@ -553,6 +553,9 @@ impl ServersProxyArgs {
                         &IssueServiceTokenRequest {
                             name,
                             expires_in_seconds,
+                            // `account-limits:write` is minted by the remote
+                            // proxy's limit reporting (Account Limits AL17).
+                            scopes: Vec::new(),
                         },
                     )
                     .await

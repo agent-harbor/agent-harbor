@@ -1,0 +1,57 @@
+#+TITLE: The enrollment token mint attaches to the login profile without the Agent Browser Profile lock
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ credential-acquisition (Credential-Automation M17, source reading)
+  :area: crates/ah-cli/src/credentials/enroll_token.rs; crates/ah-cli/src/credentials/cdp_consent.rs (open_profile)
+  :END:
+
+* Observed
+
+  =ah credentials enroll= runs the =mint_issued_token= purpose through
+  =CdpSetupTokenMinter=, which calls =mint_in_profile= with
+  =ProfileSource::Dir(<profile>/browsers/chromium)=. =ProfileSource::Managed=
+  would take the Agent Browser Profile lock (=PROFILE_LOCK_FILE=) for the run,
+  keeping =ah browser= and the other profile users off it; =ProfileSource::Dir=
+  takes none and relies on Chromium's own =SingletonLock= (the =Dir= branch
+  refuses a profile whose =SingletonLock= exists). The passkey and TOTP
+  drivers' =CdpBrowser= takes no profile lock either.
+
+* Expected
+
+  =specs/Credential-Minting-and-Sync.md= § CDP-Attached Consent Mint says a
+  mint on a managed profile "locks it for the run". An enrollment run on the
+  profile the login signed in should hold the same lock for the whole command
+  (ceremonies and mint), so a concurrent =ah browser= launch is refused with the
+  holder named rather than racing Chromium's singleton.
+
+* Evidence
+
+  - =enroll.rs= resolves =intent.profile_path= to a directory and passes only
+    its Chromium user-data directory on; the =profile_path= of a real request is
+    =~/.local/share/agent-browser-profiles/<provider>=, a managed profile, so
+    =ProfileSource::Managed(<name>)= is available in production.
+  - The M17 tests use an unmanaged =profiles/<account>= directory, so they
+    exercise the =Dir= branch only.
+
+* Suggested fix
+
+  Resolve the intent's profile to =ProfileSource::Managed= when it is a managed
+  profile (=load_profile= succeeds and =resolve_profile_dir(name)= is the same
+  directory), take the lock once in =run_enroll= before the first browser, and
+  release it after the command; cover it with a test that holds the lock and
+  expects the refusal.
+
+* Resolution
+
+  Fixed in the review of the M17 completion. =run_enroll= now takes the Agent
+  Browser Profile lock (=lock_enrollment_profile=, the =.ah-browser.lock= that
+  =ah browser= and the forwarding-setup window use) once, before the first
+  browser, and holds it until the command ends, so the ceremonies' browser and
+  the token mint's browser run inside one hold. A profile another live process
+  holds is refused with the holder named, before any browser starts. Covered by
+  =test_enroll_command_refuses_a_profile_another_process_holds= (the holder's
+  lock is untouched, the intent is kept) and by the successful mint test
+  asserting the lock file is gone afterwards.

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. The PostgreSQL legs passed on 2026-10-21 against a throwaway PostgreSQL started by scripts/with-ephemeral-postgres.sh directly (no snapshot daemon, no run-test-suite.sh): ah-local-db account_limits_store, account_limit_changes (with a new PostgreSQL watcher test) and migration_policy 15 passed, ah-migrate 7 passed, ah-rest-server dependencies 16 passed. The platform lock landed as platform agents 657a62b and the pin here moved to it. Only the just-recipe legs (run-test-suite.sh needs the snapshot daemon) remain for AL1. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. AL4 (read-only ah credentials status: table, --json, --watch, offline fallback) is partially completed: every AL4 test passes under cargo nextest against a daemon the command itself starts; the just-recipe leg waits on the same snapshot daemon. The AL4 review (2026-10-21) fixed the 12-hour GUI token every run left behind (a polling script would have exhausted the daemon's 4096 UI secrets and locked the WebUI and GUI out) with a connection-bound GUI token the daemon revokes when the minting control connection closes, made a credits window print its balance (unit, unlimited) and never a percentage, and made an offline database without the account limits store a clear error. AL5 (the read-only WebUI dashboard, /portal/account-limits, and the Electron token for /api/v1/account-limits) is partially completed: every deliverable is done and every automated verification passes, including the Playwright e2e against the mock server through just webui-test (the mock server gained /__mock__/account-limits seeding through the real store and a WebUI sign-in through the real ui-login exchange); only its NEEDS-LIVE step remains. The AL5 review (2026-10-21) added a real-server test that the /__mock__ account-limits and login-code routes answer 404 outside the mock server, made the page update its cards in place rather than recreating them every second (which closed expanded sections and dropped focus), and made the polling fallback reopen a stream the browser gave up on. AL6 (credential expiry facts from local metadata) is partially completed: ah_credentials::account_limits::facts derives each registry account's facts (soft expiries from the stored credential, never decrypting an encrypted one; factors from the sidecars; plan, signed-in state, last verification and refresh urgency), the daemon's server keeps them current (start, any change under accounts.toml or keys/, every 5 minutes) with the new source credential_metadata (migration 20261021000200, both backends), and credentials_updated reaches the SSE stream; every AL6 test passes under cargo nextest, the PostgreSQL legs through scripts/with-ephemeral-postgres.sh. Only the just-recipe leg waits on the snapshot daemon. AL7 (registry-backed /credentials, limits_summary and the link to the dashboard card) is partially completed: production GET /api/v1/credentials lists the real registry read-only through RegistryCredentialsProvider, each account with the dashboard's limits_summary, and the Credentials page links each account to its card; an account removed from the registry leaves the dashboard (its rows stay in the store). Every AL7 test passes under cargo nextest, vitest and just webui-test; the just-recipe leg waits on the snapshot daemon, and a NEEDS-LIVE step remains. Its review made the reads of /api/v1/credentials SDS5 data endpoints of the account-limits source (the GUI token, the WebUI cookie, a granted session token or a configured API key), so the registry is never served on the unauthenticated tenant-zero path. AL8 (passive recording of the agents' usage-call bodies) is partially completed: ah_account_limits::bodies parses /api/oauth/usage, /backend-api/wham/usage and retrieveUserQuota (AL12 reuses the parsers), the MITM paths record the windows of a matched 2xx usage call with source proxy_body (decoded in memory, never stored), and ah-cred-test-server serves the three usage endpoints; every automated verification passes under cargo nextest. The just-recipe leg waits on the snapshot daemon, and the NEEDS-LIVE step (which also confirms the /api/oauth/usage percentage scale and reports the Gemini bucket period) is the operator's. AL4b (AL4-DISPLAY, the operator's review of real ah credentials status output) is partially completed: the table names the agent credential plainly (setup token · 355d left, OAuth access · 6h left, session · 9d left), adds a SESSION · 2FA badge (browser session, enrolled factors: 9d · TOTP+passkey), stops counting down any expiry more than a year ahead (>1y; an access token that far ahead is "expiry implausible"), drops the PROVIDER column (inline only when it differs from the agent's), hides PLAN while no account has a tier, tells "no data yet" from "no limit source" with a footer, and ah credentials status <account> prints the full breakdown; the optional credential_summary (one shared rule in the contract) reaches --json, REST, SSE and the WebUI card. AL9 (selection, wait-out, session cost and refresh-usage read the store) is partially completed: =LimitSnapshotSource= (store-backed and in-memory) feeds selection (weekly for pressure and the fresh-window bonus, rolling_5h for risk), the M11 planner, the proxy's cached reset fallback (the spent window), session cost, highest-limit and verify --json; refresh-usage and verify write the store, the Claude browser runtime reports one window per meter, and the daemon's import removes each recorded snapshot from accounts.toml. Every automated verification passes under cargo nextest, and a pinned-score test proves the rewritten selection fixtures keep their pre-AL9 scores; the just-recipe legs wait on the snapshot daemon. The AL9 review (2026-10-22) made percent-only windows feed pressure and risk (counts still win, so every pinned score holds), gave the cached reset fallback its own store reader so launches without a device id or a daemon session row keep it, and made the legacy-snapshot removal a locked format-preserving edit of accounts.toml. AL10 (the refresh scheduler and collector framework) is partially completed: =AccountLimitsScheduler= runs in device daemons only (=UnifiedServerConfig::account_limits_scheduler=, off for =ah server start=), opt-in and re-read every tick, with the adaptive jittered interval, Retry-After and backoff, the per-host cap, the signed-out stop and the AL11 manual-refresh entry point; every automated verification passes under cargo nextest, and the two just-recipe legs wait on the snapshot daemon. It brought the first rank-2 collector, anthropic.oauth_usage (see AL10 Status, deviations). Next: AL11. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
-  :last_updated: 2026-10-22
+  :next_steps: AL1 is partially completed: crate ah-account-limits, the store, migration 20261021000100_account_limits, the legacy import at daemon start, and the live-limited merge rule (a newer limited reading is never hidden by an older one) are implemented, and every SQLite and pure test passes. The PostgreSQL legs passed on 2026-10-21 against a throwaway PostgreSQL started by scripts/with-ephemeral-postgres.sh directly (no snapshot daemon, no run-test-suite.sh): ah-local-db account_limits_store, account_limit_changes (with a new PostgreSQL watcher test) and migration_policy 15 passed, ah-migrate 7 passed, ah-rest-server dependencies 16 passed. The platform lock landed as platform agents 657a62b and the pin here moved to it. Only the just-recipe legs (run-test-suite.sh needs the snapshot daemon) remain for AL1. The review (2026-10-21) found the merge rule sound, added a property test that pins its bounded cost, and confirmed that the four failing ah-credentials tests fail identically on origin/agents. AL2 (passive proxy header recording) is partially completed: the shared header table, the proxy recorder (sink a) on the base-URL and MITM paths, the inference fixture and every verification test pass under cargo nextest; the two just-recipe legs are pending on the same snapshot daemon, and its NEEDS-LIVE step (one ah claude and one ah codex prompt, then read account_limit_windows) is the operator's. A pre-existing proxy defect found while testing is recorded in issues/2026-10-21-non-switching-proxy-sessions-of-one-base-url-share-the-first-sessions-credential.org. The AL2 review (2026-10-21) kept a spent lower-priority allowance (-slow-budget-*) from lengthening a 5-hour wait-out, kept an explicit rejected status through an out-of-range utilization, removed a panic on huge Go durations, pinned the classifier fixtures by hand, and recorded the pre-existing overage semantics question in issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org (the NEEDS-LIVE step reports the live overage row). AL3 (read-only REST list, one account and SSE) is partially completed: the three routes under /api/v1/account-limits as an SDS5 data endpoint of the account-limits source, cross-process change detection (an in-process broadcast plus a PRAGMA data_version watcher, ah_local_db::account_limit_changes), the TypeScript client and the API documentation are done, and every AL3 test passes under cargo nextest; the just-recipe leg and the PostgreSQL watcher wait on the same snapshot daemon. The AL3 review (2026-10-21) replaced the PostgreSQL watcher's fingerprint (row counts and newest updated_at_ms, which missed an update stamped no later than the maximum) with a digest of every row's xmin, made the watcher-stop test observe the stop, and added the unreadable-registry 503 leg and a real-daemon test of the registry wiring. AL2 gained the missing automated test of ah agent start filling SessionAccountBinding.device_id. AL4 (read-only ah credentials status: table, --json, --watch, offline fallback) is partially completed: every AL4 test passes under cargo nextest against a daemon the command itself starts; the just-recipe leg waits on the same snapshot daemon. The AL4 review (2026-10-21) fixed the 12-hour GUI token every run left behind (a polling script would have exhausted the daemon's 4096 UI secrets and locked the WebUI and GUI out) with a connection-bound GUI token the daemon revokes when the minting control connection closes, made a credits window print its balance (unit, unlimited) and never a percentage, and made an offline database without the account limits store a clear error. AL5 (the read-only WebUI dashboard, /portal/account-limits, and the Electron token for /api/v1/account-limits) is partially completed: every deliverable is done and every automated verification passes, including the Playwright e2e against the mock server through just webui-test (the mock server gained /__mock__/account-limits seeding through the real store and a WebUI sign-in through the real ui-login exchange); only its NEEDS-LIVE step remains. The AL5 review (2026-10-21) added a real-server test that the /__mock__ account-limits and login-code routes answer 404 outside the mock server, made the page update its cards in place rather than recreating them every second (which closed expanded sections and dropped focus), and made the polling fallback reopen a stream the browser gave up on. AL6 (credential expiry facts from local metadata) is partially completed: ah_credentials::account_limits::facts derives each registry account's facts (soft expiries from the stored credential, never decrypting an encrypted one; factors from the sidecars; plan, signed-in state, last verification and refresh urgency), the daemon's server keeps them current (start, any change under accounts.toml or keys/, every 5 minutes) with the new source credential_metadata (migration 20261021000200, both backends), and credentials_updated reaches the SSE stream; every AL6 test passes under cargo nextest, the PostgreSQL legs through scripts/with-ephemeral-postgres.sh. Only the just-recipe leg waits on the snapshot daemon. AL7 (registry-backed /credentials, limits_summary and the link to the dashboard card) is partially completed: production GET /api/v1/credentials lists the real registry read-only through RegistryCredentialsProvider, each account with the dashboard's limits_summary, and the Credentials page links each account to its card; an account removed from the registry leaves the dashboard (its rows stay in the store). Every AL7 test passes under cargo nextest, vitest and just webui-test; the just-recipe leg waits on the snapshot daemon, and a NEEDS-LIVE step remains. Its review made the reads of /api/v1/credentials SDS5 data endpoints of the account-limits source (the GUI token, the WebUI cookie, a granted session token or a configured API key), so the registry is never served on the unauthenticated tenant-zero path. AL8 (passive recording of the agents' usage-call bodies) is partially completed: ah_account_limits::bodies parses /api/oauth/usage, /backend-api/wham/usage and retrieveUserQuota (AL12 reuses the parsers), the MITM paths record the windows of a matched 2xx usage call with source proxy_body (decoded in memory, never stored), and ah-cred-test-server serves the three usage endpoints; every automated verification passes under cargo nextest. The just-recipe leg waits on the snapshot daemon, and the NEEDS-LIVE step (which also confirms the /api/oauth/usage percentage scale and reports the Gemini bucket period) is the operator's. AL4b (AL4-DISPLAY, the operator's review of real ah credentials status output) is partially completed: the table names the agent credential plainly (setup token · 355d left, OAuth access · 6h left, session · 9d left), adds a SESSION · 2FA badge (browser session, enrolled factors: 9d · TOTP+passkey), stops counting down any expiry more than a year ahead (>1y; an access token that far ahead is "expiry implausible"), drops the PROVIDER column (inline only when it differs from the agent's), hides PLAN while no account has a tier, tells "no data yet" from "no limit source" with a footer, and ah credentials status <account> prints the full breakdown; the optional credential_summary (one shared rule in the contract) reaches --json, REST, SSE and the WebUI card. AL9 (selection, wait-out, session cost and refresh-usage read the store) is partially completed: =LimitSnapshotSource= (store-backed and in-memory) feeds selection (weekly for pressure and the fresh-window bonus, rolling_5h for risk), the M11 planner, the proxy's cached reset fallback (the spent window), session cost, highest-limit and verify --json; refresh-usage and verify write the store, the Claude browser runtime reports one window per meter, and the daemon's import removes each recorded snapshot from accounts.toml. Every automated verification passes under cargo nextest, and a pinned-score test proves the rewritten selection fixtures keep their pre-AL9 scores; the just-recipe legs wait on the snapshot daemon. The AL9 review (2026-10-22) made percent-only windows feed pressure and risk (counts still win, so every pinned score holds), gave the cached reset fallback its own store reader so launches without a device id or a daemon session row keep it, and made the legacy-snapshot removal a locked format-preserving edit of accounts.toml. AL10 (the refresh scheduler and collector framework) is partially completed: =AccountLimitsScheduler= runs in device daemons only (=UnifiedServerConfig::account_limits_scheduler=, off for =ah server start=), opt-in and re-read every tick, with the adaptive jittered interval, Retry-After and backoff, the per-host cap, the signed-out stop and the AL11 manual-refresh entry point; every automated verification passes under cargo nextest, and the two just-recipe legs wait on the snapshot daemon. It brought the first rank-2 collector, anthropic.oauth_usage (see AL10 Status, deviations). AL15 (the observation ingest endpoint and the proxy's buffer sink (b)) was pulled ahead of AL11 for AL2c and is partially completed: POST /api/v1/account-limits/observations:batch (one transaction, ack after commit, idempotent replay, skew per device, the session ledger and the account-limits:write service-token scope) and IngestBufferSink pass every automated verification; an enrolled-device REST credential is refused until AL16 gives one a device identity. AL2c (sandboxed launches record through the ingest endpoint) is partially completed: a sandboxed capture-wrapped launch mints a source-less limit-ingest token over the control socket and hands the wrapper --account-limits-ingest with the listener's URL and the token in its environment, never daemon.sqlite; a real sandboxed ah claude launch writes its proxy_header and /api/oauth/usage rows through the daemon; its NEEDS-LIVE step (macOS, which the open EPERM issue may block) is the operator's. The AL2c/AL15 review (2026-10-23) bound the limit-ingest token to the launch (connection-bound on Linux, 24 h on macOS) and made sink (b) drop a batch the listener refuses for good instead of blocking on it. Next: AL11. The developer should still confirm the goals AL-AREQ1..AL-AREQ8 and the Open Questions. The stash AL1-partial-before-AL0-revision is superseded by this implementation and can be dropped once AL1 lands.
+  :last_updated: 2026-10-23
   :current_milestone: AL11
-  :executive_summary: AL1-AL10 partially completed: refresh scheduler in device daemons, store, proxy header and usage-body recording, REST/SSE, CLI, WebUI, expiry facts, registry-backed /credentials, selection and wait-out on the store done; just-recipe legs need sudo; live checks pending.
+  :executive_summary: AL1-AL10, AL2c and AL15 partially completed (sandboxed launches record through the ingest endpoint): refresh scheduler in device daemons, store, proxy header and usage-body recording, REST/SSE, CLI, WebUI, expiry facts, registry-backed /credentials, selection and wait-out on the store done; just-recipe legs need sudo; live checks pending.
   :END:
 
 * Introduction
@@ -1191,7 +1191,7 @@
 *** Deliverables
     - [x] =AccountLimitsRecording::for_launch= and =with_account_limits_args= (=crates/ah-cli/src/agent_launchers.rs=): the wrapper gets =--account-limits-database= (the daemon database, =Database::default_daemon_path=, so =AH_DAEMON_DB_PATH= and =AH_HOME= are honoured), =--account-limits-device-id= (=proxy_limit_device_id=, the base-URL path's), =--account-limits-agent= and =--credential-account=<stored account>= (unless the line already names an account), before its =--=. With no stored account, no existing daemon database (or one whose path is not UTF-8), or no device id, none of them, and a debug line says why.
     - [x] =AgentStartArgs::account_limits_recording_for_launch= (=crates/ah-cli/src/agent/start.rs=) is resolved from the account =build_agent_config_projecting= actually projected into the agent's home, after the projection and before the environment scrub. A selected account (no =--account=: policy, highest remaining limit, a continuation's re-binding) is projected and recorded like a named one. An implicit account whose unreadable credential falls back to the environment's credential is not (reviewed 2026-10-23: the first wiring would have attributed that environment credential's traffic to the account). The path is the same for every agent the capture wrapper wraps (Claude, Codex, Gemini, ...); the direct launchers reach it through =ah agent start=.
-    - [x] Only a launch on the host records. A sandboxed launch runs its capture wrapper inside the sandbox, which hides =daemon.sqlite= in every profile (=specs/Sensitive-Data-Sources.md= § "The sandbox removes every other path"), and a devcontainer or VM has no daemon database of this host. Such launches record nothing until sink (b) (AL15); issues/2026-10-23-a-sandboxed-launch-records-no-account-limits.org.
+    - [x] Only a launch on the host records. A sandboxed launch runs its capture wrapper inside the sandbox, which hides =daemon.sqlite= in every profile (=specs/Sensitive-Data-Sources.md= § "The sandbox removes every other path"), and a devcontainer or VM has no daemon database of this host. Such launches record nothing until sink (b) (AL15); since AL2c a sandboxed launch records through it (its issue, recorded 2026-10-23, is resolved there).
     - [x] =raw-tls-mitm-launch= drains the recorder's outstanding writes before it exits (reviewed 2026-10-23). =AccountLimitRecorder= tracks its spawned writes (=TaskTracker=), and =AccountLimitRecorder::drain(bound)= waits for them. The launch calls it after its connection drain, bounded by =RAW_MITM_ACCOUNT_LIMITS_DRAIN_TIMEOUT= (2 s). The agent's exit code is unchanged, and a write the bound cuts off is logged at warn level.
     - [x] The spec note in § "Rank 1: passive recording in the proxy" (Sink (a)).
 
@@ -1246,7 +1246,7 @@
 *** Outstanding Tasks
     - [ ] The NEEDS-LIVE step below.
     - [ ] =just test-rust-package ah-cli account_limits_capture_launch=: pending (not run: snapshot daemon restart pending operator sudo; the same test passes under cargo nextest, above).
-    - [ ] Sandboxed launches (the =ah <agent>= default) record nothing until AL15's sink (b): issues/2026-10-23-a-sandboxed-launch-records-no-account-limits.org.
+    - [x] Sandboxed launches (the =ah <agent>= default) record nothing until AL15's sink (b): moved to AL2c (2026-10-23).
     - Regression runs (2026-10-23, after merging origin/agents 0ba789c602, cargo nextest inside =scripts/nix-env.sh=, =AH_TEST_RESOURCE_GUARD=1=): =ah-cli --lib --test account_limits_capture_launch --test monitor_bootstrap_harness= filtered to =agent_launchers::=, =agent::start=, =request_capture= and those two binaries, 355 run, 355 passed (the whole-CLI stack overflows no longer occur on this base); =llm-api-proxy= whole package, 896 run, 895 passed, 1 skipped, and the known flake =t_binding_without_a_resolved_directory_creates_nothing= failed once and passed on rerun; =ah-agents request_capture= 3 passed. =cargo clippy -p ah-cli -p llm-api-proxy --all-targets -D warnings= clean; prek passed at commit.
 
 *** Manual steps required
@@ -1261,6 +1261,220 @@
     - =crates/ah-cli/src/agent/start.rs= =prepare_agent_command_with_optional_request_capture=, =build_agent_config_projecting=, =account_limits_recording_for_launch=, =proxy_limit_device_id=.
     - =crates/ah-cli/src/agent_launchers.rs= =wrap_command_with_transparent_request_capture_backend=, =with_account_limits_args=.
     - =crates/llm-api-proxy/src/main.rs= =build_account_limit_recorder=, the shutdown sequence of =run_raw_tls_mitm_launch=; =crates/llm-api-proxy/src/account_limits.rs= =AccountLimitRecorder::drain=; =crates/llm-api-proxy/src/mitm.rs= =limit_attributed_account=.
+
+** AL2c: Sandboxed launches record through the ingest endpoint
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL2b AL15
+   :complexity: medium
+   :END:
+
+*** Goal
+    A default, sandboxed =ah <agent>= launch on a stored account records
+    the limit headers of the agent's responses and the bodies of its own
+    usage calls under =<agent>:<account>=, as a =--no-sandbox= launch does
+    since AL2b (AL-AREQ3). AL2b enables the capture wrapper's limit recorder
+    only on the host, because the wrapper of a sandboxed launch runs inside
+    the sandbox, and every sandbox profile hides =daemon.sqlite= (SDS1).
+    That issue (recorded 2026-10-23, "a sandboxed launch records no account
+    limits") is resolved here and its file deleted. The sandboxed wrapper
+    records through sink (b): it buffers its observations and flushes them
+    to the daemon's =POST /api/v1/account-limits/observations:batch= on the
+    token-only session listener. The database never becomes readable or
+    writable inside the sandbox. AL15 was pulled ahead of AL11 for this
+    milestone. Accepted when a real sandboxed =ah claude --account <fixture>
+    --non-interactive= launch (Linux namespace sandbox, not =--no-sandbox=)
+    through the capture wrapper, against a fixture upstream, produces a
+    =proxy_header= row and a =/api/oauth/usage= =proxy_body= row for
+    =claude:<fixture>= in the daemon store, written by the ingest endpoint,
+    and the wrapper's argv carries no =--account-limits-database=.
+
+*** Deliverables
+    - [x] The launch's limit recording names its sink: =AccountLimitsSink::Database= (sink (a), host launches, unchanged) or =AccountLimitsSink::SessionListener= (sink (b), sandboxed launches). A sandboxed capture-wrapped launch on a stored account hands the wrapper =--account-limits-ingest=, =--account-limits-device-id=, =--account-limits-agent= and =--credential-account=, and never =--account-limits-database=.
+    - [x] The ingest capability: before it enters the sandbox, the launch asks the daemon over its control socket (=MintSessionCapability=, answered only for a peer attested unsandboxed, as =MintUiCredential= is) for a session capability token that grants no data source and names the accounts the session may write limits for, and for the session listener's URL. Neither is an argv element: they reach the wrapper as =AH_ACCOUNT_LIMITS_INGEST_URL= and =AH_ACCOUNT_LIMITS_INGEST_TOKEN= in its environment, and the wrapper removes both from its child's environment, so the agent never holds the token. With no daemon, no session listener or a refusal, the launch records nothing (a debug line says why) and is otherwise unchanged.
+    - [x] The Linux namespace arm carries the ingest URL across the sandbox as it carries =AH_DAEMON_SESSION_URL= (SDS5): a loopback listener URL is rewritten to the slirp host address and its port becomes the launch's per-port loopback exception, only when the sandbox has a slirp uplink. Without an uplink, the two variables are dropped and nothing is recorded. The macOS Seatbelt arm passes the wrapper's environment through unchanged, by construction: the listener is reachable when the launch allows network (=(allow network*)=), and a launch whose profile denies the network reaches neither the listener nor its provider.
+    - [x] Devcontainer and VM launches stay unrecorded: their agent traffic does not run through this host's session listener (the VM and container arms carry no daemon TCP endpoint), so the launch hands them no ingest capability.
+    - [x] The spec note in § "Rank 1: passive recording in the proxy" (sink (a) and sink (b)).
+
+*** Verification
+    - test_name: ah_claude_sandboxed_on_a_stored_account_records_its_limits_through_the_ingest_endpoint
+      file: crates/ah-cli/tests/account_limits_capture_launch.rs
+      description: A real sandboxed ah claude --account <fixture> --non-interactive --allow-network true launch (Linux namespace sandbox; default capture decision) with a stand-in claude that sends one inference request and one /api/oauth/usage call through the wrapper, against ah-cred-test-server and the real daemon the launch starts; the daemon store holds a proxy_header and a /api/oauth/usage proxy_body row for claude:<fixture>, stamped with this device's id, and no credential; the wrapper argv carries --account-limits-ingest and no --account-limits-database, and no token; the agent saw neither ingest variable. --allow-network because the default posture's egress firewall admits only the real provider hosts through DNS (EG3), which a hermetic fixture cannot be; the ingest listener crosses as a per-port slirp exception in both postures (the same rule).
+      status: passing (2026-10-23, 21.6 s; see Status)
+      vacuity_guard: the stand-in records that it ran in a new PID namespace (sandboxed), found the projected credential and that both calls returned 200; the rows are checked before the argv.
+      falsifying_mutation: the ingest sink handed None for sandboxed launches in start.rs (account_limits_recording_for_launch): the test fails on "a proxy_header row for claude:work-fixture-al2b: []" while ah claude exits 0 (verified 2026-10-23).
+      allowed_mocks: ah-cred-test-server replaces the provider (no real accounts, determinism); a stand-in claude replaces Claude Code (which needs a real login).
+    - test_name: a_sandboxed_launch_hands_the_wrapper_the_ingest_sink_and_never_the_database
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: The argv builder adds --account-limits-ingest, the device id, the agent and the stored account for the session-listener sink, no --account-limits-database, and never the token or the URL; the capability is minted for the qualified account only, and not at all without a stored account or a device id; the two variables are the wrapper's environment.
+      status: passing (2026-10-23)
+    - test_name: the_ingest_url_crosses_the_linux_sandbox_only_through_a_slirp_uplink
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: A loopback ingest URL is rewritten to the slirp host address with its port as a per-port exception when the sandbox has an uplink; without one, or for a non-loopback or non-HTTP URL, both ingest variables are dropped.
+      status: passing (2026-10-23)
+    - test_name: the_wrapper_keeps_the_ingest_capability_from_its_agent
+      file: crates/llm-api-proxy/src/main.rs
+      description: --account-limits-ingest builds the buffer sink from the two environment variables and removes them from the child's environment; without them it records nothing and the launch is unchanged.
+      status: passing (2026-10-23)
+    - test_name: an_attested_peer_gets_a_token_naming_only_its_accounts
+      file: crates/ah-server/src/rpc/server.rs
+      description: MintSessionCapability is answered for a peer attested unsandboxed with a minter, for 1 to 64 accounts; the token validates with the daemon's issuer, names the session and the accounts, and grants no source; without a minter, or with no, blank or too many accounts, nothing is minted.
+      status: passing (2026-10-23)
+    - test_name: an_unattested_peer_gets_no_session_capability
+      file: crates/ah-server/src/rpc/server.rs
+      description: A peer the kernel did not describe gets no token, even with a minter.
+      status: passing (2026-10-23)
+    - test_name: mint_session_capability_round_trips_and_debug_redacts_the_token
+      file: crates/ah-core/src/control_plane_wire.rs
+      description: The new request and reply round-trip, the variant is appended after MintUiCredential, and Debug redacts the token.
+      status: passing (2026-10-23)
+    - test_name: a_connection_bound_ingest_token_dies_with_its_connection
+      file: crates/ah-server/src/rpc/server.rs
+      description: Review fix (2026-10-23). Through the real connection loop and the daemon's issuer, a connection-bound limit-ingest token validates while the minting control connection is open and is refused ("launch has ended") once it closes; a detached token minted on the same connection keeps validating and expires within a day.
+      status: passing (2026-10-23)
+      falsifying_mutation: the lease check in SdkTokenIssuer::validate_session_capability disabled: the token still validates after the connection closed (verified 2026-10-23).
+    - test_name: the_ingest_url_crosses_the_default_posture_sandbox
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Review addition (2026-10-23). The egress plan of a default launch (no --allow-network, the agent's default provider host) has the restricted slirp uplink, so the ingest listener crosses as a per-port exception in the default posture too. Pins the posture half the --allow-network integration test cannot cover hermetically.
+      status: passing (2026-10-23)
+    - test_name: just test-rust-package ah-cli account_limits_capture_launch
+      description: The launch tests.
+      status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
+
+*** Implementation Details
+    - The minted token is a session capability token (=SESSION_CAPABILITY_SCOPE=) with no granted source, so it reads no data endpoint; its =limit_accounts= claim lists the accounts the launcher projected or may switch to. The ingest route checks a session-token write against the session ledger when the daemon holds the session's row (AL15), and against =limit_accounts= when it holds none: a direct =ah <agent>= launch has no row in =sessions= (its recorder registers only a recording), and the claim was signed by the daemon for an attested unsandboxed launcher.
+    - The minted token is the wrapper's alone. A sandboxed agent runs as the same user in the same namespace, so it is not a secret from a determined agent that reads its parent's environment (=/proc/<wrapper>/environ= keeps the value as it was at exec); it lets that agent write limit observations for its own session's accounts and nothing else (no read, no other account), and only while its launch lasts (next item). The agent already holds that account's own credential, which is worth far more.
+    - Token lifetime (review, 2026-10-23). As implemented, the token carried the issuer's 30-day expiry and, for a session without a row, nothing ended it before that but a daemon restart (the local issuer's key is per process): a token copied out of the sandbox could forge observations, which steer AL9's selection and wait-out, for a month. It is now bound to the launch. =MintSessionCapabilityRequest.bind_to_connection=: on Linux the launcher, which spawns its sandbox and waits for it, asks for a connection-bound token and holds the control connection in =LaunchAffinityState.account_limits_ingest_lease= until it exits; the daemon records the token's =jti= as a lease (=SdkTokenIssuer::mint_limit_ingest_token= with =LimitIngestBinding::Connection=) and releases it when that connection closes, as it revokes AL4's connection-bound GUI token; =validate_session_capability= refuses a leased token whose lease is gone, everywhere. The connection is =O_CLOEXEC=, so the sandbox never inherits it (an inherited one would hand the agent a control channel attested as unsandboxed). The macOS Seatbelt arm =exec=s into the sandbox, which closes the connection, so it asks for a detached token, which expires 24 h after minting (=LIMIT_INGEST_DETACHED_TTL_SECS=): a macOS session longer than that stops recording limits then, and a copied macOS token outlives its session by up to a day. Short-TTL refresh was rejected because refreshing needs a path from inside the sandbox to the control socket, the thing the attestation exists to deny.
+
+*** Status
+    Partially completed (2026-10-23): every deliverable is implemented and
+    every automated verification passes under cargo nextest, including the
+    real sandboxed launch and its falsifying mutation. The just-recipe leg
+    waits on this worktree's snapshot daemon (operator sudo), and the
+    NEEDS-LIVE step below is the operator's.
+
+    - *How the capability enters the sandbox.* =account_limits_recording_for_launch=
+      (now async) mints it for a =LocalSandbox= target on Linux and macOS,
+      after the account is projected and before the environment scrub, with
+      =mint_limit_ingest_capability=: =ensure_daemon_running= (the daemon the
+      session's recorder would start anyway), then =MintSessionCapability= on
+      the control socket, bounded by 30 s. The wrapper command gets the two
+      variables in its environment (=with_account_limits_env=); the Linux arm
+      keeps them across its allowlist only through
+      =carry_limit_ingest_into_sandbox= (slirp uplink, loopback =http= URL,
+      per-port exception), and the macOS arm copies the wrapper's environment
+      into the process it =exec=s under Seatbelt. =daemon.sqlite= stays
+      hidden in every profile: the wrapper's argv has no database.
+    - *Deviation: the session token is minted per launch.* A direct
+      =ah <agent>= launch has no =AH_SESSION_TOKEN= (only the daemon's REST
+      executor mints one) and no row in =sessions= (its recorder registers a
+      recording only), so the AL15 ledger has nothing to check. The minted
+      token's =limit_accounts= claim, signed for an attested unsandboxed
+      launcher, stands in for the ledger; a session with a row is checked
+      against both (spec § REST API, "Access control").
+    - *Not recorded.* Devcontainer and VM targets (no route to this host's
+      loopback session listener; their daemon traffic goes through other
+      channels), the Windows Job-Object sandbox, a Linux sandbox without a
+      slirp uplink, and a macOS profile that denies the network (it reaches
+      no provider either). Each records nothing and launches unchanged.
+    - *Pre-existing, met while testing.* Under a development shell, whose
+      =TMPDIR= is =/tmp/nix-shell.*=, a sandboxed capture launch fails before
+      the agent starts: that directory is carried into the sandbox read-only
+      and the wrapper cannot bind the recorder's notification socket there
+      (recorded by the review as
+      issues/2026-10-23-a-sandboxed-capture-launch-fails-under-a-nix-shell-tmpdir.org;
+      the socket's related sandbox gap is
+      issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.org).
+      The test sets =TMPDIR=/tmp=, as on a workstation.
+    - Regression runs (2026-10-23, on origin/agents a579a806a9, cargo nextest
+      inside =scripts/nix-env.sh=, =AH_TEST_RESOURCE_GUARD=1=): =ah-cli --lib
+      --test account_limits_capture_launch --test monitor_bootstrap_harness
+      --test credentials_status= filtered to =agent_launchers::=,
+      =agent::start=, =request_capture=, =daemon::runtime= and those three
+      binaries, 375 run, 375 passed; =llm-api-proxy= whole package, 901 run,
+      900 passed, 1 skipped, and the known flake
+      =t_binding_without_a_resolved_directory_creates_nothing= failed once and
+      passed on rerun; =ah-server= and =ah-core= =--lib= filtered to the
+      credential and wire tests, 25 passed. =cargo clippy -p ah-local-db -p
+      ah-rest-api-contract -p ah-rest-server -p ah-core -p ah-server -p
+      llm-api-proxy -p ah-cli --all-targets -- -D warnings= clean.
+    - *Review (2026-10-23).* The attestation is real: =MintSessionCapability=
+      goes through =authorize_ui_credential_peer= (kernel peer credentials and
+      the sandbox attestation; on macOS also the code signature), the same
+      gate as =MintUiCredential=, before any minter runs, and is refused for
+      an unattested peer. An attested (unsandboxed, same-user) launcher may
+      name any account; that is accepted, since such a process can already
+      write =daemon.sqlite= directly. The token grants no source: the
+      session listener admits a session token only on data endpoints, every
+      read needs a granted source and a live session row, and the ingest is
+      the one route it can use. Defect fixed: the token's 30-day lifetime
+      (see Implementation Details, "Token lifetime"); it is now bound to the
+      launcher's control connection on Linux and expires after 24 h on macOS
+      (=a_connection_bound_ingest_token_dies_with_its_connection=, and
+      AL15's =e2e_a_limit_ingest_token_without_a_session_row_writes_only_its_named_accounts=).
+      The real sandboxed launch test passing with a connection-bound token
+      shows the launcher holds the connection until the wrapper's final
+      flush: the rows it checks are posted as the wrapper exits. Kept: the
+      30 s mint bound (=LIMIT_INGEST_MINT_TIMEOUT=) — a timeout or refusal
+      yields =None= and the launch proceeds unrecorded (=for_session_listener=
+      is unit-tested on that path); the extra wait falls only on a sandboxed
+      launch whose daemon does not answer, which the session's recorder
+      starts anyway. Not covered by an automated test: the launch-level
+      degraded path with an unstartable daemon (the recorder needs the same
+      daemon, so the launch cannot be isolated from it hermetically). The
+      default network posture: no hermetic integration test (the default
+      egress firewall admits only the real provider hosts by DNS); the
+      planner half is pinned by =the_ingest_url_crosses_the_default_posture_sandbox=
+      and the restricted uplink's per-port reachability by
+      =remote_llm_proxy_e2e.rs='s =e2e_remote_proxy_works_under_default_linux_sandbox=.
+      The pre-existing TMPDIR failure is recorded in
+      issues/2026-10-23-a-sandboxed-capture-launch-fails-under-a-nix-shell-tmpdir.org.
+      Review runs (2026-10-23, after merging origin/agents de9d1f84a3, cargo
+      nextest inside =scripts/nix-env.sh=, =AH_TEST_RESOURCE_GUARD=1=):
+      =llm-api-proxy= whole package 902 run, 901 passed, 1 skipped, the known
+      flake =t_binding_without_a_resolved_directory_creates_nothing= failed
+      once and passed alone; =ah-core --lib= 734 passed; =ah-server --lib= 84
+      passed; =ah-rest-server --lib --test account_limits_api --test
+      data_endpoint_auth --test llm_proxy_tokens --test credentials_api= 1351
+      passed (the intermittent
+      =e2e_account_limits_responses_contain_no_secret_bytes= passed);
+      =ah-cli --lib= with the three binaries, filtered as above plus
+      =rest_cli=, 393 passed, the real sandboxed launch included (21.9 s for
+      the two launch tests); =ah-local-db --test account_limits_store --test
+      llm_proxy_store --test migration_policy --test account_limit_changes=
+      through =scripts/with-ephemeral-postgres.sh=, 20 passed. The
+      falsifying mutations named above (the lease check, which turns both
+      lease tests red, and the sink's refusal branch) were verified red.
+      Rerun after merging origin/agents 0420c5d7d0 (same commands): =llm-api-proxy=
+      904 run, 903 passed, 1 skipped, the same known flake failing once;
+      =ah-core= 734, =ah-server= 84, =ah-rest-server= 1351 and the PostgreSQL
+      leg 20 passed; =ah-cli= 393 run, 391 passed: =credentials_status='s
+      =e2e_credentials_status_output_contains_no_secret_bytes= and
+      =e2e_credentials_status_watch_emits_ndjson_on_updates= timed out
+      waiting for an SSE line at a host load average near 70, and the whole
+      =credentials_status= binary then passed 7 of 7 (the first one also
+      twice alone). The same tests passed in the run above.
+
+*** Outstanding Tasks
+    - [ ] The NEEDS-LIVE step below.
+    - [ ] =just test-rust-package ah-cli account_limits_capture_launch=: pending (not run: snapshot daemon restart pending operator sudo).
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, on the macOS workstation, with a stored Claude
+    account; nothing here prints a token; the launch is sandboxed, so the
+    open macOS issue
+    issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org
+    may stop it before the agent runs, in which case record that and stop):
+    1. =sqlite3 -readonly <daemon.sqlite> "SELECT count(*) FROM account_limit_windows WHERE account_id='claude:<name>' AND source='proxy_header'"= and note the number (and the newest =observed_at_ms= with =SELECT max(observed_at_ms) …=).
+    2. =ah claude "Reply with OK." --account <name> --non-interactive= (sandboxed: no =--no-sandbox=). If the profile denies the network the agent cannot reach its provider either; then repeat with =--allow-network true=.
+    3. Step 1's queries again: the newest =observed_at_ms= is later than before (the count may stay the same: the latest row is replaced), and =SELECT count(*) FROM account_limit_observations WHERE account_id='claude:<name>' AND source='proxy_header'= grew.
+    4. While such a session is open: =ps -ax -o args | grep -c '[r]aw-tls-mitm-launch.*account-limits-ingest'= prints a number above =0=, and =ps -ax -o args | grep -c '[r]aw-tls-mitm-launch.*account-limits-database'= prints =0= for it.
+    5. =ps -ax -o args | grep -c '[A]H_ACCOUNT_LIMITS_INGEST_TOKEN\|[e]yJ'= prints =0= (no token on any command line). On macOS the token is the detached kind (it expires a day after minting); nothing further is checked live for its lifetime.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/agent/start.rs= =account_limits_recording_for_launch=, the Linux arm's =sandbox_daemon_session_access=; =crates/ah-cli/src/agent_launchers.rs= =AccountLimitsRecording=, =with_account_limits_args=.
+    - =crates/ah-server/src/rpc/server.rs= =mint_ui_credential= and =authorize_ui_credential_peer=; =crates/ah-rest-server/src/data_auth.rs= =SessionCapabilities=.
+    - =crates/llm-api-proxy/src/account_limits.rs= =IngestBufferSink=; =crates/llm-api-proxy/src/main.rs= =build_account_limit_recorder=.
 
 ** AL9: Selection, wait-out and refresh-usage move to the store
    :PROPERTIES:
@@ -1909,7 +2123,7 @@
 
 ** AL15: Observation ingest endpoint and the proxy buffer sink
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL3
    :complexity: medium
    :END:
@@ -1920,30 +2134,102 @@
     flushes its buffer to the daemon's session listener. A session token may
     write only for accounts the session ledger shows the proxy served.
     Accepted when the ingest tests pass, a replayed batch is a no-op, and a
-    write for an unserved account is refused.
+    write for an unserved account is refused. Pulled ahead of AL11
+    (2026-10-23) for AL2c, whose sandboxed launches record through sink (b).
 
 *** Deliverables
-    - [ ] The ingest handler: device identity from the credential, never the payload; at most 500 observations per batch; one transaction; ack ={acked_through_seq, clock_skew_ms}= after commit; skew estimation per device in =account_limit_sync_devices=; the =future_skew= flag.
-    - [ ] Authorization of =spec § REST API=: an enrolled-device REST credential, a proxy service token with =account-limits:write= (scope added here, used in AL17), or on the daemon the session token, checked against the session ledger (the session row's current =associated_account= or any =SessionAccountSwitched= =from_account= / =to_account=).
-    - [ ] Sink (b) in =llm-api-proxy=: a bounded buffer flushed to the session listener; overflow drops the oldest entries and counts them.
+    - [x] The ingest handler: device identity from the credential, never the payload; at most 500 observations per batch; one transaction; ack ={acked_through_seq, clock_skew_ms}= after commit; skew estimation per device in =account_limit_sync_devices=; the =future_skew= flag. =POST /api/v1/account-limits/observations:batch= (=handlers::account_limits::post_account_limits_item=, which shares the ={account_id}= route pattern: an account id always holds =:=), =AccountLimitStore::record_batch= (one transaction, retried whole on a lost race, with the device's progress) and =device_ingest_progress=; the wire types are =AccountLimitObservationsBatch=, =AccountLimitObservationUpload= (no =device_id=) and =AccountLimitObservationsAck=, in the utoipa document and =js-libs/rest-client=. Skew: =received_at - sent_at_ms=, smoothed by a quarter per batch, applied to =observed_at= and to relative resets above 2 s; =future_skew= is the store's rule.
+    - [x] Authorization of =spec § REST API=: an enrolled-device REST credential, a proxy service token with =account-limits:write= (scope added here, used in AL17), or on the daemon the session token, checked against the session ledger (the session row's current =associated_account= or any =SessionAccountSwitched= =from_account= / =to_account=). =data_auth::authorize_observations_ingest= admits the route (a session token needs no read grant; a UI or SDK token is 403); the handler checks the ledger (the row's binding and lineage and the durable =SessionAccountSwitched= events) plus the token's =limit_accounts= (AL2c), and authenticates a =Bearer ahps_= service token with its scope (migration =20261023000100_llm_proxy_service_token_scopes=, both backends; =IssueServiceTokenRequest.scopes=). Deviation: an enrolled-device REST credential is refused =403 device_identity_required=, because no REST credential carries a device identity today (an executor's is its SVID on QUIC); AL16, the first device to post here, binds one. The device is never taken from the payload.
+    - [x] Sink (b) in =llm-api-proxy=: a bounded buffer flushed to the session listener; overflow drops the oldest entries and counts them. =account_limits::IngestBufferSink= (2 000 observations, batches of 500 in order, dropped from the buffer only once acknowledged); a batch the listener refuses for good (a 4xx other than 408 and 429) is dropped and counted as rejected rather than retried (review fix, 2026-10-23), built by =raw-tls-mitm-launch --account-limits-ingest= from =AH_ACCOUNT_LIMITS_INGEST_URL= and =AH_ACCOUNT_LIMITS_INGEST_TOKEN=, which the wrapper removes from its agent's environment. The base-URL =proxy= keeps sink (a): it always runs on the host.
 
 *** Verification
     - test_name: e2e_observations_batch_is_idempotent_and_acks_after_commit
       file: crates/ah-rest-server/tests/account_limits_api.rs
       description: A batch of 500 is stored in one transaction and acked with its last local_seq and a clock_skew_ms. Replaying it adds no row. A batch of 501 is refused.
-      status: pending
+      status: passing (2026-10-23; posted with an account-limits:write service token, so the device is proxy:<token id> and the 30 s skew is estimated and applied)
+    - test_name: test_store_batch_is_one_transaction_on_both_backends
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: A batch whose last observation the database refuses stores nothing and no device progress, on SQLite and PostgreSQL; a good batch and its replay; the device's sequence never moves back.
+      status: passing (2026-10-23, PostgreSQL through scripts/with-ephemeral-postgres.sh)
+    - test_name: e2e_a_limit_ingest_token_without_a_session_row_writes_only_its_named_accounts
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: A token minted for a session with no row writes only its limit_accounts, reads nothing, and a token of another issuer is 401. Review (2026-10-23): the token is now connection-bound; once its lease is released (the launch ended) it is 401 "launch has ended" and stores nothing.
+      status: passing (2026-10-23)
+      falsifying_mutation: the lease check in SdkTokenIssuer::validate_session_capability disabled: the post after the release is acknowledged (verified 2026-10-23).
+    - test_name: e2e_observations_batch_refuses_ui_unscoped_and_deviceless_credentials
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: A GUI token, a service token without account-limits:write, an unknown service token, a REST API key (device_identity_required) and no credential are refused, and nothing is written.
+      status: passing (2026-10-23)
     - test_name: e2e_session_token_writes_only_accounts_the_ledger_shows
       file: crates/ah-rest-server/tests/account_limits_api.rs
       description: A session launched on work-a that failed over to work-b (SessionAccountSwitched recorded) may write observations for work-a and work-b; a write for work-c is refused with 403.
-      status: pending
-      falsifying_mutation: Validating against the launch-time binding only makes the work-b write red.
+      status: passing (2026-10-23)
+      falsifying_mutation: Validating against the launch-time binding only makes the work-b write red (verified 2026-10-23: 403 "the session has not served claude:work-b").
+    - test_name: the_observations_ingest_requires_no_read_grant_and_only_for_its_post
+      file: crates/ah-rest-server/src/data_auth.rs
+      description: The ingest path is a data endpoint with no required source for POST on its exact path only; GET, a percent-encoded or longer path, and the account routes keep the account-limits source.
+      status: passing (2026-10-23)
     - test_name: e2e_proxy_buffer_sink_flushes_to_session_listener
       file: crates/llm-api-proxy/tests/account_limits_recording.rs
-      description: A proxy with no database in its binding records unified headers, and they appear in the daemon store after the flush; the proxied responses are unaffected while the listener is down.
-      status: pending
+      description: A capture wrapper (the real raw-tls-mitm-launch) given --account-limits-ingest and no database records unified headers, and they appear in the daemon store after the flush; the proxied responses are unaffected while the listener is down.
+      status: passing (2026-10-23; against a real in-process daemon server and its session listener)
+    - test_name: ingest_buffer_sink_drops_a_refused_batch_and_keeps_recording
+      file: crates/llm-api-proxy/tests/account_limits_recording.rs
+      description: Review fix (2026-10-23). Sink (b) against the real daemon's session listener: a batch the daemon refuses for good (403, an account the token does not name) is dropped and counted (rejected), not kept at the head of the buffer, and the session's next observation is acknowledged and stored. As implemented, a refused batch was retried with every later record and held back every later observation until the 2000-entry buffer overflowed.
+      status: passing (2026-10-23)
+      falsifying_mutation: the permanent-refusal branch of IngestBufferSink::flush disabled: the refused batch stays pending (verified 2026-10-23).
+    - test_name: a_full_buffer_drops_the_oldest_and_counts_them
+      file: crates/llm-api-proxy/src/account_limits.rs
+      description: With the listener down, records keep their observations; beyond the capacity the oldest are dropped and counted, the newest kept in order.
+      status: passing (2026-10-23)
     - test_name: just test-rust-package ah-rest-server account_limits_api
       description: The REST tests.
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
+
+*** Status
+    Partially completed (2026-10-23), pulled ahead of AL11 for AL2c: every
+    deliverable is implemented and every automated verification passes under
+    cargo nextest, both named falsifying mutations included; the just-recipe
+    leg waits on this worktree's snapshot daemon. Deviations: the
+    enrolled-device REST credential is refused until AL16 binds a device
+    identity to one (above); the =ah servers proxy service-token mint= flag
+    for the scope comes with AL17, its first user (the REST route takes
+    =scopes= now); a batch carries window observations only, since credential
+    facts are per device and every device derives its own.
+
+    - Regression runs (2026-10-23, cargo nextest inside =scripts/nix-env.sh=,
+      =AH_TEST_RESOURCE_GUARD=1=): =ah-rest-server --test account_limits_api=
+      11 passed (the intermittent
+      =e2e_account_limits_responses_contain_no_secret_bytes= passed);
+      =--lib --test data_endpoint_auth --test llm_proxy_tokens --test
+      credentials_api= with those, filtered to the data-auth, account-limits,
+      llm-proxy, sdk-auth, OpenAPI and ingest tests, 67 passed (and the
+      =data_auth= unit tests, 10 passed, after the ingest-route test was
+      added);
+      =ah-local-db --test account_limits_store --test llm_proxy_store --test
+      migration_policy --test account_limit_changes= through
+      =scripts/with-ephemeral-postgres.sh= (no snapshot daemon, no
+      run-test-suite.sh), 20 passed, and its =--lib= account-limits and
+      llm-proxy tests, 3 passed.
+    - *Review (2026-10-23).* Checked: UI and SDK tokens and the WebUI cookie
+      are 403 before the handler; a session token writes only its ledger's
+      accounts and its =limit_accounts=; the device always comes from the
+      credential (the upload type has no =device_id=); a REST credential is
+      403 =device_identity_required=; replay is a no-op and the ack follows
+      the commit (=record_batch= is one transaction, retried whole); the
+      migration has both backends, its checksum lines and the manifest digest
+      moved in the same commit, and the append-only hook passed. Defects
+      fixed: sink (b) blocked on a permanently refused batch
+      (=ingest_buffer_sink_drops_a_refused_batch_and_keeps_recording=), and
+      the limit-ingest token outlived its launch (AL2c, "Token lifetime").
+      Kept: sink (b) has no final retry at exit beyond AL2b's 2 s drain of
+      the spawned writes (each of which flushes the whole buffer), so
+      observations whose last flush failed are lost if the listener comes
+      back only as the wrapper exits. Review runs: see AL2c's Status.
+
+*** Outstanding Tasks
+    - [ ] =just test-rust-package ah-rest-server account_limits_api=: pending (not run: snapshot daemon restart pending operator sudo).
+    - [ ] The =--scope= option of =ah servers proxy service-token mint= (AL17).
 
 *** Modules to Study & Entry Points
     - =crates/llm-api-proxy/src/rate_limit_wait.rs= =SessionAccountLedger::record_switch=; =crates/llm-api-proxy/src/proxy.rs= (the failover that sets =active_account_name=).

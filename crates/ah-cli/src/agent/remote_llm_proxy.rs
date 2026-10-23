@@ -202,22 +202,17 @@ impl std::fmt::Debug for RemoteLlmProxyLaunch {
 
 /// Agents remote mode refuses, and why.
 ///
-/// - `agy` on macOS (decision Q11): its frontend is a Go binary, and Go on
-///   macOS verifies TLS with the system verifier and ignores `SSL_CERT_FILE`
-///   (`specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md`
-///   § Go), so the agent could not be made to trust the proxy's CA without
-///   modifying the user's keychain, which a launch never does.
 /// - The ACP client: it bridges to another agent whose own provider and
 ///   credential the relay cannot name, and its socket-forwarding launch path
 ///   starts the agent outside the relay.
 /// - The browser-automation agents (`cloud-*`): they have no local agent
 ///   process whose provider traffic could be routed.
-fn unsupported_agent_reason(agent: AgentSoftware, macos: bool) -> Option<&'static str> {
+///
+/// `agy` on macOS is no longer refused here (decision Q11 as amended by
+/// RLP-AREQ2): installation trusts the proxy CA in the system trust
+/// settings, and [`require_system_trust`] checks that trust at launch.
+fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
     match agent {
-        AgentSoftware::AntiGravity if macos => Some(
-            "its Go frontend ignores SSL_CERT_FILE on macOS and would need the proxy's CA in the \
-             login keychain, which Agent Harbor never modifies",
-        ),
         AgentSoftware::Acp => Some(
             "the ACP client bridges to another agent whose provider traffic the relay cannot \
              attribute",
@@ -230,6 +225,55 @@ fn unsupported_agent_reason(agent: AgentSoftware, macos: bool) -> Option<&'stati
         }
         _ => None,
     }
+}
+
+/// Whether `agent` verifies TLS only against the operating system's trust
+/// settings on macOS, so per-process trust (`SSL_CERT_FILE` and the like)
+/// does not reach it: Go agents (`agy`'s frontend), decision Q11 and
+/// `specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md`
+/// § Go.
+pub(crate) const fn verifies_only_against_system_trust(agent: AgentSoftware) -> bool {
+    matches!(agent, AgentSoftware::AntiGravity)
+}
+
+/// RLP-AREQ2 (Q11 as amended): on macOS, launch an agent that verifies only
+/// against the system trust settings only when they trust `ca_pem`, the CA
+/// it will see. A launch never changes the trust settings; when the CA is
+/// not trusted the launch fails with a diagnostic naming the repair command.
+pub(crate) fn require_system_trust(
+    agent: AgentSoftware,
+    macos: bool,
+    ca_pem: &str,
+    trust: Option<&dyn crate::health::proxy_trust::system_trust::SystemTrust>,
+) -> anyhow::Result<()> {
+    use crate::health::proxy_trust::system_trust::TrustState;
+    if !macos || !verifies_only_against_system_trust(agent) {
+        return Ok(());
+    }
+    let inspected = llm_api_proxy::remote::ca::inspect(ca_pem)
+        .context("the verified proxy CA does not parse")?;
+    let sha256 = inspected.sha256;
+    let fix = ah_proxy_ca_custody::FIX_PROXY_TRUST_COMMAND;
+    let state = match trust {
+        Some(trust) => trust.state(&inspected.cert_der),
+        None => Err("this build cannot read the system trust settings".to_string()),
+    };
+    let why = match state {
+        Ok(TrustState::Trusted) => return Ok(()),
+        Ok(TrustState::NotTrusted) => {
+            "is not trusted for SSL in the system trust settings".to_string()
+        }
+        Ok(TrustState::Denied) => {
+            "is explicitly distrusted in the system trust settings".to_string()
+        }
+        Err(error) => format!("could not be checked in the system trust settings ({error})"),
+    };
+    anyhow::bail!(
+        "`{agent}` verifies TLS only against the macOS system trust settings, and the LLM proxy's \
+         CA {sha256} {why}. The launch is refused (a launch never changes the trust settings); run \
+         `{fix}` to trust the proxy's CA, then launch again.",
+        agent = agent.cli_arg()
+    )
 }
 
 /// Decide whether this launch is in remote mode, from the layered
@@ -280,7 +324,7 @@ pub fn resolve_for_launch(
         }
     };
     let section = config.config.llm_proxy();
-    let proxy = match resolve_with(section, llm_api_proxy_url, agent, cfg!(target_os = "macos"))? {
+    let proxy = match resolve_with(section, llm_api_proxy_url, agent)? {
         Resolution::Remote(proxy) => Some(proxy),
         Resolution::Direct(note) => {
             if announce {
@@ -424,7 +468,6 @@ fn resolve_with(
     section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
-    macos: bool,
 ) -> anyhow::Result<Resolution> {
     let mode = select_llm_proxy_mode(section, llm_api_proxy_url)
         .context("the [llm-proxy] configuration or --llm-api-proxy-url is invalid")?;
@@ -436,7 +479,7 @@ fn resolve_with(
     if section.is_some_and(|section| section.launches_directly(agent)) {
         return Ok(Resolution::Direct(direct_agent_note(agent, &proxy)));
     }
-    if let Some(reason) = unsupported_agent_reason(agent, macos) {
+    if let Some(reason) = unsupported_agent_reason(agent) {
         anyhow::bail!(
             "remote LLM proxy mode ([llm-proxy] url {}) cannot launch `{}`: {reason}. The launch \
              is refused rather than sent to the provider directly; remove [llm-proxy] url from \
@@ -701,6 +744,17 @@ pub async fn prepare_agent_command(
         launch.opened.clone().or_else(joined_capture_session),
     )
     .await?;
+    // RLP-AREQ2 / Q11: an agent that verifies only against the system trust
+    // settings is launched only when they trust the CA it will see.
+    let ca_pem = std::fs::read_to_string(&relay.ca_path)
+        .with_context(|| format!("read the verified proxy CA {}", relay.ca_path.display()))?;
+    let system_trust = crate::health::proxy_trust::system_trust::production();
+    require_system_trust(
+        agent_software,
+        cfg!(target_os = "macos"),
+        &ca_pem,
+        system_trust.as_deref(),
+    )?;
     let proxy_bin = crate::agent_launchers::find_llm_api_proxy_bin().context(
         "the remote LLM proxy needs the llm-api-proxy helper (next to ah, on PATH, or \
          AH_LLM_API_PROXY_BIN), and it was not found",
@@ -915,7 +969,7 @@ mod tests {
     fn remote_mode_follows_q5_and_refuses_unsupported_agents() {
         let config = section("https://proxy.example.com:18443");
         let Resolution::Remote(launch) =
-            resolve_with(Some(&config), None, AgentSoftware::Claude, false).expect("resolves")
+            resolve_with(Some(&config), None, AgentSoftware::Claude).expect("resolves")
         else {
             panic!("remote mode");
         };
@@ -924,17 +978,12 @@ mod tests {
 
         // No section: off; a bare flag: /prepare-session, both handled by the caller.
         assert_eq!(
-            resolve_with(None, None, AgentSoftware::Claude, false).expect("off"),
+            resolve_with(None, None, AgentSoftware::Claude).expect("off"),
             Resolution::NotRemote
         );
         assert_eq!(
-            resolve_with(
-                None,
-                Some("http://127.0.0.1:1"),
-                AgentSoftware::Claude,
-                false
-            )
-            .expect("prepare-session"),
+            resolve_with(None, Some("http://127.0.0.1:1"), AgentSoftware::Claude)
+                .expect("prepare-session"),
             Resolution::NotRemote
         );
         // A non-https flag under a configured section is refused (no fallback).
@@ -942,40 +991,33 @@ mod tests {
             resolve_with(
                 Some(&config),
                 Some("http://127.0.0.1:1"),
-                AgentSoftware::Claude,
-                false
+                AgentSoftware::Claude
             )
             .is_err()
         );
 
-        // Q11: agy on macOS is refused with a diagnostic; on Linux it is not.
-        let error = resolve_with(Some(&config), None, AgentSoftware::AntiGravity, true)
-            .expect_err("agy on macOS is refused");
-        assert!(error.to_string().contains("SSL_CERT_FILE"), "{error}");
+        // Q11 as amended by RLP-AREQ2: agy resolves to remote mode on every
+        // platform; on macOS the launch then requires the proxy CA's system
+        // trust (`require_system_trust`).
         assert!(matches!(
-            resolve_with(Some(&config), None, AgentSoftware::AntiGravity, false)
-                .expect("agy on Linux"),
+            resolve_with(Some(&config), None, AgentSoftware::AntiGravity).expect("agy"),
             Resolution::Remote(_)
         ));
         for agent in [AgentSoftware::Acp, AgentSoftware::CloudCodex] {
-            assert!(resolve_with(Some(&config), None, agent, false).is_err());
+            assert!(resolve_with(Some(&config), None, agent).is_err());
         }
     }
 
     /// Decision Q31: a listed agent is not routed, so even the agents remote
-    /// mode refuses (agy on macOS, the ACP client) launch directly, with the
-    /// line naming the agent, the key and the proxy.
+    /// mode refuses (the ACP client) launch directly, with the line naming
+    /// the agent, the key and the proxy.
     #[test]
     fn direct_agents_launch_directly_before_any_remote_refusal() {
         let mut config = section("https://proxy.example.com:18443");
         config.direct_agents = vec!["agy".into(), "acp".into()];
-        for (agent, macos) in [
-            (AgentSoftware::AntiGravity, true),
-            (AgentSoftware::AntiGravity, false),
-            (AgentSoftware::Acp, false),
-        ] {
+        for agent in [AgentSoftware::AntiGravity, AgentSoftware::Acp] {
             let Resolution::Direct(note) =
-                resolve_with(Some(&config), None, agent, macos).expect("not refused")
+                resolve_with(Some(&config), None, agent).expect("not refused")
             else {
                 panic!("{agent:?} launches directly");
             };
@@ -984,9 +1026,68 @@ mod tests {
             assert!(note.contains("https://proxy.example.com:18443"), "{note}");
         }
         assert!(matches!(
-            resolve_with(Some(&config), None, AgentSoftware::Claude, false).expect("claude"),
+            resolve_with(Some(&config), None, AgentSoftware::Claude).expect("claude"),
             Resolution::Remote(_)
         ));
+    }
+
+    /// RLP-AREQ2 (Q11 as amended): on macOS, agy is launched only when the
+    /// system trust settings trust the proxy's CA; otherwise the refusal
+    /// names the repair command. Other agents and other platforms are not
+    /// checked, and the check never changes the trust.
+    #[test]
+    fn agy_on_macos_requires_the_system_trust_of_the_proxy_ca() {
+        use crate::health::proxy_trust::system_trust::{SystemTrust, TrustState};
+
+        struct Fixed(Result<TrustState, String>, std::sync::Mutex<usize>);
+        impl SystemTrust for Fixed {
+            fn state(&self, _der: &[u8]) -> Result<TrustState, String> {
+                self.0.clone()
+            }
+            fn trust(&self, _pem: &str, _sha: &str) -> Result<(), String> {
+                *self.1.lock().expect("lock") += 1;
+                Ok(())
+            }
+            fn untrust(&self, _pem: &str, _sha: &str) -> Result<(), String> {
+                *self.1.lock().expect("lock") += 1;
+                Ok(())
+            }
+        }
+        let names: Vec<llm_api_proxy::remote::ca::PublicName> =
+            vec!["proxy.example.com".parse().expect("name")];
+        let pem = llm_api_proxy::remote::ca::generate("test", &names).expect("CA").cert_pem;
+        let agy = AgentSoftware::AntiGravity;
+
+        let trusted = Fixed(Ok(TrustState::Trusted), Default::default());
+        require_system_trust(agy, true, &pem, Some(&trusted)).expect("trusted CA launches");
+
+        for state in [
+            Ok(TrustState::NotTrusted),
+            Ok(TrustState::Denied),
+            Err("broken".into()),
+        ] {
+            let trust = Fixed(state, Default::default());
+            let error = require_system_trust(agy, true, &pem, Some(&trust)).expect_err("refused");
+            assert!(
+                error.to_string().contains("ah health fix-proxy-trust"),
+                "{error}"
+            );
+            assert_eq!(
+                *trust.1.lock().expect("lock"),
+                0,
+                "a launch never changes trust"
+            );
+        }
+        let error = require_system_trust(agy, true, &pem, None).expect_err("no trust probe");
+        assert!(
+            error.to_string().contains("ah health fix-proxy-trust"),
+            "{error}"
+        );
+
+        let untrusted = Fixed(Ok(TrustState::NotTrusted), Default::default());
+        require_system_trust(agy, false, &pem, Some(&untrusted)).expect("not checked on Linux");
+        require_system_trust(AgentSoftware::Claude, true, &pem, Some(&untrusted))
+            .expect("per-process trust serves Claude");
     }
 
     /// Decision Q31: of every refusal a capture-session request can meet,
@@ -1150,7 +1251,6 @@ mod tests {
             Some(&section("https://proxy.example.com:18443")),
             None,
             AgentSoftware::Claude,
-            false,
         )
         .expect("resolves") else {
             panic!("remote mode");

@@ -43,7 +43,7 @@ This specification defines two user-facing workflows in the credential-automatio
 | `CreateLoginRequest` contract (`purpose`, `autonomy`, `enroll`)                | ✓      | [`ah-rest-api-contract`](../crates/ah-rest-api-contract), persisted per login request (M16)                                                                                                                                                                                                                                                                                            |
 | WebUI Add-account consent step and progressive method picker                   | ✓      | Benefit headline, keep-signed-in toggle, Advanced method picker, transparency expander, Google DBSC notice (M16)                                                                                                                                                                                                                                                                       |
 | Vault-bridge `ah credentials push` / `pull` / `sync`                           | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs); M21 adds the tier policy ([`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs)): DBSC refusal, enrolled hard-factor objects, per-credential outcomes. `--dry-run` still previews object versions only, not the per-credential plan of 2.4 |
-| Post-login hard-credential enrollment drivers (`Passkey`, `Totp`, email)       | ◐      | M17: `ah credentials enroll` runs the passkey, TOTP and email drivers, verified hermetically ([§ 1.5.1](#151-m17-implementation-notes)); `setup-token` mint awaits M20                                                                                                                                                                                                                 |
+| Post-login hard-credential enrollment drivers (`Passkey`, `Totp`, email)       | ◐      | M17: `ah credentials enroll` runs the passkey, TOTP and email drivers, verified hermetically ([§ 1.5.1](#151-m17-implementation-notes)); `setup-token` mint runs the M20 CDP consent mint hermetically (§ 1.5.1); the WebUI enrollment step is § 1.5.2                                                                                                                                 |
 | Multi-profile personal browser discovery, 1:1 vault sealing & batch token mint | ☐      | Planned (M20): `Local State` / `Preferences` metadata, 1:1 account + `SessionBundle` vault seal, batch `--mint-tokens`                                                                                                                                                                                                                                                                 |
 | Automated email magic-link forwarding setup (Tier-1 playbooks + Tier-2 agent)  | ☐      | Planned (M23): `ForwardingSetupSession` auto-confirmation, shipped Gmail/M365/Fastmail/Proton playbooks, interactive `ah browser`/`desktop` agent                                                                                                                                                                                                                                      |
 | Standalone `.ahc` bundle `export` / `import` and WebUI "Push to platform"      | ☐      | Planned (H4)                                                                                                                                                                                                                                                                                                                                                                           |
@@ -275,9 +275,20 @@ registrar is the `ah credentials email-forwarding` client in `ah-cli`. Details s
   `login-<token>` address; the outcome carries it once (redacted in `Debug`) so the developer can
   configure forwarding. An account that already has a mailbox is refused (`login-mailbox-exists`):
   the developer rotates it instead.
-- **Issued-token mint.** `purpose: mint_issued_token` calls the `SetupTokenMinter` seam. M20
-  supplies the production mint; until then the seam is exercised only with the M2 login driver over
-  the hermetic transport.
+- **Issued-token mint.** `purpose: mint_issued_token` calls the `SetupTokenMinter` seam, which
+  `ah credentials enroll` fills with `CdpSetupTokenMinter` (`crates/ah-cli/src/credentials/enroll_token.rs`),
+  the M20 CDP consent mint. It runs **last**, after the passkey / TOTP / email drivers: it closes the
+  enrollment browser (a Chromium user-data directory has one owner), attaches a second browser to the
+  same signed-in profile, drives the consent page named by `--consent-url`, probes the token
+  (`--probe-url`, the organization fingerprint is the only thing printed) and stores it as the registry
+  account `<account>-token`, a shared `LongLivedIssuedToken` linked to the login's profile (the
+  convention of `ah credentials import --mint-tokens`; the signed-in browser-session account keeps its
+  own credential), sealed into the `ah-vault` when this device has one. No real provider's consent
+  page is built in, so an intent with `mint_issued_token` and no `--consent-url` is refused before
+  anything runs and kept. The driver reads only the expiry from what the minter returns; the minter
+  hands back an empty `access_token`. The consent page contract is the mock-shaped one of
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) § CDP-Attached Consent Mint; a real
+  provider's page may differ and is part of the gated live acceptance.
 - **Entry point.** The REST `completed` transition no longer records anything for the intent (the
   M16 placeholder that fabricated a credential record is gone): it keeps the sidecar and its
   response message names `ah credentials enroll --request <id>`. The drivers need the fleet vault
@@ -290,11 +301,64 @@ registrar is the `ah credentials email-forwarding` client in `ah-cli`. Details s
   visible-window rule, `check_window_policy`), and runs `complete_login_enrollment`. The provider's
   pages are described by a page-contract file (`--pages`, JSON with `passkey` and `totp` members);
   shipped real-provider contracts are part of the gated M15 acceptance. An intent with
-  `purpose: mint_issued_token` is refused before anything runs until M20 supplies the mint.
+  `purpose: mint_issued_token` also needs `--consent-url` (and optionally `--probe-url`).
 - **Progress and retries.** Every driver input is checked before any driver runs. After each
   factor is established the sidecar is rewritten without it, so a failure later in the list leaves
   only the missing factors for the retry (no second passkey at the provider), and the command exits
   non-zero naming the failure; nothing printed carries a seed, a key or a code.
+
+#### 1.5.2 WebUI enrollment step (M13)
+
+After an Add-account login completes with a pending enrollment, the Credentials page shows an
+**enrollment step**. Design decision: **the page shows the command and polls; it does not start the
+ceremonies.** Reasons:
+
+- The ceremonies need three things only the host holding the account's Agent Browser Profile has:
+  the profile's Chromium data, the fleet vault passphrase, and a window the developer is watching
+  (passkey and authenticator prompts, step-up approvals). The AH server may be remote and holds
+  none of them; a WebUI viewer may be on another machine.
+- A REST route that spawned `ah credentials enroll` would add a "run a local process, with the
+  vault unlocked, on behalf of a browser tab" capability. Keeping the start of a ceremony on the
+  developer's own terminal keeps "operator present" a fact, not a claim, and adds no new attack
+  surface to the REST server. A later convenience route for a same-host owner is possible but is
+  not needed to make the flow usable end to end.
+
+So the step displays `ah credentials enroll --request <id>` (with a copy button, and a note of the
+extra flags the pending credentials need: `--pages`, `--totp-key-stdin`, `--server`,
+`--consent-url`) and live-polls
+`GET /api/v1/login-requests/{id}/enrollment`:
+
+```jsonc
+{
+  "requestId": "018f...",
+  "state": "pending", // none | pending | complete
+  "provider": "claude",
+  "command": "ah credentials enroll --request 018f...", // absent unless pending
+  "factors": [
+    { "factor": "passkey", "status": "established" }, // passkey | totp | email_channel | setup_token
+    { "factor": "totp", "status": "failed" }, // pending | established | failed
+    { "factor": "setup_token", "status": "pending" },
+  ],
+}
+```
+
+- **Metadata only.** The response carries factor kinds and states and nothing else: never a seed,
+  a code, a key, a token, a credential id or a mailbox address. Its source is the progress record
+  `login-enrollment-progress-{request_id}.json` (`ah_credentials::enrollment_progress`), written
+  owner-only beside the intent sidecar: the REST server creates it all-pending with the request,
+  and `complete_login_enrollment` marks each factor established as its driver succeeds and `failed`
+  (kind only, no message) when it errors; a retry that succeeds clears the failure. The intent
+  sidecar cannot serve this purpose: it shrinks as factors are established and is removed at the
+  end.
+- **Owner scoping.** The request is fetched through the tenant-scoped login-request store (another
+  tenant gets `404`, as for `/surface`), and a progress record naming a different owner is served
+  as `none`. A request with no recorded enrollment answers `state: none` with no factors.
+- **Rendering.** `webui/shared/src/viewmodel/enrollment-vm.ts` projects the response to the render
+  model: known factor kinds and states only, and a command is shown (and copyable) only if it is
+  exactly `ah credentials enroll --request <id>` (the server's decimal login-request id), so a malformed answer cannot put shell text in
+  front of the developer. The page polls every two seconds while `pending`, refreshes the account
+  list when the enrollment completes, and on a reload shows the most recent completed login of the
+  last day whose enrollment is still pending.
 
 ### 1.6 Multi-Profile Personal Browser Onboarding & Batch Automation
 
@@ -432,8 +496,8 @@ Tracked in
   virtual-authenticator passkey registration (`SoftTokenCredential`), TOTP seed capture during
   sign-in (`VaultTwoFactorStore`), and `InboundAddress` email-channel registration through the M23
   login-mailbox route, run by `ah credentials enroll --request <id>` after the login completes
-  ([§ 1.5.1](#151-m17-implementation-notes)). Remaining: post-login `setup-token` minting (waits for
-  the M20 mint) and real-provider page contracts and acceptance (M15).
+  ([§ 1.5.1](#151-m17-implementation-notes)). Remaining: real-provider page contracts (passkey, authenticator and consent pages are mock-shaped)
+  and acceptance (M15); the setup-token mint is wired to the M20 consent mint (hermetic only).
 - ☐ **M20**: Multi-profile personal browser discovery (`Local State` / `Preferences` metadata,
   co-located web-mail detection), 1:1 account + `SessionBundle` vault sealing, single-prompt
   OS-keystore decryption, and batch profile-driven CLI token minting (`--mint-tokens`).

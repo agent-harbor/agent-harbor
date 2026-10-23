@@ -536,7 +536,7 @@ OPTIONS
 
 Behavior:
 
-- **Proxy trust** (☐ planned, [RLP-AREQ4](../Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)): one entry per proxy CA (the local proxy's device CA, the remote proxy's CA of the configured `[llm-proxy]` server, and the CA of `--proxy-state-dir`), reporting whether it is name-constrained, where its private key is kept (OS secret store, a file, missing) and, on macOS, whether it is trusted for SSL, plus any stale CA Agent Harbor trusted earlier. What each check means is defined in [Remote-LLM-Proxy-Trust.md § CA trust and key custody](../Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody). A failing entry is a warning that names `ah health fix-proxy-trust`; it does not change the exit status. With `--json` the section is the `proxy_trust` array, one object per CA with `ca` (`local`, `remote`, `serve-remote`), `sha256`, `name_constrained`, `key_storage` (`os-store`, `file`, `missing`, `none`), `trusted` (macOS; `null` elsewhere) and `problems` (strings).
+- **Proxy trust** (🚧 implemented, macOS verification pending; [RLP-AREQ4](../Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)): one entry per proxy CA (the local proxy's device CA, the remote proxy's CA of the configured `[llm-proxy]` server, and the CA of `--proxy-state-dir`), reporting whether it is name-constrained, where its private key is kept (OS secret store, a file, missing) and, on macOS, whether it is trusted for SSL, plus any stale CA Agent Harbor trusted earlier. What each check means is defined in [Remote-LLM-Proxy-Trust.md § CA trust and key custody](../Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody). A failing entry is a warning that names `ah health fix-proxy-trust`; it does not change the exit status. With `--json` the section is the `proxy_trust` array, one object per CA with `ca` (`local`, `remote`, `serve-remote`), `sha256`, `name_constrained`, `key_storage` (`os-store`, `file`, `missing`, `none`), `trusted` (macOS; `null` elsewhere) and `problems` (strings), plus `stale: true` on an entry for a CA Agent Harbor trusted earlier that is no longer current (the field is omitted otherwise). On Linux there is no `local` entry: the local proxy signs with a per-session CA whose key never leaves the proxy process. If the checks cannot run at all, `proxy_trust` is `{ "error": "..." }`.
 
 - **Installation Self-Test** (`--self-test`): Runs quick verification that all installed components work correctly. This is ideal for verifying package installation. Tests include:
   - Binary execution tests (ah, ah-fs-snapshots-daemon, agentharborfs-fuse, codex, codex-acp, claude-code-acp)
@@ -576,7 +576,7 @@ Output and exit codes:
 
 ### ah health fix-proxy-trust
 
-> ☐ Planned. Specified by [RLP-AREQ4](../Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health); not implemented yet.
+> 🚧 Implemented ([RLP-AREQ4](../Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)); the privileged macOS steps await their verification on a Mac.
 
 ```text
 ah health fix-proxy-trust [OPTIONS]
@@ -589,6 +589,8 @@ OPTIONS
   --proxy-state-dir <DIR>      Also repair the CA of the `llm-api-proxy serve-remote --state-dir` DIR on this host
   --dry-run                    Explain the changes that would be made and make none
   --json                       Emit the checks and the changes as JSON
+  --yes                        Answer yes to every question except deleting a key file, and make the
+                               changes without a terminal (the installer's step)
 ```
 
 Behavior:
@@ -597,6 +599,8 @@ Behavior:
 - **Each change is explained, then confirmed.** Before each change it prints what it will change and why (the CA's fingerprint and role, the file or trust setting concerned) and asks `[y/N]` on the terminal. Deleting a key file is a separate question, asked only after the key was stored in the OS secret store and read back identical. A declined change is skipped and reported.
 - **Administrator rights** are needed only for the macOS trust settings. In a graphical session they are obtained through the macOS authorization prompt; on a terminal without one, through `sudo`, which asks for the password itself. The command never reads, stores or passes the password. On Linux no change needs administrator rights.
 - **Without a terminal** (stdin or stdout not a TTY) it makes no change, prints the changes it would make, and exits `1` when any check fails. `--dry-run` does the same on a terminal.
+- **`--yes`** (the installer's step, [Remote-LLM-Proxy-Trust.md § Installation hooks](../Remote-LLM-Proxy-Trust.md#installation-hooks)) makes every change but deleting a key file without asking and without a terminal; each change is still explained. The key-file deletion is declined, so the file stays and its check keeps failing until the operator runs the command without `--yes`.
+- It also restores a stored key's Keychain access list that lets any application read the key or names other binaries than this installation's `ah` and `llm-api-proxy` (it stores the key again; macOS may ask to release the old item first). A key it cannot place (no OS secret store on a Linux host; a serve-remote key that is gone, which needs `llm-api-proxy serve-remote rotate-ca`) is reported as a `skipped` change with the reason.
 - It never trusts a CA that lacks the name constraints or whose fingerprint differs from the server's report, and never disables certificate verification.
 
 Output and exit codes:
@@ -604,7 +608,7 @@ Output and exit codes:
 - `0`: every proxy trust check passes after the run (or already passed).
 - `1`: a check still fails: a change was declined, administrator rights were refused, a change failed, or no change was made because there was no terminal or `--dry-run` was given.
 - `2`: invalid arguments.
-- With `--json`: `{ "checks": [...], "changes": [ { "ca", "sha256", "action", "outcome" } ] }`, where `checks` has the shape of `ah health --json`'s `proxy_trust`, `action` is one of `create-device-ca`, `move-key-to-os-store`, `delete-key-file`, `trust-ca`, `untrust-stale-ca`, and `outcome` one of `done`, `declined`, `failed`, `skipped`.
+- With `--json`: `{ "checks": [...], "changes": [ { "ca", "sha256", "action", "outcome" } ] }`, where `checks` has the shape of `ah health --json`'s `proxy_trust`, `action` is one of `create-device-ca`, `move-key-to-os-store`, `delete-key-file`, `restrict-key-access`, `trust-ca`, `untrust-stale-ca`, and `outcome` one of `done`, `declined`, `failed`, `skipped`; a `failed` change, and one `skipped` because it cannot be made on this host, also carries `detail`, the reason. With `--json` the explanations and questions go to stderr.
 
 ---
 

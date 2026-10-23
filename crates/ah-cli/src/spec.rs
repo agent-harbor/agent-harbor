@@ -8509,7 +8509,14 @@ write-off transition.\n";
     /// A review that came back as a stub — chat automation has returned exit-0
     /// answers of `(1)` and `ZITADEL` for 30 KB reviews — is not a clean review.
     /// Sent on to triage it reads as "nothing to report"; it must instead be
-    /// retried, then recorded as unreadable, and never named in `:reviewers:`.
+    /// retried within the reviewer's attempt budget ([`REVIEW_ATTEMPTS`]), then
+    /// recorded as unreadable, and never named in `:reviewers:`.
+    ///
+    /// The budget is the same one a transport failure gets: an echoed prompt is
+    /// one of the burst failures `92c30e2200` sized it for, and it is a stub
+    /// here. The counter matches the security reviewer's own persona line, not
+    /// any prompt that mentions the word, so it counts that reviewer's
+    /// dispatches and nothing else.
     #[tokio::test]
     async fn a_stub_review_is_recorded_unreadable_not_clean() {
         let log = write_spec_test_log("a_stub_review_is_recorded_unreadable_not_clean", "");
@@ -8534,7 +8541,7 @@ write-off transition.\n";
                 let response = if prompt.starts_with("# Frame Challenge") {
                     FRAME_CHALLENGE_CLEAN.to_string()
                 } else if prompt.contains("# External Design Review") {
-                    if prompt.contains("security") {
+                    if prompt.contains("You are a rigorous, skeptical security reviewing") {
                         *counter.lock().unwrap() += 1;
                         "(1)".to_string()
                     } else {
@@ -8564,8 +8571,8 @@ write-off transition.\n";
         let hint = spec_test_log_hint(&log);
         assert_eq!(
             *security_dispatches.lock().unwrap(),
-            2,
-            "a stub is re-asked once; {hint}"
+            REVIEW_ATTEMPTS,
+            "a stub is re-asked until the reviewer's attempt budget is spent; {hint}"
         );
         let ledger = read_refinement_ledger(&ledger_path).unwrap();
         let subsystem = ledger

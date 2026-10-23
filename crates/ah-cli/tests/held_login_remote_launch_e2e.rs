@@ -296,6 +296,9 @@ impl Proxy {
         let mut command = Command::new(ah_test_paths::require_executable("llm-api-proxy"));
         command
             .arg("serve-remote")
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
             .args(["--listen", "127.0.0.1:0"])
             .args(["--public-name", PUBLIC_NAME])
             .arg("--state-dir")

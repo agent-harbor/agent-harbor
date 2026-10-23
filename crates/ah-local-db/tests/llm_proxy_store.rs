@@ -73,6 +73,7 @@ fn device_token<'a>(
         user_id: Some("user-1"),
         created_at: now,
         expires_at: Some(now + 60_000),
+        scopes: "",
     }
 }
 
@@ -107,6 +108,7 @@ async fn exercise(log: &mut TestLog, db: &Database) {
             user_id: None,
             created_at: now,
             expires_at: None,
+            scopes: "",
         })
         .await
         .expect("insert service token");
@@ -237,6 +239,7 @@ async fn exercise(log: &mut TestLog, db: &Database) {
                 user_id: None,
                 created_at: now,
                 expires_at: None,
+                scopes: "",
             })
             .await
             .is_err(),
