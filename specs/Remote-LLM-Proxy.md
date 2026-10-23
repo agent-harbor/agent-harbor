@@ -16,7 +16,10 @@
 > names. ✓ Two more are closed (decisions Q31-Q32): remote mode is scoped
 > per agent (`llm-proxy.direct-agents`, `llm-proxy.unserved-agents`), and
 > the proxy serves agy's Google OAuth login, refreshing its access token
-> itself, while the device's agy runs with a placeholder.
+> itself, while the device's agy runs with a placeholder. ✗ Coverage is
+> incomplete: [§ Coverage](#coverage) lists, per agent and launch path, what
+> the proxy serves, and the gaps against the requirement that credential
+> management and account rollover work for every agent the fleet uses.
 
 ## Overview
 
@@ -58,6 +61,286 @@ wait-out across all of a user's devices.
   anyone holding it intercept everyone who trusts it.
 - Serving untrusted tenants. A remote proxy serves one user's (or one team's)
   devices. Hosted multi-tenant proxying is out of scope.
+
+## Coverage
+
+> **Status:** audit of the code as of decisions Q1-Q32 (2026-10-23).
+> Requirement (operator): credential management and account rollover work
+> for **every** provider and agent the fleet uses. Every case the remote
+> proxy cannot serve is a **gap**, listed in [§ Gaps](#gaps). No row is
+> complete: account selection and rollover through the proxy are missing
+> for every agent (G1).
+
+Every cell below is read from the code and tests named in its evidence
+column ([§ Evidence](#evidence)). "Untested on macOS" means no refusal in the
+code and no test that runs there: every remote-mode launch test is
+`#![cfg(target_os = "linux")]` (E6, E7).
+
+### Columns
+
+- **Provider hosts:** the hosts the proxy intercepts for the agent and
+  presents a credential to (E1). A `HermeticTestOnly` host is not routed in
+  production, so the device relay tunnels it directly.
+- **Credential kinds:** ✓ served, ✗ refused (with the refusal code), for API
+  key, subscription OAuth, rotating OAuth and Google login.
+- **Routed:** whether a launch in remote mode reaches the provider through
+  the proxy with a proxy-host credential. "Partial" means some kinds only.
+- **Single-holder login:** whether the agent's own subscription login can be
+  kept on the proxy host alone (§ Single-holder ownership, § Google OAuth
+  logins), so devices hold only a placeholder.
+- **Linux / macOS:** the device's platform.
+- **Selection and rollover:** whether multi-account selection and account
+  rollover apply through the proxy.
+
+### Agents
+
+| Agent                                                         | Provider hosts                                                                                                                                                                 | Credential kinds                                                                                                                                                             | Routed            | Single-holder login                                                                   | Linux                                               | macOS                                                                              | Selection and rollover | Evidence               |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------- | ---------------------- |
+| `claude`                                                      | `api.anthropic.com`                                                                                                                                                            | API key ✓; minted setup token (subscription, non-rotating) ✓; interactive subscription OAuth (rotating) ✗ `remote_proxy_rotating_credential_unsupported`                     | Partial           | No: holding is not defined for Claude Code's OAuth login                              | Yes, with a probe agent standing in for Claude Code | Untested on macOS; not refused; Node trust (`NODE_EXTRA_CA_CERTS`)                 | No (G1)                | E1 E3 E4 E5 E6 E13 E17 |
+| `codex`                                                       | `api.openai.com`, `chatgpt.com`; token host `auth.openai.com`                                                                                                                  | API key ✓; ChatGPT login (rotating) ✓ when the proxy host holds it, ✗ `remote_proxy_rotating_credential_unsupported` otherwise                                               | Yes               | Yes                                                                                   | Yes, real Codex CLI                                 | Untested on macOS; not refused; `CODEX_CA_CERTIFICATE` and the augmented bundle    | No (G1)                | E3 E7 E8 E13 E17       |
+| `agy`                                                         | `cloudcode-pa`, `daily-cloudcode-pa`, `businessaicode` (`.googleapis.com`); session-scoped `oauth2.googleapis.com`, `www.googleapis.com`; `antigravity-unleash.goog` tunnelled | Google login (`consumer`) ✓, refreshed by the proxy; `gcp` login ✗ `remote_proxy_unsupported_credential`; agy has no API-key mode                                            | Yes on Linux      | Not needed: the refresh token does not rotate, so the login is served without custody | Yes, real agy 1.4.5                                 | **Refused** (Q11): Go ignores `SSL_CERT_FILE` on macOS                             | No (G1)                | E7 E9 E10 E17          |
+| `grok`                                                        | `api.x.ai`, `cli-chat-proxy.grok.com`; token host `auth.x.ai`                                                                                                                  | xAI API key ✓; `grok login` OIDC (rotating) ✓ when held, ✗ otherwise                                                                                                         | Yes               | Yes                                                                                   | Yes, real grok CLI                                  | Untested on macOS; not refused; Rust/native, `SSL_CERT_FILE`/`CURL_CA_BUNDLE` only | No (G1)                | E3 E7 E8 E13 E17       |
+| `opencode`                                                    | `opencode.ai`, `api.openai.com`, `api.anthropic.com` intercepted                                                                                                               | None: the registry refuses OpenCode accounts and `ah credentials` has no OpenCode kind, so `remote_proxy_no_account`; `opencode.ai` answers `remote_proxy_no_injection_rule` | No                | No                                                                                    | No: fails, or launches directly (Q31)               | No                                                                                 | No accounts            | E1 E2 E11 E18          |
+| `amp`                                                         | `ampcode.com` is `HermeticTestOnly`: not intercepted                                                                                                                           | None: no registry or import path (`AMP_API_KEY` is only scrubbed and replaced by the placeholder); `remote_proxy_no_account`                                                 | No                | No                                                                                    | No: fails, or launches directly (Q31)               | No                                                                                 | No accounts            | E1 E2 E18              |
+| `cursor-cli`                                                  | `api2.cursor.sh`                                                                                                                                                               | Cursor login (access token with `refreshToken`) ✗ `remote_proxy_rotating_credential_unsupported`; an account storing only an API key is mapped, untested                     | Partial, untested | No: holding is not defined for Cursor's login                                         | Untested                                            | Untested                                                                           | No (G1)                | E1 E3 E12 E13          |
+| `gemini`                                                      | `generativelanguage.googleapis.com`; `cloudcode-pa.googleapis.com` is intercepted with no Gemini rule                                                                          | API key ✓; Google login ✗ `remote_proxy_rotating_credential_unsupported` (the guard sees its refresh token; no placeholder shape)                                            | Partial           | No: Gemini CLI's Google login is not served                                           | API key at the proxy only; no launch test           | Untested                                                                           | No (G1)                | E1 E3 E8 E9 E11        |
+| `goose`                                                       | `api.openai.com`                                                                                                                                                               | None: no registry or import path; `remote_proxy_no_account`                                                                                                                  | No                | No                                                                                    | No: fails, or launches directly (Q31)               | No                                                                                 | No accounts            | E1 E2 E18              |
+| `qwen`                                                        | `api.openai.com`; its DashScope hosts are `HermeticTestOnly`: not intercepted                                                                                                  | None: no registry or import path; `remote_proxy_no_account`                                                                                                                  | No                | No                                                                                    | No: fails, or launches directly (Q31)               | No                                                                                 | No accounts            | E1 E2 E18              |
+| `copilot`                                                     | `api.githubcopilot.com` is `HermeticTestOnly`: not intercepted (Copilot's `api.openai.com` entry is test-only too)                                                             | None: the registry holds no Copilot accounts (vault objects only); `remote_proxy_no_account`                                                                                 | No                | No                                                                                    | No: fails, or launches directly (Q31)               | No                                                                                 | No accounts            | E1 E2 E18              |
+| `cursor` (GUI)                                                | `api2.cursor.sh`                                                                                                                                                               | None in practice: `ah credentials add`/`import cursor` store `cursor-cli` accounts, and the proxy matches an account's agent exactly; `remote_proxy_no_account`              | No                | No                                                                                    | No: fails, or launches directly (Q31)               | No                                                                                 | No accounts            | E1 E2 E3 E12           |
+| `antigravity` (GUI)                                           | as `agy`                                                                                                                                                                       | None: not a registry agent; `remote_proxy_no_account`                                                                                                                        | No                | No                                                                                    | No                                                  | No                                                                                 | No accounts            | E1 E2                  |
+| `cloud-codex`, `cloud-copilot`, `cloud-cursor`, `cloud-jules` | none (browser automation)                                                                                                                                                      | Browser sessions; never reach the proxy                                                                                                                                      | **Refused**       | No                                                                                    | Refused                                             | Refused                                                                            | No                     | E10                    |
+
+### Launch paths
+
+| Launch path                                        | Behaviour in remote mode                                                                             | Evidence |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | -------- |
+| ACP client (`--agent acp`)                         | **Refused**: it bridges to another agent whose provider traffic the relay cannot attribute           | E10      |
+| Devcontainer executor                              | **Refused**: the guest starts the agent outside the device relay; no test                            | E14      |
+| VM executors                                       | **Refused**, as the devcontainer executor; no test                                                   | E14      |
+| Sessions under a repository LLM policy             | **Refused** when the policy (or the session's persisted allow-lists) restricts providers or accounts | E15      |
+| Native Windows devices                             | **Refused** for every agent: the device token reaches the relay on a Unix FIFO; no test              | E16      |
+| Linux namespace sandbox (the default `ah <agent>`) | Served: the relay runs inside the sandbox, its egress allowlist admits the proxy                     | E6       |
+| Recorded launches                                  | Served: the recorder and the launch it records share one capture session (Q15)                       | E6       |
+
+### `direct-agents` and `unserved-agents` are a stopgap
+
+`llm-proxy.direct-agents` and `llm-proxy.unserved-agents = "direct"`
+(decision Q31) close **no** gap in this table. They make a device usable
+while a gap is open, by launching the agent **directly, with the device's
+own login** and the local capture proxy. Such a launch has none of what the
+remote proxy is for: the provider credential is on the device, it is not
+shared across the fleet, and no proxy-side selection, rollover or custody
+applies. An agent served only through either key counts as **not covered**.
+Each key stays until the gaps of the agents it is used for are closed.
+
+### Gaps
+
+Ordered by fleet use. The evidence for the order: the spec and its decisions
+are built around Codex and grok (single-holder ownership, Q17-Q27), agy
+(Q32) and Claude (the end-to-end launch tests); `claude`, `codex`, `goose`,
+`grok`, `opencode` and `agy` are the per-agent `ah` launchers
+(`LAUNCHING_COMMANDS` in `crates/ah-cli/src/common_agent_flags.rs`, described
+in `specs/Auto-Daemonization.md`); the remote proxy
+milestones mention OpenCode more than any other agent (its gateway's
+injection rule); the operator names `amp` and `cursor-cli` next. The other agents follow.
+
+- **G1. Account selection and rollover through the proxy (every agent).**
+  Missing: the proxy picks the account named by `--account`, else the
+  proxy host's `[credentials] default-accounts` entry, and keeps it for the
+  capture session. The device skips account selection in remote mode, and
+  the proxy has no ranking, rollover or wait-out on a limit (E17).
+  _Fix direction:_ run account selection on the proxy host when the capture
+  session opens (`ah_credentials::selection::select_assignments` over the
+  proxy host's accounts, with their limits), and the local proxy's runtime
+  switching and wait-out (RAR5) per capture session in `serve-remote`,
+  reporting switches against the capture session id.
+- **G2. `claude`: interactive subscription OAuth.** Missing: Claude Code's
+  own login rotates on refresh and holding is not defined for it, so it is
+  refused (E4); only API keys and minted setup tokens are served (E5).
+  _Fix direction:_ a held-login shape for `claudeAiOauth` in
+  `ah_credentials::held::HeldLoginShape` (refresh grant, journal, the
+  token host added to `REMOTE_PROXY_AUTH_HOSTS`), and a placeholder shape
+  where Claude Code reads its login; until then, mint a setup token per
+  account on the proxy host. No test runs the real Claude Code through the
+  proxy (E6).
+- **G3. `codex`, `grok`, `claude`: macOS.** Missing: not refused, never run
+  on macOS (E6, E7). Grok's trust path on macOS is `SSL_CERT_FILE` only,
+  which a Rust/native client need not honour (E13). _Fix direction:_ run
+  the real-binary tests of `held_login_remote_launch_e2e.rs` and the
+  launch tests of `remote_llm_proxy_e2e.rs` on macOS, and refuse an agent
+  there (as Q11 does for agy) if it does not trust the CA per process.
+- **G4. `agy`: macOS** (Q11). Missing: refused, because Go on macOS
+  verifies with the system verifier and a launch never modifies the
+  keychain (E10). _Fix direction:_ a per-process way into agy's trust or
+  endpoints (an agy endpoint override pointing at a base-URL listener of
+  the relay, if agy has one); otherwise the refusal stays and the agent
+  belongs in `direct-agents` on macOS.
+- **G5. `opencode`: no stored accounts.** Missing: the registry refuses
+  OpenCode accounts and `ah credentials add`/`import` have no OpenCode kind
+  (E2, E11). _Fix direction:_ make OpenCode a registry agent
+  (`AgentSoftware::supports_credentials`, an import from OpenCode's own
+  auth file). The proxy side exists: `CredentialAudience::OpenCodeGateway`
+  presents OpenCode's own key to `opencode.ai` and provider keys to their
+  providers, and `has_injection_rule` follows the registry. OpenCode's
+  subscription logins, if they rotate, then need a held-login shape (G2).
+- **G6. `amp`: no route and no accounts.** Missing: `ampcode.com` is not
+  intercepted and Amp is not a registry agent (E1, E2). _Fix direction:_
+  route `ampcode.com` in production (`provider_model`), a registry kind
+  and import for Amp's API key, and an injection rule for it.
+- **G7. `cursor-cli` (and the Cursor GUI): login refused, API key
+  untested, GUI has no accounts.** Missing: Cursor's login carries a
+  refresh token and is refused; nothing tests an API-key account or the
+  CLI's proxy and CA behaviour, which is undocumented (E12, E13). A
+  `cursor` (GUI) launch finds no account: `ah credentials` stores Cursor
+  logins as `cursor-cli` accounts and the proxy matches the agent exactly
+  (E2, E3). _Fix direction:_ establish whether Cursor's refresh token
+  rotates (`RefreshTokenSemantics::of` treats it as rotating); a held-login
+  shape if it does, serving without custody (as for agy) if it does not;
+  resolve a `cursor` launch to the `cursor-cli` accounts; a real-binary
+  test.
+- **G8. `gemini`: Google login.** Missing: Gemini CLI's Google login is
+  refused and `cloudcode-pa.googleapis.com` has no Gemini rule (E9, E11).
+  _Fix direction:_ extend `ah_credentials::google_login::GoogleLogin::of`
+  and the placeholder shapes to Gemini CLI's `oauth_creds.json` (its refresh
+  token does not rotate, like agy's), and a launch test.
+- **G9. `goose`, `qwen`, `copilot`, the Antigravity GUI: no accounts, and
+  for Qwen and Copilot no route.** Missing: none is a registry agent (E2);
+  Qwen's DashScope hosts and Copilot's hosts are not intercepted (E1).
+  _Fix direction:_ as G5 and G6: a registry kind and import per agent,
+  production routes for the hosts the agent really uses, injection rules.
+- **G10. ACP client.** Missing: refused (E10). _Fix direction:_ resolve the
+  bridged agent (`--acp-agent-cmd`) to an `AgentSoftware` and wrap that
+  agent's process in the relay as `ah <agent>` does.
+- **G11. Devcontainer and VM executors.** Missing: refused, untested
+  (E14). _Fix direction:_ the proxy on the host serves the guest; the
+  relay does not move into it. The device relay stays on the host with a
+  per-session listener, and the executor exposes that listener to the
+  guest over the channel it already sets up for the guest's enrollment
+  daemon, or one it adds. It sets the guest agent's `HTTPS_PROXY` (or base
+  URL) and CA bundle to point at it, through the credential files and
+  environment the launch already ships to the guest (E14). The device
+  token and every real credential stay on the host; the guest receives
+  only placeholders in place of the credentials that launch ships today. The
+  guest agent's traffic is attributed to the capture session by the
+  per-session listener it reaches, not by a host process. The channels
+  that exist today (E14):
+  - **Devcontainer:** `--network host` by default, so the guest dials
+    the host's loopback listener directly. With
+    `AH_DEVCONTAINER_NETWORK=bridge`, the operator's own port forwarding
+    must cover the listener.
+  - **Local QEMU VM:** user-mode networking reaches the host's loopback
+    as `10.0.2.2`. The launch already rewrites the guest's callback URLs
+    to it.
+  - **Other local VMs (Tart and others):** the guest dials the host on
+    the bridge address it is given (`AH_VM_SESSION_LAUNCH_URL`); the
+    listener must be bound where the guest can reach
+    it.
+  - **Remote and cloud VMs:** these work only through a forwarded
+    channel. The guest reaches only the fleet gateway, and the fleet
+    QUIC `OpenTunnel` stream runs from the access point **into** the
+    executor, not from the guest to the host. Until a guest-to-host
+    stream exists, remote mode stays refused there.
+
+  Required tests: a devcontainer launch and a VM launch through the
+  proxy, each asserting that no device token or real credential is
+  present in the guest. Add the refusal test now.
+
+- **G12. Sessions under a repository LLM policy.** Missing: refused (E15).
+  _Fix direction:_ send the policy's provider and account allow-lists in
+  the capture-session request and have the proxy host check its account
+  against them (it knows the account's provider and name), refusing there.
+- **G13. Native Windows devices.** Missing: refused, untested (E16).
+  _Fix direction:_ a Windows hand-off of the device token to the relay (an
+  inherited handle or a named pipe with an owner-only ACL).
+- **G14. `cloud-*` agents.** Refused: browser automation has no provider
+  traffic on the device (E10). Not a proxy gap: their sessions belong to
+  browser-profile management.
+
+### Evidence
+
+- **E1** Provider hosts: `AgentSoftware::provider_model`
+  (`crates/ah-domain-types/src/agent.rs`; `HermeticTestOnly` hosts are not
+  routed), `remote_proxy_provider_hosts`, `remote_proxy_intercept_hosts`,
+  `REMOTE_PROXY_SESSION_SCOPED_HOSTS`; test
+  `provider_model_hosted_subscription_host_sets`.
+- **E2** Registry agents: `AgentSoftware::supports_credentials` and
+  `credential_capable_variants` (`codex`, `claude`, `cursor-cli`, `cursor`,
+  `gemini`, `grok`, `agy`), enforced by
+  `ah_credentials::validation::validate_agent_type`; `ah credentials`
+  `AgentKind` (`crates/ah-cli/src/credentials/commands.rs`;
+  `agent_kind_to_software` maps `cursor` to `cursor-cli`, and `antigravity`
+  to the GUI, which `validate_agent_type` refuses); Copilot is in
+  `VAULT_OBJECT_ONLY_AGENTS`.
+- **E3** Account resolution and refusals:
+  `llm_api_proxy::remote::injection::RegistryCredentialSource::resolve_selection`
+  (`--account`, else `default_account_for_agent`; `remote_proxy_no_account`;
+  `CredentialKind::rotates_on_use` refuses every login with a refresh token
+  unless this host holds it and `HeldLoginShape::of` defines it, Codex and
+  grok only).
+- **E4** Tests `remote_injection_refuses_rotating_token_account` (a Claude
+  `claudeAiOauth` login) and `rotating_logins_not_held_here_are_still_refused`.
+- **E5** `ah_credentials::provider_headers::claude_credential_info` (setup
+  token as a subscription token); tests
+  `rotates_on_use_finds_nested_refresh_tokens_and_declared_kinds` and
+  `apply_adds_the_oauth_beta_for_claude_subscription_tokens`.
+- **E6** `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+  (`#![cfg(target_os = "linux")]`; `remote-proxy-probe-agent` stands in for
+  Claude Code through `AH_CLAUDE_BINARY`):
+  `e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated`,
+  `e2e_remote_proxy_works_under_default_linux_sandbox`,
+  `e2e_remote_proxy_recorded_launch_records_and_joins_capture_session`.
+- **E7** `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+  (`#![cfg(target_os = "linux")]`):
+  `e2e_real_codex_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`,
+  `e2e_real_grok_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`,
+  `e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches_google`;
+  `two_devices_share_held_logins_over_many_refresh_cycles_without_reuse`.
+- **E8** Tests `remote_injection_replaces_placeholder_and_never_forwards_agent_credential`
+  (Codex and Gemini API keys) and `injection_hosts_keep_each_provider_on_its_own_hosts`.
+- **E9** `ah_credentials::google_login::GoogleLogin::of` (agy `consumer`
+  logins only; `gcp` is `remote_proxy_unsupported_credential`); test
+  `agy_google_login_is_served_and_refreshed_on_the_proxy_host`.
+- **E10** `ah-cli` `agent::remote_llm_proxy::unsupported_agent_reason` (agy
+  on macOS, the ACP client, `cloud-*`); tests
+  `remote_mode_follows_q5_and_refuses_unsupported_agents` and
+  `direct_agents_launch_directly_before_any_remote_refusal`.
+- **E11** Test `remote_injection_refuses_hosts_without_injection_rule`
+  (OpenCode's capture session is `remote_proxy_no_account`; `opencode.ai`
+  is `remote_proxy_no_injection_rule`; a Gemini key is not presented to
+  `cloudcode-pa.googleapis.com`); `has_injection_rule`.
+- **E12** `ah_credentials::provider_headers::cursor_credential_info`;
+  `ah_agents::cursor` stores the login with its `refreshToken`;
+  `injection_hosts` maps Cursor to `api2.cursor.sh`. No remote-proxy test
+  names Cursor.
+- **E13** `llm_api_proxy::trust_env::TrustEnvFlags::for_agent`; the relay
+  points the agent at itself with `HTTPS_PROXY` (`llm_api_proxy::remote::relay`);
+  [Monitoring-Transport-Trust-and-Proxy-Research.md](3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md)
+  § 3 (Go on macOS, Rust/native trust) and § 4 (Cursor CLI: "Low").
+- **E14** `agent::remote_llm_proxy::resolve_for_launch` (`runs_in_guest`,
+  set by `ah agent start` for `ExecutionTarget::Devcontainer` and
+  `ExecutionTarget::Vm`, and by the recorded launcher). No test runs it
+  with `runs_in_guest` set. Guest channels:
+  `agent::devcontainer_session_launcher` (`docker run --network host`,
+  `AH_DEVCONTAINER_NETWORK`); `rewrite_localhost_url_host(url, "10.0.2.2")`
+  for QEMU user networking (`crates/ah-cli/src/agent/start.rs`);
+  `ah_connectivity::control_messages::OpenTunnel` (access point to
+  executor only). Credentials reach the guest as the files and environment
+  of `prepare_remote_launch_with`, sent by `run_vm_task` as the session's
+  scoped credential payload.
+- **E15** `agent::remote_llm_proxy::refuse_policy_restricted`, called by
+  `ah agent start` with the repository LLM policy and the persisted
+  allow-lists; test `a_restricting_repository_policy_refuses_remote_mode`.
+- **E16** `agent::remote_llm_proxy::wrap_in_relay` (`#[cfg(not(unix))]`
+  refusal). No test.
+- **E17** `ah agent start` in remote mode uses
+  `ResolvedCredentials::EnvironmentFallback` and skips the continuation
+  re-binding (`crates/ah-cli/src/agent/start.rs`); the account comes from
+  `resolve_selection` (E3); `serve-remote` has no account cache, switching
+  or wait-out (`llm_api_proxy::remote::server`).
+- **E18** Decision Q31: `settle_unserved_agent`, `falls_back_when_unserved`;
+  tests `e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents`
+  and `only_an_unserved_agent_falls_back`.
 
 ## Design
 
