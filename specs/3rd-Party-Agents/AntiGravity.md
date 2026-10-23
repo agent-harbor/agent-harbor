@@ -228,6 +228,52 @@ Agent Harbor launches `agy` with `HOME` set to the account's managed home and
 - ✓ **Remote executors** receive the login under both token paths. Files that
   hold no usable login are skipped.
 
+#### Through the remote LLM proxy (observed with agy 1.4.5)
+
+A remote proxy serves agy's Google login and refreshes it on the proxy host;
+the device's agy runs with a placeholder `StoredToken`
+([Remote-LLM-Proxy.md § Google OAuth logins (agy)](../Remote-LLM-Proxy.md#-google-oauth-logins-agy),
+decision Q32). The design rests on these observations of the released agy
+1.4.5 (Linux, musl build), run with a temporary `HOME`, no session bus and
+an intercepting test proxy:
+
+- **Where the login is read.** agy 1.4.5 reads
+  `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and ignores
+  `GEMINI_DIR` for it (with `GEMINI_DIR` pointing elsewhere, its login there
+  was not found and agy started its interactive login, writing its state
+  under `$HOME/.gemini/antigravity-cli`). The jetski file alone is not read
+  either. So a placeholder needs its own `HOME`.
+- **Refresh.** Only when `token.expiry` has passed (a Go
+  `oauth2.TokenSource`): `POST https://oauth2.googleapis.com/token`,
+  form-encoded `grant_type=refresh_token`, `refresh_token`, `client_id`
+  (`1071006060591-…apps.googleusercontent.com` for a `consumer` login — a
+  public client id, not a secret) and a
+  `client_secret` embedded in the binary. Agent Harbor never hard-codes the
+  secret: when an agy login is taken into custody on a remote-proxy store,
+  `ah credentials add` / `import` scans the installed agy binary for it and
+  records the client with the login
+  ([Remote-LLM-Proxy.md § Google OAuth logins (agy)](../Remote-LLM-Proxy.md#-google-oauth-logins-agy),
+  decision Q32). It stores `access_token` and the expiry from `expires_in`
+  and keeps its refresh token when the answer has none. A Cloud Code `401`
+  answered to an unexpired token is reported ("Eligibility check failed:
+  UNAUTHENTICATED"), not refreshed. A `400 invalid_grant` answer makes agy
+  start its interactive login. A `gcp` login with an expired token was not
+  refreshed; agy started its interactive login.
+- **Before Cloud Code.** agy fetches `GET
+https://www.googleapis.com/oauth2/v2/userinfo` with its access token and
+  refuses to start when it fails ("Eligibility check failed: failed to fetch
+  user info: 401 Unauthorized"). It then calls
+  `daily-cloudcode-pa.googleapis.com` (`loadCodeAssist`,
+  `fetchAvailableModels`, …), and also reaches `antigravity-unleash.goog`,
+  `play.googleapis.com` (telemetry, with its access token), its updater and
+  the Playwright download hosts (`playwright*.azureedge.net`), none of which
+  it needs to complete a turn. Its first model request asks for a
+  conversation title.
+- **Through the proxy** (`ah agent start --agent agy` in remote mode, the
+  real-binary test of Remote-LLM-Proxy.md): the turn completes with the
+  placeholder, and with an expired placeholder agy sends two refresh grants
+  (both answered by the proxy) and stores the answer.
+
 #### Known limitations
 
 - ⚠ **The markers expire after one hour.** A session that runs longer may

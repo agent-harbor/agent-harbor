@@ -293,6 +293,15 @@ Configuration keys:
   setting only this key does not turn remote mode on
   - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy.md
     §"Device authentication" (decision Q29)
+- `llm-proxy.direct-agents` (array of agent names, default `[]`) - Agents that launch directly
+  with the device's own login even in remote mode, announced on stderr
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy.md
+    §"Which agents remote mode applies to" (decision Q31)
+- `llm-proxy.unserved-agents` (string: `fail` | `direct`, default `fail`) - Whether a launch the
+  proxy answers with `remote_proxy_no_account` (no account of the agent on the proxy host, no
+  `--account`) falls back to a direct launch, announced on stderr
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy.md
+    §"Which agents remote mode applies to" (decision Q31)
 
 **Subsystem Config Type**: `LlmProxyConfig`
 

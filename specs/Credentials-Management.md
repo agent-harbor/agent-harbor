@@ -617,12 +617,17 @@ precedence above therefore changes in remote mode:
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
    (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
-   carries a refresh token, including a Google login (agy, Gemini CLI) whose
-   refresh token does not rotate and which `ah credentials push` therefore
-   syncs by default
+   carries a refresh token, except the two kinds below. A Gemini CLI Google
+   login is still refused, although its refresh token does not rotate.
+
+   ✓ **agy's Google login.** An agy `consumer` login is served without
+   custody, because Google refresh tokens do not rotate and `ah credentials
+push` syncs it by default
    ([Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
-   the proxy has no single-holder design for OAuth logins yet, so it keeps
-   the conservative check.
+   the proxy refreshes its access token itself, keeps it in memory and never
+   rewrites the key file, whatever kind the account records
+   ([Remote-LLM-Proxy.md § Google OAuth logins (agy)](Remote-LLM-Proxy.md#-google-oauth-logins-agy),
+   decision Q32).
 
    ✓ **Held logins.** A Codex ChatGPT or `grok login` OIDC login
    that the proxy host has taken into custody (`ah credentials add` or `import`
