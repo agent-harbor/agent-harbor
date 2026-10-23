@@ -954,6 +954,70 @@ mod tests {
         assert_eq!(loopback_base_url_override("not a url"), None);
     }
 
+    /// Each collector's base-URL override, with the origin it replaces.
+    fn daemon_collectors() -> [(&'static str, &'static str, String); 3] {
+        [
+            (
+                ANTHROPIC_BASE_URL_OVERRIDE_ENV,
+                ANTHROPIC_API_BASE_URL,
+                AnthropicOauthUsageCollector::for_daemon().http.base_url,
+            ),
+            (
+                CHATGPT_BASE_URL_OVERRIDE_ENV,
+                CHATGPT_BASE_URL,
+                ChatgptWhamUsageCollector::for_daemon().http.base_url,
+            ),
+            (
+                CODE_ASSIST_BASE_URL_OVERRIDE_ENV,
+                CODE_ASSIST_BASE_URL,
+                GoogleCodeAssistQuotaCollector::for_daemon().http.base_url,
+            ),
+        ]
+    }
+
+    /// Review of milestone AL12b: a build without `test-support` (every
+    /// shipped `ah`; only `ah-cli`'s dev-dependency enables the feature) reads
+    /// none of the three overrides, even a loopback one, so no environment
+    /// variable can send a collector's access token elsewhere. Each test runs
+    /// in its own process under nextest, so setting the variables is
+    /// isolated.
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn a_shipped_build_reads_no_base_url_override() {
+        for (env, _, _) in daemon_collectors() {
+            std::env::set_var(env, "http://127.0.0.1:9");
+        }
+        for (env, origin, base_url) in daemon_collectors() {
+            assert_eq!(base_url, origin, "{env} is ignored");
+        }
+    }
+
+    /// The `test-support` counterpart: a loopback override is honoured; any
+    /// other host, including ones that only look local, is ignored.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_test_support_build_honours_only_loopback_overrides() {
+        for (env, _, _) in daemon_collectors() {
+            std::env::set_var(env, "http://127.0.0.1:9/");
+        }
+        for (env, _, base_url) in daemon_collectors() {
+            assert_eq!(base_url, "http://127.0.0.1:9", "{env} is honoured");
+        }
+        for remote in [
+            "https://collector.example.com",
+            "http://localhost.example.com:9",
+            "http://127.0.0.1@collector.example.com",
+            "http://192.0.2.10:9",
+        ] {
+            for (env, _, _) in daemon_collectors() {
+                std::env::set_var(env, remote);
+            }
+            for (env, origin, base_url) in daemon_collectors() {
+                assert_eq!(base_url, origin, "{env}={remote} is ignored");
+            }
+        }
+    }
+
     /// Plan tiers are short lowercase identifiers; anything else is dropped.
     #[test]
     fn plan_tier_names_are_short_lowercase_identifiers() {
