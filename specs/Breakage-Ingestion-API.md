@@ -6,8 +6,8 @@
 > `crates/ah-breakage-report` (BI1: closed types, registry, validator,
 > detectors; BI1b: field path builder, event builder, fingerprint, hourly
 > aggregation); the ingest service in `platform/crates/ah-breakage-ingest`
-> (BI2: registration, authentication, storage, grouping) | ☐ Planned:
-> BI2b-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
+> (BI2: registration, authentication, storage, grouping; BI2b: the ingest
+> rate limits and the `ah-auth` keyed limiter) | ☐ Planned: BI3-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and
@@ -80,19 +80,19 @@ It has four parts:
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                                                             |
-| ---------------------------------------------------------------------- | ------ | --------------------------------------------------------------------------------- |
-| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation))          |
-| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ✓      | BI1b: `crates/ah-breakage-report` (see [Implementation](#implementation))         |
-| Ingest service: registration, ingest, storage, grouping                | ✓      | BI2: `platform/crates/ah-breakage-ingest` (see [Implementation](#implementation)) |
-| Ingest rate limits (`ah-auth` keyed limiter)                           | ☐      | BI2b                                                                              |
-| Operator triage REST and the triage CLI                                | ☐      | BI3                                                                               |
-| Retention jobs, regression reopening and service metrics               | ☐      | BI4                                                                               |
-| Client runtime: configuration, consent gate, outbox, sender, local log | ☐      | BI5                                                                               |
-| Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                              |
-| Admin WebUI triage page                                                | ☐      | BI6                                                                               |
-| End-to-end check and production deployment                             | ☐      | BI7                                                                               |
-| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                              |
+| Component                                                              | Status | Notes                                                                                           |
+| ---------------------------------------------------------------------- | ------ | ----------------------------------------------------------------------------------------------- |
+| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation))                        |
+| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ✓      | BI1b: `crates/ah-breakage-report` (see [Implementation](#implementation))                       |
+| Ingest service: registration, ingest, storage, grouping                | ✓      | BI2: `platform/crates/ah-breakage-ingest` (see [Implementation](#implementation))               |
+| Ingest rate limits (`ah-auth` keyed limiter)                           | ✓      | BI2b: `platform/crates/ah-breakage-ingest/src/limits.rs`, `ah-auth` (platform agents @ 1b69ced) |
+| Operator triage REST and the triage CLI                                | ☐      | BI3                                                                                             |
+| Retention jobs, regression reopening and service metrics               | ☐      | BI4                                                                                             |
+| Client runtime: configuration, consent gate, outbox, sender, local log | ☐      | BI5                                                                                             |
+| Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                                            |
+| Admin WebUI triage page                                                | ☐      | BI6                                                                                             |
+| End-to-end check and production deployment                             | ☐      | BI7                                                                                             |
+| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                                            |
 
 ## Goals `[status:proposed]`
 
@@ -737,16 +737,32 @@ pointer, the body, a prefix of it, or its hash.
 The client IP is used only in memory, for the per-IP rate limits. The limiter
 is keyed by `HMAC-SHA-256(process key, ip)`, with a random key generated at
 process start and never persisted, so not even the limiter's memory holds an
-address, and an entry lives only as long as the longest window (one day).
+address, and an entry lives only as long as its limit's longest window (a
+minute for the request limit, a day for the registration limits), plus at
+most the minute between two sweeps.
 The IP is never written to the database, never logged by the service, and
 never part of a metric label.
+
+What the HMAC covers decides what one client is. An IPv4 client is its full
+address. An IPv6 client is its `/64` prefix (the first 8 octets): a `/64` is
+the smallest block assigned to one subscriber's link, and a host on it can
+pick any of 2^64 interface identifiers (privacy addresses, RFC 8981), so a
+limit keyed by the full IPv6 address could be escaped by rotating them. An
+IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is the IPv4 client it maps. The
+two inputs differ in length (4 and 8 octets), so no IPv4 client shares a key
+with an IPv6 one.
 
 The address is the TCP peer's (`ConnectInfo`, as the platform's other public
 limits use). Behind the front proxy every peer is the proxy, so the service
 takes the client address from `X-Forwarded-For` only when the peer is in its
 configured `trusted-proxies` list, and otherwise uses the peer. Without that
 rule the per-IP limits would either throttle the whole fleet as one address
-or trust an address any client can forge.
+or trust an address any client can forge. From a trusted peer the client is
+the right-most `X-Forwarded-For` entry that is not itself a trusted proxy
+(several header lines form one list, in order); an entry that is not an
+address, an empty entry, or a header line that is not visible ASCII, met
+before such an entry, makes the peer the client, so a client cannot hide the
+entry its proxy appended and surface one of its own.
 
 The ingest routes run with request logging that omits the client address
 and every request header, and the deployment configures the front proxy to
@@ -1115,6 +1131,14 @@ Serves: BI-AREQ4, BI-AREQ8.
   instantiation (this service keys it by the HMAC of the address, see
   [IP addresses](#ip-addresses)), and a `check` that returns the time until the oldest entry
   leaves the window, which becomes `Retry-After`.
+- The per-IP limits key IPv6 clients by their `/64` and IPv4 clients by the
+  full address (see [IP addresses](#ip-addresses)).
+- The per-IP limiter's memory is bounded: each of its two logs (every
+  request; accepted registrations) holds at most 200,000 clients between
+  sweeps, and a request from a client a full log does not know answers `429`
+  with `Retry-After` until the next sweep (at most a minute) instead of
+  growing the map. Only more distinct clients than that within one minute
+  reach the cap; the clients already tracked keep their own budgets.
 - The per-IP limits are per process. With several replicas the effective
   limit is multiplied by the replica count. That is acceptable for a
   pre-auth shield whose state must not be persisted (see
@@ -1128,6 +1152,18 @@ Serves: BI-AREQ4, BI-AREQ8.
   clients.
 - A duplicate counts against the per-installation hourly and daily limits
   like any other request, so resending cannot be used to probe for free.
+- A report refused by the hourly or daily limit changes no counter (its
+  transaction rolls back), so the full window stays exactly full until it
+  ends, and `Retry-After` is the time to the end of that hour or day of the
+  service clock (the day when both are full). A report refused by the
+  new-group limit still counts as a request, like a duplicate: otherwise a
+  client at that limit could learn for free whether a shape already has a
+  group (known shapes are accepted, unknown ones refused). A report to an
+  existing group is never refused by the new-group limit.
+- The per-IP registration limits count only registrations whose body
+  passed its checks; a refused body creates nothing and costs only the
+  request limit. A per-IP `Retry-After` is the time until enough recorded
+  requests leave their window, rounded up to whole seconds.
 
 ### Responses
 
@@ -1757,12 +1793,13 @@ resolver applies to test builds only, so the production binary refuses
 - `src/ingest.rs`: `ingest_router(state)` (the three routes of
   [Endpoints](#endpoints), a Problem+JSON 404 fallback) and `IngestState`
   (the store, an injected `ah_breakage_report::Clock`, and the
-  `ingest_paused` switch, `set_paused`). A report is checked in this order:
-  the pause switch (`503`), the media type (`415`; `application/json` with
+  `ingest_paused` switch, `set_paused`; since BI2b also the `IpLimiter`,
+  `with_ip_limiter`). A report is checked in this order: the per-IP
+  request limit (`429`, BI2b), the pause switch (`503`), the media type (`415`; `application/json` with
   any parameters), the body size while it is read (`413`; up front from
   `Content-Length`, while streaming otherwise), the validator over the bytes
   (`400`, `422`), the installation token (`401`, `403`), the accept
-  transaction (`202`). Validation precedes authentication: a refusal depends
+  transaction with the per-installation limits (`202`, `429`). Validation precedes authentication: a refusal depends
   on the bytes alone and costs no credential lookup, and the validator is
   the same open code the client runs. Reviewed for BI2: this lets a client
   without a token learn the validator's verdict on any bytes, which the
@@ -1849,12 +1886,52 @@ resolver applies to test builds only, so the production binary refuses
   refused before any table exists (`test_bi2_migrates_as_a_createrole_database_owner_pg`).
   `breakage_owner` itself is `NOLOGIN`: it owns, it does not connect. The
   down migration leaves the cluster-wide roles in place.
+- `src/limits.rs` (BI2b): the limit values of
+  [Rate limits and suppression](#rate-limits-and-suppression), `IpLimiter`
+  and `ClientKey`. `IpLimiter` holds a 256-bit key from the OS RNG, drawn
+  when it is built and never persisted or exposed, and two
+  `ah_auth::KeyedRateLimiter<ClientKey>` logs behind one mutex (a poisoned
+  lock fails the request closed): every request (60 per minute) and
+  accepted registration bodies (3 per hour and 10 per day, checked together
+  so a request refused by one is recorded by neither). A sweep at most a
+  minute apart drops each log's entries older than its own longest window,
+  and each log holds at most `MAX_TRACKED_KEYS` (200,000) clients, a new
+  client of a full log answering `429` until the next sweep.
+  `ClientKey` is `HMAC-SHA-256(key, client octets)`: the IPv4 address
+  (IPv4-mapped IPv6 included) or the IPv6 `/64` prefix; its `Debug` prints
+  nothing. The
+  layer `per_ip_limit` sits inside the request-id layer and in front of
+  every route and the fallback, so a `429` is logged like any other answer;
+  it hands the handlers the `ClientKey`, never the address. The client
+  address is the `ConnectInfo` peer; when the peer is in `trusted_proxies`
+  (exact addresses), it is the right-most `X-Forwarded-For` entry that is
+  not a trusted proxy (several header lines form one list; an entry may
+  carry a port), and the peer when there is none or an unparsable entry, an
+  empty one or a non-ASCII line is reached first. A router served without
+  `ConnectInfo` answers `500`. `tracked_keys()` lists the HMACs held, for
+  audits and tests.
+  The `ah-auth` side: `KeyedRateLimiter<K: Hash + Eq>` with `RateLimiter`
+  the `IpAddr` alias (every existing caller and test unchanged),
+  `check` / `check_limits` returning `RateLimitExceeded { retry_after }`,
+  `now()`, `keys()`, `len()` / `is_empty()` / `contains_key()` (for a
+  caller's memory cap) and `with_clock(ManualClock)` (several limiters on
+  one test clock).
+- The per-installation limits (BI2b) run in `accept`: after the counters
+  update, a report beyond 40 in the hour or 200 in the day returns
+  `AuthError::RateLimited` and rolls back; before the group insert, a
+  report whose group does not exist from an installation that created 20
+  groups today commits the counters only and returns the same error. Both
+  answer `429 rate_limited` with `Retry-After` (`IngestError::RateLimited`,
+  title and detail fixed). A `429` is not counted in
+  `breakage_rejections_daily`, whose reasons are the validator's.
 - `src/openapi.rs`: the OpenAPI 3.1 document (`ingest_openapi()`), with the
   report types, the bodies, `Problem` and the `installation_token` bearer
   scheme. The ingest origin does not serve it.
 - `src/main.rs`: the binary, `serve-ingest` (`BREAKAGE_INGEST_LISTEN`, the
   URL from `BREAKAGE_INGEST_DATABASE_URL`, served with `ConnectInfo` for
-  BI2b, draining on SIGTERM or SIGINT), `migrate` (URL from `BREAKAGE_MIGRATE_DATABASE_URL`) and `openapi`.
+  the per-IP limits, `--trusted-proxies` / `BREAKAGE_INGEST_TRUSTED_PROXIES`
+  a comma-separated list of exact proxy addresses, draining on SIGTERM or
+  SIGINT), `migrate` (URL from `BREAKAGE_MIGRATE_DATABASE_URL`) and `openapi`.
   URLs are read from the environment only. Log filter `info` by default.
 
 ## Key Integration Tests

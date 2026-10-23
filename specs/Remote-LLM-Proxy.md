@@ -302,6 +302,7 @@ in the file named.
 | Q36 | The device's policy only narrows; an empty intersection is `disjoint-repository-llm-policy`                               | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q37 | Runtime switching and wait-out replay on the proxy; a park passes the `429` on; named sessions never switch               | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q38 | Limit telemetry is kept in memory on the proxy until AL17                                                                 | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q39 | A held ChatGPT or grok login is a provider-level family serving Codex or grok and OpenCode alike                          | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
 
 ## Open Questions
 

@@ -14,7 +14,7 @@ Amp is Sourcegraph's autonomous AI coding agent, launched in July 2025 as the of
 - **GitHub**: (Core CLI source is not publicly available as a clean OSS repo, but several official/community repos exist.)
   - Official examples/guides: <https://github.com/sourcegraph/amp-examples-and-guides>
   - Official contrib tools/commands: <https://github.com/sourcegraph/amp-contrib>
-- **Version tested**: Not executed locally in this research environment.
+- **Version tested**: 0.0.1792022479-ge66e24 for [§ Credentials](#credentials) (2026-10-23, real binary against a local fake server); other sections were not executed locally.
   Reverse-engineering references (community extraction): Amp CLI v0.0.1770366910-g1852ef (dated 2026-02-06)
 - **nix-ai-tools**: Available as `amp` package (version 0.0.1760534862-gbac8c1)
 - **Short description**: Autonomous coding agent built for teams with no token constraints, successor to Cody. It runs as a terminal TUI and editor extensions, organises conversations into “threads” (server-stored, shareable) and can use built-in tools, toolboxes, and MCP servers. Amp supports a non-interactive “execute” mode and a streaming JSON interface designed for programmatic integrations.
@@ -338,30 +338,59 @@ amp --mcp-config '{"everything":{"command":"npx","args":["-y","@modelcontextprot
 
 ### Credentials
 
-**Where are agent login credentials stored?**
+> **Researched 2026-10-23** against Amp CLI **0.0.1792022479-ge66e24** (the `amp` binary in the
+> Nix store; npm `@sourcegraph/amp` ships the same Bun single-file executable, so there is no
+> readable source). Method: the strings and bytecode constants of the binary, and the real
+> binary run in a throw-away `HOME`/`XDG_*` with `AMP_URL` pointed at a local fake server that
+> logged every request. The only request to a real Amp host was the anonymous
+> `GET https://ampcode.com/api/auth/oauth-config`; no real login was performed.
 
-Amp's security reference explicitly states the Amp CLI stores credentials in:
+**Logins.** Amp has one identity of its own, the **Amp account**, with two credential forms.
+Subscriptions of other vendors are linked **to the Amp account on Amp's servers**, not to the
+CLI:
 
-- Linux and macOS: `~/.local/share/amp/secrets.json`
-- Windows: `%USERPROFILE%\.local\share\amp\secrets.json`
+| Login                                                                                                       | How the CLI obtains it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Stored as                                                                                                                                                                                                                                                                                                                      | Refresh token rotates?                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Hosts                                                                          |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| Amp account, OAuth (`amp login`, the default)                                                               | `GET {AMP_URL}/api/auth/oauth-config` → `{clientID, apiURL, defaultLoginMethod:"oauth", deviceLoginPath, cliCodeRedemption}`; production answers `clientID` `client_01JNSEYM3V0J5AXK4YXNXRXTGP`, `apiURL` `https://authapi.ampcode.com` (WorkOS User Management). RFC 8628 device grant: `POST {apiURL}/user_management/authorize/device` `client_id=…`, poll `POST {apiURL}/user_management/authenticate` `grant_type=urn:ietf:params:oauth:grant-type:device_code` (form-encoded); the user confirms at `{AMP_URL}/auth/cli/device?user_code=…`. A loopback browser variant also exists (`/auth/cli/authorize?challenge=…` → `/callback`, code redeemed at `/api/auth/cli-redeem`). | `~/.local/share/amp/secrets.json`, mode `0600`: `apiKey@<server>` holds the **WorkOS access token** (a JWT, used as the bearer), `oauth-refresh-token@<server>` the refresh token; `accounts.json` beside it holds the non-secret account list (`userID`, `email`, `serverURL`, `sessionID`) and the active account per server | **Yes**. Refresh is `POST {apiURL}/user_management/authenticate` `grant_type=refresh_token&refresh_token=…&client_id=…`; the answer's `refresh_token` replaced the stored one on every refresh in the fake-server run (`RT_1`→…→`RT_5` over three commands). Amp's own messages "OAuth refresh token was rotated by another process" and `invalid_grant` → "re-login required" show it treats the previous token as dead; WorkOS documents that refresh tokens "may be rotated after use". | `ampcode.com` (`/api/auth/*`), `authapi.ampcode.com` (device and token grants) |
+| Amp account, API key (legacy login, `AMP_API_KEY`)                                                          | When `/api/auth/oauth-config` is absent the CLI runs the legacy flow: it opens `{AMP_URL}/auth/cli-login?authToken=<random>&callbackPort=<port>` and receives (or is pasted) an API key. `AMP_API_KEY` in the environment takes precedence over saved accounts. Key shapes the binary recognises: `sgamp_user_…`, `sgamp_sa_…` (service account), `sgamp_git_user_…`                                                                                                                                                                                                                                                                                                                  | `secrets.json` `apiKey@<server>`; or the environment                                                                                                                                                                                                                                                                           | No refresh token: a static key                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `ampcode.com`                                                                  |
+| ChatGPT Plus/Pro (`amp config model-providers add-chatgpt-subscription`; the site's "Sign in with ChatGPT") | **Server-side.** The CLI only opens `{AMP_URL}/settings/model-routing?add=chatgpt` ("Complete linking your ChatGPT subscription in your browser"). The binary contains **no** OpenAI OAuth client id, no `auth.openai.com` and no `chatgpt.com`: Amp's servers run the OpenAI sign-in and keep the token. The docs add that "Sign in with ChatGPT also signs you in to Amp", so one ChatGPT account maps to one Amp account (`--legacy` links without that).                                                                                                                                                                                                                          | Nothing on the device                                                                                                                                                                                                                                                                                                          | Not observable from the device (held by Amp)                                                                                                                                                                                                                                                                                                                                                                                                                                               | Device: `ampcode.com` only. Amp's servers call OpenAI                          |
+| SuperGrok / X Premium+, Claude, Cursor subscriptions; BYOK provider keys and routers                        | Also **server-side** "model provider" connections (`amp config model-providers …`; binary enums `grok-subscription`, `model_provider_claude_sub`, `model_provider_cursor_sub`, `model_provider_openai_chatgpt`, `model_provider_xai_grok`). Router keys (OpenRouter, Vercel, Cloudflare, Bedrock, `opencode-go`, custom URL) are uploaded to Amp (`setModelProviderKeySecret`).                                                                                                                                                                                                                                                                                                       | Nothing on the device after upload                                                                                                                                                                                                                                                                                             | Not observable                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `ampcode.com`                                                                  |
+| Claude Code mode                                                                                            | Amp embeds the Claude Agent SDK and runs the locally installed Claude Code (`amp-claude-agent-v1`; "Claude Code Not Found"), so this mode uses **Claude Code's own login** on the device, not an Amp credential. Amp's "Claude Usage: Subscription Only" setting limits Claude subscription use to this mode.                                                                                                                                                                                                                                                                                                                                                                         | Claude Code's store ([Claude-Code.md](Claude-Code.md))                                                                                                                                                                                                                                                                         | As Claude Code                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | As Claude Code (`api.anthropic.com`, `platform.claude.com`)                    |
 
-This is an important integration detail: your TUI app can detect whether the user is "logged in" (or at least has stored credentials) by checking for this file, but you must handle it securely.
+**Amp has no device-side ChatGPT sign-in.** Unlike OpenCode, Amp never holds an OpenAI token on
+the device, so there is no client id, flow or `chatgpt.com` call to compare with Codex: the
+model call is made by Amp's thread actor on Amp's servers.
 
-**Secrets file format (reverse-engineered / third-party evidence)**
+**Where model traffic goes.** All of it goes to Amp: the CLI calls `ampcode.com/api/internal?…`,
+`/api/thread-actors` (answering a per-thread `wsToken`) and `/api/user-actor-credentials`, then
+opens a RivetKit gateway WebSocket whose URL the server returns
+([Amp-Recording-Notes.md](Amp-Recording-Notes.md)). The device's long-lived credential is the
+bearer on the `ampcode.com` HTTP API; the WebSocket carries the short-lived `wsToken` minted from
+it. `static.ampcode.com` serves update checks and notices (no credential). The gateway host was not
+captured against production.
 
-A third-party Amp/CLIProxy integration guide shows an example `secrets.json` mapping keyed by the Amp URL:
+**Server selection.** `AMP_URL` (or `amp.url` in settings, persisted by `amp login`) selects the
+server; every secret is keyed by it (`apiKey@<url>`), so one file holds logins for several servers.
+The binary links `libsecret` but the observed run on Linux used `secrets.json`.
 
-```json
-{
-  "apiKey@http://localhost:8317": "your-client-secret-key"
-}
+**TLS and proxy.** Amp is a Bun single-file executable: Bun honours `HTTPS_PROXY` and
+`NODE_EXTRA_CA_CERTS` (strings present in the binary).
+
+**OAuth tokens for MCP.** For remote MCP servers using OAuth, the manual states OAuth tokens are
+stored in `~/.amp/oauth/` and refreshed automatically.
+
+```yaml
+# ah:credentials
+kind: rotating-oauth # the OAuth login; an API key (sgamp_…) is static-key
+native_paths: ['~/.local/share/amp/secrets.json', '~/.local/share/amp/accounts.json']
+auth_modes: ['oauth_subscription', 'device_code', 'api_key']
+rotation: true # WorkOS refresh at authapi.ampcode.com
+reuse_detection: unknown # Amp treats a rotated-away token as invalid_grant
+headless_token: AMP_API_KEY
+token_lifetime: null
+subscription_backed: true # Amp credits; ChatGPT/Grok/Claude subscriptions are linked server-side
+multi_executor: per-executor # the OAuth login; an API key is shareable
 ```
-
-This suggests the secrets file may store per-endpoint API keys (especially when `amp.url` is pointed at a proxy). Treat this as "likely format" but validate against your installed Amp version before relying on it.
-
-**OAuth tokens for MCP**
-
-For remote MCP servers using OAuth, the manual states OAuth tokens are stored in `~/.amp/oauth/` and refreshed automatically.
 
 ### Settings and config paths
 
