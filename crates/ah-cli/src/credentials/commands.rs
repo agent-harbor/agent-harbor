@@ -43,6 +43,13 @@ pub struct CredentialsArgs {
     pub command: CredentialCommands,
 }
 
+// In an unoptimized build clap's derive builds every inline field of every
+// variant below in the one `augment_subcommands` function, so its stack frame
+// grows by several KiB per option. Tests parse the full `ah` command line on a
+// 2 MiB test thread, and this frame is the largest on that path: give a
+// variant with many options its own `Args` struct (`ImportArgs`,
+// `RefreshArgs`, `EnrollArgs`), which clap builds in a frame of its own. See
+// `issues/2026-10-22-ah-cli-parsing-tests-overflow-their-test-thread-stack.org`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum CredentialCommands {
     /// Mint a provider credential through the provider's own login and store it
@@ -150,77 +157,9 @@ pub enum CredentialCommands {
     /// etc.), or (with `--service`) seal a named service credential read from a
     /// file/env into the vault.
     Import {
-        /// Agent to import credentials for (omit when using `--service`)
-        #[arg(value_enum)]
-        agent: Option<AgentKind>,
-        /// Account name/label (auto-generated when omitted)
-        name: Option<String>,
-        /// Store credentials encrypted at rest
-        #[arg(long)]
-        encrypted: bool,
-        /// Passphrase to use for encryption (falls back to prompt)
-        #[arg(long)]
-        passphrase: Option<String>,
-        /// Seal a named service credential for this service (e.g. `figma`)
-        /// instead of an agent login. Requires `--credential` and `--kind`.
-        #[arg(long, conflicts_with = "agent")]
-        service: Option<String>,
-        /// The service credential's name (e.g. `figma-pat`), with `--service`.
-        #[arg(long)]
-        credential: Option<String>,
-        /// The service credential kind (with `--service`).
-        #[arg(long, value_enum)]
-        kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
-        /// Read the service secret from this file (with `--service`).
-        #[arg(long)]
-        secret_file: Option<PathBuf>,
-        /// The secret material inline (with `--service`); falls back to
-        /// `--secret-file` / `AH_SERVICE_SECRET` / prompt.
-        #[arg(long)]
-        secret: Option<String>,
-        /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
-        #[arg(long)]
-        vault_passphrase: Option<String>,
-
-        /// Bulk-import authenticated personal browser profiles into distinct
-        /// Agent Harbor accounts and managed Agent Browser Profiles (M20).
-        /// With no value, pass `--all-profiles` or `--provider` to pick what to
-        /// import; with a value, import one `Browser:Profile` (e.g.
-        /// `--from-browser Chrome:Default`). See
-        /// `specs/Credential-Minting-and-Sync.md`.
-        #[arg(long, value_name = "BROWSER:PROFILE", num_args = 0..=1, default_missing_value = "")]
-        from_browser: Option<String>,
-        /// With `--from-browser`: import every discovered profile's importable
-        /// provider sessions.
-        #[arg(long)]
-        all_profiles: bool,
-        /// With `--from-browser`: restrict to one provider
-        /// (`claude`, `chatgpt`, `cursor`, `gemini`, `grok`).
-        #[arg(long, conflicts_with = "service")]
-        provider: Option<String>,
-        /// With `--from-browser`: re-read the recorded `sourceBrowserProfile`
-        /// of every browser-imported profile and refresh its sealed session.
-        #[arg(long)]
-        refresh: bool,
-        /// With `--from-browser`: resolve browser locations under this directory
-        /// instead of the user's home (env: `AH_PERSONAL_BROWSER_HOME`).
-        #[arg(long, value_name = "DIR")]
-        browser_home: Option<PathBuf>,
-        /// With `--from-browser`: show what would be imported without writing.
-        #[arg(long)]
-        dry_run: bool,
-        /// With `--from-browser`: after the import, mint a CLI token for each
-        /// newly imported claude pair by driving the consent page in that
-        /// pair's own managed profile over CDP (one profile at a time), probe
-        /// it, and report duplicate organizations. Needs `--consent-url`.
-        #[arg(long)]
-        mint_tokens: bool,
+        /// The options (their own struct: see [`ImportArgs`]).
         #[command(flatten)]
-        mint_cdp: crate::credentials::cdp_consent::CdpMintSettings,
-        /// With `--from-browser`: emit the `ah-browser-import/v1` JSON document.
-        /// Accepted here as well as before the subcommand, like `scan --json`.
-        #[arg(long)]
-        json: bool,
+        args: ImportArgs,
     },
     /// Resolve the repository LLM policy for this checkout (`RAR6`): which
     /// repositories govern the session, which providers and accounts their
@@ -364,56 +303,9 @@ pub enum CredentialCommands {
     /// the WebUI remote desktop and the refreshed credential is captured from the
     /// executor, then signed by the authorized refresher and pushed to the vault.
     Refresh {
-        /// Account name or alias (omit when using `--service`)
-        account: Option<String>,
-        /// Refresh a **named service credential** (EX1) for this service (e.g.
-        /// `figma`) instead of an agent login: drive the service's provider
-        /// login through the real `ah browser`/`ah desktop` primitive to mint a
-        /// fresh secret and seal it back into the vault via
-        /// `seal_service_credential`. Requires `--credential`.
-        #[arg(long, conflicts_with_all = ["account", "remote"])]
-        service: Option<String>,
-        /// The service credential's name to seal the refreshed secret under
-        /// (e.g. `figma-pat`), with `--service`.
-        #[arg(long)]
-        credential: Option<String>,
-        /// Username/email submitted to the service login page (with `--service`);
-        /// falls back to `AH_SERVICE_LOGIN_USERNAME` / prompt.
-        #[arg(long)]
-        login_username: Option<String>,
-        /// Password/secret submitted to the service login page (with `--service`);
-        /// falls back to `AH_SERVICE_LOGIN_PASSWORD` / prompt.
-        #[arg(long)]
-        login_password: Option<String>,
-        /// Login flow to drive (`native` runs the agent's own login; `web`
-        /// routes the browser through an Agent Harbor browser profile).
-        #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
-        mode: ReauthMethod,
-        /// Agent Harbor browser profile used by the web flow
-        #[arg(long, default_value = "default")]
-        browser_profile: String,
-        /// Maximum time to wait for the login flow
-        #[arg(long, default_value_t = 1800)]
-        timeout_seconds: u64,
-        /// Passphrase for encrypted accounts (credential at-rest encryption)
-        #[arg(long)]
-        passphrase: Option<String>,
-        /// Vault passphrase used to unlock for the shared-credential re-sign +
-        /// re-wrap (falls back to AH_VAULT_PASSPHRASE / prompt). Only needed when
-        /// the account is shared to a team.
-        #[arg(long)]
-        vault_passphrase: Option<String>,
-        /// Run the refresh adapter on a remote executor and drive it through the
-        /// WebUI remote desktop (M9). Requires `--executor`.
-        #[arg(long)]
-        remote: bool,
-        /// The executor id to run the adapter on (with `--remote`).
-        #[arg(long)]
-        executor: Option<String>,
-        /// Base URL of the executor's refresh surface (with `--remote`). Falls
-        /// back to `AH_EXECUTOR_REFRESH_URL`.
-        #[arg(long)]
-        executor_url: Option<String>,
+        /// The options (their own struct: see [`RefreshArgs`]).
+        #[command(flatten)]
+        args: RefreshArgs,
     },
     /// Encrypt an existing plaintext account
     Encrypt {
@@ -630,6 +522,143 @@ pub enum CredentialCommands {
         #[command(flatten)]
         args: Box<crate::credentials::enroll::EnrollArgs>,
     },
+}
+
+/// The options of `ah credentials import`.
+///
+/// A struct of its own, not inline variant fields, so that clap builds these
+/// options in a separate stack frame (see the comment on `CredentialCommands`).
+#[derive(Debug, Clone, Args)]
+pub struct ImportArgs {
+    /// Agent to import credentials for (omit when using `--service`)
+    #[arg(value_enum)]
+    pub agent: Option<AgentKind>,
+    /// Account name/label (auto-generated when omitted)
+    pub name: Option<String>,
+    /// Store credentials encrypted at rest
+    #[arg(long)]
+    pub encrypted: bool,
+    /// Passphrase to use for encryption (falls back to prompt)
+    #[arg(long)]
+    pub passphrase: Option<String>,
+    /// Seal a named service credential for this service (e.g. `figma`)
+    /// instead of an agent login. Requires `--credential` and `--kind`.
+    #[arg(long, conflicts_with = "agent")]
+    pub service: Option<String>,
+    /// The service credential's name (e.g. `figma-pat`), with `--service`.
+    #[arg(long)]
+    pub credential: Option<String>,
+    /// The service credential kind (with `--service`).
+    #[arg(long, value_enum)]
+    pub kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
+    /// Read the service secret from this file (with `--service`).
+    #[arg(long)]
+    pub secret_file: Option<PathBuf>,
+    /// The secret material inline (with `--service`); falls back to
+    /// `--secret-file` / `AH_SERVICE_SECRET` / prompt.
+    #[arg(long)]
+    pub secret: Option<String>,
+    /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
+    #[arg(long)]
+    pub vault_passphrase: Option<String>,
+
+    /// Bulk-import authenticated personal browser profiles into distinct
+    /// Agent Harbor accounts and managed Agent Browser Profiles (M20).
+    /// With no value, pass `--all-profiles` or `--provider` to pick what to
+    /// import; with a value, import one `Browser:Profile` (e.g.
+    /// `--from-browser Chrome:Default`). See
+    /// `specs/Credential-Minting-and-Sync.md`.
+    #[arg(long, value_name = "BROWSER:PROFILE", num_args = 0..=1, default_missing_value = "")]
+    pub from_browser: Option<String>,
+    /// With `--from-browser`: import every discovered profile's importable
+    /// provider sessions.
+    #[arg(long)]
+    pub all_profiles: bool,
+    /// With `--from-browser`: restrict to one provider
+    /// (`claude`, `chatgpt`, `cursor`, `gemini`, `grok`).
+    #[arg(long, conflicts_with = "service")]
+    pub provider: Option<String>,
+    /// With `--from-browser`: re-read the recorded `sourceBrowserProfile`
+    /// of every browser-imported profile and refresh its sealed session.
+    #[arg(long)]
+    pub refresh: bool,
+    /// With `--from-browser`: resolve browser locations under this directory
+    /// instead of the user's home (env: `AH_PERSONAL_BROWSER_HOME`).
+    #[arg(long, value_name = "DIR")]
+    pub browser_home: Option<PathBuf>,
+    /// With `--from-browser`: show what would be imported without writing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// With `--from-browser`: after the import, mint a CLI token for each
+    /// newly imported claude pair by driving the consent page in that
+    /// pair's own managed profile over CDP (one profile at a time), probe
+    /// it, and report duplicate organizations. Needs `--consent-url`.
+    #[arg(long)]
+    pub mint_tokens: bool,
+    #[command(flatten)]
+    pub mint_cdp: crate::credentials::cdp_consent::CdpMintSettings,
+    /// With `--from-browser`: emit the `ah-browser-import/v1` JSON document.
+    /// Accepted here as well as before the subcommand, like `scan --json`.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// The options of `ah credentials refresh`.
+///
+/// A struct of its own, not inline variant fields, so that clap builds these
+/// options in a separate stack frame (see the comment on `CredentialCommands`).
+#[derive(Debug, Clone, Args)]
+pub struct RefreshArgs {
+    /// Account name or alias (omit when using `--service`)
+    pub account: Option<String>,
+    /// Refresh a **named service credential** (EX1) for this service (e.g.
+    /// `figma`) instead of an agent login: drive the service's provider
+    /// login through the real `ah browser`/`ah desktop` primitive to mint a
+    /// fresh secret and seal it back into the vault via
+    /// `seal_service_credential`. Requires `--credential`.
+    #[arg(long, conflicts_with_all = ["account", "remote"])]
+    pub service: Option<String>,
+    /// The service credential's name to seal the refreshed secret under
+    /// (e.g. `figma-pat`), with `--service`.
+    #[arg(long)]
+    pub credential: Option<String>,
+    /// Username/email submitted to the service login page (with `--service`);
+    /// falls back to `AH_SERVICE_LOGIN_USERNAME` / prompt.
+    #[arg(long)]
+    pub login_username: Option<String>,
+    /// Password/secret submitted to the service login page (with `--service`);
+    /// falls back to `AH_SERVICE_LOGIN_PASSWORD` / prompt.
+    #[arg(long)]
+    pub login_password: Option<String>,
+    /// Login flow to drive (`native` runs the agent's own login; `web`
+    /// routes the browser through an Agent Harbor browser profile).
+    #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
+    pub mode: ReauthMethod,
+    /// Agent Harbor browser profile used by the web flow
+    #[arg(long, default_value = "default")]
+    pub browser_profile: String,
+    /// Maximum time to wait for the login flow
+    #[arg(long, default_value_t = 1800)]
+    pub timeout_seconds: u64,
+    /// Passphrase for encrypted accounts (credential at-rest encryption)
+    #[arg(long)]
+    pub passphrase: Option<String>,
+    /// Vault passphrase used to unlock for the shared-credential re-sign +
+    /// re-wrap (falls back to AH_VAULT_PASSPHRASE / prompt). Only needed when
+    /// the account is shared to a team.
+    #[arg(long)]
+    pub vault_passphrase: Option<String>,
+    /// Run the refresh adapter on a remote executor and drive it through the
+    /// WebUI remote desktop (M9). Requires `--executor`.
+    #[arg(long)]
+    pub remote: bool,
+    /// The executor id to run the adapter on (with `--remote`).
+    #[arg(long)]
+    pub executor: Option<String>,
+    /// Base URL of the executor's refresh surface (with `--remote`). Falls
+    /// back to `AH_EXECUTOR_REFRESH_URL`.
+    #[arg(long)]
+    pub executor_url: Option<String>,
 }
 
 /// `ah credentials 2fa …` — unattended-authentication factor enrollment (M3).
@@ -941,25 +970,28 @@ impl CredentialsArgs {
                 }
             }
             CredentialCommands::Import {
-                agent,
-                name,
-                encrypted,
-                passphrase,
-                service,
-                credential,
-                kind,
-                secret_file,
-                secret,
-                vault_passphrase,
-                from_browser,
-                all_profiles,
-                provider,
-                refresh,
-                browser_home,
-                dry_run,
-                mint_tokens,
-                mint_cdp,
-                json,
+                args:
+                    ImportArgs {
+                        agent,
+                        name,
+                        encrypted,
+                        passphrase,
+                        service,
+                        credential,
+                        kind,
+                        secret_file,
+                        secret,
+                        vault_passphrase,
+                        from_browser,
+                        all_profiles,
+                        provider,
+                        refresh,
+                        browser_home,
+                        dry_run,
+                        mint_tokens,
+                        mint_cdp,
+                        json,
+                    },
             } => {
                 if let Some(from_browser) = from_browser {
                     if agent.is_some() || name.is_some() || service.is_some() {
@@ -1159,19 +1191,22 @@ impl CredentialsArgs {
                 .await
             }
             CredentialCommands::Refresh {
-                account,
-                service,
-                credential,
-                login_username,
-                login_password,
-                mode,
-                browser_profile,
-                timeout_seconds,
-                passphrase,
-                vault_passphrase,
-                remote,
-                executor,
-                executor_url,
+                args:
+                    RefreshArgs {
+                        account,
+                        service,
+                        credential,
+                        login_username,
+                        login_password,
+                        mode,
+                        browser_profile,
+                        timeout_seconds,
+                        passphrase,
+                        vault_passphrase,
+                        remote,
+                        executor,
+                        executor_url,
+                    },
             } => {
                 if let Some(service) = service {
                     // Service-keyed refresh (EX1): mint a named service secret via
