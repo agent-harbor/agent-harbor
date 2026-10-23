@@ -1,0 +1,47 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-breakage-report"
+description = "The breakage report contract shared by Agent Harbor clients and the breakage ingest service: closed v1 types, the registry, the validator and the disguised-data detectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/Breakage-Ingestion-API.md § Placement: the default feature set is pure
+# (no I/O, no network) so that `ah-account-limits` can take it without
+# reaching `ah-credentials`, which its dependency-closure test forbids.
+# `tests/dependency_closure.rs` enforces this over the resolved graph.
+
+[features]
+default = []
+# `utoipa::ToSchema` on the report types, for the ingest service's generated
+# OpenAPI 3.1 document.
+utoipa = ["dep:utoipa"]
+# The test-only `breakage-selftest` subsystem in the registry. The production
+# ingest service is built without it and refuses its reports.
+test-registry = []
+# The client runtime (consent gate, outbox, sender). Empty until milestone BI5
+# fills it; declared now so the feature name is part of the contract.
+client = []
+
+[dependencies]
+# `secret_patterns::contains_secret`, the canonical secret detector that DS5
+# reuses (shared with chat-history indexing and REST redaction).
+ah-domain-types = { workspace = true }
+# The grammars of registry ids, versions and field-path segments.
+regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+utoipa = { version = "5", optional = true }
+
+[dev-dependencies]
+# tests/registry.rs checks the `account-limits` registry entry against the
+# account limits model (`LimitProvider`, `LimitSource`, `UsageEndpoint`).
+# Test-only: the dependency-closure test ignores dev-dependencies, and only
+# plain strings cross between the two crates, so the cycle that AL22 will
+# create (ah-account-limits depending on this crate) stays harmless.
+ah-account-limits = { workspace = true }

@@ -1,8 +1,10 @@
-<!-- cspell:ignore ahbr Sybil pseudonymity pseudonymously unlinkable triager triagers reidentify allowlisted HMAC hmac previewable refusable hosters -->
+<!-- cspell:ignore SvqdetaN Svqdeta xQwErTy speUIDYP aeiouy ahbr Sybil pseudonymity pseudonymously unlinkable triager triagers reidentify allowlisted HMAC hmac previewable refusable hosters -->
 
 # Breakage Ingestion API
 
-> **Status:** ☐ Planned. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
+> **Status:** ✓ Implemented: the report contract (BI1: closed types,
+> registry, validator, detectors) in `crates/ah-breakage-report` | ☐ Planned:
+> BI1b-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and
@@ -75,19 +77,19 @@ It has four parts:
 
 ## Implementation Status
 
-| Component                                                                   | Status | Notes |
-| --------------------------------------------------------------------------- | ------ | ----- |
-| Report contract: types, registry, validator, detectors                      | ☐      | BI1   |
-| Field path builder, fingerprint and aggregation (`ah-breakage-report`)      | ☐      | BI1b  |
-| Ingest service: registration, ingest, storage, grouping                     | ☐      | BI2   |
-| Ingest rate limits (`ah-auth` keyed limiter)                                | ☐      | BI2b  |
-| Operator triage REST and the triage CLI                                     | ☐      | BI3   |
-| Retention jobs, regression reopening and service metrics                    | ☐      | BI4   |
-| Client runtime: configuration, consent gate, outbox, sender, local log      | ☐      | BI5   |
-| Daemon outbox route and `ah breakage-reports`                               | ☐      | BI5b  |
-| Admin WebUI triage page                                                     | ☐      | BI6   |
-| End-to-end check and production deployment                                  | ☐      | BI7   |
-| Account limits wiring (owned by the account limits campaign)                | ☐      | AL22  |
+| Component                                                              | Status | Notes                                                                    |
+| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------ |
+| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation)) |
+| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ☐      | BI1b                                                                     |
+| Ingest service: registration, ingest, storage, grouping                | ☐      | BI2                                                                      |
+| Ingest rate limits (`ah-auth` keyed limiter)                           | ☐      | BI2b                                                                     |
+| Operator triage REST and the triage CLI                                | ☐      | BI3                                                                      |
+| Retention jobs, regression reopening and service metrics               | ☐      | BI4                                                                      |
+| Client runtime: configuration, consent gate, outbox, sender, local log | ☐      | BI5                                                                      |
+| Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                     |
+| Admin WebUI triage page                                                | ☐      | BI6                                                                      |
+| End-to-end check and production deployment                             | ☐      | BI7                                                                      |
+| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                     |
 
 ## Goals `[status:proposed]`
 
@@ -245,16 +247,20 @@ new `agent-harbor` crate, `crates/ah-breakage-report`.**
     does not belong in a contract crate. It sits behind a cargo feature of
     the new crate.
 - The crate's default feature set is pure (no I/O, no network). It depends on
-  `serde`, `serde_json`, `sha2`, `thiserror`, `regex` and `ah-domain-types`
-  (for the shared secret detector, see
+  `serde`, `serde_json`, `thiserror`, `regex` and `ah-domain-types` (for the
+  shared secret detector, see
   [Disguised data detectors](#disguised-data-detectors)), and, behind a
-  `utoipa` feature, `utoipa`. `ah-account-limits` already depends on
-  `ah-domain-types`, so taking the default features adds no new crate of
-  weight to it, and none of these reaches `ah-credentials`, which its
-  dependency-closure test forbids
-  (`crates/ah-account-limits/tests/dependency_closure.rs`). The `client`
-  feature adds `reqwest`, `tokio`, `uuid` and the outbox.
-  `ah-breakage-ingest` uses `utoipa`.
+  `utoipa` feature, `utoipa`; BI1b adds `sha2` for the fingerprint.
+  `ah-account-limits` already depends on `ah-domain-types`, so taking the
+  default features adds no new crate of weight to it, and none of these
+  reaches `ah-credentials`, which its dependency-closure test forbids
+  (`crates/ah-account-limits/tests/dependency_closure.rs`), or an HTTP
+  stack. `tokio` is in the closure, but only through `ah-domain-types` →
+  `ah-automation-pacing` (which uses `tokio::time::sleep`), the path
+  `ah-account-limits` already has; the crate's own dependency-closure test
+  pins that it adds no other path, and a source scan pins that the crate
+  names no I/O or network API. The `client` feature adds `reqwest`, `tokio`,
+  `uuid` and the outbox. `ah-breakage-ingest` uses `utoipa`.
 
 **The ingest service lives in a new `platform` crate,
 `platform/crates/ah-breakage-ingest`.**
@@ -282,12 +288,12 @@ new `agent-harbor` crate, `crates/ah-breakage-report`.**
     account. Giving its database login no grant on any tenant table bounds
     what a compromise of that endpoint can reach;
   - its retention and scale differ from the tenant data.
-  The migrations are versioned and append-only, in the style of
-  `platform/crates/ah-billing/migrations/postgres/` with its checksum
-  manifest (`crates/ah-billing/tests/fixtures/migration_checksums.sha384`).
-  `platform/scripts/hooks/check-migrations-append-only.py` hard-codes the
-  ah-billing roots and manifest today, so BI2 adds the new crate's root and
-  manifest to it.
+    The migrations are versioned and append-only, in the style of
+    `platform/crates/ah-billing/migrations/postgres/` with its checksum
+    manifest (`crates/ah-billing/tests/fixtures/migration_checksums.sha384`).
+    `platform/scripts/hooks/check-migrations-append-only.py` hard-codes the
+    ah-billing roots and manifest today, so BI2 adds the new crate's root and
+    manifest to it.
 - The triage routes belong to the **operator plane**
   ([Operator-Console-PRD.md](../platform/specs/Operator-Console-PRD.md) §1:
   separate origin, operator audience, `/operator/v1/*`). The PRD's
@@ -340,25 +346,25 @@ The schema is closed: every object is deserialized with
 optional, and no field holds free text. A report is UTF-8 JSON of at most
 **8 KiB**.
 
-| Field                     | Type             | Constraint                                                                                                                                                                                                                                                  |
-| ------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema_version`          | integer          | `1`.                                                                                                                                                                                                                                                        |
-| `subsystem`               | string           | A registered subsystem id (see [Registry](#registry)).                                                                                                                                                                                                      |
-| `provider`                | string           | A provider registered for the subsystem.                                                                                                                                                                                                                    |
-| `collection_path`         | string           | A collection path registered for the subsystem. For `account-limits`: `proxy_header`, `proxy_body`, `provider_api`, `browser_page`, `agent_output`.                                                                                                         |
-| `surface`                 | string           | A surface registered for `(subsystem, provider, collection_path)`.                                                                                                                                                                                          |
-| `variant`                 | string           | A variant registered for the surface, or `unknown`.                                                                                                                                                                                                         |
-| `error_class`             | string           | One value of the closed [error class](#error-classes) enum.                                                                                                                                                                                                 |
-| `changed_fields`          | array            | 0 to **16** entries, sorted by `path` and without duplicate paths. Required non-empty for the field classes and empty for the others (see [Error classes](#error-classes)).                                                                                 |
-| `changed_fields[].path`   | string           | A [field path](#field-paths): at most **160** bytes, at most **8** segments.                                                                                                                                                                                |
-| `changed_fields[].expected` | string         | One of `object`, `array`, `string`, `number`, `bool`, `enum`, `present`.                                                                                                                                                                                    |
-| `changed_fields[].observed` | string         | One of `missing`, `null`, `object`, `array`, `string`, `number`, `bool`, `out_of_range`, `unparseable`, `unknown_value`.                                                                                                                                    |
-| `client.app_version`      | string           | The AH release version: `^(0\|[1-9][0-9]{0,2})\.(0\|[1-9][0-9]{0,2})\.(0\|[1-9][0-9]{0,2})(-(alpha\|beta\|rc\|dev)(\.[0-9]{1,2})?)?$`, so no component exceeds three digits. No build metadata, no commit hash. |
-| `client.component`        | string           | One of `daemon`, `cli`, `proxy`, `gui`, `server`.                                                                                                                                                                                                            |
-| `client.os_family`        | string           | One of `linux`, `macos`, `windows`, `other`.                                                                                                                                                                                                                |
-| `client.component_version` | string, optional | The version of the external program whose output was parsed, for `agent_output` only (for example the Claude Code version). Same grammar as `app_version`; the builder omits the field when the program's version does not fit it. Refused on other collection paths. |
-| `window_start`            | string           | The start of the aggregation hour, UTC, exactly `YYYY-MM-DDTHH:00:00Z`. The service refuses a value more than 1 hour ahead of its clock or more than 7 days behind it.                                                                                      |
-| `occurrences`             | integer          | How many identical breakage events occurred in the hour, rounded **down to a power of ten**: one of `1`, `10`, `100`, `1000` (1,000 or more sends `1000`). An exact count on the passive paths would measure how much the operator used an agent that hour, so only its order of magnitude is sent. |
+| Field                       | Type             | Constraint                                                                                                                                                                                                                                                                                          |
+| --------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_version`            | integer          | `1`.                                                                                                                                                                                                                                                                                                |
+| `subsystem`                 | string           | A registered subsystem id (see [Registry](#registry)).                                                                                                                                                                                                                                              |
+| `provider`                  | string           | A provider registered for the subsystem.                                                                                                                                                                                                                                                            |
+| `collection_path`           | string           | A collection path registered for the subsystem. For `account-limits`: `proxy_header`, `proxy_body`, `provider_api`, `browser_page`, `agent_output`.                                                                                                                                                 |
+| `surface`                   | string           | A surface registered for `(subsystem, provider, collection_path)`.                                                                                                                                                                                                                                  |
+| `variant`                   | string           | A variant registered for the surface, or `unknown`.                                                                                                                                                                                                                                                 |
+| `error_class`               | string           | One value of the closed [error class](#error-classes) enum.                                                                                                                                                                                                                                         |
+| `changed_fields`            | array            | 0 to **16** entries, sorted by `path` and without duplicate paths. Required non-empty for the field classes and empty for the others (see [Error classes](#error-classes)).                                                                                                                         |
+| `changed_fields[].path`     | string           | A [field path](#field-paths): at most **160** bytes, at most **8** segments.                                                                                                                                                                                                                        |
+| `changed_fields[].expected` | string           | One of `object`, `array`, `string`, `number`, `bool`, `enum`, `present`.                                                                                                                                                                                                                            |
+| `changed_fields[].observed` | string           | One of `missing`, `null`, `object`, `array`, `string`, `number`, `bool`, `out_of_range`, `unparseable`, `unknown_value`.                                                                                                                                                                            |
+| `client.app_version`        | string           | The AH release version: `^(0\|[1-9][0-9]{0,2})\.(0\|[1-9][0-9]{0,2})\.(0\|[1-9][0-9]{0,2})(-(alpha\|beta\|rc\|dev)(\.[0-9]{1,2})?)?$`, so no component exceeds three digits. No build metadata, no commit hash.                                                                                     |
+| `client.component`          | string           | One of `daemon`, `cli`, `proxy`, `gui`, `server`.                                                                                                                                                                                                                                                   |
+| `client.os_family`          | string           | One of `linux`, `macos`, `windows`, `other`.                                                                                                                                                                                                                                                        |
+| `client.component_version`  | string, optional | The version of the external program whose output was parsed, for `agent_output` only (for example the Claude Code version). Same grammar as `app_version`; the builder omits the field when the program's version does not fit it. Refused on other collection paths.                               |
+| `window_start`              | string           | The start of the aggregation hour, UTC, exactly `YYYY-MM-DDTHH:00:00Z`. The service refuses a value more than 1 hour ahead of its clock or more than 7 days behind it.                                                                                                                              |
+| `occurrences`               | integer          | How many identical breakage events occurred in the hour, rounded **down to a power of ten**: one of `1`, `10`, `100`, `1000` (1,000 or more sends `1000`). An exact count on the passive paths would measure how much the operator used an agent that hour, so only its order of magnitude is sent. |
 
 There is no field for a request URL, a header value, an HTTP body, an error
 message, a stack, a log line, a host name, an account, a device id or a
@@ -389,26 +395,26 @@ needs them. A proposal to add a field has to state its reason the same way.
 
 The `error_class` enum is closed and versioned with the schema.
 
-| Class                     | Meaning                                                                                                 | `changed_fields` |
-| ------------------------- | ------------------------------------------------------------------------------------------------------- | ---------------- |
-| `missing_field`           | A member the parser requires is absent.                                                                 | required         |
-| `type_mismatch`           | A member has another JSON type than the parser requires.                                                | required         |
-| `value_out_of_range`      | A member's value is outside the parser's accepted range (for example a share outside 0-150).           | required         |
-| `unknown_enum_value`      | A member that the parser reads as an enum has a value it does not know.                                 | required         |
-| `dom_element_missing`     | A browser collector could not find a page element it reads. The path names the collector's own logical field, never a CSS selector. | required |
-| `dom_value_unparseable`   | A page element was found but its content could not be read as the expected type.                        | required         |
-| `unknown_variant`         | No known variant of the surface matched, and no single member can be blamed.                            | empty            |
-| `unparseable_body`        | The body is not JSON (or not the expected document type) at all.                                        | empty            |
-| `body_too_large`          | The body exceeds the parser's bound (for example `MAX_USAGE_BODY_BYTES`).                               | empty            |
-| `unexpected_redirect`     | A 3xx where the surface used to answer 2xx.                                                             | empty            |
-| `unexpected_content_type` | A 2xx with a media type the parser does not read.                                                       | empty            |
-| `http_401`                | Persistent 401 on a credential the subsystem believes valid.                                            | empty            |
-| `http_403`                | Persistent 403, likewise.                                                                               | empty            |
-| `http_404`                | The surface answers 404.                                                                                | empty            |
-| `http_410`                | The surface answers 410.                                                                                | empty            |
-| `http_429`                | Persistent throttling beyond the provider's announced `Retry-After`.                                    | empty            |
-| `http_5xx`                | Persistent 5xx.                                                                                         | empty            |
-| `http_other`              | Any other unexpected status.                                                                            | empty            |
+| Class                     | Meaning                                                                                                                             | `changed_fields` |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| `missing_field`           | A member the parser requires is absent.                                                                                             | required         |
+| `type_mismatch`           | A member has another JSON type than the parser requires.                                                                            | required         |
+| `value_out_of_range`      | A member's value is outside the parser's accepted range (for example a share outside 0-150).                                        | required         |
+| `unknown_enum_value`      | A member that the parser reads as an enum has a value it does not know.                                                             | required         |
+| `dom_element_missing`     | A browser collector could not find a page element it reads. The path names the collector's own logical field, never a CSS selector. | required         |
+| `dom_value_unparseable`   | A page element was found but its content could not be read as the expected type.                                                    | required         |
+| `unknown_variant`         | No known variant of the surface matched, and no single member can be blamed.                                                        | empty            |
+| `unparseable_body`        | The body is not JSON (or not the expected document type) at all.                                                                    | empty            |
+| `body_too_large`          | The body exceeds the parser's bound (for example `MAX_USAGE_BODY_BYTES`).                                                           | empty            |
+| `unexpected_redirect`     | A 3xx where the surface used to answer 2xx.                                                                                         | empty            |
+| `unexpected_content_type` | A 2xx with a media type the parser does not read.                                                                                   | empty            |
+| `http_401`                | Persistent 401 on a credential the subsystem believes valid.                                                                        | empty            |
+| `http_403`                | Persistent 403, likewise.                                                                                                           | empty            |
+| `http_404`                | The surface answers 404.                                                                                                            | empty            |
+| `http_410`                | The surface answers 410.                                                                                                            | empty            |
+| `http_429`                | Persistent throttling beyond the provider's announced `Retry-After`.                                                                | empty            |
+| `http_5xx`                | Persistent 5xx.                                                                                                                     | empty            |
+| `http_other`              | Any other unexpected status.                                                                                                        | empty            |
 
 The HTTP classes exist because a provider change sometimes shows up as a
 status rather than a shape: a moved endpoint answers 404, a new required
@@ -424,11 +430,16 @@ distinguishable from one installation's problem.
 A field path names a location in the parsed document by its structure only.
 
 - Segments are separated by `.`.
-- A segment is one of:
-  - an **identifier**: `^[A-Za-z_][A-Za-z0-9_-]{0,47}$`;
-  - `[]`, which stands for any array element and is written directly after
-    the array's segment (`limits[]`), never as an index;
-  - `*`, which stands for a dynamic map key.
+- A segment is a base followed by zero or more `[]` markers. `[]` stands for
+  any array element and is written directly after the array's segment
+  (`limits[]`, `matrix[][]`), never as an index. The base is one of:
+  - an **identifier**: `^[A-Za-z_][A-Za-z0-9_-]{0,63}$` (64 bytes: the
+    longest name of the account limits header table,
+    `anthropic-ratelimit-unified-overage-surpassed-threshold`, has 55; DS4
+    still refuses any single word longer than 24 characters);
+  - `*`, which stands for a dynamic map key;
+  - nothing, only in the first segment and only before `[]`, for a document
+    that is itself an array (`[].name`).
 - At most 8 segments and 160 bytes in total. No whitespace, quotes,
   brackets other than `[]`, slashes, `@`, `:`, `?`, `#`, `=`, `%` or
   non-ASCII byte can appear, because none is in the grammar.
@@ -437,7 +448,9 @@ A field path names a location in the parsed document by its structure only.
   page text.
 - For `proxy_header`, the path is a header name the parser expects, from the
   parser's own table, lower-cased (for example
-  `anthropic-ratelimit-unified-5h-utilization`).
+  `anthropic-ratelimit-unified-5h-utilization`): a single identifier with no
+  capital letter. The validator refuses any other path on this collection
+  path as `inconsistent_report`.
 
 **Client-side collapsing.** The builder produces paths from the parser's
 knowledge, not by echoing the document:
@@ -461,8 +474,9 @@ knowledge, not by echoing the document:
    the expected paths per surface would let the service enforce this rule
    too; see [Open Questions](#open-questions).)
 4. `agent_output` reports name the parser's own pattern id as the single
-   path segment (for example `codex.retry_suffix`), never any part of the
-   printed line.
+   path segment (for example `codex_retry_suffix`), never any part of the
+   printed line. The validator refuses a path with more than one segment, a
+   `[]` or a `*` on this collection path as `inconsistent_report`.
 
 ### Registry
 
@@ -499,13 +513,18 @@ rule is **server first**: a registry addition lands, the service is deployed,
 and only then does a client release emit it. A refused report is logged
 locally with its reason (`unregistered_surface`) and dropped; nothing retries
 it. The registry is append-only: an id is never renamed or reused, so a group
-keeps its meaning. A test in `ah-breakage-report` pins the registry against a
-checked-in snapshot, so removing or renaming an id fails the build.
+keeps its meaning. A test in `ah-breakage-report` (`tests/registry.rs`) pins the
+production registry against a checked-in snapshot
+(`tests/fixtures/registry-v1.snapshot`, one fact per line), so removing or
+renaming an id fails the build; an addition passes, and the test log names
+the lines to append.
 
 The registry also includes a test-only subsystem, `breakage-selftest`, behind
 `cfg(any(test, feature = "test-registry"))`, which the end-to-end tests use to
 prove a second subsystem flows (BI-AREQ6). The production service is built
-without that feature and refuses it.
+without that feature and refuses it. (`cfg(test)` covers only the crate's own
+unit tests; its integration tests, and every other crate, see the subsystem
+only with the `test-registry` feature.)
 
 Identifier grammar of every registry id: subsystem and provider
 `^[a-z][a-z0-9-]{0,31}$`; collection path `^[a-z][a-z0-9_]{0,31}$`; surface
@@ -526,7 +545,7 @@ Identifier grammar of every registry id: subsystem and provider
   accepts versions N and N-1 for at least 180 days, and answers an older
   version with `410` and reason `schema_version_retired`.
 - The client sends the highest version its build knows. On `422
-  schema_version_unsupported` it logs and drops; it never downgrades a report.
+schema_version_unsupported` it logs and drops; it never downgrades a report.
 
 ## Privacy enforcement
 
@@ -534,20 +553,44 @@ Serves: BI-AREQ2, BI-AREQ7.
 
 ### Allow-list validation
 
-`validate_report(bytes) -> Result<ValidatedReport, Rejection>` runs these
-steps in order and stops at the first failure:
+`validate_report(bytes) -> Result<ValidatedReport, Rejection>` (with the
+system clock) and `validate_report_at(bytes, now_unix)` (with an injected
+clock, for the service's tests and its clock abstraction) run these steps in
+order and stop at the first failure:
 
 1. Size: at most 8 KiB (the server also enforces this while reading the body,
    before parsing; see [Responses](#responses)).
-2. Parse with the closed serde types. An unknown member anywhere is
-   `unknown_field`; a missing one `missing_field`; a wrong JSON type
-   `invalid_type`.
-3. Per-field charset, regex and length checks from the [Fields](#fields)
-   table; array sizes; `changed_fields` sorted and without duplicates.
+2. Parse with the closed serde types:
+   - bytes that are not one UTF-8 JSON document, trailing bytes, and a
+     member name repeated in one object are `malformed_json` (RFC 8259 §4
+     leaves duplicates' meaning open, and a parser keeping either value
+     would strip the other);
+   - an integer `schema_version` other than `1` is
+     `schema_version_unsupported`, decided before the members, so a newer
+     client's report with members this build does not know gets that reason
+     rather than `unknown_field`;
+   - an unknown member anywhere is `unknown_field`; a missing one
+     `missing_field`; a wrong JSON type, `null` included, `invalid_type`
+     (`1.0` is not an integer);
+   - `occurrences` outside 1, 10, 100, 1000 is `occurrences_out_of_range`,
+     and a value outside a closed enum `invalid_enum_value`. These are
+     checked here because the closed types cannot represent other values.
+3. Per-field length and grammar checks from the [Fields](#fields) table: a
+   string longer than its grammar admits is `field_too_long`; one that does
+   not match its grammar (registry ids, versions, `window_start` as a real
+   UTC hour) is `invalid_charset`; a field path with a byte outside the path
+   alphabet is `invalid_charset` and one made of path bytes that is not a
+   path is `invalid_field_path`. Then more than 16 changed fields
+   (`too_many_items`) and `changed_fields` sorted by strictly ascending byte
+   order of the path (`unsorted_or_duplicate_fields`).
 4. Registry membership of `subsystem`, `provider`, `collection_path`,
    `surface` and `variant`, and the consistency of the tuple.
-5. Consistency rules: `changed_fields` required or empty per error class;
-   `component_version` only on `agent_output`; `window_start` in range.
+5. Consistency rules (`inconsistent_report` unless noted): `changed_fields`
+   required or empty per error class; `component_version` only on
+   `agent_output`; single-identifier paths on `proxy_header` (lower case) and
+   `agent_output` (see [Field paths](#field-paths)); `window_start` at most 1
+   hour ahead of and 7 days behind the clock, both bounds inclusive
+   (`timestamp_out_of_range`).
 6. The [disguised data detectors](#disguised-data-detectors) on every field
    path segment and every whole path. (The version grammar, at most three
    digits per component, leaves nothing for a detector to find.)
@@ -560,21 +603,32 @@ construction.
 
 The grammar already rules out whitespace, markup, `@`, URLs, query strings
 and non-ASCII text. These rules catch data that fits the grammar but is not a
-field name. Each is applied to every path segment, after splitting a segment
-into words at `_`, `-` and lower-to-upper case boundaries. Since paths name
-only expected members (rule 3 of [Field paths](#field-paths)), an honest
-client never trips them; they are the service's independent check that it
-did not:
+field name. They apply to every path segment (its base, without `[]`; `*`
+trips nothing) and, where stated, to the whole path. Since paths name only
+expected members (rule 3 of [Field paths](#field-paths)), an honest client
+never trips them; they are the service's independent check that it did not.
+
+Two kinds of word are used. **Separator words** split a segment at `_` and
+`-` only. **Case words** split each separator word further before a capital
+that follows a lower-case letter or a digit (`modelId` → `model`, `Id`), and
+before the last capital of an acronym followed by a lower-case letter
+(`HTTPStatus` → `HTTP`, `Status`).
 
 - **DS1 digit runs:** a run of 4 or more consecutive digits (dates, ids,
-  phone numbers, IPv4 octets written as one run).
-- **DS2 hex runs:** a run of 8 or more consecutive hexadecimal characters
-  containing at least one digit and one letter (hashes, UUID fragments, keys).
-- **DS3 mixed words:** a word of 6 or more characters containing both digits
-  and letters (random tokens almost always contain digits).
-- **DS4 long or high-entropy words:** a word longer than 24 characters, or a
-  word of 16 or more characters whose Shannon entropy is at least 3.5 bits per
-  character.
+  phone numbers, IPv4 octets written as one run); 6 or more digits in one
+  segment (`peer_192_0_2_17`); 8 or more digits in the whole path (an
+  address spread over segments, `a192.b0.c2.d17`).
+- **DS2 hex runs:** a maximal run of 8 or more hexadecimal characters in a
+  segment, containing at least one digit and one letter (hashes, UUID
+  fragments, keys). Case boundaries do not break a run.
+- **DS3 mixed words:** a separator word of 6 or more characters containing
+  both digits and letters (random tokens almost always contain digits), or a
+  digit run with a letter directly before and after it (`q3m`, `utf8Value`).
+  Separator words rather than case words, so a token cannot hide its digits
+  behind case changes.
+- **DS4 long or high-entropy words:** a case word longer than 24 characters,
+  or a case word of 16 or more characters whose Shannon entropy is at least
+  3.5 bits per character.
 - **DS5 known secret shapes:** `ah_domain_types::secret_patterns::contains_secret`
   (the canonical detector shared by chat-history indexing and REST redaction)
   over the segment and over the whole path, so a token split across segments
@@ -583,18 +637,61 @@ did not:
   label followed by a top-level domain from a fixed list (`com`, `net`, `org`,
   `io`, `ai`, `dev`, `app`, `co`, the two-letter country codes), which is how
   an email or host name could be spelled within the grammar (`someone.example.com`).
+  A `*` or a segment carrying `[]` is a structural position, not a label, so
+  neither side of such a pair counts (`models[].id`, `*.com`, `ids.co[]`).
 - **DS7 forbidden words:** a segment equal to (case-insensitive) `bearer`,
   `basic`, `password`, `passwd`, `secret`, `token`, `cookie`, `session_id`,
   `authorization` **followed by any further segment**. A field named `token`
   is a legitimate breakage location; a path that continues past it suggests a
   value being smuggled as structure.
+- **DS8 letter noise:** the shapes of random letter-only tokens, which carry
+  no digit for DS1-DS3 to find and are too short for DS4. A separator word
+  with 6 or more letters, all capitals (base32); a separator word with 6 or
+  more letters, at least a third of them capitals, whose case changes at
+  least twice (`xQwErTy`); a mixed-case separator word with a case word of 1
+  or 2 letters other than a short English or unit word (`a`, `i`, `v`, `x`,
+  `y`, `z`, `id`, `at`, `up`, `of`, `in`, `to`, `by`, `is`, `on`, `or`, `no`,
+  `as`, `an`, `am`, `be`, `do`, `go`, `if`, `it`, `me`, `my`, `we`, `us`,
+  `ok`, `ms`, `ns`, `kb`, `mb`, `gb`, `tb`, `ip`, `os`, `ui`, `db`, `js`,
+  `ts`), as in `SvqdetaN` → `Svqdeta`, `N`; a mixed-case separator word with
+  a case word of 5 or more capitals (`speUIDYP`; member-name acronyms are
+  shorter, `HTTP`, `URL`); a segment of 6 or more letters of which fewer than
+  20 % are vowels (`aeiouy`).
 
-These thresholds are design values. BI1 pins them with two corpus tests: every
-field path the current parsers can produce (from the fixtures in
-`ah-account-limits` and `ah-cred-test-server`) passes, and at least 99.9 % of
-10,000 generated random tokens (lengths 8 to 64, alphabets base16, base32,
-base62 and base64url) are refused. Either test failing is a reason to adjust a
+A path is refused if any rule trips. The reason code names the first in this
+order: DS5 (on each segment, then on the whole path), DS6, DS7, then DS1-DS4
+and DS8 per segment, then DS1 on the whole path. DS1-DS4 and DS8 are all
+`dynamic_segment`.
+
+A known cost of DS6 is that a path ending in a member that spells a
+country code after a plain segment (`model.id`, `limit.is`) is refused. No
+current parser expects one; a parser that does names the parent member (or
+the array, `models[].id`, which DS6 does not treat as a domain label).
+
+These thresholds are design values. BI1 pins them with two corpus tests
+(`crates/ah-breakage-report/tests/corpus.rs`): every field path the current
+parsers can produce (the expected members of the three usage-body parsers in
+`crates/ah-account-limits/src/bodies.rs`, and the 49 names of the header
+table in `src/headers.rs`) passes, and at least 99.9 % of 10,000 generated
+random tokens (lengths 8 to 64, alphabets base16, base32, base62 and
+base64url) are refused. Either test failing is a reason to adjust a
 threshold, recorded in this section with the measurement.
+
+Measurements (BI1, 2026-10-23):
+
+- DS1-DS7 as first specified (DS1 a run of 4 digits only; DS2 on words;
+  DS3 and DS4 on case words; no DS8) refused about 87 % of a 10,000-token
+  corpus (prototype measurement): short letter-only tokens pass every
+  digit- and length-based rule, and case-boundary splitting breaks mixed-case
+  tokens into words too short for DS3 and DS4. The identifier bound of 48
+  bytes refused four names of the header table
+  (`anthropic-ratelimit-unified-<w>-surpassed-threshold` for each of the
+  four windows); it is 64 now.
+- With the rules above, the BI1 corpus test (seed `0xb1c0_ffee`) refuses
+  9,998 of 10,000 tokens (99.98 %); of the 7,170 tokens that fit the
+  grammar, the detectors refuse 7,168 (99.97 %). A prototype of the same
+  rules over 30 other seeds let through 3.0 tokens per 10,000 on average and
+  8 at most. Every known parser path passes.
 
 ### Reject, never strip
 
@@ -888,11 +985,11 @@ Serves: BI-AREQ1, BI-AREQ2, BI-AREQ7, BI-AREQ8.
 
 Ingest origin (public):
 
-| Method | Path                                           | Auth                   | Purpose                                                                         |
-| ------ | ---------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------- |
-| POST   | `/api/v1/breakage-reports/installations`       | none (per-IP limited)  | Register an installation; returns its token once.                               |
-| DELETE | `/api/v1/breakage-reports/installations/self`  | installation token     | Delete this installation (opt-out). Idempotent: `204` also when already gone.  |
-| POST   | `/api/v1/breakage-reports`                     | installation token     | Submit one report. Idempotent by its natural key (see [Responses](#responses)). |
+| Method | Path                                          | Auth                  | Purpose                                                                         |
+| ------ | --------------------------------------------- | --------------------- | ------------------------------------------------------------------------------- |
+| POST   | `/api/v1/breakage-reports/installations`      | none (per-IP limited) | Register an installation; returns its token once.                               |
+| DELETE | `/api/v1/breakage-reports/installations/self` | installation token    | Delete this installation (opt-out). Idempotent: `204` also when already gone.   |
+| POST   | `/api/v1/breakage-reports`                    | installation token    | Submit one report. Idempotent by its natural key (see [Responses](#responses)). |
 
 The routes follow the platform conventions (Platform-API.md: typed request
 and response schemas in the generated OpenAPI 3.1 document, RFC 9457
@@ -956,14 +1053,14 @@ Revocation:
 
 Serves: BI-AREQ4, BI-AREQ8.
 
-| Limit                                     | Value (design)                                   | Where kept                                       | Answer                         |
-| ----------------------------------------- | ------------------------------------------------ | ------------------------------------------------ | ------------------------------ |
-| Per IP, all breakage routes, pre-auth     | 60 requests per minute                           | in memory, per process                           | `429` + `Retry-After`          |
-| Per IP, registration                      | 3 per hour, 10 per day                           | in memory, per process                           | `429` + `Retry-After`          |
-| Per installation, reports                 | 40 per hour, 200 per day                         | Postgres (counters on the installation row)      | `429` + `Retry-After`          |
-| Per installation, new groups              | 20 new groups per day                            | Postgres                                         | `429` + `Retry-After`          |
-| Per (installation, group, `window_start`) | 1 accepted report                                | Postgres (unique index on the raw report table)  | `202` with `duplicate`         |
-| Body size                                 | 8 KiB, enforced while reading                    | per request                                      | `413`                          |
+| Limit                                     | Value (design)                | Where kept                                      | Answer                 |
+| ----------------------------------------- | ----------------------------- | ----------------------------------------------- | ---------------------- |
+| Per IP, all breakage routes, pre-auth     | 60 requests per minute        | in memory, per process                          | `429` + `Retry-After`  |
+| Per IP, registration                      | 3 per hour, 10 per day        | in memory, per process                          | `429` + `Retry-After`  |
+| Per installation, reports                 | 40 per hour, 200 per day      | Postgres (counters on the installation row)     | `429` + `Retry-After`  |
+| Per installation, new groups              | 20 new groups per day         | Postgres                                        | `429` + `Retry-After`  |
+| Per (installation, group, `window_start`) | 1 accepted report             | Postgres (unique index on the raw report table) | `202` with `duplicate` |
+| Body size                                 | 8 KiB, enforced while reading | per request                                     | `413`                  |
 
 - The per-IP limits reuse `platform/crates/ah-auth/src/rate_limit.rs`. It is
   a sliding log keyed by `IpAddr` with an injectable `ManualClock`, which
@@ -991,20 +1088,20 @@ Serves: BI-AREQ4, BI-AREQ8.
 
 ### Responses
 
-| Status | When                                                                              | Body                                                       |
-| ------ | --------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `202`  | Report accepted, or a second report for the same natural key (`duplicate`)        | `{ "disposition": "accepted" \| "duplicate" }`             |
-| `201`  | Installation registered                                                           | `{ "token": "…" }`                                        |
-| `204`  | Installation deleted                                                              | none                                                       |
-| `400`  | Not JSON (`malformed_json`)                                                       | Problem+JSON                                               |
-| `401`  | `installation_credential_missing`, `installation_credential_invalid`, `installation_unknown` | Problem+JSON                                     |
-| `403`  | `installation_revoked`                                                            | Problem+JSON                                               |
-| `410`  | `schema_version_retired`                                                          | Problem+JSON                                               |
-| `413`  | `body_too_large`                                                                  | Problem+JSON                                               |
-| `415`  | `unsupported_media_type` (anything but `application/json`)                        | Problem+JSON                                               |
-| `422`  | Any allow-list refusal, with its reason and JSON pointer                          | Problem+JSON                                               |
-| `429`  | `rate_limited`                                                                    | Problem+JSON + `Retry-After`                               |
-| `503`  | `ingest_paused` (the service's own switch, for incidents)                         | Problem+JSON + `Retry-After`                               |
+| Status | When                                                                                         | Body                                           |
+| ------ | -------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `202`  | Report accepted, or a second report for the same natural key (`duplicate`)                   | `{ "disposition": "accepted" \| "duplicate" }` |
+| `201`  | Installation registered                                                                      | `{ "token": "…" }`                             |
+| `204`  | Installation deleted                                                                         | none                                           |
+| `400`  | Not JSON, or a member repeated in one object (`malformed_json`)                              | Problem+JSON                                   |
+| `401`  | `installation_credential_missing`, `installation_credential_invalid`, `installation_unknown` | Problem+JSON                                   |
+| `403`  | `installation_revoked`                                                                       | Problem+JSON                                   |
+| `410`  | `schema_version_retired`                                                                     | Problem+JSON                                   |
+| `413`  | `body_too_large`                                                                             | Problem+JSON                                   |
+| `415`  | `unsupported_media_type` (anything but `application/json`)                                   | Problem+JSON                                   |
+| `422`  | Any allow-list refusal, with its reason and JSON pointer                                     | Problem+JSON                                   |
+| `429`  | `rate_limited`                                                                               | Problem+JSON + `Retry-After`                   |
+| `503`  | `ingest_paused` (the service's own switch, for incidents)                                    | Problem+JSON + `Retry-After`                   |
 
 Problem types use the platform form `about:blank#<reason>`. The 422 reasons
 are: `unknown_field`, `missing_field`, `invalid_type`,
@@ -1012,7 +1109,7 @@ are: `unknown_field`, `missing_field`, `invalid_type`,
 `unregistered_provider`, `unregistered_collection_path`,
 `unregistered_surface`, `unregistered_variant`, `invalid_enum_value`,
 `field_too_long`, `too_many_items`, `invalid_charset`, `invalid_field_path`,
-`unsorted_or_duplicate_fields`, `dynamic_segment` (DS1-DS4),
+`unsorted_or_duplicate_fields`, `dynamic_segment` (DS1-DS4, DS8),
 `secret_detected` (DS5), `host_like_path` (DS6), `forbidden_word` (DS7),
 `inconsistent_report`, `timestamp_out_of_range`,
 `occurrences_out_of_range`. A refusal never echoes the refused value.
@@ -1034,7 +1131,7 @@ mirroring the platform's role model at a smaller scale:
 - `breakage_ingest` (LOGIN): `SELECT, INSERT, UPDATE, DELETE` on
   `breakage_installations` (`DELETE` for opt-out); `SELECT, INSERT, UPDATE`
   on the group, daily, reporter, raw-report and rejection tables; `SELECT,
-  INSERT` on `breakage_reporter_epochs` (it creates the epoch covering a
+INSERT` on `breakage_reporter_epochs` (it creates the epoch covering a
   report's hour when none exists); nothing on the notes;
 - `breakage_triage` (LOGIN): `SELECT` on the group, daily, reporter, note and
   rejection tables; `UPDATE` on the group status and issue columns; `INSERT`
@@ -1247,14 +1344,14 @@ Triage origin (internal, the operator plane). All routes are under
 `Idempotency-Key` on mutations), and accept a `POST` fallback for each
 `PATCH` (Operator-Console-PRD.md §11.2).
 
-| Method | Path                                                     | Permission         | Purpose                                                                                                   |
-| ------ | -------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------- |
-| GET    | `/operator/v1/breakage/groups`                           | `breakage.read`    | List groups. Filters: `status`, `subsystem`, `provider`, `collection_path`, `surface`, `error_class`, `app_version`, `seen_since`. Sort: `last_seen` (default), `first_seen`, `reporters`, `occurrences`. |
-| GET    | `/operator/v1/breakage/groups/{id}`                      | `breakage.read`    | One group: fields, counts, distinct reporters (all and established), daily per-version breakdown, notes, status history from the audit log. |
-| PATCH  | `/operator/v1/breakage/groups/{id}`                      | `breakage.triage`  | Change `status` (with `fixed_in_version` when resolving, `ignored_until` when ignoring) and `issue_url`. |
-| POST   | `/operator/v1/breakage/groups/{id}/notes`                | `breakage.triage`  | Add a note.                                                                                               |
-| GET    | `/operator/v1/breakage/rejections`                       | `breakage.read`    | Refusal counts by day and reason.                                                                         |
-| POST   | `/operator/v1/breakage/reporters/{reporter_hash}:revoke` | `breakage.revoke`  | Revoke the installation behind a reporter hash of the current or previous epoch. Requires `X-AH-Reason`. |
+| Method | Path                                                     | Permission        | Purpose                                                                                                                                                                                                   |
+| ------ | -------------------------------------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/operator/v1/breakage/groups`                           | `breakage.read`   | List groups. Filters: `status`, `subsystem`, `provider`, `collection_path`, `surface`, `error_class`, `app_version`, `seen_since`. Sort: `last_seen` (default), `first_seen`, `reporters`, `occurrences`. |
+| GET    | `/operator/v1/breakage/groups/{id}`                      | `breakage.read`   | One group: fields, counts, distinct reporters (all and established), daily per-version breakdown, notes, status history from the audit log.                                                               |
+| PATCH  | `/operator/v1/breakage/groups/{id}`                      | `breakage.triage` | Change `status` (with `fixed_in_version` when resolving, `ignored_until` when ignoring) and `issue_url`.                                                                                                  |
+| POST   | `/operator/v1/breakage/groups/{id}/notes`                | `breakage.triage` | Add a note.                                                                                                                                                                                               |
+| GET    | `/operator/v1/breakage/rejections`                       | `breakage.read`   | Refusal counts by day and reason.                                                                                                                                                                         |
+| POST   | `/operator/v1/breakage/reporters/{reporter_hash}:revoke` | `breakage.revoke` | Revoke the installation behind a reporter hash of the current or previous epoch. Requires `X-AH-Reason`.                                                                                                  |
 
 The detail view lists reporter hashes only for the current and previous
 epoch, and only to a caller with `breakage.revoke`; that is the only way a
@@ -1386,17 +1483,17 @@ maintenance login.
 
 Serves: BI-AREQ9, BI-AREQ7.
 
-| Data                                       | Kept                                                                            |
-| ------------------------------------------ | ------------------------------------------------------------------------------- |
-| `breakage_reports` (accepted reports)      | 30 days after `received_on`                                                     |
-| `breakage_group_reporters`                 | until the epoch's key is destroyed: at most 60 days                             |
-| `breakage_reporter_epochs.hmac_key`        | set to NULL 30 days after the epoch ends                                        |
-| `breakage_group_daily`                     | 400 days                                                                        |
-| `breakage_groups` and their notes          | 400 days after `last_seen_at`, in any status                                    |
-| `breakage_rejections_daily`                | 400 days                                                                        |
-| `breakage_installations`                   | until opt-out (deleted at once), or 180 days after the last report or registration |
-| `breakage_audit_log`                       | the platform audit policy (append-only; shipped to the WORM store when it lands) |
-| Client local log                           | capped at 1 MiB, deleted by `ah breakage-reports disable` unless `--keep-log`  |
+| Data                                  | Kept                                                                               |
+| ------------------------------------- | ---------------------------------------------------------------------------------- |
+| `breakage_reports` (accepted reports) | 30 days after `received_on`                                                        |
+| `breakage_group_reporters`            | until the epoch's key is destroyed: at most 60 days                                |
+| `breakage_reporter_epochs.hmac_key`   | set to NULL 30 days after the epoch ends                                           |
+| `breakage_group_daily`                | 400 days                                                                           |
+| `breakage_groups` and their notes     | 400 days after `last_seen_at`, in any status                                       |
+| `breakage_rejections_daily`           | 400 days                                                                           |
+| `breakage_installations`              | until opt-out (deleted at once), or 180 days after the last report or registration |
+| `breakage_audit_log`                  | the platform audit policy (append-only; shipped to the WORM store when it lands)   |
+| Client local log                      | capped at 1 MiB, deleted by `ah breakage-reports disable` unless `--keep-log`      |
 
 A retention job in `ah-breakage-ingest` runs hourly, deletes in bounded
 batches, and is idempotent. It takes an injected clock, so its tests advance
@@ -1443,22 +1540,22 @@ fixture markers and for the test installation's token.
 
 Serves: BI-AREQ2, BI-AREQ7, BI-AREQ8.
 
-| Threat                                                                 | Mitigation                                                                                                                                                                                                         |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| An honest client leaks a secret or PII through an allowed field        | Closed schema, closed registry vocabulary, path grammar, detectors DS1-DS7 on both sides, reject-whole, corpus tests.                                                                                             |
-| A field name that is itself sensitive (an account id used as a key)    | Dynamic map positions collapse to `*` client-side; DS1-DS6 refuse id-like and host-like segments; passive paths name only expected members.                                                                       |
-| Spam: floods of reports                                                | Per-IP limits, per-installation hourly and daily limits (duplicates count too), body size limit, one accepted report per (installation, group, hour).                                                            |
-| Poisoning: fabricated breakage that looks widespread                   | Registration limited per IP; `distinct_established_reporters` counts only installations at least 72 h old; new-group cap per installation; maintainers revoke abusive reporters. A determined Sybil attacker with many IPs remains possible (Open Questions). |
-| Poisoning: hiding a real breakage                                      | An attacker cannot affect another installation's reports: the natural key that makes a report a `duplicate` includes the installation.                                                                            |
-| Enumeration                                                            | No read route on the ingest origin; registry-closed values; the triage origin requires an operator token.                                                                                                          |
-| Replay                                                                 | Natural-key idempotency per installation; `window_start` must be within 7 days; a replayed report is `duplicate` and changes no count.                                                                             |
-| Token theft from the client                                            | The token can only submit reports and delete its installation; it is stored `0600`, sent only to the configured endpoint, and the endpoint is a security-critical key that a repository cannot redirect.          |
-| A malicious repository turns reporting on                              | `enabled` is a security-critical key: an untrusted scope may only turn it off; consent requires a receipt only `enable` writes.                                                                                    |
-| Covert channel by a malicious client                                   | Out of scope: a malicious client already holds the data. The allow-list bounds what an honest but buggy client can leak; there is no report id, and the service derives the fingerprint itself rather than accepting opaque bytes. |
-| An agent fabricates events under the operator's installation           | The daemon's outbox route refuses session capability tokens; only the GUI token and validated REST credentials of AH components are accepted.                                                                     |
-| Compromise of the public ingest process leaks the platform JWT secret  | The ingest process never holds it: only the separate triage process validates operator tokens.                                                                                                                    |
-| Linking reports to a person                                            | No account, email or IP stored; random installation id unrelated to `ah-device-id`; rotating reporter hashes with destroyed keys; dates rather than times on installation rows.                                   |
-| Compromise of the public ingest endpoint                               | Separate process, database and logins; the ingest login cannot read notes or write statuses, and the service has no login into the tenant database at all.                                                         |
+| Threat                                                                | Mitigation                                                                                                                                                                                                                                                    |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| An honest client leaks a secret or PII through an allowed field       | Closed schema, closed registry vocabulary, path grammar, detectors DS1-DS8 on both sides, reject-whole, corpus tests.                                                                                                                                         |
+| A field name that is itself sensitive (an account id used as a key)   | Dynamic map positions collapse to `*` client-side; DS1-DS6 refuse id-like and host-like segments; passive paths name only expected members.                                                                                                                   |
+| Spam: floods of reports                                               | Per-IP limits, per-installation hourly and daily limits (duplicates count too), body size limit, one accepted report per (installation, group, hour).                                                                                                         |
+| Poisoning: fabricated breakage that looks widespread                  | Registration limited per IP; `distinct_established_reporters` counts only installations at least 72 h old; new-group cap per installation; maintainers revoke abusive reporters. A determined Sybil attacker with many IPs remains possible (Open Questions). |
+| Poisoning: hiding a real breakage                                     | An attacker cannot affect another installation's reports: the natural key that makes a report a `duplicate` includes the installation.                                                                                                                        |
+| Enumeration                                                           | No read route on the ingest origin; registry-closed values; the triage origin requires an operator token.                                                                                                                                                     |
+| Replay                                                                | Natural-key idempotency per installation; `window_start` must be within 7 days; a replayed report is `duplicate` and changes no count.                                                                                                                        |
+| Token theft from the client                                           | The token can only submit reports and delete its installation; it is stored `0600`, sent only to the configured endpoint, and the endpoint is a security-critical key that a repository cannot redirect.                                                      |
+| A malicious repository turns reporting on                             | `enabled` is a security-critical key: an untrusted scope may only turn it off; consent requires a receipt only `enable` writes.                                                                                                                               |
+| Covert channel by a malicious client                                  | Out of scope: a malicious client already holds the data. The allow-list bounds what an honest but buggy client can leak; there is no report id, and the service derives the fingerprint itself rather than accepting opaque bytes.                            |
+| An agent fabricates events under the operator's installation          | The daemon's outbox route refuses session capability tokens; only the GUI token and validated REST credentials of AH components are accepted.                                                                                                                 |
+| Compromise of the public ingest process leaks the platform JWT secret | The ingest process never holds it: only the separate triage process validates operator tokens.                                                                                                                                                                |
+| Linking reports to a person                                           | No account, email or IP stored; random installation id unrelated to `ah-device-id`; rotating reporter hashes with destroyed keys; dates rather than times on installation rows.                                                                               |
+| Compromise of the public ingest endpoint                              | Separate process, database and logins; the ingest login cannot read notes or write statuses, and the service has no login into the tenant database at all.                                                                                                    |
 
 ## Account limits handoff
 
@@ -1542,7 +1639,7 @@ This section is the contract it implements against.
   platform service (the dependency direction forbids it), so they run against
   a small loopback fixture server that applies the real shared validator and
   scripts the statuses the client must handle (`429` + `Retry-After`, `401
-  installation_unknown`, `403 installation_revoked`, `503`). Each test file's
+installation_unknown`, `403 installation_revoked`, `503`). Each test file's
   header comment states this, as the Mocking Policy
   (`metacraft-dev-guidelines` repository,
   `policies/documentation-conventions.md` § "Mocking Policy in Integration
@@ -1554,6 +1651,57 @@ This section is the contract it implements against.
   surfaces under `breakage-selftest`, synthetic secrets generated in the test
   in the detector's documented shapes. Every privacy test scans its captured
   logs and the database dump for the seeded markers and reports a count.
+
+## Implementation
+
+The report contract (BI1) is in `crates/ah-breakage-report`, a workspace
+member and workspace dependency:
+
+- `src/schema.rs`: `BreakageReportV1`, `ChangedField`, `ClientInfo` and the
+  closed enums `ErrorClass`, `Expected`, `Observed`, `Component`, `OsFamily`,
+  all `deny_unknown_fields`, `utoipa::ToSchema` behind the `utoipa` feature.
+  Each enum's wire spellings are written once and shared by serde,
+  `as_str` and `ALL`.
+- `src/registry.rs`: `SubsystemSpec`, `SurfaceSpec`, the `account-limits`
+  entry of [Account limits handoff](#account-limits-handoff),
+  `breakage-selftest` behind `cfg(any(test, feature = "test-registry"))`,
+  `PRODUCTION_SUBSYSTEMS`, the lookups that close the
+  `(subsystem, provider, collection_path, surface, variant)` tuple, and the
+  id grammars.
+- `src/field_path.rs`: the [field path](#field-paths) grammar.
+- `src/detectors.rs`: DS1-DS8 as pure functions over a segment
+  (`scan_segment`) and a whole path (`scan_path`).
+- `src/validate.rs`: `validate_report`, `validate_report_at`, `Rejection`
+  (reason and RFC 6901 pointer only) and `ValidatedReport` (private fields,
+  no public constructor).
+
+Features: `default` (pure), `utoipa`, `test-registry`, and `client`, empty
+until BI5.
+
+## Key Integration Tests
+
+All in `crates/ah-breakage-report/tests/`, run with
+`just test-rust-package ah-breakage-report`:
+
+- `schema.rs`: `test_bi1_report_v1_round_trips_and_refuses_unknown_fields`
+  (the example above round-trips byte-identically; an unknown member at each
+  level is refused with the enclosing object's pointer and never echoed),
+  `test_bi1_parse_failures_map_to_reason_codes_without_messages`,
+  `test_bi1_field_rules_registry_and_consistency`.
+- `privacy.rs`: `test_bi1_validator_refuses_each_forbidden_class` (each
+  class of [Test obligations](#test-obligations) is refused with its reason,
+  the refusal holds none of the fixture's markers, and the same report with
+  an allowed value validates),
+  `test_bi1_validator_is_total_and_never_echoes_on_arbitrary_input` (seeded
+  random and mutated inputs never panic, and every refusal pointer holds
+  schema member names and indexes only).
+- `corpus.rs`: `test_bi1_detectors_accept_every_known_parser_path`,
+  `test_bi1_detectors_refuse_random_token_corpus`.
+- `registry.rs`: `test_bi1_registry_matches_snapshot`,
+  `test_bi1_registry_account_limits_entry_matches_the_model`.
+- `dependency_closure.rs`:
+  `test_bi1_default_features_reach_no_network_or_credentials`,
+  `test_bi1_sources_name_no_io_or_network_api`.
 
 ## Assumptions
 
@@ -1603,7 +1751,7 @@ This section is the contract it implements against.
    offer the toggle in the first release, or only the CLI.
 7. **Decision Needed: registry-closed field paths.** Today the client names
    only expected members, and the service can check that only heuristically
-   (detectors DS1-DS7). If each `SurfaceSpec` also listed the field paths
+   (detectors DS1-DS8). If each `SurfaceSpec` also listed the field paths
    its parser expects, every string in a report would be a closed
    vocabulary, the service would refuse any other path outright, and the
    detectors would become a second line. The cost is that every parser
@@ -1617,14 +1765,14 @@ This section is the contract it implements against.
 
 ## Planned Changes
 
-All of this document is planned work. The milestones in
+All of this document except BI1 is planned work. The milestones in
 [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org)
 implement it in dependency order:
 
 1. **The contract (BI1, BI1b).** `ah-breakage-report`: the closed types, the
    registry, the validator and detectors with the privacy and corpus tests
-   (BI1); the field path builder, the fingerprint and the aggregation
-   (BI1b). No network.
+   (BI1, implemented; see [Implementation](#implementation)); the field path
+   builder, the fingerprint and the aggregation (BI1b). No network.
 2. **The service (BI2-BI4).** Ingest with registration, authentication,
    storage and grouping (BI2); the rate limits (BI2b); operator triage REST
    and the triage CLI (BI3); retention, epoch rotation, the regression rule

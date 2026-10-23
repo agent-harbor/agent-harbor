@@ -1190,6 +1190,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-breakage-report"
+version = "0.6.16"
+dependencies = [
+ "ah-account-limits",
+ "ah-domain-types",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "utoipa",
+]
+
+[[package]]
 name = "ah-browser-detect"
 version = "0.6.16"
 dependencies = [
