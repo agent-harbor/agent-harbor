@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The placeholder login a device's agent runs with while the remote LLM
-//! proxy holds the real login (`specs/Remote-LLM-Proxy.md` § What the
+//! proxy holds the real login (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the
 //! device's agent sees, decisions Q20 and Q27).
 //!
 //! The proxy host is the only holder of a Codex ChatGPT or `grok login` OIDC
@@ -459,7 +459,7 @@ pub fn refresh_answer(now: DateTime<Utc>) -> Value {
 /// Whether `payload`, an `agent` login (a native login file or a stored
 /// registry payload), is placeholder material: its refresh token is
 /// [`PLACEHOLDER_REFRESH_TOKEN`]. Such a login is never imported, re-imported
-/// from an agent home or projected (`specs/Remote-LLM-Proxy.md` § What the
+/// from an agent home or projected (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the
 /// device's agent sees, "The placeholder is never imported").
 pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
     let is_placeholder = |value: Option<&Value>| {

@@ -8013,3 +8013,42 @@ export type AccountLimitsEvent =
   | { type: 'snapshot'; data: AccountLimitsList }
   | { type: 'window_updated'; data: AccountLimitWindowUpdated }
   | { type: 'credentials_updated'; data: AccountCredentialsUpdated };
+
+/**
+ * One window observation of `POST /api/v1/account-limits/observations:batch`
+ * (AL15). It carries no `device_id`: the server takes the device from the
+ * credential. Devices and proxies post it; no UI calls the route.
+ */
+export interface AccountLimitObservationUpload {
+  observation_id: string;
+  local_seq: number;
+  account_id: string;
+  agent: string;
+  limit_provider: string;
+  window_kind: string;
+  scope?: string;
+  label?: string;
+  used_percent?: number;
+  used?: number;
+  limit_value?: number;
+  unit?: string;
+  status: string;
+  reset_at_ms?: number;
+  window_seconds?: number;
+  observed_at_raw_ms: number;
+  reset_basis: 'absolute' | 'relative' | (string & {});
+  source: string;
+  source_detail?: string;
+}
+
+/** `POST /api/v1/account-limits/observations:batch`: at most 500, in `local_seq` order. */
+export interface AccountLimitObservationsBatch {
+  sent_at_ms: number;
+  observations: AccountLimitObservationUpload[];
+}
+
+/** The acknowledgement, sent after the whole batch is committed. */
+export interface AccountLimitObservationsAck {
+  acked_through_seq: number;
+  clock_skew_ms: number;
+}

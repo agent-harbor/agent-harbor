@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Wire contracts of the remote LLM proxy's server side
-//! (`specs/Remote-LLM-Proxy.md` § Device authentication and § Certificate
+//! (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication and § Certificate
 //! distribution; `specs/REST-Service/API.md` § "Remote LLM Proxy"; milestone
 //! M3 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
@@ -73,6 +73,12 @@ pub struct IssueServiceTokenRequest {
     /// Optional lifetime in seconds (at least 3600); no expiry when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_seconds: Option<u64>,
+    /// What the proxy may do beyond introspection and registration. The one
+    /// scope is `account-limits:write` (post limit observations to
+    /// `POST /api/v1/account-limits/observations:batch`,
+    /// `specs/Account-Limits-Dashboard.md` § REST API). None when omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// A newly issued token. `token` appears in this response only; the server
@@ -143,6 +149,10 @@ pub struct LlmProxyTokenSummary {
     /// Whether the token is usable now: not revoked, not expired, device not
     /// revoked.
     pub active: bool,
+    /// A service token's scopes (`account-limits:write`); empty for device
+    /// tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// `GET /api/v1/llm-proxy/tokens`.
@@ -286,7 +296,7 @@ pub struct LlmProxyRegistrationRequest {
     /// The CA's name constraints.
     pub name_constraints: LlmProxyNameConstraints,
     /// The vault device id of the credential store the proxy serves
-    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);
+    /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host);
     /// devices of the same vault hand their rotating logins over to it.
     /// Absent when the store does not belong to an enrolled vault device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,7 +332,7 @@ pub struct LlmProxyHeldAccount {
 }
 
 /// The refresh state of a held login
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins).
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -369,7 +379,7 @@ pub struct LlmProxyRegistration {
     /// When the proxy pushed this report.
     pub updated_at: DateTime<Utc>,
     /// The vault device id of the credential store the proxy serves
-    /// (`specs/Remote-LLM-Proxy.md` § How a login reaches the proxy host);
+    /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host);
     /// devices of the same vault hand their rotating logins over to it.
     /// Absent when the store does not belong to an enrolled vault device.
     #[serde(default, skip_serializing_if = "Option::is_none")]

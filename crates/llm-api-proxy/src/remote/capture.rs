@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Capture sessions on the remote proxy (decision Q15 of the remote-proxy
-//! milestones; `specs/Remote-LLM-Proxy.md` § Client side, step 4).
+//! milestones; `specs/Remote-LLM-Proxy-Launch.md` § Client side, step 4).
 //!
 //! A device opens a capture session before it launches an agent:
 //!
@@ -194,7 +194,7 @@ pub struct CaptureSessionIssued {
     pub created_at: DateTime<Utc>,
     /// For an account whose login this host holds, the login's non-secret
     /// shape, from which the device writes the placeholder login
-    /// (`specs/Remote-LLM-Proxy.md` § What the device's agent sees). Absent
+    /// (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees). Absent
     /// for every other account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<ah_credentials::held_placeholder::PlaceholderDescriptor>,

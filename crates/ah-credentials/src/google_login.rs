@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Google OAuth logins the remote LLM proxy serves: agy's Google-account
-//! login (`specs/Remote-LLM-Proxy.md` § Google OAuth logins (agy), decision
+//! login (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy), decision
 //! Q32).
 //!
 //! agy keeps its login as a `StoredToken` (a Go `oauth2.Token` wrapped with

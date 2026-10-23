@@ -344,14 +344,14 @@ pub enum AccountStatus {
     Expired,
     Error,
     /// The copy of a login that another device now holds
-    /// (`specs/Remote-LLM-Proxy.md` § Retiring the other copies). A retired
+    /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Retiring the other copies). A retired
     /// account is never projected, refreshed, imported, pushed or used for a
     /// launch; `ah credentials remove` deletes it.
     Retired,
 }
 
 /// The holder record of a rotating login that one vault device holds alone
-/// (`specs/Remote-LLM-Proxy.md` § Holding a login; the `[accounts.holder]`
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Holding a login; the `[accounts.holder]`
 /// table of `accounts.toml`).
 ///
 /// On the proxy host that holds the login, the remote LLM proxy refreshes it
@@ -453,7 +453,7 @@ pub struct Account {
     pub login_mailbox_server: Option<String>,
 
     /// The holder record of a rotating login one device holds alone
-    /// (`specs/Remote-LLM-Proxy.md` § Holding a login). `None` for every
+    /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Holding a login). `None` for every
     /// account that is not held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<HolderRecord>,

@@ -1,0 +1,277 @@
+{
+  "schema": "ah.research-papers.v1",
+  "description": "arXiv papers cited by docs/research/Evals/LLM-As-A-Judge.md, pinned to a version and hash. Download with `just download-research-papers`. PDFs are not committed.",
+  "retrieved": "2026-10-23",
+  "papers": [
+    {
+      "key": "zhuge-2024",
+      "title": "Agent-as-a-Judge: Evaluate Agents with Agents",
+      "arxiv_id": "2410.10934v2",
+      "abs_url": "https://arxiv.org/abs/2410.10934v2",
+      "pdf_url": "https://arxiv.org/pdf/2410.10934v2",
+      "sha256": "830911474bce590fa8e549179a309572a28d4e585611bc4d44ef08337765f5f6",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "yu-2025",
+      "title": "When AIs Judge AIs: The Rise of Agent-as-a-Judge Evaluation for LLMs",
+      "arxiv_id": "2508.02994v1",
+      "abs_url": "https://arxiv.org/abs/2508.02994v1",
+      "pdf_url": "https://arxiv.org/pdf/2508.02994v1",
+      "sha256": "9332367485d7f50ea945ec3c9f197e66f1d5d076cb6b836983b021869c3f22fc",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "you-2026",
+      "title": "Agent-as-a-Judge",
+      "arxiv_id": "2601.05111v1",
+      "abs_url": "https://arxiv.org/abs/2601.05111v1",
+      "pdf_url": "https://arxiv.org/pdf/2601.05111v1",
+      "sha256": "338343e5992f61154a6fa774ed6f9bc0ee0c24472f2573ba68c903b81d3c8cfd",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "zheng-2023",
+      "title": "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena",
+      "arxiv_id": "2306.05685v4",
+      "abs_url": "https://arxiv.org/abs/2306.05685v4",
+      "pdf_url": "https://arxiv.org/pdf/2306.05685v4",
+      "sha256": "1574982845157569b85c1214bfa9987000384d7a5e3b5fbdcc5a29afec59cb81",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "wang-2023",
+      "title": "Large Language Models are not Fair Evaluators",
+      "arxiv_id": "2305.17926v2",
+      "abs_url": "https://arxiv.org/abs/2305.17926v2",
+      "pdf_url": "https://arxiv.org/pdf/2305.17926v2",
+      "sha256": "93f2f3c4cab37ff6237ed55b89f6b28c3b8eceed433a71d8183684b5ff4cb52d",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "shi-2024",
+      "title": "Judging the Judges: A Systematic Study of Position Bias in LLM-as-a-Judge",
+      "arxiv_id": "2406.07791v9",
+      "abs_url": "https://arxiv.org/abs/2406.07791v9",
+      "pdf_url": "https://arxiv.org/pdf/2406.07791v9",
+      "sha256": "1db719e5400f23b81af50d49647a0cc233c2c6e967e9dd514d9811e2355263a2",
+      "license": "CC BY-NC-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-nc-sa/4.0/"
+    },
+    {
+      "key": "dubois-2024",
+      "title": "Length-Controlled AlpacaEval: A Simple Way to Debias Automatic Evaluators",
+      "arxiv_id": "2404.04475v2",
+      "abs_url": "https://arxiv.org/abs/2404.04475v2",
+      "pdf_url": "https://arxiv.org/pdf/2404.04475v2",
+      "sha256": "977f595564a60227549bc12e9efaab5afb06c143d8d8e870dbd6121c962badcf",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "ye-2024",
+      "title": "Justice or Prejudice? Quantifying Biases in LLM-as-a-Judge",
+      "arxiv_id": "2410.02736v2",
+      "abs_url": "https://arxiv.org/abs/2410.02736v2",
+      "pdf_url": "https://arxiv.org/pdf/2410.02736v2",
+      "sha256": "d67bb6157df77fadb8e64187fbb81f1a2d4b85dfe89135b30b81b3439e6ad579",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "panickssery-2024",
+      "title": "LLM Evaluators Recognize and Favor Their Own Generations",
+      "arxiv_id": "2404.13076v1",
+      "abs_url": "https://arxiv.org/abs/2404.13076v1",
+      "pdf_url": "https://arxiv.org/pdf/2404.13076v1",
+      "sha256": "e1466f5ade6144599fda01deafdd737b4623eaae273d71e4a0099d55b33189d3",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "li-2025",
+      "title": "Preference Leakage: A Contamination Problem in LLM-as-a-judge",
+      "arxiv_id": "2502.01534v3",
+      "abs_url": "https://arxiv.org/abs/2502.01534v3",
+      "pdf_url": "https://arxiv.org/pdf/2502.01534v3",
+      "sha256": "f1204432f553296541ad2bd97b2f557b40c5235e2adc2d13810e618ffb2116c3",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "verga-2024",
+      "title": "Replacing Judges with Juries: Evaluating LLM Generations with a Panel of Diverse Models",
+      "arxiv_id": "2404.18796v2",
+      "abs_url": "https://arxiv.org/abs/2404.18796v2",
+      "pdf_url": "https://arxiv.org/pdf/2404.18796v2",
+      "sha256": "ce0f144b0499b39f4b5b802661203aba1363f2da2d28856a8e4ff3a8f06a7d39",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "tan-2024",
+      "title": "JudgeBench: A Benchmark for Evaluating LLM-based Judges",
+      "arxiv_id": "2410.12784v2",
+      "abs_url": "https://arxiv.org/abs/2410.12784v2",
+      "pdf_url": "https://arxiv.org/pdf/2410.12784v2",
+      "sha256": "57befa0a600144839fbb5fe6a1bbaf49b10822691e14cfafb0137dc9cbd03578",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "jiang-2025",
+      "title": "CodeJudgeBench: Benchmarking LLM-as-a-Judge for Coding Tasks",
+      "arxiv_id": "2507.10535v2",
+      "abs_url": "https://arxiv.org/abs/2507.10535v2",
+      "pdf_url": "https://arxiv.org/pdf/2507.10535v2",
+      "sha256": "e2dc80d3d705b94d8311d5247a1be2b5dd4da2d1c7f87c1c213b8477f2f3f66b",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "angelopoulos-2023",
+      "title": "Prediction-Powered Inference",
+      "arxiv_id": "2301.09633v4",
+      "abs_url": "https://arxiv.org/abs/2301.09633v4",
+      "pdf_url": "https://arxiv.org/pdf/2301.09633v4",
+      "sha256": "a16bf2c108fea9f559d00708c731d29d673c1dcce5d4acfd65e64a694b7ae17a",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "boyeau-2024",
+      "title": "AutoEval Done Right: Using Synthetic Data for Model Evaluation",
+      "arxiv_id": "2403.07008v3",
+      "abs_url": "https://arxiv.org/abs/2403.07008v3",
+      "pdf_url": "https://arxiv.org/pdf/2403.07008v3",
+      "sha256": "934dcaa25858d939fd0cd77b1cb82b83b8ea07dbb66dbed94153c27bfd6caf20",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "lee-2025",
+      "title": "How to Correctly Report LLM-as-a-Judge Evaluations",
+      "arxiv_id": "2511.21140v4",
+      "abs_url": "https://arxiv.org/abs/2511.21140v4",
+      "pdf_url": "https://arxiv.org/pdf/2511.21140v4",
+      "sha256": "6ab274474e536811445aa2fe4d472abec2bcbd08513c42b598240317abbaa63c",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/"
+    },
+    {
+      "key": "dorner-2024",
+      "title": "Limits to scalable evaluation at the frontier: LLM as Judge won't beat twice the data",
+      "arxiv_id": "2410.13341v4",
+      "abs_url": "https://arxiv.org/abs/2410.13341v4",
+      "pdf_url": "https://arxiv.org/pdf/2410.13341v4",
+      "sha256": "3c36ed11a3f3de0b185de76652dc6d55d9aaca38d1b97583932f300097f4a2bc",
+      "license": "CC BY-NC-ND 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/"
+    },
+    {
+      "key": "jung-2024",
+      "title": "Trust or Escalate: LLM Judges with Provable Guarantees for Human Agreement",
+      "arxiv_id": "2407.18370v1",
+      "abs_url": "https://arxiv.org/abs/2407.18370v1",
+      "pdf_url": "https://arxiv.org/pdf/2407.18370v1",
+      "sha256": "90f2a720db21092c415d623e34cf0d3da452cb269801c4365e8a17d25128b235",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "shankar-2024",
+      "title": "Who Validates the Validators? Aligning LLM-Assisted Evaluation of LLM Outputs with Human Preferences",
+      "arxiv_id": "2404.12272v1",
+      "abs_url": "https://arxiv.org/abs/2404.12272v1",
+      "pdf_url": "https://arxiv.org/pdf/2404.12272v1",
+      "sha256": "878149396d6ff3e025295192dda661d09894284d6790a4775de70eddad963f05",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "zhao-2025",
+      "title": "One Token to Fool LLM-as-a-Judge",
+      "arxiv_id": "2507.08794v3",
+      "abs_url": "https://arxiv.org/abs/2507.08794v3",
+      "pdf_url": "https://arxiv.org/pdf/2507.08794v3",
+      "sha256": "6d044c1c79734058d4df9536a8b5ff22f15241a56973ac7dc9ab94343d63466d",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "zheng-2024",
+      "title": "Cheating Automatic LLM Benchmarks: Null Models Achieve High Win Rates",
+      "arxiv_id": "2410.07137v2",
+      "abs_url": "https://arxiv.org/abs/2410.07137v2",
+      "pdf_url": "https://arxiv.org/pdf/2410.07137v2",
+      "sha256": "fd4983b5db30868392c40a37450ac6a54a6088c1c2a9d7581f0dc7b08eefe26a",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "singh-2025",
+      "title": "The Leaderboard Illusion",
+      "arxiv_id": "2504.20879v2",
+      "abs_url": "https://arxiv.org/abs/2504.20879v2",
+      "pdf_url": "https://arxiv.org/pdf/2504.20879v2",
+      "sha256": "6376a9eb9eb29bc067b1e9e5e14d4a5a128eda60c4d70f4f126ac37746870551",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/"
+    },
+    {
+      "key": "wang-pradel-liu-2025",
+      "title": "Are \"Solved Issues\" in SWE-bench Really Solved Correctly? An Empirical Study",
+      "arxiv_id": "2503.15223v2",
+      "abs_url": "https://arxiv.org/abs/2503.15223v2",
+      "pdf_url": "https://arxiv.org/pdf/2503.15223v2",
+      "sha256": "b2db368d3c9632795c0c719270184b88a5602122a9e5515c51e6acc669af555f",
+      "license": "arXiv non-exclusive distribution license 1.0",
+      "license_url": "https://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    },
+    {
+      "key": "aleithan-2024",
+      "title": "SWE-Bench+: Enhanced Coding Benchmark for LLMs",
+      "arxiv_id": "2410.06992v2",
+      "abs_url": "https://arxiv.org/abs/2410.06992v2",
+      "pdf_url": "https://arxiv.org/pdf/2410.06992v2",
+      "sha256": "5b845ad1617b5abb71f5ab2c11831ea0dde7a6a25f43e618056327c3e782ea2c",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "zeng-2025",
+      "title": "SWR-Bench: Assessing LLM Performance in Real-World Code Review Comment Generation",
+      "arxiv_id": "2509.01494v2",
+      "abs_url": "https://arxiv.org/abs/2509.01494v2",
+      "pdf_url": "https://arxiv.org/pdf/2509.01494v2",
+      "sha256": "2e942b6c00f8e1b455e0d959329326d679d392c25f0fb8614a5aac9e92c036ac",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "lu-2024",
+      "title": "DeepCRCEval: Revisiting the Evaluation of Code Review Comment Generation",
+      "arxiv_id": "2412.18291v2",
+      "abs_url": "https://arxiv.org/abs/2412.18291v2",
+      "pdf_url": "https://arxiv.org/pdf/2412.18291v2",
+      "sha256": "9485dcc9ca6d31d86dd9a8237c14cc61b96aae703cc941d4e7ef45095d784718",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "key": "pereira-2026",
+      "title": "CR-Bench: Evaluating the Real-World Utility of AI Code Review Agents",
+      "arxiv_id": "2603.11078v1",
+      "abs_url": "https://arxiv.org/abs/2603.11078v1",
+      "pdf_url": "https://arxiv.org/pdf/2603.11078v1",
+      "sha256": "80f1f805c1966aa0aa4060904e94f16412704d75ae372329e652092f0e26dcaa",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/"
+    }
+  ]
+}

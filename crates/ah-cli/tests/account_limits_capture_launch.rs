@@ -96,6 +96,11 @@ import json, os, socket, ssl, sys, urllib.error, urllib.parse, urllib.request
 out, argv = sys.argv[1], sys.argv[2:]
 base = os.environ.get("ANTHROPIC_BASE_URL")
 record = {"argv": argv, "anthropic_base_url": base, "credential_source": None, "steps": {}}
+try:
+    record["pid_namespace"] = os.readlink("/proc/self/ns/pid")
+except OSError:
+    record["pid_namespace"] = None
+record["ingest_env"] = sorted(k for k in os.environ if k.startswith("AH_ACCOUNT_LIMITS_INGEST"))
 
 def save():
     with open(os.path.join(out, "launch.json"), "w") as f:
@@ -199,6 +204,11 @@ impl Provider {
     /// Anthropic unified limit headers; the usage endpoint serves its default
     /// invented body.
     async fn start() -> Self {
+        Self::start_on(IpAddr::V4(Ipv4Addr::LOCALHOST)).await
+    }
+
+    /// [`Provider::start`], listening on `ip`.
+    async fn start_on(ip: IpAddr) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock after 1970")
@@ -224,12 +234,9 @@ impl Provider {
         );
         let state = AppState::new(ServerConfig::default());
         state.set_inference_script(script);
-        let (addr, task) = ah_cred_test_server::serve(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            state.clone(),
-        )
-        .await
-        .expect("serve the fixture provider");
+        let (addr, task) = ah_cred_test_server::serve(SocketAddr::new(ip, 0), state.clone())
+            .await
+            .expect("serve the fixture provider");
         Self { addr, state, task }
     }
 }
@@ -420,9 +427,13 @@ async fn ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wr
     let home = dir.path().join("home");
     let work = dir.path().join("work");
     let capture_dir = dir.path().join("capture");
-    for directory in [&ah_home, &home, &work, &capture_dir] {
+    let sockets = dir.path().join("s");
+    for directory in [&ah_home, &home, &work, &capture_dir, &sockets] {
         std::fs::create_dir_all(directory).expect("create a fixture directory");
     }
+    // The session's recorder starts this run's own daemon; stop it however
+    // the test ends.
+    let _daemon = DaemonStop(ah_home.clone());
     std::fs::write(ah_home.join("config.toml"), "").expect("an empty Agent Harbor config");
     for git in [
         &["init", "-q"][..],
@@ -475,6 +486,8 @@ async fn ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wr
         .env("XDG_STATE_HOME", home.join(".local/state"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("AH_HOME", &ah_home)
+        // This run's daemon sockets, never a suite-wide or another run's.
+        .env("AH_SOCKET_DIR", &sockets)
         .env("AH_CLAUDE_BINARY", &claude)
         // The capture wrapper is NOT forced on (`AH_REQUEST_CAPTURE` stays
         // unset): the launch takes the default decision, as a workstation's
@@ -629,6 +642,364 @@ async fn ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wr
         assert_eq!(
             row.values.device_id, device_id,
             "stamped with the device id the wrapper was given"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AL2c: a sandboxed launch records through the daemon's ingest endpoint
+// ---------------------------------------------------------------------------
+
+/// The invented stored Claude account of the sandboxed launch. The account
+/// and the credential are AL2b's: only the posture differs.
+const SANDBOXED_ACCOUNT: &str = FIXTURE_ACCOUNT;
+
+/// Whether the Linux namespace sandbox can run here with the network the
+/// test needs (`--allow-network`, which needs `slirp4netns`), probed with
+/// the real tool as the repository's other sandboxed-launch tests do.
+#[cfg(target_os = "linux")]
+fn networked_sandbox_available() -> Result<(), String> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(["sandbox", "--allow-network", "true", "--", "true"])
+        .output()
+        .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string())
+    }
+}
+
+/// This host's address on its default route (the source address a UDP
+/// socket "connected" to a TEST-NET address gets; no packet is sent), when
+/// it has one that is not loopback. The sandboxed wrapper reaches the
+/// fixture provider there, through the sandbox's slirp uplink.
+#[cfg(target_os = "linux")]
+fn host_route_address() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Stop the daemon a launch started under `ah_home` (its `server.pid`), so a
+/// run leaves no `ah daemon serve` holding a directory about to be deleted.
+fn stop_daemon(ah_home: &Path) {
+    let pid = std::fs::read_to_string(ah_home.join("server.pid"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("pid").and_then(Value::as_i64));
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Stops the launch's daemon however the test ends.
+struct DaemonStop(PathBuf);
+
+impl Drop for DaemonStop {
+    fn drop(&mut self) {
+        stop_daemon(&self.0);
+    }
+}
+
+/// Milestone AL2c: the real `ah claude --account <fixture> --non-interactive`
+/// launch in the **Linux namespace sandbox** (not `--no-sandbox`), through
+/// the default transparent-capture wrapper, against the fixture provider.
+/// The wrapper runs inside the sandbox, where `daemon.sqlite` is hidden; it
+/// is handed `--account-limits-ingest` (never `--account-limits-database`),
+/// and the launch's daemon — the real `ah daemon serve` the launch itself
+/// started — receives the response's limit headers and the usage call's
+/// body through its token-only session listener: the daemon store holds a
+/// `proxy_header` row and a `/api/oauth/usage` `proxy_body` row for
+/// `claude:<fixture>`, stamped with this device's id, and no credential.
+///
+/// # What is not real, and why
+///
+/// AL2b's substitutions, for AL2b's reasons: `ah-cred-test-server` for the
+/// provider and a stand-in `claude` (which also records the PID namespace
+/// it ran in, proving the sandbox, and the ingest variables it saw, which
+/// must be none). One more: the launch passes `--allow-network true`. The
+/// default posture's egress firewall admits only the agent's real provider
+/// hosts, resolved through DNS (EG3), which a hermetic fixture cannot be;
+/// with the network allowed, the wrapper reaches the fixture on this host's
+/// own address through the same slirp uplink, and the session listener as
+/// a per-port loopback exception at the slirp host address exactly as it
+/// does in the default posture (`carry_limit_ingest_into_sandbox`, the same
+/// rule for both).
+///
+/// The run's host-side directory (`AH_HOME`, the daemon's sockets) lives
+/// directly in `/tmp`, and the agent-side directory (the repository, the
+/// stand-in, the capture output) under `CARGO_TARGET_TMPDIR`, outside the
+/// private `/tmp` the sandbox mounts, as `session_forks_itself.rs` lays out
+/// its sandboxed cell.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ah_claude_sandboxed_on_a_stored_account_records_its_limits_through_the_ingest_endpoint() {
+    if let Err(reason) = networked_sandbox_available() {
+        let reason = format!(
+            "the networked local sandbox cannot start on this host ({reason}). Runs on a Linux \
+             host with unprivileged user namespaces, a delegated cgroup and slirp4netns."
+        );
+        ci_skip_tracker::skip_void!(reason.as_str());
+    }
+    let Some(host_ip) = host_route_address() else {
+        ci_skip_tracker::skip_void!(
+            "this host has no non-loopback address on a default route for the sandboxed \
+             wrapper to reach the fixture provider at"
+        );
+    };
+    let root = RunDir(Some(
+        tempfile::Builder::new()
+            .prefix("ah-al2c-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp"),
+    ));
+    let agent_side = RunDir(Some(
+        tempfile::Builder::new()
+            .prefix("ah-al2c-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("agent-side tempdir outside /tmp"),
+    ));
+    let ah_home = root.path().join("ah-home");
+    let sockets = root.path().join("s");
+    let home = agent_side.path().join("home");
+    let work = agent_side.path().join("work");
+    let capture_dir = agent_side.path().join("capture");
+    for directory in [&ah_home, &sockets, &home, &work, &capture_dir] {
+        std::fs::create_dir_all(directory).expect("create a fixture directory");
+    }
+    let _daemon = DaemonStop(ah_home.clone());
+    std::fs::write(ah_home.join("config.toml"), "").expect("an empty Agent Harbor config");
+    for git in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.email=al2c@example.invalid",
+            "-c",
+            "user.name=AL2c",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(git)
+            .current_dir(&work)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {git:?} failed");
+    }
+    let database = ah_home.join("daemon.sqlite");
+    migrated_daemon_database(&database).await;
+    store_fixture_account(&ah_home).await;
+    // The stand-in records into the working copy, which the sandbox mounts
+    // writable.
+    let (claude, agent_out) = write_stand_in_claude(&work);
+    let provider = Provider::start_on(host_ip).await;
+    let (proxy, shim) = llm_api_proxy_and_shim();
+    let argv_file = work.join("llm-api-proxy.argv");
+    let front = write_recording_proxy_front(agent_side.path(), &proxy, &argv_file);
+
+    let stdout = root.path().join("ah-claude.stdout");
+    let stderr = root.path().join("ah-claude.stderr");
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    insulate(&mut command);
+    command
+        .arg("claude")
+        .arg("Reply with OK.")
+        .args(["--account", SANDBOXED_ACCOUNT])
+        .arg("--non-interactive")
+        .args(["--allow-network", "true"])
+        .args(["--fs-snapshots", "disable"])
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env(ah_core::AH_TEST_HOME_ENV, &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("AH_HOME", &ah_home)
+        // The launch's own daemon, which it starts: its database, pid file
+        // and sockets are this run's, never a suite-wide daemon's.
+        .env("AH_SOCKET_DIR", &sockets)
+        .env("AH_DAEMON_DB_PATH", &database)
+        .env("AH_DAEMON_PID_FILE", ah_home.join("server.pid"))
+        .env("AH_DAEMON_CONTROL_SOCK", ah_home.join("daemon.sock"))
+        .env("AH_CLAUDE_BINARY", &claude)
+        .env(
+            "AH_REQUEST_CAPTURE_ROUTES",
+            format!("api.anthropic.com=http://{}", provider.addr),
+        )
+        .env("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443")
+        .env("AH_REQUEST_CAPTURE_OUT_DIR", &capture_dir)
+        .env("AH_LLM_API_PROXY_BIN", &front)
+        .env("AH_CMDTRACE_SHIM_PATH", &shim)
+        .env("AH_LOG_LEVEL", "debug")
+        // The operator's temporary directory, as on a workstation. A
+        // development shell's `/tmp/nix-shell.*` is carried into the sandbox
+        // read-only, where the wrapper cannot bind the recorder's
+        // notification socket and exits (that socket's sandbox gap is
+        // issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.org).
+        .env("TMPDIR", "/tmp")
+        .env_remove("TMUX")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&stdout).expect("stdout file"))
+        .stderr(std::fs::File::create(&stderr).expect("stderr file"))
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("spawn ah claude");
+    let status = tokio::time::timeout(LAUNCH_DEADLINE, child.wait())
+        .await
+        .unwrap_or_else(|_| panic!("ah claude did not finish; stderr {}", stderr.display()))
+        .expect("wait for ah claude");
+    let diagnostics = || {
+        format!(
+            "ah claude exited {status}; stdout {} / stderr {} (…{}); log {}",
+            stdout.display(),
+            stderr.display(),
+            tail(&stderr, 3_000),
+            home.join(".local/share/agent-harbor/agent-harbor.log").display(),
+        )
+    };
+    assert!(status.success(), "{}", diagnostics());
+
+    // ---- the agent ran in the sandbox, behind the wrapper, on the account ----
+    let launch: Value = serde_json::from_str(
+        &std::fs::read_to_string(agent_out.join("launch.json"))
+            .unwrap_or_else(|_| panic!("the stand-in never ran; {}", diagnostics())),
+    )
+    .expect("the stand-in records JSON");
+    let own_namespace = std::fs::read_link("/proc/self/ns/pid")
+        .expect("this test's PID namespace")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        launch["pid_namespace"].as_str().is_some_and(|ns| ns != own_namespace),
+        "the agent ran in a PID namespace of its own (sandboxed): {launch}"
+    );
+    assert_eq!(
+        launch["ingest_env"],
+        json!([]),
+        "the agent never holds the wrapper's ingest capability: {launch}"
+    );
+    assert!(
+        launch["credential_source"].is_string(),
+        "the stored account's credential was projected for the agent: {launch}"
+    );
+    assert_eq!(
+        launch["steps"]["inference"],
+        200,
+        "{launch}; {}",
+        diagnostics()
+    );
+    assert!(
+        launch["steps"]["usage"].as_str().is_some_and(|line| line.contains(" 200 ")),
+        "the usage call succeeded through the wrapper: {launch}"
+    );
+    assert_eq!(
+        provider.state.inference_calls(),
+        BTreeMap::from([(SANDBOXED_ACCOUNT.to_string(), 1)]),
+    );
+
+    // ---- what the daemon store received through the ingest endpoint ----
+    // The wrapper flushes before it exits, and the daemon acknowledges only
+    // committed batches, so the rows are there once the launch has exited.
+    let db = Database::open(
+        &format!("sqlite:{}", database.display()),
+        &PoolConfig::default(),
+    )
+    .await
+    .expect("open the daemon database");
+    let account_id = format!("claude:{SANDBOXED_ACCOUNT}");
+    let rows: Vec<LatestWindowRow> = AccountLimitStore::new(db.pool())
+        .latest_windows(DEFAULT_TENANT_ID, Some(&account_id))
+        .await
+        .expect("read the account's limit windows");
+    drop(db);
+    let header_rows: Vec<&LatestWindowRow> = rows
+        .iter()
+        .filter(|row| row.values.source == LimitSource::ProxyHeader)
+        .collect();
+    let body_rows: Vec<&LatestWindowRow> = rows
+        .iter()
+        .filter(|row| {
+            row.values.source == LimitSource::ProxyBody
+                && row.values.source_detail.as_deref() == Some("/api/oauth/usage")
+        })
+        .collect();
+    assert!(
+        !header_rows.is_empty(),
+        "a proxy_header row for {account_id}: {rows:#?}; {}",
+        diagnostics()
+    );
+    assert!(
+        !body_rows.is_empty(),
+        "a proxy_body row for {account_id} from /api/oauth/usage: {rows:#?}; {}",
+        diagnostics()
+    );
+    for secret in [FIXTURE_ACCESS_TOKEN, FIXTURE_REFRESH_TOKEN] {
+        assert_eq!(occurrences_in_database(&database, secret), 0);
+    }
+
+    // ---- the wrapper was handed the ingest sink, never the database ----
+    let argv: Vec<String> = std::fs::read(&argv_file)
+        .unwrap_or_else(|_| {
+            panic!(
+                "the launch never ran the capture wrapper; {}",
+                diagnostics()
+            )
+        })
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    assert_eq!(
+        argv.first().map(String::as_str),
+        Some("raw-tls-mitm-launch")
+    );
+    let separator = argv.iter().position(|arg| arg == "--").expect("the child command");
+    let options = &argv[..separator];
+    assert!(
+        options.iter().all(|arg| !arg.starts_with("--account-limits-database")),
+        "a sandboxed wrapper is never handed the daemon database: {argv:?}"
+    );
+    assert!(
+        options.iter().any(|arg| arg == "--account-limits-ingest"),
+        "it records through the ingest endpoint: {argv:?}"
+    );
+    assert!(
+        argv.iter().all(|arg| !arg.contains("eyJ") && !arg.contains("AhSessionToken")),
+        "no token is an argument: {argv:?}"
+    );
+    let option = |name: &str| {
+        let prefix = format!("{name}=");
+        options.iter().find_map(|arg| arg.strip_prefix(&prefix).map(str::to_string))
+    };
+    assert_eq!(option("--account-limits-agent").as_deref(), Some("claude"));
+    assert_eq!(
+        option("--credential-account").as_deref(),
+        Some(SANDBOXED_ACCOUNT)
+    );
+    let device_id = option("--account-limits-device-id")
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| panic!("the wrapper was given this device's id: {argv:?}"));
+    for row in header_rows.iter().chain(&body_rows) {
+        assert_eq!(row.values.account_id, account_id);
+        assert_eq!(
+            row.values.device_id, device_id,
+            "stamped by the daemon with this device's id"
         );
     }
 }

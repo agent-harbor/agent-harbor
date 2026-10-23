@@ -1,7 +1,7 @@
 -- Copyright 2026 Schelling Point Labs Inc
 -- SPDX-License-Identifier: AGPL-3.0-only
 
--- Remote LLM proxy authority (specs/Remote-LLM-Proxy.md § Device
+-- Remote LLM proxy authority (specs/Remote-LLM-Proxy-Trust.md § Device
 -- authentication, § Certificate distribution; milestone M3 of
 -- milestones/2026-10-16-Remote-LLM-Proxy.milestones.org, decisions Q1, Q3,
 -- Q4, Q13). Every row belongs to one organization (`org_id`); the open

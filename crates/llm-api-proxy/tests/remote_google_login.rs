@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! agy's Google login on the remote proxy (`specs/Remote-LLM-Proxy.md`
+//! agy's Google login on the remote proxy (`specs/Remote-LLM-Proxy-Google-Logins.md`
 //! § Google OAuth logins (agy), decision Q32; the per-host CA rule of Q26 as
 //! amended).
 //!

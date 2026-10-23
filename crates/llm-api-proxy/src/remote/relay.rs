@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The device relay: the device side of a remote-proxy launch
-//! (`specs/Remote-LLM-Proxy.md` § Client side; decisions Q6, Q8 and Q15 of
+//! (`specs/Remote-LLM-Proxy-Launch.md` § Client side; decisions Q6, Q8 and Q15 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
 //! `llm-api-proxy raw-tls-mitm-launch --remote-proxy URL ...` binds a loopback
@@ -397,7 +397,7 @@ pub fn load_verified_ca(path: &Path, sha256: &str, proxy_host: &str) -> Result<S
     // `ah` verified this certificate against the server's report (whose
     // declared public names it checked) and pinned it by fingerprint; the
     // relay re-checks the same structure with the certificate's own extra
-    // names as the declared ones (`specs/Remote-LLM-Proxy.md` § Certificate
+    // names as the declared ones (`specs/Remote-LLM-Proxy-Trust.md` § Certificate
     // distribution, decision Q30).
     let declared = inspected
         .name_constraints

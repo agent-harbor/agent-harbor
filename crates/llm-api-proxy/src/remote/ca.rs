@@ -329,7 +329,7 @@ impl From<IpSubnet> for String {
 /// The DNS and iPAddress subtrees of a name-constraints extension.
 ///
 /// This is also the `name_constraints` value the proxy reports in
-/// `proxy-ca.json` and to the server (`specs/Remote-LLM-Proxy.md`
+/// `proxy-ca.json` and to the server (`specs/Remote-LLM-Proxy-Trust.md`
 /// § Certificate distribution).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameConstraintSet {
@@ -682,7 +682,7 @@ fn is_at_or_under(name: &str, base: &str) -> bool {
 /// single-address permitted iPAddress subtree.
 ///
 /// A device takes these from the server's fingerprint report
-/// (`specs/Remote-LLM-Proxy.md` § Certificate distribution, decision Q30);
+/// (`specs/Remote-LLM-Proxy-Trust.md` § Certificate distribution, decision Q30);
 /// the device relay, which receives an already verified certificate pinned by
 /// fingerprint, takes them from the certificate itself. Subtrees that do not
 /// qualify are left out, so a CA that permits them fails
@@ -711,7 +711,7 @@ pub fn declared_public_names(constraints: &NameConstraintSet) -> Vec<PublicName>
 }
 
 /// Refuse a CA a device must not trust for the remote proxy it reaches at
-/// `proxy_host` (decision Q30, `specs/Remote-LLM-Proxy.md` § Certificate
+/// `proxy_host` (decision Q30, `specs/Remote-LLM-Proxy-Trust.md` § Certificate
 /// distribution).
 ///
 /// `declared` are the proxy's other public names as the server reports them

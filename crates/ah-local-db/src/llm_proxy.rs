@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Storage of the remote LLM proxy's authority on the Agent Harbor server
-//! (`specs/Remote-LLM-Proxy.md` § Device authentication and § Certificate
+//! (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication and § Certificate
 //! distribution; milestone M3 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
 //!
@@ -85,7 +85,19 @@ pub struct NewProxyToken<'a> {
     pub created_at: i64,
     /// Expiry (required for device tokens).
     pub expires_at: Option<i64>,
+    /// What a service token may do beyond introspection and registration,
+    /// space-separated ([`SERVICE_TOKEN_SCOPES`]); `""` for none and for
+    /// every device token.
+    pub scopes: &'a str,
 }
+
+/// The scope that lets a proxy service token post limit observations to
+/// `POST /api/v1/account-limits/observations:batch`
+/// (`specs/Account-Limits-Dashboard.md` § REST API; milestone AL15).
+pub const ACCOUNT_LIMITS_WRITE_SCOPE: &str = "account-limits:write";
+
+/// Every scope a proxy service token may carry.
+pub const SERVICE_TOKEN_SCOPES: &[&str] = &[ACCOUNT_LIMITS_WRITE_SCOPE];
 
 /// A stored token (never its value).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +127,9 @@ pub struct ProxyTokenRow {
     /// Whether the token's device is currently revoked (always `false` for
     /// service tokens).
     pub device_revoked: bool,
+    /// The service token's scopes ([`SERVICE_TOKEN_SCOPES`]); empty for
+    /// device tokens.
+    pub scopes: Vec<String>,
 }
 
 impl ProxyTokenRow {
@@ -124,6 +139,11 @@ impl ProxyTokenRow {
         self.revoked_at.is_none()
             && !self.device_revoked
             && self.expires_at.is_none_or(|expires_at| now < expires_at)
+    }
+
+    /// Whether the token carries `scope`.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|granted| granted == scope)
     }
 }
 
@@ -168,7 +188,7 @@ pub struct ProxyRegistrationRow {
     pub updated_at: i64,
     /// The custody fields (`vault_device`, `vault_fingerprint`,
     /// `held_accounts`), JSON as reported, or `None` when the proxy reported
-    /// none (`specs/Remote-LLM-Proxy.md` § Sync of held logins).
+    /// none (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
     pub custody: Option<String>,
 }
 
@@ -178,7 +198,7 @@ pub struct LlmProxyStore<'a> {
 }
 
 const TOKEN_COLUMNS: &str = "t.token_id, t.org_id, t.kind, t.token_sha256, t.device_id, t.label, \
-     t.user_id, t.created_at, t.expires_at, t.revoked_at, t.revoked_reason, \
+     t.user_id, t.created_at, t.expires_at, t.revoked_at, t.revoked_reason, t.scopes, \
      CASE WHEN d.device_id IS NULL THEN 0 ELSE 1 END AS device_revoked";
 
 /// The token table joined with the device revocations of its organization.
@@ -206,6 +226,11 @@ fn token_row(row: &sqlx::any::AnyRow) -> Result<ProxyTokenRow> {
         revoked_at: row.try_get("revoked_at")?,
         revoked_reason: row.try_get("revoked_reason")?,
         device_revoked,
+        scopes: row
+            .try_get::<String, _>("scopes")?
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
     })
 }
 
@@ -251,8 +276,8 @@ impl<'a> LlmProxyStore<'a> {
             self.pool,
             "INSERT INTO llm_proxy_tokens \
                (token_id, org_id, kind, token_sha256, device_id, label, user_id, created_at, \
-                expires_at) \
-             VALUES (?, ?, 'service', ?, NULL, ?, ?, ?, ?)",
+                expires_at, scopes) \
+             VALUES (?, ?, 'service', ?, NULL, ?, ?, ?, ?, ?)",
         )
         .await?;
         sqlx::query(&sql)
@@ -263,6 +288,7 @@ impl<'a> LlmProxyStore<'a> {
             .bind(token.user_id)
             .bind(token.created_at)
             .bind(token.expires_at)
+            .bind(token.scopes)
             .execute(self.pool)
             .await?;
         Ok(())
@@ -274,11 +300,11 @@ impl<'a> LlmProxyStore<'a> {
         &self,
         token: &NewProxyToken<'_>,
     ) -> Result<std::result::Result<(), DeviceTokenRefusal>> {
-        let (Some(device_id), Some(expires_at), ProxyTokenKind::Device) =
-            (token.device_id, token.expires_at, token.kind)
+        let (Some(device_id), Some(expires_at), ProxyTokenKind::Device, "") =
+            (token.device_id, token.expires_at, token.kind, token.scopes)
         else {
             return Err(crate::Error::generic(
-                "insert_device_token needs a device token with a device and an expiry",
+                "insert_device_token needs a device token with a device, an expiry and no scope",
             ));
         };
         let sql = portable(
@@ -543,6 +569,7 @@ mod tests {
             revoked_at,
             revoked_reason: None,
             device_revoked,
+            scopes: Vec::new(),
         }
     }
 

@@ -285,6 +285,36 @@ pub(crate) fn ui_credential_minter_for(
     )
 }
 
+/// Account Limits Dashboard AL2c: the control socket's minter of a capture
+/// wrapper's limit-ingest capability (`MintSessionCapability`): a session
+/// capability token from the REST server's issuer that grants no data source
+/// and names the accounts the wrapper may post limit observations for, and
+/// the URL of the token-only session listener it posts them to. The control
+/// socket calls it only for a peer
+/// `ah_server::rpc::server::authorize_ui_credential_peer` accepted, and
+/// releases a connection-bound token's lease through the same issuer when
+/// the launcher's connection closes.
+pub(crate) fn session_capability_minter_for(
+    issuer: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
+    session_listener: SocketAddr,
+) -> ah_server::rpc::server::SessionCapabilityMinter {
+    let session_url = format!("http://{session_listener}/api/v1");
+    let releaser = Arc::clone(&issuer);
+    ah_server::rpc::server::SessionCapabilityMinter::new(
+        move |session_id, accounts, binding| {
+            let grant = issuer
+                .mint_limit_ingest_token(session_id, accounts, binding)
+                .map_err(|error| error.to_string())?;
+            Ok(ah_server::rpc::server::MintedSessionCapability {
+                token: grant.token,
+                session_url: session_url.clone(),
+                lease: grant.lease,
+            })
+        },
+        move |lease| releaser.release_limit_ingest_lease(lease),
+    )
+}
+
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
@@ -947,7 +977,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // In particular, port 0 must remain an atomic OS allocation: reading the
     // assigned port and dropping the listener before `Server` re-binds would
     // create a TOCTOU window where another process can claim the port.
-    let (rest_endpoint, rest_join, rest_started_at, ui_credential_minter) = if no_rest {
+    let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
         if !rest_host.is_loopback() && !rest_auth_configured {
@@ -1145,6 +1175,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // SDS5: the control socket mints UI credentials into the same store
         // the REST server's data endpoints check.
         let ui_credential_minter = ui_credential_minter_for(std::sync::Arc::clone(&state.ui_auth));
+        // Account Limits AL2c: and a capture wrapper's limit-ingest
+        // capability, signed by the issuer the session listener verifies.
+        let session_capability_minter =
+            session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
@@ -2125,7 +2159,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }),
             Some(join),
             Some(started_at),
-            Some(ui_credential_minter),
+            Some((ui_credential_minter, session_capability_minter)),
         )
     };
 
@@ -2330,8 +2364,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 let remote_workspace = remote_workspace_for_loop.clone();
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
+                let (ui_credential_minter, session_capability_minter) =
+                    credential_minters.clone().unzip();
                 let control_peer =
-                    ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter.clone());
+                    ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
+                        .with_session_capability_minter(session_capability_minter);
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,

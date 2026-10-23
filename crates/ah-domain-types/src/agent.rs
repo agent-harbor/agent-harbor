@@ -1495,7 +1495,7 @@ pub enum ProviderHostScope {
 /// The remote proxy intercepts them although it injects no credential there:
 /// it answers a device agent's refresh grant that carries the placeholder
 /// refresh token itself and refuses every other login request
-/// (`specs/Remote-LLM-Proxy.md` § What the device's agent sees, decision
+/// (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees, decision
 /// Q26), so the agent's own refresh never reaches the provider.
 pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 3] =
     ["auth.openai.com", "auth.x.ai", "oauth2.googleapis.com"];
@@ -1506,7 +1506,7 @@ pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 3] =
 /// 1.4.5 refuses to start: "Eligibility check failed: failed to fetch user
 /// info"; decision Q32). The proxy forwards only those identity requests
 /// there and refuses every other path, because the host serves every Google
-/// API (`specs/Remote-LLM-Proxy.md` § Google OAuth logins (agy)).
+/// API (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy)).
 pub const REMOTE_PROXY_IDENTITY_HOSTS: [&str; 1] = ["www.googleapis.com"];
 
 /// The intercepted hosts that joined the set after the first remote proxy
@@ -1530,7 +1530,7 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
 /// Google credentials. The proxy answers only a placeholder refresh on
 /// `oauth2.googleapis.com` and only the user-info lookup on
 /// `www.googleapis.com`, so routing them for every session would break that
-/// traffic for every agent (`specs/Remote-LLM-Proxy.md` § Google OAuth logins
+/// traffic for every agent (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins
 /// (agy), "Hosts").
 pub const REMOTE_PROXY_SESSION_SCOPED_HOSTS: [&str; 2] =
     ["oauth2.googleapis.com", "www.googleapis.com"];

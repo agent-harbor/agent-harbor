@@ -3,7 +3,7 @@
 
 //! A simulated provider whose subscription logins rotate their refresh token
 //! on every refresh, with reuse detection, for the held-login tests
-//! (`specs/Remote-LLM-Proxy.md` § Planned Changes, "Verification").
+//! (`specs/Remote-LLM-Proxy-Held-Logins.md` § Verification).
 //!
 //! One loopback HTTPS server (a throwaway CA and a `localhost` leaf) plays
 //! both login shapes the remote proxy holds:

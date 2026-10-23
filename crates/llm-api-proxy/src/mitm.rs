@@ -643,7 +643,7 @@ pub struct TlsMitmProxy {
 /// unrelated traffic. The remote proxy (`crate::remote`) serves many devices
 /// and injects real credentials, so it must not be a general-purpose relay:
 /// it refuses unrouted targets without dialing them
-/// (`specs/Remote-LLM-Proxy.md` § Device authentication).
+/// (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectPolicy {
     /// Relay an unrouted target as an opaque TCP tunnel (local capture).

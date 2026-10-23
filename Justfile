@@ -5571,6 +5571,10 @@ register-fskit-extension:
 download-mac-sandbox-docs:
     {{nix}} run .#sosumi-docs-downloader -- fskit endpointsecurity -o resources
 
+# Download a research note's cited papers into resources/papers/ (gitignored), verifying pinned hashes
+download-research-papers manifest="docs/research/Evals/LLM-As-A-Judge.papers.json":
+    bash scripts/download-research-papers.sh "{{manifest}}"
+
 # Run a program with MITM proxy capturing all HTTP(S) traffic
 # Usage: just mitm claude
 #        just mitm curl https://api.anthropic.com/v1/models
@@ -6137,12 +6141,32 @@ start-rest-server-multi-tenant:
 # the M1/M4-style multi-bind INSERT regression guard + durable_execution_m9/m11)
 # and the `ah-cli` durable_execution_* tests, which run the same stores against
 # the configured Postgres when DATABASE_URL is a Postgres URL.
+#
+# Build scope: the packages and test targets are named explicitly. A bare
+# `cargo nextest run -E <filter>` builds the workspace's default members
+# (`default-members = ["crates/ah-cli"]`) and only then filters, which had two
+# consequences, both measured on the Durable-HA Postgres CI job:
+#   * no `ah-local-db` test was ever built, so its whole `package(ah-local-db)`
+#     arm matched nothing ("48 tests across 9 binaries (260 binaries skipped)",
+#     all of them `ah-cli`) and the `*_pg` corpus this gate exists for never ran;
+#   * every one of `ah-cli`'s ~270 test binaries was compiled and linked to run
+#     9 of them: on a cold ephemeral runner that overran the job's 45-minute
+#     timeout, and in other runs an unrelated binary failing to link
+#     (`scheduled_task_cli`, `starting_points_capture`: `ld returned 139`)
+#     failed the gate.
+# The `--test` list is derived from the same file-name prefixes the filterset
+# names, so a new `durable_execution_*` file is picked up without editing this
+# recipe; the filterset stays the selection of record.
 [positional-arguments]
 test-durable-ha-pg *args:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
-        cargo nextest run \
+        cargo nextest run -p ah-local-db -p ah-cli \
+            $(cd "{{root-dir}}" && for f in \
+                crates/ah-local-db/tests/{durable_execution_,test_postgres,scheduled_tasks_integration,executor_features,test_channel_messages,test_tenant}*.rs \
+                crates/ah-cli/tests/{durable_execution_,local_refresh_m8,remote_refresh_m9}*.rs; do \
+                [ -f "$f" ] && printf -- '--test %s ' "$(basename "$f" .rs)"; done) \
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             "$@"
 

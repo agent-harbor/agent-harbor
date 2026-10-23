@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Held rotating logins: the proxy host's side of single-holder ownership
-//! (`specs/Remote-LLM-Proxy.md` § Planned Changes, "Single-holder ownership
-//! of rotating logins", decisions Q17-Q27).
+//! (`specs/Remote-LLM-Proxy-Held-Logins.md`, decisions Q17-Q27).
 //!
 //! A Codex ChatGPT login or a `grok login` OIDC login rotates its refresh
 //! token on every refresh, and the provider revokes the token family when a
@@ -447,7 +446,7 @@ impl TokenResponse {
 }
 
 /// The write-ahead refresh journal, `keys/<account>/.<agent>.refresh.json`
-/// (`specs/Remote-LLM-Proxy.md` § Refreshing a held login, "Write-ahead
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held login, "Write-ahead
 /// journal"). `Debug` never shows a token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
@@ -532,7 +531,7 @@ pub async fn remove_journal(config: &CredentialsConfig, account: &Account) -> cr
 // ---------------------------------------------------------------------------
 
 /// Why a held login cannot be served now
-/// (`specs/Remote-LLM-Proxy.md` § Failure behaviour of held logins). The
+/// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins). The
 /// messages name no token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeldFailure {
@@ -938,7 +937,7 @@ fn unavailable(reason: impl Into<String>) -> HeldFailure {
 
 /// Refresh `account`, a held login, if it is due (or `request.force`), under
 /// the cross-process credential-file lock and through the write-ahead
-/// journal (`specs/Remote-LLM-Proxy.md` § Refreshing a held login).
+/// journal (`specs/Remote-LLM-Proxy-Held-Logins.md` § Refreshing a held login).
 ///
 /// In order, under the lock:
 ///

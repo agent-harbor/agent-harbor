@@ -265,7 +265,7 @@ interactive login or `grok login`):**
   secret-free tombstone), and the Agent Harbor server records the holder in the proxy's
   registration. For a held login the proxy host is the one executor of the lineage, so this
   satisfies CRED-AREQ6 across the fleet rather than per executor
-  ([Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)).
+  ([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)).
 
 ## Per-Executor Lineage and the Profile Model
 
@@ -801,7 +801,7 @@ Serves: CRED-AREQ7.
   `grok login`): custody through the existing `add`/`import`/`push`/`pull` on the proxy's
   credential store, proxy-side refresh with a write-ahead journal, retirement
   of every other copy, holder tombstones in the vault and `held_accounts` in the proxy
-  registration. Specified in [Remote-LLM-Proxy.md § Planned Changes](Remote-LLM-Proxy.md#planned-changes)
+  registration. Specified in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)
   (decisions Q17-Q27).
 
 Execution is tracked in

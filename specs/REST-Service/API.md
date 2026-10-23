@@ -5131,7 +5131,7 @@ not a marketplace-specific RPC.
 #### Remote LLM Proxy
 
 The server is the authority a remote `llm-api-proxy serve-remote` defers to
-([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md) § Device authentication,
+([Remote-LLM-Proxy-Trust.md](../Remote-LLM-Proxy-Trust.md) § Device authentication,
 § Certificate distribution). Routes live under `/api/v1/llm-proxy`, on the
 open server only (a remote proxy serves one user's or one team's devices;
 hosted multi-tenant proxying is a non-goal). User routes need REST
@@ -5161,7 +5161,7 @@ SHA-256 of a token; its value appears once, in the issue response.
   of its own, so a TLS deployment terminates TLS in a front end on the same
   host. The server TOML key `llm-proxy.allow-plain-http = true` lifts the
   refusal for a network the operator trusts
-  ([Remote-LLM-Proxy.md § Device authentication](../Remote-LLM-Proxy.md#device-authentication),
+  ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication),
   decision Q29).
 - `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user
   session) → `{ "tokens": [LlmProxyTokenSummary] }`, newest first: id, kind,
@@ -5181,8 +5181,12 @@ SHA-256 of a token; its value appears once, in the issue response.
   `{ "device_id", "revoked": false, ... }`. The device may be issued tokens
   again; its revoked tokens stay revoked.
 - `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
-  `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ... }`
-  (no expiry by default). The proxy reads it from a file only it can read
+  `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ...,
+"scopes"?: ["account-limits:write"] }` (no expiry and no scope by default;
+  an unknown scope is `400`). `account-limits:write` lets the proxy post its
+  limit observations to `POST /api/v1/account-limits/observations:batch`
+  (Account Limits Dashboard AL15; used from AL17). Token listings carry the
+  `scopes`. The proxy reads it from a file only it can read
   (`--server-service-token-file`, mode `0600`).
 - `POST /api/v1/llm-proxy/tokens/introspect` (**proxy service token only**:
   `Authorization: Bearer ahps_...`; tenant-exempt, the handler authenticates)
@@ -5214,7 +5218,7 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   `vault_device` and `vault_fingerprint` is refused. A device hands its
   rotating logins to `vault_device` and compares `held_accounts` names with
   its own accounts only when `vault_fingerprint` is its own vault's
-  ([Remote-LLM-Proxy.md § Sync of held logins](../Remote-LLM-Proxy.md#sync-of-held-logins)).
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](../Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)).
 - `GET /api/v1/llm-proxy/registration` (user session) → `200`
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device
@@ -5267,6 +5271,33 @@ types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
   in-process broadcast and from a watcher of SQLite's `PRAGMA data_version`
   (PostgreSQL: a digest of the tables' row versions), polled once a
   second while anyone subscribes; a write appears within about a second.
+- `POST /api/v1/account-limits/observations:batch` (milestone AL15) → `200`
+  `{ "acked_through_seq", "clock_skew_ms" }`, sent only after the whole batch
+  is committed in one transaction. Body `AccountLimitObservationsBatch`
+  `{ "sent_at_ms", "observations": [...] }`, at most 500, in strictly
+  increasing `local_seq` order (else `400`); each element is a window
+  observation (`observation_id`, `local_seq`, `account_id`, `agent`,
+  `limit_provider`, `window_kind`, `scope`, `label`?, `used_percent`?,
+  `used`?, `limit_value`?, `unit`?, `status`, `reset_at_ms`?,
+  `window_seconds`?, `observed_at_raw_ms`, `reset_basis`, `source`,
+  `source_detail`?) and carries no `device_id`: the device comes from the
+  credential. A replayed `observation_id` is stored once and acknowledged
+  alike. It is a write, so its admission differs from the reads': a session
+  capability token (on the daemon, also through the token-only session
+  listener) needs no grant but may write only the accounts its session's
+  ledger shows (the row's `associated_account` and lineage and its
+  `SessionAccountSwitched` events) and the accounts its `limit_accounts`
+  claim names (the limit-ingest token of a sandboxed capture wrapper, whose
+  session the daemon may hold no row for; it is `401` once its launch has
+  ended); its observations are the daemon's own device's, with no skew
+  correction. A proxy service token
+  (`Bearer ahps_…`) needs the `account-limits:write` scope and writes as
+  device `proxy:<token id>`, its clock skew estimated per batch
+  (`received_at - sent_at_ms`, smoothed) and applied when above 2 s. A GUI
+  token, the WebUI cookie or an SDK token is `403`; another REST credential
+  is `403` `device_identity_required` until a REST credential names an
+  enrolled device (AL16); a write for an account outside the ledger is `403`
+  and stores nothing of the batch.
 
 ### Authentication Examples
 

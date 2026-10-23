@@ -531,9 +531,12 @@ OPTIONS
   --path <PATH>                Path to analyze for filesystem snapshot provider status (default: current working directory)
   --skip-fs                    Skip filesystem snapshot provider detection
   --starting-points            Run starting point health diagnostics
+  --proxy-state-dir <DIR>      Also check the CA of the `llm-api-proxy serve-remote --state-dir` DIR on this host
 ```
 
 Behavior:
+
+- **Proxy trust** (☐ planned, [RLP-AREQ4](../Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health)): one entry per proxy CA (the local proxy's device CA, the remote proxy's CA of the configured `[llm-proxy]` server, and the CA of `--proxy-state-dir`), reporting whether it is name-constrained, where its private key is kept (OS secret store, a file, missing) and, on macOS, whether it is trusted for SSL, plus any stale CA Agent Harbor trusted earlier. What each check means is defined in [Remote-LLM-Proxy-Trust.md § CA trust and key custody](../Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody). A failing entry is a warning that names `ah health fix-proxy-trust`; it does not change the exit status. With `--json` the section is the `proxy_trust` array, one object per CA with `ca` (`local`, `remote`, `serve-remote`), `sha256`, `name_constrained`, `key_storage` (`os-store`, `file`, `missing`, `none`), `trusted` (macOS; `null` elsewhere) and `problems` (strings).
 
 - **Installation Self-Test** (`--self-test`): Runs quick verification that all installed components work correctly. This is ideal for verifying package installation. Tests include:
   - Binary execution tests (ah, ah-fs-snapshots-daemon, agentharborfs-fuse, codex, codex-acp, claude-code-acp)
@@ -570,6 +573,38 @@ Output and exit codes:
 - When `--check-agent-credentials=debug` is used, JSON output includes an additional `token` field containing the actual credential value for authenticated agents.
 
 - The command also prints the detected shell, terminal environment, and the availability of supported terminal multiplexers.
+
+### ah health fix-proxy-trust
+
+> ☐ Planned. Specified by [RLP-AREQ4](../Remote-LLM-Proxy.md#rlp-areq4-a-privileged-repair-command-named-by-ah-health); not implemented yet.
+
+```text
+ah health fix-proxy-trust [OPTIONS]
+
+DESCRIPTION
+  Install or repair the trust of Agent Harbor's proxy CAs and the custody of
+  their private keys, explaining each change and asking before making it.
+
+OPTIONS
+  --proxy-state-dir <DIR>      Also repair the CA of the `llm-api-proxy serve-remote --state-dir` DIR on this host
+  --dry-run                    Explain the changes that would be made and make none
+  --json                       Emit the checks and the changes as JSON
+```
+
+Behavior:
+
+- Runs the proxy trust checks of `ah health` and repairs each failing one, as specified in [Remote-LLM-Proxy-Trust.md § CA trust and key custody](../Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody): it creates a missing device CA, moves a CA private key stored in a file into the OS secret store, and on macOS trusts the current proxy CAs and removes the trust of stale ones Agent Harbor added.
+- **Each change is explained, then confirmed.** Before each change it prints what it will change and why (the CA's fingerprint and role, the file or trust setting concerned) and asks `[y/N]` on the terminal. Deleting a key file is a separate question, asked only after the key was stored in the OS secret store and read back identical. A declined change is skipped and reported.
+- **Administrator rights** are needed only for the macOS trust settings. In a graphical session they are obtained through the macOS authorization prompt; on a terminal without one, through `sudo`, which asks for the password itself. The command never reads, stores or passes the password. On Linux no change needs administrator rights.
+- **Without a terminal** (stdin or stdout not a TTY) it makes no change, prints the changes it would make, and exits `1` when any check fails. `--dry-run` does the same on a terminal.
+- It never trusts a CA that lacks the name constraints or whose fingerprint differs from the server's report, and never disables certificate verification.
+
+Output and exit codes:
+
+- `0`: every proxy trust check passes after the run (or already passed).
+- `1`: a check still fails: a change was declined, administrator rights were refused, a change failed, or no change was made because there was no terminal or `--dry-run` was given.
+- `2`: invalid arguments.
+- With `--json`: `{ "checks": [...], "changes": [ { "ca", "sha256", "action", "outcome" } ] }`, where `checks` has the shape of `ah health --json`'s `proxy_trust`, `action` is one of `create-device-ca`, `move-key-to-os-store`, `delete-key-file`, `trust-ca`, `untrust-stale-ca`, and `outcome` one of `done`, `declined`, `failed`, `skipped`.
 
 ---
 

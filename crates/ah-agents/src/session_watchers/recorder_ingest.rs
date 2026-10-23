@@ -1803,7 +1803,7 @@ fn antigravity_history_sessions(
     request: &str,
     transcript_started_at: SystemTime,
 ) -> Option<Vec<NativeSessionFileMetadata>> {
-    let history_path = state_dir.join("history.jsonl");
+    let history_path = state_dir.join(crate::agy_session::history::HISTORY_FILE_NAME);
     let before = std::fs::symlink_metadata(&history_path).ok()?;
     if !before.file_type().is_file() {
         return None;
@@ -1836,11 +1836,13 @@ fn antigravity_history_sessions(
         if rows > NATIVE_SESSION_SHARED_STORE_ROW_LIMIT {
             return None;
         }
-        let value = serde_json::from_str::<serde_json::Value>(&line.ok()?).ok()?;
-        if value.get("display").and_then(serde_json::Value::as_str) != Some(request) {
+        // The one parser of a history line, shared with the import's source
+        // identity (`agy_session::history`).
+        let entry = crate::agy_session::history::AgyHistoryEntry::parse(&line.ok()?)?;
+        if entry.display.as_deref() != Some(request) {
             continue;
         }
-        let history_started_at = value.get("timestamp").and_then(timestamp_from_json_value)?;
+        let history_started_at = entry.timestamp.as_ref().and_then(timestamp_from_json_value)?;
         if !system_times_within(
             transcript_started_at,
             history_started_at,
@@ -1848,11 +1850,7 @@ fn antigravity_history_sessions(
         ) {
             continue;
         }
-        let cwd = value
-            .get("workspace")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|workspace| !workspace.is_empty())?;
+        let cwd = entry.workspace?;
         candidates.push(NativeSessionFileMetadata {
             session_id: Some(session_id.to_owned()),
             cwd: Some(PathBuf::from(cwd)),
