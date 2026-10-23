@@ -32,6 +32,7 @@ import type {
   CredentialFactorView,
   CredentialBrowserSessionView,
   LoginCapabilitiesResponse,
+  LoginEnrollmentStatusResponse,
   EnrollFactor,
   LoginAutonomy,
   LoginPurpose,
@@ -40,6 +41,11 @@ import type {
 import { CredentialsManager } from '~/components/portal';
 import { apiClient } from '~/lib/api';
 import { SIGN_IN_COMMAND, isSignInRequiredError } from '~/lib/chat-history-access';
+import {
+  ENROLLMENT_POLL_INTERVAL_MS,
+  shouldPollEnrollment,
+  toEnrollmentRenderModel,
+} from '~/viewmodel/enrollment-vm';
 
 export default function PortalCredentialsPage() {
   // Whether the daemon refused the list for want of a data credential (this
@@ -152,6 +158,77 @@ export default function PortalCredentialsPage() {
     setShowPicker(false);
   };
 
+  // ---- Enrollment step (M13/M17) ------------------------------------------
+  // The hard-credential ceremonies run on the host that holds the account's
+  // browser profile and vault, in a window the developer watches, never inside
+  // the server (which may be remote). The page therefore shows the exact command
+  // and live-polls the enrollment status route. Metadata only; see
+  // webui/shared/src/viewmodel/enrollment-vm.ts and
+  // specs/Hard-Credential-Enrollment-and-Transfer.md section 1.5.2.
+  const [enrollment, setEnrollment] = createSignal<LoginEnrollmentStatusResponse | undefined>(
+    undefined,
+  );
+  const [commandCopied, setCommandCopied] = createSignal(false);
+  const enrollmentModel = () => toEnrollmentRenderModel(enrollment());
+  let enrollmentPollToken = 0;
+  onCleanup(() => {
+    enrollmentPollToken++;
+  });
+
+  const pollEnrollment = async (requestId: string) => {
+    const token = ++enrollmentPollToken;
+    for (let i = 0; i < 1800 && token === enrollmentPollToken; i++) {
+      try {
+        const status = await apiClient.getLoginEnrollment(requestId);
+        if (token !== enrollmentPollToken) return;
+        setEnrollment(status);
+        if (!shouldPollEnrollment(status)) {
+          // Established credentials change the account's factor list.
+          if (status.state === 'complete') await refetch();
+          return;
+        }
+      } catch {
+        /* transient; keep polling */
+      }
+      await new Promise(r => setTimeout(r, ENROLLMENT_POLL_INTERVAL_MS));
+    }
+  };
+
+  const dismissEnrollment = () => {
+    enrollmentPollToken++;
+    setEnrollment(undefined);
+  };
+
+  const copyEnrollmentCommand = async (command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCommandCopied(true);
+      setTimeout(() => setCommandCopied(false), 2000);
+    } catch {
+      /* clipboard unavailable: the command is selectable on the page */
+    }
+  };
+
+  // Resume-on-refresh for the enrollment step too: the most recent completed
+  // login of the last day whose enrollment is still pending is shown again.
+  const resumePendingEnrollment = async () => {
+    try {
+      const resp = await apiClient.listLoginRequests('completed');
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const latest = [...(resp?.items ?? [])]
+        .filter(r => r.createdAt && Date.now() - Date.parse(r.createdAt) < DAY_MS)
+        .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))
+        .at(-1);
+      if (!latest) return;
+      const status = await apiClient.getLoginEnrollment(latest.id);
+      if (status.state === 'pending') {
+        setEnrollment(status);
+        void pollEnrollment(latest.id);
+      }
+    } catch {
+      /* nothing to resume */
+    }
+  };
   let pollCancelled = false;
 
   const pollSurfaceAndStatus = async (requestId: string) => {
@@ -186,6 +263,7 @@ export default function PortalCredentialsPage() {
         );
         if (req.status === 'completed') {
           await refetch();
+          void pollEnrollment(requestId);
           break;
         }
         if (req.status === 'expired' || req.status === 'withdrawn') {
@@ -275,6 +353,7 @@ export default function PortalCredentialsPage() {
   };
   onMount(() => {
     void resumePendingLogin();
+    void resumePendingEnrollment();
   });
 
   // Viewer-liveness heartbeat: while a login surface is active, ping the backend
@@ -689,6 +768,90 @@ export default function PortalCredentialsPage() {
           )}
         </Show>
 
+        {/* Enrollment step: after a sign-in completes with a pending hard-credential
+            enrollment, show the exact command that sets the credentials up (it runs
+            on the computer that holds the browser profile and vault, in a window you
+            watch, never inside the server) and each credential's state, polled from
+            GET /login-requests/{id}/enrollment. Metadata only. */}
+        <Show when={enrollmentModel().state !== 'none'}>
+          <div
+            class="space-y-3 rounded-lg border border-blue-500/30 bg-blue-500/5 p-4"
+            data-testid="enrollment-step"
+            data-state={enrollmentModel().state}
+          >
+            <div class="flex items-start justify-between gap-4">
+              <div>
+                <p class="text-sm font-semibold text-heading" data-testid="enrollment-headline">
+                  {enrollmentModel().headline}
+                </p>
+                <Show when={enrollmentModel().state === 'pending'}>
+                  <p class="mt-1 text-xs text-secondary">
+                    Run this on the computer that holds your Agent Harbor browser profile and vault,
+                    with you at the screen. A browser window opens there so you can see and approve
+                    each step.
+                  </p>
+                </Show>
+              </div>
+              <button
+                type="button"
+                class="shrink-0 rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-secondary hover:bg-white/10"
+                data-testid="enrollment-dismiss"
+                onClick={dismissEnrollment}
+              >
+                {enrollmentModel().state === 'complete' ? 'Done' : 'Hide'}
+              </button>
+            </div>
+            <Show when={enrollmentModel().command}>
+              {command => (
+                <div class="flex items-center gap-2">
+                  <code
+                    class="flex-1 overflow-x-auto rounded-md border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs text-primary"
+                    data-testid="enrollment-command"
+                  >
+                    {command()}
+                  </code>
+                  <button
+                    type="button"
+                    class="shrink-0 rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-secondary hover:bg-white/10"
+                    data-testid="enrollment-copy"
+                    onClick={() => void copyEnrollmentCommand(command())}
+                  >
+                    {commandCopied() ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              )}
+            </Show>
+            <Show when={enrollmentModel().flagHints.length > 0}>
+              <ul class="list-disc space-y-1 pl-5 text-[11px] text-secondary">
+                <For each={enrollmentModel().flagHints}>{hint => <li>{hint}</li>}</For>
+              </ul>
+            </Show>
+            <ul class="space-y-1" data-testid="enrollment-factors">
+              <For each={enrollmentModel().rows}>
+                {row => (
+                  <li
+                    class="flex items-center justify-between rounded-md border border-white/10 bg-black/20 px-3 py-2 text-xs"
+                    data-testid={`enrollment-factor-${row.factor}`}
+                    data-status={row.status}
+                  >
+                    <span class="font-medium text-heading">{row.label}</span>
+                    <span
+                      class={
+                        row.status === 'established'
+                          ? 'text-green-300'
+                          : row.status === 'failed'
+                            ? 'text-red-300'
+                            : 'text-secondary'
+                      }
+                    >
+                      {row.statusLabel}
+                    </span>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </div>
+        </Show>
         <Show
           when={
             !signInRequired() &&
