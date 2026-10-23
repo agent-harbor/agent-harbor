@@ -82,7 +82,7 @@ wait-out, which today read the merged snapshot.
 | Manual refresh on REST, the CLI and the WebUI           | ☐      | AL11                                                                                                                                                                                                                                                                                                                                                                                                |
 | Provider API collectors                                 | ☐      | AL12 (Claude, ChatGPT, Gemini), AL14 (Copilot, OpenRouter), AL20 (DeepSeek, Kimi, Z.ai; deferrable)                                                                                                                                                                                                                                                                                                 |
 | Browser collectors                                      | ⚠     | Claude (DOM) and Gemini exist but are unverified and partly wrong ([issue](../issues/2026-10-21-gemini-usage-collector-calls-a-quota-api-shape-that-does-not-exist.org)); AL13 reworks them                                                                                                                                                                                                         |
-| Observation ingest endpoint and proxy buffer sink       | ☐      | AL15                                                                                                                                                                                                                                                                                                                                                                                                |
+| Observation ingest endpoint and proxy buffer sink       | ⚠     | AL15 implemented (pulled ahead for AL2c): `POST /api/v1/account-limits/observations:batch` and sink (b) (`IngestBufferSink`); sandboxed launches record through it (AL2c). The `just` recipe leg and the live check have not run yet                                                                                                                                                                |
 | Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                                                                                |
 | Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                                                                                |
 | History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -860,14 +860,26 @@ trait, with three implementations:
   device id resolves, or whose wrapper runs in a sandbox, devcontainer or VM
   (where `daemon.sqlite` is hidden or absent) passes none of these options
   and records nothing rather than guess; a sandboxed launch records through
-  sink (b) once AL15 lands. Before it exits, `raw-tls-mitm-launch` waits a
+  sink (b) instead (AL2c). Before it exits, `raw-tls-mitm-launch` waits a
   bounded time (2 s) for the recorder's outstanding writes, so the last
   response of a one-prompt session is kept.
 - **(b) A bounded in-memory buffer (AL15).** Used when no database is known.
   The proxy flushes it to the daemon's
   `POST /api/v1/account-limits/observations:batch` on its loopback session
-  listener, authenticated with the session token. Until AL15 lands, a proxy
-  with no database records nothing.
+  listener, authenticated with the session token. When the buffer is full,
+  the oldest observations are dropped and counted. A capture wrapper that
+  runs inside a sandbox (the default `ah <agent>` launch) records this way
+  (AL2c): `daemon.sqlite` stays hidden from it, and before it enters the
+  sandbox the launch asks the daemon, over the control socket and only as an
+  attested unsandboxed peer, for a session capability token that grants no
+  data source and names the accounts the session may record, plus the
+  listener's URL. The wrapper gets both as `--account-limits-ingest` and two
+  environment variables (never argv), removes them from its agent's
+  environment, and reaches the listener as the sandbox reaches it for
+  `AH_DAEMON_SESSION_URL` (SDS5): on Linux through the slirp uplink as a
+  per-port exception, on macOS only when the profile allows the network. A
+  devcontainer or VM launch, which has no route to this host's session
+  listener, records nothing.
 - **(c) The server ingest endpoint (AL17).** Used by the remote proxy
   (`serve-remote`). It authenticates with its proxy service token, extended
   with an `account-limits:write` scope.
@@ -1493,7 +1505,14 @@ So, following
     It is not checked against the launch-time binding alone, because after
     a failover the proxy injects an alternate account and its observations
     name that account. An observation buffered just before a switch and
-    flushed after it is therefore still accepted.
+    flushed after it is therefore still accepted. A session the daemon
+    holds no row for (a direct `ah <agent>` launch registers only its
+    recording) has no ledger; its token, minted for the sandboxed capture
+    wrapper (sink (b) above), lists the accounts the launch may record in a
+    `limit_accounts` claim, and the write is checked against that list. Such
+    a token grants no data source, so it reads nothing. A UI credential
+    (GUI token or WebUI cookie) is refused on this route: it is a human's
+    read credential, not a device's.
 
   The server takes `device_id` from the credential, never from the payload.
 

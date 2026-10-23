@@ -2330,6 +2330,115 @@ fn sandbox_daemon_session_access(
     access
 }
 
+/// How long a launch waits for the daemon to mint its capture wrapper's
+/// limit-ingest capability (milestone AL2c), the daemon's start included. A
+/// launch that waits longer records no limits; it never fails over them.
+const LIMIT_INGEST_MINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ask the local daemon (starting it, as the session's recorder would) for
+/// the limit-ingest capability of `session_id`'s capture wrapper, naming
+/// `account` (`<agent>:<name>`), over the control socket (milestone AL2c).
+/// `None`, with a debug line saying why, when the daemon cannot be reached in
+/// time or refuses.
+async fn mint_limit_ingest_capability(
+    session_id: String,
+    account: String,
+) -> Option<ah_server::rpc::client::SessionIngestCapability> {
+    let mint = async {
+        let options = crate::rest_cli::observer_local_daemon_ensure_options()
+            .map_err(|error| format!("{error:#}"))?;
+        let mut stream = ah_server::ensure_daemon_running(options)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        ah_server::rpc::client::request_session_capability_on_stream(
+            &mut stream,
+            &session_id,
+            std::slice::from_ref(&account),
+        )
+        .await
+    };
+    match tokio::time::timeout(LIMIT_INGEST_MINT_TIMEOUT, mint).await {
+        Ok(Ok(capability)) => Some(capability),
+        Ok(Err(reason)) => {
+            tracing::debug!(
+                %account,
+                %reason,
+                "account limits: the daemon gave no limit-ingest capability, so the sandboxed \
+                 capture wrapper records no limits"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::debug!(
+                %account,
+                "account limits: the daemon did not answer in time, so the sandboxed capture \
+                 wrapper records no limits"
+            );
+            None
+        }
+    }
+}
+
+/// The ingest coordinates a sandboxed capture wrapper gets on Linux
+/// (milestone AL2c), carried as the session listener is for
+/// `AH_DAEMON_SESSION_URL` ([`sandbox_daemon_session_access`], SDS5): with a
+/// slirp uplink, a loopback `http` listener URL is rewritten to the slirp
+/// host address and its port becomes a per-port exception. Otherwise
+/// (no uplink, or a URL that is not a loopback `http` URL with a port) both
+/// variables are dropped, and the wrapper records nothing. `env` is the
+/// sandboxed process's environment; the returned port, if any, is the
+/// exception to add.
+#[cfg(target_os = "linux")]
+fn carry_limit_ingest_into_sandbox(
+    env: &mut Vec<(String, String)>,
+    slirp_uplink: bool,
+) -> Option<u16> {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let url = env
+        .iter()
+        .find(|(key, _)| key == ACCOUNT_LIMITS_INGEST_URL_ENV)
+        .map(|(_, value)| value.clone());
+    let url = url?;
+    let carried = (|| {
+        if !slirp_uplink {
+            return None;
+        }
+        let mut parsed = url::Url::parse(url.trim()).ok()?;
+        let loopback = match parsed.host()? {
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+            url::Host::Domain(domain) => domain == "localhost",
+        };
+        let port = parsed.port()?;
+        if !loopback || parsed.scheme() != "http" {
+            return None;
+        }
+        parsed.set_host(Some(&sandbox_core::SLIRP_HOST_ADDR.to_string())).ok()?;
+        Some((parsed.to_string(), port))
+    })();
+    match carried {
+        Some((rewritten, port)) => {
+            for (key, value) in env.iter_mut() {
+                if key == ACCOUNT_LIMITS_INGEST_URL_ENV {
+                    *value = rewritten.clone();
+                }
+            }
+            Some(port)
+        }
+        None => {
+            tracing::debug!(
+                slirp_uplink,
+                "account limits: the sandbox cannot reach the daemon's session listener, so the \
+                 capture wrapper records no limits"
+            );
+            env.retain(|(key, _)| {
+                key != ACCOUNT_LIMITS_INGEST_URL_ENV && key != ACCOUNT_LIMITS_INGEST_TOKEN_ENV
+            });
+            None
+        }
+    }
+}
+
 /// The agent whose provider endpoint a launch's egress allowlist must admit.
 ///
 /// For `--agent acp` (and every native agent driven through its ACP adapter,
@@ -4114,6 +4223,11 @@ impl AgentStartArgs {
             proxy_args,
             self.launch_affinity.account_limits_recording.as_ref(),
         );
+        // AL2c: a sandboxed launch's recorder gets its ingest coordinates in
+        // the wrapper's environment, set after the agent's own below.
+        let account_limits_env = crate::agent_launchers::with_account_limits_env(
+            self.launch_affinity.account_limits_recording.as_ref(),
+        );
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
         wrapper.args(proxy_args);
@@ -4146,6 +4260,9 @@ impl AgentStartArgs {
         // subprocess sees the same `AH_SECRET_SHIELD_*` values used to build its
         // launch flags, even if the parent env was scrubbed in between.
         for (key, value) in &secret_shield_exports {
+            wrapper.env(key, value);
+        }
+        for (key, value) in account_limits_env {
             wrapper.env(key, value);
         }
         wrapper.env("AH_REQUEST_CAPTURE_ACTIVE", "1");
@@ -7088,8 +7205,9 @@ impl AgentStartArgs {
         // recorder is handed. Resolved here, once the projection shows which
         // stored account the agent's traffic carries, and before the
         // environment scrub below hides the daemon database's coordinates.
-        self.launch_affinity.account_limits_recording =
-            self.account_limits_recording_for_launch(agent_software, projected_account.as_deref());
+        self.launch_affinity.account_limits_recording = self
+            .account_limits_recording_for_launch(agent_software, projected_account.as_deref())
+            .await;
         if self.remote_llm_proxy.is_some() {
             config = super::remote_llm_proxy::launch_config(config);
         }
@@ -8454,6 +8572,17 @@ impl AgentStartArgs {
                         host_loopback_ports.push(port);
                     }
                 }
+                // Account Limits AL2c: the capture wrapper's limit-ingest
+                // listener crosses the sandbox the same way, as a per-port
+                // exception through the slirp uplink; the daemon database
+                // stays hidden.
+                if let Some(port) =
+                    carry_limit_ingest_into_sandbox(&mut env_vars, egress_plan.allow_internet)
+                {
+                    if !host_loopback_ports.contains(&port) {
+                        host_loopback_ports.push(port);
+                    }
+                }
                 // Taken now, while the plan is whole: its allowlists are moved
                 // into the process config below.
                 let failure_context = sandbox_agent_execution_context(&egress_plan);
@@ -9141,7 +9270,7 @@ impl AgentStartArgs {
     /// database of this host at all. Such a launch records nothing until the
     /// proxy can flush to the daemon's ingest route instead (sink (b),
     /// milestone AL15), rather than writing behind a mask.
-    fn account_limits_recording_for_launch(
+    async fn account_limits_recording_for_launch(
         &self,
         agent_software: AgentSoftware,
         projected_account: Option<&str>,
@@ -9149,22 +9278,49 @@ impl AgentStartArgs {
         if !self.request_capture_should_wrap_agent(agent_software) {
             return None;
         }
-        let target = self.execution_target();
-        if !matches!(target, ExecutionTarget::Host) {
-            tracing::debug!(
-                agent = %agent_software,
-                target = ?target,
-                "account limits: a sandboxed capture wrapper cannot reach the daemon database, \
-                 so it records no limits"
-            );
-            return None;
+        match self.execution_target() {
+            // Sink (a): the wrapper runs on the host and writes the daemon
+            // database (milestone AL2b).
+            ExecutionTarget::Host => crate::agent_launchers::AccountLimitsRecording::for_launch(
+                agent_software,
+                projected_account,
+                self.launch_affinity.daemon_database.as_deref(),
+                Self::proxy_limit_device_id,
+            ),
+            // Sink (b): the wrapper runs inside the sandbox, which hides
+            // `daemon.sqlite` (SDS1), so it posts to the daemon's session
+            // listener instead (milestone AL2c). The Linux arm carries the
+            // listener across the sandbox as it carries the session's own
+            // (SDS5), and the macOS arm passes the wrapper's environment
+            // through unchanged.
+            ExecutionTarget::LocalSandbox
+                if cfg!(any(target_os = "linux", target_os = "macos")) =>
+            {
+                let session_id = self
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
+                crate::agent_launchers::AccountLimitsRecording::for_session_listener(
+                    agent_software,
+                    projected_account,
+                    |account| mint_limit_ingest_capability(session_id, account),
+                    Self::proxy_limit_device_id,
+                )
+                .await
+            }
+            target => {
+                // A devcontainer or VM runs the wrapper away from this host's
+                // loopback session listener (and the Windows sandbox has no
+                // route to it), so such a launch records nothing.
+                tracing::debug!(
+                    agent = %agent_software,
+                    target = ?target,
+                    "account limits: this launch's capture wrapper reaches neither the daemon \
+                     database nor its session listener, so it records no limits"
+                );
+                None
+            }
         }
-        crate::agent_launchers::AccountLimitsRecording::for_launch(
-            agent_software,
-            projected_account,
-            self.launch_affinity.daemon_database.as_deref(),
-            Self::proxy_limit_device_id,
-        )
     }
 
     /// This device's id for the proxy's limit observations

@@ -14106,6 +14106,74 @@ fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
     );
 }
 
+/// Account Limits Dashboard AL2c: a sandboxed capture wrapper's limit-ingest
+/// listener crosses the Linux sandbox only as `AH_DAEMON_SESSION_URL` does
+/// (SDS5): with a slirp uplink, a loopback `http` URL is rewritten to the
+/// slirp host address and its port becomes a per-port exception, the token
+/// riding along unchanged; without an uplink, or for any other URL, both
+/// variables are dropped, so the wrapper records nothing rather than
+/// reaching a host it was not allowed to.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ingest_url_crosses_the_linux_sandbox_only_through_a_slirp_uplink() {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let token = "invented-ingest-token-al2c";
+    let env_with = |url: &str| {
+        vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(), url.to_string()),
+            (
+                ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+                token.to_string(),
+            ),
+        ]
+    };
+
+    let mut env = env_with("http://127.0.0.1:41733/api/v1");
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut env, true), Some(41733));
+    assert_eq!(
+        env,
+        vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(),
+                format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+            ),
+            (
+                ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+                token.to_string()
+            ),
+        ]
+    );
+
+    let only_path = vec![("PATH".to_string(), "/usr/bin".to_string())];
+    let mut env = env_with("http://127.0.0.1:41733/api/v1");
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut env, false), None);
+    assert_eq!(env, only_path, "no uplink: both variables are dropped");
+
+    for not_opened in [
+        "http://192.0.2.10:41733/api/v1",
+        "https://127.0.0.1:41733/api/v1",
+        "http://127.0.0.1/api/v1",
+        "not a url",
+    ] {
+        let mut env = env_with(not_opened);
+        assert_eq!(
+            carry_limit_ingest_into_sandbox(&mut env, true),
+            None,
+            "{not_opened}"
+        );
+        assert_eq!(env, only_path, "{not_opened}");
+    }
+
+    let mut untouched = only_path.clone();
+    assert_eq!(carry_limit_ingest_into_sandbox(&mut untouched, true), None);
+    assert_eq!(
+        untouched, only_path,
+        "a launch that records nothing is unchanged"
+    );
+}
+
 /// Account Limits Dashboard AL2: `ah agent start` stamps this device's id on
 /// the `/prepare-session` binding of a stored-account launch the daemon
 /// registry tracks, so the proxy's passive limit recorder attributes the

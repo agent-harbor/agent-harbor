@@ -365,6 +365,55 @@ impl std::fmt::Debug for MintUiCredentialResponse {
     }
 }
 
+/// Account Limits Dashboard AL2c: ask the daemon for the limit-ingest
+/// capability of a session's capture wrapper
+/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+/// proxy", sink (b)). The answer is a session capability token that grants no
+/// data source and names `limit_accounts`, the accounts whose limit
+/// observations the wrapper may post to
+/// `POST /api/v1/account-limits/observations:batch`, and the URL of the
+/// daemon's token-only session listener. Like [`MintUiCredentialRequest`],
+/// only this request mints one, and the daemon answers it only for a peer it
+/// attests as unsandboxed: a sandboxed agent cannot mint a token for an
+/// account its launcher did not name.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintSessionCapabilityRequest {
+    pub request_id: u64,
+    /// The session's id (`AH_SESSION_ID`).
+    pub session_id: Vec<u8>,
+    /// The accounts (`<agent>:<name>`), each UTF-8.
+    pub limit_accounts: Vec<Vec<u8>>,
+}
+
+/// Reply to [`MintSessionCapabilityRequest`]: the token and the session
+/// listener's URL (`http://127.0.0.1:<port>/api/v1`) when `ok`, the refusal
+/// reason in `error` otherwise.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MintSessionCapabilityResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    /// The token. Never rendered by `Debug`.
+    pub token: Vec<u8>,
+    pub session_url: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
+// Manual `Debug`, for the reason given at `MintUiCredentialResponse`.
+impl std::fmt::Debug for MintSessionCapabilityResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintSessionCapabilityResponse")
+            .field("request_id", &self.request_id)
+            .field("ok", &self.ok)
+            .field(
+                "token",
+                &format_args!("[REDACTED; {} bytes]", self.token.len()),
+            )
+            .field("session_url", &String::from_utf8_lossy(&self.session_url))
+            .field("error", &String::from_utf8_lossy(&self.error))
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -411,6 +460,7 @@ pub enum ControlRequest {
     SendPrompt(SendPromptRequest),
     ReconcileFleet(ReconcileFleetRequest),
     MintUiCredential(MintUiCredentialRequest),
+    MintSessionCapability(MintSessionCapabilityRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -440,6 +490,7 @@ pub enum ControlResponse {
     SendPrompt(SendPromptResponse),
     ReconcileFleet(ReconcileFleetResponse),
     MintUiCredential(MintUiCredentialResponse),
+    MintSessionCapability(MintSessionCapabilityResponse),
 }
 
 impl ControlRequest {
@@ -463,6 +514,7 @@ impl ControlRequest {
             ControlRequest::SendPrompt(r) => r.request_id,
             ControlRequest::ReconcileFleet(r) => r.request_id,
             ControlRequest::MintUiCredential(r) => r.request_id,
+            ControlRequest::MintSessionCapability(r) => r.request_id,
         }
     }
 
@@ -599,6 +651,48 @@ mod tests {
         let rendered = format!("{:?}", ControlResponse::MintUiCredential(reply));
         assert!(!rendered.contains("invented-ui-secret"), "{rendered}");
         assert!(rendered.contains("REDACTED"), "{rendered}");
+    }
+
+    /// Account Limits AL2c: the limit-ingest capability exchange round-trips,
+    /// it is a new variant after every existing one (an older peer decodes
+    /// every earlier request unchanged), and a reply's `Debug` rendering never
+    /// carries the token.
+    #[tokio::test]
+    async fn mint_session_capability_round_trips_and_debug_redacts_the_token() {
+        round_trip_request(ControlRequest::MintSessionCapability(
+            MintSessionCapabilityRequest {
+                request_id: 11,
+                session_id: b"session-fixture".to_vec(),
+                limit_accounts: vec![b"claude:work-fixture".to_vec()],
+            },
+        ))
+        .await;
+        let reply = MintSessionCapabilityResponse {
+            request_id: 11,
+            ok: true,
+            token: b"invented-ingest-token".to_vec(),
+            session_url: b"http://127.0.0.1:40000/api/v1".to_vec(),
+            error: Vec::new(),
+        };
+        round_trip_response(ControlResponse::MintSessionCapability(reply.clone())).await;
+        let rendered = format!("{:?}", ControlResponse::MintSessionCapability(reply));
+        assert!(!rendered.contains("invented-ingest-token"), "{rendered}");
+        assert!(rendered.contains("REDACTED"), "{rendered}");
+        assert!(rendered.contains("127.0.0.1:40000"), "{rendered}");
+        // The union tag of the existing variants is unchanged: the new
+        // variant is appended after `MintUiCredential`.
+        let ui = ControlRequest::MintUiCredential(MintUiCredentialRequest {
+            request_id: 1,
+            kind: UI_CREDENTIAL_GUI_TOKEN,
+        })
+        .as_ssz_bytes();
+        let ingest = ControlRequest::MintSessionCapability(MintSessionCapabilityRequest {
+            request_id: 1,
+            session_id: Vec::new(),
+            limit_accounts: Vec::new(),
+        })
+        .as_ssz_bytes();
+        assert_eq!(ingest[0], ui[0] + 1);
     }
 
     #[tokio::test]

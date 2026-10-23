@@ -1712,3 +1712,414 @@ async fn e2e_registry_change_updates_credential_facts_over_sse() {
     assert_eq!(facts["source"], "credential_metadata");
     assert!(written.elapsed() <= Duration::from_secs(10));
 }
+
+// ---------------------------------------------------------------------------
+// Ingest: POST /api/v1/account-limits/observations:batch (milestone AL15)
+// ---------------------------------------------------------------------------
+
+/// The daemon's own device: the device a session token's observations are
+/// stored under.
+const INGEST_DAEMON_DEVICE: &str = "dev-al15-daemon-fixture";
+
+/// One invented upload for `account_id`, numbered `local_seq`, observed at
+/// `observed_at_raw_ms` with `used_percent`.
+fn upload(
+    account_id: &str,
+    local_seq: i64,
+    observed_at_raw_ms: i64,
+    used_percent: f64,
+) -> ah_rest_api_contract::AccountLimitObservationUpload {
+    let agent = account_id.split_once(':').map(|(agent, _)| agent).unwrap_or_default();
+    ah_rest_api_contract::AccountLimitObservationUpload {
+        observation_id: ObservationId::generate(observed_at_raw_ms).as_str().to_string(),
+        local_seq,
+        account_id: account_id.to_string(),
+        agent: agent.to_string(),
+        limit_provider: "anthropic".to_string(),
+        window_kind: "rolling_5h".to_string(),
+        scope: String::new(),
+        label: None,
+        used_percent: Some(used_percent),
+        used: None,
+        limit_value: None,
+        unit: None,
+        status: "ok".to_string(),
+        reset_at_ms: Some(observed_at_raw_ms + 3 * HOUR_MS),
+        window_seconds: Some(18_000),
+        observed_at_raw_ms,
+        reset_basis: "absolute".to_string(),
+        source: "proxy_header".to_string(),
+        source_detail: Some("anthropic-ratelimit-unified".to_string()),
+    }
+}
+
+fn batch(
+    sent_at_ms: i64,
+    observations: Vec<ah_rest_api_contract::AccountLimitObservationUpload>,
+) -> ah_rest_api_contract::AccountLimitObservationsBatch {
+    ah_rest_api_contract::AccountLimitObservationsBatch {
+        sent_at_ms,
+        observations,
+    }
+}
+
+/// POST `body` to the ingest route with `authorization` (none when empty).
+async fn post_batch(
+    server: &RunningServer,
+    authorization: &str,
+    body: &ah_rest_api_contract::AccountLimitObservationsBatch,
+) -> (StatusCode, String, Option<String>) {
+    let mut request = client().post(server.url("/observations:batch")).json(body);
+    if !authorization.is_empty() {
+        request = request.header(header::AUTHORIZATION, authorization);
+    }
+    read(request.send().await.expect("post a batch")).await
+}
+
+fn ack(body: &str) -> ah_rest_api_contract::AccountLimitObservationsAck {
+    serde_json::from_str(body).unwrap_or_else(|error| panic!("an ack: {error}: {body}"))
+}
+
+/// Store a proxy service token for `org_id` with `scopes`, as
+/// `POST /api/v1/llm-proxy/service-tokens` does, and return its value and id.
+async fn service_token(db: &Database, scopes: &str) -> (String, String) {
+    use sha2::Digest as _;
+    let value = format!(
+        "ahps_al15-invented-service-token-{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let digest = hex::encode(sha2::Sha256::digest(value.as_bytes()));
+    let token_id = uuid::Uuid::now_v7().to_string();
+    ah_local_db::LlmProxyStore::new(db.pool())
+        .insert_service_token(&ah_local_db::NewProxyToken {
+            token_id: &token_id,
+            org_id: DEFAULT_TENANT_ID,
+            kind: ah_local_db::ProxyTokenKind::Service,
+            token_sha256: &digest,
+            device_id: None,
+            label: Some("al15-proxy"),
+            user_id: None,
+            created_at: now_ms(),
+            expires_at: None,
+            scopes,
+        })
+        .await
+        .expect("store a service token");
+    (value, token_id)
+}
+
+/// How many history rows `device_id` has.
+async fn history_rows_of(db: &Database, device_id: &str) -> i64 {
+    let sql = ah_local_db::dialect::portable(
+        db.pool(),
+        "SELECT COUNT(*) AS n FROM account_limit_observations WHERE device_id = ?",
+    )
+    .await
+    .expect("portable");
+    use sqlx::Row as _;
+    sqlx::query(&sql)
+        .bind(device_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("count history rows")
+        .try_get::<i64, _>("n")
+        .expect("n")
+}
+
+/// AL15: a batch of 500 from a proxy (its service token carries
+/// `account-limits:write`) is stored whole, under the device its credential
+/// names (`proxy:<token id>`, never a payload field), and acknowledged after
+/// commit with its last `local_seq` and the sender's clock skew; the
+/// observation times are corrected by that skew. Replaying the batch adds no
+/// row and is acknowledged alike. A batch of 501 is refused, and so is a
+/// batch out of `local_seq` order, before anything is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_observations_batch_is_idempotent_and_acks_after_commit() {
+    let server = start_server(None).await;
+    let (token, token_id) = service_token(&server.proxy_db, "account-limits:write").await;
+    let authorization = format!("Bearer {token}");
+    let device = format!("proxy:{token_id}");
+    // The sender's clock runs 30 s behind the server's.
+    let behind_ms = 30_000;
+    let sent_at = now_ms() - behind_ms;
+    let observations: Vec<_> = (1..=500)
+        .map(|seq| {
+            upload(
+                "claude:idle",
+                seq,
+                sent_at - 600_000 + seq,
+                (seq % 100) as f64,
+            )
+        })
+        .collect();
+    let full = batch(sent_at, observations.clone());
+
+    let (status, body, _) = post_batch(&server, &authorization, &full).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first = ack(&body);
+    assert_eq!(first.acked_through_seq, 500);
+    assert!(
+        (behind_ms..behind_ms + 15_000).contains(&first.clock_skew_ms),
+        "the skew is the server's clock minus the sender's: {first:?}"
+    );
+    assert_eq!(history_rows_of(&server.proxy_db, &device).await, 500);
+    // Times are corrected by the skew; the raw time is kept.
+    let last = AccountLimitStore::new(server.proxy_db.pool())
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:idle"))
+        .await
+        .expect("read the window")
+        .into_iter()
+        .find(|row| row.values.window_kind == WindowKind::Rolling5h)
+        .expect("the 5-hour window");
+    assert_eq!(
+        last.values.device_id, device,
+        "the device comes from the credential"
+    );
+    assert_eq!(
+        last.values.observed_at_ms,
+        observations[499].observed_at_raw_ms + first.clock_skew_ms
+    );
+
+    // Replay: a no-op, acknowledged the same way.
+    let (status, body, _) = post_batch(&server, &authorization, &full).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ack(&body).acked_through_seq, 500);
+    assert_eq!(history_rows_of(&server.proxy_db, &device).await, 500);
+
+    // 501 are refused, and nothing of them is stored.
+    let mut too_many = observations.clone();
+    too_many.push(upload("claude:idle", 501, sent_at, 1.0));
+    for (seq, element) in too_many.iter_mut().enumerate() {
+        element.local_seq = 1_000 + seq as i64;
+        element.observation_id = ObservationId::generate(sent_at).as_str().to_string();
+    }
+    let (status, body, _) = post_batch(&server, &authorization, &batch(now_ms(), too_many)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Out of order is refused whole too.
+    let unordered = vec![
+        upload("claude:idle", 2_001, sent_at, 1.0),
+        upload("claude:idle", 2_000, sent_at, 2.0),
+    ];
+    let (status, body, _) = post_batch(&server, &authorization, &batch(now_ms(), unordered)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(history_rows_of(&server.proxy_db, &device).await, 500);
+
+    // The device's progress and smoothed skew are recorded.
+    let progress = AccountLimitStore::new(server.proxy_db.pool())
+        .device_ingest_progress(DEFAULT_TENANT_ID, &device)
+        .await
+        .expect("read the device's progress")
+        .expect("the device has progress");
+    assert_eq!(progress.last_ingested_local_seq, 500);
+    assert!(progress.last_seen_at_ms.is_some());
+}
+
+/// Record that `session_id` was launched on `work-a` and failed over to
+/// `work-b`, exactly as the proxy's ledger does
+/// (`SessionAccountLedger::record_switch`: the row's binding and lineage, and
+/// a durable `SessionAccountSwitched`).
+async fn launch_on_work_a_and_fail_over_to_work_b(db: &Database, session_id: &str) {
+    let tenant = ah_local_db::TenantContext::default();
+    let sessions = ah_local_db::SessionStore::for_database(db, &tenant);
+    let mut affinity = ah_domain_types::SessionAccountAffinity::default();
+    affinity.bind(
+        "work-a".to_string(),
+        Some("anthropic".to_string()),
+        ah_domain_types::AccountLineageReason::Initial,
+        1_000,
+    );
+    assert!(
+        sessions
+            .record_account_affinity(session_id, &affinity)
+            .await
+            .expect("bind the launch account"),
+        "the session row exists"
+    );
+    let previous = sessions
+        .record_account_switch(
+            session_id,
+            "work-b",
+            Some("anthropic"),
+            ah_domain_types::AccountLineageReason::RateLimit,
+            2_000,
+        )
+        .await
+        .expect("switch to work-b");
+    assert_eq!(previous.as_deref(), Some("work-a"));
+    ah_local_db::SessionEventStore::for_database(db, DEFAULT_TENANT_ID)
+        .append_account_event(
+            ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
+            session_id,
+            &ah_domain_types::SessionAccountEvent::SessionAccountSwitched {
+                from_account: previous,
+                to_account: "work-b".to_string(),
+                provider: Some("anthropic".to_string()),
+                reason: ah_domain_types::AccountLineageReason::RateLimit,
+            },
+            2_000,
+        )
+        .await
+        .expect("record SessionAccountSwitched");
+}
+
+/// AL15: a session token (one the executor mints, granting no data source)
+/// may write observations for the accounts its session's ledger shows: the
+/// launch account `work-a` and the failover account `work-b`
+/// (`SessionAccountSwitched`). `work-c`, which the session never served, is
+/// refused with `403`, and nothing of that batch is stored. The writes are
+/// stored under the daemon's own device, not one the payload names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_session_token_writes_only_accounts_the_ledger_shows() {
+    let server = start_server_with(None, Some(INGEST_DAEMON_DEVICE)).await;
+    launch_on_work_a_and_fail_over_to_work_b(&server.proxy_db, &server.agent_session_id).await;
+    let authorization = format!("AhSessionToken {}", server.session_token(&[]));
+    let now = now_ms();
+
+    for (seq, account) in [(1, "claude:work-a"), (2, "claude:work-b")] {
+        let (status, body, _) = post_batch(
+            &server,
+            &authorization,
+            &batch(now, vec![upload(account, seq, now, 50.0)]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{account}: {body}");
+        assert_eq!(ack(&body).acked_through_seq, seq);
+        assert_eq!(
+            ack(&body).clock_skew_ms,
+            0,
+            "the daemon's own device has no skew"
+        );
+        let rows = AccountLimitStore::new(server.proxy_db.pool())
+            .latest_windows(DEFAULT_TENANT_ID, Some(account))
+            .await
+            .expect("read the window");
+        let row = rows
+            .iter()
+            .find(|row| row.values.window_kind == WindowKind::Rolling5h)
+            .unwrap_or_else(|| panic!("{account} was written: {rows:#?}"));
+        assert_eq!(row.values.device_id, INGEST_DAEMON_DEVICE);
+        assert_eq!(
+            row.values.observed_at_ms, now,
+            "no skew correction for this device"
+        );
+    }
+
+    let before = history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await;
+    let mixed = vec![
+        upload("claude:work-a", 3, now, 51.0),
+        upload("claude:work-c", 4, now, 10.0),
+    ];
+    let (status, body, _) = post_batch(&server, &authorization, &batch(now, mixed)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("claude:work-c"), "{body}");
+    assert_eq!(
+        history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await,
+        before,
+        "a refused batch stores nothing"
+    );
+}
+
+/// AL2c: a direct launch's capture wrapper holds a token the daemon minted
+/// for a session it has no row for. Its `limit_accounts` claim is its
+/// ledger: it writes `claude:work-a`, not `claude:work-b`, and, granting no
+/// data source, it reads nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_limit_ingest_token_without_a_session_row_writes_only_its_named_accounts() {
+    let server = start_server_with(None, Some(INGEST_DAEMON_DEVICE)).await;
+    let token = server
+        .sdk_tokens
+        .mint_limit_ingest_token("agent-start-al2c-no-row", &["claude:work-a".to_string()])
+        .expect("mint a limit-ingest token");
+    let authorization = format!("AhSessionToken {token}");
+    let now = now_ms();
+    let (status, body, _) = post_batch(
+        &server,
+        &authorization,
+        &batch(now, vec![upload("claude:work-a", 1, now, 12.0)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body, _) = post_batch(
+        &server,
+        &authorization,
+        &batch(now, vec![upload("claude:work-b", 2, now, 12.0)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body, _) = read(
+        client()
+            .get(server.url(""))
+            .header(header::AUTHORIZATION, &authorization)
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    // It reads nothing: a data read needs a granted source and a live
+    // session row, and this token has neither.
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "it reads nothing: {body}");
+    // Another daemon's token is not this daemon's.
+    let foreign = SdkTokenIssuer::new_ephemeral()
+        .mint_limit_ingest_token("agent-start-al2c-no-row", &["claude:work-a".to_string()])
+        .expect("mint");
+    let (status, body, _) = post_batch(
+        &server,
+        &format!("AhSessionToken {foreign}"),
+        &batch(now, vec![upload("claude:work-a", 3, now, 12.0)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// AL15: the ingest admits only a session, proxy or device credential. A GUI
+/// token (a human's read credential), a service token without
+/// `account-limits:write`, and no credential at all are refused; a REST
+/// credential is refused while no REST credential names a device (AL16), so
+/// the device is never taken from the payload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_observations_batch_refuses_ui_unscoped_and_deviceless_credentials() {
+    let server = start_server(Some(API_KEY)).await;
+    let now = now_ms();
+    let body = batch(now, vec![upload("claude:work-a", 1, now, 5.0)]);
+    let (unscoped, _) = service_token(&server.proxy_db, "").await;
+    for (label, authorization, expected) in [
+        (
+            "GUI token",
+            format!("AhUiToken {}", server.gui_token()),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "unscoped service token",
+            format!("Bearer {unscoped}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "unknown service token",
+            "Bearer ahps_al15-not-issued".to_string(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "REST API key",
+            format!("ApiKey {API_KEY}"),
+            StatusCode::FORBIDDEN,
+        ),
+        ("no credential", String::new(), StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, response, _) = post_batch(&server, &authorization, &body).await;
+        assert_eq!(status, expected, "{label}: {response}");
+    }
+    let (status, response, _) = post_batch(&server, &format!("ApiKey {API_KEY}"), &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(response.contains("device_identity_required"), "{response}");
+    assert_eq!(
+        AccountLimitStore::new(server.proxy_db.pool())
+            .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+            .await
+            .expect("read")
+            .iter()
+            .filter(|row| row.values.observed_at_ms == now)
+            .count(),
+        0,
+        "nothing was written"
+    );
+}

@@ -277,6 +277,14 @@ pub struct SessionCapabilityClaims {
     /// The data sources the session's launch grants (`llm-chat-history`,
     /// `session-history`, …). Empty until SDS7 adds the `data-sources` grant.
     pub sources: Vec<String>,
+    /// The accounts (`<agent>:<name>`, or a bare registry name) whose limit
+    /// observations the session's capture wrapper may post to the ingest
+    /// route when the daemon holds no ledger row for the session
+    /// (`specs/Account-Limits-Dashboard.md` § REST API, "Access control";
+    /// milestone AL2c). Empty for every token the executor mints, whose
+    /// session has a row and is checked against its ledger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limit_accounts: Vec<String>,
 }
 
 // Manual `Debug`: the claims carry nothing secret, but keeping the shape
@@ -286,6 +294,7 @@ impl std::fmt::Debug for SessionCapabilityClaims {
         f.debug_struct("SessionCapabilityClaims")
             .field("sid", &self.sid)
             .field("sources", &self.sources)
+            .field("limit_accounts", &self.limit_accounts)
             .field("exp", &self.exp)
             .finish()
     }
@@ -303,6 +312,34 @@ impl SdkTokenIssuer {
         session_id: &str,
         sources: &[String],
     ) -> Result<String, ServerError> {
+        self.mint_session_capability(session_id, sources, &[])
+    }
+
+    /// Mint the limit-ingest capability of `session_id`'s capture wrapper
+    /// (milestone AL2c): a session capability token that grants **no** data
+    /// source, so it reads nothing, and names the accounts whose limit
+    /// observations the wrapper may post (`limit_accounts`). Minted only for
+    /// a launcher the control socket attested as unsandboxed
+    /// (`ah_server::rpc::server`).
+    pub fn mint_limit_ingest_token(
+        &self,
+        session_id: &str,
+        limit_accounts: &[String],
+    ) -> Result<String, ServerError> {
+        if limit_accounts.iter().all(|account| account.trim().is_empty()) {
+            return Err(ServerError::BadRequest(
+                "a limit-ingest token needs at least one account".to_string(),
+            ));
+        }
+        self.mint_session_capability(session_id, &[], limit_accounts)
+    }
+
+    fn mint_session_capability(
+        &self,
+        session_id: &str,
+        sources: &[String],
+        limit_accounts: &[String],
+    ) -> Result<String, ServerError> {
         if session_id.trim().is_empty() {
             return Err(ServerError::Internal(
                 "a session capability token needs a session id".to_string(),
@@ -315,6 +352,11 @@ impl SdkTokenIssuer {
             scope: SESSION_CAPABILITY_SCOPE.to_string(),
             sid: session_id.to_string(),
             sources: sources.to_vec(),
+            limit_accounts: limit_accounts
+                .iter()
+                .map(|account| account.trim().to_string())
+                .filter(|account| !account.is_empty())
+                .collect(),
         };
         encode(
             &Header::new(Algorithm::HS256),

@@ -15,9 +15,12 @@
 //! * **(a) [`DaemonDatabaseSink`]**: a direct write to the daemon database
 //!   the session binding names (`SessionAccountBinding::database`), the same
 //!   database `SessionAccountLedger` writes;
-//! * (b) a buffered flush to the daemon's ingest route (AL15) and (c) the
-//!   remote proxy's server ingest (AL17) come later. Until then a proxy
-//!   session whose binding names no database records nothing.
+//! * **(b) [`IngestBufferSink`]** (milestone AL15): a bounded in-memory
+//!   buffer flushed to the daemon's
+//!   `POST /api/v1/account-limits/observations:batch` on its token-only
+//!   session listener. A capture wrapper that runs inside a sandbox, where
+//!   the daemon database is hidden, records this way (milestone AL2c);
+//! * (c) the remote proxy's server ingest (AL17) comes later.
 //!
 //! The parse runs on the response path (it is a few map lookups); the write
 //! is spawned off it. A sink failure is logged at debug level and never
@@ -147,6 +150,245 @@ impl AccountLimitSink for DaemonDatabaseSink {
                 .with_context(|| format!("read the limit windows of {account_id}"))?;
             Ok(rows.into_iter().map(|row| row.values).collect())
         })
+    }
+}
+
+/// The most observations [`IngestBufferSink`] holds while the session
+/// listener does not take them. A session's proxy produces a few
+/// observations per response, so this is minutes of traffic with the
+/// listener down; beyond it the oldest are dropped and counted.
+pub const INGEST_BUFFER_CAPACITY: usize = 2_000;
+
+/// How long one flush to the session listener may take. The listener is on
+/// loopback (or the slirp host address); a flush that takes longer is
+/// retried with the next response, and a process about to exit bounds its
+/// wait separately ([`AccountLimitRecorder::drain`]).
+const INGEST_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sink (b): a bounded buffer of this proxy's observations, flushed to the
+/// daemon's ingest route on its session listener with the session's token
+/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+/// proxy", "Sink"; milestones AL15 and AL2c).
+///
+/// [`AccountLimitSink::record`] appends to the buffer, numbering each
+/// observation with this sink's own `local_seq`, then flushes everything
+/// buffered in batches of at most 500, in order. The daemon acknowledges a
+/// batch only after committing it, with the batch's last `local_seq`; only
+/// then are those observations dropped from the buffer. A failed flush keeps
+/// them for the next record. When the buffer is full the oldest observations
+/// are dropped, and counted ([`IngestBufferSink::dropped`]). The daemon takes
+/// the device from the token and numbers the observations in its own
+/// device's sequence, so this sink's numbers only drive the
+/// acknowledgements.
+///
+/// The token is the session's credential: it is never logged, and `Debug`
+/// does not render it.
+pub struct IngestBufferSink {
+    endpoint: String,
+    token: String,
+    client: reqwest::Client,
+    capacity: usize,
+    buffer: std::sync::Mutex<IngestBuffer>,
+    /// One flush at a time, so batches reach the daemon in `local_seq` order.
+    flushing: tokio::sync::Mutex<()>,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct IngestBuffer {
+    entries: std::collections::VecDeque<(i64, WindowObservation)>,
+    next_seq: i64,
+}
+
+impl fmt::Debug for IngestBufferSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IngestBufferSink")
+            .field("endpoint", &self.endpoint)
+            .field("token", &"<redacted>")
+            .field("capacity", &self.capacity)
+            .field("dropped", &self.dropped())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IngestBufferSink {
+    /// A sink posting to the session listener `session_url` (its `…/api/v1`
+    /// base, as the daemon hands it out) with the session token `token`,
+    /// buffering at most `capacity` observations.
+    pub fn new(session_url: &str, token: String, capacity: usize) -> anyhow::Result<Self> {
+        let base = reqwest::Url::parse(session_url.trim())
+            .with_context(|| "the session listener URL does not parse".to_string())?;
+        if !matches!(base.scheme(), "http" | "https") {
+            anyhow::bail!("the session listener URL is not HTTP");
+        }
+        if token.trim().is_empty() {
+            anyhow::bail!("the session token is empty");
+        }
+        let endpoint = format!(
+            "{}{}",
+            base.as_str().trim_end_matches('/'),
+            ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH
+        );
+        // The listener is a local daemon port: never route it through a proxy
+        // the agent's environment names.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(INGEST_FLUSH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("build the ingest client")?;
+        Ok(Self {
+            endpoint,
+            token: token.trim().to_string(),
+            client,
+            capacity: capacity.max(1),
+            buffer: std::sync::Mutex::new(IngestBuffer {
+                entries: std::collections::VecDeque::new(),
+                next_seq: 1,
+            }),
+            flushing: tokio::sync::Mutex::new(()),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// How many observations the buffer dropped because it was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many observations wait for the listener.
+    pub fn pending(&self) -> usize {
+        self.buffer.lock().map(|buffer| buffer.entries.len()).unwrap_or(0)
+    }
+
+    fn lock_buffer(&self) -> anyhow::Result<std::sync::MutexGuard<'_, IngestBuffer>> {
+        self.buffer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the account limits ingest buffer is poisoned"))
+    }
+
+    /// Append `observations`, dropping (and counting) the oldest beyond the
+    /// capacity.
+    fn push(&self, observations: Vec<WindowObservation>) -> anyhow::Result<()> {
+        let mut buffer = self.lock_buffer()?;
+        for observation in observations {
+            let seq = buffer.next_seq;
+            buffer.next_seq += 1;
+            buffer.entries.push_back((seq, observation));
+        }
+        let mut dropped = 0u64;
+        while buffer.entries.len() > self.capacity {
+            buffer.entries.pop_front();
+            dropped += 1;
+        }
+        drop(buffer);
+        if dropped > 0 {
+            let total = self
+                .dropped
+                .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(dropped);
+            debug!(
+                dropped,
+                total,
+                capacity = self.capacity,
+                "account limits: the ingest buffer is full; dropped the oldest observations"
+            );
+        }
+        Ok(())
+    }
+
+    /// Post everything buffered, oldest first, in batches of at most 500.
+    /// Stops at the first failure, keeping the rest.
+    pub async fn flush(&self) -> anyhow::Result<()> {
+        let _flushing = self.flushing.lock().await;
+        loop {
+            let batch: Vec<(i64, WindowObservation)> = {
+                let buffer = self.lock_buffer()?;
+                buffer
+                    .entries
+                    .iter()
+                    .take(ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH)
+                    .cloned()
+                    .collect()
+            };
+            let Some(last_seq) = batch.last().map(|(seq, _)| *seq) else {
+                return Ok(());
+            };
+            let body = ah_rest_api_contract::AccountLimitObservationsBatch {
+                sent_at_ms: unix_now_ms(),
+                observations: batch
+                    .iter()
+                    .map(|(seq, observation)| observation_upload(*seq, observation))
+                    .collect(),
+            };
+            let response = self
+                .client
+                .post(&self.endpoint)
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("AhSessionToken {}", self.token),
+                )
+                .json(&body)
+                .send()
+                .await
+                // reqwest's error names the URL, never the header.
+                .context("post limit observations to the session listener")?;
+            let status = response.status();
+            if !status.is_success() {
+                anyhow::bail!("the session listener refused the limit observations: {status}");
+            }
+            let ack: ah_rest_api_contract::AccountLimitObservationsAck =
+                response.json().await.context("read the ingest acknowledgement")?;
+            if ack.acked_through_seq < last_seq {
+                anyhow::bail!(
+                    "the session listener acknowledged {} of a batch through {last_seq}",
+                    ack.acked_through_seq
+                );
+            }
+            let mut buffer = self.lock_buffer()?;
+            while buffer.entries.front().is_some_and(|(seq, _)| *seq <= ack.acked_through_seq) {
+                buffer.entries.pop_front();
+            }
+        }
+    }
+}
+
+impl AccountLimitSink for IngestBufferSink {
+    fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.push(observations)?;
+            self.flush().await
+        })
+    }
+}
+
+/// `observation` as one element of an ingest batch, numbered `local_seq`.
+/// The device is not sent: the daemon takes it from the token.
+pub fn observation_upload(
+    local_seq: i64,
+    observation: &WindowObservation,
+) -> ah_rest_api_contract::AccountLimitObservationUpload {
+    let values = &observation.values;
+    ah_rest_api_contract::AccountLimitObservationUpload {
+        observation_id: values.observation_id.as_str().to_string(),
+        local_seq,
+        account_id: values.account_id.clone(),
+        agent: values.agent.clone(),
+        limit_provider: values.limit_provider.as_str().to_string(),
+        window_kind: values.window_kind.as_str().to_string(),
+        scope: values.scope.clone(),
+        label: values.label.clone(),
+        used_percent: values.used_percent,
+        used: values.used,
+        limit_value: values.limit_value,
+        unit: values.unit.clone(),
+        status: values.status.as_str().to_string(),
+        reset_at_ms: values.reset_at_ms,
+        window_seconds: values.window_seconds,
+        observed_at_raw_ms: observation.observed_at_raw_ms,
+        reset_basis: observation.reset_basis.as_str().to_string(),
+        source: values.source.as_str().to_string(),
+        source_detail: values.source_detail.clone(),
     }
 }
 
@@ -971,5 +1213,107 @@ mod tests {
             "device-a".into(),
         );
         assert!(idle.drain(Duration::from_millis(1)).await);
+    }
+}
+
+/// Sink (b)'s buffer (milestone AL15) without a listener: the network legs
+/// are `tests/account_limits_recording.rs`'s
+/// `e2e_proxy_buffer_sink_flushes_to_session_listener`, against the real
+/// daemon routes.
+#[cfg(test)]
+mod ingest_buffer_tests {
+    use super::*;
+    use ah_account_limits::{LimitProvider, ObservationId, ResetBasis, WindowKind, WindowStatus};
+
+    fn observation(n: i64) -> WindowObservation {
+        WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-fixture".into(),
+                agent: "claude".into(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(n as f64),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(1_000_000 + n),
+                window_seconds: None,
+                observed_at_ms: 1_000 + n,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".into()),
+                device_id: "device-fixture".into(),
+                observation_id: ObservationId::derived(1_000 + n, &n.to_le_bytes()),
+            },
+            observed_at_raw_ms: 1_000 + n,
+            reset_basis: ResetBasis::Absolute,
+        }
+    }
+
+    /// A port nothing listens on: bound, then released.
+    fn closed_port_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/api/v1")
+    }
+
+    #[tokio::test]
+    async fn a_full_buffer_drops_the_oldest_and_counts_them() {
+        let sink =
+            IngestBufferSink::new(&closed_port_url(), "invented-token".into(), 3).expect("sink");
+        // The listener is down: every record keeps its observations.
+        assert!(sink.record(vec![observation(1), observation(2)]).await.is_err());
+        assert_eq!((sink.pending(), sink.dropped()), (2, 0));
+        assert!(sink.record(vec![observation(3), observation(4), observation(5)]).await.is_err());
+        assert_eq!((sink.pending(), sink.dropped()), (3, 2));
+        let kept: Vec<f64> = sink
+            .lock_buffer()
+            .expect("buffer")
+            .entries
+            .iter()
+            .filter_map(|(_, observation)| observation.values.used_percent)
+            .collect();
+        assert_eq!(kept, vec![3.0, 4.0, 5.0], "the newest survive, in order");
+        let seqs: Vec<i64> = sink
+            .lock_buffer()
+            .expect("buffer")
+            .entries
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect();
+        assert_eq!(seqs, vec![3, 4, 5], "numbering continues across drops");
+    }
+
+    #[test]
+    fn the_sink_refuses_unusable_coordinates_and_never_renders_its_token() {
+        assert!(IngestBufferSink::new("not a url", "t".into(), 1).is_err());
+        assert!(IngestBufferSink::new("file:///tmp/x", "t".into(), 1).is_err());
+        assert!(IngestBufferSink::new("http://127.0.0.1:1/api/v1", "  ".into(), 1).is_err());
+        let sink = IngestBufferSink::new(
+            "http://127.0.0.1:1/api/v1/",
+            "invented-secret-token".into(),
+            1,
+        )
+        .expect("sink");
+        let rendered = format!("{sink:?}");
+        assert!(!rendered.contains("invented-secret-token"), "{rendered}");
+        assert!(
+            rendered.contains("http://127.0.0.1:1/api/v1/account-limits/observations:batch"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn an_upload_carries_the_window_and_never_the_device() {
+        let upload = observation_upload(7, &observation(9));
+        let json = serde_json::to_value(&upload).expect("json");
+        assert_eq!(json["local_seq"], 7);
+        assert_eq!(json["account_id"], "claude:work-fixture");
+        assert_eq!(json["window_kind"], "rolling_5h");
+        assert_eq!(json["reset_basis"], "absolute");
+        assert!(json.get("device_id").is_none(), "{json}");
     }
 }

@@ -818,6 +818,20 @@ enum Commands {
         #[arg(long = "account-limits-agent", value_name = "AGENT")]
         account_limits_agent: Option<String>,
 
+        /// Record the limit observations through the daemon's ingest route
+        /// instead of a database (Account Limits Dashboard sink (b), AL2c):
+        /// the session listener's URL and the session token are read from
+        /// `AH_ACCOUNT_LIMITS_INGEST_URL` and `AH_ACCOUNT_LIMITS_INGEST_TOKEN`
+        /// (never from the command line) and removed from the agent's
+        /// environment. Requires `--account-limits-device-id` and
+        /// `--account-limits-agent`; excludes `--account-limits-database`.
+        /// Without the two variables nothing is recorded.
+        #[arg(
+            long = "account-limits-ingest",
+            conflicts_with = "account_limits_database"
+        )]
+        account_limits_ingest: bool,
+
         /// The session's first-response `ah agent monitor` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
@@ -859,7 +873,7 @@ enum Commands {
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
-                "monitor_bootstrap", "proxy_note",
+                "account_limits_ingest", "monitor_bootstrap", "proxy_note",
             ]
         )]
         remote_proxy: Option<String>,
@@ -1149,6 +1163,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             account_limits_database,
             account_limits_device_id,
             account_limits_agent,
+            account_limits_ingest,
             monitor_bootstrap,
             proxy_note,
             remote_proxy,
@@ -1230,6 +1245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_database,
                     account_limits_device_id,
                     account_limits_agent,
+                    account_limits_ingest,
                 },
                 monitor_bootstrap,
                 proxy_note,
@@ -1747,6 +1763,8 @@ struct AccountCacheCliArgs {
     account_limits_device_id: Option<String>,
     /// `--account-limits-agent`.
     account_limits_agent: Option<String>,
+    /// `--account-limits-ingest`.
+    account_limits_ingest: bool,
 }
 
 /// Where the ledger and its summary live under `--out-dir`.
@@ -1807,46 +1825,97 @@ fn build_account_cache_capture(
 }
 
 /// The MITM's limit-header recorder (Account Limits Dashboard AL2), writing
-/// to the daemon database `--account-limits-database` names. The three
-/// `--account-limits-*` flags go together; none of them records nothing.
+/// to the daemon database `--account-limits-database` names (sink (a)), or,
+/// with `--account-limits-ingest`, posting to the daemon's ingest route
+/// (sink (b), AL2c). The sink option, `--account-limits-device-id` and
+/// `--account-limits-agent` go together; none of them records nothing.
 fn build_account_limit_recorder(
     args: &AccountCacheCliArgs,
 ) -> Result<
     Option<std::sync::Arc<llm_api_proxy::account_limits::AccountLimitRecorder>>,
     Box<dyn std::error::Error>,
 > {
-    use llm_api_proxy::account_limits::{AccountLimitRecorder, DaemonDatabaseSink};
+    build_account_limit_recorder_with_env(args, |name| std::env::var(name).ok())
+}
+
+/// [`build_account_limit_recorder`], reading the ingest coordinates through
+/// `env` (the process environment in production).
+fn build_account_limit_recorder_with_env(
+    args: &AccountCacheCliArgs,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<
+    Option<std::sync::Arc<llm_api_proxy::account_limits::AccountLimitRecorder>>,
+    Box<dyn std::error::Error>,
+> {
+    use llm_api_proxy::account_limits::{
+        AccountLimitRecorder, AccountLimitSink, DaemonDatabaseSink, INGEST_BUFFER_CAPACITY,
+        IngestBufferSink,
+    };
     let invalid = |message: String| -> Box<dyn std::error::Error> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
     };
-    match (
-        &args.account_limits_database,
+    let sink_named = args.account_limits_database.is_some() || args.account_limits_ingest;
+    let (device_id, agent) = match (
+        sink_named,
         &args.account_limits_device_id,
         &args.account_limits_agent,
     ) {
-        (None, None, None) => Ok(None),
-        (Some(database), Some(device_id), Some(agent)) => {
-            let agent: ah_domain_types::AgentSoftware = agent
-                .parse()
-                .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
-            if device_id.trim().is_empty() {
-                return Err(invalid("--account-limits-device-id is empty".to_string()));
-            }
-            Ok(Some(std::sync::Arc::new(AccountLimitRecorder::new(
-                std::sync::Arc::new(DaemonDatabaseSink::new(
-                    database.clone(),
-                    ah_local_db::DEFAULT_TENANT_ID.to_string(),
-                )),
-                agent,
-                device_id.trim().to_string(),
-            ))))
+        (false, None, None) => return Ok(None),
+        (true, Some(device_id), Some(agent)) => (device_id, agent),
+        _ => {
+            return Err(invalid(
+                "--account-limits-database (or --account-limits-ingest), \
+                 --account-limits-device-id and --account-limits-agent must be given together"
+                    .to_string(),
+            ));
         }
-        _ => Err(invalid(
-            "--account-limits-database, --account-limits-device-id and --account-limits-agent \
-             must be given together"
-                .to_string(),
-        )),
+    };
+    if args.account_limits_database.is_some() && args.account_limits_ingest {
+        return Err(invalid(
+            "--account-limits-database and --account-limits-ingest exclude each other".to_string(),
+        ));
     }
+    let agent: ah_domain_types::AgentSoftware = agent
+        .parse()
+        .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
+    if device_id.trim().is_empty() {
+        return Err(invalid("--account-limits-device-id is empty".to_string()));
+    }
+    let sink: std::sync::Arc<dyn AccountLimitSink> = match &args.account_limits_database {
+        Some(database) => std::sync::Arc::new(DaemonDatabaseSink::new(
+            database.clone(),
+            ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        )),
+        None => {
+            // Sink (b): a launch whose sandbox reaches no session listener
+            // hands over no coordinates, and the session simply records
+            // nothing; the agent's launch never fails over it.
+            let url = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV);
+            let token = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
+            let (Some(url), Some(token)) = (url, token) else {
+                tracing::debug!(
+                    "account limits: --account-limits-ingest without the session listener's \
+                     coordinates in the environment; recording nothing"
+                );
+                return Ok(None);
+            };
+            match IngestBufferSink::new(&url, token, INGEST_BUFFER_CAPACITY) {
+                Ok(sink) => std::sync::Arc::new(sink),
+                Err(error) => {
+                    tracing::debug!(
+                        error = %format!("{error:#}"),
+                        "account limits: the ingest coordinates are unusable; recording nothing"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    Ok(Some(std::sync::Arc::new(AccountLimitRecorder::new(
+        sink,
+        agent,
+        device_id.trim().to_string(),
+    ))))
 }
 
 /// Run the credential broker process (TPWI **M20**).
@@ -2817,7 +2886,11 @@ async fn run_raw_tls_mitm_launch(
         .stdout(stdout)
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
-        .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir);
+        .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir)
+        // Account Limits AL2c: the limit-ingest capability is this wrapper's
+        // alone (`--account-limits-ingest`); the agent never inherits it.
+        .env_remove(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV)
+        .env_remove(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
     // An Agent Harbor launcher started this process to run the agent (it
     // marked it, `ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`): the agent
     // this starts is marked as started by this process, the agent's actual
@@ -10351,6 +10424,120 @@ timeline:
             assert!(
                 build_account_cache_capture(&partial, dir.path()).is_err(),
                 "{partial:?}"
+            );
+        }
+    }
+
+    /// Account Limits Dashboard AL2c: `--account-limits-ingest` builds the
+    /// buffer sink (b) from the two environment variables, never from the
+    /// command line; without them, or with an unusable URL, the launch
+    /// records nothing rather than failing; it excludes
+    /// `--account-limits-database`; and the wrapper's agent never inherits
+    /// the variables (the child command's `env_remove`, checked on the
+    /// source, since the spawn needs a whole launch).
+    #[test]
+    fn the_wrapper_keeps_the_ingest_capability_from_its_agent() {
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--account-limits-ingest",
+            "--account-limits-device-id=device-a",
+            "--account-limits-agent=claude",
+            "--",
+            "true",
+        ])
+        .expect("raw-tls-mitm-launch should accept --account-limits-ingest");
+        let Commands::RawTlsMitmLaunch {
+            account_limits_database,
+            account_limits_device_id,
+            account_limits_agent,
+            account_limits_ingest,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert!(account_limits_ingest && account_limits_database.is_none());
+        let args = AccountCacheCliArgs {
+            account_limits_device_id,
+            account_limits_agent,
+            account_limits_ingest,
+            ..AccountCacheCliArgs::default()
+        };
+        let coordinates = |name: &str| match name {
+            ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV => {
+                Some("http://127.0.0.1:41733/api/v1".to_string())
+            }
+            ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV => {
+                Some("invented-ingest-token".to_string())
+            }
+            _ => None,
+        };
+        let recorder = build_account_limit_recorder_with_env(&args, coordinates)
+            .expect("the ingest recorder builds")
+            .expect("a recorder");
+        let rendered = format!("{recorder:?}");
+        assert!(rendered.contains("IngestBufferSink"), "{rendered}");
+        assert!(
+            rendered.contains("http://127.0.0.1:41733/api/v1/account-limits/observations:batch"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("invented-ingest-token"), "{rendered}");
+        assert!(
+            build_account_limit_recorder_with_env(&args, |_| None)
+                .expect("no coordinates is no recording, not an error")
+                .is_none()
+        );
+        let unusable = |name: &str| match name {
+            ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV => Some("not a url".to_string()),
+            _ => Some("invented-ingest-token".to_string()),
+        };
+        assert!(
+            build_account_limit_recorder_with_env(&args, unusable)
+                .expect("an unusable URL is no recording")
+                .is_none()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--origin",
+                "93.184.216.34:443",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--account-limits-ingest",
+                "--account-limits-database=/tmp/daemon.sqlite",
+                "--account-limits-device-id=device-a",
+                "--account-limits-agent=claude",
+                "--",
+                "true",
+            ])
+            .is_err(),
+            "the two sinks exclude each other"
+        );
+        assert!(
+            build_account_limit_recorder_with_env(
+                &AccountCacheCliArgs {
+                    account_limits_device_id: None,
+                    ..args.clone()
+                },
+                coordinates
+            )
+            .is_err(),
+            "the ingest sink still needs the device id"
+        );
+        let source = include_str!("main.rs");
+        for variable in [
+            "ACCOUNT_LIMITS_INGEST_URL_ENV",
+            "ACCOUNT_LIMITS_INGEST_TOKEN_ENV",
+        ] {
+            assert!(
+                source.contains(&format!(".env_remove(ah_rest_api_contract::{variable})")),
+                "the agent's environment loses {variable}"
             );
         }
     }

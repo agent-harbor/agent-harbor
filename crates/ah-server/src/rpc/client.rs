@@ -201,6 +201,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::SendPrompt(r) => r.request_id,
                 ControlResponse::ReconcileFleet(r) => r.request_id,
                 ControlResponse::MintUiCredential(r) => r.request_id,
+                ControlResponse::MintSessionCapability(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -823,6 +824,72 @@ pub async fn reconcile_fleet_on_stream(
             String::from_utf8_lossy(&e.message)
         )),
         other => Err(format!("unexpected reply to ReconcileFleet: {other:?}")),
+    }
+}
+
+/// The limit-ingest capability of a session's capture wrapper (Account
+/// Limits Dashboard AL2c), as [`request_session_capability_on_stream`]
+/// returns it. `Debug` never renders the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionIngestCapability {
+    /// The session capability token (grants no data source). Never logged.
+    pub token: String,
+    /// The daemon's session listener (`http://127.0.0.1:<port>/api/v1`).
+    pub session_url: String,
+}
+
+impl std::fmt::Debug for SessionIngestCapability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionIngestCapability")
+            .field("token", &"<redacted>")
+            .field("session_url", &self.session_url)
+            .finish()
+    }
+}
+
+/// Account Limits Dashboard AL2c: ask a running daemon, on an
+/// already-connected control stream, for the limit-ingest capability of
+/// `session_id`'s capture wrapper, naming the accounts (`<agent>:<name>`)
+/// whose limit observations it may post. The daemon answers only a peer it
+/// attests as unsandboxed; a refusal (or a daemon that predates the request,
+/// which answers it as undecodable) comes back as `Err` with the reason.
+pub async fn request_session_capability_on_stream(
+    stream: &mut BoxedIpcStream,
+    session_id: &str,
+    limit_accounts: &[String],
+) -> std::result::Result<SessionIngestCapability, String> {
+    use ah_core::control_plane_wire::MintSessionCapabilityRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::MintSessionCapability(MintSessionCapabilityRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        limit_accounts: limit_accounts.iter().map(|account| account.as_bytes().to_vec()).collect(),
+    });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write MintSessionCapability: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read MintSessionCapability response: {e}"))?;
+    match resp {
+        ControlResponse::MintSessionCapability(r) if r.request_id == request_id => {
+            if !r.ok {
+                return Err(String::from_utf8_lossy(&r.error).into_owned());
+            }
+            let token = String::from_utf8(r.token)
+                .map_err(|_| "the daemon returned a token that is not UTF-8".to_string())?;
+            let session_url = String::from_utf8(r.session_url)
+                .map_err(|_| "the daemon returned a session URL that is not UTF-8".to_string())?;
+            Ok(SessionIngestCapability { token, session_url })
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!(
+            "unexpected reply to MintSessionCapability: {other:?}"
+        )),
     }
 }
 
