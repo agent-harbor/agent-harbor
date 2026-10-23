@@ -14174,6 +14174,48 @@ fn the_ingest_url_crosses_the_linux_sandbox_only_through_a_slirp_uplink() {
     );
 }
 
+/// Account Limits Dashboard AL2c, the default network posture: a default
+/// `ah claude` launch (no `--allow-network`) whose agent's LLM endpoint is
+/// its provider's default gets the restricted slirp uplink from the egress
+/// planner, so the ingest listener crosses as its per-port exception there
+/// too, not only under `--allow-network`. The plan is the one
+/// `sandbox_egress_plan` produces from the hosts `llm_endpoint_egress_hosts`
+/// derives, as the sandbox arm computes it. The integration test runs with
+/// `--allow-network` (a hermetic fixture provider cannot pass the default
+/// DNS allowlist), so this cell is what pins the default posture's half;
+/// that a per-port exception is reachable through the restricted uplink is
+/// `remote_llm_proxy_e2e.rs`'s `e2e_remote_proxy_works_under_default_linux_sandbox`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ingest_url_crosses_the_default_posture_sandbox() {
+    use ah_rest_api_contract::{ACCOUNT_LIMITS_INGEST_TOKEN_ENV, ACCOUNT_LIMITS_INGEST_URL_ENV};
+    let hosts = llm_endpoint_egress_hosts(None, &[], AgentSoftware::Claude);
+    assert!(
+        !hosts.is_empty(),
+        "premise: the default provider host is known"
+    );
+    let plan = sandbox_egress_plan(false, false, &[], &hosts);
+    let mut env = vec![
+        (
+            ACCOUNT_LIMITS_INGEST_URL_ENV.to_string(),
+            "http://127.0.0.1:41733/api/v1".to_string(),
+        ),
+        (
+            ACCOUNT_LIMITS_INGEST_TOKEN_ENV.to_string(),
+            "invented-ingest-token-al2c".to_string(),
+        ),
+    ];
+    assert_eq!(
+        carry_limit_ingest_into_sandbox(&mut env, plan.allow_internet),
+        Some(41733),
+        "the default posture carries the listener as a per-port exception"
+    );
+    assert_eq!(
+        env[0].1,
+        format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR)
+    );
+}
+
 /// Account Limits Dashboard AL2: `ah agent start` stamps this device's id on
 /// the `/prepare-session` binding of a stored-account launch the daemon
 /// registry tracks, so the proxy's passive limit recorder attributes the
