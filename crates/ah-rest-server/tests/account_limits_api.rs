@@ -171,7 +171,9 @@ async fn seed_registry(credentials: &CredentialsConfig) {
                 "accessToken": SECRET_MARKERS[0],
                 "refreshToken": SECRET_MARKERS[1],
                 "expiresAt": 4_102_444_800_000_u64,
-                "scopes": ["user:inference"]
+                // A `claude /login` grant always includes `user:profile`,
+                // which the usage collector requires (AL12).
+                "scopes": ["user:inference", "user:profile"]
             }}),
         ),
         (
