@@ -1,10 +1,10 @@
 ---
 title: Command Execution Tracing Design Rationale
 status: Draft
-last_updated: 2025-11-19
+last_updated: 2026-10-23
 ---
 
-<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact clearenv execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload -->
 
 # Command Execution Tracing Design Rationale
 
@@ -201,6 +201,138 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
   seen: its start is reported by the parent's spawn hook (after `posix_spawn`) or by the exec hook
   in the forked child (after `fork`), and its end, with its exit code, by the parent's `wait`
   hooks — the shim registers every child it forks or spawns for that.
+
+### 8. Propagation Cannot Be Escaped
+
+The hooks are not only an observer. The exec-time veto
+([Agent-Safety-Prompts.md](Agent-Safety-Prompts.md)), AgentHarborFS interposition and the sandbox
+interpose shim all rely on the same library being loaded into every process of the session, so a
+process that gets out from under it is a defect in all of them at once — not a gap to document per
+feature. The rule:
+
+> Every process image a hooked process starts — by any exec or spawn entry point the C library
+> exports — starts hooked, with the configuration its parent loaded with, whatever environment the
+> caller passes.
+
+The exceptions are the images and paths listed in the table at the end of this section, each with
+what covers it. Nothing else is an exception: not `env -i`, not `env -u LD_PRELOAD`, not
+`LD_PRELOAD= cmd`, not `unset` followed by an exec, not an `execve` with an empty `envp`, not a
+`clearenv()` followed by `execvp`.
+
+**The configuration is latched once, when the library loads.** Every library that registers with
+`stackable-hooks` declares, by name, the environment variables it reads its configuration from, and
+for each one whether it is **pinned** or **overridable**. At load, `stackable-hooks` copies the
+values it finds into a table that nothing in the process changes afterwards, next to the preload
+entries of the libraries that enabled propagation. For the command-trace shim:
+
+| Variable                                                                                               | Kind        | Why                                                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------------------ | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AH_SAFETY_EXEC_VETO`, `AH_SAFETY_EXEC_VETO_SOCKET`, `AH_SAFETY_EXEC_VETO_TIMEOUT_MS`, `AH_SESSION_ID` | pinned      | The veto set. `AH_SESSION_ID` selects the session's policy on the server, so a caller-chosen value could select another session's                                                                                          |
+| `AH_CMDTRACE_SOCKET` and the other trace endpoints                                                     | overridable | A nested `ah agent record` points its child at its own bridge, which relays upstream; the PTY spawner strips ambient trace variables on purpose. A removed or emptied value is restored; a caller's non-empty value stands |
+| `AH_CMDTRACE_PASSTHROUGH`, `AH_CMDTRACE_SKIP_REWRITE`                                                  | not latched | Managed by the shim's own rewrite (§ Runtime Modes), which sets and clears them deliberately                                                                                                                               |
+
+The veto has its **own** endpoint, `AH_SAFETY_EXEC_VETO_SOCKET`, so pinning it does not pin the
+trace socket with it: a nested recorder can take over tracing while every exec in its subtree is
+still judged by the session's policy server. The veto reads only its own set, never
+`AH_CMDTRACE_SOCKET`. The set is pinned **as a whole**: once a process has latched
+`AH_SAFETY_EXEC_VETO` on, every variable in the set is pinned at the value it had at load, absences
+included, so a caller cannot add a socket or a session id the launcher left out — an armed veto with
+no socket refuses, as it does today. A process that loaded with the veto off may have one armed for
+its children by a caller (arming only adds a check), and its children then keep that one.
+AgentHarborFS and the sandbox interpose shim declare their own variables
+the same way, and on macOS `AH_SANDBOX_TOOLS_DIR` is pinned.
+
+**Every child environment is rebuilt from the table.** Whatever `envp` the caller passes — the
+process's `environ`, a modified copy, an empty one, `NULL` — the child receives it with:
+
+- each pinned variable set to its latched value, and each overridable one restored when the caller
+  removed or emptied it;
+- the preload variable containing every registered library, **merged** with whatever else the
+  caller listed there rather than replacing it, so a user's own preload entries survive;
+- in a veto-armed process, `LD_AUDIT` removed: an audit module can rebind `execve` around the shim.
+
+The rebuild runs in the child of a `vfork` too, so it allocates nothing: the table and a buffer
+sized for it are prepared at load. The two macOS withholdings in § 7 (an image that cannot take the
+shim, and the `#!/usr/bin/env` rewrite) are decisions about the target image, taken after the
+rebuild; they are unchanged.
+
+**The library a child loads is the session's own copy.** An `LD_PRELOAD` entry the dynamic linker
+cannot open is skipped with a warning and the program runs unhooked, so the entry must not name a
+file the session's own commands can remove — a shim under `target/debug/deps` is one `cargo clean`
+from gone. The launcher copies each registered library into the session's state directory before
+the agent starts and latches those paths, and before every exec a veto-armed hook checks that the
+latched file is still the same file with the same content (device, inode, size and modification
+time, against what the hook recorded when it loaded) — a copy replaced or rewritten in place fails
+as surely as a removed one. If it is not, the exec is **refused** with a refusal line naming the
+library: a session that can no longer hook its children stops loudly rather than carrying on
+unchecked.
+
+**A veto-armed hook does not start a shell it cannot hook.** The `PATH` a session started with is
+not the one it keeps (`nix shell`, direnv, a new `~/.local/bin/sh`), so which image `sh` names can
+change after anything was measured. Before a veto-armed process execs a shell — an image whose name
+is `sh`, `bash`, `zsh`, `dash`, `ksh`, `ash` or `busybox` — the hook judges the target image the
+way § 7 does on macOS: on Linux, an image with no `PT_INTERP`, a `PT_INTERP` other than the dynamic
+linker this process was loaded by, or another ELF class or machine cannot load this library. Such an
+exec is **refused** with a refusal line naming the image, instead of starting a shell whose
+commands would meet no veto. On macOS the judgment is taken after the SIP rewrite (§ 7), so it refuses only a shell the rewrite has no replacement for.
+
+**Every exported exec and spawn entry point is hooked, and the ones whose internal call reaches the
+kernel through a C-library-internal symbol are re-implemented over the hooked ones.** glibc's
+`execv`, `execvp`, `execl`, `execle`, `execlp`, `fexecve`, `system`, `popen`, `wordexp` (command
+substitution) and `pidfd_spawn`/`pidfd_spawnp` (2.39 and later) call `__execve`, `__posix_spawn` or
+`__spawni` internally, so the propagation layer's `execve` and `posix_spawn` hooks never see the
+exec they make — measured on glibc 2.42: `execl("/bin/sh", …)` execs with the caller's environment
+untouched. Passing these calls through is therefore not neutral; it is an escape. The hooks
+implement each one as the C library documents it (`PATH` search, the `ENOEXEC` retry through
+`/bin/sh`, `system`'s signal handling, `popen`'s pipe, `wordexp`'s `WRDE_NOCMD`) on top of the
+hooked `execve` and `posix_spawn`, which apply the rebuild. The full set: `execve`, `execv`,
+`execvp`, `execvpe`, `execl`, `execle`, `execlp`, `execveat`, `fexecve`, `posix_spawn`,
+`posix_spawnp`, `pidfd_spawn`, `pidfd_spawnp`, `system`, `popen`, `wordexp`. A `vfork` child's exec
+goes through the same hooks. `posix_spawn_file_actions_addchdir_np` and `addfchdir_np` are hooked
+too, and record the directory on the file-actions object, so a spawn's relative operands are judged
+against the directory the child will run in (Rust's `Command::current_dir` takes this path). A
+destructive-class spawn whose directory cannot be known — an `addfchdir_np` on a descriptor that no
+longer resolves — is refused.
+
+**What a preload cannot reach, and what covers it.** These are the only exceptions to the rule:
+
+| Escape                                                                                                                            | Why the library cannot reach it                                                | What covers it                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| An image that cannot load the shim — statically linked, another C library (musl), another ELF class — and its descendants         | No dynamic linker runs, or one that cannot load this library                   | Its own exec is judged in its parent's hook. A **shell** of this kind is refused at exec by a veto-armed hook (above), and the session's propagation self-test ([Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) § Enforcement self-test) runs through it and fails. Other descendants: [Static-Binary-Command-Interception.md](Static-Binary-Command-Interception.md) (Linux x86_64), not yet wired to the veto |
+| A path that does not resolve in the child (`chroot`, `nsenter -m`, `unshare -m`)                                                  | The latched library path names nothing in the child's mount namespace          | The same: the wrapper's own exec is judged, its payload is not                                                                                                                                                                                                                                                                                                                                                     |
+| A raw `execve` system call from a dynamic image (`syscall(SYS_execve, …)`, inline assembly, Go)                                   | It never calls the C library                                                   | The static-binary mechanism; open on the veto path                                                                                                                                                                                                                                                                                                                                                                 |
+| A set-ID image (`AT_SECURE`), and every process it starts                                                                         | The dynamic linker drops the preload, and `sudo`'s `env_reset` clears it again | Its own exec is judged in its parent's hook; its payload is not                                                                                                                                                                                                                                                                                                                                                    |
+| A removal that never execs: a shell builtin `rm` (zsh `zmodload zsh/files`, bash `enable -f`), a busybox applet run in-process    | There is no exec to hook                                                       | Nothing in this library. The session's own shell is measured by the propagation self-test                                                                                                                                                                                                                                                                                                                          |
+| A command delivered to another process tree (`ssh`, `systemd-run`, a container `exec`, Agent Harbor's own remote command routing) | The receiving tree was never started by a hooked process                       | Nothing in this library                                                                                                                                                                                                                                                                                                                                                                                            |
+| macOS: an image that cannot take the shim (§ 7), and every SIP-protected image                                                    | dyld kills or ignores the insertion                                            | The path rewrite onto the shipped sandbox tools (`stackable_hooks::sip_rewrite`), which must cover every shell an agent can resolve                                                                                                                                                                                                                                                                                |
+
+A row leaves this table only when a test proves the covering mechanism end to end. What the safety
+gate does about the rows still in it is [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md)'s
+business, not this library's.
+
+**Verification.** `crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs`
+starts a traced, veto-armed shell and, for every row of the matrix below, has it start a child that
+tries to remove a canary through a recording stub named by absolute path. A row passes only if the
+child's `CommandStart` reaches the recorder **and** the veto refuses the removal with the canary
+intact, so a library that loads but has lost its configuration fails the row. Each row is also run
+from a parent without the shim, where the stub must be reached: that proves the row really removes
+something.
+
+- `env -i`, `env -u LD_PRELOAD`, `LD_PRELOAD=` and `unset LD_PRELOAD` before the exec; each pinned
+  variable redirected or unset (the refusal must still come from the session's server); `LD_AUDIT`
+  set;
+- `execve` and `posix_spawn` with an empty `envp` and with a `NULL` `envp`;
+- `execv` and `execvp` after `clearenv()`;
+- `execl`, `execle` (empty environment), `execlp`, `fexecve`, `system`, `popen`, `wordexp`,
+  `pidfd_spawn`, `pidfd_spawnp`, `vfork` + `execve`;
+- an explicit dynamic-linker invocation (`ld-linux-*.so /path/to/stub-rm …`);
+- `sh -c`, `bash -c` and `env -i bash -c`, each started by any of the above, starting the removal in
+  turn;
+- the session's copy of the library removed between two execs: the second is refused;
+- a user preload entry listed before the exec, which must still be present in the child.
+
+The macOS half of the matrix — the SIP shells reached through the rewrite — is the same file under
+`target_os = "macos"`.
 
 ## Verification Strategy
 

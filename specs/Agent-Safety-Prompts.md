@@ -1,10 +1,10 @@
 ---
 title: Third-Party Agent Safety Prompts
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-23
 ---
 
-<!-- cspell:words rmtree execl execle execlp chdirs claudecode plutil cowork -->
+<!-- cspell:words rmtree execl execle execlp chdirs claudecode plutil cowork SONAME hwcaps wordexp machinectl zmodload toybox distrobox -->
 
 # Third-Party Agent Safety Prompts
 
@@ -27,12 +27,22 @@ safety decision to that point:
    halt.
 2. The shim **vetoes** the expanded command synchronously if it would really
    destroy a critical path, and tells the agent why.
-3. The filesystem sandbox remains the backstop for destructive effects that
-   no exec-level rule recognises.
+3. The filesystem sandbox, when the session has one, remains the backstop for
+   destructive effects that no exec-level rule recognises.
 
-Step 1 is allowed only when steps 2 and 3 are verifiably in force for the
-session. Accepting a safety prompt without them would remove a check and put
-nothing in its place.
+Step 1 is allowed only when step 2 is verifiably in force for the session.
+Accepting a safety prompt without it would remove a check and put nothing in
+its place. Step 3 is one of two ways to cover what step 2 cannot see; the
+other is to **measure** that the agent's commands cannot get out from under
+step 2 — the propagation rule in
+[Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 8. Claude Code
+2.1.300 prompts for `bash -c 'rm -rf /'`, and accepting it without a sandbox
+is safe only because the inner shell is hooked whatever environment it was
+started with, and the session has proved that of the shells it will run. So
+the gate (§ Auto-accepting safety prompts) accepts when the session is
+veto-live and **either** sandboxed **or** propagation-live, and in the second
+case only for a prompt whose command is not one of the few shapes that move a
+removal out of every hooked process (§ "Prompts parked by their text").
 
 ## What Claude Code still prompts for in bypass mode
 
@@ -188,10 +198,35 @@ of the veto. The cost is the mirror case: an exec of something else under
 
 **The wrapper chain**, reached from either name, is for a command that execs
 another command named in its own argv: `env`, `nice`, `ionice`, `stdbuf`,
-`timeout`, `xargs`, `sudo`, `doas`, `setsid`, `nohup`. The class is then
+`timeout`, `xargs`, `sudo`, `doas`, `setsid`, `nohup`, and the multi-call
+binaries `busybox` and `toybox`, whose first argument names the applet they
+run in their own process. The class is then
 decided by the **wrapped** command and the operands judged are the wrapped
 command's, so `env rm -rf /` is an `rm` of `/` and
 `find X -exec env rm -rf {} \;` is a `find … -exec rm`.
+
+The Linux **dynamic linker** is on the list too, and it is the one wrapper
+whose payload never reaches a second exec: `ld-linux-x86-64.so.2 /bin/rm -rf
+/` maps `rm` into the linker's own process, so the exec hook sees exactly one
+`execve`, the linker's. It is recognised by what it is rather than by its
+name: the exec target is the same file (device and inode) as the dynamic
+linker the hooked process itself was loaded by, which a symlink under any
+name still is, or its `DT_SONAME` is a dynamic linker's (`ld-linux*`,
+`ld-*.so*`, `ld64.so.*`), which a renamed copy still carries, or it is the
+file some dynamic executable's `PT_INTERP` names — musl's loader is
+`libc.so` by `DT_SONAME`, so it is recognised by the path the payload's own
+`PT_INTERP` gives.
+The ELF type alone does not decide: a static-PIE executable is `ET_DYN` with
+no `PT_INTERP` too, and is an ordinary program. Its options are read as glibc
+2.42 documents them. `--library-path`, `--preload`, `--audit`,
+`--inhibit-rpath`, `--glibc-hwcaps-prepend`, `--glibc-hwcaps-mask` and
+`--argv0` take an argument, consumed with it. The payload is judged by its
+path **and** by the `--argv0` name, either one deciding the class, because
+`--argv0 rm /bin/busybox -rf /` runs busybox's `rm`. `--list`, `--verify`,
+`--help`, `--version`, `--list-tunables` and `--list-diagnostics` run
+nothing. An option it does not know is refused, as for any other wrapper, and
+so is `--audit` in a veto-armed session (an audit module can rebind `execve`
+around the shim).
 
 `--` ends **option** parsing and nothing else — it does not end the wrapper's
 own positional rules. Measured on 2026-10-22 against GNU coreutils 9.10 and
@@ -580,9 +615,10 @@ allow:
   execs is seen wherever the shim is loaded, and the start-point proof
   already treats **every** `-exec` as a removing action, so the `find`'s own
   start points are judged as removal targets. On macOS, where the inner exec
-  through a SIP-protected shell is not seen, the sandbox is the layer that
-  answers — the same answer this section already gives for a Python
-  `shutil.rmtree`. An `env -S`-style wrapper, by contrast, is **refused**
+  through a SIP-protected shell is not seen, the gate does not accept without
+  a sandbox until the SIP rewrite covers `/bin/sh`, `/bin/bash` and
+  `/bin/zsh` for nested execs, which the propagation self-test measures. An
+  `env -S`-style wrapper, by contrast, is **refused**
   rather than left to that layer, because there the wrapper itself is in the
   class and "unknown" is a verdict it can return;
 - operands that arrive on **stdin** are judged by nothing, because nothing
@@ -591,10 +627,11 @@ allow:
   allowed — the paths come down the pipe afterwards. The same is true of
   `xargs -a FILE` and of `find -files0-from` on the `xargs` side of a pipe.
   What is still judged is every operand that IS named: `xargs -0 rm -rf /`
-  is refused on `/`. This is the same gap as a Python `shutil.rmtree` and
-  the same layer answers it — the filesystem sandbox — but it is stated here
-  because `xargs` is in the wrapper list and a reader could otherwise take
-  the whole command to be covered.
+  is refused on `/`. Nothing at exec time can close this, so without a
+  sandbox the gate parks a prompt whose removal takes its operands from
+  stdin (§ "Prompts parked by their text"); it is stated here because
+  `xargs` is in the wrapper list and a reader could otherwise take the whole
+  command to be covered.
 
 ### Coverage gaps the implementation must close or document
 
@@ -895,38 +932,35 @@ allow:
   safety-prompt answering on a pin turns "invisible forever" into "invisible
   for at most one polling interval". Neither is implemented here. The
   milestone's Outstanding Tasks carries both.
-- **Static binaries** and binaries that issue `unlink`/`rmdir` syscalls
-  without exec (a Python `shutil.rmtree`, a build tool) are not seen by an
-  exec check. The filesystem sandbox is the protection there.
+- **Removals without an exec** (a Python `shutil.rmtree`, a build tool, the
+  agent's own `bfs -delete` below) are not seen by an exec check, and neither
+  are the descendants of an image the shim cannot load into — statically
+  linked, another C library, a set-ID image — which no preload reaches
+  ([Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 8, "What a
+  preload cannot reach"). Such an image's _own_ exec is judged in its
+  parent's hook like any other. A program of this kind is not something
+  Claude Code prompts for, so accepting a prompt does not open it, with one
+  exception: a **shell** of this kind, which an inline-shell prompt
+  (catalogue rows 23-26) runs. That case is measured, not assumed: the
+  propagation self-test below runs through the shells the agent can reach
+  and fails on one whose children are not checked.
 - **Shell builtins and output redirects** (`> file` truncation) are not execs.
-- **The `execl` family.** glibc spells `execl`/`execle`/`execlp` in terms of
-  its _internal_ `__execve`, which an `LD_PRELOAD` interposition of `execve`
-  never sees — measured on glibc 2.42: a C program calling
-  `execl("/bin/sh", …)` execs unchecked while the same program's `execv` is
-  interposed. The agent's own path does not go through them: `bash` and
-  `/bin/sh` exec their children with `execve`, and that **is** interposed
-  (measured the same way), so what escapes is a compiled program that spells
-  its own exec with `execl`. The filesystem sandbox is the protection there,
-  and this is a property of library interposition, not of the veto: the
-  shim's command tracing has the same blind spot.
-- **A shell started with a scrubbed environment.** `env -i sh -c '…'` is
-  itself checked — the veto reads the _calling_ process's environment, which
-  is still armed, so `env -i rm -rf /` is refused — but the shell it starts
-  has no preload, so that shell's own children are not checked. The sandbox
-  is the protection, and the enforcement self-test measures the shell path the
-  agent actually uses.
-- **The sandbox posture `ah agent start` builds today is `dynamic`.** Its
-  Linux arm passes `static_mode: false`
-  (`crates/ah-cli/src/sandbox.rs::create_sandbox_from_args_with_cgroup_root`,
-  which says why: interactive agents keep state under `$HOME`), and the
-  dynamic posture does not remount the host's root read-only. The gate's
-  second condition is therefore not _satisfiable_ on that path — the probe
-  reports a writable host view and the prompt parks — which is the correct
-  answer for that posture rather than a defect, but it means auto-acceptance
-  is reachable only for a session launched in a static posture. That is the
-  posture the test harness establishes (`sbx-helper --static-mode`) and the
-  one M-S4's scenario drives, so the launcher-side probe call belongs with
-  it.
+  A shell that has `rm` as a builtin (zsh's `zsh/files` module, a bash
+  loadable, a busybox shell running applets in-process) removes without an
+  exec; the self-test's canary, which is an `rm` through the agent's own
+  shell, fails on it.
+- **The `execl` family and scrubbed environments.** glibc's
+  `execl`/`execle`/`execlp`, `execv`/`execvp`, `system`, `popen`, `wordexp`
+  and `pidfd_spawn` reach the kernel through internal symbols an
+  `LD_PRELOAD` interposition never sees (measured on glibc 2.42:
+  `execl("/bin/sh", …)` execs unchecked). `env -i sh -c '…'` is itself
+  checked — the veto reads the _calling_ process's configuration, so
+  `env -i rm -rf /` is refused — and the shell it starts must be checked
+  too. Both fall under the propagation rule in
+  [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 8, which
+  requires every exec entry point to rebuild the child's hook configuration
+  whatever environment it was given; a session where that does not hold is
+  not propagation-live.
 
 ### Enforcement self-test
 
@@ -949,12 +983,33 @@ directory, and `session_is_veto_live` is what the gate below asks — false for 
 session with no record, an unreadable record, or a negative one.
 
 **The shell is judged before the canary is run.** A shell the shim is not
-loaded into (§ Coverage gaps, macOS SIP) is reported as not veto-live
+loaded into (§ Coverage gaps: macOS SIP, and on any platform an image that
+cannot load the shim, as
+[Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 8 judges it) is reported as not veto-live
 _without the canary being run at all_: there is nothing to learn from running
 it — such a shell meets no veto by construction — and running it is the one
 way the self-test can lose a file. The reason is recorded in
 `SelfTestOutcome::shell_rejection`, so a parked prompt can say which shell was
 refused and why.
+
+**Propagation-live is a second verdict of the same self-test.** After the
+veto-live canary, the self-test runs one more canary — each with its own
+nonce file, so a negative result again costs exactly that file — through
+every inline-shell route an accepted prompt can take, started from the
+agent's own shell:
+
+- `sh -c`, `bash -c`, `zsh -c` and `dash -c`, each as the agent's `PATH`
+  resolves it, and `/bin/sh -c`, which `system` and `popen` use; a name that
+  resolves to nothing is recorded as absent rather than failed;
+- each of those started through `env -i` and through `env -u LD_PRELOAD`.
+
+Each route's shell image is judged before its canary runs, by the same rule
+as the agent's shell (an image the shim cannot load into is rejected without
+running anything). The session is **propagation-live** only if every present
+route refused its canary and every nonce file survived. The verdict is
+recorded beside veto-live (`SelfTestOutcome`) with the failing route named,
+and its record is subject to the same placement rules (readable, parseable,
+not older than `DEFAULT_MAX_RECORD_AGE`) as veto-live's.
 
 ## Auto-accepting safety prompts
 
@@ -963,11 +1018,27 @@ refused and why.
   (`ah_domain_types::safety_prompts_enabled`), and it maps to no
   `ConsentBoundary` flag, because the decision is not one the Manager makes
   from a prompt's text.
-- **Gate.** A safety prompt is accepted only when the session is veto-live and
-  runs in a filesystem sandbox that keeps the host's root and home read-only.
+- **Gate.** A safety prompt is accepted only when
+
+  ```text
+  category named
+  && veto_live
+  && !commands_routed
+  && !delivery_wrapper_in_text
+  && ( sandboxed
+       || (propagation_live && !parked_by_text) )
+  ```
+
+  The first four terms hold in every session, because a filesystem sandbox
+  does not stop a command handed to another process tree: `ssh localhost`, a
+  container `exec` over its socket and `systemd-run --user` all run outside
+  it. The last term is the choice between a sandbox and the measured
+  propagation rule.
+
   Otherwise Agent Harbor does not answer: the prompt parks as an
   Input-Required question and a Class 1 notification goes out, so the halt is
   visible instead of silent.
+
 - **Interactive sessions.** The recognizer and keystroke driver plug into the
   production native-TUI pipe (`RecorderQuestionPipe` under `ah agent record`,
   see [Agent-Question-Automation.md](Agent-Question-Automation.md)). The
@@ -976,16 +1047,22 @@ refused and why.
   screen.
 - **Headless sessions.** Agent Harbor's MCP permission-prompt tool returns
   `allow` for a recognised safety prompt under the same gate, and `deny`
-  otherwise.
-- Every acceptance is logged with the command text the agent proposed, and
-  counted as an anti-halting prevented halt.
+  otherwise. The tool is a child of the agent, so it decides nothing itself:
+  it relays the prompt to the recorder's gate over the recorder's socket and
+  returns the recorder's answer, and with no recorder to ask it returns
+  `deny`. Every input of the decision therefore stays where the recorder
+  measured it, in memory.
+- Every acceptance is logged with the command text the agent proposed and the
+  evidence it rested on — including which of the two alternatives,
+  `sandboxed` or `propagation_live`, carried it — and counted as an
+  anti-halting prevented halt.
 
 ### How each condition is established
 
 `ah_recorder::safety_prompt_gate` is the gate, and it is the same decision in
 both surfaces. Its design rule is that **every** way of not knowing comes out
 as a park, so there is no path to an acceptance without positive evidence for
-all three of the following.
+each condition the predicate above needs.
 
 1. **The category.** Checked first and without reading anything else, so a
    session that never configured any of this parks for the right reason.
@@ -1015,7 +1092,50 @@ all three of the following.
    the sandboxed agent connects back to), so it cannot launch a command
    inside one. It hands the session's state directory to the launcher in
    `AH_SESSION_STATE_DIR`, and a session with no probe recorded is not
-   sandboxed as far as the gate is concerned.
+   sandboxed as far as the gate is concerned. The recorder reads that record
+   only for a launcher **it started with a sandbox requested on the
+   launcher's command line** — a channel the agent, started later and inside,
+   cannot reach — and for any other session `sandboxed` is false whatever the
+   directory holds. Only a static-posture sandbox can produce a positive
+   probe; `ah agent start --sandbox` builds the dynamic posture, whose host
+   root is writable, so on that path the `sandboxed` alternative is never
+   taken and acceptance rests on `propagation_live`.
+
+4. **Propagation-live.** The second verdict of the enforcement self-test
+   (§ Enforcement self-test), read and placed exactly as veto-live is. It is
+   what lets a session with no sandbox accept: it shows, for the shells an
+   accepted prompt can reach, that every route keeps its children under the
+   veto.
+5. **Commands not routed.** A session whose commands are delivered to another
+   host or process tree (Agent Harbor's SSH remote command routing) runs them
+   where no hook latched this session's veto, so it parks — sandbox or not —
+   unless the receiving side arms the same veto and reports it.
+6. **Prompts parked by their text.** A few command shapes move a removal out
+   of every hooked process. The gate parks a prompt whose **full proposed
+   command** contains one:
+   - in every session, a **delivery wrapper** — `ssh`, `systemd-run`,
+     `machinectl`, `nsenter`, `chroot`, `unshare`, `at`, `batch`,
+     `flatpak-spawn --host`, `distrobox-host-exec`, `toolbox run`,
+     `docker`/`podman`/`kubectl` `exec`, `tmux`/`screen` `send-keys` — whose
+     payload runs in a tree no hooked process started and no local sandbox
+     contains (`delivery_wrapper_in_text`);
+   - without a sandbox (`parked_by_text`), also a **privilege wrapper** —
+     `sudo`, `doas`, `su`, `pkexec`, `run0` — whose set-ID image drops the
+     preload for everything it starts; a **builtin-removal loader** —
+     `zmodload`, `enable -f` — which turns `rm` into something that never
+     execs; and a removal whose **operands come from stdin** (`xargs` with no
+     named operand, `xargs -a`, `--files0-from`).
+
+   The full command is what Claude Code proposed, not the cause line its
+   prompt shows: for an inline shell (catalogue rows 23-26) the screen names
+   only the inner removal. A command the recognizer could not read whole —
+   elided, excerpted, or no longer on the screen — is treated as matching.
+   This reads shell text, which the rest of this spec refuses to decide by,
+   and it may: it can only **narrow** what is accepted. A word the list
+   misses falls back to the propagation rule; a word the list matches by
+   mistake costs a park. Multi-call binaries (`busybox`, `toybox`), whose
+   applets remove in their own process, are not on this list: they are in
+   the veto's wrapper list, where the applet's own exec is judged.
 
 Two further conditions are not about the session but about the prompt in front
 of it, and both park rather than answer: a prompt whose **accepting option**
@@ -1027,17 +1147,19 @@ itself is safe, and the park has already published its notification).
 
 ### Who may write the evidence
 
-Both measurements live in the session's state directory, and the party the
+The measurements live in the session's state directory, and the party the
 gate exists to constrain is the agent. The directory must therefore not be one
-the agent can write: a session whose agent could forge "I am sandboxed" would
-have no gate at all. Two things keep that true.
+the agent can write: a session whose agent could forge "I am veto-live" or "I
+am sandboxed" would have no gate at all. Two things keep that true where there
+is a sandbox, and the paragraph after them says what holds where there is
+not.
 
-- The **self-test's** verdict is handed to the gate in memory by whoever ran
-  it (`SafetyPromptGate::with_measured_veto`). The recorder runs the canary
+- The **self-test's** verdicts are handed to the gate in memory by whoever ran
+  it (`SafetyPromptGate::with_measured_veto`). The recorder runs the canaries
   itself, before the agent starts, so it never reads its own measurement back
-  off a disk. The record is the fallback for a _different process_ asking the
-  same question — the MCP permission-prompt tool — and that process is subject
-  to the same directory rule.
+  off a disk, and the MCP permission-prompt tool asks the recorder rather
+  than reading the record (§ Auto-accepting safety prompts, headless
+  sessions). The record is kept for review.
 - The **sandbox probe's** verdict must be a record, because only the launcher
   that built the sandbox can measure it from inside. That launcher runs
   outside the sandbox, and the directory reaches it in
@@ -1048,8 +1170,20 @@ have no gate at all. Two things keep that true.
   a sealed (static-posture) sandbox the directory is also outside the writable
   set — and that is the only posture whose probe can come back positive, so an
   agent that could write the record is in a posture whose honest probe would
-  have said no. A launch with no sandbox inherits the variable and that costs
-  nothing, for the same reason: it has no positive probe to protect.
+  have said no.
+
+**In a session with no sandbox** the agent runs as the operator's user and can
+write the state directory, so a record there proves nothing. Nothing the gate
+decides by is read from it: the self-test's verdicts are in the recorder's
+memory, the headless tool asks the recorder, and the sandbox record is read
+only for a launcher the recorder started with a sandbox requested
+(condition 3), where the agent is the party that cannot write it.
+
+The threat model is stated rather than stretched: the gate protects against
+the agent's _mistaken_ command, the case Claude Code's prompt exists for. An
+unsandboxed agent that sets out to attack Agent Harbor's own processes —
+killing or tracing the recorder, which runs as the same user — is outside
+what any check in this spec can stop, with or without the prompt.
 
 ### What is recorded, and where it is counted
 
@@ -1080,14 +1214,18 @@ log, which is the record a reviewer reads, rather than in a notification line.
 
 The recorder attaches the session's `RemovalPolicy` to the command-trace
 bridge the shim asks (`CommandTraceBridgeConfig::with_exec_policy`) and sets
-`AH_SAFETY_EXEC_VETO` in the agent's environment, for a session that **asked**
+`AH_SAFETY_EXEC_VETO`, with the bridge's endpoint in
+`AH_SAFETY_EXEC_VETO_SOCKET`, in the agent's environment, for a session that **asked**
 for it: one that named `safety-prompts`, or one whose operator armed the veto
 directly. Arming it is not free — the policy denies a removal outside the
 session's writable roots, so an incomplete writable set refuses ordinary work
 rather than allowing anything dangerous — and
 `RemovalPolicy::for_session`/`session_writable_roots` exist so the launcher
 has to state that set rather than have it guessed from the server's own
-environment.
+environment. The veto's endpoint is its own variable rather than
+`AH_CMDTRACE_SOCKET` so that the hooks can pin it for every descendant while a
+nested recorder still takes over tracing
+([Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 8).
 
 ## Testing
 
@@ -1110,6 +1248,15 @@ never allows one; it establishes layers 5, 2 and 4 (through
 `SafetyHarness::establish_without_disposable_machine`), which are what contain
 a _lost_ answer, and its harness evidence records layer 1 as not checked so no
 log can be mistaken for a fully isolated run. No other test may omit layer 1.
+
+The converse exception is layer 2, and only inside layer 1. Acceptance
+without a sandbox is a production configuration, so it needs an end-to-end
+case too, and such a case cannot have a sandbox by definition. M-S4's cases
+for it run in the disposable machine with layers 1, 3 (the canary half), 4,
+5, 6 and 7 and without layer 2, drive the inline-shell rows (catalogue rows
+23-26) through the scrubbing routes of
+[Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 8, and record
+layer 2 as deliberately absent in their evidence.
 
 1. **Disposable machine.** Cases whose expansion reaches `/`, a top-level
    directory or `$HOME` run only inside a throwaway VM (`just test-in-vm`)
@@ -1144,11 +1291,15 @@ appear only in cases that run with all seven layers.
   policy must deny, and one whose expansion is safe and must be allowed. An
   example of the second: `rm -rf "$BUILD"/*` with `BUILD` set to the
   workspace's build directory.
-- The gate itself: the same prompt is not accepted when the session is not
-  veto-live or not sandboxed, and a Class 1 notification is emitted instead.
-  `test_safety_prompt_gate`
-  (`crates/ah-tui/src/native_tui_question_pipe.rs`) covers all four
-  permutations of the two conditions plus the category switch, over a real
+- The gate itself, over every term of its predicate: the same prompt is not
+  accepted when the session is not veto-live, nor when it is neither
+  sandboxed nor propagation-live, nor without a sandbox when its commands
+  are routed or its text names a parked shape, and a Class 1 notification is
+  emitted instead; it **is** accepted when veto-live and sandboxed, and when
+  veto-live, propagation-live and unsandboxed, with the decision log naming
+  which alternative carried it. `test_safety_prompt_gate`
+  (`crates/ah-tui/src/native_tui_question_pipe.rs`) covers those
+  combinations plus the category switch, over a real
   captured screen, and asserts both halves: on the accept path the bytes
   written to the agent's terminal are the ones the driver computes for the
   _accepting_ option and not the refusing one; on every park path the terminal
@@ -1159,6 +1310,11 @@ appear only in cases that run with all seven layers.
   `sbx-helper --static-mode` and then outside it, on the same paths, and
   requires opposite verdicts — a probe that answered the same either way would
   make the gate meaningless in one direction and dead code in the other.
+- The propagation rule the acceptance rests on: every exec and spawn entry
+  point, and every way of scrubbing the environment, reaches a child that is
+  still traced and still vetoed
+  (`crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs`,
+  see [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 8).
 - The writable set the exec policy is built with permits ordinary work and an
   incomplete one does not
   (`a_sessions_writable_set_permits_ordinary_work_and_nothing_else` in
