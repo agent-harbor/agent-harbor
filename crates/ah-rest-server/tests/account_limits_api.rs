@@ -48,7 +48,7 @@ use ah_rest_server::{
         UiCredentialKind,
     },
     dependencies::DefaultServerDependencies,
-    sdk_auth::SdkTokenIssuer,
+    sdk_auth::{LimitIngestBinding, SdkTokenIssuer},
 };
 use futures::{Stream, StreamExt as _};
 use reqwest::{StatusCode, header};
@@ -2022,15 +2022,21 @@ async fn e2e_session_token_writes_only_accounts_the_ledger_shows() {
 /// AL2c: a direct launch's capture wrapper holds a token the daemon minted
 /// for a session it has no row for. Its `limit_accounts` claim is its
 /// ledger: it writes `claude:work-a`, not `claude:work-b`, and, granting no
-/// data source, it reads nothing.
+/// data source, it reads nothing. Bound to the launcher's control
+/// connection, it is refused once its lease is released (the launch ended).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_a_limit_ingest_token_without_a_session_row_writes_only_its_named_accounts() {
     let server = start_server_with(None, Some(INGEST_DAEMON_DEVICE)).await;
-    let token = server
+    let grant = server
         .sdk_tokens
-        .mint_limit_ingest_token("agent-start-al2c-no-row", &["claude:work-a".to_string()])
+        .mint_limit_ingest_token(
+            "agent-start-al2c-no-row",
+            &["claude:work-a".to_string()],
+            LimitIngestBinding::Connection,
+        )
         .expect("mint a limit-ingest token");
-    let authorization = format!("AhSessionToken {token}");
+    let lease = grant.lease.clone().expect("a connection-bound token has a lease");
+    let authorization = format!("AhSessionToken {}", grant.token);
     let now = now_ms();
     let (status, body, _) = post_batch(
         &server,
@@ -2060,8 +2066,13 @@ async fn e2e_a_limit_ingest_token_without_a_session_row_writes_only_its_named_ac
     assert_eq!(status, StatusCode::UNAUTHORIZED, "it reads nothing: {body}");
     // Another daemon's token is not this daemon's.
     let foreign = SdkTokenIssuer::new_ephemeral()
-        .mint_limit_ingest_token("agent-start-al2c-no-row", &["claude:work-a".to_string()])
-        .expect("mint");
+        .mint_limit_ingest_token(
+            "agent-start-al2c-no-row",
+            &["claude:work-a".to_string()],
+            LimitIngestBinding::Detached,
+        )
+        .expect("mint")
+        .token;
     let (status, body, _) = post_batch(
         &server,
         &format!("AhSessionToken {foreign}"),
@@ -2069,6 +2080,25 @@ async fn e2e_a_limit_ingest_token_without_a_session_row_writes_only_its_named_ac
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // The launch ended: the daemon released the token's lease as the
+    // launcher's control connection closed (`ah_server::rpc::server`). The
+    // same token is refused from then on, and stores nothing.
+    let stored_before = history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await;
+    assert!(stored_before > 0, "the live token stored its observation");
+    assert_eq!(server.sdk_tokens.release_limit_ingest_lease(&lease), 0);
+    let (status, body, _) = post_batch(
+        &server,
+        &authorization,
+        &batch(now, vec![upload("claude:work-a", 4, now + 1, 13.0)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("launch has ended"), "{body}");
+    assert_eq!(
+        history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await,
+        stored_before
+    );
 }
 
 /// AL15: the ingest admits only a session, proxy or device credential. A GUI

@@ -291,18 +291,28 @@ pub(crate) fn ui_credential_minter_for(
 /// and names the accounts the wrapper may post limit observations for, and
 /// the URL of the token-only session listener it posts them to. The control
 /// socket calls it only for a peer
-/// `ah_server::rpc::server::authorize_ui_credential_peer` accepted.
+/// `ah_server::rpc::server::authorize_ui_credential_peer` accepted, and
+/// releases a connection-bound token's lease through the same issuer when
+/// the launcher's connection closes.
 pub(crate) fn session_capability_minter_for(
     issuer: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
     session_listener: SocketAddr,
 ) -> ah_server::rpc::server::SessionCapabilityMinter {
     let session_url = format!("http://{session_listener}/api/v1");
-    ah_server::rpc::server::SessionCapabilityMinter::new(move |session_id, accounts| {
-        let token = issuer
-            .mint_limit_ingest_token(session_id, accounts)
-            .map_err(|error| error.to_string())?;
-        Ok((token, session_url.clone()))
-    })
+    let releaser = Arc::clone(&issuer);
+    ah_server::rpc::server::SessionCapabilityMinter::new(
+        move |session_id, accounts, binding| {
+            let grant = issuer
+                .mint_limit_ingest_token(session_id, accounts, binding)
+                .map_err(|error| error.to_string())?;
+            Ok(ah_server::rpc::server::MintedSessionCapability {
+                token: grant.token,
+                session_url: session_url.clone(),
+                lease: grant.lease,
+            })
+        },
+        move |lease| releaser.release_limit_ingest_lease(lease),
+    )
 }
 
 /// Best-effort removal of a stale on-disk socket file before rebinding it.

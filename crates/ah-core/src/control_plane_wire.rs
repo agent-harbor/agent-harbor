@@ -383,6 +383,12 @@ pub struct MintSessionCapabilityRequest {
     pub session_id: Vec<u8>,
     /// The accounts (`<agent>:<name>`), each UTF-8.
     pub limit_accounts: Vec<Vec<u8>>,
+    /// `true`: the token lives only while this control connection is open
+    /// (the daemon revokes it when the connection closes), for a launcher
+    /// that waits for its sandboxed agent and holds the connection until
+    /// then. `false`: the token expires a day after minting, for a launcher
+    /// that replaces itself with the sandbox (macOS) and so cannot hold one.
+    pub bind_to_connection: bool,
 }
 
 /// Reply to [`MintSessionCapabilityRequest`]: the token and the session
@@ -664,6 +670,7 @@ mod tests {
                 request_id: 11,
                 session_id: b"session-fixture".to_vec(),
                 limit_accounts: vec![b"claude:work-fixture".to_vec()],
+                bind_to_connection: true,
             },
         ))
         .await;
@@ -690,6 +697,7 @@ mod tests {
             request_id: 1,
             session_id: Vec::new(),
             limit_accounts: Vec::new(),
+            bind_to_connection: false,
         })
         .as_ssz_bytes();
         assert_eq!(ingest[0], ui[0] + 1);

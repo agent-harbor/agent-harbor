@@ -853,10 +853,16 @@ impl std::fmt::Debug for SessionIngestCapability {
 /// whose limit observations it may post. The daemon answers only a peer it
 /// attests as unsandboxed; a refusal (or a daemon that predates the request,
 /// which answers it as undecodable) comes back as `Err` with the reason.
+///
+/// With `bind_to_connection` the token lives only while `stream` stays open:
+/// the caller keeps the stream for as long as the wrapper records, and the
+/// daemon revokes the token when it closes. Without it the token expires a
+/// day after minting (for a launcher that `exec`s into its sandbox).
 pub async fn request_session_capability_on_stream(
     stream: &mut BoxedIpcStream,
     session_id: &str,
     limit_accounts: &[String],
+    bind_to_connection: bool,
 ) -> std::result::Result<SessionIngestCapability, String> {
     use ah_core::control_plane_wire::MintSessionCapabilityRequest;
     let request_id: u64 = 1;
@@ -864,6 +870,7 @@ pub async fn request_session_capability_on_stream(
         request_id,
         session_id: session_id.as_bytes().to_vec(),
         limit_accounts: limit_accounts.iter().map(|account| account.as_bytes().to_vec()).collect(),
+        bind_to_connection,
     });
     req.write_to(stream)
         .await

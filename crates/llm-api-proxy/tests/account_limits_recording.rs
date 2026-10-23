@@ -1736,8 +1736,13 @@ async fn e2e_proxy_buffer_sink_flushes_to_session_listener() {
     let account = "claude:work-ingest";
     let token = daemon
         .sdk_tokens
-        .mint_limit_ingest_token("agent-start-al15-ingest", &[account.to_string()])
-        .expect("mint a limit-ingest token");
+        .mint_limit_ingest_token(
+            "agent-start-al15-ingest",
+            &[account.to_string()],
+            ah_rest_server::sdk_auth::LimitIngestBinding::Detached,
+        )
+        .expect("mint a limit-ingest token")
+        .token;
     let ingest = |url: &str| {
         vec![
             (

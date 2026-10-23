@@ -2335,30 +2335,70 @@ fn sandbox_daemon_session_access(
 /// launch that waits longer records no limits; it never fails over them.
 const LIMIT_INGEST_MINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The control connection on which the daemon minted a connection-bound
+/// limit-ingest token (milestone AL2c). The daemon revokes the token when
+/// this connection closes, so the launch holds it until its sandboxed agent
+/// (and with it the capture wrapper, which flushes before it exits) is gone;
+/// if the launcher dies, the kernel closes it. Nothing is ever sent on it
+/// again. Clones share the one connection, which closes with the last.
+#[derive(Clone)]
+pub struct LimitIngestLeaseConnection(
+    #[allow(
+        dead_code,
+        reason = "held open, never used: its closing is the revocation"
+    )]
+    std::sync::Arc<std::sync::Mutex<ah_ipc::BoxedIpcStream>>,
+);
+
+impl std::fmt::Debug for LimitIngestLeaseConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LimitIngestLeaseConnection")
+    }
+}
+
+/// Whether the limit-ingest token of a launch on this platform is bound to
+/// the launcher's control connection. The Linux namespace arm spawns its
+/// sandbox and waits for it, so it holds the connection for the session;
+/// the macOS Seatbelt arm `exec`s into its sandbox, which closes the
+/// connection (`O_CLOEXEC`) — and must: an inherited connection would hand
+/// the sandboxed agent a control channel the daemon attested as
+/// unsandboxed — so it takes a token that expires instead.
+const LIMIT_INGEST_BIND_TO_CONNECTION: bool = cfg!(target_os = "linux");
+
 /// Ask the local daemon (starting it, as the session's recorder would) for
 /// the limit-ingest capability of `session_id`'s capture wrapper, naming
 /// `account` (`<agent>:<name>`), over the control socket (milestone AL2c).
-/// `None`, with a debug line saying why, when the daemon cannot be reached in
-/// time or refuses.
+/// With `bind_to_connection`, also the connection the token lives on, which
+/// the caller must hold for the session. `None`, with a debug line saying
+/// why, when the daemon cannot be reached in time or refuses.
 async fn mint_limit_ingest_capability(
     session_id: String,
     account: String,
-) -> Option<ah_server::rpc::client::SessionIngestCapability> {
+    bind_to_connection: bool,
+) -> Option<(
+    ah_server::rpc::client::SessionIngestCapability,
+    Option<LimitIngestLeaseConnection>,
+)> {
     let mint = async {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
             .map_err(|error| format!("{error:#}"))?;
         let mut stream = ah_server::ensure_daemon_running(options)
             .await
             .map_err(|error| format!("{error:#}"))?;
-        ah_server::rpc::client::request_session_capability_on_stream(
+        let capability = ah_server::rpc::client::request_session_capability_on_stream(
             &mut stream,
             &session_id,
             std::slice::from_ref(&account),
+            bind_to_connection,
         )
-        .await
+        .await?;
+        let lease = bind_to_connection.then(|| {
+            LimitIngestLeaseConnection(std::sync::Arc::new(std::sync::Mutex::new(stream)))
+        });
+        Ok::<_, String>((capability, lease))
     };
     match tokio::time::timeout(LIMIT_INGEST_MINT_TIMEOUT, mint).await {
-        Ok(Ok(capability)) => Some(capability),
+        Ok(Ok(minted)) => Some(minted),
         Ok(Err(reason)) => {
             tracing::debug!(
                 %account,
@@ -2734,6 +2774,11 @@ pub struct LaunchAffinityState {
     /// runs on. Filled by `run` once the account's credential is projected;
     /// `None` records nothing.
     pub account_limits_recording: Option<crate::agent_launchers::AccountLimitsRecording>,
+    /// The control connection a sandboxed launch's connection-bound
+    /// limit-ingest token lives on (milestone AL2c,
+    /// [`LimitIngestLeaseConnection`]): held with the launch, so the daemon
+    /// revokes the token when the launch ends.
+    pub account_limits_ingest_lease: Option<LimitIngestLeaseConnection>,
 }
 
 /// Where a launched session's durable row lives.
@@ -9317,15 +9362,18 @@ impl AgentStartArgs {
     /// launch that is not capture-wrapped never uses the recording, so its
     /// device id is not resolved either.
     ///
-    /// Only a launch on the host records. A sandboxed launch runs its capture
-    /// wrapper inside the sandbox, and every sandbox profile hides
-    /// `daemon.sqlite` (`specs/Sensitive-Data-Sources.md` § "The sandbox
-    /// removes every other path"); a devcontainer or VM has no daemon
-    /// database of this host at all. Such a launch records nothing until the
-    /// proxy can flush to the daemon's ingest route instead (sink (b),
-    /// milestone AL15), rather than writing behind a mask.
+    /// A launch on the host records into the daemon database (sink (a)). A
+    /// sandboxed launch runs its capture wrapper inside the sandbox, where
+    /// every profile hides `daemon.sqlite` (`specs/Sensitive-Data-Sources.md`
+    /// § "The sandbox removes every other path"), so on Linux and macOS it
+    /// posts to the daemon's ingest route instead (sink (b), milestone AL2c)
+    /// with a limit-ingest token the daemon mints for it; on Linux that token
+    /// lives on a control connection this launch holds in
+    /// `launch_affinity.account_limits_ingest_lease`, so it dies with the
+    /// launch. A devcontainer or VM has no route to this host's session
+    /// listener and records nothing, rather than writing behind a mask.
     async fn account_limits_recording_for_launch(
-        &self,
+        &mut self,
         agent_software: AgentSoftware,
         projected_account: Option<&str>,
     ) -> Option<crate::agent_launchers::AccountLimitsRecording> {
@@ -9354,13 +9402,30 @@ impl AgentStartArgs {
                     .session_id
                     .clone()
                     .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
-                crate::agent_launchers::AccountLimitsRecording::for_session_listener(
-                    agent_software,
-                    projected_account,
-                    |account| mint_limit_ingest_capability(session_id, account),
-                    Self::proxy_limit_device_id,
-                )
-                .await
+                let lease = std::sync::Mutex::new(None);
+                let recording =
+                    crate::agent_launchers::AccountLimitsRecording::for_session_listener(
+                        agent_software,
+                        projected_account,
+                        |account| async {
+                            let (capability, connection) = mint_limit_ingest_capability(
+                                session_id,
+                                account,
+                                LIMIT_INGEST_BIND_TO_CONNECTION,
+                            )
+                            .await?;
+                            if let Ok(mut slot) = lease.lock() {
+                                *slot = connection;
+                            }
+                            Some(capability)
+                        },
+                        Self::proxy_limit_device_id,
+                    )
+                    .await;
+                // Held for as long as this launch runs; dropped with it.
+                self.launch_affinity.account_limits_ingest_lease =
+                    lease.into_inner().ok().flatten();
+                recording
             }
             target => {
                 // A devcontainer or VM runs the wrapper away from this host's
