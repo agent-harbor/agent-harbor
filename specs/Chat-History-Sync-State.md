@@ -2,7 +2,7 @@
 
 # Chat History Sync State: Per-Conversation Envelopes and Bodies
 
-**Status:** ✓ Implemented (HBR6; HBR7: the email resolution rules of §4.1.1 and the status model of §7.1) | ☐ Planned: the §10 live checks of questions 1 and 4 (2 and 3 answered on 2026-10-22); re-keying an email change by provider user id (§4.1.2), HBR7. Re-attribution (§6.5) was dropped on 2026-10-23  
+**Status:** ✓ Implemented (HBR6; HBR7: the email resolution rules of §4.1.1 and the status model of §7.1) and re-keying an email change by provider user id (§4.1.2, HBR7 phase 2, 2026-10-23) | ☐ Planned: the §10 live checks of questions 1 and 4 (2 and 3 answered on 2026-10-22). Re-attribution (§6.5) was dropped on 2026-10-23  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-cli` (`chat_history_cmd`), `electron-app` (`browser-automation/chat-history`)  
 **Related Specs:** [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md) (§3.3 schema, §6 backfill, "Moving history between devices"), [`CLI/chat-history.md`](./CLI/chat-history.md), [`Chat-History-Attribution-Repair.md`](./Chat-History-Attribution-Repair.md) (the one-time repair of wrong attributions), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md)  
 **Milestone:** HBR6 in [milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org)
@@ -179,10 +179,10 @@ Therefore:
   (ChatGPT `user.id`, Claude `account.uuid`). It is stored in
   `chat_sync_accounts.provider_user_id`, never in the key. A sweep whose
   email differs from the one stored for the same `provider_user_id` (an
-  email change) does not create a second account silently. As implemented,
-  it is `error` (`account-email-changed`) and records nothing. The planned
-  §4.1.2 changes this: when the match is unambiguous, the store re-keys the
-  account's rows to the new email and the sweep goes on.
+  email change) does not create a second account silently. When the match
+  is unambiguous, the store re-keys the account's rows to the new email and
+  the sweep goes on (§4.1.2); otherwise it is `error`
+  (`account-email-changed`) and records nothing.
 - **The profile name is never an account key.** A sweep for which no email
   can be resolved writes no sync state and ends `error`
   (`account identity unknown`); no conversation is read. This is expected to
@@ -286,10 +286,12 @@ the CLI, by the procedure of
 
 ### 4.1.2 Email changes: re-keying by provider user id
 
-> **Status:** ☐ Planned (HBR7, operator decision 2026-10-23). For ChatGPT
-> and Claude it replaces the `account-email-changed` stop of `sweep_with_host`
-> (`crates/ah-cli/src/chat_history_sync.rs`) when the match is
-> unambiguous. It resolves §10 question 5.
+> **Status:** ✓ Implemented (HBR7 phase 2, 2026-10-23; operator decision
+> 2026-10-23): `rekey_account` and `account_email_change`
+> (`crates/ah-local-db/src/chat_history/rekey.rs`) and `handle_email_change`
+> (`crates/ah-cli/src/chat_history_sync.rs`). For ChatGPT and Claude it
+> replaces the `account-email-changed` stop of `sweep_with_host` when the
+> match is unambiguous. It resolves §10 question 5.
 
 The account key is the email (§4.1). An account whose email changes at
 the provider would therefore become a second account, and its earlier
@@ -1510,7 +1512,7 @@ attributions. An account is **confirmed** when it has a
 the rules of §4.1.1, may come from a sweep that listed under a fallback
 email, so such a row confirms an account only as far as that sweep could.
 When that sweep recorded a provider user id, the re-key of §4.1.2 moves the
-account once the provider reports its real email (planned). Otherwise the
+account once the provider reports its real email. Otherwise the
 remedy is the one-time repair procedure (§6.5). An unconfirmed
 account that holds sessions is a
 `unconfirmed-account` attention entry, naming the profiles its sessions
@@ -1531,12 +1533,12 @@ the list agree. `conflictingAccountGroups` keeps its meaning. Such a
 group is either a wrong attribution or an email change. For a wrong
 attribution by an older release, the remedy is the one-time repair
 procedure (§6.5). For an email change at ChatGPT or Claude, it is the
-automatic re-key of §4.1.2 (planned), which merges such groups.
+automatic re-key of §4.1.2, which merges such groups.
 
 **Last sync.** An account's last sync is the newest `last_success_at`
 of its profiles, else the newest `fetched_at` of its sync rows.
 
-**Re-keys** (planned, §4.1.2). A recorded re-key needs nothing from the
+**Re-keys** (§4.1.2). A recorded re-key needs nothing from the
 user, so it is never an attention entry. `--details` lists the rows of
 `chat_account_rekeys` (section 8 of the detail view), and the JSON lists
 them as `accountRekeys`.
@@ -1559,7 +1561,7 @@ are frozen.
 | Two profiles list the same account   | One row per conversation (same `account_key`); reads go through either profile; a throttle seen through one profile stops the other's sweeps too             |
 | Two accounts share a profile name    | Different `account_key`s; no row, listing or completeness state is shared                                                                                    |
 | No account email resolvable          | The sweep is `error` (`account identity unknown`) and writes nothing                                                                                         |
-| Email change, user id unambiguous    | ChatGPT, Claude (planned, §4.1.2): the account is re-keyed to the new email in one transaction, then the sweep goes on                                       |
+| Email change, user id unambiguous    | ChatGPT, Claude (§4.1.2): the account is re-keyed to the new email in one transaction, then the sweep goes on                                                |
 | Email change, user id ambiguous      | The sweep is `error` (`account-email-changed`) and writes nothing (§4.1.2)                                                                                   |
 | Killed during a re-key               | The transaction is rolled back; the next sweep of the account re-keys (§4.1.2)                                                                               |
 | Store write fails                    | The sweep is `error` and stops, as in the domain spec §6.5; the row keeps its earlier state                                                                  |
@@ -1650,7 +1652,7 @@ servers):
 18. Claude, Grok and Gemini report empty reads and unparseable bodies
     explicitly.
 
-CLI end-to-end tests of the re-key of §4.1.2 (planned, HBR7; real `ah`,
+CLI end-to-end tests of the re-key of §4.1.2 (HBR7; real `ah`,
 real store, scripted host reporting a user id):
 
 19. A ChatGPT account and a Claude account, each listed under `O` with a
@@ -1730,7 +1732,7 @@ too.
    decision.
    **Decided 2026-10-23 (operator).** For ChatGPT and Claude, the store
    re-keys the account automatically by its provider user id when the
-   match is unambiguous, and the sweep goes on (§4.1.2, planned). An
+   match is unambiguous, and the sweep goes on (§4.1.2, implemented). An
    ambiguous match still stops the sweep. Gemini and Grok report no user
    id, so an email change there is a new account, and the old one keeps its
    conversations. There is no CLI command to move them (§6.5 was dropped).
@@ -2015,3 +2017,23 @@ key. Changes:
   should name the repair procedure in its default view.
 - The repair procedure's `apply` also drops the wrong account's rows that
   link no session, and its rehearsal is recorded there (§8 of that page).
+
+## Review notes (2026-10-23, implementation of HBR7 phase 2)
+
+- §4.1.2 is implemented as specified (`rekey.rs`, `handle_email_change`);
+  the "(planned)" markers of §4.1, §7.1, §8 and §9 were removed. Two
+  clarifications of what the text leaves open: in the §6.3 detection that
+  runs again after a collision, a set that holds the new key's sync row
+  drops an email-less member's row of the account `''` before the merge, so
+  the new key's row, with its listings, is the one that links the winner;
+  and condition 1 is checked after conditions 2 to 4, so an ambiguous match
+  is reported by its own condition first.
+- The sweep message of an ambiguous match names the failed condition
+  (`RekeyAmbiguity::describe`).
+- Found while writing §9 test 22: after a Gemini or Grok email change, the
+  provider lists the same conversations under the new key, and their reads
+  collide with the profile's sessions stored under the old email (§6.4), so
+  every later sweep of the profile ends `store-error`. §4.1.2 and test 22
+  do not cover it; it is recorded in
+  `issues/2026-10-23-gemini-and-grok-email-change-ends-every-sweep-store-error-on-the-first-read.org`
+  for §10 question 10. Test 22 lists the new account's own conversations.

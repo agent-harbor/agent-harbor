@@ -275,6 +275,9 @@ members = [
   "crates/ah-scheduled-tasks-runtime",
   # Manager-agent tool surface (Phase S.7 of Scheduled Tasks)
   "crates/ah-scheduled-tasks-tools",
+  # Screen Activity Archive layer 1: change detection and pixel-only window
+  # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
+  "crates/ah-screen-activity",
   "crates/ah-semantic-index",
   "crates/ah-server",
   "crates/ah-session-supervision",

@@ -16,8 +16,10 @@
 //!   lists every source the endpoint serves, for a session that has not ended;
 //! * a **UI credential**: the Electron GUI's token
 //!   (`Authorization: AhUiToken …`) or the WebUI's `ah_ui_session` cookie
-//!   (`GET`/`HEAD` only), both minted by [`UiAuth`] over the daemon's control
-//!   socket, never over HTTP;
+//!   (`GET`/`HEAD` only, plus the account limits refresh `POST`s from the
+//!   WebUI's own page: [`OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`]),
+//!   both minted by [`UiAuth`] over the daemon's control socket, never over
+//!   HTTP;
 //! * a **REST credential** (`ApiKey`, `Bearer`), but only when REST
 //!   authentication is configured, so that the tenant middleware has validated
 //!   it.
@@ -104,6 +106,64 @@ pub const OBSERVATIONS_BATCH_PATH: &str = "/api/v1/account-limits/observations:b
 /// against a data-source grant, and a UI credential is refused.
 pub fn is_observations_ingest(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == OBSERVATIONS_BATCH_PATH
+}
+
+/// How the WebUI's session cookie is treated on the two manual-refresh
+/// `POST`s of the account limits dashboard (milestone AL11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPostCookieRule {
+    /// Option A: accepted only with `Sec-Fetch-Site: same-origin` and
+    /// [`REQUESTED_WITH_HEADER`]` = `[`REQUESTED_WITH_WEBUI`]. The custom
+    /// header forces a CORS preflight, which the daemon grants to no other
+    /// origin, so another site cannot send it with the cookie.
+    SameOriginWithRequestedWith,
+    /// Option C: refused; refresh is offered only to the GUI token and the
+    /// CLI.
+    Refused,
+}
+
+/// `specs/Account-Limits-Dashboard.md` § Open Questions, item 1, "Decision
+/// Needed (SDS owner): the WebUI cookie on the refresh `POST`s". Undecided,
+/// so the spec's proposal, Option A, is implemented behind this constant;
+/// the decision changes this one line (Option B, an action token minted over
+/// an authenticated `GET`, would be new code).
+pub const OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS: RefreshPostCookieRule =
+    RefreshPostCookieRule::SameOriginWithRequestedWith;
+
+/// The header the WebUI sends on a state-changing account limits request.
+pub const REQUESTED_WITH_HEADER: &str = "x-ah-requested-with";
+/// [`REQUESTED_WITH_HEADER`]'s value from the WebUI.
+pub const REQUESTED_WITH_WEBUI: &str = "webui";
+
+/// Whether a `method` request to `path` is one of the account limits manual
+/// refresh `POST`s: `/api/v1/account-limits/refresh` or
+/// `/api/v1/account-limits/{account_id}/refresh`.
+pub fn is_account_limits_refresh(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/account-limits/") else {
+        return false;
+    };
+    rest == "refresh"
+        || rest
+            .strip_suffix("/refresh")
+            .is_some_and(|account| !account.is_empty() && !account.contains('/'))
+}
+
+/// Whether the cookie may authenticate this state-changing `method` request
+/// to `path` (only the refresh `POST`s, and only under
+/// [`OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`]). `Sec-Fetch-Site:
+/// same-origin` is checked by [`ui_cookie_principal`] for every
+/// state-changing cookie request.
+fn cookie_may_change_state(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    is_account_limits_refresh(method, path)
+        && OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS
+            == RefreshPostCookieRule::SameOriginWithRequestedWith
+        && headers
+            .get(REQUESTED_WITH_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == REQUESTED_WITH_WEBUI)
 }
 
 /// Who posted to the ingest route, as [`authorize_observations_ingest`]
@@ -529,6 +589,7 @@ async fn resolve_single_user_data_principal(
     state: &AppState,
     headers: &HeaderMap,
     method: &Method,
+    path: &str,
     required: &[&str],
 ) -> Result<(DataPrincipal, bool), ServerError> {
     match presented_credential(headers) {
@@ -559,10 +620,21 @@ async fn resolve_single_user_data_principal(
         )),
         Presented::None => match ui_session_cookie(headers) {
             Some(secret) => {
-                // Data endpoints only read: the cookie works for GET and HEAD.
-                if !matches!(*method, Method::GET | Method::HEAD) {
+                // Data endpoints only read: the cookie works for GET and HEAD,
+                // and for the account limits refresh POSTs under the rule of
+                // the spec's open question 1 (AL11).
+                if !matches!(*method, Method::GET | Method::HEAD)
+                    && !cookie_may_change_state(method, path, headers)
+                {
                     return Err(ServerError::DataAuthRequired(
-                        "the WebUI session cookie reads data endpoints only with GET".to_string(),
+                        if is_account_limits_refresh(method, path) {
+                            "the WebUI session cookie refreshes account limits only from the \
+                             WebUI's own page (Sec-Fetch-Site: same-origin and \
+                             X-AH-Requested-With: webui)"
+                        } else {
+                            "the WebUI session cookie reads data endpoints only with GET"
+                        }
+                        .to_string(),
                     ));
                 }
                 ui_cookie_principal(state, headers, method, secret).map(|p| (p, true))
@@ -704,7 +776,8 @@ pub async fn data_endpoint_auth_middleware(
     }
 
     let resolved =
-        resolve_single_user_data_principal(&state, req.headers(), req.method(), required).await;
+        resolve_single_user_data_principal(&state, req.headers(), req.method(), &path, required)
+            .await;
     match resolved {
         Ok((principal, authenticated_here)) => {
             tracing::info!(
@@ -1213,6 +1286,61 @@ mod tests {
             data_endpoint_sources(&Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
             Some(ACCOUNT_LIMITS_SOURCES)
         );
+    }
+
+    /// Account-Limits-Dashboard AL11: the two refresh `POST`s are data
+    /// endpoints of the `account-limits` source, and the cookie may change
+    /// state only there and only with `X-AH-Requested-With: webui` (Option A
+    /// of the spec's open question 1).
+    #[test]
+    fn only_the_two_refresh_posts_are_account_limits_refreshes() {
+        for path in [
+            "/api/v1/account-limits/refresh",
+            "/api/v1/account-limits/claude%3Awork-a/refresh",
+        ] {
+            assert!(is_account_limits_refresh(&Method::POST, path), "{path}");
+            assert!(!is_account_limits_refresh(&Method::GET, path), "{path}");
+            assert_eq!(
+                data_endpoint_sources(&Method::POST, path),
+                Some(ACCOUNT_LIMITS_SOURCES),
+                "{path} is a data endpoint of the account-limits source"
+            );
+        }
+        for path in [
+            "/api/v1/account-limits",
+            "/api/v1/account-limits/",
+            "/api/v1/account-limits//refresh",
+            "/api/v1/account-limits/a/b/refresh",
+            "/api/v1/account-limits/claude%3Awork-a",
+            "/api/v1/account-limits/claude%3Awork-a/refresh/x",
+            OBSERVATIONS_BATCH_PATH,
+            "/api/v1/credentials/refresh",
+        ] {
+            assert!(!is_account_limits_refresh(&Method::POST, path), "{path}");
+        }
+        let mut headers = HeaderMap::new();
+        assert!(!cookie_may_change_state(
+            &Method::POST,
+            "/api/v1/account-limits/refresh",
+            &headers
+        ));
+        headers.insert(REQUESTED_WITH_HEADER, HeaderValue::from_static("other"));
+        assert!(!cookie_may_change_state(
+            &Method::POST,
+            "/api/v1/account-limits/refresh",
+            &headers
+        ));
+        headers.insert(REQUESTED_WITH_HEADER, HeaderValue::from_static("webui"));
+        assert!(cookie_may_change_state(
+            &Method::POST,
+            "/api/v1/account-limits/refresh",
+            &headers
+        ));
+        assert!(!cookie_may_change_state(
+            &Method::POST,
+            OBSERVATIONS_BATCH_PATH,
+            &headers
+        ));
     }
 
     /// Account-Limits-Dashboard AL15: the ingest is a data endpoint that

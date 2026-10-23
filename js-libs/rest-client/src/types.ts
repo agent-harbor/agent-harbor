@@ -8008,11 +8008,70 @@ export interface AccountCredentialsUpdated {
   now_ms: number;
 }
 
+/**
+ * Body of the manual-refresh POSTs (AL11). Every field is optional.
+ * `allow_browser` is reserved until the browser collectors (AL13).
+ */
+export interface AccountLimitsRefreshRequest {
+  collectors?: string[];
+  allow_browser?: boolean;
+}
+
+/** An account a refresh of all accounts did not start, and why. */
+export interface AccountLimitsRefreshSkipped {
+  account_id: string;
+  /** `backoff`, `host_cap`, `no_collector`, `credential_unavailable`, … */
+  reason: string;
+  until_ms?: number;
+  detail?: string;
+}
+
+/** `202` reply to a refresh POST. */
+export interface AccountLimitsRefreshAccepted {
+  refresh_id: string;
+  accounts: string[];
+  skipped?: AccountLimitsRefreshSkipped[];
+}
+
+/** `409` reply to `POST /account-limits/{account_id}/refresh`. */
+export interface AccountLimitsRefreshRefused {
+  reason: string;
+  until_ms: number | null;
+  detail?: string;
+}
+
+/** What `refreshAccountLimits` resolves to: accepted (`202`) or refused (`409`). */
+export type AccountLimitsRefreshResult =
+  | { status: 'accepted'; accepted: AccountLimitsRefreshAccepted }
+  | { status: 'refused'; refused: AccountLimitsRefreshRefused };
+
+/** SSE `refresh_started` (AL11). */
+export interface AccountLimitsRefreshStarted {
+  refresh_id: string;
+  account_id: string;
+  now_ms: number;
+}
+
+/** SSE `refresh_finished` (AL11). */
+export interface AccountLimitsRefreshFinished {
+  refresh_id: string;
+  account_id: string;
+  /** `ok`, or why no reading was made (the refusal reasons, `throttled`, `drift`, …). */
+  outcome: string;
+  collector?: string;
+  windows: number;
+  until_ms?: number;
+  detail?: string;
+  now_ms: number;
+}
+
 /** One event of `GET /api/v1/account-limits/events`. */
 export type AccountLimitsEvent =
   | { type: 'snapshot'; data: AccountLimitsList }
   | { type: 'window_updated'; data: AccountLimitWindowUpdated }
-  | { type: 'credentials_updated'; data: AccountCredentialsUpdated };
+  | { type: 'credentials_updated'; data: AccountCredentialsUpdated }
+  | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
+  | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`

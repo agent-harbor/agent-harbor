@@ -737,6 +737,120 @@ pub struct InputData {
     pub input: InputReport,
 }
 
+// ---------------------------------------------------------------------------
+// Vision verbs (§7.5 "Vision (pure core; no session, no permission)")
+// ---------------------------------------------------------------------------
+//
+// Every vision result is in **image pixels** of the file it was computed
+// from; a caller that knows the capture's `ImageRef` maps a `bbox` to the
+// desktop with [`ImageRef::desktop_rect`].
+
+/// `vision-compare --tiles GXxGY`: one SSIM per cell, row by row.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct VisionTiles {
+    /// `[columns, rows]`.
+    pub grid: [u32; 2],
+    /// `columns * rows` SSIM values, row-major.
+    pub values: Vec<f64>,
+    /// The SSIM of the most-changed cell.
+    pub min: f64,
+}
+
+/// `vision-compare` data: how similar two equally sized PNG images are.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionCompareData {
+    pub width: i64,
+    pub height: i64,
+    /// Whole-image structural similarity, 1.0 for identical images.
+    pub ssim: f64,
+    /// Present only when `--tiles` was given.
+    #[serde(deserialize_with = "nullable")]
+    pub tiles: Option<VisionTiles>,
+    /// Hamming distance of the two images' perceptual hashes.
+    pub phash_distance: i64,
+    /// The fraction of edge pixels that differ.
+    pub edge_change_ratio: f64,
+}
+
+/// `vision-segment` data: `source`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionSegmentSource {
+    /// The video file, or the `--frames` directory.
+    pub path: String,
+    /// The frame count over the rate for `--frames`, the container's
+    /// duration for a video (`None` when the container states none).
+    #[serde(deserialize_with = "nullable")]
+    pub duration_s: Option<f64>,
+    /// The source's own size (the first frame's), whatever the scaling.
+    pub width: i64,
+    pub height: i64,
+}
+
+/// `vision-segment` data: the parameters GuiAssert applied.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionSegmentParams {
+    #[serde(deserialize_with = "nullable")]
+    pub fps: Option<f64>,
+    #[serde(deserialize_with = "nullable")]
+    pub scale_width: Option<i64>,
+    pub threshold: f64,
+}
+
+/// One visually distinct state of a frame sequence.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionSegment {
+    pub index: i64,
+    /// Seconds from the start of the source.
+    pub t_start: f64,
+    pub t_end: f64,
+    /// How much the segment's first frame differs from the one before it
+    /// (1.0 for the first segment).
+    pub change_score: f64,
+}
+
+/// `vision-segment` data.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct VisionSegmentData {
+    pub source: VisionSegmentSource,
+    pub params: VisionSegmentParams,
+    pub segments: Vec<VisionSegment>,
+}
+
+/// `vision-windows` data: `image`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct VisionImage {
+    pub path: String,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// One window found from pixels alone.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedWindow {
+    /// Image pixels `[x, y, w, h]`.
+    pub bbox: Rect,
+    /// 0–1.
+    pub confidence: f64,
+    /// The words in the window's title band (`--ocr` only).
+    #[serde(deserialize_with = "nullable")]
+    pub title_text: Option<String>,
+    /// Every word inside the window, in reading order (`--ocr` only).
+    #[serde(deserialize_with = "nullable")]
+    pub text: Option<String>,
+}
+
+/// `vision-windows` data.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct VisionWindowsData {
+    pub image: VisionImage,
+    pub windows: Vec<DetectedWindow>,
+}
+
 /// serve `cancel` data (§8.6).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CancelData {
@@ -773,6 +887,40 @@ mod tests {
         missing.as_object_mut().unwrap().remove("document");
         let err = serde_json::from_value::<Window>(missing).unwrap_err();
         assert!(err.to_string().contains("document"), "{err}");
+    }
+
+    #[test]
+    fn vision_shapes_follow_the_contract() {
+        // Shapes as §7.5 states them; the values are invented.
+        let compare = serde_json::json!({
+            "width": 8, "height": 4, "ssim": 0.5, "tiles": null,
+            "phashDistance": 3, "edgeChangeRatio": 0.25
+        });
+        let parsed: VisionCompareData = serde_json::from_value(compare.clone()).unwrap();
+        assert_eq!(parsed.tiles, None);
+        let mut missing = compare;
+        missing.as_object_mut().unwrap().remove("tiles");
+        assert!(
+            serde_json::from_value::<VisionCompareData>(missing).is_err(),
+            "a nullable key must still be present"
+        );
+
+        let segment = serde_json::json!({
+            "source": {"path": "/f", "durationS": null, "width": 8, "height": 4},
+            "params": {"fps": 1.0, "scaleWidth": null, "threshold": 0.35},
+            "segments": [{"index": 0, "tStart": 0.0, "tEnd": 1.0, "changeScore": 1.0}]
+        });
+        let parsed: VisionSegmentData = serde_json::from_value(segment).unwrap();
+        assert_eq!(parsed.segments.len(), 1);
+        assert_eq!(parsed.source.duration_s, None);
+
+        let windows = serde_json::json!({
+            "image": {"path": "/i.png", "width": 8, "height": 4},
+            "windows": [{"bbox": [1, 1, 2, 2], "confidence": 0.9,
+                         "titleText": null, "text": null}]
+        });
+        let parsed: VisionWindowsData = serde_json::from_value(windows).unwrap();
+        assert_eq!(parsed.windows[0].bbox, [1, 1, 2, 2]);
     }
 
     #[test]

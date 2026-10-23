@@ -66,7 +66,8 @@ pub enum SweepReason {
     ListingFailed,
     /// No account email could be resolved (Chat-History-Sync-State.md §4.1.1).
     AccountUnknown,
-    /// The provider user id is recorded under another email (§4.1).
+    /// The provider user id is recorded under another email, and the match
+    /// is ambiguous, so it was not re-keyed (Chat-History-Sync-State.md §4.1.2).
     AccountEmailChanged,
     /// A store read or write failed, including an unrecorded sweep state.
     StoreError,

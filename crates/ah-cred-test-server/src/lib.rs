@@ -244,7 +244,18 @@ impl AppState {
         self.with_usage(|usage| {
             usage.script = script;
             usage.calls.clear();
+            usage.last_headers.clear();
         });
+    }
+
+    /// The headers of the last request `fixture` received (names, and values
+    /// only of the non-secret client headers,
+    /// [`crate::usage::RECORDED_HEADER_VALUES`]); `None` before its first.
+    pub fn usage_request_headers(
+        &self,
+        fixture: crate::usage::UsageFixture,
+    ) -> Option<Vec<crate::usage::RecordedHeader>> {
+        self.with_usage(|usage| usage.last_headers.get(fixture.as_str()).cloned())
     }
 
     /// How many requests each usage endpoint received, by
@@ -379,6 +390,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1internal:retrieveUserQuota", post(usage::gemini_quota))
         .route("/api/usage/script", post(usage::set_script))
         .route("/api/usage/calls", get(usage::calls))
+        // The Anthropic OAuth token endpoint, which only counts its calls:
+        // collectors must never refresh (Account Limits Dashboard AL12).
+        .route("/v1/oauth/token", post(usage::anthropic_oauth_token))
         // Soft-credential warm-start probe + login-ceremony witness
         // (Credential-Automation M15 Tier 2a hermetic counterpart).
         .route(

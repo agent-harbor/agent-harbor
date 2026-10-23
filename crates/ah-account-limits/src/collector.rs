@@ -154,6 +154,11 @@ pub struct AccountRef {
     /// states it. A collector does not use an expired rotating credential
     /// ([`CollectError::CredentialExpiredAwaitingAgentRefresh`]).
     pub access_expires_at_ms: Option<i64>,
+    /// The OAuth scopes the stored access credential was granted, when the
+    /// credential states them (Claude Code's `claudeAiOauth.scopes`); `None`
+    /// when it does not. A collector whose endpoint requires a scope does not
+    /// call with a credential known to lack it.
+    pub oauth_scopes: Option<Vec<String>>,
 }
 
 impl AccountRef {
@@ -169,6 +174,14 @@ impl AccountRef {
     /// Whether the access credential has expired at `now_ms`.
     pub fn access_expired(&self, now_ms: i64) -> bool {
         self.access_expires_at_ms.is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+    }
+
+    /// Whether the access credential is known to lack the OAuth `scope`:
+    /// false when the credential states no scopes (nothing is known).
+    pub fn lacks_oauth_scope(&self, scope: &str) -> bool {
+        self.oauth_scopes
+            .as_ref()
+            .is_some_and(|scopes| !scopes.iter().any(|granted| granted == scope))
     }
 }
 
@@ -200,7 +213,8 @@ pub enum CollectError {
     /// The account is signed out (a login page, or no session).
     #[error("the account is signed out")]
     SignedOut,
-    /// The provider refused the credential (401/403, or revoked).
+    /// The provider refused the credential (a 401, or revoked). A usage
+    /// endpoint's 403 is [`CollectError::NoUsageScope`] instead.
     #[error("the provider refused the account's credential")]
     Invalid,
     /// The provider throttled the call (429, or a `Retry-After`).
@@ -219,6 +233,12 @@ pub enum CollectError {
     /// The collector does not support this account.
     #[error("the collector does not support this account")]
     Unsupported,
+    /// The provider answered that the credential may not read this endpoint
+    /// (a 403: the credential lacks the scope the endpoint requires). Not a
+    /// verdict on the credential, which may still be valid for inference:
+    /// it is never recorded as invalid or signed out.
+    #[error("the account's credential may not read this collector's endpoint")]
+    NoUsageScope,
     /// The stored access token has expired and only its agent may refresh it
     /// (spec § Rank 2: a collector never refreshes a rotating credential).
     #[error("the stored access credential has expired; its agent refreshes it")]
@@ -241,6 +261,7 @@ impl CollectError {
             CollectError::Throttled { .. } => "throttled",
             CollectError::Drift { .. } => "drift",
             CollectError::Unsupported => "unsupported",
+            CollectError::NoUsageScope => "no_usage_scope",
             CollectError::CredentialExpiredAwaitingAgentRefresh => {
                 "credential_expired_awaiting_agent_refresh"
             }
@@ -306,6 +327,7 @@ mod tests {
             credential_kind: Some(CredentialKindFact::RotatingToken),
             headers,
             access_expires_at_ms: Some(1_000),
+            oauth_scopes: None,
         };
         let printed = format!("{account:?}");
         assert!(
@@ -315,6 +337,16 @@ mod tests {
         assert!(printed.contains("authorization: <redacted>"));
         assert!(account.access_expired(1_000));
         assert!(!account.access_expired(999));
+        assert!(
+            !account.lacks_oauth_scope("user:profile"),
+            "no stated scopes: nothing is known"
+        );
+        let scoped = AccountRef {
+            oauth_scopes: Some(vec!["user:inference".into()]),
+            ..account
+        };
+        assert!(scoped.lacks_oauth_scope("user:profile"));
+        assert!(!scoped.lacks_oauth_scope("user:inference"));
     }
 
     /// Every error's code is a fixed identifier.
@@ -332,5 +364,6 @@ mod tests {
             CollectError::CredentialExpiredAwaitingAgentRefresh.code(),
             "credential_expired_awaiting_agent_refresh"
         );
+        assert_eq!(CollectError::NoUsageScope.code(), "no_usage_scope");
     }
 }

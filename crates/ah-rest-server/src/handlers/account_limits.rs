@@ -9,7 +9,12 @@
 //!   credential facts, collectors and availability.
 //! - `GET /api/v1/account-limits/{account_id}`: one account.
 //! - `GET /api/v1/account-limits/events`: SSE, a `snapshot` then
-//!   `window_updated` and `credentials_updated`, with a 15 s keep-alive.
+//!   `window_updated` and `credentials_updated` (and, AL11, `refresh_started`
+//!   and `refresh_finished`), with a 15 s keep-alive.
+//! - `POST /api/v1/account-limits/{account_id}/refresh` and
+//!   `POST /api/v1/account-limits/refresh` (AL11): a manual refresh on the
+//!   daemon's refresh scheduler (`crate::account_limits::manual`), `202
+//!   {refresh_id}` or `409 {reason, until_ms}`.
 //!
 //! The routes are an SDS5 data endpoint of the `account-limits` source
 //! (`crate::data_auth`): on a single-user daemon they accept the GUI token,
@@ -57,7 +62,8 @@ use ah_local_db::{
     AccountLimitChange, AccountLimitStore, CollectorStateRow, LatestWindowRow, TenantContext,
 };
 use ah_rest_api_contract::{
-    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
+    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
+    ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
     ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability, AccountCredentialFactor,
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
     AccountLimitCollector, AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits,
@@ -75,6 +81,7 @@ use tokio::sync::broadcast::{
     error::{RecvError, TryRecvError},
 };
 
+use crate::account_limits::manual::{RefreshError, RefreshEvent};
 use crate::{ServerResult, error::ServerError, state::AppState};
 
 /// Interval of the SSE keep-alive comment (spec: "every 15 s, as in
@@ -578,7 +585,7 @@ pub async fn get_account_limits(
     path = "/api/v1/account-limits/events",
     params(AccountLimitsQuery),
     responses(
-        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated) and `credentials_updated` (AccountCredentialsUpdated); a keep-alive comment every 15 s", content_type = "text/event-stream"),
+        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated), `credentials_updated` (AccountCredentialsUpdated), `refresh_started` (AccountLimitsRefreshStarted) and `refresh_finished` (AccountLimitsRefreshFinished); a keep-alive comment every 15 s", content_type = "text/event-stream"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
         (status = 403, description = "A session token not granted `account-limits`")
     ),
@@ -594,6 +601,11 @@ pub async fn account_limits_events(
     // Subscribe before the snapshot is read, so that a write committed while
     // it is read is announced afterwards rather than lost.
     let receiver = state.db.watch_account_limit_changes();
+    // Manual refreshes (AL11) run on this device's registry, which belongs to
+    // the daemon's default organization only.
+    let refresh_events = (org_id == ah_local_db::DEFAULT_TENANT_ID)
+        .then(|| state.config.account_limits_manual_refresh.subscribe())
+        .flatten();
     let accounts = read_accounts(&state, &org_id).await?;
     let now = now_ms();
     let snapshot = Event::default()
@@ -609,6 +621,7 @@ pub async fn account_limits_events(
             ..query
         },
         receiver,
+        refresh_events,
         sent: Sent::of(&accounts),
         pending: VecDeque::new(),
     };
@@ -685,8 +698,17 @@ struct Feed {
     org_id: String,
     query: AccountLimitsQuery,
     receiver: Receiver<AccountLimitChange>,
+    /// Manual-refresh events (AL11); `None` for another organization, or once
+    /// the channel closed.
+    refresh_events: Option<Receiver<RefreshEvent>>,
     sent: Sent,
     pending: VecDeque<Event>,
+}
+
+/// What a feed woke up for.
+enum Wake {
+    Change(Result<AccountLimitChange, RecvError>),
+    Refresh(Result<RefreshEvent, RecvError>),
 }
 
 impl Feed {
@@ -697,7 +719,28 @@ impl Feed {
             if let Some(event) = self.pending.pop_front() {
                 return Some(event);
             }
-            match self.receiver.recv().await {
+            let wake = match self.refresh_events.as_mut() {
+                Some(refresh_events) => tokio::select! {
+                    change = self.receiver.recv() => Wake::Change(change),
+                    event = refresh_events.recv() => Wake::Refresh(event),
+                },
+                None => Wake::Change(self.receiver.recv().await),
+            };
+            let change = match wake {
+                Wake::Refresh(Ok(event)) => {
+                    self.queue_refresh_event(&event);
+                    continue;
+                }
+                // A lagged subscriber missed refresh events; their windows
+                // still arrive as `window_updated`.
+                Wake::Refresh(Err(RecvError::Lagged(_))) => continue,
+                Wake::Refresh(Err(RecvError::Closed)) => {
+                    self.refresh_events = None;
+                    continue;
+                }
+                Wake::Change(change) => change,
+            };
+            match change {
                 Ok(change) if !self.concerns_this_org(&change) => continue,
                 // A lagged subscriber skipped notifications that all ask for
                 // the same re-read.
@@ -771,6 +814,17 @@ impl Feed {
         self.sent = current;
     }
 
+    fn queue_refresh_event(&mut self, event: &RefreshEvent) {
+        match event {
+            RefreshEvent::Started(started) => {
+                self.queue(ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, started)
+            }
+            RefreshEvent::Finished(finished) => {
+                self.queue(ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT, finished)
+            }
+        }
+    }
+
     fn queue(&mut self, name: &str, payload: &impl serde::Serialize) {
         match Event::default().event(name).json_data(payload) {
             Ok(event) => self.pending.push_back(event),
@@ -798,6 +852,114 @@ mod tests {
             (String::new(), "orphan".to_string())
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// The refresh request of a POST body: empty is `{}`.
+fn refresh_request(body: &[u8]) -> ServerResult<ah_rest_api_contract::AccountLimitsRefreshRequest> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Default::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| ServerError::BadRequest(format!("malformed refresh request: {error}")))
+}
+
+/// The response to a refresh POST.
+fn refresh_response(
+    result: Result<ah_rest_api_contract::AccountLimitsRefreshAccepted, RefreshError>,
+) -> ServerResult<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    match result {
+        Ok(accepted) => Ok((axum::http::StatusCode::ACCEPTED, Json(accepted)).into_response()),
+        Err(RefreshError::Refused(refused)) => {
+            Ok((axum::http::StatusCode::CONFLICT, Json(refused)).into_response())
+        }
+        Err(RefreshError::UnknownAccount) => {
+            Err(ServerError::NotFound("no such account".to_string()))
+        }
+        Err(RefreshError::NoScheduler) => Err(ServerError::ServiceUnavailable(
+            "manual refresh runs in a device daemon's account limits scheduler, and this \
+             server runs none"
+                .to_string(),
+        )),
+        Err(RefreshError::AccountsUnavailable) => Err(ServerError::ServiceUnavailable(
+            "the credential account registry could not be loaded".to_string(),
+        )),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-limits/{account_id}/refresh",
+    params(("account_id" = String, Path, description = "`<agent>:<name>`, percent-encoded (`claude%3Awork-a`)")),
+    request_body(content = ah_rest_api_contract::AccountLimitsRefreshRequest, description = "Optional; an empty body is `{}`"),
+    responses(
+        (status = 202, description = "The refresh runs; `refresh_started` and `refresh_finished` follow on the event stream", body = ah_rest_api_contract::AccountLimitsRefreshAccepted),
+        (status = 400, description = "A malformed body"),
+        (status = 401, description = "No data credential (`data-auth-required`), or a WebUI cookie without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`"),
+        (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 404, description = "The account is not in the registry"),
+        (status = 409, description = "Nothing was called: the reason and, when known, when it ends", body = ah_rest_api_contract::AccountLimitsRefreshRefused),
+        (status = 503, description = "This server runs no refresh scheduler")
+    ),
+    tag = "account-limits"
+)]
+/// `POST /api/v1/account-limits/{account_id}/refresh`: refresh one account
+/// now, whether or not unattended refresh is enabled (spec § Refresh
+/// scheduler, "Manual refresh").
+pub async fn refresh_account_limits(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    body: axum::body::Bytes,
+) -> ServerResult<axum::response::Response> {
+    let request = refresh_request(&body)?;
+    // The registry the scheduler refreshes is the daemon's default
+    // organization's (spec § REST API, "Which accounts are listed").
+    if tenant.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
+        return Err(ServerError::NotFound("no such account".to_string()));
+    }
+    refresh_response(
+        state
+            .config
+            .account_limits_manual_refresh
+            .refresh_account(&account_id, request)
+            .await,
+    )
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-limits/refresh",
+    request_body(content = ah_rest_api_contract::AccountLimitsRefreshRequest, description = "Optional; an empty body is `{}`"),
+    responses(
+        (status = 202, description = "The refresh of every account that can be refreshed now runs; the others are listed in `skipped` with their reason", body = ah_rest_api_contract::AccountLimitsRefreshAccepted),
+        (status = 400, description = "A malformed body"),
+        (status = 401, description = "No data credential (`data-auth-required`), or a WebUI cookie without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`"),
+        (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 503, description = "This server runs no refresh scheduler")
+    ),
+    tag = "account-limits"
+)]
+/// `POST /api/v1/account-limits/refresh`: refresh every account, under the
+/// same pacing.
+pub async fn refresh_all_account_limits(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> ServerResult<axum::response::Response> {
+    let request = refresh_request(&body)?;
+    if tenant.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
+        return refresh_response(Ok(ah_rest_api_contract::AccountLimitsRefreshAccepted {
+            refresh_id: uuid::Uuid::new_v4().to_string(),
+            accounts: Vec::new(),
+            skipped: Vec::new(),
+        }));
+    }
+    refresh_response(state.config.account_limits_manual_refresh.refresh_all(request).await)
 }
 
 // ---------------------------------------------------------------------------

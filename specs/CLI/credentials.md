@@ -457,8 +457,31 @@ OPTIONS
                                 and re-read every 30 s; offline, the database is
                                 re-read every 2 s
 
-  NOT IMPLEMENTED yet: `--refresh` (milestone AL11) and `--history` (AL18), see
-  Account-Limits-Dashboard.md § CLI.
+  --refresh                     Ask the daemon for a manual refresh of every
+                                listed account (after ACCOUNT, --provider and
+                                --agent narrow the list) and wait for it, then
+                                print the refreshed view (milestone AL11). It
+                                works with credentials.account-limits.refresh-enabled
+                                off: that key governs unattended refresh only.
+                                One line per account on stderr says how its
+                                refresh went: "refreshed from the provider API
+                                (N windows)", or why it was not refreshed: "no
+                                refresh source yet" (no collector supports the
+                                account: Codex and Gemini until AL12b, API keys),
+                                "no refresh source: a Claude setup token cannot
+                                read the usage API ..." (Claude Code itself never
+                                calls it with one), "backing off until HH:MM", "the
+                                access token has expired; it is renewed the next
+                                time the agent runs", "the stored credential is
+                                encrypted ...". An account that cannot be
+                                refreshed is not an error. With no daemon
+                                reachable, the stored state is printed and the
+                                command exits non-zero ("no refresh was made").
+  --timeout-seconds <N>         The longest wait for --refresh (default 120,
+                                1-3600). Accounts still running then are
+                                reported as such and the stored state is shown.
+
+  NOT IMPLEMENTED yet: `--history` (AL18), see Account-Limits-Dashboard.md § CLI.
 
 OUTPUT
   The table (no ACCOUNT argument) has one row per account. Invented example:
@@ -470,7 +493,7 @@ OUTPUT
     codex:team-1                   -     12% ↺4h40m  97% ↺18h   -                now          OAuth access · 6h left   -                  28m api
     grok:web                       -     —           —          —                no data yet  session · 9d left        9d · none          —
     amp:main                       -     -           -          no limit source  unknown      -                        -                  -
-    — no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh` once AL11 lands
+    — no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh`
 
   ACCOUNT is <agent>:<name>. There is no PROVIDER column: the agent prefix
   implies the limit provider (claude: anthropic, codex: openai-chatgpt,
@@ -591,6 +614,27 @@ EXAMPLES
   ah credentials status claude:work-a
   ah credentials status claude:work-a --json
   ah credentials status --agent codex --sort availability --watch
+  ah credentials status --refresh --provider anthropic
+```
+
+### ah credentials refresh-usage
+
+```text
+ah credentials refresh-usage [ACCOUNT] [--once] [--json] [--timeout-seconds <N>]
+
+DESCRIPTION
+  A compatibility alias of `ah credentials status --refresh [ACCOUNT]`
+  (Account-Limits-Dashboard.md § CLI; milestone AL11): one manual refresh
+  through the daemon's refresh scheduler, then the refreshed view. It runs
+  with credentials.account-limits.refresh-enabled (and its alias
+  credentials.usage-refresh.enabled) off; those keys govern unattended
+  refresh only. It returns after the one pass: the foreground loop it used
+  to run is gone.
+
+OPTIONS
+  --once                        Accepted and ignored (every run is one pass)
+  --json                        As for `status --json`
+  --timeout-seconds <N>         As for `status --timeout-seconds`
 ```
 
 ### ah credentials set

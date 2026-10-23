@@ -41,6 +41,10 @@ pub struct VerbCall {
     /// Whether the configured default timeout may be applied. `wait` opts
     /// out: a `--timeout-ms` not larger than `--wait-ms` is `bad-args`.
     default_timeout: bool,
+    /// The `--timeout-ms` used when neither the caller nor the configuration
+    /// gives one. Only verbs whose running time grows with their input (the
+    /// vision verbs) carry one, so they stay bounded on every path.
+    fallback_timeout_ms: Option<u64>,
 }
 
 impl VerbCall {
@@ -53,6 +57,7 @@ impl VerbCall {
             session_scoped: true,
             timeout_ms: None,
             default_timeout: true,
+            fallback_timeout_ms: None,
         }
     }
 
@@ -115,7 +120,9 @@ impl VerbCall {
     }
 
     pub(crate) fn timeout_ms(&self, default: Option<u64>) -> Option<u64> {
-        self.timeout_ms.or(if self.default_timeout { default } else { None })
+        self.timeout_ms
+            .or(if self.default_timeout { default } else { None })
+            .or(self.fallback_timeout_ms)
     }
 }
 
@@ -388,6 +395,112 @@ impl VerbCall {
 }
 
 // ---------------------------------------------------------------------------
+// Vision (pure core; no session, no permission)
+// ---------------------------------------------------------------------------
+
+/// The `--timeout-ms` a vision verb runs under when neither the caller nor
+/// `AH_GUIASSERT_TIMEOUT_MS` gives one. A vision verb's running time grows
+/// with its input (a long video, a directory of many frames), so it is never
+/// left unbounded; two minutes is far above what a frame pair or a capture
+/// session's frames take, and an expiry is GuiAssert's own exit 7 /
+/// `deadline`.
+pub const VISION_DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// What `vision-segment` reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SegmentInput {
+    /// A video file (needs GuiAssert's media backend, `video-decode`).
+    Video(String),
+    /// A directory of PNG frames, scored in file-name order.
+    Frames(String),
+}
+
+/// `vision-segment` arguments. `None` leaves GuiAssert's documented default
+/// (spec §7.5: `--threshold` 0.35; frames at `--fps` 1 and unscaled; a video
+/// at `--fps` 2 scaled to 320 wide), which the result's `params` reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisionSegmentRequest {
+    pub input: SegmentInput,
+    /// The sampling rate of a video, or the rate the frames were taken at.
+    pub fps: Option<f64>,
+    pub scale_width: Option<u32>,
+    /// A new segment starts where `1 - SSIM` of the most-changed cell of a
+    /// 4x4 grid exceeds this.
+    pub threshold: Option<f64>,
+}
+
+impl VisionSegmentRequest {
+    /// Segment the PNG frames in `dir`, with GuiAssert's defaults.
+    pub fn frames(dir: impl Into<String>) -> Self {
+        Self {
+            input: SegmentInput::Frames(dir.into()),
+            fps: None,
+            scale_width: None,
+            threshold: None,
+        }
+    }
+
+    /// Segment the video at `path`, with GuiAssert's defaults.
+    pub fn video(path: impl Into<String>) -> Self {
+        Self {
+            input: SegmentInput::Video(path.into()),
+            fps: None,
+            scale_width: None,
+            threshold: None,
+        }
+    }
+}
+
+/// A path given as a positional argument. GuiAssert's argument parser reads
+/// a word starting with `--` as a flag, and a bare `--` as the end of the
+/// verb's arguments, so a (relative) path starting with `-` is spelled `./-…`,
+/// which names the same file and can never be taken for either.
+fn positional_path(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
+}
+
+impl VerbCall {
+    fn vision(verb: &'static str) -> Self {
+        let mut call = Self::new(verb, VerbClass::Read).sessionless();
+        call.fallback_timeout_ms = Some(VISION_DEFAULT_TIMEOUT_MS);
+        call
+    }
+
+    /// `vision-compare <a.png> <b.png> [--tiles GXxGY]`. Images of different
+    /// sizes are GuiAssert's `bad-args` (they are never resized).
+    pub fn vision_compare(a: &str, b: &str, tiles: Option<(u32, u32)>) -> Self {
+        Self::vision("vision-compare")
+            .arg(positional_path(a))
+            .arg(positional_path(b))
+            .opt_flag("--tiles", tiles.map(|(gx, gy)| format!("{gx}x{gy}")))
+    }
+
+    /// `vision-segment (<video> [--fps F] [--scale-width W] | --frames <dir>)
+    /// [--threshold T]`.
+    pub fn vision_segment(request: &VisionSegmentRequest) -> Self {
+        let call = match &request.input {
+            SegmentInput::Video(path) => Self::vision("vision-segment").arg(positional_path(path)),
+            SegmentInput::Frames(dir) => {
+                Self::vision("vision-segment").flag("--frames", dir.clone())
+            }
+        };
+        call.opt_flag("--fps", request.fps.map(|f| f.to_string()))
+            .opt_flag("--scale-width", request.scale_width.map(|w| w.to_string()))
+            .opt_flag("--threshold", request.threshold.map(|t| t.to_string()))
+    }
+
+    /// `vision-windows <image.png> [--ocr]`. With `ocr` each window also
+    /// carries its title-band and inner text, read by GuiAssert's OCR.
+    pub fn vision_windows(image: &str, ocr: bool) -> Self {
+        Self::vision("vision-windows").arg(positional_path(image)).switch("--ocr", ocr)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Accessibility tree
 // ---------------------------------------------------------------------------
 
@@ -567,9 +680,22 @@ pub struct DragRequest {
 /// The unit of a scroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollUnit {
+    /// Wheel notches (`--unit line`).
     Line,
+    /// Logical pixels, scrolled smoothly (`--unit pixel`).
     Pixel,
 }
+
+/// Logical pixels per wheel notch, used to express a pixel scroll in notches
+/// for an input backend that only scrolls by notches.
+///
+/// 15 is the conventional axis value of one wheel click on Wayland
+/// (`wl_pointer.axis`; libinput reports a 15° click as a 15-unit step:
+/// <https://wayland.freedesktop.org/libinput/doc/latest/wheel-api.html>), and
+/// it is what GuiAssert's own Linux Wayland input backends send for one
+/// `--unit line` notch. Converting with the same factor keeps a scroll of N
+/// pixels about as far on an X11 session as on a Wayland one.
+pub const PIXELS_PER_WHEEL_NOTCH: i64 = 15;
 
 /// `scroll` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,6 +704,38 @@ pub struct ScrollRequest {
     pub dx: i64,
     pub dy: i64,
     pub unit: ScrollUnit,
+}
+
+impl ScrollRequest {
+    /// The same scroll expressed in wheel notches (`--unit line`).
+    ///
+    /// A pixel amount becomes the nearest whole number of notches
+    /// ([`PIXELS_PER_WHEEL_NOTCH`] each), keeping its sign, and never rounds
+    /// a non-zero amount down to zero: a requested scroll always moves. A
+    /// request already in lines is returned unchanged.
+    pub fn in_wheel_notches(&self) -> Self {
+        if self.unit == ScrollUnit::Line {
+            return self.clone();
+        }
+        Self {
+            at: self.at,
+            dx: pixels_to_notches(self.dx),
+            dy: pixels_to_notches(self.dy),
+            unit: ScrollUnit::Line,
+        }
+    }
+}
+
+/// `pixels` as the nearest whole number of notches, at least one for a
+/// non-zero amount, with the same sign. Saturating, so no input overflows.
+fn pixels_to_notches(pixels: i64) -> i64 {
+    let magnitude = pixels.unsigned_abs();
+    let step = PIXELS_PER_WHEEL_NOTCH.unsigned_abs();
+    // Round half up: (m + step/2) / step, without overflowing near u64::MAX.
+    let rounded = magnitude / step + u64::from(magnitude % step >= step.div_ceil(2));
+    let notches = if magnitude == 0 { 0 } else { rounded.max(1) };
+    let notches = i64::try_from(notches).unwrap_or(i64::MAX);
+    if pixels < 0 { -notches } else { notches }
 }
 
 impl VerbCall {
@@ -747,6 +905,93 @@ mod tests {
                 "--name-contains",
                 "Submitted",
                 "--ignore-case"
+            ]
+        );
+    }
+
+    #[test]
+    fn vision_verbs_are_sessionless_bounded_reads() {
+        let compare = VerbCall::vision_compare("/a.png", "--b.png", Some((4, 3)));
+        assert_eq!(
+            compare.argv(),
+            ["vision-compare", "/a.png", "./--b.png", "--tiles", "4x3"]
+        );
+        let segment = VerbCall::vision_segment(&VisionSegmentRequest {
+            threshold: Some(0.1),
+            fps: Some(2.5),
+            ..VisionSegmentRequest::frames("/frames")
+        });
+        assert_eq!(
+            segment.argv(),
+            [
+                "vision-segment",
+                "--frames",
+                "/frames",
+                "--fps",
+                "2.5",
+                "--threshold",
+                "0.1"
+            ]
+        );
+        assert_eq!(
+            VerbCall::vision_segment(&VisionSegmentRequest {
+                scale_width: Some(320),
+                ..VisionSegmentRequest::video("/v.mp4")
+            })
+            .argv(),
+            ["vision-segment", "/v.mp4", "--scale-width", "320"]
+        );
+        let windows = VerbCall::vision_windows("/f.png", true);
+        assert_eq!(windows.argv(), ["vision-windows", "/f.png", "--ocr"]);
+
+        for call in [&compare, &segment, &windows] {
+            assert!(!call.session_scoped(), "{call:?} refuses --session");
+            assert_eq!(call.class(), VerbClass::Read);
+            // Bounded even with no configured default, and the configured
+            // default or the caller's own deadline still wins.
+            assert_eq!(call.timeout_ms(None), Some(VISION_DEFAULT_TIMEOUT_MS));
+            assert_eq!(call.timeout_ms(Some(5)), Some(5));
+            assert_eq!(call.clone().with_timeout_ms(9).timeout_ms(Some(5)), Some(9));
+        }
+        // Other verbs stay as they were: no deadline unless one is configured.
+        assert_eq!(VerbCall::apps().timeout_ms(None), None);
+    }
+
+    #[test]
+    fn pixel_scrolls_convert_to_the_nearest_notch() {
+        let pixels = |dx, dy| ScrollRequest {
+            at: [5, 6],
+            dx,
+            dy,
+            unit: ScrollUnit::Pixel,
+        };
+        let notches = |r: ScrollRequest| {
+            let n = r.in_wheel_notches();
+            assert_eq!(n.unit, ScrollUnit::Line);
+            assert_eq!(n.at, [5, 6]);
+            (n.dx, n.dy)
+        };
+        assert_eq!(notches(pixels(0, 45)), (0, 3));
+        assert_eq!(notches(pixels(0, -45)), (0, -3));
+        assert_eq!(notches(pixels(22, 23)), (1, 2), "rounds to the nearest");
+        assert_eq!(notches(pixels(1, -1)), (1, -1), "never rounds to no scroll");
+        assert_eq!(notches(pixels(0, 0)), (0, 0));
+        assert_eq!(notches(pixels(120, 0)), (8, 0));
+        let (_, huge) = notches(pixels(0, i64::MIN));
+        assert!(huge < 0, "no overflow at the extremes");
+        let lines = ScrollRequest {
+            unit: ScrollUnit::Line,
+            ..pixels(0, 3)
+        };
+        assert_eq!(
+            lines.in_wheel_notches(),
+            lines,
+            "lines are left as they are"
+        );
+        assert_eq!(
+            VerbCall::scroll(&pixels(0, 45).in_wheel_notches()).argv(),
+            [
+                "scroll", "--at", "5,6", "--dx", "0", "--dy", "3", "--unit", "line"
             ]
         );
     }

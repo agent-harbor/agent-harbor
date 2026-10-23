@@ -50,10 +50,13 @@
 //! scheduler never polls the provider to find out, never holds a
 //! `RefreshOrchestrator` and never reaches a login driver.
 //!
-//! **Manual refresh** ([`AccountLimitsScheduler::refresh_account`], used by
-//! milestone AL11) runs the same path for one account at once, whether or not
-//! `refresh-enabled` is on, but still respects `backoff_until`, the stop and
-//! the per-host cap, and says why it refused.
+//! **Manual refresh** (milestone AL11: [`AccountLimitsScheduler::prepare_refresh`]
+//! then [`AccountLimitsScheduler::run_refresh`], driven by
+//! `super::manual::ManualRefresh` for the REST routes) runs the same path for
+//! one account at once, whether or not `refresh-enabled` is on and whatever
+//! its due time. It skips rule 5 (the operator asked for the provider's own
+//! reading) but still respects `backoff_until`, the stop and the per-host
+//! cap, and says why it refused.
 //!
 //! Time is an injected [`SchedulerClock`] and the jitter an injected
 //! [`JitterSource`], so every rule is tested with a fake clock.
@@ -187,7 +190,40 @@ pub trait AccountSource: Send + Sync {
     /// The accounts, each with its [`AccountRef`]. Accounts no reference can
     /// be built for (an encrypted credential, none stored) are left out.
     async fn accounts(&self) -> anyhow::Result<Vec<ScheduledAccount>>;
+
+    /// Every account id the source knows, including those
+    /// [`AccountSource::accounts`] leaves out, so that a manual refresh of
+    /// all accounts can say why each of those was not refreshed. The default
+    /// is the ids of [`AccountSource::accounts`].
+    async fn account_ids(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .accounts()
+            .await?
+            .into_iter()
+            .map(|account| account.account.account_id)
+            .collect())
+    }
+
+    /// Why `account_id`, an account the source knows, has no
+    /// [`ScheduledAccount`]: a fixed code ([`CREDENTIAL_SEALED`] and its
+    /// siblings), never the underlying error. `None` when the source does not
+    /// know the account (or cannot tell).
+    async fn unavailable_reason(&self, _account_id: &str) -> Option<&'static str> {
+        None
+    }
 }
+
+/// [`AccountSource::unavailable_reason`]: the stored credential is encrypted
+/// at rest and the daemon holds no passphrase to open it.
+pub const CREDENTIAL_SEALED: &str = "credential_encrypted";
+/// [`AccountSource::unavailable_reason`]: no credential is stored.
+pub const CREDENTIAL_MISSING: &str = "credential_missing";
+/// [`AccountSource::unavailable_reason`]: the stored credential could not be
+/// read or parsed.
+pub const CREDENTIAL_UNREADABLE: &str = "credential_unreadable";
+/// [`AccountSource::unavailable_reason`]: the stored credential holds no
+/// token a collector could present.
+pub const CREDENTIAL_NOT_PRESENTABLE: &str = "credential_not_presentable";
 
 /// The accounts of a credential registry on disk.
 #[derive(Debug, Clone)]
@@ -230,6 +266,32 @@ impl AccountSource for RegistryAccountSource {
             }
         }
         Ok(accounts)
+    }
+
+    async fn account_ids(&self) -> anyhow::Result<Vec<String>> {
+        let registry = ah_credentials::storage::load_registry(&self.registry)
+            .await
+            .map_err(|_| anyhow::anyhow!("the credential account registry could not be loaded"))?;
+        Ok(registry
+            .accounts
+            .iter()
+            .map(|account| ah_account_limits::account_id(account.agent, &account.name))
+            .collect())
+    }
+
+    async fn unavailable_reason(&self, account_id: &str) -> Option<&'static str> {
+        use ah_credentials::account_limits::AccountRefUnavailable;
+        let registry = ah_credentials::storage::load_registry(&self.registry).await.ok()?;
+        let account = registry.accounts.iter().find(|account| {
+            ah_account_limits::account_id(account.agent, &account.name) == account_id
+        })?;
+        match ah_credentials::account_limits::account_ref_for(&self.registry, account).await {
+            Ok(_) => None,
+            Err(AccountRefUnavailable::Sealed) => Some(CREDENTIAL_SEALED),
+            Err(AccountRefUnavailable::Missing) => Some(CREDENTIAL_MISSING),
+            Err(AccountRefUnavailable::Unreadable) => Some(CREDENTIAL_UNREADABLE),
+            Err(AccountRefUnavailable::NoPresentableCredential) => Some(CREDENTIAL_NOT_PRESENTABLE),
+        }
     }
 }
 
@@ -394,11 +456,22 @@ pub struct TickReport {
 pub enum RefreshRefusal {
     /// The settings could not be read.
     SettingsInvalid,
-    /// No such account is scheduled (not in the registry, or no credential
-    /// a collector can present).
+    /// The account source does not know the account (not in the registry).
     UnknownAccount,
-    /// No collector this device may run supports the account.
+    /// The account is known but its credential cannot be handed to a
+    /// collector; `reason` is a fixed code ([`CREDENTIAL_SEALED`] and its
+    /// siblings).
+    CredentialUnavailable {
+        /// Why.
+        reason: &'static str,
+    },
+    /// No collector this device may run supports the account: it has no
+    /// refresh source yet (a Claude setup token, a Codex or Gemini account
+    /// until milestone AL12b, an API key).
     NoCollector,
+    /// The account's access token has expired; the agent refreshes its own
+    /// credential the next time it runs, and no collector ever does.
+    AwaitingAgentRefresh,
     /// The collector is backing off until `until_ms`.
     Backoff {
         /// When the backoff ends, Unix milliseconds.
@@ -429,10 +502,59 @@ pub enum ManualRefreshOutcome {
         /// Windows recorded.
         windows: usize,
     },
-    /// Fresh passive observations already cover every window; no call.
-    AlreadyFresh,
     /// Nothing was called.
     Refused(RefreshRefusal),
+}
+
+impl RefreshRefusal {
+    /// The refusal's code on the wire (`409 {reason}` and the
+    /// `refresh_finished` outcome of `/api/v1/account-limits/…/refresh`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            RefreshRefusal::SettingsInvalid => "settings_invalid",
+            RefreshRefusal::UnknownAccount => "unknown_account",
+            RefreshRefusal::CredentialUnavailable { .. } => "credential_unavailable",
+            RefreshRefusal::NoCollector => "no_collector",
+            RefreshRefusal::AwaitingAgentRefresh => "awaiting_agent_refresh",
+            RefreshRefusal::Backoff { .. } => "backoff",
+            RefreshRefusal::HostCap { .. } => "host_cap",
+            RefreshRefusal::Stopped { outcome } => outcome.as_str(),
+        }
+    }
+
+    /// When the refusal ends, Unix milliseconds, when it has a known end.
+    pub fn until_ms(&self) -> Option<i64> {
+        match self {
+            RefreshRefusal::Backoff { until_ms } => Some(*until_ms),
+            RefreshRefusal::HostCap { retry_at_ms } => Some(*retry_at_ms),
+            _ => None,
+        }
+    }
+
+    /// A fixed detail code, when the refusal has one.
+    pub fn detail(&self) -> Option<&'static str> {
+        match self {
+            RefreshRefusal::CredentialUnavailable { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// A manual refresh that [`AccountLimitsScheduler::prepare_refresh`] found
+/// possible: [`AccountLimitsScheduler::run_refresh`] makes the call.
+#[derive(Debug, Clone)]
+pub struct PreparedRefresh {
+    account: ScheduledAccount,
+    settings: AccountLimitsSettings,
+    /// Only these collector ids, when the request named some.
+    collectors: Option<Vec<String>>,
+}
+
+impl PreparedRefresh {
+    /// The account to refresh.
+    pub fn account_id(&self) -> &str {
+        &self.account.account.account_id
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -637,8 +759,9 @@ impl AccountLimitsScheduler {
                 Standing::Stopped(_) | Standing::BackingOff(_) | Standing::CannotServe => continue,
                 Standing::Due => {}
             }
-            let result =
-                self.run_collector(account, collector.as_ref(), state, settings, now_ms).await;
+            let result = self
+                .run_collector(account, collector.as_ref(), state, settings, now_ms, false)
+                .await;
             results.push(result);
             match result {
                 CallResult::Called(_, _, can_fall_back) if can_fall_back => continue,
@@ -810,8 +933,20 @@ impl AccountLimitsScheduler {
         Ok(())
     }
 
+    /// When one of `host`'s calls of this minute frees up, when none is free
+    /// at `now_ms`, without taking one ([`Self::take_host_slot`] takes it).
+    fn host_slot_free_at(&self, host: &str, now_ms: i64) -> Option<i64> {
+        let memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        let calls = memory.host_calls.get(host)?;
+        let mut recent = calls.iter().filter(|at| **at > now_ms - MINUTE_MS);
+        let oldest = recent.next().copied()?;
+        (1 + recent.count() >= HOST_CALLS_PER_MINUTE).then_some(oldest + MINUTE_MS)
+    }
+
     /// Run `collector` for `account` (rule 5 and the host cap first) and
-    /// record the result.
+    /// record the result. `manual` (an operator's refresh) skips rule 5: the
+    /// operator asked for the provider's own reading, and a manual refresh is
+    /// rare, so it costs nothing worth saving.
     async fn run_collector(
         &self,
         account: &ScheduledAccount,
@@ -819,12 +954,17 @@ impl AccountLimitsScheduler {
         state: Option<CollectorStateRow>,
         settings: &AccountLimitsSettings,
         now_ms: i64,
+        manual: bool,
     ) -> CallResult {
         let reference = &account.account;
         let expected_interval_ms = Self::expected_interval_ms(state.as_ref());
 
         // Rule 5.
-        let expected = collector.expected_windows(reference);
+        let expected = if manual {
+            Vec::new()
+        } else {
+            collector.expected_windows(reference)
+        };
         if !expected.is_empty() {
             let windows = self.latest_windows(&reference.account_id).await;
             if Self::covered_by_passive(&windows, &expected, now_ms, expected_interval_ms) {
@@ -966,7 +1106,12 @@ impl AccountLimitsScheduler {
                         );
                         (outcome, 0, true)
                     }
-                    CollectError::Unsupported => {
+                    // A 403 from a usage endpoint (`NoUsageScope`) says the
+                    // credential may not read it, not that it is invalid: it
+                    // is recorded like `Unsupported` (`last_error_code` keeps
+                    // which), never as a stop or a signed-in verdict, so a
+                    // credential still good for inference keeps its standing.
+                    CollectError::Unsupported | CollectError::NoUsageScope => {
                         row.next_due_at_ms =
                             Some(started_ms.saturating_add(duration_ms(settings.max_interval)));
                         row.backoff_until_ms = None;
@@ -1083,51 +1228,131 @@ impl AccountLimitsScheduler {
         }
     }
 
-    /// Refresh `account_id` now (milestone AL11's entry point): the same path
-    /// as a tick, whether or not `refresh-enabled` is on, ignoring the due
-    /// time but not `backoff_until`, a signed-out stop or the per-host cap.
+    /// Refresh `account_id` now (milestone AL11's entry point):
+    /// [`Self::prepare_refresh`], then [`Self::run_refresh`].
     pub async fn refresh_account(&self, account_id: &str) -> ManualRefreshOutcome {
-        let settings = match self.deps.settings.load() {
-            Ok(settings) => settings,
-            Err(_) => return ManualRefreshOutcome::Refused(RefreshRefusal::SettingsInvalid),
-        };
-        let accounts = match self.deps.accounts.accounts().await {
-            Ok(accounts) => accounts,
-            Err(_) => return ManualRefreshOutcome::Refused(RefreshRefusal::UnknownAccount),
-        };
+        match self.prepare_refresh(account_id, None).await {
+            Ok(prepared) => self.run_refresh(prepared).await,
+            Err(refusal) => ManualRefreshOutcome::Refused(refusal),
+        }
+    }
+
+    /// Every account id the account source knows (the registry's accounts,
+    /// including those no collector can be handed), for a refresh of all
+    /// accounts.
+    pub async fn account_ids(&self) -> anyhow::Result<Vec<String>> {
+        self.deps.accounts.account_ids().await
+    }
+
+    /// The collectors that could refresh `account` now, cheapest first, or
+    /// why none can.
+    async fn refresh_collectors(
+        &self,
+        account: &ScheduledAccount,
+        settings: &AccountLimitsSettings,
+        only: Option<&[String]>,
+    ) -> Result<Vec<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)>, RefreshRefusal>
+    {
+        let collectors: Vec<_> = self
+            .allowed_collectors(settings)
+            .into_iter()
+            .filter(|collector| collector.supports(&account.account))
+            .filter(|collector| {
+                only.is_none_or(|only| only.iter().any(|id| id == collector.id().as_str()))
+            })
+            .collect();
+        if collectors.is_empty() {
+            return Err(RefreshRefusal::NoCollector);
+        }
+        let mut usable = Vec::new();
+        let mut refusal = RefreshRefusal::NoCollector;
+        for collector in collectors {
+            let now_ms = self.deps.clock.now_ms();
+            let Ok(state) = self.collector_state(account, collector.as_ref()).await else {
+                continue;
+            };
+            match self.standing(account, collector.as_ref(), state.as_ref(), now_ms) {
+                Standing::Stopped(outcome) => refusal = RefreshRefusal::Stopped { outcome },
+                Standing::BackingOff(until_ms) => refusal = RefreshRefusal::Backoff { until_ms },
+                Standing::Due | Standing::NotDue | Standing::CannotServe => {
+                    // The per-host cap, looked at without taking a slot, so
+                    // that a POST storm is refused with `409 host_cap` before
+                    // anything runs; `run_collector` still takes the slot.
+                    match self.host_slot_free_at(&collector.host(&account.account), now_ms) {
+                        Some(retry_at_ms) => refusal = RefreshRefusal::HostCap { retry_at_ms },
+                        None => usable.push((collector, state)),
+                    }
+                }
+            }
+        }
+        if usable.is_empty() {
+            return Err(refusal);
+        }
+        Ok(usable)
+    }
+
+    /// Decide, without calling anything, whether `account_id` can be
+    /// refreshed now: whether or not `refresh-enabled` is on and whatever the
+    /// due time, but not during `backoff_until`, a signed-out stop, while the
+    /// per-host cap of this minute is spent, or for an account no collector
+    /// supports. `collectors`, when given, restricts the
+    /// refresh to those collector ids. The REST handler answers `409` on a
+    /// refusal and `202` otherwise, before any provider call.
+    pub async fn prepare_refresh(
+        &self,
+        account_id: &str,
+        collectors: Option<Vec<String>>,
+    ) -> Result<PreparedRefresh, RefreshRefusal> {
+        let settings = self.deps.settings.load().map_err(|_| RefreshRefusal::SettingsInvalid)?;
+        let accounts = self
+            .deps
+            .accounts
+            .accounts()
+            .await
+            .map_err(|_| RefreshRefusal::UnknownAccount)?;
         let Some(account) = accounts
             .into_iter()
             .find(|candidate| candidate.account.account_id == account_id)
         else {
-            return ManualRefreshOutcome::Refused(RefreshRefusal::UnknownAccount);
+            return Err(
+                match self.deps.accounts.unavailable_reason(account_id).await {
+                    Some(reason) => RefreshRefusal::CredentialUnavailable { reason },
+                    None => RefreshRefusal::UnknownAccount,
+                },
+            );
         };
-        let collectors: Vec<_> = self
-            .allowed_collectors(&settings)
-            .into_iter()
-            .filter(|collector| collector.supports(&account.account))
-            .collect();
-        if collectors.is_empty() {
-            return ManualRefreshOutcome::Refused(RefreshRefusal::NoCollector);
-        }
+        self.refresh_collectors(&account, &settings, collectors.as_deref()).await?;
+        Ok(PreparedRefresh {
+            account,
+            settings,
+            collectors,
+        })
+    }
+
+    /// Make the call [`Self::prepare_refresh`] found possible: the cheapest
+    /// usable collector, then a costlier one only when the cheaper could not
+    /// serve. The standing is checked again, and the per-host cap applies, so
+    /// a refresh that waited behind another call can still be refused.
+    pub async fn run_refresh(&self, prepared: PreparedRefresh) -> ManualRefreshOutcome {
+        let PreparedRefresh {
+            account,
+            settings,
+            collectors,
+        } = prepared;
+        let usable = match self.refresh_collectors(&account, &settings, collectors.as_deref()).await
+        {
+            Ok(usable) => usable,
+            Err(refusal) => return ManualRefreshOutcome::Refused(refusal),
+        };
         let mut refusal = RefreshRefusal::NoCollector;
-        for collector in collectors {
+        for (collector, state) in usable {
             let now_ms = self.deps.clock.now_ms();
-            let Ok(state) = self.collector_state(&account, collector.as_ref()).await else {
-                continue;
-            };
-            match self.standing(&account, collector.as_ref(), state.as_ref(), now_ms) {
-                Standing::Stopped(outcome) => {
-                    refusal = RefreshRefusal::Stopped { outcome };
-                    continue;
-                }
-                Standing::BackingOff(until_ms) => {
-                    refusal = RefreshRefusal::Backoff { until_ms };
-                    continue;
-                }
-                Standing::Due | Standing::NotDue | Standing::CannotServe => {}
-            }
-            match self.run_collector(&account, collector.as_ref(), state, &settings, now_ms).await {
-                CallResult::SkippedFresh => return ManualRefreshOutcome::AlreadyFresh,
+            match self
+                .run_collector(&account, collector.as_ref(), state, &settings, now_ms, true)
+                .await
+            {
+                // A manual refresh never applies rule 5 (`run_collector`).
+                CallResult::SkippedFresh => {}
                 CallResult::Deferred(retry_at_ms) => {
                     refusal = RefreshRefusal::HostCap { retry_at_ms };
                 }
@@ -1143,6 +1368,9 @@ impl AccountLimitsScheduler {
                         CollectorOutcome::SignedOut | CollectorOutcome::Invalid => {
                             RefreshRefusal::Stopped { outcome }
                         }
+                        // `record` reports an expired access credential as
+                        // an `error` the next collector may cover.
+                        CollectorOutcome::Error => RefreshRefusal::AwaitingAgentRefresh,
                         _ => RefreshRefusal::NoCollector,
                     };
                 }
@@ -1380,6 +1608,7 @@ mod tests {
                 credential_kind: Some(CredentialKindFact::RotatingToken),
                 headers: AccountHeaders::default(),
                 access_expires_at_ms: None,
+                oauth_scopes: None,
             },
             credential_generation: 1,
             credential_changed_at_ms: None,
