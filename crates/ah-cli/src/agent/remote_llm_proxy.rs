@@ -37,7 +37,7 @@
 //! applies to"): an agent listed in `llm-proxy.direct-agents` is never routed
 //! ([`resolve_for_launch`]), and with `llm-proxy.unserved-agents = "direct"`
 //! an agent the proxy answers `remote_proxy_no_account` for launches directly
-//! ([`settle_unserved_agent`]). Both announce themselves on stderr.
+//! ([`open_capture_session`]). Both announce themselves on stderr.
 
 use std::path::{Path, PathBuf};
 
@@ -69,10 +69,39 @@ pub struct RemoteLlmProxyLaunch {
     config: std::sync::Arc<crate::config::ConfigResult>,
     /// `llm-proxy.unserved-agents` (decision Q31).
     unserved: UnservedAgents,
-    /// The capture session [`settle_unserved_agent`] opened to learn whether
-    /// the proxy serves the agent; the launch joins it rather than opening a
-    /// second one.
+    /// The capture session [`open_capture_session`] opened before the agent
+    /// is prepared; the launch joins it rather than opening a second one.
     opened: Option<RecordedLlmProxy>,
+    /// The session's effective repository LLM policy in portable form, sent
+    /// with the capture-session request (RLP-AREQ6, decision Q35).
+    llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+    /// The session's persisted `associated_account`, sent as the affinity
+    /// hint (decision Q34): a fork's inherited account, a resumed or migrated
+    /// session's.
+    associated_account: Option<String>,
+    /// The account the proxy bound the capture session this launch opened
+    /// to, with why (`selection_reason`).
+    selected: Option<(String, Option<String>)>,
+}
+
+impl RemoteLlmProxyLaunch {
+    /// Attach the session's policy and affinity hint, sent when the capture
+    /// session is opened.
+    pub fn with_session_context(
+        mut self,
+        llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+        associated_account: Option<String>,
+    ) -> Self {
+        self.llm_policy = llm_policy;
+        self.associated_account = associated_account;
+        self
+    }
+
+    /// The account the proxy bound the capture session this launch opened
+    /// to (`None` when it joined a session opened elsewhere).
+    pub fn selected_account(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(account, _)| account.as_str())
+    }
 }
 
 /// The error code of a capture session refused because the proxy host has no
@@ -359,21 +388,30 @@ pub fn resolve_for_launch(
         config: std::sync::Arc::new(config),
         unserved,
         opened: None,
+        llm_policy: None,
+        associated_account: None,
+        selected: None,
     }))
 }
 
-/// Decision Q31: with `llm-proxy.unserved-agents = "direct"` and no
-/// `--account`, open the launch's capture session now, before the agent is
-/// prepared, and launch directly when the proxy answers
-/// `remote_proxy_no_account` ([`falls_back_when_unserved`]). `Ok(None)` is
-/// that direct launch (announced on stderr when `announce`); otherwise the
-/// launch, which then joins the session opened here. Any other failure fails
-/// the launch here, as it would have when the agent was prepared.
+/// Open the launch's capture session now, before the agent is prepared, so
+/// the launch knows the account the proxy host bound it to
+/// ([`RemoteLlmProxyLaunch::selected_account`]) and fails before the agent
+/// starts on any refusal. The request carries `account` (`--account`), the
+/// session's policy and its affinity hint
+/// ([`RemoteLlmProxyLaunch::with_session_context`];
+/// `specs/Remote-LLM-Proxy-Account-Selection.md`).
 ///
-/// Without the setting, with `--account`, or when the recorded launcher
-/// already opened the session ([`RECORD_LLM_PROXY_ENV`]), nothing is asked
-/// and the launch is returned unchanged.
-pub async fn settle_unserved_agent(
+/// Decision Q31: with `llm-proxy.unserved-agents = "direct"` and no
+/// `--account`, a `remote_proxy_no_account` answer ([`falls_back_when_unserved`])
+/// is `Ok(None)`, a direct launch (announced on stderr when `announce`). A
+/// policy refusal (`disjoint-repository-llm-policy`) never falls back. Any
+/// other failure fails the launch here.
+///
+/// When the recorded launcher already opened the session
+/// ([`RECORD_LLM_PROXY_ENV`]) nothing is asked and the launch is returned
+/// unchanged; it joins that session.
+pub async fn open_capture_session(
     mut launch: RemoteLlmProxyLaunch,
     agent: AgentSoftware,
     session_id: Option<&str>,
@@ -381,15 +419,14 @@ pub async fn settle_unserved_agent(
     announce: bool,
 ) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
     let params = capture_params(
+        &launch,
         agent,
         &session_id
             .map(str::to_string)
             .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4())),
         account,
     );
-    if launch.unserved != UnservedAgents::Direct
-        || params.account.is_some()
-        || launch.opened.is_some()
+    if launch.opened.is_some()
         || joined_capture_session().is_some_and(|joined| joined.url == launch.proxy.url.origin())
     {
         return Ok(Some(launch));
@@ -398,11 +435,13 @@ pub async fn settle_unserved_agent(
         .context("prepare the remote LLM proxy client")?;
     match client.prepare(&params).await {
         Ok(prepared) => {
+            let issued = prepared.capture_session;
+            launch.selected =
+                issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
             launch.opened = Some(RecordedLlmProxy {
                 url: prepared.proxy_url,
-                capture_session_id: prepared.capture_session.capture_session_id,
-                placeholder: prepared
-                    .capture_session
+                capture_session_id: issued.capture_session_id,
+                placeholder: issued
                     .placeholder
                     .as_ref()
                     .map(serde_json::to_value)
@@ -411,7 +450,11 @@ pub async fn settle_unserved_agent(
             });
             Ok(Some(launch))
         }
-        Err(error) if falls_back_when_unserved(&error) => {
+        Err(error)
+            if launch.unserved == UnservedAgents::Direct
+                && params.account.is_none()
+                && falls_back_when_unserved(&error) =>
+        {
             if announce {
                 announce_direct_launch(&unserved_agent_note(agent, &launch.proxy));
             }
@@ -423,32 +466,6 @@ pub async fn settle_unserved_agent(
             launch.proxy.url
         )),
     }
-}
-
-/// Refuse a remote-mode launch whose repository LLM policy (or the session's
-/// persisted allow-lists) restricts providers or accounts.
-///
-/// In remote mode `--account` names an account of the **proxy host's**
-/// registry (decision Q2), which the device neither holds nor resolves; the
-/// device's policy is evaluated against its own configured accounts, so it
-/// cannot say whether the proxy's account is permitted. Rather than send a
-/// governed repository's content through an account the policy never saw,
-/// the launch is refused.
-pub fn refuse_policy_restricted(
-    policy_restricts: bool,
-    proxy: &RemoteLlmProxy,
-) -> anyhow::Result<()> {
-    if policy_restricts {
-        anyhow::bail!(
-            "remote LLM proxy mode ([llm-proxy] url {}) selects the account on the proxy host, \
-             but this session's repository LLM policy restricts providers or accounts, which \
-             this device cannot check against the proxy host's accounts. The launch is refused \
-             rather than sent through an account the policy has not approved; remove [llm-proxy] \
-             url to launch with a permitted local account.",
-            proxy.url
-        );
-    }
-    Ok(())
 }
 
 /// What [`resolve_with`] decided for one launch.
@@ -647,14 +664,38 @@ async fn prepare_relay(
 
 /// The capture-session request for this launch.
 fn capture_params(
+    launch: &RemoteLlmProxyLaunch,
     agent: AgentSoftware,
     session_id: &str,
     account: Option<&str>,
 ) -> CaptureSessionParams {
+    session_params(
+        agent,
+        session_id,
+        account,
+        launch.associated_account.as_deref(),
+        launch.llm_policy.as_ref(),
+    )
+}
+
+/// [`capture_params`] from its parts: blank names are dropped, and a policy
+/// that restricts nothing is not sent.
+fn session_params(
+    agent: AgentSoftware,
+    session_id: &str,
+    account: Option<&str>,
+    associated_account: Option<&str>,
+    llm_policy: Option<&ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+) -> CaptureSessionParams {
+    let trimmed = |value: Option<&str>| {
+        value.map(str::trim).filter(|value| !value.is_empty()).map(str::to_string)
+    };
     CaptureSessionParams {
         ah_session_id: session_id.to_string(),
         agent: agent.cli_arg().to_string(),
-        account: account.map(str::trim).filter(|account| !account.is_empty()).map(str::to_string),
+        account: trimmed(account),
+        associated_account: trimmed(associated_account),
+        llm_policy: llm_policy.filter(|policy| policy.restricts()).cloned(),
     }
 }
 
@@ -687,14 +728,26 @@ pub async fn prepare_recorded_launch(
     else {
         return Ok(None);
     };
+    // The session's repository LLM policy goes with the capture session the
+    // inner launch joins (RLP-AREQ6); a disjoint policy fails here.
+    let start = match cwd {
+        Some(cwd) => cwd.to_path_buf(),
+        None => std::env::current_dir().context("reading the working directory")?,
+    };
+    let llm_policy = crate::agent::repo_llm_policy::resolve_launch_remote_policy(
+        &start,
+        &crate::agent::repo_llm_policy::process_credentials_config()?,
+    )
+    .await?;
+    let launch = launch.with_session_context(llm_policy, None);
     let Some(launch) =
-        settle_unserved_agent(launch, agent, Some(session_id), account, false).await?
+        open_capture_session(launch, agent, Some(session_id), account, false).await?
     else {
         return Ok(None);
     };
     let prepared = prepare_relay(
         &launch,
-        &capture_params(agent, session_id, account),
+        &capture_params(&launch, agent, session_id, account),
         launch.opened.clone(),
     )
     .await?;
@@ -740,7 +793,7 @@ pub async fn prepare_agent_command(
     // an unreachable proxy fails the launch before the agent is even built.
     let relay = prepare_relay(
         launch,
-        &capture_params(agent_software, &session_id, account),
+        &capture_params(launch, agent_software, &session_id, account),
         launch.opened.clone().or_else(joined_capture_session),
     )
     .await?;
@@ -1115,6 +1168,9 @@ mod tests {
             "remote_proxy_google_login_needs_login",
             "remote_proxy_google_login_refresh_unavailable",
             "remote_proxy_invalid_capture_session_request",
+            // RLP-AREQ6: a policy that admits no proxy account never
+            // becomes a direct launch.
+            "disjoint-repository-llm-policy",
             "Bad Gateway",
         ] {
             assert!(!falls_back_when_unserved(&refused(code)), "{code}");
@@ -1245,21 +1301,46 @@ mod tests {
         }
     }
 
+    /// RLP-AREQ6 and decision Q34: the capture-session request carries the
+    /// session's restricting policy and its affinity hint (a session under a
+    /// policy is no longer refused); blank names and a policy that restricts
+    /// nothing are not sent, and none of it is an account the device holds.
     #[test]
-    fn a_restricting_repository_policy_refuses_remote_mode() {
-        let Resolution::Remote(proxy) = resolve_with(
-            Some(&section("https://proxy.example.com:18443")),
-            None,
-            AgentSoftware::Claude,
-        )
-        .expect("resolves") else {
-            panic!("remote mode");
+    fn capture_session_requests_carry_the_policy_and_the_affinity_hint() {
+        use ah_credentials::remote_policy::{PortableRepoConstraint, PortableRepoLlmPolicy};
+        let governed = PortableRepoLlmPolicy {
+            repositories: vec![PortableRepoConstraint {
+                id: "company-repo".into(),
+                allowed_providers: Some(vec!["anthropic".into()]),
+                account_sets: vec![vec!["work".into()]],
+            }],
+            preferred_accounts: vec!["work".into()],
         };
-        assert!(refuse_policy_restricted(false, &proxy).is_ok());
-        let error = refuse_policy_restricted(true, &proxy).expect_err("refused");
-        assert!(
-            error.to_string().contains("repository LLM policy"),
-            "{error}"
+        let params = session_params(
+            AgentSoftware::Claude,
+            "01J-session",
+            None,
+            Some("work"),
+            Some(&governed),
+        );
+        let json = serde_json::to_value(&params).expect("json");
+        assert_eq!(json["associated_account"], "work");
+        assert_eq!(json["llm_policy"]["repositories"][0]["id"], "company-repo");
+        assert!(json.get("account").is_none(), "{json}");
+
+        let open = PortableRepoLlmPolicy {
+            repositories: vec![PortableRepoConstraint {
+                id: "oss".into(),
+                ..PortableRepoConstraint::default()
+            }],
+            preferred_accounts: Vec::new(),
+        };
+        let params = session_params(AgentSoftware::Claude, "s", Some(" "), Some(""), Some(&open));
+        let json = serde_json::to_value(&params).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
+            "nothing restricting or named is sent"
         );
     }
 }

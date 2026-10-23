@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m blocked 2026-10-23 on the status gate only (every deliverable met: m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry fails on 2 pre-existing tests outside FSA2m, see FSA2m "Failures that are not FSA2m's"); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 (import registration with the native-file check and parent_native_session_id resolution, session_import token in both deployment modes) next on gpu-server-002, then FSA5; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
+:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 (import registration with the native-file check and parent_native_session_id resolution, session_import token in both deployment modes) next on gpu-server-002, then FSA5; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
 :last_updated: 2026-10-23
 :current_milestone: FSA4
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
@@ -2189,11 +2189,10 @@ as milestones of their own.
 
 ** FSA2m: Converter fixes from the macOS stores
 :PROPERTIES:
-:status: blocked
+:status: completed
 :depends_on: FSA1
 :complexity: medium
 :requires: os.macos
-:blocked_by: the milestone status gate (ah lint --status-gate) only: every deliverable is met (2026-10-23), but `completed` needs every Verification entry passing, and `just test-rust-package-focused ah-agents` fails on 2 tests that predate FSA2m and that no FSA2m commit changed (see "Failures that are not FSA2m's"). No FSA2m work remains; the operator decides how these failures are handled
 :END:
 
 *** Deliverables
@@ -2225,7 +2224,7 @@ as milestones of their own.
 - test_name: just test-rust-package-focused ah-agents
   file: Justfile
   description: New macOS-signature fixtures pass on m4
-  status: failing 2026-10-23 at 06669fa41 on m4; 1757 of 1759 passed, 3 skipped; the 2 failures predate FSA2m and are in tests no FSA2m commit changed (cursor::tests::test_cursor_gui_agent_metadata, pty_running_agent::tests::spawn_injects_shim_and_redirect_env; see "Failures that are not FSA2m's"); every FSA2m test passed, the five M12 tests among them
+  status: passing 2026-10-23 at 996aed25d on m4; 1763 of 1763 passed, 0 failed, 3 skipped, exit 0; the 2 earlier failures (at 06669fa41) were test bugs, fixed in e11401e1a and 996aed25d (see "The two pre-existing ah-agents failures"); every FSA2m test passed, the five M12 tests among them
 
 *** Implementation Details
 
@@ -2261,7 +2260,9 @@ The FSA2m commits on =origin/agents=, in order: =76a976e87= (claim),
 signature), =fc5daba13=, =7d4040ec5= (M6), =eb766d4c2= (docs: the
 =~/.cursor= side files and the browser cookie issue), =1a83f5b83=,
 =5ebbe39c1= (M7), =de9d1f84a= (the residual class), =50c07e7cd= (docs:
-FSA2m blocked on SSH) and =06669fa41= (M12).
+the SSH block, since cleared), =06669fa41= (M12), and the two test fixes
+that cleared the Verification run, =e11401e1a= and =996aed25d= (see "The
+two pre-existing ah-agents failures").
 
 **** How the audits ran
 
@@ -2943,28 +2944,36 @@ The Cursor IDE's =state.vscdb-wal=/=-shm= under
 =~/Library/Application Support/Cursor/User/globalStorage/= belong to the
 running IDE and are not in either list.
 
-**** Failures that are not FSA2m's
+**** The two pre-existing =ah-agents= failures
 
-Two =ah-agents= tests fail on m4 at every FSA2m commit and failed on
-=origin/agents= before the first fix (=cbeb0daf5='s message records both).
-No FSA2m commit changes either test. They are the only failures of the
-Verification run at =06669fa41= (1,757 of 1,759 passed), and they are why
-FSA2m is not =completed=: the status gate (=ah lint --status-gate=) refuses
-a =completed= milestone with a Verification entry that is not =passing=,
-and the entry records the run as it is.
+The Verification run at =06669fa41= had two failures (1,757 of 1,759
+passed). Both failed on m4 at every FSA2m commit and on =origin/agents=
+before the first fix (=cbeb0daf5='s message records both), in tests no
+FSA2m commit had changed. They kept FSA2m =blocked= on the status gate
+alone (=ah lint --status-gate= refuses =completed= with a Verification
+entry that is not =passing=). Both turned out to be test bugs, not product
+bugs, and were fixed in the test modules; production behaviour is
+unchanged. The Verification run at =996aed25d= passes (1,763 of 1,763).
 
-- =cursor::tests::test_cursor_gui_agent_metadata= asserts the installed
-  Cursor's version equals the hard-coded =3.11.19=; m4 has 3.14.7. The
-  assertion dates from =395cc135c= (2026-07-18, the Cursor GUI launcher).
-  =fc5daba13= touched =cursor.rs= only for the credential lookup's open
-  mode.
-- =pty_running_agent::tests::spawn_injects_shim_and_redirect_env= (=sh
-  agent should exit cleanly=: exit =-1=, expected 0). No FSA2m commit
-  touches =pty_running_agent.rs=.
+- =cursor::tests::test_cursor_gui_agent_metadata= (=e11401e1a=). The test
+  (from =395cc135c=) asserted a hard-coded =3.11.19=, but the Cursor GUI
+  agent reads =CFBundleShortVersionString= from the installed bundle's
+  =Info.plist= and only falls back to =3.11.19=; m4 runs Cursor 3.14.7. The
+  plist reader now takes a path, the fixture tests read a synthetic
+  =Info.plist=, and the host test checks the detected version against
+  =plutil='s reading of the installed bundle.
+- =pty_running_agent::tests::spawn_injects_shim_and_redirect_env=
+  (=996aed25d=). The test's fake shim was junk bytes. m4 has System
+  Integrity Protection disabled, so =DYLD_INSERT_LIBRARIES= reaches
+  =/bin/sh= and dyld aborted the child on the non-Mach-O file (reported as
+  exit =-1=); with SIP on, dyld strips the variable and hid the bug. The
+  test now copies an Apple-signed dylib as a loadable stand-in shim, and
+  checks the preload value wherever the variable actually reaches the
+  protected shell.
 
-Outside FSA2m as well: the browser cookie readers open browser profiles
-with the plain read-only open and can create or write =-wal=/=-shm= there.
-Recorded as
+Outside FSA2m's scope, and open: the browser cookie readers open browser
+profiles with the plain read-only open and can create or write
+=-wal=/=-shm= there. Recorded as
 =issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=
 (=eb766d4c2=); the operator decides separately whether to fix it. So is
 =nix build .#ah=, which fails at the =agents= head on the patched

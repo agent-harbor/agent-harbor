@@ -327,7 +327,7 @@ impl AuthHostHooks {
     /// placeholder refreshes on `origin_host` is answered.
     async fn answer_placeholder_refresh(&self, origin_host: &str) -> UpstreamRefusal {
         let selection = self.session.selection();
-        let credential = match self.credentials.resolve(selection).await {
+        let credential = match self.credentials.resolve(&selection).await {
             Ok(credential) => credential,
             Err(error) => {
                 tracing::info!(

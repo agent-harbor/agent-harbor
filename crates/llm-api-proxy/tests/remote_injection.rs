@@ -476,12 +476,16 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
     let ca_pem = setup.ca_pem();
     log.check(ALPHA_KEY != BETA_KEY, "the two fake keys differ");
 
+    // Each capture session belongs to its own AH session: a capture session
+    // of the same AH session would keep that session's account (Q34).
+    let next_session = AtomicUsize::new(0);
     let session = |account: Option<&str>| {
+        let ah_session_id = format!("s-{}", next_session.fetch_add(1, Ordering::SeqCst));
         let body = match account {
-            Some(account) => {
-                serde_json::json!({"ah_session_id": "s", "agent": "claude", "account": account})
-            }
-            None => serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
+            Some(account) => serde_json::json!({
+                "ah_session_id": ah_session_id, "agent": "claude", "account": account
+            }),
+            None => serde_json::json!({"ah_session_id": ah_session_id, "agent": "claude"}),
         };
         let addr = proxy.addr();
         let ca_pem = ca_pem.clone();
@@ -548,14 +552,15 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
         "the alpha session still injects alpha's key",
     );
 
-    // Phase 3: no account named -> the host's default, re-read when it
-    // changes.
+    // Phase 3: no account named -> the proxy host selects; its configured
+    // default is the preferred account while it has room (decision Q33,
+    // `remote_account_selection.rs` covers the cap), re-read when it changes.
     let default = session(None).await;
     base_url_key(default.clone()).await;
     let seen = provider.next_request(&mut log).await;
     log.check(
         seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
-        "an unnamed account is the host's default",
+        "an unnamed session prefers the host's default",
     );
     setup.set_default_account("claude", "beta");
     let switched = session(None).await;
@@ -569,7 +574,7 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
     log.check(accepted == 5, "five requests reached the provider");
 
     // Negative control: a device with no permitted account is refused before
-    // any upstream connection — no account and no host default, or a named
+    // any upstream connection — an agent without any account, or a named
     // account the host does not have.
     for (body, code) in [
         (
@@ -1001,7 +1006,7 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for file in ["session.json", "requests.jsonl"] {
+            for file in ["session.json", "requests.jsonl", "events.jsonl"] {
                 let mode =
                     std::fs::metadata(root.join(id).join(file)).expect("stat").permissions().mode();
                 log.check(mode & 0o077 == 0, format!("{file} is private"));
@@ -1011,7 +1016,8 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
 
     // Negative control: no credential or token is in any log.
     let tree = read_tree(&root);
-    log.check(tree.len() == 4, "two sessions, two files each");
+    // session.json, requests.jsonl and events.jsonl (the account events).
+    log.check(tree.len() == 6, "two sessions, three files each");
     for (path, text) in &tree {
         assert_absent(
             &mut log,

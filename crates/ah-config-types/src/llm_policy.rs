@@ -299,6 +299,21 @@ pub struct CredentialSwitchingConfig {
     pub wait_out_session_limit_up_to: Option<WaitOutThreshold>,
 }
 
+/// `[credentials.selection]`: the scored selection's tunables that an
+/// operator sets (`specs/Configuration.md` § Repository LLM
+/// Provider/Account Policy and Credential Switching).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialSelectionConfig {
+    /// Hard cap on the live sessions one account serves under
+    /// `SelectionStrategy::Auto` (default 2). The remote LLM proxy host
+    /// applies it across every device's capture sessions
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_per_account: Option<u32>,
+}
+
 /// A wait-out threshold: `wait-out-session-limit-up-to`.
 ///
 /// Deserializes from integer minutes or a duration string and serializes back as

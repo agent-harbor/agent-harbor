@@ -352,9 +352,9 @@ pub use crate::routing::{
     RuleEvaluationError,
 };
 pub use ah_config_types::llm_policy::{
-    CredentialRoutingConfig, CredentialRoutingRule, CredentialSwitchingConfig,
-    DefaultUnmatchedPolicy, ManagerAgentConfig, ManagerLlmPolicyConfig, RoutingMatchValue,
-    RoutingRuleMatch, TriageMode, UpstreamLlmProvider, WaitOutThreshold,
+    CredentialRoutingConfig, CredentialRoutingRule, CredentialSelectionConfig,
+    CredentialSwitchingConfig, DefaultUnmatchedPolicy, ManagerAgentConfig, ManagerLlmPolicyConfig,
+    RoutingMatchValue, RoutingRuleMatch, TriageMode, UpstreamLlmProvider, WaitOutThreshold,
 };
 pub use ah_config_types::repo::RepoLlmPolicyConfig;
 
@@ -449,6 +449,12 @@ pub struct RepoPolicyResolution {
     pub ignored_untrusted_attributes: Vec<String>,
     /// Widening attempts by an untrusted scope that the floor rejected.
     pub rejected_widenings: Vec<String>,
+    /// The `preferred-accounts` tokens of the rules matched for this
+    /// repository, unfiltered by the configured accounts: the portable form
+    /// of the policy ([`crate::remote_policy`]) carries them to a remote
+    /// LLM proxy host, which evaluates them against its own accounts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_accounts: Vec<String>,
 }
 
 impl RepoPolicyResolution {
@@ -707,7 +713,6 @@ pub fn resolve_effective_repo_llm_policy(
 
     let mut repositories: Vec<RepoPolicyResolution> = Vec::with_capacity(governed_repos.len());
     let mut preferred: Vec<String> = Vec::new();
-    let mut repo_providers: Vec<Option<Vec<String>>> = Vec::new();
     for repo in governed_repos {
         let resolved = match resolve_one_repo(repo, &trusted_routing, configured_accounts) {
             Ok(resolved) => resolved,
@@ -727,10 +732,36 @@ pub fn resolve_effective_repo_llm_policy(
                 preferred.push(token);
             }
         }
-        repo_providers.push(resolved.resolution.allowed_providers.clone());
         repositories.push(resolved.resolution);
     }
 
+    effective_policy_from_resolutions(
+        governed_repos.iter().map(|r| r.id.clone()).collect(),
+        repositories,
+        preferred,
+        configured_accounts,
+        default_unmatched_policy,
+        ignored_routing.iter().map(|layer| layer.scope.tag.clone()).collect(),
+    )
+}
+
+/// The final phase of [`resolve_effective_repo_llm_policy`]: from the
+/// per-repository resolutions (each with its `permitted_accounts` already
+/// computed against `configured_accounts`), the cross-repository provider and
+/// account intersection, the `preferred-accounts` ranking and the
+/// fail-closed diagnoses (`RAR-AREQ3`).
+///
+/// Shared with [`crate::remote_policy::PortableRepoLlmPolicy::evaluate`], so a
+/// remote LLM proxy host decides a policy over its own accounts exactly as a
+/// local launch decides it over the device's.
+pub fn effective_policy_from_resolutions(
+    governed_repositories: Vec<String>,
+    repositories: Vec<RepoPolicyResolution>,
+    preferred: Vec<String>,
+    configured_accounts: &[ConfiguredAccount],
+    default_unmatched_policy: DefaultUnmatchedPolicy,
+    ignored_routing_scopes: Vec<String>,
+) -> Result<EffectiveRepoLlmPolicy, DisjointRepoPolicyError> {
     if default_unmatched_policy == DefaultUnmatchedPolicy::Deny {
         let unmatched: Vec<String> = repositories
             .iter()
@@ -748,7 +779,10 @@ pub fn resolve_effective_repo_llm_policy(
     }
 
     // EffectiveProviders(S): the intersection of every restricting repository.
-    let restricting: Vec<&[String]> = repo_providers.iter().flatten().map(Vec::as_slice).collect();
+    let restricting: Vec<&[String]> = repositories
+        .iter()
+        .filter_map(|repo| repo.allowed_providers.as_deref())
+        .collect();
     let effective_providers: Option<Vec<String>> = (!restricting.is_empty())
         .then(|| intersect_policy_token_lists(restricting.iter().copied(), false));
     if effective_providers.as_ref().is_some_and(Vec::is_empty) {
@@ -801,7 +835,7 @@ pub fn resolve_effective_repo_llm_policy(
     }
 
     Ok(EffectiveRepoLlmPolicy {
-        governed_repositories: governed_repos.iter().map(|r| r.id.clone()).collect(),
+        governed_repositories,
         providers_restricted: effective_providers.is_some(),
         allowed_providers: effective_providers.unwrap_or_else(|| {
             UpstreamLlmProvider::ALL.iter().map(|p| p.id().to_string()).collect()
@@ -810,10 +844,7 @@ pub fn resolve_effective_repo_llm_policy(
         permitted_accounts: permitted,
         preferred_accounts,
         default_unmatched_policy,
-        ignored_routing_scopes: ignored_routing
-            .iter()
-            .map(|layer| layer.scope.tag.clone())
-            .collect(),
+        ignored_routing_scopes,
         repositories,
     })
 }
@@ -1035,6 +1066,7 @@ fn resolve_one_repo(
             matched_trusted_policy: matched_rule || trusted_inline,
             ignored_untrusted_attributes: ignored,
             rejected_widenings: rejected,
+            preferred_accounts: preferred.clone(),
         },
         preferred,
     })
@@ -1622,6 +1654,88 @@ interval-seconds = 900
             .expect_err("anthropic ∩ openai is empty");
             assert_eq!(err.kind, DisjointRepoPolicyKind::EmptyProviderIntersection);
             log.append("PASS");
+        }
+
+        /// Remote mode (`specs/Remote-LLM-Proxy-Account-Selection.md`
+        /// § The portable policy, Q35): the portable form a device sends is
+        /// the same whatever accounts the device has — even none — and the
+        /// proxy host's evaluation of it over any account list equals the
+        /// local resolver's result over that list, permitted set, providers,
+        /// preferred ranking and fail-closed diagnosis alike.
+        #[test]
+        fn portable_policy_evaluates_like_the_local_resolver() {
+            use crate::remote_policy::PortableRepoLlmPolicy;
+            let log = crate::test_utils::TestLog::new(
+                "portable_policy_evaluates_like_the_local_resolver",
+            );
+            let routing = routing_layers(None);
+            let three = vec![oss_lib(), company_a_api(), company_a_auth()];
+
+            let device = resolve_effective_repo_llm_policy(&three, &routing, &configured())
+                .expect("the device's accounts satisfy the policy");
+            let portable = PortableRepoLlmPolicy::from_resolutions(&device.repositories);
+            log.append(format!("portable: {portable:#?}"));
+            // A device without any account sends the same policy.
+            let accountless = resolve_effective_repo_llm_policy(&three, &routing, &[])
+                .expect_err("no account on the device");
+            assert_eq!(accountless.kind, DisjointRepoPolicyKind::NoPermittedAccount);
+            assert_eq!(
+                PortableRepoLlmPolicy::from_resolutions(&accountless.repositories),
+                portable
+            );
+            assert!(portable.restricts());
+
+            let claude = |name: &str| {
+                ConfiguredAccount::new("claude", name, Some(UpstreamLlmProvider::Anthropic))
+            };
+            // The proxy host's accounts: other names, some shared labels.
+            let proxy_hosts = [
+                configured(),
+                vec![claude("corp-a-2"), claude("corp-a-3"), claude("unrelated")],
+                vec![
+                    ConfiguredAccount::new("codex", "corp-a-2", Some(UpstreamLlmProvider::Openai)),
+                    claude("corp-a-3"),
+                ],
+            ];
+            for accounts in &proxy_hosts {
+                let local = resolve_effective_repo_llm_policy(&three, &routing, accounts);
+                let remote = portable.evaluate(accounts);
+                log.append(format!(
+                    "accounts {accounts:?}: local {local:?} remote {remote:?}"
+                ));
+                match (local, remote) {
+                    (Ok(local), Ok(remote)) => {
+                        assert_eq!(remote.permitted_accounts, local.permitted_accounts);
+                        assert_eq!(remote.allowed_providers, local.allowed_providers);
+                        assert_eq!(remote.allowed_accounts, local.allowed_accounts);
+                        assert_eq!(remote.preferred_accounts, local.preferred_accounts);
+                        assert_eq!(remote.governed_repositories, local.governed_repositories);
+                    }
+                    (Err(local), Err(remote)) => assert_eq!(remote.kind, local.kind),
+                    (local, remote) => {
+                        panic!(
+                            "local {local:?} and remote {remote:?} disagree (log: {})",
+                            log.path().display()
+                        )
+                    }
+                }
+            }
+
+            // A disjoint set (personal and corporate) is disjoint remotely too.
+            let disjoint = resolve_effective_repo_llm_policy(
+                &[personal_notes(), company_a_api()],
+                &routing,
+                &configured(),
+            )
+            .expect_err("disjoint");
+            let remote = PortableRepoLlmPolicy::from_resolutions(&disjoint.repositories)
+                .evaluate(&configured())
+                .expect_err("disjoint remotely");
+            assert_eq!(remote.kind, disjoint.kind);
+            assert_eq!(
+                remote.restricting_repositories(),
+                disjoint.restricting_repositories()
+            );
         }
 
         /// An untrusted in-tree narrowing narrows; an untrusted widening is

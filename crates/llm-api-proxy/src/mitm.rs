@@ -1265,8 +1265,185 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         credential_generation: Option<u64>,
     ) -> futures::future::BoxFuture<'a, ()>;
 
+    /// Observe the status and headers of every upstream answer, a replayed
+    /// one's included (the remote proxy's limit book reads the limit
+    /// headers here). Must not block.
+    fn observe_upstream_response(
+        &self,
+        _origin_host: &str,
+        _status: u16,
+        _headers: &[(String, String)],
+    ) {
+    }
+
+    /// Whether an upstream answer with `status` may be replaced by a replay
+    /// ([`UpstreamRequestHooks::replay_decision`]). `false` (the default)
+    /// passes every answer on as it arrives.
+    fn replays_on(&self, _status: u16) -> bool {
+        false
+    }
+
+    /// Decide on an upstream fault answer before anything of it reaches the
+    /// agent: replay the request (after a wait, with headers looked up
+    /// again through [`UpstreamRequestHooks::rewrite_upstream_headers`]) or
+    /// pass the answer on. `body` is the answer's whole body; `attempt`
+    /// counts the replays of this request so far and `held` their waits.
+    /// The remote proxy's runtime switching and wait-out decide here
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Runtime switching
+    /// and wait-out).
+    fn replay_decision<'a>(
+        &'a self,
+        _origin_host: &'a str,
+        _status: u16,
+        _headers: &'a [(String, String)],
+        _body: &'a [u8],
+        _attempt: u32,
+        _held: std::time::Duration,
+    ) -> futures::future::BoxFuture<'a, ReplayDecision> {
+        Box::pin(async { ReplayDecision::PassOn })
+    }
+
     /// Observe one finished exchange (for per-capture-session logs).
     fn record_exchange(&self, capture: &MitmCapture);
+}
+
+/// What [`UpstreamRequestHooks::replay_decision`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayDecision {
+    /// Pass the upstream answer on to the agent.
+    PassOn,
+    /// Send the request again after `after`.
+    Replay {
+        /// How long to wait first.
+        after: std::time::Duration,
+    },
+}
+
+/// Largest fault body read before [`UpstreamRequestHooks::replay_decision`];
+/// a larger answer is passed on without a decision.
+const MAX_REPLAY_INSPECTED_BODY_BYTES: usize = 64 * 1024;
+
+/// An upstream request's outcome through [`send_upstream_with_replays`].
+enum UpstreamSend {
+    /// The answer to pass on, with the headers the last attempt carried.
+    Response {
+        response: reqwest::Response,
+        forwarded_headers: Vec<(String, String)>,
+        active_credential: Option<ActiveAccountCredential>,
+    },
+    /// A replay's header rewrite refused the request.
+    Refused(UpstreamRefusal),
+}
+
+/// Send a request upstream with the headers `first` (already rewritten),
+/// and, while the connection's hooks replay a fault answer
+/// ([`UpstreamRequestHooks::replay_decision`]), wait and send it again with
+/// headers rewritten anew. The request body is the same on every attempt.
+#[allow(clippy::too_many_arguments)]
+async fn send_upstream_with_replays(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    method: &str,
+    upstream_url: &reqwest::Url,
+    agent_headers: &[(String, String)],
+    request_body: &[u8],
+    first: (RewrittenHeaders, Option<u64>),
+    what: &'static str,
+) -> Result<UpstreamSend> {
+    let mut current = first;
+    let mut attempt: u32 = 0;
+    let mut held = std::time::Duration::ZERO;
+    loop {
+        let ((forwarded_headers, active_credential), credential_generation) = current;
+        let mut builder = upstream_request_builder(
+            &context.http_client,
+            method,
+            upstream_url.clone(),
+            forwarded_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+            context.credential_broker.as_ref(),
+        )?;
+        if !request_body.is_empty() {
+            builder = builder.body(request_body.to_vec());
+        }
+        let response = builder.send().await.context(what)?;
+        let status = response.status().as_u16();
+        observe_upstream_status(context, origin_host, status, credential_generation).await;
+        let Some(hooks) = &context.upstream_hooks else {
+            return Ok(UpstreamSend::Response {
+                response,
+                forwarded_headers,
+                active_credential,
+            });
+        };
+        let answer_headers: Vec<(String, String)> = header_pairs(response.headers())
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        hooks.observe_upstream_response(origin_host, status, &answer_headers);
+        if !hooks.replays_on(status) {
+            return Ok(UpstreamSend::Response {
+                response,
+                forwarded_headers,
+                active_credential,
+            });
+        }
+        let (response, body) = buffer_fault_body(response).await?;
+        let decision = match &body {
+            Some(body) => {
+                hooks
+                    .replay_decision(origin_host, status, &answer_headers, body, attempt, held)
+                    .await
+            }
+            None => ReplayDecision::PassOn,
+        };
+        let ReplayDecision::Replay { after } = decision else {
+            return Ok(UpstreamSend::Response {
+                response,
+                forwarded_headers,
+                active_credential,
+            });
+        };
+        drop(response);
+        tokio::time::sleep(after).await;
+        held = held.saturating_add(after);
+        attempt += 1;
+        current = match forwarded_request_headers(context, origin_host, agent_headers).await {
+            Ok(rewritten) => rewritten,
+            Err(refusal) => return Ok(UpstreamSend::Refused(refusal)),
+        };
+    }
+}
+
+/// Read a fault answer's body, up to [`MAX_REPLAY_INSPECTED_BODY_BYTES`],
+/// and return an equivalent response to pass on with it. `None` for the
+/// body when it is larger: the returned response then streams the part
+/// read followed by the rest.
+async fn buffer_fault_body(
+    response: reqwest::Response,
+) -> Result<(reqwest::Response, Option<Vec<u8>>)> {
+    use futures::StreamExt as _;
+    let status = response.status();
+    let version = response.version();
+    let headers = response.headers().clone();
+    let rebuild = |body: reqwest::Body| {
+        let mut rebuilt = http::Response::new(body);
+        *rebuilt.status_mut() = status;
+        *rebuilt.version_mut() = version;
+        *rebuilt.headers_mut() = headers.clone();
+        reqwest::Response::from(rebuilt)
+    };
+    let mut stream = response.bytes_stream();
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("read an upstream fault body")?;
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_REPLAY_INSPECTED_BODY_BYTES {
+            let prefix = Bytes::from(body);
+            let rest = futures::stream::once(async move { Ok::<Bytes, reqwest::Error>(prefix) })
+                .chain(stream);
+            return Ok((rebuild(reqwest::Body::wrap_stream(rest)), None));
+        }
+    }
+    Ok((rebuild(reqwest::Body::from(body.clone())), Some(body)))
 }
 
 /// What [`UpstreamRequestHooks::rewrite_upstream_headers`] presents upstream.
@@ -1578,7 +1755,7 @@ where
     // agent's account-bound headers. A rewrite that cannot be applied (an
     // active-account file naming an unknown profile) fails the request closed
     // rather than forwarding the agent's own credential.
-    let ((forwarded_headers, active_credential), credential_generation) =
+    let first_headers =
         match forwarded_request_headers(&context, &origin_host, &request.headers).await {
             Ok(rewritten) => rewritten,
             Err(refusal) => {
@@ -1586,16 +1763,6 @@ where
                 return Ok(());
             }
         };
-    let mut builder = upstream_request_builder(
-        &context.http_client,
-        &request.method,
-        upstream_url.clone(),
-        forwarded_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
-        context.credential_broker.as_ref(),
-    )?;
-    if !request_body.is_empty() {
-        builder = builder.body(request_body.clone());
-    }
     let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
             recorder
@@ -1640,18 +1807,32 @@ where
     // the emitted `LlmApiCallData` carries real timing, not zeros.
     let request_started_at_ns = now_unix_nanos();
     let request_started = std::time::Instant::now();
-    let response = builder.send().await.context("forward upstream request")?;
+    let sent = send_upstream_with_replays(
+        &context,
+        &origin_host,
+        &request.method,
+        &upstream_url,
+        &request.headers,
+        &request_body,
+        first_headers,
+        "forward upstream request",
+    )
+    .await?;
     if let Some(deferred_tool_results) = deferred_tool_results {
         deferred_tool_results.emit();
     }
+    let (response, forwarded_headers, active_credential) = match sent {
+        UpstreamSend::Response {
+            response,
+            forwarded_headers,
+            active_credential,
+        } => (response, forwarded_headers, active_credential),
+        UpstreamSend::Refused(refusal) => {
+            refusal.write_http11(stream).await?;
+            return Ok(());
+        }
+    };
     let status = response.status();
-    observe_upstream_status(
-        &context,
-        &origin_host,
-        status.as_u16(),
-        credential_generation,
-    )
-    .await;
     let headers = response.headers().clone();
     // Account Limits Dashboard AL2: the limit headers of every response,
     // successful or not, attributed to the credential this request carried.
@@ -1901,7 +2082,7 @@ async fn handle_h2_request(
     };
 
     // RAR1: see the HTTP/1.1 path.
-    let ((forwarded_headers, active_credential), credential_generation) =
+    let first_headers =
         match forwarded_request_headers(&context, &origin_host, &request_headers).await {
             Ok(rewritten) => rewritten,
             Err(refusal) => {
@@ -1909,16 +2090,6 @@ async fn handle_h2_request(
                 return Ok(());
             }
         };
-    let mut builder = upstream_request_builder(
-        &context.http_client,
-        &method,
-        upstream_url.clone(),
-        forwarded_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
-        context.credential_broker.as_ref(),
-    )?;
-    if !request_body.is_empty() {
-        builder = builder.body(request_body.clone());
-    }
     let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
             recorder
@@ -1960,18 +2131,32 @@ async fn handle_h2_request(
     // Session-Analytics M0 agent-wait-time capture (see the HTTP/1.1 path).
     let request_started_at_ns = now_unix_nanos();
     let request_started = std::time::Instant::now();
-    let response = builder.send().await.context("forward upstream h2 request")?;
+    let sent = send_upstream_with_replays(
+        &context,
+        &origin_host,
+        &method,
+        &upstream_url,
+        &request_headers,
+        &request_body,
+        first_headers,
+        "forward upstream h2 request",
+    )
+    .await?;
     if let Some(deferred_tool_results) = deferred_tool_results {
         deferred_tool_results.emit();
     }
+    let (response, forwarded_headers, active_credential) = match sent {
+        UpstreamSend::Response {
+            response,
+            forwarded_headers,
+            active_credential,
+        } => (response, forwarded_headers, active_credential),
+        UpstreamSend::Refused(refusal) => {
+            refusal.send_h2(&mut respond)?;
+            return Ok(());
+        }
+    };
     let status = response.status();
-    observe_upstream_status(
-        &context,
-        &origin_host,
-        status.as_u16(),
-        credential_generation,
-    )
-    .await;
     let headers = response.headers().clone();
     // Account Limits Dashboard AL2: the limit headers of every response,
     // successful or not, attributed to the credential this request carried.
