@@ -2097,3 +2097,104 @@ async fn test_manual_refresh_says_when_the_configuration_disables_the_collector(
     };
     assert_eq!(refusal.detail(), None);
 }
+
+/// Review of milestone AL12b, the other direction of
+/// `test_scheduler_plan_write_keeps_a_concurrent_facts_change`: AL6's
+/// recomputation keeps a plan a collector reported, and must not blank one
+/// the scheduler records while it runs. Here the credential's expiry changed
+/// (so the recomputation writes) and a concurrent writer holds this device's
+/// row while it records the plan `pro`. The stored row must end with both
+/// the new expiry and the plan. Before the fix the recomputation decided the
+/// plan from the rows it read first and upserted after the other writer
+/// committed, so the plan was lost until the next collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_facts_recomputation_keeps_a_plan_recorded_concurrently() {
+    use ah_rest_server::account_limits_facts::recompute_credential_facts;
+
+    let harness = Harness::new().await;
+    let config = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let account = Account::new("work-a".to_string(), AgentSoftware::Claude);
+    let mut registry = AccountRegistry::new();
+    registry.add_account(account.clone());
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("write the fixture registry");
+    let write = |expires_at_ms: i64| {
+        let config = config.clone();
+        let account = account.clone();
+        async move {
+            ah_credentials::storage::write_account_credentials(
+                &config,
+                &account,
+                &serde_json::json!({ "claudeAiOauth": {
+                    "accessToken": ACCESS_MARKER,
+                    "refreshToken": REFRESH_MARKER,
+                    "expiresAt": expires_at_ms,
+                }}),
+                None,
+                None,
+            )
+            .await
+            .expect("write the fixture credential");
+        }
+    };
+    write(NOW + 30 * 24 * HOUR).await;
+    let first = recompute_credential_facts(&harness.database, &config, DEVICE, DEFAULT_TENANT_ID)
+        .await
+        .expect("the first recomputation");
+    assert_eq!(first.stored, 1, "{first:?}");
+    // The credential changes, so the next recomputation writes the row.
+    let renewed_ms = NOW + 31 * 24 * HOUR;
+    write(renewed_ms).await;
+
+    let (locked_tx, locked) = tokio::sync::oneshot::channel();
+    let pool = harness.database.pool().clone();
+    let writer = tokio::spawn(async move {
+        let mut tx = pool.begin().await.expect("begin the concurrent write");
+        sqlx::query(
+            "UPDATE account_credential_facts SET plan_tier = 'pro', source = 'provider_api', \
+             observed_at_ms = ? WHERE org_id = ? AND account_id = ? AND device_id = ?",
+        )
+        .bind(chrono::Utc::now().timestamp_millis() - 1_000)
+        .bind(DEFAULT_TENANT_ID)
+        .bind("claude:work-a")
+        .bind(DEVICE)
+        .execute(&mut *tx)
+        .await
+        .expect("the concurrent write");
+        locked_tx.send(()).expect("the test waits");
+        tokio::time::sleep(RACE_HOLD).await;
+        tx.commit().await.expect("commit the concurrent write");
+    });
+    locked.await.expect("the concurrent writer holds the row");
+    let started = std::time::Instant::now();
+    let second = recompute_credential_facts(&harness.database, &config, DEVICE, DEFAULT_TENANT_ID)
+        .await
+        .expect("the second recomputation");
+    // Vacuity guard: the recomputation's write waited for the concurrent one.
+    assert!(
+        started.elapsed() >= RACE_HOLD / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    writer.await.expect("the concurrent writer committed");
+    assert_eq!(second.stored, 1, "{second:?}");
+
+    let stored = harness
+        .store()
+        .credential_facts(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the facts")
+        .into_iter()
+        .find(|facts| facts.device_id == DEVICE)
+        .expect("this device's row");
+    assert_eq!(stored.access_expires_at_ms, Some(renewed_ms), "{stored:?}");
+    assert_eq!(
+        stored.plan_tier.as_deref(),
+        Some("pro"),
+        "the concurrently recorded plan survives the recomputation: {stored:?}"
+    );
+}
