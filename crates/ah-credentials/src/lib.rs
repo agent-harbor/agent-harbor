@@ -12,6 +12,7 @@
 //! - Health verification with telemetry collection (M6)
 pub mod account_limits;
 pub mod cdp_enrollment;
+pub mod cdp_login;
 pub mod cdp_mint;
 pub mod claude;
 pub mod claude_email_login;
@@ -23,6 +24,7 @@ pub mod email_link;
 pub mod enrollment;
 pub mod error;
 pub mod forwarding_setup;
+pub mod google_login;
 pub mod health;
 pub mod held;
 pub mod held_placeholder;
@@ -33,10 +35,12 @@ pub mod lineage;
 pub mod login_driver;
 pub mod login_mail_channel;
 pub mod login_mailboxes;
+pub mod login_posture;
 pub mod login_sender_profiles;
 pub mod profile_safe;
 pub mod projection;
 pub mod provider_headers;
+pub mod provider_login;
 pub mod proxy_store;
 pub mod references;
 pub mod refresh;
@@ -98,8 +102,8 @@ pub use lineage::{HomeStrategy, LineageKey, managed_agent_home, resolve_agent_ho
 pub use login_driver::{
     CapturedCredential, ChallengeHook, ClaudeSetupTokenAdapter, DeferredChallengeHook,
     HttpLoginTransport, LoginAdapter, LoginChallenge, LoginPageContract, LoginTransport,
-    PageDocument, capture_setup_token, login_and_store, read_shared_setup_token, relogin_recover,
-    setup_token_credential_json, setup_token_projection, shared_setup_token_path,
+    PageDocument, SessionCookie, capture_setup_token, login_and_store, read_shared_setup_token,
+    relogin_recover, setup_token_credential_json, setup_token_projection, shared_setup_token_path,
     store_shared_setup_token,
 };
 pub use login_mail_channel::{
@@ -108,10 +112,19 @@ pub use login_mail_channel::{
     VerificationRecord, drive_email_login,
 };
 pub use login_mailboxes::{HeldLogin, LoginDeliveryError, LoginMailboxError, LoginMailboxes};
+pub use login_posture::LoginBrowserPosture;
 pub use login_sender_profiles::{
     DeploymentProfileDefinition, LoginSenderProfile, LoginSenderProfiles, SenderProfileError,
 };
 pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
+pub use provider_login::{
+    CodexLoginAdapter, ConsentPolicy, CopilotPatAdapter, CursorApiKeyAdapter,
+    CursorNativeLoginAdapter, EscalationReason, EscalationRequest, GeminiLoginAdapter,
+    GrokLoginAdapter, Identity, OAuthClient, OperatorEscalation, Pkce, ProviderCapture,
+    ProviderLoginAdapter, ProviderLoginRunner, ProviderPageContract, RefuseEscalation,
+    StoredCapture, VaultTarget, login_and_store_provider, read_provider_credential,
+    relogin_recover_provider, store_provider_capture,
+};
 pub use references::{AccountCredentialReference, CredentialReferenceError};
 pub use refresh::{
     AlternatePool, BackoffPolicy, CredentialSwitchStrategy, CredentialSwitchingCapability,

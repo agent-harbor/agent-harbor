@@ -519,7 +519,9 @@ still the best way to find their bugs, so:
     `Unknown` events), `no-event`, `ignored` (a record the converter knows
     and deliberately does not convert, for a documented reason),
     `orphan-tool-result` (a tool result whose
-    call no record of the session converted to), `rejected` (valid JSON the
+    call no record of the session converted to), `result-call-outside-file`
+    (such a result whose source names the record that held its call, which
+    the file does not hold), `rejected` (valid JSON the
     converter refused), `malformed`, `not-an-object`, `unterminated` (the
     last line, without a newline), or `unread` (in a session the read
     refused). `rejected`, `malformed`, `not-an-object` and `unterminated` are
@@ -533,7 +535,11 @@ still the best way to find their bugs, so:
     lost. An
     `orphan-tool-result` reaches the AHR as a tool result without its call
     (Native-Session-Migration.md R2) and is counted apart, because its call
-    must be found in another file. Records are matched to events by their
+    must be found in another file and nothing says which. A
+    `result-call-outside-file` reaches the AHR the same way, with its call's
+    provenance (`call_location` `outside-this-file` and `call_record`), and
+    is counted apart from the orphans (`results_with_call_outside_file`):
+    it is explained. Records are matched to events by their
     line, which every line-oriented converter keeps as the event's
     `raw_json`; a SQLite store's session counts each parsed entry as a
     record, except the stores whose records the converter renders as JSONL
@@ -543,7 +549,8 @@ still the best way to find their bugs, so:
     transcript lines. A record that produced several events (a Claude Code record
     with several content blocks) is `orphan-tool-result` when one of them
     is an orphan tool result, so that an orphan is never hidden behind a
-    sibling that converted; otherwise `converted` when any of them
+    sibling that converted; otherwise `result-call-outside-file` when one
+    of them is such a result; otherwise `converted` when any of them
     converted, and `unknown` when all of them are `Unknown`.
   - **Report.** Per agent and agent version: sessions (empty ones apart),
     files, bytes, records and the counts above; then each failure,
@@ -566,11 +573,12 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     call ID (the call is in another file), and `call=unread-block` when one
     does (the reader skipped the block that carries it; since every block
     converts, FSA2 round C2, this marks a reader defect), plus
-    `parentUuid-chain=broken` as above. A record that the converter does
+    `parentUuid-chain=broken` as above. A `result-call-outside-file` says
+    `call=outside-file`, plus `parentUuid-chain=broken` when it applies. A record that the converter does
     not convert by design is `ignored`, and its signature says
     `reason=<name>`, the converter's fixed name for the decision, whether
     the record projects to no event (Codex: `CodexNoEventReason`;
-    AntiGravity: `AntiGravityNoEventReason`; Grok and Copilot) or only to
+    AntiGravity: `AntiGravityNoEventReason`; Grok, Copilot and Qwen Code) or only to
     `Unknown` events that keep its raw line (Claude Code, Cursor, and
     Codex's turn, rollback and error markers: `IgnoredRecordReason`). A record with a
     reason is `ignored` even when it also carries one of the markers above,

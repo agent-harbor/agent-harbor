@@ -44,12 +44,12 @@ use super::{
 pub const SYNC_PROVIDERS: [&str; 4] = ["chatgpt", "claude", "gemini", "grok"];
 
 /// `provider IN (…)` for [`SYNC_PROVIDERS`], as SQL.
-const SYNC_PROVIDERS_SQL: &str = "('chatgpt','claude','gemini','grok')";
+pub(super) const SYNC_PROVIDERS_SQL: &str = "('chatgpt','claude','gemini','grok')";
 
 /// A stored conversation id in its key form: Gemini ids appear both bare and
 /// `c_`-prefixed (spec §4.1), and the key uses the bare form. As SQL over
 /// `chat_sessions` (`substr` rather than `LIKE`, whose `_` is a wildcard).
-const BARE_CONVERSATION_ID_SQL: &str = "CASE WHEN provider = 'gemini' AND substr(provider_conversation_id, 1, 2) = 'c_' \
+pub(super) const BARE_CONVERSATION_ID_SQL: &str = "CASE WHEN provider = 'gemini' AND substr(provider_conversation_id, 1, 2) = 'c_' \
      THEN substr(provider_conversation_id, 3) ELSE provider_conversation_id END";
 
 /// Final failed reads after which a conversation is parked `unreadable` (spec §5.5).
@@ -179,7 +179,7 @@ pub fn email_of_account_key(account_key: &str) -> Option<&str> {
     account_key.strip_prefix("email:").filter(|e| !e.is_empty())
 }
 
-fn normalized_email(email: Option<&str>) -> Option<String> {
+pub(super) fn normalized_email(email: Option<&str>) -> Option<String> {
     email.map(str::trim).filter(|e| !e.is_empty()).map(str::to_lowercase)
 }
 

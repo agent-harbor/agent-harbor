@@ -27,6 +27,16 @@
 //!    ([`held_login_environment_removals`]) instead of being set to the
 //!    placeholder.
 //!
+//! agy's Google login (decision Q32) is not held, but the proxy serves and
+//! refreshes it, so the device's agy runs the same way with a placeholder
+//! `StoredToken`. agy 1.4.5 reads its login from
+//! `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` whatever
+//! `GEMINI_DIR` says (observed), so for agy the session-scoped directory is
+//! a whole `HOME` ([`write_placeholder_home`]): it links every entry of the
+//! prepared home except the two token files, which hold the placeholder, and
+//! agy's keyring-unavailable markers, which are fresh, so agy reads neither
+//! the managed home's login nor the OS keyring.
+//!
 //! The placeholder carries no secret: its refresh token is
 //! `ah-proxy-managed`, which the proxy answers itself on the intercepted
 //! token endpoint hosts, and its tokens are unsigned JWT-shaped placeholders a
@@ -41,13 +51,15 @@ use ah_domain_types::AgentSoftware;
 use anyhow::Context as _;
 
 /// The session-scoped configuration directory of an agent whose login the
-/// proxy holds.
+/// proxy holds (or, for agy, refreshes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlaceholderHome {
-    /// The agent's configuration variable (`CODEX_HOME`, `GROK_HOME`).
-    pub(crate) var: &'static str,
-    /// The directory it points at.
+    /// The directory.
     pub(crate) dir: PathBuf,
+    /// The variables the agent's environment gets: its configuration
+    /// variable (`CODEX_HOME`, `GROK_HOME`) pointing at [`Self::dir`]; for
+    /// agy `HOME`, `USERPROFILE` and `GEMINI_DIR`.
+    pub(crate) vars: Vec<(&'static str, PathBuf)>,
 }
 
 /// Test seam: the lifetime, in seconds, of the placeholder tokens instead of
@@ -86,6 +98,10 @@ fn config_dir_of(agent: AgentSoftware) -> Option<(&'static str, &'static str)> {
         _ => None,
     }
 }
+
+/// agy's login stack token file, relative to `HOME` (older releases read it;
+/// `specs/3rd-Party-Agents/AntiGravity.md` § Where `agy` keeps its login).
+const AGY_JETSKI_TOKEN_FILE: &str = "jetski-standalone-oauth-token";
 
 /// The adapter configuration for a held login: no API key of any kind (not
 /// the remote-mode placeholder key either) and no credential copying, so the
@@ -161,6 +177,14 @@ pub(crate) fn write_placeholder_home(
         "the remote LLM proxy described a held login this agent cannot use; the launch is \
          refused",
     )?;
+    let login = match placeholder_lifetime_override() {
+        Some(lifetime) => descriptor.native_login_expiring(now, lifetime),
+        None => descriptor.native_login(now),
+    };
+    let bytes = serde_json::to_vec_pretty(&login).context("serialise the placeholder login")?;
+    if agent == AgentSoftware::AntiGravity {
+        return write_agy_placeholder_home(prepared, descriptor, &bytes, out_dir);
+    }
     let (var, _) = config_dir_of(agent)
         .ok_or_else(|| anyhow::anyhow!("no login can be held for `{}`", agent.cli_arg()))?;
     let login_file = descriptor.native_login_file();
@@ -170,18 +194,86 @@ pub(crate) fn write_placeholder_home(
 
     #[cfg(unix)]
     if let Some(source) = prepared_config_dir(prepared, agent) {
-        link_entries(&source, &dir, login_file)?;
+        link_entries(&source, &dir, |name| name.starts_with(login_file))?;
     }
     #[cfg(not(unix))]
     let _ = prepared;
 
-    let login = match placeholder_lifetime_override() {
-        Some(lifetime) => descriptor.native_login_expiring(now, lifetime),
-        None => descriptor.native_login(now),
-    };
-    let bytes = serde_json::to_vec_pretty(&login).context("serialise the placeholder login")?;
     write_private_file(&dir.join(login_file), &bytes)?;
-    Ok(PlaceholderHome { var, dir })
+    Ok(PlaceholderHome {
+        vars: vec![(var, dir.clone())],
+        dir,
+    })
+}
+
+/// [`write_placeholder_home`] for agy: a session-scoped `HOME` mirroring the
+/// prepared one (module documentation). `.gemini`, `.gemini/cache`,
+/// `.gemini/antigravity-cli` and `.gemini/antigravity-cli/cache` are real
+/// directories linking every entry of their counterparts except the token
+/// files, the markers and the directories rebuilt themselves; everything
+/// else is a link. `login` (the placeholder `StoredToken`) is written to both
+/// token files, and both keyring-unavailable markers are fresh.
+fn write_agy_placeholder_home(
+    prepared: &std::process::Command,
+    descriptor: &PlaceholderDescriptor,
+    login: &[u8],
+    out_dir: &Path,
+) -> anyhow::Result<PlaceholderHome> {
+    let source_home =
+        command_env(prepared, "HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+    let root = session_root(prepared, out_dir);
+    let dir = root.join(format!("held-login-{}", uuid::Uuid::new_v4().simple()));
+    create_private_dir(&dir)?;
+    let cli_login = descriptor.native_login_file();
+    let marker = ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_NAME;
+    // (relative directory, entries of its counterpart not linked into it)
+    let rebuilt: [(&str, &[&str]); 5] = [
+        ("", &[".gemini", ".agent-harbor"]),
+        (
+            ".gemini",
+            &["antigravity-cli", "cache", AGY_JETSKI_TOKEN_FILE],
+        ),
+        (".gemini/cache", &[marker]),
+        (".gemini/antigravity-cli", &["cache", cli_login]),
+        (".gemini/antigravity-cli/cache", &[marker]),
+    ];
+    for (relative, skipped) in rebuilt {
+        let target = if relative.is_empty() {
+            dir.clone()
+        } else {
+            let target = dir.join(relative);
+            create_private_dir(&target)?;
+            target
+        };
+        #[cfg(unix)]
+        if let Some(source) = &source_home {
+            let source = if relative.is_empty() {
+                source.clone()
+            } else {
+                source.join(relative)
+            };
+            link_entries(&source, &target, |name| {
+                skipped
+                    .iter()
+                    .any(|skip| name == *skip || name.starts_with(&format!("{skip}.")))
+            })?;
+        }
+        #[cfg(not(unix))]
+        let _ = (&source_home, skipped, &target);
+    }
+    write_private_file(&dir.join(".gemini/antigravity-cli").join(cli_login), login)?;
+    write_private_file(&dir.join(".gemini").join(AGY_JETSKI_TOKEN_FILE), login)?;
+    for path in ah_agents::antigravity::keyring_unavailable_marker_paths(&dir) {
+        write_private_file(&path, b"")?;
+    }
+    Ok(PlaceholderHome {
+        vars: vec![
+            ("HOME", dir.clone()),
+            ("USERPROFILE", dir.clone()),
+            ("GEMINI_DIR", dir.join(".gemini")),
+        ],
+        dir,
+    })
 }
 
 /// How long a session's configuration directory under the agent's session
@@ -277,11 +369,11 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .with_context(|| format!("write the placeholder login {}", path.display()))
 }
 
-/// Link every entry of `source` into `target`, except the login file and
-/// files named after it (its lock, a retired copy). A missing `source` links
-/// nothing.
+/// Link every entry of `source` into `target`, except those `skip` names
+/// (the login file and files named after it: its lock, a retired copy). A
+/// missing `source` links nothing.
 #[cfg(unix)]
-fn link_entries(source: &Path, target: &Path, login_file: &str) -> anyhow::Result<()> {
+fn link_entries(source: &Path, target: &Path, skip: impl Fn(&str) -> bool) -> anyhow::Result<()> {
     let entries = match std::fs::read_dir(source) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -292,7 +384,7 @@ fn link_entries(source: &Path, target: &Path, login_file: &str) -> anyhow::Resul
     for entry in entries {
         let entry = entry.with_context(|| format!("read {}", source.display()))?;
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with(login_file) {
+        if skip(&name.to_string_lossy()) {
             continue;
         }
         std::os::unix::fs::symlink(entry.path(), target.join(&name)).with_context(|| {
@@ -339,7 +431,7 @@ mod tests {
         let home =
             write_placeholder_home(&prepared, AgentSoftware::Codex, &descriptor, &out, now())
                 .expect("placeholder home");
-        assert_eq!(home.var, "CODEX_HOME");
+        assert_eq!(home.vars, vec![("CODEX_HOME", home.dir.clone())]);
         assert!(home.dir.starts_with(&out));
         assert_eq!(
             std::fs::metadata(&home.dir).expect("dir").permissions().mode() & 0o777,
@@ -389,7 +481,7 @@ mod tests {
             now(),
         )
         .expect("placeholder home");
-        assert_eq!(home.var, "GROK_HOME");
+        assert_eq!(home.vars, vec![("GROK_HOME", home.dir.clone())]);
         // Under the isolated session HOME, never inside `.grok` itself.
         assert!(
             home.dir.starts_with(home_dir.join(".agent-harbor/held-login")),
@@ -402,6 +494,86 @@ mod tests {
             serde_json::from_slice(&std::fs::read(home.dir.join("auth.json")).expect("read"))
                 .expect("json");
         assert!(login.get("https://auth.x.ai::fake-client").is_some());
+    }
+
+    /// Decision Q32: agy's placeholder home mirrors the managed home through
+    /// links, holds the placeholder in both token files and fresh keyring
+    /// markers, and never writes or links the managed home's own login.
+    #[test]
+    fn agy_placeholder_home_mirrors_the_managed_home_but_never_its_login() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let managed = temp.path().join("managed");
+        let cli = managed.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(cli.join("conversations")).expect("conversations");
+        std::fs::create_dir_all(cli.join("cache")).expect("cache");
+        std::fs::create_dir_all(managed.join(".gemini/cache")).expect("login cache");
+        std::fs::create_dir_all(managed.join(".config")).expect("config");
+        std::fs::write(cli.join("settings.json"), "{}").expect("settings");
+        std::fs::write(cli.join("cache/onboarding.json"), "{}").expect("onboarding");
+        // The device's own login and a stale marker: never linked.
+        let own = "{\"auth_method\":\"consumer\",\"token\":{\"refresh_token\":\"own\"}}";
+        std::fs::write(cli.join("antigravity-oauth-token"), own).expect("own login");
+        std::fs::write(managed.join(".gemini/jetski-standalone-oauth-token"), own)
+            .expect("own jetski login");
+        std::fs::write(
+            cli.join("cache")
+                .join(ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_NAME),
+            "",
+        )
+        .expect("old marker");
+        let mut prepared = std::process::Command::new("agy");
+        prepared.env("HOME", &managed).env("GEMINI_DIR", managed.join(".gemini"));
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::AntiGravity,
+            &PlaceholderDescriptor::agy_google(),
+            temp.path(),
+            now(),
+        )
+        .expect("placeholder home");
+        assert!(home.dir.starts_with(managed.join(".agent-harbor/held-login")));
+        assert_eq!(
+            home.vars,
+            vec![
+                ("HOME", home.dir.clone()),
+                ("USERPROFILE", home.dir.clone()),
+                ("GEMINI_DIR", home.dir.join(".gemini")),
+            ]
+        );
+        let session_cli = home.dir.join(".gemini/antigravity-cli");
+        for login_path in [
+            session_cli.join("antigravity-oauth-token"),
+            home.dir.join(".gemini/jetski-standalone-oauth-token"),
+        ] {
+            assert!(!std::fs::symlink_metadata(&login_path).expect("login").is_symlink());
+            let login: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&login_path).expect("read")).expect("json");
+            assert!(is_placeholder_login(AgentSoftware::AntiGravity, &login));
+        }
+        for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&home.dir) {
+            let metadata = std::fs::symlink_metadata(&marker).expect("marker");
+            assert!(!metadata.is_symlink(), "{}", marker.display());
+            assert!(metadata.modified().expect("mtime").elapsed().expect("age").as_secs() < 60);
+        }
+        for linked in [
+            home.dir.join(".config"),
+            session_cli.join("conversations"),
+            session_cli.join("settings.json"),
+            session_cli.join("cache/onboarding.json"),
+        ] {
+            assert!(
+                std::fs::symlink_metadata(&linked).expect("linked").is_symlink(),
+                "{}",
+                linked.display()
+            );
+        }
+        // The session home does not contain itself.
+        assert!(!home.dir.join(".agent-harbor").exists());
+        // The managed home's login is untouched.
+        assert_eq!(
+            std::fs::read_to_string(cli.join("antigravity-oauth-token")).expect("own"),
+            own
+        );
     }
 
     #[test]

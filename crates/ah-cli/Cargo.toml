@@ -362,6 +362,7 @@ ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
+ah-authenticator = { workspace = true }
 ah-automation-sessions = { workspace = true }
 ah-bot-manager = { workspace = true }
 ah-browser-detect = { workspace = true }

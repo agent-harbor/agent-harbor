@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-10-23 (HBR7: `signInAdvice` in electron-app/src/main/automation-rpc.ts; test "names the swept profile in the sign-in advice of a signed-out backfill")
   :recorded: 2026-10-22
   :observed_in: agent-harbor @ 0c8507948d (code read; the operator saw the message ~20 times in =ah chat-history status= on 07c2485f07)
   :area: electron-app/src/main/automation-rpc.ts (=requireAuthenticated=, =backfillRpcError=)

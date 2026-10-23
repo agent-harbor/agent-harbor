@@ -7,7 +7,9 @@
 
 //! A device launches Codex and grok in remote mode with a login the proxy
 //! host holds (`specs/Remote-LLM-Proxy.md` § What the device's agent sees;
-//! Verification 5 and 7, decisions Q20, Q21, Q26 and Q27).
+//! Verification 5 and 7, decisions Q20, Q21, Q26 and Q27), and agy with a
+//! Google login the proxy serves and refreshes (§ Google OAuth logins (agy),
+//! decision Q32).
 //!
 //! Topology (as `remote_llm_proxy_e2e.rs`, decision Q16): separate processes
 //! on separate `127.0.0.1` ports.
@@ -39,6 +41,18 @@
 //!   environment and sends one model request through the relay.
 //!   Justification: the properties under test are what the agent process
 //!   was given.
+//!
+//! - **Google simulator** (the same `rotating_provider.rs`, Google style):
+//!   `oauth2.googleapis.com`, `www.googleapis.com` and agy's Cloud Code
+//!   hosts are routed to it. Cloud Code requests with a current access token
+//!   are forwarded to the real `llm-api-proxy test-server` (agy's Cloud Code
+//!   protocol, answering from a one-turn scenario). Justification: a test
+//!   must never present a token to Google, whose token endpoint cannot be
+//!   made to expire tokens on demand.
+//! - **The relay's local-tunnel seam** (`_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS`)
+//!   in the agy test: agy's feature catalog, telemetry and updater hosts are
+//!   not intercepted and would be tunnelled to the internet; the relay
+//!   refuses them instead (and still logs them).
 //!
 //! The real-binary test runs the real Codex CLI and the real grok CLI
 //! (`AH_CODEX_BINARY` / `AH_GROK_BINARY`, else `PATH`; grok must be 1.0 or
@@ -77,6 +91,9 @@ const THIS_DEVICE: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
 const PLACEHOLDER: &str = "ah-proxy-managed";
 const HELD_CODEX: &str = "held-codex";
 const HELD_GROK: &str = "held-grok";
+/// The agy Google login the proxy host serves (not held: Google refresh
+/// tokens do not rotate, decision Q32).
+const AGY_GOOGLE: &str = "agy-google";
 /// Keys the operator exported on the device; a held-login launch removes
 /// every one of them.
 const OPERATOR_KEYS: &[(&str, &str)] = &[
@@ -241,6 +258,11 @@ impl Proxy {
                 HELD_GROK,
                 sim.new_login(Style::Grok).grok_auth_json(),
             ),
+            (
+                ah_credentials::AgentSoftware::AntiGravity,
+                AGY_GOOGLE,
+                sim.new_login(Style::Google).agy_stored_token(),
+            ),
         ] {
             let account = ah_credentials::Account::new(name.to_string(), agent);
             registry.add_account(account.clone()).await.expect("add account");
@@ -254,7 +276,9 @@ impl Proxy {
         let mut stored = ah_credentials::storage::load_registry(&config).await.expect("registry");
         for entry in &mut stored.accounts {
             entry.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
-            entry.holder = Some(ah_credentials::HolderRecord::new(THIS_DEVICE, ""));
+            if entry.agent != ah_credentials::AgentSoftware::AntiGravity {
+                entry.holder = Some(ah_credentials::HolderRecord::new(THIS_DEVICE, ""));
+            }
         }
         ah_credentials::storage::save_registry(&config, &stored)
             .await
@@ -285,7 +309,7 @@ impl Proxy {
             .arg(&credentials_dir)
             .arg("--upstream-ca-cert")
             .arg(&sim.ca_path);
-        for route in sim.route_args() {
+        for route in sim.route_args().into_iter().chain(sim.google_route_args()) {
             command.args(["--route", &route]);
         }
         let child = command
@@ -358,6 +382,35 @@ impl Proxy {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// Record `client` as account `name`'s agy Google OAuth client in the
+    /// proxy host's store (what `ah credentials import agy` does; the proxy
+    /// re-reads the registry per connection, so it applies without a
+    /// restart).
+    async fn record_agy_google_oauth_client(
+        &self,
+        name: &str,
+        client: &ah_credentials::google_login::AgyOauthClient,
+    ) {
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(self.credentials_dir.clone()),
+            ..Default::default()
+        };
+        let registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+        let account = registry
+            .accounts
+            .into_iter()
+            .find(|account| account.name == name)
+            .expect("account");
+        let mut payload =
+            ah_credentials::storage::read_account_credentials(&config, &account, None)
+                .await
+                .expect("key file");
+        client.record_into(&mut payload);
+        ah_credentials::storage::write_account_credentials(&config, &account, &payload, None, None)
+            .await
+            .expect("record oauth client");
     }
 
     /// The held login `name` as the proxy host stores it now.
@@ -488,10 +541,10 @@ async fn launch(
             command.env_remove(name);
         }
     }
-    let binary_var = if agent == "codex" {
-        "AH_CODEX_BINARY"
-    } else {
-        "AH_GROK_BINARY"
+    let binary_var = match agent {
+        "codex" => "AH_CODEX_BINARY",
+        "agy" => "AH_AGY_BINARY",
+        _ => "AH_GROK_BINARY",
     };
     command
         .args([
@@ -507,6 +560,13 @@ async fn launch(
         ])
         .arg(&device.work)
         .args(["--account", account])
+        // agy selects its model from the Cloud Code catalog; the test
+        // server lists its deterministic fixture model.
+        .args(if agent == "agy" {
+            &["--model", "agent-harbor-test"][..]
+        } else {
+            &[][..]
+        })
         .args([
             "--session-id",
             &format!("ses-held-login-{run}"),
@@ -527,6 +587,10 @@ async fn launch(
         )
         .env("AH_REQUEST_CAPTURE_OUT_DIR", &device.relay_out)
         .env("AH_LOG_LEVEL", "info")
+        // No session bus address for the agent; agy runs file-only anyway,
+        // because the launch makes its keyring-unavailable markers fresh,
+        // so this host's keyring is never read.
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("TMUX")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1370,6 +1434,364 @@ async fn e2e_real_grok_cli_runs_on_a_held_login_and_its_refresh_never_reaches_th
                         > chrono::Utc::now() + chrono::Duration::days(300)
                 }),
         format!("grok stored the proxy's one-year answer and did not clear its login: {login}"),
+    );
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Decision Q32: agy's Google login, with the real agy
+// ---------------------------------------------------------------------------
+
+/// The text the Cloud Code test server answers agy's turn with.
+const AGY_ANSWER_TEXT: &str = "simulated agy answer through the remote proxy";
+
+/// The `llm-api-proxy test-server` process answering agy's Cloud Code
+/// protocol from a one-turn scenario.
+struct CloudCodeBackend {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for CloudCodeBackend {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl CloudCodeBackend {
+    async fn start(work: &Path, log: &mut TestLog) -> Self {
+        // Two identical answers: agy 1.4.5 first asks for a conversation
+        // title (a side request the scenario engine does not classify), which
+        // consumes one; the turn itself gets the other.
+        let scenario = work.join("agy-scenario.yaml");
+        let answer =
+            format!("  - llmResponse:\n      - assistant:\n          - [0, '{AGY_ANSWER_TEXT}']\n");
+        std::fs::write(
+            &scenario,
+            format!("name: agy_remote_google_login\ntimeline:\n{answer}{answer}"),
+        )
+        .expect("scenario");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("free port")
+            .port();
+        let output = work.join("cloud-code-backend.log");
+        let child = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
+            .args(["test-server", "--host", "127.0.0.1", "--port"])
+            .arg(port.to_string())
+            .args(["--agent-type", "agy", "--scenario-file"])
+            .arg(&scenario)
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&output).expect("backend log"))
+            .stderr(Stdio::from(
+                std::fs::OpenOptions::new().append(true).open(&output).expect("backend log"),
+            ))
+            .spawn()
+            .expect("spawn test-server");
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+        loop {
+            if http
+                .get(format!("http://127.0.0.1:{port}/health"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                log.fail(format!(
+                    "the Cloud Code test server did not start: {}",
+                    std::fs::read_to_string(&output).unwrap_or_default()
+                ));
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        Self { child, port }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+/// The `(major, minor)` of a `--version` line (`1.4.5` → `(1, 4)`).
+fn major_minor(version: &str) -> Option<(u64, u64)> {
+    version.split_whitespace().find_map(|word| {
+        let mut parts = word.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        Some((major, minor))
+    })
+}
+
+/// The hosts the relay tunnelled (or, with the test seam, refused to tunnel)
+/// from the device directly during `launched`, from its log.
+fn locally_tunnelled_hosts(launched: &Launch) -> Vec<String> {
+    launched
+        .stdout
+        .lines()
+        .chain(launched.stderr.lines())
+        .filter(|line| line.contains("tunnelling locally"))
+        .map(strip_ansi)
+        .filter_map(|line| {
+            line.split("target_host=").nth(1).map(|rest| {
+                rest.split_whitespace().next().unwrap_or_default().trim_matches('"').to_string()
+            })
+        })
+        .collect()
+}
+
+/// `line` without ANSI SGR sequences (the relay's log is coloured).
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The agy placeholder `StoredToken` a launch on `device` left in its
+/// session-scoped home (the one directory not in `before`).
+fn launched_agy_placeholder(device: &Device, before: &[PathBuf], log: &mut TestLog) -> Value {
+    let new: Vec<PathBuf> = placeholder_homes(device)
+        .into_iter()
+        .filter(|dir| !before.contains(dir))
+        .collect();
+    log.check(
+        new.len() == 1,
+        format!("the launch made one session-scoped home: {new:?}"),
+    );
+    std::fs::read(new[0].join(".gemini/antigravity-cli/antigravity-oauth-token"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Spec § Google OAuth logins (agy), Verification: the real agy (1.4 or
+/// newer), launched in remote mode with the Google login the proxy host
+/// serves, starts from the placeholder `StoredToken` in its session-scoped
+/// home, passes its user-info eligibility check through the proxy, and
+/// completes its turn against the simulated Cloud Code while the proxy
+/// refreshes the Google access token on expiry (access tokens fall due every
+/// few seconds). Its Cloud Code requests upstream carry the proxy's access
+/// token, never the placeholder; the device holds no token Google issued.
+///
+/// A second launch with a placeholder that has already expired drives agy's
+/// own refresh grant to `oauth2.googleapis.com`: the proxy answers it, the
+/// simulated Google endpoint never sees the placeholder, and agy completes
+/// its turn on the one-year answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches_google() {
+    let (agy, version) = match real_agent("AH_AGY_BINARY", "agy") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real agy CLI is unavailable: {reason}"));
+            return;
+        }
+    };
+    if major_minor(&version).is_none_or(|version| version < (1, 4)) {
+        missing_agent(&format!(
+            "the agy CLI at {} is {version:?}; the Google-login design was observed with agy \
+             1.4.5 (set AH_AGY_BINARY to an agy 1.4 or newer)",
+            agy.display()
+        ));
+        return;
+    }
+    let mut log = TestLog::new("e2e_real_agy_runs_on_a_proxy_google_login");
+    log.line(format!("agy: {} ({version})", agy.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(4)).await;
+    let backend = CloudCodeBackend::start(work.path(), &mut log).await;
+    sim.set_cloud_code_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let seam = [("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1")];
+    // Record agy's OAuth client with the login, as `ah credentials import
+    // agy` does on a proxy store: the secret is scanned from the agy binary
+    // under test, never hard-coded. The simulated Google endpoint accepts
+    // exactly those candidates, so the proxy's refresh (trying each) is
+    // served.
+    let client = ah_agents::antigravity::agy_google_oauth_client_from_binary(&agy)
+        .expect("the agy binary embeds a Google OAuth client secret");
+    log.check(
+        !client.client_secret_candidates.is_empty(),
+        "extracted at least one OAuth client secret from the agy binary",
+    );
+    // The simulated endpoint accepts whatever was extracted, so the shape is
+    // checked here: Google's installed-app secrets are 35 characters, and a
+    // candidate run into a neighbouring Go string literal would be refused by
+    // the real endpoint as `invalid_client`.
+    log.check(
+        client.client_secret_candidates.iter().all(|secret| {
+            secret.len() == 35
+                && secret.matches(concat!("GOCS", "PX-")).count() == 1
+                && secret.starts_with(concat!("GOCS", "PX-"))
+        }),
+        format!(
+            "every extracted candidate has the installed-app secret shape (lengths {:?})",
+            client.client_secret_candidates.iter().map(String::len).collect::<Vec<_>>()
+        ),
+    );
+    sim.set_google_client(&client.client_id, &client.client_secret_candidates);
+    proxy.record_agy_google_oauth_client(AGY_GOOGLE, &client).await;
+    let google_requests = |from: usize| -> Vec<rotating_provider::InferenceRecord> {
+        sim.inferences()
+            .into_iter()
+            .skip(from)
+            .filter(|record| record.style == Style::Google)
+            .collect()
+    };
+    // The hosts that carry the login (token endpoint, identity, Cloud Code):
+    // the relay must forward them to the proxy, never tunnel them. Anything
+    // else agy reaches (its feature catalog, telemetry, updater, browser
+    // download hosts) is refused by the relay seam here.
+    let login_host = |host: &str| {
+        matches!(
+            host,
+            "oauth2.googleapis.com"
+                | "www.googleapis.com"
+                | "cloudcode-pa.googleapis.com"
+                | "daily-cloudcode-pa.googleapis.com"
+        )
+    };
+
+    // --- 1. The one-year placeholder, refreshes on the proxy host.
+    // The stored access token falls due first, so the proxy refreshes it.
+    sleep(Duration::from_secs(5)).await;
+    let launched = launch(&device, "agy", AGY_GOOGLE, &agy, "agy", &seam, &mut log).await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success() && launched.stdout.contains(AGY_ANSWER_TEXT),
+        format!(
+            "the real agy completed its turn through the proxy ({})",
+            launched.status
+        ),
+    );
+    // The relay shares stdout with the agent, so it logs to stderr; on
+    // stdout its lines landed inside agy's answer, mid-line.
+    log.check(
+        !launched.stdout.contains("llm_api_proxy::remote::relay"),
+        "the relay's log stays out of the agent's stdout",
+    );
+    let requests = google_requests(0);
+    log.check(
+        requests
+            .iter()
+            .any(|record| record.path.starts_with("/v1internal:") && record.status == 200),
+        "agy's Cloud Code requests reached the simulated Cloud Code",
+    );
+    log.check(
+        requests
+            .iter()
+            .any(|record| record.path == "/oauth2/v2/userinfo" && record.status == 200),
+        "agy's user-info eligibility check was served with the login's token",
+    );
+    log.check(
+        requests.iter().all(|record| {
+            !record.authorization.contains(PLACEHOLDER)
+                && !record.authorization.contains("agent-harbor-llm-proxy-placeholder")
+        }),
+        "no request upstream carried the placeholder",
+    );
+    let grants: Vec<_> =
+        sim.grants().into_iter().filter(|grant| grant.style == Style::Google).collect();
+    log.check(
+        !grants.is_empty() && grants.iter().all(|grant| grant.outcome == "refreshed"),
+        format!(
+            "the proxy refreshed the Google access token on expiry ({} grants)",
+            grants.len()
+        ),
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| login_host(host)),
+        "no host that carries the login was tunnelled around the proxy",
+    );
+    let login = launched_agy_placeholder(&device, &[], &mut log);
+    log.check(
+        ah_credentials::held_placeholder::is_placeholder_login(
+            ah_credentials::AgentSoftware::AntiGravity,
+            &login,
+        ),
+        format!("agy ran with the placeholder StoredToken: {login}"),
+    );
+
+    // --- 2. An expired placeholder: agy's own refresh, answered by the proxy.
+    // A fresh backend: the scenario's answers belong to one session.
+    let second_work = work.path().join("second-backend");
+    std::fs::create_dir_all(&second_work).expect("second backend dir");
+    let backend = CloudCodeBackend::start(&second_work, &mut log).await;
+    sim.set_cloud_code_backend(&backend.url());
+    let homes_before = placeholder_homes(&device);
+    let since = chrono::Utc::now();
+    let grants_before = sim.grants().len();
+    let launched = launch(
+        &device,
+        "agy",
+        AGY_GOOGLE,
+        &agy,
+        "agy-expired",
+        &[
+            ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1"),
+            ("_AH_TEST_HELD_PLACEHOLDER_LIFETIME_SECS", "1"),
+        ],
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success() && launched.stdout.contains(AGY_ANSWER_TEXT),
+        format!(
+            "agy with an expired placeholder completed its turn ({})",
+            launched.status
+        ),
+    );
+    let token_requests = auth_host_requests(&proxy, "oauth2.googleapis.com", since);
+    log.check(
+        !token_requests.is_empty()
+            && token_requests
+                .iter()
+                .all(|(method, path, status)| method == "POST" && path == "/token" && *status == 200),
+        format!("agy refreshed its placeholder at oauth2.googleapis.com, answered by the proxy: {token_requests:?}"),
+    );
+    log.check(
+        sim.grants()
+            .iter()
+            .skip(grants_before)
+            .all(|grant| grant.presented != PLACEHOLDER),
+        "the placeholder grant never reached the simulated Google token endpoint",
+    );
+    log.check(
+        proxy.output().contains("answered a device agent's placeholder refresh"),
+        "the proxy log records the answered refresh",
+    );
+    let login = launched_agy_placeholder(&device, &homes_before, &mut log);
+    log.check(
+        login["token"]["refresh_token"] == PLACEHOLDER,
+        format!("agy kept the placeholder refresh token: {login}"),
     );
     assert_no_issued_token_on_device(
         &mut log,

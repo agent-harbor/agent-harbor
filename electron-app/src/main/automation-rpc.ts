@@ -171,6 +171,13 @@ export enum JsonRpcErrorCode {
   ResearchTimeout = -32004,
   /** Reserved for implementation-defined server-errors: Streaming error. */
   StreamingError = -32005,
+  /**
+   * The profile's browser could not be launched, attached to, or could not
+   * load the provider's page within the request's timeout. `data` is
+   * `{ stage: 'launch' | 'attach' | 'page-load', timeoutMs }`
+   * (specs/Encrypted-Chat-History-Database.md §6.5 "Reasons").
+   */
+  BrowserUnavailable = -32006,
 }
 
 /**
@@ -1435,7 +1442,7 @@ export class AutomationRpcServer {
       await preparePageForProviderChecks(page, timeoutMs);
       const frame = page.mainFrame();
 
-      await this.requireAuthenticated(adapter, frame, req.provider);
+      await this.requireAuthenticated(adapter, frame, req.provider, req.profilePath);
 
       const threads = await adapter.listThreads(
         frame,
@@ -1490,7 +1497,7 @@ export class AutomationRpcServer {
       await preparePageForProviderChecks(page, timeoutMs);
       const frame = page.mainFrame();
 
-      await this.requireAuthenticated(adapter, frame, req.provider);
+      await this.requireAuthenticated(adapter, frame, req.provider, req.profilePath);
 
       // Open the conversation through the adapter (which may route via the app
       // shell rather than a cold direct-URL load) and let the SPA fetch and
@@ -1580,12 +1587,13 @@ export class AutomationRpcServer {
     adapter: ChatServiceAdapter,
     frame: Frame,
     provider: string,
+    profilePath: string,
   ): Promise<{ status: 'authenticated'; username?: string }> {
     const loginStatus = await this.pollLoginStatus(adapter, frame);
     if (loginStatus.status !== 'authenticated') {
       throw new RpcError(
         JsonRpcErrorCode.AuthenticationFailed,
-        `Not authenticated with ${provider}. Run 'ah desktop login-session --service ${provider}' to sign in. (url=${frame.url()}, status=${loginStatus.status})`,
+        `Not authenticated with ${provider}. ${signInAdvice(provider, profileNameOf(profilePath))} (url=${frame.url()}, status=${loginStatus.status})`,
         { provider, loginStatus },
       );
     }
@@ -1623,23 +1631,18 @@ export class AutomationRpcServer {
     const skipSet = new Set<string>(req.skipSessionIds ?? []);
     const adapter = this.createAdapter(req.provider);
 
-    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
-      closeOnTimeout: false,
-      headless: true,
-      startUrl: providerUrlFor(req.provider),
-      timeout: timeoutMs,
-      width: 1600,
-      height: 1000,
-    });
+    const { instance, page } = await this.openBackfillPage(req, timeoutMs);
 
     try {
-      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
-      this.defeatBackgroundThrottling(instance, page);
-      await preparePageForProviderChecks(page, timeoutMs);
       const frame = page.mainFrame();
 
-      const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
-      let accountEmail = emailInLoginLabel(authInfo.username);
+      const authInfo = await this.requireAuthenticated(
+        adapter,
+        frame,
+        req.provider,
+        req.profilePath,
+      );
+      const labelEmail = emailInLoginLabel(authInfo.username);
 
       const ctx: BackfillContext = {
         frame,
@@ -1670,9 +1673,10 @@ export class AutomationRpcServer {
             break;
         }
       } catch (e) {
-        throw this.backfillRpcError(e, req.provider, frame);
+        throw this.backfillRpcError(e, req.provider, frame, req.profilePath);
       }
-      accountEmail = result.accountEmail ?? accountEmail;
+      // §4.1.1: ChatGPT and Claude report only the session's email.
+      let accountEmail = reportedAccountEmail(req.provider, result.accountEmail, labelEmail);
 
       // Gemini exposes the signed-in account only in the page chrome.
       if (!accountEmail && req.provider === 'gemini') {
@@ -1701,11 +1705,16 @@ export class AutomationRpcServer {
    * the sweep outcome from the code (specs/Encrypted-Chat-History-Database.md
    * §6.5): -32003 for a signed-out page, -32603 for a failed listing.
    */
-  private backfillRpcError(e: unknown, provider: ProviderType, frame: Frame): unknown {
+  private backfillRpcError(
+    e: unknown,
+    provider: ProviderType,
+    frame: Frame,
+    profilePath: string,
+  ): unknown {
     if (e instanceof BackfillNotAuthenticatedError) {
       return new RpcError(
         JsonRpcErrorCode.AuthenticationFailed,
-        `${e.message}. Run 'ah desktop login-session --service ${provider}' to sign in. (url=${frame.url()})`,
+        `${e.message}. ${signInAdvice(provider, profileNameOf(profilePath))} (url=${frame.url()})`,
         { provider, loginStatus: { status: e.loginStatus }, listing: e.listing },
       );
     }
@@ -1766,25 +1775,60 @@ export class AutomationRpcServer {
     }
   }
 
+  /**
+   * Open the profile's browser at the provider's page for a backfill: launch
+   * the window, load the page, attach Playwright. A failure in any of these
+   * stages answers `-32006 BrowserUnavailable` with the stage and the
+   * timeout (specs/Encrypted-Chat-History-Database.md §6.5 "Reasons"), so
+   * the CLI tells a browser that cannot start from a signed-out page by the
+   * code.
+   */
+  private async openBackfillPage(
+    req: { provider: ProviderType; profilePath: string },
+    timeoutMs: number,
+  ): Promise<{ instance: BrowserAutomationInstance; page: Page }> {
+    let stage: BrowserStage = 'launch';
+    let instance: BrowserAutomationInstance;
+    try {
+      instance = await this.openBrowserAutomationInstance(req.profilePath, {
+        closeOnTimeout: false,
+        headless: true,
+        startUrl: providerUrlFor(req.provider),
+        timeout: timeoutMs,
+        width: 1600,
+        height: 1000,
+        onNavigate: () => {
+          stage = 'page-load';
+        },
+      });
+    } catch (e) {
+      throw browserUnavailableError(e, stage, req.provider, timeoutMs);
+    }
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      return { instance, page };
+    } catch (e) {
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+      throw browserUnavailableError(e, 'attach', req.provider, timeoutMs);
+    }
+  }
+
   private async openSyncSession(
     req: { provider: ProviderType; profilePath: string } & SyncPacingParams,
     timeoutMs: number,
   ): Promise<ChatHistorySyncHost> {
     const adapter = this.createAdapter(req.provider);
-    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
-      closeOnTimeout: false,
-      headless: true,
-      startUrl: providerUrlFor(req.provider),
-      timeout: timeoutMs,
-      width: 1600,
-      height: 1000,
-    });
+    const { instance, page } = await this.openBackfillPage(req, timeoutMs);
     try {
-      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
-      this.defeatBackgroundThrottling(instance, page);
-      await preparePageForProviderChecks(page, timeoutMs);
       const frame = page.mainFrame();
-      const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
+      const authInfo = await this.requireAuthenticated(
+        adapter,
+        frame,
+        req.provider,
+        req.profilePath,
+      );
       const ctx: BackfillContext = {
         frame,
         page,
@@ -1843,10 +1887,14 @@ export class AutomationRpcServer {
       return {
         provider: req.provider,
         ...page,
-        accountEmail: page.accountEmail ?? host.session.loginEmail,
+        accountEmail: reportedAccountEmail(
+          req.provider,
+          page.accountEmail,
+          host.session.loginEmail,
+        ),
       };
     } catch (e) {
-      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame);
+      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame, req.profilePath);
     }
   }
 
@@ -1865,7 +1913,7 @@ export class AutomationRpcServer {
     try {
       return { provider: req.provider, ...(await fetchConversationReads(host.session, req.items)) };
     } catch (e) {
-      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame);
+      throw this.backfillRpcError(e, req.provider, host.session.ctx.frame, req.profilePath);
     }
   }
 
@@ -2069,6 +2117,8 @@ export class AutomationRpcServer {
     profile: string,
     options?: {
       closeOnTimeout?: boolean;
+      /** Called when the window starts loading `startUrl` (the `page-load` stage). */
+      onNavigate?: () => void;
       headless?: boolean;
       startUrl?: string;
       timeout?: number;
@@ -2168,6 +2218,7 @@ export class AutomationRpcServer {
     this.attachBrowserInstanceObservers(instance);
 
     try {
+      options?.onNavigate?.();
       await this.loadBrowserWindowUrl(
         instance,
         startUrl,
@@ -5382,6 +5433,80 @@ function emailInLoginLabel(username: string | undefined): string | undefined {
   return username?.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0]?.toLowerCase();
 }
 
+/** The managed profile name of a request's `profilePath` (its last component). */
+function profileNameOf(profilePath: string): string {
+  return basename(resolve(profilePath));
+}
+
+/** `value` quoted for a POSIX shell when it needs it (as the CLI's `shell_quote`). */
+function shellQuote(value: string): string {
+  if (value !== '' && /^[A-Za-z0-9@._\-/:+=]+$/.test(value)) return value;
+  return `"${value.replace(/[\\"$`]/g, c => `\\${c}`)}"`;
+}
+
+/**
+ * The advice of a signed-out answer: the command that signs the swept profile
+ * in again, naming it (`ah desktop login-session` and `ah browser-profiles
+ * import-cookies` default to the `default` profile). `ah desktop login-session`
+ * runs only on Linux; elsewhere the advice is the interactive import
+ * (specs/CLI/chat-history.md, "The sign-in remedy";
+ * issues/2026-10-22-backfill-sign-in-advice-omits-the-profile-and-signs-in-the-default-profile.org).
+ */
+export function signInAdvice(
+  provider: string,
+  profileName: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const profile = shellQuote(profileName);
+  if (platform === 'linux') {
+    return `Run 'ah desktop login-session --service ${provider} --profile ${profile}' to sign in.`;
+  }
+  return `Run 'ah browser-profiles import-cookies --profile ${profile}' to import a signed-in session from a browser.`;
+}
+
+/**
+ * Providers whose account email comes only from the provider session
+ * (`user.email`, `account.email_address`), never from the login label, which
+ * for Claude is the free text of the user menu
+ * (specs/Chat-History-Sync-State.md §4.1.1).
+ */
+const SESSION_EMAIL_PROVIDERS: ReadonlySet<string> = new Set(['chatgpt', 'claude']);
+
+/** The account email a backfill answer reports: the session's, else (Gemini, Grok) the label's. */
+function reportedAccountEmail(
+  provider: string,
+  sessionEmail: string | undefined,
+  labelEmail: string | undefined,
+): string | undefined {
+  if (sessionEmail) return sessionEmail;
+  return SESSION_EMAIL_PROVIDERS.has(provider) ? undefined : labelEmail;
+}
+
+/** Where opening a backfill browser was when it failed (-32006 `stage`). */
+type BrowserStage = 'launch' | 'attach' | 'page-load';
+
+/**
+ * The `-32006 BrowserUnavailable` answer for a failure while opening the
+ * profile's browser at `stage`. A request error the host raised itself
+ * (`InvalidParams`, such as an invalid profile path) is kept as it is.
+ */
+function browserUnavailableError(
+  e: unknown,
+  stage: BrowserStage,
+  provider: string,
+  timeoutMs: number,
+): unknown {
+  if (e instanceof RpcError && e.code === JsonRpcErrorCode.InvalidParams) return e;
+  const cause = e instanceof Error ? e.message : String(e);
+  return new RpcError(
+    JsonRpcErrorCode.BrowserUnavailable,
+    `The ${provider} browser could not be ${
+      stage === 'launch' ? 'started' : stage === 'attach' ? 'attached to' : 'loaded'
+    } within ${Math.ceil(timeoutMs / 1000)}s (${stage}): ${cause}`,
+    { stage, timeoutMs, provider },
+  );
+}
+
 function providerUrlFor(provider: ProviderType): string {
   const overrides = process.env[PROVIDER_URL_OVERRIDES_ENV];
   if (overrides !== undefined && overrides.trim() !== '') {
@@ -5609,3 +5734,9 @@ export async function startAutomationRpcServer(
   await server.start();
   return server;
 }
+
+/**
+ * The errors a failed backfill listing raises, mapped to the JSON-RPC answer
+ * by `backfillRpcError`; exported so the host's tests can raise them.
+ */
+export { BackfillNotAuthenticatedError, BackfillListingError };

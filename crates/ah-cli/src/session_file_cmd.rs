@@ -519,8 +519,15 @@ pub(crate) struct NativeSessionRead {
     /// The byte offsets of the entries the parser rejected, where it
     /// records them ([`ah_agents::session_watchers::EntryParseFailures`]).
     pub(crate) rejected_offsets: Vec<u64>,
-    /// Indices into `events` of the tool results that completed no call.
+    /// Indices into `events` of the tool results that completed no call and
+    /// whose source does not say where the call is.
     pub(crate) orphan_tool_results: Vec<usize>,
+    /// Indices into `events` of the tool results that completed no call
+    /// because the call is outside the file: the source names the record
+    /// that held it, and the file does not hold that record
+    /// ([`ah_core::CALL_OUTSIDE_THIS_FILE`]). Kept like the orphans, with
+    /// that provenance.
+    pub(crate) results_with_call_outside_file: Vec<usize>,
     /// What the source says about its own ID and working directory.
     pub(crate) identity: SourceIdentity,
     /// The AntiGravity conversation database, when there is one.
@@ -1684,8 +1691,14 @@ pub(crate) async fn read_native_session(
         ),
         None => (None, watcher_failures),
     };
-    let (mut timeline, orphan_tool_results) =
-        events_to_timeline_with_orphans(source_agent, &events);
+    let calls_outside = calls_outside_the_file(source_agent, path, &events).await;
+    let (
+        mut timeline,
+        UnpairedResults {
+            orphans: orphan_tool_results,
+            call_outside_file: results_with_call_outside_file,
+        },
+    ) = events_to_timeline_paired(source_agent, &events, &calls_outside);
     // R2: no conversation is a refusal, unless the records are the source
     // agent's own non-conversational ones: then it is a session with nothing
     // to convert (a Claude Code transcript of permission-mode and cost
@@ -1759,6 +1772,7 @@ pub(crate) async fn read_native_session(
         skipped_lines,
         rejected_offsets,
         orphan_tool_results,
+        results_with_call_outside_file,
         identity,
         agy_database,
     })
@@ -1805,6 +1819,7 @@ impl NativeSessionRead {
             skipped_lines: rejected_offsets.len(),
             rejected_offsets,
             orphan_tool_results,
+            results_with_call_outside_file: Vec::new(),
             identity,
             agy_database: None,
         }
@@ -2033,6 +2048,97 @@ async fn create_watcher(
     Ok((watcher, agent))
 }
 
+/// For each tool result of `events` whose call no event of the read holds,
+/// and whose source names the record that held the call although the file
+/// at `path` holds no such record: the result's index in `events` and the
+/// record's ID.
+///
+/// Only Claude Code names that record (`sourceToolAssistantUUID`,
+/// [`ClaudeCodeSessionWatcher::call_record_uuid`]). The m4 audit of
+/// 2026-10-23 found six such results in sub-agent transcripts, 2.1.170 and
+/// 2.1.220: the named record is in neither the sub-agent's file, its
+/// siblings, nor the parent session's file. Claude Code removes the
+/// messages of a streaming attempt it abandons from the file (`tombstone`,
+/// `removeMessageByUuid`), and the result of a call whose tool had already
+/// started is written after that. A sub-agent or forked transcript can also
+/// open with the result of a call its parent session made. Either way the
+/// file cannot hold the call, and says so (`docs/research/Claude-Session-File-Format.md`,
+/// "Tool results and their calls"). The file is read again for its
+/// records' IDs only when a result has no call, and a file that cannot be
+/// read again yields no claim, so such a result stays an orphan.
+async fn calls_outside_the_file(
+    source_agent: SessionFileAgent,
+    path: &Path,
+    events: &[SessionFileEvent],
+) -> HashMap<usize, String> {
+    if source_agent != SessionFileAgent::ClaudeCode {
+        return HashMap::new();
+    }
+    let call_ids: HashSet<&str> = events
+        .iter()
+        .filter_map(|event| match &event.entry_type {
+            SessionEntryType::ToolUse {
+                tool_id: Some(id), ..
+            } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let candidates: Vec<(usize, String)> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            matches!(&event.entry_type, SessionEntryType::ToolResult { tool_id, .. }
+                if !call_ids.contains(tool_id.as_str()))
+        })
+        .filter_map(|(index, event)| {
+            let record: serde_json::Value =
+                serde_json::from_str(event.raw_json.as_deref()?).ok()?;
+            let call_record = ClaudeCodeSessionWatcher::call_record_uuid(&record)?;
+            Some((index, call_record.to_string()))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return HashMap::new();
+    }
+    match ClaudeCodeSessionWatcher::transcript_record_uuids(path).await {
+        Ok(uuids) => candidates
+            .into_iter()
+            .filter(|(_, call_record)| !uuids.contains(call_record))
+            .collect(),
+        Err(error) => {
+            let _ = write_stderr_line(format!(
+                "warning: could not re-read {} for the records of its tool calls: {error}",
+                path.display()
+            ));
+            HashMap::new()
+        }
+    }
+}
+
+/// The tool results of a read that completed no call
+/// ([`events_to_timeline_paired`]), as indices into its events.
+#[derive(Debug, Default)]
+struct UnpairedResults {
+    /// Results whose call is in no event of the read, and whose source does
+    /// not say where it is.
+    orphans: Vec<usize>,
+    /// Results whose call is outside the file, in the record the source
+    /// names ([`calls_outside_the_file`]).
+    call_outside_file: Vec<usize>,
+}
+
+/// [`events_to_timeline_paired`] for a read whose source says nothing of
+/// where the calls of its unpaired results are: the timeline, and the
+/// indices of those results.
+#[cfg(test)]
+fn events_to_timeline_with_orphans(
+    source_agent: SessionFileAgent,
+    events: &[SessionFileEvent],
+) -> (ObservedEventTimeline, Vec<usize>) {
+    let (timeline, unpaired) = events_to_timeline_paired(source_agent, events, &HashMap::new());
+    (timeline, unpaired.orphans)
+}
+
 /// The observed timeline of parsed session entries.
 ///
 /// Its session ID and cwd start empty and are filled from `SessionHeader`
@@ -2040,17 +2146,20 @@ async fn create_watcher(
 /// process working directory is never used (R4, trap T5), and the file stem
 /// is never the session ID (R3, trap T4).
 ///
-/// Also returned: the indices (into `events`) of the tool results whose call
-/// is not among `events` at all (a Claude Code sub-agent or forked
-/// transcript opens with the result of a call its parent session made). Each
-/// is kept as a tool result without its call
-/// ([`ObservedEventKind::tool_result_without_call`]), so its output still
-/// reaches the AHR; `ah session-file audit` reports them as
-/// `orphan-tool-result`.
-fn events_to_timeline_with_orphans(
+/// Also returned: the tool results whose call is not among `events` at all
+/// (a Claude Code sub-agent or forked transcript opens with the result of a
+/// call its parent session made). Each is kept as a tool result without its
+/// call ([`ObservedEventKind::tool_result_without_call`]), so its output
+/// still reaches the AHR. A result `calls_outside` names (by its index in
+/// `events`) also says that its call is outside the file, in the record
+/// named ([`ObservedEventKind::with_call_outside_this_file`]); the others
+/// are orphans. `ah session-file audit` reports the two apart, as
+/// `result-call-outside-file` and `orphan-tool-result`.
+fn events_to_timeline_paired(
     source_agent: SessionFileAgent,
     events: &[SessionFileEvent],
-) -> (ObservedEventTimeline, Vec<usize>) {
+    calls_outside: &HashMap<usize, String>,
+) -> (ObservedEventTimeline, UnpairedResults) {
     let mut metadata = SessionMetadata::new(String::new(), PathBuf::new());
     for event in events {
         if let Some(ObservedEventKind::SessionInfo {
@@ -2087,7 +2196,7 @@ fn events_to_timeline_with_orphans(
             SessionFileAgent::AntiGravity | SessionFileAgent::Windsurf
         ),
     );
-    let mut orphans = Vec::new();
+    let mut unpaired = UnpairedResults::default();
     for (event_index, event) in events.iter().enumerate() {
         if let SessionEntryType::ToolResult {
             tool_id,
@@ -2114,21 +2223,32 @@ fn events_to_timeline_with_orphans(
                     // call's ID. When a call of this read has the ID, the
                     // result is a further output of that call (it already
                     // took one), named after it; otherwise the call is in no
-                    // file this read holds, and the result is an orphan.
+                    // file this read holds: outside the file, where the
+                    // source names its record, else the result is an orphan.
+                    let mut call_record = None;
                     let tool_name = match pending_calls.converted_call_name(tool_id) {
                         Some(name) => name.to_string(),
                         None => {
-                            orphans.push(event_index);
+                            call_record = calls_outside.get(&event_index);
+                            if call_record.is_some() {
+                                unpaired.call_outside_file.push(event_index);
+                            } else {
+                                unpaired.orphans.push(event_index);
+                            }
                             ah_core::UNNAMED_TOOL.to_string()
                         }
                     };
+                    let mut kind = ObservedEventKind::tool_result_without_call(
+                        tool_name,
+                        tool_id.clone(),
+                        result,
+                    );
+                    if let Some(call_record) = call_record {
+                        kind = kind.with_call_outside_this_file(call_record.clone());
+                    }
                     timeline.push_event(ObservedEvent::with_timestamps(
                         event.event_id.clone(),
-                        ObservedEventKind::tool_result_without_call(
-                            tool_name,
-                            tool_id.clone(),
-                            result,
-                        ),
+                        kind,
                         event.detected_at,
                         None,
                         event.file_offset,
@@ -2156,7 +2276,7 @@ fn events_to_timeline_with_orphans(
             event.file_offset,
         ));
     }
-    (timeline, orphans)
+    (timeline, unpaired)
 }
 
 /// What [`ToolCallPairing::complete`] did with a result.
@@ -4660,8 +4780,18 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/claude-code")
             .join(name);
+        read_claude_file(&path, name, log).await
+    }
+
+    /// Read the file at `path` as a Claude Code session, logging what the
+    /// read made of it; `name` labels the failure.
+    async fn read_claude_file(
+        path: &Path,
+        name: &str,
+        log: &SessionFileTestLog,
+    ) -> Result<NativeSessionRead> {
         let session = read_native_session(
-            &path,
+            path,
             NativeReadOptions {
                 source_agent: Some(SessionFileAgent::ClaudeCode),
                 ..NativeReadOptions::default()
@@ -4670,8 +4800,11 @@ mod tests {
         .await;
         match &session {
             Ok(session) => log.append(format!(
-                "events={:#?}\ntimeline={:#?}\norphans={:?}",
-                session.events, session.timeline.events, session.orphan_tool_results
+                "events={:#?}\ntimeline={:#?}\norphans={:?}\ncall outside the file={:?}",
+                session.events,
+                session.timeline.events,
+                session.orphan_tool_results,
+                session.results_with_call_outside_file
             ))?,
             Err(error) => log.append(format!("refused: {error:#}"))?,
         }
@@ -4717,17 +4850,34 @@ mod tests {
     /// FSA1 class 8: a Claude Code sub-agent (or forked) transcript opens
     /// with the result of a call its parent session made, so the call is in
     /// another file. The result is kept as a tool result without its call,
-    /// carrying the call's ID for a reader to reconcile, and still reported
-    /// as an orphan. Before the fix its output reached no event.
+    /// carrying the call's ID for a reader to reconcile. Before the fix its
+    /// output reached no event. Since FSA2m it also says that the call is
+    /// outside this file, in the parent's record its
+    /// `sourceToolAssistantUUID` names, and is no longer an orphan.
     #[tokio::test]
     async fn class8_a_result_whose_call_is_in_another_file_is_kept() -> Result<()> {
         let log = SessionFileTestLog::new("class8-call-in-another-file")?;
         let session = read_claude_fixture("subagent-result-of-a-parent-call.jsonl", &log).await?;
 
+        assert!(
+            session.orphan_tool_results.is_empty(),
+            "the call's record is named, so the result is no orphan; {}",
+            log.hint()
+        );
         assert_eq!(
-            session.orphan_tool_results.len(),
-            1,
-            "the result is still reported as unpaired; {}",
+            session.results_with_call_outside_file,
+            vec![0],
+            "the result says its call is outside the file; {}",
+            log.hint()
+        );
+        assert_eq!(
+            session
+                .timeline
+                .events
+                .iter()
+                .find_map(|event| event.kind.tool_result_call_outside_this_file()),
+            Some("c8-parent-call-record"),
+            "it names the parent's record that held the call; {}",
             log.hint()
         );
         let kept: Vec<_> = session
@@ -4762,6 +4912,139 @@ mod tests {
             "the result keeps its place, before the answer; {}",
             log.hint()
         );
+        Ok(())
+    }
+
+    /// FSA2m residual: a Claude Code sub-agent transcript holds a tool result
+    /// whose call no file holds. The result names the assistant record that
+    /// held the call (`sourceToolAssistantUUID`, also its `parentUuid`), and
+    /// that record is not in the file: Claude Code removed it when it
+    /// abandoned a streaming attempt, and the result of the call's tool was
+    /// written after the removal. The result is kept at its place with its
+    /// output and an explicit provenance, "call outside this file" and the
+    /// record it names, and is no longer an unexplained orphan. Before the
+    /// fix it was an orphan without provenance.
+    #[tokio::test]
+    async fn fsa2m_a_result_whose_call_record_is_outside_the_file_says_so() -> Result<()> {
+        let log = SessionFileTestLog::new("fsa2m-call-record-outside-the-file")?;
+        let session =
+            read_claude_fixture("subagent-result-of-a-retracted-call.jsonl", &log).await?;
+
+        assert!(
+            session.orphan_tool_results.is_empty(),
+            "the result says where its call is, so it is no orphan: {:?}; {}",
+            session.orphan_tool_results,
+            log.hint()
+        );
+        let conversation = timeline_conversation(&session.timeline);
+        assert_eq!(
+            conversation,
+            vec![
+                "user:Check the demo build.",
+                "Bash:ok:demo built",
+                "unknown:failed:Demo tool interrupted.",
+                "assistant:The demo builds.",
+            ],
+            "the result keeps its place and its output; {}",
+            log.hint()
+        );
+        let provenance: Vec<serde_json::Value> = session
+            .timeline
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObservedEventKind::ToolExecution {
+                    tool_name, args, ..
+                } if tool_name == ah_core::UNNAMED_TOOL => Some(args.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            provenance,
+            vec![serde_json::json!({
+                (ah_core::TOOL_EXECUTION_ID_ARG): "toolu_retracted",
+                (ah_core::TOOL_CALL_LOCATION_ARG): ah_core::CALL_OUTSIDE_THIS_FILE,
+                (ah_core::TOOL_CALL_RECORD_ARG): "r-retracted-call",
+            })],
+            "the kept result names its call, where it is and the record that held it; {}",
+            log.hint()
+        );
+        assert_eq!(
+            session.results_with_call_outside_file,
+            vec![3],
+            "it is counted apart from the orphans; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// FSA2m, the negative side of
+    /// [`fsa2m_a_result_whose_call_record_is_outside_the_file_says_so`]:
+    /// "call outside this file" is claimed only when the result names the
+    /// record that held its call and that record is provably absent from
+    /// the file. Each variant of the same synthetic sub-agent transcript
+    /// leaves the result an orphan without provenance:
+    /// - the result names no call record (no `sourceToolAssistantUUID`);
+    /// - it names a record the file holds, whose `tool_use` is another call;
+    /// - a line of the file is not JSON, so its records' IDs are not all
+    ///   known;
+    /// - the file's last line has no newline, so the same.
+    #[tokio::test]
+    async fn fsa2m_a_result_whose_call_record_is_not_provably_absent_stays_an_orphan() -> Result<()>
+    {
+        let log = SessionFileTestLog::new("fsa2m-call-record-not-provably-absent")?;
+        let fixture = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/claude-code/subagent-result-of-a-retracted-call.jsonl"),
+        )?;
+        let retracted = r#","sourceToolAssistantUUID":"r-retracted-call""#;
+        anyhow::ensure!(
+            fixture.matches(retracted).count() == 1,
+            "the fixture names the retracted call record once; {}",
+            log.hint()
+        );
+        let variants = [
+            ("no call record named", fixture.replace(retracted, "")),
+            (
+                "a call record the file holds",
+                fixture.replace(retracted, r#","sourceToolAssistantUUID":"r-call""#),
+            ),
+            (
+                "a line that is not JSON",
+                format!("{fixture}not a JSON record\n"),
+            ),
+            (
+                "a last line without its newline",
+                fixture.trim_end_matches('\n').to_string(),
+            ),
+        ];
+        let temp = TempDir::new()?;
+        for (index, (variant, content)) in variants.iter().enumerate() {
+            let path = temp.path().join(format!("agent-variant-{index}.jsonl"));
+            std::fs::write(&path, content)?;
+            log.append(format!("variant: {variant}"))?;
+            let session = read_claude_file(&path, variant, &log).await?;
+            assert_eq!(
+                session.orphan_tool_results,
+                vec![3],
+                "{variant}: the result is an orphan; {}",
+                log.hint()
+            );
+            assert!(
+                session.results_with_call_outside_file.is_empty(),
+                "{variant}: no call outside the file is claimed; {}",
+                log.hint()
+            );
+            assert!(
+                session
+                    .timeline
+                    .events
+                    .iter()
+                    .all(|event| event.kind.tool_result_call_outside_this_file().is_none()),
+                "{variant}: no kept result carries the provenance; {}",
+                log.hint()
+            );
+        }
         Ok(())
     }
 

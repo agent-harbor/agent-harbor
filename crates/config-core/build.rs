@@ -597,6 +597,23 @@ mod schema {
         /// Allow requesting a device or service proxy token from a server whose
         /// URL is plain http:// to a non-loopback host (default false).
         pub allow_plain_http: Option<bool>,
+        /// Agents (names as --agent takes them) that launch directly with the
+        /// device's own login even when remote mode is on (default none).
+        pub direct_agents: Option<Vec<String>>,
+        /// What a remote-mode launch does when the proxy has no account for the
+        /// agent (remote_proxy_no_account): fail (default) or direct.
+        pub unserved_agents: Option<LlmProxyUnservedAgents>,
+    }
+
+    /// `llm-proxy.unserved-agents` values (mirrors
+    /// `ah_config_types::llm_proxy::UnservedAgents`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum LlmProxyUnservedAgents {
+        /// The launch fails.
+        Fail,
+        /// The launch falls back to a direct launch, announced on stderr.
+        Direct,
     }
 
     /// The root configuration schema

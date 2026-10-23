@@ -66,6 +66,15 @@ pub enum Error {
     #[error("Login-flow automation error: {0}")]
     LoginFlow(String),
 
+    /// The provider's sign-in cannot be completed by automation (no headless
+    /// login, an unsatisfiable challenge, or an automated browser the vendor
+    /// refuses), so the operator must sign in themselves in a real browser
+    /// window (M2 Gemini; escalation surfaces are M6). Kept apart from
+    /// [`Error::LoginFlow`] so a caller can raise the escalation instead of
+    /// retrying. The text never carries page content.
+    #[error("Operator login required: {0}")]
+    OperatorLoginRequired(String),
+
     /// A mid-session credential hot-swap could not proceed on a proven-safe path
     /// for this agent, so AH fails closed and surfaces a typed halt rather than
     /// risk a wrong impersonation (M5, per-agent Capability Model).
@@ -142,6 +151,7 @@ impl Error {
             Self::ScopeViolation(_) => "credential scope violation",
             Self::ProfileUnsafe(_) => "agent profile not onboarding-safe",
             Self::LoginFlow(_) => "login-flow automation error",
+            Self::OperatorLoginRequired(_) => "operator login required",
             Self::HotSwapFailClosed(_) => "credential hot-swap failed closed",
             Self::UsageReset(_) => "usage-limit reset failed",
             Self::Inbox(_) => "login mailbox error",

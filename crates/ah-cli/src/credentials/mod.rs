@@ -16,6 +16,7 @@ pub mod email_forwarding_playbook;
 pub mod email_login;
 pub mod enroll;
 pub mod import_browser;
+pub mod login;
 pub mod mint;
 pub mod projection;
 pub mod refresh;

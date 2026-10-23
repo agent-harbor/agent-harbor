@@ -42,6 +42,7 @@ const JsonRpcErrorCode = {
   AuthenticationFailed: -32003,
   ResearchTimeout: -32004,
   StreamingError: -32005,
+  BrowserUnavailable: -32006,
 } as const;
 
 type JsonRpcErrorCodeValue = (typeof JsonRpcErrorCode)[keyof typeof JsonRpcErrorCode];
@@ -213,6 +214,12 @@ interface AutomationRpcModule {
     },
   ) => number | null;
   resolveManagedAutomationUserDataDir: (profilePath: string) => string;
+  signInAdvice: (provider: string, profileName: string, platform?: NodeJS.Platform) => string;
+  BackfillNotAuthenticatedError: new (
+    provider: string,
+    listing: 'empty' | 'failed',
+    loginStatus: string,
+  ) => Error;
 }
 
 function createAutomationRpcTestState(): AutomationRpcTestState {
@@ -2868,6 +2875,164 @@ test.describe('modern browser automation path', () => {
             message,
           });
         }
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // HBR7 (issues/2026-10-22-backfill-sign-in-advice-omits-the-profile-and-signs-in-the-default-profile.org):
+  // the advice of a signed-out sweep names the swept profile, since
+  // `ah desktop login-session` signs in the `default` profile otherwise. The
+  // browser, Playwright and the provider's login check are stood in for (the
+  // module mocks above, `attachPlaywrightToBrowserInstance` and
+  // `createAdapter`): the advice is built from the request alone, and a real
+  // signed-out page is covered by the Playwright adapter tests.
+  test('names the swept profile in the sign-in advice of a signed-out backfill', async () => {
+    await withAutomationRpcModule(
+      async (
+        { AutomationRpcServer, JsonRpcErrorCode, signInAdvice, BackfillNotAuthenticatedError },
+        _state,
+      ) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('profile-15');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          evaluate: async () => undefined,
+          url: () => 'https://chatgpt.com',
+          mainFrame: () => ({ url: () => 'https://chatgpt.com/' }),
+        });
+        (
+          server as { createAdapter: () => { verifyLogin: () => Promise<{ status: string }> } }
+        ).createAdapter = () => ({
+          verifyLogin: async () => ({ status: 'not_authenticated' }),
+        });
+        const realSetTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+          realSetTimeout(handler, timeout === 1500 ? 0 : timeout, ...args)) as typeof setTimeout;
+        const advice = signInAdvice('chatgpt', 'profile-15');
+        try {
+          const messages = await invokeRpc(
+            server,
+            'listConversationEnvelopes',
+            { provider: 'chatgpt', profilePath },
+            9501,
+          );
+          const error = rpcResponse(messages, 9501).error as { code: number; message: string };
+          expect(error.code).toBe(JsonRpcErrorCode.AuthenticationFailed);
+          expect(error.message).toContain(advice);
+          expect(error.message).toContain('--profile profile-15');
+        } finally {
+          globalThis.setTimeout = realSetTimeout;
+          await shutdownServer(server);
+        }
+
+        // A listing that ends signed out answers the same advice.
+        const answered = (
+          server as {
+            backfillRpcError: (e: unknown, p: string, f: unknown, path: string) => unknown;
+          }
+        ).backfillRpcError(
+          new BackfillNotAuthenticatedError('claude', 'empty', 'not_authenticated'),
+          'claude',
+          { url: () => 'https://claude.ai/' },
+          testProfilePath('claude-minted'),
+        ) as { code: number; message: string };
+        expect(answered.code).toBe(JsonRpcErrorCode.AuthenticationFailed);
+        expect(answered.message).toContain(signInAdvice('claude', 'claude-minted'));
+
+        // Linux names `login-session`; elsewhere it cannot run, so the advice
+        // is the interactive import. Both name the profile, quoted when needed.
+        expect(signInAdvice('chatgpt', 'profile-15', 'linux')).toBe(
+          "Run 'ah desktop login-session --service chatgpt --profile profile-15' to sign in.",
+        );
+        expect(signInAdvice('claude', 'avery@example.test', 'darwin')).toBe(
+          "Run 'ah browser-profiles import-cookies --profile avery@example.test' to import a signed-in session from a browser.",
+        );
+        expect(signInAdvice('grok', 'odd name', 'linux')).toContain('--profile "odd name"');
+      },
+    );
+  });
+
+  // HBR7 (specs/Encrypted-Chat-History-Database.md §6.5 "Reasons"): a browser
+  // that cannot be launched, attached to, or cannot load the provider's page
+  // answers -32006 with the stage and the timeout, so the CLI reports
+  // `browser-unreachable` from the code. Each stage's failure is injected at
+  // the method that performs it (the Electron window and Playwright are
+  // mocks here, and a real browser cannot be made to fail on demand).
+  test('answers -32006 BrowserUnavailable for a browser that cannot start', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const stages: Array<[string, (server: Record<string, unknown>) => void]> = [
+        [
+          'launch',
+          server => {
+            (
+              server as { openBrowserAutomationInstance: () => Promise<never> }
+            ).openBrowserAutomationInstance = async () => {
+              throw new Error('invented: the window could not be created');
+            };
+          },
+        ],
+        [
+          'page-load',
+          server => {
+            (server as { loadBrowserWindowUrl: () => Promise<never> }).loadBrowserWindowUrl =
+              async () => {
+                throw new Error('sessionOpen navigation timed out');
+              };
+          },
+        ],
+        [
+          'attach',
+          server => {
+            (
+              server as { attachPlaywrightToBrowserInstance: () => Promise<never> }
+            ).attachPlaywrightToBrowserInstance = async () => {
+              throw new Error('invented: no CDP target');
+            };
+          },
+        ],
+      ];
+      for (const [i, [stage, inject]] of stages.entries()) {
+        const server = new AutomationRpcServer();
+        inject(server);
+        const id = 9601 + i;
+        try {
+          const messages = await invokeRpc(
+            server,
+            i % 2 === 0 ? 'listConversationEnvelopes' : 'fetchConversations',
+            {
+              provider: 'claude',
+              profilePath: testProfilePath(`unavailable-${stage}`),
+              timeout: 45,
+              ...(i % 2 === 0 ? {} : { items: [{ id: 'conv-1' }] }),
+            },
+            id,
+          );
+          expect(rpcResponse(messages, id).error).toMatchObject({
+            code: JsonRpcErrorCode.BrowserUnavailable,
+            data: { stage, timeoutMs: 45_000, provider: 'claude' },
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+      }
+      // A request error is not a browser failure.
+      const server = new AutomationRpcServer();
+      try {
+        const messages = await invokeRpc(
+          server,
+          'listConversationEnvelopes',
+          { provider: 'claude', profilePath: 'relative/path' },
+          9690,
+        );
+        expect(rpcResponse(messages, 9690).error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+        });
       } finally {
         await shutdownServer(server);
       }
