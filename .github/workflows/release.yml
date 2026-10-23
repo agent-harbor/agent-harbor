@@ -700,8 +700,10 @@ jobs:
   # --------------------------------------------------------------------------
   build-docker-amd64:
     name: Build Docker image (amd64)
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 180
     permissions:
       contents: read
@@ -862,8 +864,10 @@ jobs:
     name: Create Docker multi-arch manifest
     needs: [build-docker-amd64, build-docker-arm64]
     if: ${{ !inputs.dry_run }}
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 20
     permissions:
       contents: read
@@ -1860,8 +1864,10 @@ jobs:
   verify-linux-packages:
     name: Verify Linux packages in containers
     needs: [build-linux]
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 60
 
     steps:
