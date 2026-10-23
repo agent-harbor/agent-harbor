@@ -616,6 +616,27 @@ mod schema {
         Direct,
     }
 
+    /// Minimal breakage reports section for schema generation (mirrors
+    /// `ah_config_types::breakage_reports::BreakageReportsConfig`). Every key is
+    /// security-critical: a repository scope may turn reporting off, never on,
+    /// and its endpoint is ignored.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct BreakageReports {
+        /// Send breakage reports to the Agent Harbor maintainers (default false).
+        /// Set by `ah breakage-reports enable`, which also records consent; true
+        /// without a consent receipt sends nothing.
+        pub enabled: Option<bool>,
+        /// Build, aggregate and log reports, but never send them (default false).
+        pub dry_run: Option<bool>,
+        /// The ingest endpoint (the report route). Honoured only from trusted
+        /// scopes.
+        pub endpoint: Option<String>,
+        /// Subsystems allowed to report (default: every registered one); an
+        /// untrusted scope may only remove entries.
+        pub subsystems: Option<Vec<String>>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -647,6 +668,8 @@ mod schema {
         pub step_up: Option<StepUp>,
         #[serde(rename = "llm-proxy")]
         pub llm_proxy: Option<LlmProxy>,
+        #[serde(rename = "breakage-reports")]
+        pub breakage_reports: Option<BreakageReports>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }

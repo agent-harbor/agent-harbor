@@ -147,6 +147,16 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::llm_proxy::LlmProxyConfig")]
     pub llm_proxy: Option<ah_config_types::llm_proxy::LlmProxyConfig>,
 
+    /// `[breakage-reports]`: opt-in breakage reports to the Agent Harbor
+    /// maintainers. Every key is security-critical; see
+    /// `ah_config_types::breakage_reports` and
+    /// `specs/Breakage-Ingestion-API.md` § Configuration keys. The section's own
+    /// schema (not `anyOf [section, null]`), so a misspelled key is reported by
+    /// name.
+    #[serde(default, rename = "breakage-reports")]
+    #[schemars(with = "ah_config_types::breakage_reports::BreakageReportsConfig")]
+    pub breakage_reports: Option<ah_config_types::breakage_reports::BreakageReportsConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.
