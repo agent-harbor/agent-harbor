@@ -424,6 +424,94 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
+    /// SDS7 on the remote LLM proxy launch path: the proxy host's account is
+    /// recorded through `record_remote_launch`, and the directories granted
+    /// at launch go with it. (a) A directory that allows the proxy host's
+    /// account joins the session's governing set together with the binding.
+    /// (b) A directory that excludes it makes the store refuse the binding,
+    /// leaving the row unbound with an empty governing set, and the launch
+    /// itself is refused (`refuse_account_outside_governance`, which runs
+    /// next on that path, where the credentials are the proxy's and not a
+    /// local account).
+    ///
+    /// No mocks: a real SQLite daemon database opened through
+    /// `LaunchAccountAffinity::open`, the production store and its gate.
+    /// Accounts, directories and session ids are invented.
+    #[tokio::test]
+    async fn test_a_proxy_host_binding_carries_the_launch_directory_grants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let db = Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("create the daemon database");
+        let store = SessionStore::for_database(&db, &TenantContext::default());
+        for id in ["sds7-remote-allowed", "sds7-remote-excluded"] {
+            store
+                .insert(&SessionRecord::new(id, "running", "2026-10-23T08:00:00Z"))
+                .await
+                .expect("insert the session row");
+        }
+        let directory = |accounts: &[&str]| ah_domain_types::DataSourceGovernance {
+            source: "directory:fixture-notes".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(accounts.iter().map(|a| a.to_string()).collect()),
+        };
+
+        // (a) The directory allows the proxy host's account.
+        let allowing = vec![directory(&["claude:fixture-proxy-account"])];
+        let launch = LaunchAccountAffinity::open(Some(&path), Some("sds7-remote-allowed")).await;
+        let record = launch.record().await.expect("the row");
+        launch
+            .record_remote_launch(
+                &record,
+                "fixture-proxy-account",
+                AgentSoftware::Claude,
+                &allowing,
+            )
+            .await
+            .expect("the binding is recorded");
+        let row = store.get("sds7-remote-allowed").await.unwrap().expect("row");
+        assert_eq!(
+            row.associated_account.as_deref(),
+            Some("fixture-proxy-account")
+        );
+        assert_eq!(
+            row.governing_data_sources, allowing,
+            "the granted directory joins the governing set with the binding"
+        );
+
+        // (b) The directory excludes the proxy host's account.
+        let excluding = vec![directory(&["claude:fixture-home-account"])];
+        let launch = LaunchAccountAffinity::open(Some(&path), Some("sds7-remote-excluded")).await;
+        let record = launch.record().await.expect("the row");
+        let refused = launch
+            .record_remote_launch(
+                &record,
+                "fixture-proxy-account",
+                AgentSoftware::Claude,
+                &excluding,
+            )
+            .await
+            .expect_err("the store refuses the binding");
+        assert!(
+            refused.chain().any(|cause| matches!(
+                cause.downcast_ref::<ah_local_db::Error>(),
+                Some(ah_local_db::Error::DataSourcePolicy(_))
+            )),
+            "{refused:#}"
+        );
+        let row = store.get("sds7-remote-excluded").await.unwrap().expect("row");
+        assert_eq!(row.associated_account, None, "no binding is left behind");
+        assert!(row.governing_data_sources.is_empty());
+        // The launch on the proxy host's credentials is refused as well.
+        let launch_refusal =
+            refuse_account_outside_governance(&excluding, None).expect_err("the launch is refused");
+        assert!(
+            launch_refusal.to_string().contains("disjoint-data-source-policy"),
+            "{launch_refusal}"
+        );
+    }
+
     #[test]
     fn launch_affinity_binds_first_launch_and_accumulates_history() {
         let account = Account::new("corp".to_string(), AgentSoftware::Claude);
