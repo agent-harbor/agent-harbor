@@ -259,10 +259,19 @@ pub fn classify_responses_event(event: &str) -> ResponsesEventKind {
     if data.trim() == "[DONE]" {
         return ResponsesEventKind::Terminal;
     }
-    match serde_json::from_str::<serde_json::Value>(&data) {
+    let kind = match serde_json::from_str::<serde_json::Value>(&data) {
         Ok(value) => classify_responses_event_value(&value),
-        Err(_) => ResponsesEventKind::Other,
+        Err(_) => return ResponsesEventKind::Other,
+    };
+    // `Value` keeps the last of duplicate top-level `"type"` members, while
+    // the streaming rewriter decides on the first one it sees and Codex's
+    // typed parse rejects the event outright. Such an event is no event of
+    // any kind, so it is forwarded unchanged whatever its chunking. The
+    // extra scan runs only when the classification would matter.
+    if kind != ResponsesEventKind::Other && top_level_type(&data) == TopLevelType::Duplicate {
+        return ResponsesEventKind::Other;
     }
+    kind
 }
 
 /// Whether a wrapped Responses-over-WebSocket error event
@@ -527,10 +536,10 @@ pub fn rewrite_overload_failed_event(event: &str, retry_after_secs: u64) -> Opti
 /// forwarded (see [`rewrite_overload_failed_event`]); every other byte passes
 /// through unchanged and without delay. Only an event that may still turn out
 /// to be a failure is held until its separator arrives: one whose type is not
-/// yet known. An event announced as anything else streams through as its
-/// bytes arrive, so a client that acts on a partial event (Codex dispatches a
-/// tool once its call is announced) sees it when it would have without the
-/// proxy.
+/// yet known. An event whose data names another top-level type streams
+/// through as its bytes arrive, so a client that acts on a partial event
+/// (Codex dispatches a tool once its call is announced) sees it when it
+/// would have without the proxy.
 #[derive(Debug)]
 pub struct OverloadFailedRewriter {
     pending: Vec<u8>,
@@ -538,35 +547,131 @@ pub struct OverloadFailedRewriter {
     /// through as it arrives; `pending` then holds only the tail needed to
     /// find its separator.
     streaming_current: bool,
+    /// How much of `pending` (a held, incomplete event) is known to contain
+    /// no separator, so each chunk is searched only where a separator can
+    /// newly complete, not from the start of the held event again.
+    separator_free: usize,
+    /// The length `pending` had when [`partial_event_is_not_a_failure`] last
+    /// examined it (0 for an event not examined yet); see
+    /// [`Self::should_examine`].
+    examined_len: usize,
+    /// How many times a held partial event was examined (tests bound it).
+    #[cfg(test)]
+    examinations: usize,
     retry_after_secs: u64,
     rewritten: u32,
 }
 
+/// A held event at most this long is re-examined on every chunk; past it,
+/// only each time it has doubled (see [`OverloadFailedRewriter::should_examine`]).
+const EAGER_EXAMINE_BYTES: usize = 4096;
+
 /// Whether the start of an SSE event already shows that it is neither a
-/// `response.failed` nor an `error` event: its `event:` line, or its data's
-/// `"type"`, names another event.
+/// `response.failed` nor an `error` event: the top-level `"type"` of its
+/// data names another event, and its `event:` line (if any) does not name a
+/// failure.
+///
+/// Only a positive answer lets the event stream through before its end, so
+/// every doubt answers `false` and the event is held until it is complete,
+/// where [`classify_responses_event`] parses it in full. The decision rests
+/// on what that full parse, and Codex, act on: the data's top-level
+/// `"type"` ([`top_level_type`]). A `"type"` nested in an output item, a
+/// content part or an error object says nothing about the event, and the
+/// `event:` line is not read by Codex at all, so trusting either would let
+/// an overload failure slip through unrewritten (or hold a normal event
+/// back). An `event:` line naming a failure still holds the event: it costs
+/// only a delay.
 fn partial_event_is_not_a_failure(partial: &[u8]) -> bool {
     let text = String::from_utf8_lossy(partial);
     let named = |kind: &str| !matches!(kind, "response.failed" | "error");
     if let Some((first_line, _)) = text.split_once('\n') {
         if let Some(name) = first_line.trim_end_matches('\r').strip_prefix("event:") {
-            return named(name.trim());
+            if !named(name.trim()) {
+                return false;
+            }
         }
     }
-    let Some(at) = text.find("\"type\"") else {
+    let Some(data) = event_data(&text) else {
         return false;
     };
-    let rest = text[at + "\"type\"".len()..].trim_start();
-    let Some(rest) = rest.strip_prefix(':') else {
+    // Cheap prefilter: parse only once a `"type"` key can be present at all
+    // (an escaped spelling of the key is caught by the full parse instead).
+    if !data.contains("\"type\"") {
         return false;
-    };
-    let Some(rest) = rest.trim_start().strip_prefix('"') else {
-        return false;
-    };
-    match rest.split_once('"') {
-        Some((kind, _)) => named(kind),
-        None => false,
     }
+    matches!(top_level_type(&data), TopLevelType::Kind(kind) if named(&kind))
+}
+
+/// What the members of a JSON object read so far say about its top-level
+/// `"type"` (see [`top_level_type`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TopLevelType {
+    /// No top-level `"type"` member has been read in full (or the text is
+    /// not the start of a JSON object).
+    Unknown,
+    /// Exactly one top-level `"type"` member, with this string value.
+    Kind(String),
+    /// Exactly one top-level `"type"` member, whose value is not a string.
+    NotAString,
+    /// More than one top-level `"type"` member. `serde_json::Value` keeps the
+    /// last, while a typed parse such as Codex's `ResponsesStreamEvent`
+    /// rejects the event (`duplicate field`), so such an event has no one
+    /// type: the proxy treats it as none (see [`classify_responses_event`]).
+    Duplicate,
+}
+
+/// The top-level `"type"` of a JSON object of which only a prefix may have
+/// arrived yet, from the members read in full; see [`TopLevelType`]. A
+/// complete object gives the final answer, a prefix the answer so far.
+///
+/// The text is parsed with `serde_json`, members other than `"type"` skipped
+/// unread ([`serde::de::IgnoredAny`]), so nested objects, strings that
+/// contain `"type"`, and escapes (also in the key itself) are all handled
+/// as JSON defines them. Every member that has arrived is read, so a
+/// duplicate `"type"` already in the prefix is seen. Never panics: any text
+/// that is not (the start of) an object just ends the parse.
+fn top_level_type(json: &str) -> TopLevelType {
+    use serde::Deserializer as _;
+    use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+
+    /// Records the top-level `"type"` members in its slot; on a duplicate it
+    /// aborts the parse with an error, the only way a `serde_json` map
+    /// visit can end before the closing brace.
+    struct FindType<'slot>(&'slot mut TopLevelType);
+
+    impl<'de> Visitor<'de> for FindType<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key != "type" {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                if *self.0 != TopLevelType::Unknown {
+                    *self.0 = TopLevelType::Duplicate;
+                    return Err(A::Error::custom("duplicate top-level type"));
+                }
+                // A value cut off by the end of the prefix fails here and
+                // leaves the slot `Unknown`.
+                *self.0 = match map.next_value::<serde_json::Value>()? {
+                    serde_json::Value::String(kind) => TopLevelType::Kind(kind),
+                    _ => TopLevelType::NotAString,
+                };
+            }
+            Ok(())
+        }
+    }
+
+    let mut found = TopLevelType::Unknown;
+    // A prefix always fails to parse (cut off, stopped at a duplicate, or
+    // not an object); the slot holds the answer either way.
+    let _ = serde_json::Deserializer::from_str(json).deserialize_map(FindType(&mut found));
+    found
 }
 
 impl OverloadFailedRewriter {
@@ -575,6 +680,10 @@ impl OverloadFailedRewriter {
         Self {
             pending: Vec::new(),
             streaming_current: false,
+            separator_free: 0,
+            examined_len: 0,
+            #[cfg(test)]
+            examinations: 0,
             retry_after_secs: retry_after_secs.max(1),
             rewritten: 0,
         }
@@ -594,6 +703,8 @@ impl OverloadFailedRewriter {
                     out.extend_from_slice(&joined[already_sent..len]);
                     self.streaming_current = false;
                     self.pending = joined[len..].to_vec();
+                    self.separator_free = 0;
+                    self.examined_len = 0;
                 }
                 None => {
                     out.extend_from_slice(&joined[already_sent..]);
@@ -605,17 +716,58 @@ impl OverloadFailedRewriter {
         } else {
             self.pending.extend_from_slice(chunk);
         }
-        while let Some(len) = complete_event_len(&self.pending) {
-            let event: Vec<u8> = self.pending.drain(..len).collect();
+        // Forward every complete event. A separator can only newly complete
+        // within its length (4 bytes at most) of what was already searched.
+        let mut start = 0;
+        let mut search_from = self.separator_free.saturating_sub(3);
+        while let Some(len) = complete_event_len(&self.pending[search_from..]) {
+            let end = search_from + len;
+            let event = self.pending[start..end].to_vec();
             self.forward(event, &mut out);
+            start = end;
+            search_from = end;
+            self.examined_len = 0;
         }
-        if !self.pending.is_empty() && partial_event_is_not_a_failure(&self.pending) {
+        if start > 0 {
+            self.pending.drain(..start);
+        }
+        self.separator_free = self.pending.len();
+        if !self.pending.is_empty()
+            && self.should_examine()
+            && partial_event_is_not_a_failure(&self.pending)
+        {
             out.extend_from_slice(&self.pending);
             let keep = self.pending.len().min(3);
             self.pending = self.pending[self.pending.len() - keep..].to_vec();
             self.streaming_current = true;
+            self.separator_free = 0;
+            self.examined_len = 0;
         }
         out
+    }
+
+    /// Whether the held partial event should be examined again now, which
+    /// records the examination.
+    ///
+    /// Examining parses the whole held event, so doing it on every chunk
+    /// would cost quadratic time in the size of an event whose type stays
+    /// unknown (a long data-only event whose top-level `"type"` comes last).
+    /// A small event is examined on every chunk; a larger one each time it
+    /// has doubled since its last examination, which keeps the total linear
+    /// and delays streaming it by at most its own length. Holding is always
+    /// safe: the event is classified in full once complete.
+    fn should_examine(&mut self) -> bool {
+        let len = self.pending.len();
+        if len <= EAGER_EXAMINE_BYTES || len >= self.examined_len.saturating_mul(2) {
+            self.examined_len = len;
+            #[cfg(test)]
+            {
+                self.examinations += 1;
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Flush whatever partial event remains at the end of the stream.
@@ -626,6 +778,8 @@ impl OverloadFailedRewriter {
             self.forward(rest, &mut out);
         }
         self.streaming_current = false;
+        self.separator_free = 0;
+        self.examined_len = 0;
         out
     }
 
@@ -1107,18 +1261,25 @@ mod tests {
         );
     }
 
-    /// An event announced as something other than a failure is forwarded as
+    /// An event whose data names a type other than a failure is forwarded as
     /// its bytes arrive, separators split across chunks included; an event
     /// whose type is not known yet, or that is a failure, waits for its end.
     #[test]
     fn rewriter_streams_partial_events_that_cannot_be_failures() {
         let mut rewriter = OverloadFailedRewriter::new(1);
-        let added =
-            "event: response.output_item.added\ndata: {\"item\":{\"type\":\"function_call\"}}";
+        let announced = "event: response.output_item.added\n";
+        assert!(
+            rewriter.push(announced.as_bytes()).is_empty(),
+            "the event line alone does not decide: Codex reads the data's type"
+        );
+        let data = concat!(
+            "data: {\"type\":\"response.output_item.added\",",
+            "\"item\":{\"type\":\"function_call\"}}"
+        );
         assert_eq!(
-            rewriter.push(added.as_bytes()),
-            added.as_bytes(),
-            "forwarded at once"
+            rewriter.push(data.as_bytes()),
+            [announced, data].concat().as_bytes(),
+            "forwarded once the data's type is known"
         );
         assert_eq!(rewriter.push(b"\n"), b"\n");
         let failure = overload_failed();
@@ -1139,6 +1300,280 @@ mod tests {
         assert_eq!(rewriter.push(data_only.as_bytes()), data_only.as_bytes());
         assert_eq!(rewriter.push(b"\"}\n\n"), b"\"}\n\n");
         assert!(rewriter.finish().is_empty());
+    }
+
+    /// A data-only overload `response.failed` (no `event:` line) whose JSON
+    /// carries nested `"type"` keys before its top-level one is held until
+    /// its end and rewritten: a nested `"type"` naming something else (an
+    /// output item, the error object) must not let it stream through
+    /// unrewritten.
+    #[test]
+    fn rewriter_holds_data_only_failure_with_nested_types_first() {
+        let failure = concat!(
+            "data: {\"response\":{\"id\":\"r\",\"status\":\"failed\",",
+            "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\"}]}],",
+            "\"error\":{\"type\":\"server_error\",\"code\":\"server_is_overloaded\",",
+            "\"message\":\"busy\"}},\"type\":\"response.failed\"}\n\n"
+        );
+        let split = failure.find(",\"type\":\"response.failed\"").expect("top-level type");
+        for at in [split, split + 3, split + 12, failure.len() - 3] {
+            let (head, tail) = failure.split_at(at);
+            let mut rewriter = OverloadFailedRewriter::new(2);
+            assert!(
+                rewriter.push(head.as_bytes()).is_empty(),
+                "a data-only event whose top-level type is not known yet waits (split at {at})"
+            );
+            let out = String::from_utf8(rewriter.push(tail.as_bytes())).unwrap();
+            assert!(out.contains(RETRYABLE_HANDOFF_CODE), "split at {at}: {out}");
+            assert!(out.contains(r#""retry-after":"2""#), "split at {at}: {out}");
+            assert!(!out.contains(SERVER_IS_OVERLOADED), "split at {at}: {out}");
+            assert_eq!(rewriter.rewritten(), 1, "split at {at}");
+        }
+    }
+
+    /// The converse: a data-only normal event whose nested `"type"` names a
+    /// failure (`"error"`) before its top-level `"type"` streams through as
+    /// soon as the top-level type is known, and is not rewritten.
+    #[test]
+    fn rewriter_streams_data_only_output_with_nested_failure_type() {
+        let head = concat!(
+            "data: {\"item\":{\"type\":\"error\",\"payload\":{\"type\":\"response.failed\"}},",
+            "\"type\":\"response.output_item.added\",\"output_index\":0"
+        );
+        let mut rewriter = OverloadFailedRewriter::new(1);
+        assert_eq!(
+            rewriter.push(head.as_bytes()),
+            head.as_bytes(),
+            "forwarded once its top-level type is known"
+        );
+        assert_eq!(rewriter.push(b"}\n\n"), b"}\n\n");
+        assert!(rewriter.finish().is_empty());
+        assert_eq!(rewriter.rewritten(), 0);
+    }
+
+    /// Malformed or non-JSON data-only events are never streamed early on a
+    /// guess and pass through unchanged once complete.
+    #[test]
+    fn rewriter_passes_malformed_data_only_events_through_unchanged() {
+        for event in [
+            "data: {\"type\" \"response.output_text.delta\", oops}\n\n",
+            "data: {\"type\":}\n\n",
+            "data: not json \"type\":\"x\"\n\n",
+            "data: [\"type\",\"response.failed\"]\n\n",
+        ] {
+            let (head, tail) = event.split_at(event.len() - 2);
+            let mut rewriter = OverloadFailedRewriter::new(1);
+            let mut out = rewriter.push(head.as_bytes());
+            out.extend(rewriter.push(tail.as_bytes()));
+            out.extend(rewriter.finish());
+            assert_eq!(String::from_utf8(out).unwrap(), event);
+            assert_eq!(rewriter.rewritten(), 0, "{event}");
+        }
+    }
+
+    /// The top-level type of a possibly truncated JSON object.
+    #[test]
+    fn top_level_type_of_partial_json() {
+        let kind = |text: &str| TopLevelType::Kind(text.to_string());
+        assert_eq!(top_level_type(r#"{"type":"a""#), kind("a"));
+        assert_eq!(
+            top_level_type(r#"{"x":{"type":"n"},"type":"top","#),
+            kind("top")
+        );
+        assert_eq!(
+            top_level_type(r#"{"x":"\"type\":\"s\"","type":"t"}"#),
+            kind("t"),
+            "a \"type\" inside a string value is not a key"
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":"response.failed"}"#),
+            kind("response.failed")
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":"escaped"}"#),
+            kind("escaped"),
+            "an escaped key is the key JSON defines"
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":"a","x":{"type":"c"}"#),
+            kind("a"),
+            "a nested type is no duplicate"
+        );
+        assert_eq!(
+            top_level_type(r#"{"x":{"type":"n"},"ty"#),
+            TopLevelType::Unknown
+        );
+        assert_eq!(top_level_type(r#"{"type":"partial"#), TopLevelType::Unknown);
+        assert_eq!(top_level_type(r#"{"type":3}"#), TopLevelType::NotAString);
+        assert_eq!(top_level_type("[1,2]"), TopLevelType::Unknown);
+        assert_eq!(top_level_type(""), TopLevelType::Unknown);
+        assert_eq!(top_level_type("\u{0}{\"type"), TopLevelType::Unknown);
+        assert_eq!(
+            top_level_type(r#"{"type":"a","x":1,"type":"b"}"#),
+            TopLevelType::Duplicate
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":"a","x":{"type":"c"},"type":"b"#),
+            TopLevelType::Duplicate,
+            "a duplicate key is one before its value arrives"
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":3,"type":"response.failed"}"#),
+            TopLevelType::Duplicate
+        );
+    }
+
+    /// Feed `event` to a fresh rewriter in two chunks split at `at` (or
+    /// whole when `at` is `None`); the bytes forwarded overall, and how many
+    /// failures were rewritten.
+    fn rewrite_split(event: &str, at: Option<usize>) -> (Vec<u8>, u32) {
+        let mut rewriter = OverloadFailedRewriter::new(2);
+        let mut out = match at {
+            Some(at) => {
+                let (head, tail) = event.as_bytes().split_at(at);
+                let mut out = rewriter.push(head);
+                out.extend(rewriter.push(tail));
+                out
+            }
+            None => rewriter.push(event.as_bytes()),
+        };
+        out.extend(rewriter.finish());
+        (out, rewriter.rewritten())
+    }
+
+    /// Whatever the chunking, an event is forwarded as it is when it arrives
+    /// whole: the early streaming decision never contradicts the decision on
+    /// the complete event. Covers every split point of the events whose
+    /// partial and complete readings could differ.
+    #[test]
+    fn rewriter_output_does_not_depend_on_chunking() {
+        let overload = concat!(
+            "\"response\":{\"id\":\"r\",\"status\":\"failed\",",
+            "\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"busy\"}}"
+        );
+        let events = [
+            // Nested types before the top-level one, both ways round.
+            format!(
+                "data: {{\"output\":[{{\"type\":\"message\"}}],{overload},\"type\":\"response.failed\"}}\n\n"
+            ),
+            concat!(
+                "data: {\"item\":{\"type\":\"error\"},",
+                "\"type\":\"response.output_item.added\"}\n\n"
+            )
+            .to_string(),
+            // An `event:` line contradicting the data's type, both ways round.
+            format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.failed\",{overload}}}\n\n"
+            ),
+            "event: error\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n"
+                .to_string(),
+            // Duplicate top-level types, a failure first or last.
+            format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"x\",{overload},\"type\":\"response.failed\"}}\n\n"
+            ),
+            format!(
+                "data: {{\"type\":\"response.failed\",{overload},\"type\":\"response.output_text.delta\"}}\n\n"
+            ),
+            format!("data: {{\"type\":\"response.failed\",{overload}}}\r\n\r\n"),
+        ];
+        for event in &events {
+            let whole = rewrite_split(event, None);
+            for at in 1..event.len() {
+                assert_eq!(
+                    rewrite_split(event, Some(at)),
+                    whole,
+                    "split at {at} of {event:?}"
+                );
+            }
+        }
+    }
+
+    /// An `event:` line is not what Codex reads, so it cannot release an
+    /// event whose data is an overload failure: the failure is rewritten.
+    #[test]
+    fn rewriter_rewrites_failure_under_a_misleading_event_line() {
+        let failure = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r\",",
+            "\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",",
+            "\"message\":\"busy\"}}}\n\n"
+        );
+        let mut rewriter = OverloadFailedRewriter::new(2);
+        let (head, tail) = failure.split_at(failure.find("data:").expect("data line"));
+        assert!(
+            rewriter.push(head.as_bytes()).is_empty(),
+            "an event line alone does not release the event"
+        );
+        let out = String::from_utf8(rewriter.push(tail.as_bytes())).unwrap();
+        assert!(out.contains(RETRYABLE_HANDOFF_CODE), "{out}");
+        assert!(!out.contains(SERVER_IS_OVERLOADED), "{out}");
+        assert_eq!(rewriter.rewritten(), 1);
+    }
+
+    /// Duplicate top-level `"type"` members: `Value` keeps the last, the
+    /// streaming check sees the first, and a typed parse like Codex's
+    /// rejects the event. Such an event is classified as nothing and
+    /// forwarded unchanged however it is chunked, so neither reading can
+    /// make the proxy forward a failure it would otherwise rewrite.
+    #[test]
+    fn duplicate_top_level_type_is_no_event_kind() {
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Typed {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let event = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\",",
+            "\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}},",
+            "\"type\":\"response.failed\"}\n\n"
+        );
+        let data = event_data(event).expect("data");
+        assert!(
+            serde_json::from_str::<Typed>(&data).is_err(),
+            "a typed parse rejects the duplicate"
+        );
+        assert_eq!(
+            classify_responses_event_value(&serde_json::from_str(&data).unwrap()),
+            ResponsesEventKind::OverloadFailed,
+            "Value alone would read the last type"
+        );
+        assert_eq!(classify_responses_event(event), ResponsesEventKind::Other);
+        assert_eq!(rewrite_overload_failed_event(event, 1), None);
+        for at in [None, Some(30), Some(event.len() - 3)] {
+            assert_eq!(rewrite_split(event, at), (event.as_bytes().to_vec(), 0));
+        }
+    }
+
+    /// A long held event is not re-parsed on every chunk: past a small size
+    /// it is examined only each time it doubles, and the separator search
+    /// resumes where it stopped, so a megabyte arriving in tiny chunks costs
+    /// linear time. The event is still rewritten once complete.
+    #[test]
+    fn rewriter_examines_a_long_held_event_a_bounded_number_of_times() {
+        let padding = "x".repeat(1 << 20);
+        let event = format!(
+            "data: {{\"pad\":\"{padding}\",\"response\":{{\"error\":{{\"code\":\"server_is_overloaded\"}}}},\"type\":\"response.failed\"}}\n\n"
+        );
+        let chunk = 64;
+        let mut rewriter = OverloadFailedRewriter::new(2);
+        let mut out = Vec::new();
+        for piece in event.as_bytes().chunks(chunk) {
+            out.extend(rewriter.push(piece));
+        }
+        out.extend(rewriter.finish());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(RETRYABLE_HANDOFF_CODE));
+        assert_eq!(rewriter.rewritten(), 1);
+        // Every chunk up to the eager size, then once per doubling.
+        let eager = EAGER_EXAMINE_BYTES / chunk + 1;
+        let doublings = (event.len() / EAGER_EXAMINE_BYTES).ilog2() as usize + 2;
+        assert!(
+            rewriter.examinations <= eager + doublings,
+            "{} examinations of a {}-byte event",
+            rewriter.examinations,
+            event.len()
+        );
     }
 
     /// The buffered inspection makes the same three decisions as streaming.
