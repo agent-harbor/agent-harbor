@@ -54,6 +54,10 @@ path = "src/bin/deferred_delete_probe.rs"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = "0.3"
+# `register_sigaction`: an `SA_SIGINFO` action beside any `tokio::signal` one,
+# which `ah agent start` needs to forward a stop signal to its agent exactly
+# once (`src/agent/launch_wait.rs`).
+signal-hook-registry = "1.4"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # `tests/common/fake_secret_service.rs` serves a fake freedesktop Secret

@@ -280,6 +280,7 @@ fn make_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 

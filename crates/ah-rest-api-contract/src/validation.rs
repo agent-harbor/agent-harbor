@@ -306,6 +306,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -368,6 +369,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -479,6 +481,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -779,6 +782,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());

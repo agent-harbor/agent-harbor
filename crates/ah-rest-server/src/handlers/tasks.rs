@@ -168,10 +168,14 @@ fn requested_hosted_executor_id(labels: &HashMap<String, String>) -> Option<&str
 /// The session a hosted BYO task runs on its organization's executor, as the
 /// server caches and serves it. Placement and persistence are
 /// [`crate::hosted_placement::place_session`]'s.
+///
+/// `priority` is the level the session starts at, resolved by the caller with
+/// [`crate::models::creation_priority`] (`specs/Inbox-Prioritization.md`).
 pub(crate) fn hosted_task_session(
     session_id: &str,
     request: &CreateTaskRequest,
     agent: &AgentChoice,
+    priority: ah_domain_types::SessionPriority,
 ) -> InternalSession {
     let session_id = session_id.to_string();
     let now = chrono::Utc::now();
@@ -232,6 +236,7 @@ pub(crate) fn hosted_task_session(
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
+            priority,
         },
         logs: Vec::new(),
         events: vec![SessionEvent::status(status, now.timestamp_millis() as u64)],
@@ -301,6 +306,7 @@ fn task_session_record(
     request: &CreateTaskRequest,
     agent: Option<&AgentChoice>,
     is_executor_startup_anchor: bool,
+    priority: ah_domain_types::SessionPriority,
     repo_id: Option<i64>,
 ) -> SessionRecord {
     ah_local_db::SessionRecord {
@@ -355,6 +361,7 @@ fn task_session_record(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority,
         governing_data_sources: Vec::new(),
     }
 }
@@ -403,12 +410,23 @@ async fn place_hosted_task_session(
     execute: PullRpcRequest,
     repo_id: Option<i64>,
 ) -> ServerResult<crate::hosted_placement::HostedByoExecutionJob> {
+    let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     crate::hosted_placement::place_session(
         state,
         tenant_ctx,
         crate::hosted_placement::PlacedSession {
-            internal: hosted_task_session(session_id, request, agent),
-            record: task_session_record(session_id, task_id, request, Some(agent), false, repo_id),
+            internal: hosted_task_session(session_id, request, agent, priority),
+            record: task_session_record(
+                session_id,
+                task_id,
+                request,
+                Some(agent),
+                false,
+                priority,
+                repo_id,
+            ),
             launch_params: Some(task_launch_params(session_id, request, Some(agent))),
             task_id: Some(task_id.to_string()),
             team: team.cloned(),
@@ -473,6 +491,9 @@ async fn create_executor_startup_anchor_session(
     executor_label: &str,
     team: Option<&ah_local_db::TeamId>,
 ) -> ServerResult<Vec<String>> {
+    let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let now_ms = now.timestamp_millis() as u64;
@@ -548,6 +569,7 @@ async fn create_executor_startup_anchor_session(
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
+            priority,
         },
         logs: vec![],
         events: vec![status_event],
@@ -2212,6 +2234,12 @@ pub(crate) async fn create_task_from_body(
     // Note: The polymorphic SessionStore may also create its own session records
     // (e.g., AcpBridgeSessionStore uses MockControlSessionStore for in-memory state
     // and agent spawning). The database records are needed for the loop driver.
+    // The level every session of this task starts at. Written into the row
+    // below, which UPSERTs over the one the session store already inserted, so
+    // it must be the same resolution the store made.
+    let session_priority = crate::models::creation_priority(state.session_store.as_ref(), &request)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     for (idx, session_id) in session_ids.iter().enumerate() {
         if hosted_byo_jobs.iter().any(|job| job.session_id() == session_id) {
             // Placed: its row, launch parameters and executor assignment were
@@ -2234,6 +2262,7 @@ pub(crate) async fn create_task_from_body(
             &request,
             agent,
             is_executor_startup_anchor,
+            session_priority,
             repository_id,
         );
 

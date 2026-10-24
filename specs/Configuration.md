@@ -1185,6 +1185,46 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+### `[inbox]` Section
+
+How the inbox orders the items waiting for the user. The key defined today is
+`default-priority`, the level of a session created without one. The behavior is
+specified in [Inbox-Prioritization.md](Inbox-Prioritization.md#session-priority);
+the inbox ordering keys listed there arrive with the next-item selector.
+
+```toml
+[inbox]
+default-priority = "normal"   # urgent | high | normal | low
+```
+
+- `inbox.default-priority`: one of `urgent`, `high`, `normal`, `low`. A session
+  started without an explicit level gets this one; a fork or a child session
+  inherits its parent's level instead.
+
+Flag / ENV / REST mapping:
+
+- **Flag**: `--priority <urgent|high|normal|low>` on `ah task`, `ah agent start`,
+  `ah session new` and the direct launchers (`ah claude`, `ah codex`, …). It is a
+  precedence-participating option, declared as `Option<SessionPriority>` with **no
+  clap `default_value`**. A launch that creates no listable session record
+  (`--no-record`, or `ah agent start` on its own) validates the level and warns
+  that it is not stored ([CLI/session.md](CLI/session.md#ah-session-new)).
+- **ENV**: `AH_PRIORITY` (e.g. `AH_PRIORITY=high`).
+- **REST**: `priority` on `CreateTaskRequest`. The CLI always sends the level it
+  resolved; a request without one starts at its parent session's level, or at
+  `normal`. A session's level is changed afterwards with
+  `PATCH /api/v1/sessions/{id}` (`ah session priority <session-id> <level>`).
+
+**Precedence**: the standard chain — CLI flag > `AH_PRIORITY` env > repo-user >
+repo > user > system. The default, `normal`, is applied after the layers merge.
+
+**Validation**: the schema types the key as a string, so a misspelled level does
+not make its file fail to load (which would silently drop every other key in it).
+Instead the CLI validates every layer that sets the key, including layers a higher
+one overrides, and refuses to create the session with an error that names the
+layer (for example, `invalid [inbox] default-priority in the repo configuration
+layer: unknown session priority 'critical'`).
+
 ### `[notifications]` Section
 
 The soft threshold after which a running command reports itself as `session.slow`

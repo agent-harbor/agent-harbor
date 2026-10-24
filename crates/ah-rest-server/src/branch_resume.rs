@@ -239,6 +239,7 @@ mod tests {
                 events: "/api/v1/sessions/child/events".to_string(),
                 logs: "/api/v1/sessions/child/logs".to_string(),
             },
+            priority: Default::default(),
         }
     }
 

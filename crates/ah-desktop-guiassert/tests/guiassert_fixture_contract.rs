@@ -1158,6 +1158,65 @@ fn test_ah_maps_ocr_boxes_to_desktop_coordinates() {
     );
 }
 
+/// `ocr` with no capture target reads the session's primary display, as
+/// `ah desktop ocr` without `--region` / `--app` does on the native path:
+/// GuiAssert's `ocr` itself requires a target (exit 2 / `missing-argument`),
+/// so the binding resolves the primary display through `displays` and sends
+/// `--display <id>` (`GuiAssert::ocr`). Negative control: the same request
+/// sent verbatim, with no target flag, is the real binary's own refusal.
+#[test]
+fn test_ah_ocr_without_a_target_reads_the_primary_display() {
+    let test = "test_ah_ocr_without_a_target_reads_the_primary_display";
+    let Some(fixture) = require_fixture(test) else {
+        return;
+    };
+    let mut log = TestLog::new(test);
+    let state = scratch();
+    for transport in [TransportKind::Cli, TransportKind::Serve] {
+        let ga = binding(&fixture, transport, state.path(), &[]);
+        let primary = ga.primary_display().expect("primary display");
+        log.step(&format!("{transport:?} primary display"), &primary);
+        let out = state.path().join(format!("primary-{transport:?}.png"));
+        let request = OcrRequest {
+            source: OcrSource::Capture {
+                target: CaptureTarget::PrimaryDisplay,
+                out: out.to_str().unwrap().to_string(),
+            },
+            languages: vec!["eng".to_string()],
+        };
+        let raw = ga.call(&VerbCall::ocr(&request)).expect_err("ocr with no target");
+        log.step(&format!("{transport:?} verbatim"), &raw);
+        assert!(
+            matches!(
+                &raw,
+                GuiAssertError::InvalidRequest { reason: Some(r), .. } if r == "missing-argument"
+            ),
+            "GuiAssert itself refuses ocr with no target: {raw:?}"
+        );
+        let ocr = ga.ocr(&request).expect("ocr of the primary display");
+        log.step(&format!("{transport:?} ocr"), &ocr);
+        assert_eq!(
+            ocr.image.source.kind,
+            ah_desktop_guiassert::contract::ImageSourceKind::Display,
+            "a display capture"
+        );
+        assert_eq!(
+            ocr.image.origin,
+            [primary.bounds[0], primary.bounds[1]],
+            "of the primary display"
+        );
+        assert_eq!(
+            (ocr.image.width as f64 / ocr.image.scale).round() as i64,
+            primary.bounds[2],
+            "the whole display"
+        );
+        assert!(out.is_file(), "the frame is where Agent Harbor said");
+        if transport == TransportKind::Serve {
+            ga.shutdown(false).expect("shutdown");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GA4: the vision verbs
 // ---------------------------------------------------------------------------

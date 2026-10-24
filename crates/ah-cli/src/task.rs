@@ -527,6 +527,13 @@ pub struct TaskCreateArgs {
     )]
     pub auto_answer: Option<Vec<AutoAnswerCategory>>,
 
+    /// Priority of the sessions this task creates: urgent, high, normal or
+    /// low. Precedence-participating (no clap default): `--priority` >
+    /// `AH_PRIORITY` > `[inbox] default-priority`; `normal` when none is set.
+    /// See `specs/Inbox-Prioritization.md`.
+    #[arg(long = "priority", value_enum, value_name = "LEVEL")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
+
     /// Run task in a local sandbox
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
@@ -856,6 +863,7 @@ impl Default for TaskCreateArgs {
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
+            priority: None,
         }
     }
 }
@@ -1140,6 +1148,7 @@ impl TaskCreateArgs {
         prepared_workspace: &PreparedWorkspace,
         agent_choices: &[AgentChoice],
         labels: &[(String, String)],
+        priority: ah_domain_types::SessionPriority,
     ) -> CreateTaskRequest {
         CreateTaskRequest {
             execution_profile: None,
@@ -1198,6 +1207,9 @@ impl TaskCreateArgs {
                 ah_rest_api_contract::builtin_channel::CLI,
             )),
             sub_session_launch: None,
+            // Resolved from --priority / AH_PRIORITY / [inbox] default-priority
+            // by the caller (`crate::session_priority`).
+            priority: Some(priority),
         }
     }
 
@@ -1315,6 +1327,20 @@ impl TaskCreateArgs {
             return self.print_voice_prompt().await;
         }
 
+        // The session a detached launch registers records its priority before
+        // the child runs, so the level is resolved here too (`--priority` >
+        // `AH_PRIORITY` > `[inbox] default-priority` > normal); an invalid
+        // level refuses the launch before anything is started.
+        let priority_repo = repo_override
+            .clone()
+            .or_else(|| std::env::current_dir().ok().map(|dir| dir.to_string_lossy().into_owned()));
+        let priority_config =
+            crate::config::load_config(priority_repo.as_deref(), global_config, None)?;
+        let detach_priority = crate::session_priority::resolve_session_priority_from_config(
+            self.priority,
+            &priority_config,
+        )?;
+
         // The detach decision, resolved through the one helper every launching
         // command uses, and taken BEFORE the task is created: a detached
         // launch must cost the caller a liveness grace, not a session. The
@@ -1340,6 +1366,7 @@ impl TaskCreateArgs {
             json,
             branch: None,
             final_message: None,
+            priority: Some(detach_priority),
         };
         crate::detach::run_detachable(
             work,
@@ -1422,6 +1449,13 @@ impl TaskCreateArgs {
         let resolved_config = self
             .load_config(global_config, repo.root())
             .context("Failed to load configuration layers")?;
+
+        // `--priority` > `AH_PRIORITY` > `[inbox] default-priority` > normal,
+        // resolved now so an invalid level fails before any side effect.
+        let session_priority = crate::session_priority::resolve_session_priority(
+            self.priority,
+            &resolved_config.provenance,
+        )?;
 
         // Validate remote starting-point selector boundaries before branch or
         // workspace side effects. `ah ssh`, `ah winrm`, and `ah task --remote`
@@ -1709,6 +1743,7 @@ impl TaskCreateArgs {
                     &prepared_workspace,
                     &agent_choices,
                     &label_vec,
+                    session_priority,
                 );
                 // The task names the enrolled workspace it runs in, so its
                 // sessions record it and resolve its DB workspace layer
@@ -1890,6 +1925,7 @@ impl TaskCreateArgs {
                 effective_allowed_providers: None,
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
+                priority: session_priority,
                 governing_data_sources: Vec::new(),
             };
 
@@ -4562,6 +4598,7 @@ fi
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
+            priority: None,
         }
     }
 
@@ -5389,6 +5426,12 @@ kind = "fixture"
             &prepared,
             &agents,
             &labels,
+            ah_domain_types::SessionPriority::High,
+        );
+        assert_eq!(
+            request.priority,
+            Some(ah_domain_types::SessionPriority::High),
+            "the resolved priority rides on the REST request"
         );
 
         assert_eq!(
@@ -6246,6 +6289,7 @@ Ensure MFA is enforced
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
+            priority: None,
         };
 
         // Change to repo directory
@@ -6409,6 +6453,7 @@ Ensure MFA is enforced
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
             detach: crate::common_agent_flags::DetachFlags::default(),
+            priority: None,
         };
 
         // Change to repo directory

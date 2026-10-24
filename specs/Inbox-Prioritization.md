@@ -96,7 +96,19 @@ warm") and so that the cache boost can be defined as one step.
   `SessionEvent::PriorityChanged { from, to, by }` timeline event and broadcast over
   SSE, so every open view updates.
 - Priority is stored on the session record and survives daemon restarts and session
-  resumes.
+  resumes. A local launch writes that record before its agent starts — a detached
+  launch before its child, a recorded foreground launch before its recorder — so
+  every session a session list or the inbox shows has one. A launch that is not
+  recorded (`--no-record`, or `ah agent start`) runs inside a session record
+  something else holds, when one exists: its launcher's or a remote server's,
+  created with the level, or that of the task manager its recorder reports to.
+  Under a recorder that reports to the local daemon, with no row yet, the launch
+  registers the row with its own level and settles it when its agent exits or a
+  stop signal ends the run
+  ([CLI/server.md](CLI/server.md#signals-and-exit-status)). Run on its own it
+  creates no session anything can list, so it cannot store a level: it validates
+  the level and warns that it is not stored
+  ([CLI/session.md](CLI/session.md#ah-session-new)).
 
 ### Surfaces
 

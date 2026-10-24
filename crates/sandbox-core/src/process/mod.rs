@@ -80,6 +80,7 @@ pub mod workload_observation;
 /// delaying the reported outcome.
 const SETUP_LOG_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
+pub use forward_signals::termination_signal_received_while_forwarding;
 pub use pinned::PinnedDirectory;
 pub use supervised::{SandboxOutput, SandboxedChild};
 

@@ -331,6 +331,8 @@ impl AgentStartArgs {
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            adopted_session_row: None,
+            launch_stop_signals: None,
             remote_llm_proxy: None,
             passthrough_args: Vec::new(),
             no_record: true,
@@ -341,6 +343,7 @@ impl AgentStartArgs {
             sudo_run_as: None,
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
+            priority: None,
         }
     }
 }

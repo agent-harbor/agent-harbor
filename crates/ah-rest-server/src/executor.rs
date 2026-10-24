@@ -728,6 +728,8 @@ fn remote_rest_create_task_request_for_session(
         requires: Vec::new(),
         origin,
         sub_session_launch: None,
+        // The delegated copy is the same work: it keeps the session's level.
+        priority: Some(session.priority),
     })
 }
 
@@ -788,7 +790,7 @@ pub(crate) fn final_task_status_from_session_records(
         session.role.is_some()
             && !(matches!(
                 session.role.as_deref(),
-                Some("detached-launch" | "review-run")
+                Some("detached-launch" | "foreground-launch" | "review-run")
             ) && session.task_id.as_deref() == Some(session.id.as_str()))
     }) {
         return None;
@@ -983,6 +985,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
+        SessionEvent::PriorityChanged(_) => "priority_changed",
     }
 }
 
@@ -11010,6 +11013,7 @@ mod tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
             governing_data_sources: Vec::new(),
         }
     }
@@ -11064,7 +11068,7 @@ mod tests {
     fn a_task_owned_by_a_cli_run_counts_its_role_without_closing_sdk_tasks() {
         use std::io::Write as _;
         let mut log = ExecutorFailureLog::new("cli-parent-task-outcomes");
-        for role in ["detached-launch", "review-run"] {
+        for role in ["detached-launch", "foreground-launch", "review-run"] {
             for (status, expected) in [
                 ("completed", "completed"),
                 ("failed", "failed"),
@@ -13079,6 +13083,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13208,6 +13213,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13400,6 +13406,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13600,6 +13607,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -13712,6 +13720,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
         let cleanup_launcher = RecordingCleanupImageLauncher::new();
@@ -15675,6 +15684,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         }
     }
 
@@ -19740,6 +19750,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         // Create a session (mimicking what the REST handler does).
@@ -19952,6 +19963,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         }
     }
 

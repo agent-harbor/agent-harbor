@@ -1530,6 +1530,21 @@ impl DaemonSessionClient {
         }
     }
 
+    /// Start this client inside the backoff window of a daemon discovery that
+    /// already failed in this process, after `failed_attempt_cost`.
+    ///
+    /// For a caller that ran the same discovery itself moments ago — a
+    /// launcher starts the daemon before it registers a session row, and the
+    /// recorder it then runs dials the same daemon. Without this, the client's
+    /// first `send` repeats the whole failing discovery and the launch waits
+    /// for it twice. The window is the one a failure of this client's own
+    /// would open (see `bump_backoff`): later sends retry once it has passed,
+    /// so a daemon that becomes reachable is still used, and `close` does not
+    /// wait the window out.
+    pub fn defer_discovery_after_failure(&mut self, failed_attempt_cost: Duration) {
+        self.bump_backoff(failed_attempt_cost);
+    }
+
     /// Highest seq we believe is durable on the daemon side. Survives
     /// reconnects.
     pub fn confirmed_seq(&self) -> u64 {
