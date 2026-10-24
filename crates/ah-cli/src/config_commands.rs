@@ -259,20 +259,12 @@ async fn set_config_value(
     }
 
     let target = config_write_path(scope, &paths)?;
-    if scope == "user" {
-        // User-scope writes go through the compare-and-swap commit path
-        // (Self-Hosted-Fleet M9) so a concurrent editor's change is never lost,
-        // and they land on the path `discover_paths` resolved from
-        // `user-config-location` / `AH_USER_CONFIG_LOCATION` / `AH_HOME` (M8).
-        config_core::writer::write_config_key_cas(
-            &target,
-            key,
-            toml::Value::String(parsed_value.clone()),
-            &config_core::writer::CasOptions::default(),
-        )?;
-    } else {
-        write_config_value(&target, key, &parsed_value)?;
-    }
+    // Every scope commits through the compare-and-swap path (Self-Hosted-Fleet
+    // M9, `specs/Configuration.md` "Writing configuration files"): a concurrent
+    // editor's change is never lost and the file's comments survive. The user
+    // scope lands on the path `discover_paths` resolved from
+    // `user-config-location` / `AH_USER_CONFIG_LOCATION` / `AH_HOME` (M8).
+    write_config_value(&target, key, &parsed_value)?;
 
     println!(
         "Set {}={} in {} scope ({})",
@@ -326,7 +318,6 @@ fn write_config_value(path: &std::path::Path, key: &str, value: &str) -> Result<
 }
 
 pub use config_core::writer::write_config_key;
-pub(crate) use config_core::writer::write_text_atomically;
 
 async fn delete_config_value(key: &str, scope: &str, config_file: Option<&str>) -> Result<()> {
     let mut paths = paths::discover_paths(None);
@@ -352,34 +343,17 @@ async fn delete_config_value(key: &str, scope: &str, config_file: Option<&str>) 
     Ok(())
 }
 
+/// Remove `key` from the file at `path`: a patch committed through the
+/// compare-and-swap path, so comments, formatting and a concurrent change all
+/// survive; it writes through a dotfiles-managed symlink instead of replacing
+/// it. A missing file or key is an error and nothing is written.
 fn remove_config_value(path: &std::path::Path, key: &str) -> Result<()> {
-    if !path.exists() {
-        anyhow::bail!("configuration file '{}' does not exist", path.display());
-    }
-
-    let content = std::fs::read_to_string(path)
-        .map_err(|err| anyhow::anyhow!("failed to read config '{}': {err}", path.display()))?;
-    let mut document = if content.trim().is_empty() {
-        toml::Value::Table(Default::default())
-    } else {
-        content
-            .parse::<toml::Value>()
-            .map_err(|err| anyhow::anyhow!("failed to parse config '{}': {err}", path.display()))?
-    };
-
-    if !config_core::writer::remove_toml_dotted(&mut document, key)? {
-        anyhow::bail!(
-            "configuration key '{}' not found in {}",
-            key,
-            path.display()
-        );
-    }
-
-    let rendered = toml::to_string_pretty(&document)
-        .map_err(|err| anyhow::anyhow!("failed to serialize config '{}': {err}", path.display()))?;
-    // Through the shared writer: atomic, mode-preserving, and it writes
-    // through a dotfiles-managed symlink instead of replacing it.
-    write_text_atomically(path, &rendered)
+    config_core::writer::remove_config_key_cas(
+        path,
+        key,
+        &config_core::writer::CasOptions::default(),
+    )
+    .map(|_| ())
 }
 
 /// `ah config --explain`, `ah config <key> --explain` and `ah config explain <key>`.
@@ -1296,6 +1270,50 @@ mod tests {
 
     /// CFG6: `ah config <key> --explain` reports the winning DB layer, the
     /// owning fragment, and the pin state for a database-sourced key.
+    /// Self-Hosted-Fleet M9: `ah config set` (every scope) and `ah config
+    /// --delete` commit format-preserving patches through the compare-and-swap
+    /// writer. Comments and unrelated keys survive both, and an edit an editor
+    /// makes inside the race window is kept.
+    #[test]
+    fn test_config_set_and_delete_keep_comments_and_a_concurrent_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# repo settings\nui = \"tui\" # keep\n\n[repo]\n# the runner\ntask-runner = \"make\"\n",
+        )
+        .unwrap();
+
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || write_config_value(&path, "repo.task-runner", "just"),
+        )
+        .expect("set");
+        let text = std::fs::read_to_string(&path).unwrap();
+        for kept in [
+            "# repo settings",
+            "ui = \"tui\" # keep",
+            "# the runner",
+            "# from an editor",
+        ] {
+            assert!(text.contains(kept), "set lost `{kept}`:\n{text}");
+        }
+        assert!(text.contains("task-runner = \"just\""), "{text}");
+
+        remove_config_value(&path, "editor.theirs").expect("delete");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("theirs"), "{text}");
+        for kept in ["# repo settings", "ui = \"tui\" # keep", "# the runner"] {
+            assert!(text.contains(kept), "delete lost `{kept}`:\n{text}");
+        }
+        let missing = remove_config_value(&path, "editor.theirs").unwrap_err().to_string();
+        assert!(missing.contains("not found"), "{missing}");
+    }
+
     #[test]
     #[serial]
     fn test_explain_reports_db_layer_fragment_and_pin() {

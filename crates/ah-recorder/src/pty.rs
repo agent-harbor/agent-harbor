@@ -119,6 +119,25 @@ fn ambient_vault_secret_env_keys() -> &'static [&'static str] {
     &["AH_VAULT_PASSPHRASE", "AH_VAULT_PASSPHRASE_FILE"]
 }
 
+/// Remove the vault unlock secret ([`ambient_vault_secret_env_keys`]) from what
+/// `cmd` would inherit from this process, unless the caller named it in
+/// `explicit_env`. Every backend that spawns a recorded child through
+/// [`std::process::Command`] (the Windows piped backend) calls this, so no spawn
+/// path passes the daemon's passphrase on by inheritance; the PTY backend
+/// applies the same rule to its own command builder.
+// Only the Windows piped backend spawns through `std::process::Command`.
+#[cfg(any(windows, test))]
+pub(crate) fn withhold_vault_secret_env(
+    cmd: &mut std::process::Command,
+    explicit_env: &[(String, String)],
+) {
+    for key in ambient_vault_secret_env_keys() {
+        if !has_env_var(explicit_env, key) {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 fn should_inherit_ambient_env_var(
     key: &std::ffi::OsStr,
     explicit_env: &[(String, String)],
@@ -1923,6 +1942,34 @@ mod tests {
             "retained PTY target left the descendant alive; log={} ({} bytes)",
             log_path.display(),
             std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or_default()
+        );
+    }
+
+    /// Regression: the Windows piped backend spawned the recorded child through
+    /// `std::process::Command`, which inherits the whole environment, so the
+    /// executor daemon's `AH_VAULT_PASSPHRASE` reached the agent there.
+    #[test]
+    fn a_std_command_spawn_withholds_the_vault_unlock_secret() {
+        let mut cmd = std::process::Command::new("agent");
+        withhold_vault_secret_env(&mut cmd, &[]);
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for key in ambient_vault_secret_env_keys() {
+            assert!(
+                removed.iter().any(|k| k == key),
+                "{key} not withheld: {removed:?}"
+            );
+        }
+
+        let mut named = std::process::Command::new("agent");
+        let explicit = vec![("AH_VAULT_PASSPHRASE".to_string(), "named".to_string())];
+        withhold_vault_secret_env(&mut named, &explicit);
+        assert!(
+            !named.get_envs().any(|(key, _)| key == "AH_VAULT_PASSPHRASE"),
+            "an explicitly named variable is left to the caller"
         );
     }
 

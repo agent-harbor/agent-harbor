@@ -2187,6 +2187,14 @@ impl SandboxRunArgs {
                 ipc_endpoint_dirs: &ipc_endpoint_dirs,
                 data_source_hidden: &data_source_hidden,
                 data_source_read_only: &[],
+                // A sandbox job: the daemon names its own database here, as
+                // it does for the drain, because the launcher's environment
+                // is the REST caller's. An interactive launch resolves its
+                // daemon from its own environment.
+                agent_harbor_daemon_dir: notification_drain_database
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|dir| dir.is_absolute()),
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -4804,6 +4812,12 @@ pub struct SandboxArgs<'a> {
     /// read-only onto themselves so a writable area around them cannot
     /// re-open them (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`).
     pub data_source_read_only: &'a [PathBuf],
+    /// The directory of the Agent Harbor daemon this launch belongs to, for a
+    /// launcher whose environment no longer names it: that daemon's state is
+    /// hidden and its step-up factor file protected
+    /// (`sandbox_core::Sandbox::with_agent_harbor_daemon_dir`). `None`
+    /// resolves it from this process's environment.
+    pub agent_harbor_daemon_dir: Option<&'a Path>,
 }
 
 /// Environment variables naming an Agent Harbor socket a sandboxed workload
@@ -5096,7 +5110,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         }
     }
 
-    sandbox = sandbox.with_filesystem(fs_config);
+    sandbox = sandbox
+        .with_filesystem(fs_config)
+        .with_agent_harbor_daemon_dir(args.agent_harbor_daemon_dir.map(Path::to_path_buf));
 
     Ok(sandbox)
 }
@@ -5136,6 +5152,7 @@ pub fn create_sandbox_from_args(
         &[],
         acquire_delegated_cgroup_root()?,
         SandboxMode::Dynamic,
+        None,
     )
 }
 
@@ -5162,7 +5179,9 @@ fn host_default_resources(
 /// `ah agent start` acquires delegation before it scrubs recorder-owned
 /// environment variables. Passing the root through avoids re-executing the
 /// command after those values have been removed while retaining the same
-/// mandatory cgroup policy as [`create_sandbox_from_args`].
+/// mandatory cgroup policy as [`create_sandbox_from_args`]. For the same
+/// reason it passes `agent_harbor_daemon_dir`, the daemon directory it
+/// resolved before the scrub ([`SandboxArgs::agent_harbor_daemon_dir`]).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_sandbox_from_args_with_cgroup_root(
@@ -5179,6 +5198,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     data_source_read_only: &[PathBuf],
     delegated_cgroup_root: PathBuf,
     mode: SandboxMode,
+    agent_harbor_daemon_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
     let (cgroup, tmpfs_size) =
         host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
@@ -5211,6 +5231,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         ipc_endpoint_dirs,
         data_source_hidden,
         data_source_read_only,
+        agent_harbor_daemon_dir,
     })
 }
 

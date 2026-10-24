@@ -346,18 +346,11 @@ impl AgentSoftware {
     ///
     /// Only certain agents have credential acquisition flows implemented.
     /// This is used by the credentials subsystem to validate agent types.
+    /// Amp accounts are storable since HL6 of the Host-Home Launch
+    /// Composition milestones: a launch projects them as `AMP_API_KEY`,
+    /// although Agent Harbor has no login flow for Amp.
     pub fn supports_credentials(&self) -> bool {
-        matches!(
-            self,
-            AgentSoftware::Codex
-                | AgentSoftware::Claude
-                | AgentSoftware::CursorCli
-                | AgentSoftware::Cursor
-                | AgentSoftware::Gemini
-                | AgentSoftware::Grok
-                | AgentSoftware::AntiGravity
-                | AgentSoftware::Opencode
-        )
+        Self::credential_capable_variants().contains(self)
     }
 
     /// Get all agent software variants that support credential acquisition.
@@ -371,6 +364,7 @@ impl AgentSoftware {
             AgentSoftware::Grok,
             AgentSoftware::AntiGravity,
             AgentSoftware::Opencode,
+            AgentSoftware::Amp,
         ]
     }
 

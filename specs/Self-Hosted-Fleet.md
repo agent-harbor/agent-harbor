@@ -490,8 +490,25 @@ server never holds it:
 
 What this does not protect against: a hub that is also malicious can place its
 own session with a copied envelope within the ten minutes and make the agent
-print its environment. The hub is the user's own server (§ 1); the guarantee is
-that no storage, log or relay on the way holds the credential in the clear.
+print its environment. The envelope is bound to the executor's vault device
+(only it can open it, and it refuses one addressed to another device) and to the
+per-launch context the launching device chose, but not to the session id: the
+server assigns that after the envelope is sealed, so the executor has nothing
+the launching device vouched for to compare it with, and a redelivery of the
+same placed command (the durable queue, a reattach) must still open. A replay
+within the lifetime is therefore an accepted limit, not a defect; the
+lifetime is checked against the executor's clock, so clock skew between the
+launching device and the executor shortens or lengthens it by the skew. The hub
+is the user's own server (§ 1); the guarantee is that no storage, log or relay
+on the way holds the credential in the clear.
+
+Withholding `AH_VAULT_PASSPHRASE` from the agent rests on the agent running
+under a different OS account from the daemon ([Executor-Enrollment.md
+§2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as): the
+daemon's own account is never the session's): a process of the
+same account could read the daemon's environment through `/proc`. Every spawn
+backend of the recorder withholds the variables, the PTY backends and the
+Windows piped backend alike.
 
 ### 3.7 Configuration on every OS
 
