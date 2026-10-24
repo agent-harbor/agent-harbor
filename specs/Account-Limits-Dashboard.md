@@ -1250,8 +1250,78 @@ profile_name)` in the daemon database
   missing on a daemon that has never run chat history. The accessor
   therefore runs the same key-free schema statements (one shared function),
   and reads no throttle where the table is missing.
-  The provider names are the backfill's (`claude`, `chatgpt`); Cursor and
-  Grok have no backfill and use the same table under their own names.
+  The provider names are the backfill's (`claude`, `chatgpt`, `grok`: the
+  backfill also sweeps grok.com, so its pair is shared too); Cursor has no
+  backfill and uses the same table under its own name.
+
+As built (AL13):
+
+- **Collector.** `browser_page` (rank 4,
+  `ah_cli::daemon::browser_page_collector::BrowserPageCollector`), registered
+  by the daemon beside the other collectors. It supports an account whose
+  limit provider has a page (`anthropic` → `claude`, `openai-chatgpt` →
+  `chatgpt`, `cursor`, `xai` → `grok`; Gemini has none) and whose registry
+  entry names an Agent Harbor browser profile (`accounts.toml`
+  `browser_profile`, carried as `AccountRef::browser_profile`). An account
+  whose stored credential is missing or not presentable but that names a
+  profile (a Cursor or Grok login kept in its profile) is handed to the
+  collectors without headers, so only this collector serves it.
+- **One run.** The shared throttle is read first (an unreadable window fails
+  closed, `throttle_state`), then the profile lock (`profile_locked`: a
+  transport outcome the scheduler backs off from, no page loaded), then the
+  idle pacing helper's gap after the device's last browser collection (at
+  least 20 s, waiting at most 45 s). The run creates a fresh headless
+  instance of the profile
+  (`ah browser instance new --profile <p> --name ah-limits-<id> --idle-timeout 180`),
+  runs `ah browser run-script --instance … --service <svc>` with
+  `return await ahBrowserUsage.capture()`, and kills the instance, whatever
+  the outcome; the whole run is bounded at 120 s. Only the script's result
+  is read from the envelope, never its messages or events. The run's `ah`
+  processes always use the Electron host (`AH_BROWSER_SCRIPT_BACKEND` is
+  pinned) and never inherit `AH_BROWSER_USAGE_BASE_URL` from the daemon, so
+  the page is always the provider's own origin (only the tests set it, on
+  the runner). The pacing records a collection's start after its own wait.
+- **Agent Harbor's profiles only.** The profile is opened only when it is a
+  real directory directly inside the Agent Harbor profile root (a valid
+  profile name, not a symbolic link, canonically a child of the root);
+  anything else is `Unsupported` and no browser starts. The user's own
+  browser profiles, cookie stores and password stores are never read.
+- **Signed out.** The stop lifts, as for any collector, when the account's
+  credential files change, and also when the account's profile
+  `metadata.json` changes (size or modification time): Agent Harbor rewrites
+  it when it signs the profile in again, and the collector's runs never
+  write it. The browser's own files are not examined, because every run
+  changes them.
+- **Not blocking the other collectors.** A tick keeps up to eight account
+  turns running and starts the next as soon as one ends, so a browser
+  collection (pacing and run, up to about 165 s) delays only its own
+  account; the per-host lock still keeps browser collections one at a time.
+- **The runtime's `capture()`.** It loads the service's usage page, answers
+  `signed_out` for a login route or host, the providers' login controls
+  (the Electron adapters' `loggedOut` selectors) or a password field, and
+  `throttled` for a 429 navigation; it then runs the service's JSON plan in
+  the page (claude.ai `api/organizations` → `api/organizations/{org}/usage`;
+  chatgpt.com `api/auth/session` → `backend-api/wham/usage` with the
+  session's access token, which never leaves the page; cursor.com
+  `api/auth/me` → `api/usage?user=`; grok.com `POST rest/rate-limits`). A 401
+  is `signed_out`, a 429 `throttled` with its `Retry-After`; a route that is
+  not there (403/404/405/410 or not JSON) falls back to the DOM meters
+  (`role="progressbar"`, `progress`, `data-testid="usage-meter"` as logical
+  elements); Grok has no DOM fallback and answers `no_source` (no window, no
+  error). The runtime types, clicks and submits nothing.
+- **Parsing.** `ah_account_limits::browser_pages` reads the capture through
+  `variants` (`claude_json_v1`, `claude_dom_meters_v1`, `chatgpt_json_v1`,
+  `chatgpt_dom_meters_v1`, `cursor_json_v1`, `cursor_dom_meters_v1`,
+  `grok_json_v1`): exactly one recogniser, the DOM fallback a variant of its
+  own, every window or none. Windows carry `source = browser_page` and the
+  route's path template as `source_detail`. A drift is logged with the
+  surface, the variant and the field class. The registry entries of these
+  surfaces and `last_variant` are AL24's.
+- **The shared throttle.** `ah_local_db::chat_history::BrowserProfileThrottle`
+  (`throttled_until`, `extend`: a compare-and-set on `throttled_until`
+  alone); `chat_backfill_cursors`' key-free schema is
+  `ensure_backfill_cursor_schema`, called by the chat-history store and the
+  accessor. A throttle without `Retry-After` records 15 minutes.
 
 ### Provider sources
 

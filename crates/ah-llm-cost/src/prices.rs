@@ -151,7 +151,7 @@ const PER_MILLION: f64 = 1_000_000.0;
 /// Strip the provider decorations a model id arrives with: a routing prefix
 /// (`anthropic/…`, `models/…`, Bedrock's `anthropic.`), a Vertex `@date`
 /// snapshot, or a `-YYYYMMDD` dated snapshot.
-fn base_model_id(model: &str) -> String {
+pub(crate) fn base_model_id(model: &str) -> String {
     let mut id = model.trim().to_ascii_lowercase();
     if let Some((_, rest)) = id.rsplit_once('/') {
         id = rest.to_string();

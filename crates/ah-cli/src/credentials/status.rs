@@ -1140,6 +1140,13 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
         reason::OK if collector == Some("agent_screen") => {
             format!("refreshed from the agent's own usage screen ({windows} windows)")
         }
+        // Milestone AL13: the rank-4 fallback read the provider's page in the
+        // account's Agent Harbor browser profile.
+        reason::OK if collector == Some("browser_page") => {
+            format!(
+                "refreshed from the provider's usage page in the account's browser profile ({windows} windows)"
+            )
+        }
         reason::OK => format!("refreshed from the provider API ({windows} windows)"),
         // A collector would serve the account, but this device's
         // configuration leaves its class out: the credential is not why.
@@ -2331,6 +2338,27 @@ mod tests {
         assert_eq!(
             refresh_phrase(Some(&account), &ended(None), 0),
             no_refresh_source(Some(&account))
+        );
+    }
+
+    /// Milestone AL13: a refresh the browser collector made says so.
+    #[test]
+    fn a_browser_refresh_names_the_browser_page() {
+        let account = bare("claude", "work-a", "anthropic");
+        let phrase = refresh_phrase(
+            Some(&account),
+            &RefreshResult::Ended {
+                outcome: "ok".into(),
+                until_ms: None,
+                detail: None,
+                windows: 3,
+                collector: Some("browser_page".into()),
+            },
+            0,
+        );
+        assert_eq!(
+            phrase,
+            "refreshed from the provider's usage page in the account's browser profile (3 windows)"
         );
     }
 

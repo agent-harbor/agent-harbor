@@ -1156,41 +1156,8 @@ fn run_import_legacy_config(from: Option<&Path>, dry_run: bool, cwd: &Path) -> a
     let legacy_doc: toml::Table = legacy_text
         .parse()
         .with_context(|| format!("cannot parse {}", from.display()))?;
-    let mut target_doc: toml::Table = match std::fs::read_to_string(&target) {
-        Ok(text) => text.parse().with_context(|| format!("cannot parse {}", target.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot read {}", target.display()));
-        }
-    };
 
-    let mut imported = Vec::new();
-    let mut conflicts = Vec::new();
-    merge_legacy_table(
-        &mut target_doc,
-        &legacy_doc,
-        "",
-        &mut imported,
-        &mut conflicts,
-    );
-    if !conflicts.is_empty() {
-        bail!(
-            "not imported: {} already sets {} to a different value. Resolve the conflict by \
-             hand, then import again.",
-            target.display(),
-            conflicts.join(", ")
-        );
-    }
-    let rendered = toml::to_string_pretty(&target_doc)?;
-    if let Err(faults) =
-        config_core::loader::parse_layer(&rendered, config_core::Scope::WorkspaceFile)
-    {
-        bail!(
-            "the merged workspace file would not be a valid configuration layer — {}",
-            config_core::LayerFault::join(&faults)
-        );
-    }
-
+    let imported = apply_legacy_import(&target, &legacy_doc, dry_run)?;
     if dry_run {
         println!(
             "Would import {} key(s) from {} into {} (workspace-file scope): {}",
@@ -1201,7 +1168,6 @@ fn run_import_legacy_config(from: Option<&Path>, dry_run: bool, cwd: &Path) -> a
         );
         return Ok(());
     }
-    crate::config_commands::write_text_atomically(&target, &rendered)?;
     std::fs::rename(&from, &renamed).with_context(|| {
         format!(
             "imported into {}, but could not rename {} to {}; rename it by hand",
@@ -1221,34 +1187,101 @@ fn run_import_legacy_config(from: Option<&Path>, dry_run: bool, cwd: &Path) -> a
     Ok(())
 }
 
-/// Merge `source` into `target` leaf by leaf, recording each dotted key added
-/// and each key `target` already sets to a different value. Tables merge;
-/// everything else — arrays included — is a leaf, as in the configuration merge.
+/// Add the keys of `legacy_doc` that the workspace file at `target` does not set
+/// yet, and return their dotted names; `dry_run` computes them without
+/// writing. A key the file sets to a different value refuses the import.
+///
+/// The import is a patch of the workspace file (Self-Hosted-Fleet M9,
+/// `specs/Configuration.md` "Writing configuration files"): the keys are added
+/// to its format-preserving document, so its comments and formatting survive,
+/// and the patch is committed through the compare-and-swap writer, re-made on
+/// the file as it is at commit time. `imported` is recorded on every run of the
+/// patch, so it describes the committed one.
+fn apply_legacy_import(
+    target: &Path,
+    legacy_doc: &toml::Table,
+    dry_run: bool,
+) -> anyhow::Result<Vec<String>> {
+    let imported = std::cell::RefCell::new(Vec::<String>::new());
+    let patch = |base: &str| -> anyhow::Result<String> {
+        let mut target_doc: toml::Table = if base.trim().is_empty() {
+            toml::Table::new()
+        } else {
+            base.parse().with_context(|| format!("cannot parse {}", target.display()))?
+        };
+        let mut document = config_core::writer::parse_config_document(base, target)?;
+        let mut added = Vec::new();
+        let mut conflicts = Vec::new();
+        merge_legacy_table(&mut target_doc, legacy_doc, &[], &mut added, &mut conflicts);
+        if !conflicts.is_empty() {
+            bail!(
+                "not imported: {} already sets {} to a different value. Resolve the conflict by \
+                 hand, then import again.",
+                target.display(),
+                conflicts.join(", ")
+            );
+        }
+        for (segments, value) in &added {
+            let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            config_core::writer::set_item_at(&mut document, &segments, value)?;
+        }
+        let rendered = document.to_string();
+        if let Err(faults) =
+            config_core::loader::parse_layer(&rendered, config_core::Scope::WorkspaceFile)
+        {
+            bail!(
+                "the merged workspace file would not be a valid configuration layer — {}",
+                config_core::LayerFault::join(&faults)
+            );
+        }
+        *imported.borrow_mut() = added.iter().map(|(segments, _)| segments.join(".")).collect();
+        Ok(rendered)
+    };
+    if dry_run {
+        let base = match std::fs::read_to_string(target) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", target.display()));
+            }
+        };
+        patch(&base)?;
+    } else {
+        config_core::writer::commit_patch_cas(
+            target,
+            &patch,
+            &config_core::writer::CasOptions::default(),
+        )?;
+    }
+    Ok(imported.into_inner())
+}
+
+/// Merge `source` into `target` leaf by leaf, recording each key added (its
+/// path and value, for the patch to apply) and each dotted key `target` already
+/// sets to a different value. Tables merge; everything else — arrays included —
+/// is a leaf, as in the configuration merge.
 fn merge_legacy_table(
     target: &mut toml::Table,
     source: &toml::Table,
-    prefix: &str,
-    imported: &mut Vec<String>,
+    prefix: &[String],
+    imported: &mut Vec<(Vec<String>, toml::Value)>,
     conflicts: &mut Vec<String>,
 ) {
     for (key, value) in source {
-        let dotted = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let mut path = prefix.to_vec();
+        path.push(key.clone());
         match (target.get_mut(key), value) {
             (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
-                merge_legacy_table(existing, incoming, &dotted, imported, conflicts);
+                merge_legacy_table(existing, incoming, &path, imported, conflicts);
             }
             (Some(existing), incoming) => {
                 if existing != incoming {
-                    conflicts.push(dotted);
+                    conflicts.push(path.join("."));
                 }
             }
             (None, incoming) => {
                 target.insert(key.clone(), incoming.clone());
-                imported.push(dotted);
+                imported.push((path, incoming.clone()));
             }
         }
     }
@@ -1296,6 +1329,50 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::process::Command;
+
+    /// Self-Hosted-Fleet M9: `ah workspace import-legacy-config` adds the
+    /// legacy keys as a format-preserving patch committed through the
+    /// compare-and-swap writer. The workspace file's comments and other keys
+    /// survive, an edit an editor makes inside the race window is kept, and a
+    /// dry run writes nothing.
+    #[test]
+    fn test_legacy_import_keeps_comments_and_a_concurrent_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join(".agents").join("workspace.toml");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let seed = "# the team workspace\neditor = \"mine\" # keep\n";
+        std::fs::write(&target, seed).unwrap();
+        let legacy: toml::Table = "editor = \"mine\"\nui = \"tui\"\n".parse().unwrap();
+
+        let dry = apply_legacy_import(&target, &legacy, true).expect("dry run");
+        assert_eq!(dry, vec!["ui".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            seed,
+            "a dry run writes nothing"
+        );
+
+        let imported = config_core::writer::test_hooks::with_external_edit_before_publish(
+            |path| {
+                let mut text = std::fs::read_to_string(path).unwrap();
+                text.push_str("# added in an editor\n");
+                std::fs::write(path, text).unwrap();
+            },
+            || apply_legacy_import(&target, &legacy, false),
+        )
+        .expect("import");
+        assert_eq!(imported, vec!["ui".to_string()]);
+        let text = std::fs::read_to_string(&target).unwrap();
+        for kept in [
+            "# the team workspace",
+            "editor = \"mine\" # keep",
+            "# added in an editor",
+        ] {
+            assert!(text.contains(kept), "lost `{kept}`:\n{text}");
+        }
+        let parsed: toml::Value = text.parse().unwrap();
+        assert_eq!(parsed["ui"].as_str(), Some("tui"), "{text}");
+    }
 
     struct TestLog {
         path: PathBuf,

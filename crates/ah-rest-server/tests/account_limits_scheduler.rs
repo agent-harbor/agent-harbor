@@ -243,6 +243,7 @@ fn fixed_account(name: &str) -> ScheduledAccount {
             access_expires_at_ms: None,
             oauth_scopes: None,
             google_cloud_project: None,
+            browser_profile: None,
         },
         credential_generation: 7,
         credential_changed_at_ms: None,
@@ -862,6 +863,145 @@ async fn test_scheduler_signed_out_stop_survives_restart_until_credential_change
     assert_eq!(collector.calls(), 3, "due and called after a restart");
     assert_eq!(
         harness.state("claude:work-a", "fixture.api").await.last_outcome,
+        Some(CollectorOutcome::Ok)
+    );
+}
+
+/// Write the invented Agent Browser Profile `profile`'s `metadata.json` under
+/// `root` with `origins` signed in, as `ah browser-profiles` does when it
+/// signs the profile in, and set its modification time to `at_ms`.
+fn write_profile_metadata(root: &Path, profile: &str, origins: &[&str], at_ms: i64) {
+    let dir = root.join(profile);
+    std::fs::create_dir_all(&dir).expect("profile dir");
+    let path = dir.join("metadata.json");
+    let authenticated: serde_json::Map<String, serde_json::Value> = origins
+        .iter()
+        .map(|origin| {
+            (
+                (*origin).to_string(),
+                serde_json::json!({"lastAuthenticatedAt": "2027-01-15T08:00:00Z", "method": "cookie-session"}),
+            )
+        })
+        .collect();
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schemaVersion": 2,
+            "profileName": profile,
+            "createdAt": "2027-01-01T00:00:00Z",
+            "updatedAt": "2027-01-15T08:00:00Z",
+            "createdBy": ["ah-cli-test"],
+            "loginExpectations": [],
+            "authenticatedOrigins": authenticated,
+        }))
+        .expect("metadata json"),
+    )
+    .expect("write the profile metadata");
+    let at =
+        std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at_ms).expect("after 1970"));
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(at))
+        .expect("set the metadata's modification time");
+}
+
+/// Milestone AL13: an account read only through its Agent Harbor browser
+/// profile (no stored credential, so no credential file can change) that
+/// stopped signed out resumes once the profile is signed in again, which
+/// rewrites the profile's `metadata.json`, both in the running scheduler and
+/// after a restart; until then it stays stopped. A profile file the
+/// collector's own runs change (the browser's cookie database) does not lift
+/// it.
+#[tokio::test]
+async fn test_scheduler_signed_out_stop_lifts_when_the_browser_profile_is_signed_in_again() {
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().join("ah-home")),
+        ..CredentialsConfig::default()
+    };
+    let mut account = Account::new("work-c".to_string(), AgentSoftware::CursorCli);
+    account.browser_profile = Some("work-c-profile".to_string());
+    let mut entries = AccountRegistry::new();
+    entries.add_account(account);
+    ah_credentials::storage::save_registry(&registry, &entries)
+        .await
+        .expect("write the fixture registry");
+    let profiles = harness.dir.path().join("profiles");
+    write_profile_metadata(&profiles, "work-c-profile", &[], NOW - 24 * HOUR);
+
+    // The stop rule is the scheduler's, whatever the collector's rank; the
+    // default settings enable the provider-API class.
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.browser",
+        CollectorRank::ProviderApi,
+        "browser.example.com",
+    ));
+    collector.answer(
+        "cursor-cli:work-c",
+        vec![
+            Answer::Error(CollectError::SignedOut),
+            Answer::Error(CollectError::SignedOut),
+            Answer::Window(25.0),
+        ],
+    );
+    let source = || {
+        Arc::new(RegistryAccountSource::new(registry.clone()).with_browser_profiles_root(&profiles))
+    };
+    let scheduler = harness.scheduler(enabled(), source(), vec![collector.clone()]);
+    let stopped_at = harness.clock.now_ms();
+    scheduler.tick().await;
+    assert_eq!(collector.calls(), 1);
+    assert_eq!(
+        harness.state("cursor-cli:work-c", "fixture.browser").await.last_outcome,
+        Some(CollectorOutcome::SignedOut)
+    );
+
+    // The browser's own files change on every run; they lift nothing.
+    let cookies = profiles.join("work-c-profile/browsers/chromium/Default");
+    std::fs::create_dir_all(&cookies).expect("browser dir");
+    std::fs::write(cookies.join("Cookies"), b"invented cookie db bytes").expect("cookies");
+    for _ in 0..2 {
+        harness.advance(24 * HOUR);
+        scheduler.tick().await;
+    }
+    assert_eq!(
+        collector.calls(),
+        1,
+        "stopped while the profile is not re-signed in"
+    );
+
+    // Signing the profile in again rewrites its metadata.
+    write_profile_metadata(
+        &profiles,
+        "work-c-profile",
+        &["https://cursor.com"],
+        stopped_at + HOUR,
+    );
+    scheduler.tick().await;
+    assert_eq!(
+        collector.calls(),
+        2,
+        "called again once the profile was signed in"
+    );
+    let second_stop_at = harness.clock.now_ms();
+
+    // Stopped again; a restart keeps the stop while the metadata predates it
+    // and lifts it once the profile was signed in after the stopping attempt.
+    harness.advance(HOUR);
+    harness.scheduler(enabled(), source(), vec![collector.clone()]).tick().await;
+    assert_eq!(collector.calls(), 2, "the stop survives a restart");
+    write_profile_metadata(
+        &profiles,
+        "work-c-profile",
+        &["https://cursor.com", "https://www.cursor.com"],
+        second_stop_at + MINUTE,
+    );
+    harness.advance(HOUR);
+    harness.scheduler(enabled(), source(), vec![collector.clone()]).tick().await;
+    assert_eq!(collector.calls(), 3, "a restart sees the re-sign-in");
+    assert_eq!(
+        harness.state("cursor-cli:work-c", "fixture.browser").await.last_outcome,
         Some(CollectorOutcome::Ok)
     );
 }
@@ -1508,6 +1648,133 @@ impl AccountLimitCollector for GatedCollector {
             retry_after: None,
         })
     }
+}
+
+/// A collector that serves either the accounts with a browser profile (a
+/// slow rank-4 collection, held at a gate until the test opens it) or those
+/// without one (an immediate rank-2 answer), recording whom it collected.
+struct SplitCollector {
+    browser: bool,
+    gate: tokio::sync::Semaphore,
+    collected: Mutex<Vec<String>>,
+}
+
+impl SplitCollector {
+    fn new(browser: bool) -> Self {
+        Self {
+            browser,
+            gate: tokio::sync::Semaphore::new(0),
+            collected: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn collected(&self) -> usize {
+        self.collected.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for SplitCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId(if self.browser {
+            "fixture.slow_browser"
+        } else {
+            "fixture.api"
+        })
+    }
+    fn rank(&self) -> CollectorRank {
+        if self.browser {
+            CollectorRank::BrowserPage
+        } else {
+            CollectorRank::ProviderApi
+        }
+    }
+    fn supports(&self, account: &AccountRef) -> bool {
+        account.browser_profile.is_some() == self.browser
+    }
+    // One API host per account, so the per-host minute cap (6 calls) is not
+    // what holds the eight API accounts back.
+    fn host(&self, account: &AccountRef) -> String {
+        if self.browser {
+            "browser.example.com".to_string()
+        } else {
+            format!("{}.api.example.com", account.account_name)
+        }
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        self.collected.lock().unwrap().push(account.account_id.clone());
+        if self.browser {
+            let _permit = self.gate.acquire().await.expect("the gate");
+        }
+        Ok(CollectedLimits {
+            windows: vec![observation(
+                &account.account_id,
+                WindowKind::Rolling5h,
+                20.0,
+                LimitSource::ProviderApi,
+                ctx.now_ms,
+            )],
+            facts: None,
+            retry_after: None,
+        })
+    }
+}
+
+/// Milestone AL13: a slow browser collection (it paces itself and may take
+/// two minutes) does not hold back the other accounts' provider API
+/// collections in the same tick, even past the first `ACCOUNT_CONCURRENCY`
+/// (8) accounts: every API account is collected while the browser one is
+/// still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_slow_browser_collection_does_not_hold_back_other_accounts() {
+    let harness = Harness::new().await;
+    let mut slow = fixed_account("slow");
+    slow.account.browser_profile = Some("slow-profile".to_string());
+    let mut accounts = vec![slow];
+    accounts.extend((0..8).map(|index| fixed_account(&format!("fast-{index}"))));
+    let browser = Arc::new(SplitCollector::new(true));
+    let api = Arc::new(SplitCollector::new(false));
+    let settings: Arc<dyn SettingsSource> = {
+        let settings = AccountLimitsSettings {
+            refresh_enabled: true,
+            browser_enabled: true,
+            collectors: vec![
+                ah_config_types::account_limits::AccountLimitsCollectorKind::ProviderApi,
+                ah_config_types::account_limits::AccountLimitsCollectorKind::BrowserPage,
+            ],
+            ..AccountLimitsSettings::default()
+        };
+        Arc::new(move || Ok(settings.clone()))
+    };
+    let scheduler = Arc::new(harness.scheduler(
+        settings,
+        Arc::new(FixedAccounts(accounts)),
+        vec![browser.clone(), api.clone()],
+    ));
+    let tick = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.tick().await }
+    });
+    eventually("the browser collection to start", || {
+        browser.collected() == 1
+    })
+    .await;
+    eventually(
+        "every API account while the browser collection runs",
+        || api.collected() == 8,
+    )
+    .await;
+    assert!(
+        !tick.is_finished(),
+        "the browser collection is still running"
+    );
+    browser.gate.add_permits(1);
+    let report = tick.await.expect("the tick");
+    assert_eq!(report.calls, 9, "{report:?}");
 }
 
 /// POSTs for an account whose refresh is still running, concurrent or

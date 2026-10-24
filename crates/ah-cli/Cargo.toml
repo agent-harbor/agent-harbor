@@ -369,8 +369,8 @@ ah-agents = { workspace = true }
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
 ah-authenticator = { workspace = true }
-# Human cadence on the GuiAssert desktop substrate: Agent Harbor samples the
-# timing and the pointer path (use_cmd/desktop/substrate_pacing.rs).
+# Human cadence on the GuiAssert desktop substrate (use_cmd/desktop/substrate_pacing.rs)
+# and the account-limits browser collector's run pacing (milestone AL13).
 ah-automation-pacing = { workspace = true }
 ah-automation-sessions = { workspace = true }
 ah-bot-manager = { workspace = true }
@@ -525,6 +525,8 @@ cap-std = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }
+# The browser collector's pacing window (`ah_automation_pacing::pacing::ActiveWindow`).
+chrono-tz = { workspace = true }
 # Workspace dependencies
 clap = { workspace = true, features = ["derive"] }
 clap_complete = { workspace = true }

@@ -1,6 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! Every test runs on the stack `ah` parses its command line on
+//! ([`ah_cli::on_ah_main_stack`]): building the whole `ah` command tree in a
+//! debug build takes about 1.5 MiB of stack, at the edge of a test thread's
+//! 2 MiB, and these tests used to overflow it.
+
 use ah_cli::{
     AgentCommands, Cli, Commands, Parser, agent::fs::AgentHarborFsCommands, vm::VmCommands,
 };
@@ -9,6 +14,10 @@ use clap::CommandFactory;
 
 #[test]
 fn test_cli_parsing_vm_import_replace_is_explicit_and_json_is_global() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_vm_import_replace_is_explicit_and_json_is_global_body)
+}
+
+fn test_cli_parsing_vm_import_replace_is_explicit_and_json_is_global_body() {
     let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("target/test-logs/ah-cli-vm-import");
@@ -69,6 +78,10 @@ fn test_cli_parsing_vm_import_replace_is_explicit_and_json_is_global() {
 /// Tests CLI parses `agent fs init-session` with all options.
 #[test]
 fn test_cli_parsing_init_session() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_init_session_body)
+}
+
+fn test_cli_parsing_init_session_body() {
     let args = vec![
         "ah",
         "agent",
@@ -98,6 +111,10 @@ fn test_cli_parsing_init_session() {
 /// Tests CLI parses `agent fs snapshots` with session ID.
 #[test]
 fn test_cli_parsing_snapshots() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_snapshots_body)
+}
+
+fn test_cli_parsing_snapshots_body() {
     let args = vec!["ah", "agent", "fs", "snapshots", "my-session-id"];
 
     let cli = Cli::try_parse_from(args).unwrap();
@@ -116,6 +133,10 @@ fn test_cli_parsing_snapshots() {
 /// Tests CLI parses `agent fs branch create` with snapshot and name.
 #[test]
 fn test_cli_parsing_branch_create() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_branch_create_body)
+}
+
+fn test_cli_parsing_branch_create_body() {
     let args = vec![
         "ah",
         "agent",
@@ -143,6 +164,10 @@ fn test_cli_parsing_branch_create() {
 /// Tests CLI parses `agent fs branch list` subcommand.
 #[test]
 fn test_cli_parsing_branch_list() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_branch_list_body)
+}
+
+fn test_cli_parsing_branch_list_body() {
     let args = vec!["ah", "agent", "fs", "branch", "list"];
 
     let cli = Cli::try_parse_from(args).unwrap();
@@ -161,6 +186,10 @@ fn test_cli_parsing_branch_list() {
 /// Tests CLI parses `agent fs branch enter` with trailing command.
 #[test]
 fn test_cli_parsing_branch_enter() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_branch_enter_body)
+}
+
+fn test_cli_parsing_branch_enter_body() {
     let args = vec![
         "ah",
         "agent",
@@ -189,6 +218,10 @@ fn test_cli_parsing_branch_enter() {
 /// Tests CLI rejects invalid subcommand with error.
 #[test]
 fn test_cli_invalid_command() {
+    ah_cli::on_ah_main_stack(test_cli_invalid_command_body)
+}
+
+fn test_cli_invalid_command_body() {
     let args = vec!["ah", "agent", "fs", "invalid", "command"];
 
     assert!(Cli::try_parse_from(args).is_err());
@@ -197,6 +230,10 @@ fn test_cli_invalid_command() {
 /// Tests direct agent launchers can read large prompts from files.
 #[test]
 fn test_cli_parsing_direct_launcher_prompt_file() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_direct_launcher_prompt_file_body)
+}
+
+fn test_cli_parsing_direct_launcher_prompt_file_body() {
     let args = vec![
         "ah",
         "codex",
@@ -217,6 +254,10 @@ fn test_cli_parsing_direct_launcher_prompt_file() {
 /// completion candidates, but an artifact ID must parse on every launch path.
 #[test]
 fn test_cli_parsing_starting_point_modes_and_artifact_ids() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_starting_point_modes_and_artifact_ids_body)
+}
+
+fn test_cli_parsing_starting_point_modes_and_artifact_ids_body() {
     let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("target/test-logs/ah-cli-starting-point-parser");
@@ -411,6 +452,10 @@ fn test_cli_parsing_starting_point_modes_and_artifact_ids() {
 /// Tests the split review interface accepts codebase security reviews.
 #[test]
 fn test_cli_parsing_review_codebase_security_focus() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_review_codebase_security_focus_body)
+}
+
+fn test_cli_parsing_review_codebase_security_focus_body() {
     let args = vec![
         "ah",
         "review",
@@ -437,6 +482,10 @@ fn test_cli_parsing_review_codebase_security_focus() {
 /// Tests the split review interface accepts changed-code review targets.
 #[test]
 fn test_cli_parsing_review_changes_range() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_review_changes_range_body)
+}
+
+fn test_cli_parsing_review_changes_range_body() {
     let args = vec![
         "ah",
         "review",
@@ -463,6 +512,10 @@ fn test_cli_parsing_review_changes_range() {
 /// Tests review accepts the focused security suite and isolated multiplexer launch flags.
 #[test]
 fn test_cli_parsing_review_security_suite_jobs_multiplexer() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_review_security_suite_jobs_multiplexer_body)
+}
+
+fn test_cli_parsing_review_security_suite_jobs_multiplexer_body() {
     let args = vec![
         "ah",
         "review",
@@ -502,6 +555,10 @@ fn test_cli_parsing_review_security_suite_jobs_multiplexer() {
 /// pane launching requires external backends that implement window/split APIs.
 #[test]
 fn test_cli_review_multiplexer_help_lists_only_pane_capable_backends() {
+    ah_cli::on_ah_main_stack(test_cli_review_multiplexer_help_lists_only_pane_capable_backends_body)
+}
+
+fn test_cli_review_multiplexer_help_lists_only_pane_capable_backends_body() {
     let mut command = Cli::command();
     let codebase = command
         .find_subcommand_mut("review")
@@ -528,6 +585,10 @@ fn test_cli_review_multiplexer_help_lists_only_pane_capable_backends() {
 /// allowing a value that fails after reviewer setup starts.
 #[test]
 fn test_cli_parsing_review_rejects_native_ah_multiplexer() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_review_rejects_native_ah_multiplexer_body)
+}
+
+fn test_cli_parsing_review_rejects_native_ah_multiplexer_body() {
     let err = match Cli::try_parse_from([
         "ah",
         "review",
@@ -552,6 +613,10 @@ fn test_cli_parsing_review_rejects_native_ah_multiplexer() {
 /// Tests review cleanup accepts a previous run directory.
 #[test]
 fn test_cli_parsing_review_cleanup() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_review_cleanup_body)
+}
+
+fn test_cli_parsing_review_cleanup_body() {
     let args = vec![
         "ah",
         "review",
@@ -577,6 +642,10 @@ fn test_cli_parsing_review_cleanup() {
 /// Tests session log follow is exposed by the CLI.
 #[test]
 fn test_cli_parsing_session_logs_follow() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_session_logs_follow_body)
+}
+
+fn test_cli_parsing_session_logs_follow_body() {
     let args = vec![
         "ah",
         "session",
@@ -602,6 +671,10 @@ fn test_cli_parsing_session_logs_follow() {
 /// Tests review accepts the general focused security reviewer flags.
 #[test]
 fn test_cli_parsing_review_focused_security_flags() {
+    ah_cli::on_ah_main_stack(test_cli_parsing_review_focused_security_flags_body)
+}
+
+fn test_cli_parsing_review_focused_security_flags_body() {
     let args = vec![
         "ah",
         "review",

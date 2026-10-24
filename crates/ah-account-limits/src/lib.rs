@@ -35,7 +35,9 @@
 //!   surface and the exactly-one rule (AL19; AL24 applies it to the bodies
 //!   and pages);
 //! * [`screens`]: the agents' own usage screens, their pure parsers and the
-//!   collection-mode allow-lists the capture proxy enforces (AL19).
+//!   collection-mode allow-lists the capture proxy enforces (AL19);
+//! * [`browser_pages`]: the browser collector's page surfaces, the captures
+//!   the usage runtime answers and their variants (AL13).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -45,6 +47,7 @@
 
 pub mod api_collectors;
 pub mod bodies;
+pub mod browser_pages;
 pub mod collector;
 pub mod freshness;
 pub mod headers;

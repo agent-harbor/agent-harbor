@@ -118,7 +118,61 @@ const AGENTS: &[Agent] = &[
         ),
         stored: |index| serde_json::json!({"api_key": format!("xai-{STORED_MARKER}-{index}"), "credential_source": "XAI_API_KEY"}),
     },
+    // HL6: agy has no host-home carrier and keeps its host login; opencode
+    // and amp get the stored account.
+    Agent {
+        launcher: "agy",
+        binary_env: "AH_ANTIGRAVITY_BINARY",
+        host_login: (
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            r#"{"access_token":"ya29.hl5-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}"#,
+        ),
+        stored: |index| {
+            serde_json::json!({
+                "access_token": format!("ya29.{STORED_MARKER}-{index}"),
+                "refresh_token": format!("1//{STORED_MARKER}-{index}"),
+                "token_type": "Bearer",
+                "expiry": "2100-01-01T00:00:00Z"
+            })
+        },
+    },
+    Agent {
+        launcher: "opencode",
+        binary_env: "AH_OPENCODE_BINARY",
+        host_login: (
+            ".local/share/opencode/auth.json",
+            r#"{"openai":{"type":"api","key":"sk-hl5-host-login"}}"#,
+        ),
+        stored: |index| {
+            serde_json::json!({"anthropic": {
+                "type": "api",
+                "key": format!("sk-ant-api03-{STORED_MARKER}-{index}")
+            }})
+        },
+    },
+    Agent {
+        launcher: "amp",
+        binary_env: "AH_AMP_BINARY",
+        host_login: (
+            ".local/share/amp/secrets.json",
+            r#"{"apiKey@https://ampcode.com/":"sgamp_user_hl5-host-login"}"#,
+        ),
+        stored: |index| serde_json::json!({"AMP_API_KEY": format!("sgamp_user_{STORED_MARKER}-{index}")}),
+    },
 ];
+
+/// The registry's agent for a launcher of [`AGENTS`].
+fn credentials_agent(launcher: &str) -> ah_credentials::AgentSoftware {
+    match launcher {
+        "claude" => ah_credentials::AgentSoftware::Claude,
+        "codex" => ah_credentials::AgentSoftware::Codex,
+        "grok" => ah_credentials::AgentSoftware::Grok,
+        "agy" => ah_credentials::AgentSoftware::AntiGravity,
+        "opencode" => ah_credentials::AgentSoftware::Opencode,
+        "amp" => ah_credentials::AgentSoftware::Amp,
+        other => panic!("no registry agent for {other}"),
+    }
+}
 
 /// A launch's isolated world: a git workspace, a temporary HOME and
 /// `AH_HOME`, and the stand-in agent with its logs.
@@ -743,11 +797,7 @@ async fn run_without_account(
     let is_claude = agent.launcher == "claude";
     let world = World::new(agent.launcher, is_claude.then_some(sender.as_path()));
     if stored_accounts {
-        let credentials_agent = match agent.launcher {
-            "claude" => ah_credentials::AgentSoftware::Claude,
-            "codex" => ah_credentials::AgentSoftware::Codex,
-            _ => ah_credentials::AgentSoftware::Grok,
-        };
+        let credentials_agent = credentials_agent(agent.launcher);
         world
             .store_accounts(&[
                 (
@@ -898,7 +948,7 @@ fn assert_auto_selected_account(agent: &Agent, run: &NoAccountRun) {
                 "CODEX_HOME is the account's projection directory; {context}"
             );
         }
-        _ => {
+        "grok" => {
             assert!(
                 env("XAI_API_KEY").contains(STORED_MARKER),
                 "Grok gets an auto-selected stored account's key; {context}"
@@ -908,6 +958,30 @@ fn assert_auto_selected_account(agent: &Agent, run: &NoAccountRun) {
                 "GROK_HOME is the account's projection directory; {context}"
             );
         }
+        "opencode" => {
+            assert!(
+                env("OPENCODE_AUTH_CONTENT").contains(STORED_MARKER),
+                "OpenCode gets an auto-selected stored account as its auth content; {context}"
+            );
+        }
+        "amp" => {
+            assert!(
+                env("AMP_API_KEY").contains(STORED_MARKER),
+                "Amp gets an auto-selected stored account's token; {context}"
+            );
+        }
+        // agy has no host-home carrier: it keeps its host login whatever the
+        // registry holds, and is never auto-selected.
+        "agy" => {
+            let ah_home = run.world.ah_home.display().to_string();
+            for (name, value) in &run.stand_in_env {
+                assert!(
+                    !value.contains(STORED_MARKER) && !value.starts_with(&ah_home),
+                    "agy keeps its host login, but {name} carries {value}; {context}"
+                );
+            }
+        }
+        other => panic!("no expectation for {other}"),
     }
     assert!(
         run.world.projection_homes().is_empty(),
@@ -920,7 +994,8 @@ fn assert_auto_selected_account(agent: &Agent, run: &NoAccountRun) {
 /// dotfiles `ai --ah-lite` wrapper gives it) never shows the "Select account"
 /// picker. It chooses an account by the Multi-Account Selection Policy and
 /// projects it: the agent starts and, for Claude, the provider sees the
-/// auto-selected account's token. For claude, codex and grok.
+/// auto-selected account's token. For claude, codex, grok, opencode and amp
+/// (HL6), and agy, which has no carrier, keeps its host login.
 ///
 /// Before HL5 the pseudo-terminal run stopped at the picker until the
 /// timeout.
@@ -1059,18 +1134,8 @@ const MATRIX: &[MatrixAgent] = &[
         binary_env: "AH_ANTIGRAVITY_BINARY",
         credentials_agent: ah_credentials::AgentSoftware::AntiGravity,
         print_args: &["--dangerously-skip-permissions", "-p", "hi"],
-        host_login: (
-            ".gemini/antigravity-cli/antigravity-oauth-token",
-            r#"{"access_token":"ya29.hl5-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}"#,
-        ),
-        stored: |index| {
-            serde_json::json!({
-                "access_token": format!("ya29.{STORED_MARKER}-{index}"),
-                "refresh_token": format!("1//{STORED_MARKER}-{index}"),
-                "token_type": "Bearer",
-                "expiry": "2100-01-01T00:00:00Z"
-            })
-        },
+        host_login: (AGENTS[3].host_login.0, AGENTS[3].host_login.1),
+        stored: |index| (AGENTS[3].stored)(index),
         carrier: MatrixCarrier::HostLogin,
     },
     MatrixAgent {
@@ -1078,29 +1143,24 @@ const MATRIX: &[MatrixAgent] = &[
         binary_env: "AH_OPENCODE_BINARY",
         credentials_agent: ah_credentials::AgentSoftware::Opencode,
         print_args: &["run", "hi"],
-        host_login: (
-            ".local/share/opencode/auth.json",
-            r#"{"openai":{"type":"api","key":"sk-hl5-host-login"}}"#,
-        ),
-        stored: |index| {
-            serde_json::json!({"anthropic": {
-                "type": "api",
-                "key": format!("sk-ant-api03-{STORED_MARKER}-{index}")
-            }})
+        host_login: (AGENTS[4].host_login.0, AGENTS[4].host_login.1),
+        stored: |index| (AGENTS[4].stored)(index),
+        carrier: MatrixCarrier::Env {
+            credential: "OPENCODE_AUTH_CONTENT",
+            config_dir: None,
         },
-        carrier: MatrixCarrier::HostLogin,
     },
     MatrixAgent {
         launcher: "amp",
         binary_env: "AH_AMP_BINARY",
         credentials_agent: ah_credentials::AgentSoftware::Amp,
         print_args: &["-x", "hi"],
-        host_login: (
-            ".local/share/amp/secrets.json",
-            r#"{"apiKey@https://ampcode.com/":"sgamp_user_hl5-host-login"}"#,
-        ),
-        stored: |index| serde_json::json!({"AMP_API_KEY": format!("sgamp_user_{STORED_MARKER}-{index}")}),
-        carrier: MatrixCarrier::HostLogin,
+        host_login: (AGENTS[5].host_login.0, AGENTS[5].host_login.1),
+        stored: |index| (AGENTS[5].stored)(index),
+        carrier: MatrixCarrier::Env {
+            credential: "AMP_API_KEY",
+            config_dir: None,
+        },
     },
 ];
 

@@ -31,6 +31,7 @@
 //! counterpart verifies against. No secret material is ever written by this
 //! crate.
 
+pub mod browser_usage;
 pub mod claude_login;
 pub mod consent;
 pub mod enrollment;
@@ -150,6 +151,9 @@ pub struct AppState {
     /// The per-provider vendor login fixtures (Credential-Automation M2;
     /// [`crate::vendor`]).
     vendor: Arc<Mutex<crate::vendor::VendorState>>,
+    /// The browser usage-page fixtures (Account Limits Dashboard AL13;
+    /// [`crate::browser_usage`]).
+    browser_usage: Arc<Mutex<crate::browser_usage::BrowserUsageState>>,
 }
 
 impl AppState {
@@ -157,6 +161,9 @@ impl AppState {
         Self {
             consent: Arc::new(Mutex::new(crate::consent::ConsentState::default())),
             vendor: crate::vendor::new_state(),
+            browser_usage: Arc::new(Mutex::new(
+                crate::browser_usage::BrowserUsageState::default(),
+            )),
             inner: Arc::new(Mutex::new(Inner {
                 config,
                 mint_count: 0,
@@ -229,6 +236,14 @@ impl AppState {
     /// How many inference requests each scripted account made.
     pub fn inference_calls(&self) -> std::collections::BTreeMap<String, u64> {
         self.with_inference(|inference| inference.calls.clone())
+    }
+
+    /// Run a closure with mutable access to the browser usage-page state.
+    pub(crate) fn with_browser_usage<R>(
+        &self,
+        f: impl FnOnce(&mut crate::browser_usage::BrowserUsageState) -> R,
+    ) -> R {
+        f(&mut self.browser_usage.lock().expect("browser usage lock"))
     }
 
     /// Run a closure with mutable access to the usage fixture state.
@@ -432,6 +447,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(enrollment::routes())
         // Per-provider vendor login fixtures (Credential-Automation M2).
         .merge(vendor::routes())
+        // Browser usage pages (Account Limits Dashboard AL13).
+        .merge(browser_usage::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             soft_probe::count_login_ceremonies,

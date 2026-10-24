@@ -1193,8 +1193,28 @@ refused. Budgets, masking and per-read audit do not apply to directories, as
 § "Directory sources" says; the launch and its governing set are what is
 recorded.
 
+**The narrow-only rule rests on the sandbox.** A repository or workspace
+layer is safe to leave writable because it only narrows; the user's layer
+and the step-up factor file are not, since a sandboxed agent that wrote them
+could offer itself a source, or enroll a factor of its own, on a later
+launch. The SDS7 review measured this in the real Linux sandbox: in the
+dynamic posture (`ah agent start`'s) the agent could write, replace or create
+the user `config.toml`, create a missing factor file, and replace an existing
+one by renaming the directory around it; the static posture was sealed. Since
+then every Linux sandbox keeps the user configuration directory, every other
+user configuration location and the factor file of the daemon the launch
+talks to read-only or hidden, and pins the ancestors it could rename
+([Local-Sandboxing-on-Linux.md § 5.2](Sandboxing/Local-Sandboxing-on-Linux.md#52-secrets--sensitive-paths)).
+A repository layer the agent writes is still folded as narrow-only.
+
 **What SDS7 does not stop.** Known gaps:
 
+- **Configuration on macOS and Windows.** Whether a sandboxed agent can
+  write the user configuration or the factor file there is not measured, and
+  on Linux a protected path that is a symbolic link can still be replaced,
+  and in a development build another worktree's daemon directory is not
+  protected by a launch of this one
+  ([issue](../issues/2026-10-23-a-sandboxed-agent-may-write-agent-harbor-configuration-on-macos-and-windows.org)).
 - **Windows directory hiding.** Directory sources are not hidden on Windows,
   and a directory grant is refused there.
 - **Unsandboxed sessions** see every directory source, as they see Agent

@@ -14730,6 +14730,15 @@ struct Hl5Fixture {
 
 impl Hl5Fixture {
     async fn new() -> Self {
+        Self::with_accounts(hl5_accounts(), &[]).await
+    }
+
+    /// The fixture with `accounts` in the registry and `host_files` (relative
+    /// path, contents) added to the agents' own logins in the HOME.
+    async fn with_accounts(
+        accounts: Vec<(&'static str, AgentSoftware, serde_json::Value)>,
+        host_files: &[(&str, &str)],
+    ) -> Self {
         let home = tempfile::tempdir().expect("temp real HOME");
         let ah_home = tempfile::tempdir().expect("temp AH_HOME");
         let work = tempfile::tempdir().expect("temp working directory");
@@ -14745,6 +14754,11 @@ impl Hl5Fixture {
             EnvVarGuard::remove("OPENAI_API_BASE"),
             EnvVarGuard::remove("CODEX_API_BASE"),
             EnvVarGuard::remove("ANTHROPIC_BASE_URL"),
+            EnvVarGuard::remove("XDG_DATA_HOME"),
+            EnvVarGuard::remove("XDG_CONFIG_HOME"),
+            EnvVarGuard::remove("XDG_STATE_HOME"),
+            EnvVarGuard::remove("OPENCODE_AUTH_CONTENT"),
+            EnvVarGuard::remove("AMP_API_KEY"),
         ];
         // The agents' own logins in the caller's HOME.
         for (relative, contents) in [
@@ -14762,7 +14776,10 @@ impl Hl5Fixture {
                 ".grok/auth.json",
                 r#"{"api_key":"xai-hl5-host-login","credential_source":"XAI_API_KEY"}"#,
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(host_files.iter().copied())
+        {
             let path = home.path().join(relative);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("create host dir");
             std::fs::write(&path, contents).expect("write host login");
@@ -14771,7 +14788,7 @@ impl Hl5Fixture {
         // copy is never the older one.
         let config = ah_credentials::CredentialsConfig::default();
         let registry = ah_credentials::AccountRegistry::new(config.clone());
-        for (name, agent, credentials) in hl5_accounts() {
+        for (name, agent, credentials) in accounts {
             let account = ah_credentials::Account::new(name.to_string(), agent);
             ah_credentials::storage::write_account_credentials(
                 &config,
@@ -14813,7 +14830,15 @@ impl Hl5Fixture {
             }
         }
         let mut state = BTreeMap::new();
-        for native in [".claude", ".claude.json", ".codex", ".grok", ".config"] {
+        for native in [
+            ".claude",
+            ".claude.json",
+            ".codex",
+            ".grok",
+            ".config",
+            ".local",
+            ".gemini",
+        ] {
             walk(&self.home.path().join(native), &mut state);
         }
         // The one thing a host-home non-interactive launch may put in the
@@ -15028,6 +15053,319 @@ async fn host_home_account_projection_never_writes_real_home() {
         let changed = hl5_changed_paths(&before, &fixture.host_agent_state());
         assert!(changed.is_empty(), "{context}: after release: {changed:?}");
     }
+}
+
+/// HL6: what the agy, opencode and amp accounts of
+/// `host_home_account_projection_covers_agy_opencode_amp` hold.
+const HL6_OPENCODE_ANTHROPIC_KEY: &str = "sk-ant-api03-hl6-account-opencode-marker";
+const HL6_OPENCODE_OPENAI_KEY: &str = "sk-hl6-account-opencode-openai-marker";
+const HL6_AMP_KEY: &str = "sgamp_user_hl6-account-amp-marker";
+
+fn hl6_accounts() -> Vec<(&'static str, AgentSoftware, serde_json::Value)> {
+    vec![
+        (
+            // OpenCode's own `auth.json` shape.
+            "hl6-opencode-native",
+            AgentSoftware::Opencode,
+            serde_json::json!({"anthropic": {"type": "api", "key": HL6_OPENCODE_ANTHROPIC_KEY}}),
+        ),
+        (
+            // A provider key in the shape Agent Harbor's store also accepts.
+            "hl6-opencode-key",
+            AgentSoftware::Opencode,
+            serde_json::json!({"OPENAI_API_KEY": HL6_OPENCODE_OPENAI_KEY}),
+        ),
+        (
+            "hl6-opencode-oauth",
+            AgentSoftware::Opencode,
+            serde_json::json!({"anthropic": {
+                "type": "oauth",
+                "refresh": "hl6-account-opencode-refresh",
+                "access": "hl6-account-opencode-access",
+                "expires": 4_102_444_800_000_u64
+            }}),
+        ),
+        (
+            "hl6-amp",
+            AgentSoftware::Amp,
+            serde_json::json!({"apiKey@https://ampcode.com/": HL6_AMP_KEY}),
+        ),
+        (
+            "hl6-amp-other",
+            AgentSoftware::Amp,
+            serde_json::json!({"AMP_API_KEY": "sgamp_user_hl6-other-account"}),
+        ),
+        (
+            "hl6-agy",
+            AgentSoftware::AntiGravity,
+            serde_json::json!({
+                "access_token": "ya29.hl6-account-agy-marker",
+                "refresh_token": "1//hl6-account-agy-refresh",
+                "token_type": "Bearer",
+                "expiry": "2100-01-01T00:00:00Z"
+            }),
+        ),
+    ]
+}
+
+/// The agents' own (fake) logins in the HL6 fixture's HOME.
+const HL6_HOST_FILES: &[(&str, &str)] = &[
+    (
+        ".local/share/opencode/auth.json",
+        r#"{"openai":{"type":"api","key":"sk-hl6-host-login"}}"#,
+    ),
+    (
+        ".local/share/amp/secrets.json",
+        r#"{"apiKey@https://ampcode.com/":"sgamp_user_hl6-host-login"}"#,
+    ),
+    (
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        r#"{"access_token":"ya29.hl6-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}"#,
+    ),
+];
+
+/// HL6: a host-home `--account` launch of opencode or amp carries the
+/// account through a carrier the agent reads, and agy (and an OpenCode OAuth
+/// login, which OpenCode refreshes by rewriting `auth.json` under the real
+/// HOME) is refused with the typed error naming the agent and the reason.
+/// The temporary HOME's native paths stay byte-identical throughout.
+///
+/// - opencode: `OPENCODE_AUTH_CONTENT` holds the account as OpenCode's
+///   `auth.json` content (OpenCode 1.19 `Auth.all` reads it instead of the
+///   file), from a native-shaped and from a provider-key account; the key
+///   variable of the account's provider is blanked against an exported one;
+///   the policy model follows the account's provider, not the HOME's login.
+/// - amp: `AMP_API_KEY` is the account's token, over an exported one.
+/// - The same accounts in an isolated launch land where the agent reads them
+///   in the managed home: OpenCode's `.local/share/opencode/auth.json` (its
+///   `XDG_DATA_HOME`), and `AMP_API_KEY`; never `.credentials/<agent>.json`.
+///
+/// Before HL6 every host-home case was refused ("no credential carrier"),
+/// and the isolated launch wrote `.credentials/opencode.json`, which
+/// OpenCode never reads.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn host_home_account_projection_covers_agy_opencode_amp() {
+    let _log = create_test_log("hl6-host-home-account-projection");
+    let fixture = Hl5Fixture::with_accounts(hl6_accounts(), HL6_HOST_FILES).await;
+    let _ambient = [
+        EnvVarGuard::set("ANTHROPIC_API_KEY", HL5_AMBIENT),
+        EnvVarGuard::set("OPENAI_API_KEY", HL5_AMBIENT),
+        EnvVarGuard::set("AMP_API_KEY", HL5_AMBIENT),
+        EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT"),
+        EnvVarGuard::remove("OPENCODE_MODEL"),
+        EnvVarGuard::remove("OPENCODE_CONFIG"),
+    ];
+    let before = fixture.host_agent_state();
+
+    // opencode and amp: projected through their carriers.
+    for (account, provider, key) in [
+        (
+            "hl6-opencode-native",
+            "anthropic",
+            HL6_OPENCODE_ANTHROPIC_KEY,
+        ),
+        ("hl6-opencode-key", "openai", HL6_OPENCODE_OPENAI_KEY),
+    ] {
+        let (config, cmd) = fixture.launch(AgentSoftware::Opencode, Some(account)).await;
+        let context = format!("opencode account {account}");
+        assert_eq!(
+            config.home_dir,
+            fixture.home.path(),
+            "{context}: caller's HOME"
+        );
+        let content: serde_json::Value = serde_json::from_str(
+            &hl5_effective_env(&cmd, "OPENCODE_AUTH_CONTENT")
+                .unwrap_or_else(|| panic!("{context}: OPENCODE_AUTH_CONTENT is set")),
+        )
+        .expect("OPENCODE_AUTH_CONTENT is JSON");
+        assert_eq!(
+            content,
+            serde_json::json!({provider: {"type": "api", "key": key}}),
+            "{context}: the account, as OpenCode's auth.json content"
+        );
+        let provider_var = ah_agents::opencode::provider_env_keys(provider)[0];
+        assert_eq!(
+            hl5_effective_env(&cmd, provider_var),
+            None,
+            "{context}: the exported {provider_var} is blanked beside the account"
+        );
+        assert!(
+            config
+                .model
+                .as_deref()
+                .is_some_and(|model| model.starts_with(&format!("{provider}/"))),
+            "{context}: the policy model follows the account's provider, not the HOME's \
+             login: {:?}",
+            config.model
+        );
+        let homes = fixture.projection_homes();
+        assert_eq!(homes.len(), 1, "{context}: one projection home: {homes:?}");
+        #[cfg(unix)]
+        {
+            let credential = homes[0].join(AgentStartArgs::agent_home_credential_relative_path(
+                AgentSoftware::Opencode,
+            ));
+            assert_eq!(
+                hl5_mode(&credential),
+                0o600,
+                "{context}: credential is 0600"
+            );
+            assert_eq!(hl5_mode(&homes[0]), 0o700, "{context}: projection is 0700");
+        }
+        assert!(
+            hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+            "{context}: the caller's native agent paths changed"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+        assert!(fixture.projection_homes().is_empty(), "{context}: released");
+    }
+    {
+        let (config, cmd) = fixture.launch(AgentSoftware::Amp, Some("hl6-amp")).await;
+        assert_eq!(config.home_dir, fixture.home.path(), "amp: caller's HOME");
+        assert_eq!(
+            hl5_effective_env(&cmd, "AMP_API_KEY").as_deref(),
+            Some(HL6_AMP_KEY),
+            "amp: AMP_API_KEY is the account's token, not the exported one"
+        );
+        assert!(
+            hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+            "amp: the caller's native agent paths changed"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+    }
+
+    // agy and an OpenCode OAuth login: the typed refusal, before anything is
+    // written.
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    for (agent, account, reason) in [
+        (
+            AgentSoftware::AntiGravity,
+            "hl6-agy",
+            "jetski-standalone-oauth-token",
+        ),
+        (
+            AgentSoftware::Opencode,
+            "hl6-opencode-oauth",
+            "OpenCode OAuth login",
+        ),
+    ] {
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            agent.cli_arg(),
+            "--home-isolation",
+            "host",
+            "--cwd",
+            fixture.work.path().to_str().expect("utf-8"),
+            "--prompt",
+            "hello",
+            "--non-interactive",
+            "--account",
+            account,
+        ]);
+        let resolved = wrapper.args.resolve_credentials(None).await.expect("credentials resolve");
+        let error = wrapper
+            .args
+            .build_agent_config(agent, &resolved)
+            .await
+            .expect_err("the projection is refused");
+        let refusal = error
+            .downcast_ref::<host_home_projection::HostHomeProjectionRefusal>()
+            .unwrap_or_else(|| panic!("{agent:?}: a typed refusal, got {error:#}"));
+        assert_eq!(refusal.agent, agent);
+        let message = error.to_string();
+        assert!(
+            message.contains(agent.display_name()) && message.contains(account),
+            "{agent:?}: the refusal names the agent and the account: {message}"
+        );
+        assert!(message.contains(reason), "{agent:?}: the reason: {message}");
+        assert!(
+            fixture.projection_homes().is_empty(),
+            "{agent:?}: nothing projected"
+        );
+        assert!(
+            hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+            "{agent:?}: the caller's native agent paths changed"
+        );
+    }
+
+    // The same accounts in an isolated launch.
+    for (agent, account) in [
+        (AgentSoftware::Opencode, "hl6-opencode-key"),
+        (AgentSoftware::Amp, "hl6-amp"),
+    ] {
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            agent.cli_arg(),
+            "--home-isolation",
+            "isolated",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            fixture.work.path().to_str().expect("utf-8"),
+            "--prompt",
+            "hello",
+            "--non-interactive",
+            "--account",
+            account,
+        ]);
+        let resolved = wrapper.args.resolve_credentials(None).await.expect("credentials resolve");
+        let config = wrapper
+            .args
+            .build_agent_config(agent, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{agent:?}: isolated config builds: {error:#}"));
+        let managed = config.home_dir.clone();
+        assert_ne!(managed, fixture.home.path(), "{agent:?}: a managed home");
+        assert!(
+            !managed.join(format!(".credentials/{}.json", agent.cli_arg())).exists(),
+            "{agent:?}: nothing goes to the unread .credentials/<agent>.json"
+        );
+        let cmd = ah_agents::agent_by_name(agent.cli_arg())
+            .expect("adapter")
+            .prepare_launch(config)
+            .await
+            .unwrap_or_else(|error| panic!("{agent:?}: launch prepares: {error}"));
+        match agent {
+            AgentSoftware::Opencode => {
+                let auth: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(managed.join(".local/share/opencode/auth.json"))
+                        .expect("the managed home's OpenCode auth.json"),
+                )
+                .expect("auth.json is JSON");
+                assert_eq!(
+                    auth,
+                    serde_json::json!({"openai": {"type": "api", "key": HL6_OPENCODE_OPENAI_KEY}}),
+                    "opencode: the managed home's auth.json is the account's"
+                );
+                assert_eq!(
+                    hl5_effective_env(&cmd, "XDG_DATA_HOME").map(PathBuf::from),
+                    Some(managed.join(".local/share")),
+                    "opencode reads the managed home's data directory"
+                );
+                assert_eq!(
+                    hl5_effective_env(&cmd, "OPENCODE_AUTH_CONTENT"),
+                    None,
+                    "opencode: nothing overrides the managed auth.json"
+                );
+            }
+            _ => assert_eq!(
+                hl5_effective_env(&cmd, "AMP_API_KEY").as_deref(),
+                Some(HL6_AMP_KEY),
+                "amp: AMP_API_KEY is the account's token in an isolated launch too"
+            ),
+        }
+    }
+    assert!(
+        hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+        "the caller's native agent paths changed"
+    );
 }
 
 /// HL5: an ambient credential in the caller's environment, in every spelling

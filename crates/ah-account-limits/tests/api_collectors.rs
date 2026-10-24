@@ -103,6 +103,7 @@ fn account(kind: CredentialKindFact, expires_at_ms: Option<i64>) -> AccountRef {
         access_expires_at_ms: expires_at_ms,
         oauth_scopes: None,
         google_cloud_project: None,
+        browser_profile: None,
     }
 }
 
@@ -363,6 +364,7 @@ fn chatgpt_account(expires_at_ms: Option<i64>) -> AccountRef {
         access_expires_at_ms: expires_at_ms,
         oauth_scopes: None,
         google_cloud_project: None,
+        browser_profile: None,
     }
 }
 
@@ -380,6 +382,7 @@ fn gemini_account(expires_at_ms: Option<i64>, project: Option<&str>) -> AccountR
         access_expires_at_ms: expires_at_ms,
         oauth_scopes: None,
         google_cloud_project: project.map(str::to_string),
+        browser_profile: None,
     }
 }
 
@@ -776,6 +779,48 @@ async fn test_api_collectors_map_401_429_and_drift_chatgpt_and_gemini() {
         gemini.collect(&gemini_account(Some(NOW_MS - 1), None), &ctx()).await,
         Err(CollectError::CredentialExpiredAwaitingAgentRefresh)
     );
+    assert!(
+        fixture.state.usage_calls().is_empty(),
+        "no call at all: {:?}",
+        fixture.state.usage_calls()
+    );
+}
+
+/// Milestone AL13: a header-less reference (an account the registry reads
+/// only through its Agent Harbor browser profile) is refused by every
+/// provider API collector, which then sends nothing: no call reaches the
+/// fixture, so no request with an empty or missing bearer is ever made. The
+/// same references with their headers are served (the positive control).
+#[tokio::test]
+async fn test_api_collectors_refuse_a_header_less_browser_profile_reference() {
+    let fixture = Fixture::start().await;
+    let collectors: Vec<(Box<dyn AccountLimitCollector>, AccountRef)> = vec![
+        (
+            Box::new(AnthropicOauthUsageCollector::with_base_url(&fixture.url)),
+            account(CredentialKindFact::RotatingToken, None),
+        ),
+        (
+            Box::new(ChatgptWhamUsageCollector::with_base_url(&fixture.url)),
+            chatgpt_account(None),
+        ),
+        (
+            Box::new(GoogleCodeAssistQuotaCollector::with_base_url(&fixture.url)),
+            gemini_account(None, Some("invented-project-al13")),
+        ),
+    ];
+    for (collector, with_headers) in &collectors {
+        assert!(collector.supports(with_headers), "{}", collector.id());
+        let mut header_less = with_headers.clone();
+        header_less.headers = AccountHeaders::default();
+        header_less.browser_profile = Some("work-a-profile".to_string());
+        assert!(!collector.supports(&header_less), "{}", collector.id());
+        assert_eq!(
+            collector.collect(&header_less, &ctx()).await,
+            Err(CollectError::Unsupported),
+            "{}",
+            collector.id()
+        );
+    }
     assert!(
         fixture.state.usage_calls().is_empty(),
         "no call at all: {:?}",

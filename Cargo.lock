@@ -486,6 +486,7 @@ name = "agentharborfs-e2e-tests"
 version = "0.6.16"
 dependencies = [
  "agentharborfs",
+ "agentharborfs-client",
  "agentharborfs-core",
  "agentharborfs-daemon",
  "agentharborfs-proto",
@@ -507,6 +508,7 @@ dependencies = [
  "libc",
  "once_cell",
  "rstest",
+ "rusqlite",
  "tempfile",
  "tokio",
  "tracing",
@@ -1360,6 +1362,7 @@ dependencies = [
  "cbc",
  "cfdkim",
  "chrono",
+ "chrono-tz",
  "ci-skip-tracker",
  "clap",
  "clap_complete",
@@ -2564,6 +2567,8 @@ dependencies = [
 name = "ah-llm-cost"
 version = "0.6.16"
 dependencies = [
+ "ah-account-limits",
+ "ah-credentials",
  "ah-domain-types",
  "chrono",
  "reqwest 0.12.28",
@@ -6991,6 +6996,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
+ "toml_edit 0.20.2",
  "windows-sys 0.60.2",
 ]
 
@@ -16162,6 +16168,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "toml 0.8.2",
  "tracing",
 ]
 

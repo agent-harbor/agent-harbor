@@ -1089,14 +1089,19 @@ impl StorageBackend for HostFsBackend {
                 refcounts.insert(id, 1);
                 Ok(id)
             }
-            Err(crate::reflink::ReflinkError::Unsupported)
-            | Err(crate::reflink::ReflinkError::NotEligible(_)) => {
-                // Caller falls back to read_to_end + allocate. Release the
-                // reserved name.
+            Err(error) => {
+                // The caller falls back to read_to_end + allocate, under a
+                // name of its own, so release the reserved one whatever the
+                // failure. An I/O error (the source not opening, say) used to
+                // keep it: an empty blob nothing referenced, which outlived
+                // the branch that copied the file up and stayed until the
+                // store was next opened and swept.
                 let _ = fs::remove_file(&dst_path);
-                Err(FsError::Unsupported)
+                match error {
+                    crate::reflink::ReflinkError::Io(e) => Err(FsError::Io(e)),
+                    _ => Err(FsError::Unsupported),
+                }
             }
-            Err(crate::reflink::ReflinkError::Io(e)) => Err(FsError::Io(e)),
         }
     }
 
@@ -1590,6 +1595,23 @@ mod tests {
             let _ = backend.read(*id, 0, &mut buf).unwrap();
         }
         assert_eq!(backend.cached_handle_count(), 4);
+    }
+
+    /// A reflink that fails leaves no blob behind, whatever the failure.
+    /// An I/O error (here: a source that does not exist) used to keep the
+    /// name the backend had reserved for the clone, an empty blob that
+    /// nothing referenced; a copy-up through an interposed session left one
+    /// per file until the store was next opened and swept.
+    #[test]
+    fn hostfs_a_failed_reflink_leaves_no_blob() {
+        let dir = temp_root();
+        let backend = HostFsBackend::new(dir.path().to_path_buf()).unwrap();
+        let missing = dir.path().join("no-such-source");
+        assert!(backend.allocate_from_reflink(&missing).is_err());
+        assert!(
+            backend.blob_ids().unwrap().is_empty(),
+            "a failed reflink left a blob behind"
+        );
     }
 
     /// A host restarted on the same backstore root gets a fresh backend.

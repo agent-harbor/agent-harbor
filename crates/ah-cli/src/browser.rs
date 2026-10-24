@@ -2019,16 +2019,20 @@ fn prepare_browser_script(service: Option<&str>, user_script: &str) -> Result<St
         return Ok(user_script.to_string());
     };
     let lowered = service.to_ascii_lowercase();
-    if !matches!(lowered.as_str(), "claude" | "gemini") {
-        return Ok(user_script.to_string());
-    }
-    let base_url = std::env::var("AH_BROWSER_USAGE_BASE_URL").ok().unwrap_or_else(|| match lowered
-        .as_str()
-    {
-        "claude" => "https://claude.ai".to_string(),
-        "gemini" => "https://gemini.google.com".to_string(),
-        _ => unreachable!("service matched above"),
-    });
+    // The services the usage runtime knows: Claude (`getUsageInfo` and the
+    // browser collector's `capture`), ChatGPT, Cursor and Grok (`capture`,
+    // milestone AL13), and Gemini, which it refuses (AL12b).
+    let default_base_url = match lowered.as_str() {
+        "claude" => "https://claude.ai",
+        "gemini" => "https://gemini.google.com",
+        "chatgpt" => "https://chatgpt.com",
+        "cursor" => "https://cursor.com",
+        "grok" => "https://grok.com",
+        _ => return Ok(user_script.to_string()),
+    };
+    let base_url = std::env::var("AH_BROWSER_USAGE_BASE_URL")
+        .ok()
+        .unwrap_or_else(|| default_base_url.to_string());
     let runtime = USAGE_SCRIPT_RUNTIME
         .replace("__AH_BROWSER_USAGE_SERVICE__", &js_string(&lowered)?)
         .replace("__AH_BROWSER_USAGE_BASE_URL__", &js_string(&base_url)?);

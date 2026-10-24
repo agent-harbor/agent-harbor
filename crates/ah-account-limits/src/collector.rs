@@ -182,6 +182,13 @@ pub struct AccountRef {
     /// collector names it in `loadCodeAssist` and falls back to it when the
     /// service names no project of its own.
     pub google_cloud_project: Option<String>,
+    /// The Agent Harbor browser profile the registry names for the account
+    /// (`accounts.toml` `browser_profile`), when it names one: the profile
+    /// the rank-4 browser collector reads the provider's usage page in
+    /// (milestone AL13). A profile name, not a credential: the session lives
+    /// in that profile, enrolled by Agent Harbor itself, and never leaves
+    /// it.
+    pub browser_profile: Option<String>,
 }
 
 impl AccountRef {
@@ -395,6 +402,7 @@ mod tests {
             access_expires_at_ms: Some(1_000),
             oauth_scopes: None,
             google_cloud_project: None,
+            browser_profile: None,
         };
         let printed = format!("{account:?}");
         assert!(

@@ -351,6 +351,10 @@ impl AccountLimitCollector for AgentScreenCollector {
             return false;
         };
         account.limit_provider == surface.limit_provider()
+            // A header-less reference (a browser-profile account with no
+            // presentable stored credential, milestone AL13) has nothing to
+            // project into the agent's home.
+            && !account.headers.is_empty()
             // A Claude setup token (Open Question 7), or a login known to lack
             // the usage scope: `/usage` shows no plan usage (module docs).
             && !(account.agent == AgentSoftware::Claude
