@@ -159,6 +159,115 @@ pub fn read_report(path: &Path) -> anyhow::Result<Vec<RefusedRequest>> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Egress confinement of the collected agent
+// ---------------------------------------------------------------------------
+//
+// The allow-list above judges every request that reaches the listener. An
+// agent reaches it through `HTTPS_PROXY` and the connect redirector, but
+// neither binds the agent: a client library that ignores the proxy
+// variables, a host whose address is not among the redirector's origins (a
+// CDN answering with another address than the one resolved at launch), or a
+// statically linked binary the preload never loads into would connect to the
+// provider directly, past the gate, and an inference request there spends
+// model quota. So in collection mode the agent itself is confined: on Linux a
+// Landlock ruleset (ABI 4, `LANDLOCK_ACCESS_NET_CONNECT_TCP`;
+// https://docs.kernel.org/userspace-api/landlock.html#network-flags) allows
+// it, and every process it starts, a TCP `connect(2)` to the listener's port
+// only. A direct connection to anything else is refused by the kernel with
+// `EACCES`, so the listener is the only TCP egress the agent has and the gate
+// is default-deny on every path. Landlock governs TCP only: UDP (QUIC,
+// HTTP/3) is not covered, and none of the three agents speaks it.
+//
+// Where the confinement cannot be put in force (another operating system, or
+// a kernel without Landlock's network rights) collection mode is refused
+// rather than run unconfined: the guarantee that a collection spends no
+// model quota must not depend on what the agent chooses to honour.
+
+/// Whether this host can confine a collected agent's TCP egress to the
+/// listener (module notes above): Linux with Landlock ABI 4 or later.
+pub fn egress_confinement_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        sandbox_landlock::LandlockAbi::detect().is_some_and(|abi| abi.can_restrict_tcp())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Refuse collection mode on a host that cannot confine the agent's egress.
+/// Called before any side effect of the launch.
+pub fn require_egress_confinement() -> anyhow::Result<()> {
+    if egress_confinement_available() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "--collection-mode: this host cannot confine the agent's TCP egress to the \
+             collection listener (Linux with Landlock network rights, kernel 6.7 or later, \
+             is required), so the collection is refused rather than run unconfined"
+        ))
+    }
+}
+
+/// Confine the agent `command` will start, and everything it starts, to TCP
+/// connections to `listener_port` (module notes above). The ruleset is built
+/// here, in the parent, and put in force between `fork` and `exec`.
+#[cfg(target_os = "linux")]
+pub fn confine_agent_egress(
+    command: &mut tokio::process::Command,
+    listener_port: u16,
+) -> anyhow::Result<()> {
+    use sandbox_landlock::{LandlockAbi, LandlockRuleset, access_net};
+
+    require_egress_confinement()?;
+    let abi = LandlockAbi::detect().ok_or_else(|| anyhow::anyhow!("Landlock is unavailable"))?;
+    let mut ruleset = LandlockRuleset::new(abi, 0, access_net::CONNECT_TCP, 0)
+        .map_err(|error| anyhow::anyhow!("Landlock ruleset: {error:?}"))?;
+    ruleset
+        .allow_tcp_port(listener_port, access_net::CONNECT_TCP)
+        .map_err(|error| anyhow::anyhow!("Landlock port rule: {error:?}"))?;
+    if ruleset.handled_net() & access_net::CONNECT_TCP == 0 {
+        anyhow::bail!("Landlock ruleset does not govern TCP connect");
+    }
+    let mut ruleset = Some(ruleset);
+    // SAFETY: the closure runs in the forked child before `exec`. It only
+    // takes the prepared ruleset and makes the two syscalls of
+    // `restrict_self` (`prctl(PR_SET_NO_NEW_PRIVS)` and
+    // `landlock_restrict_self`); it allocates nothing, and the values it
+    // would otherwise drop (the witness, an error) are forgotten so no
+    // deallocation runs between `fork` and `exec` either.
+    unsafe {
+        command.pre_exec(move || {
+            let Some(ruleset) = ruleset.take() else {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            };
+            match ruleset.restrict_self() {
+                Ok(enforced) => {
+                    std::mem::forget(enforced);
+                    Ok(())
+                }
+                Err(error) => {
+                    std::mem::forget(error);
+                    Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Elsewhere the confinement cannot be put in force, so collection mode is
+/// refused (module notes above).
+#[cfg(not(target_os = "linux"))]
+pub fn confine_agent_egress(
+    _command: &mut tokio::process::Command,
+    _listener_port: u16,
+) -> anyhow::Result<()> {
+    require_egress_confinement()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

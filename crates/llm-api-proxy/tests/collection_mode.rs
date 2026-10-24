@@ -315,3 +315,119 @@ async fn without_collection_mode_the_same_session_reaches_inference() {
     );
     assert!(!dir.path().join(COLLECTION_REFUSED_FILE).exists());
 }
+
+/// The stand-in agent of the egress test: it ignores the proxy variables and
+/// dials `direct` itself, as a client library that does not honour
+/// `HTTPS_PROXY` (or a provider address the redirector does not know) would,
+/// then dials the collection listener named in `HTTPS_PROXY`, and writes what
+/// each dial did.
+const DIRECT_DIAL_AGENT_PY: &str = r#"
+import os, socket, sys
+direct_host, direct_port = sys.argv[2].rsplit(":", 1)
+def dial(host, port):
+    try:
+        socket.create_connection((host, int(port)), timeout=5).close()
+        return "connected"
+    except OSError as error:
+        return "refused:%d" % (error.errno or 0)
+proxy = os.environ.get("HTTPS_PROXY", "").split("://", 1)[-1]
+proxy_host, proxy_port = proxy.rsplit(":", 1)
+result = "direct=%s listener=%s" % (dial(direct_host, direct_port), dial(proxy_host, proxy_port))
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write(result)
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+"#;
+
+/// Run the real `raw-tls-mitm-launch` with the direct-dial stand-in, in
+/// collection mode or not, and return what its dials did.
+#[cfg(target_os = "linux")]
+async fn direct_dial_through_the_launcher(
+    dir: &Path,
+    collection: bool,
+    direct: SocketAddr,
+) -> String {
+    let script = dir.join("direct-dial-agent.py");
+    std::fs::write(&script, DIRECT_DIAL_AGENT_PY).expect("write the stand-in agent");
+    let marker = dir.join("dialled");
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("RUST_LOG", "off")
+        .arg("raw-tls-mitm-launch")
+        // A connect-redirect origin is required; it is a TEST-NET address
+        // nothing dials.
+        .args(["--origin", "192.0.2.1:443"])
+        .arg("--out-dir")
+        .arg(dir.join("capture"))
+        .args(["--route", "api.anthropic.com=http://127.0.0.1:9"])
+        .args(["--child-env-template", "HTTPS_PROXY=http://{mitm_addr}"]);
+    if collection {
+        command.args(["--collection-mode", "claude"]);
+    }
+    command
+        .arg("--")
+        .arg("python3")
+        .arg(&script)
+        .arg(&marker)
+        .arg(direct.to_string())
+        .stdout(std::fs::File::create(dir.join("proxy.stdout")).expect("stdout file"))
+        .stderr(std::fs::File::create(dir.join("proxy.stderr")).expect("stderr file"))
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(60), command.status())
+        .await
+        .expect("the launch ends")
+        .expect("run raw-tls-mitm-launch");
+    std::fs::read_to_string(&marker).unwrap_or_else(|_| {
+        panic!(
+            "the stand-in agent wrote nothing ({status}); proxy stderr: {}",
+            std::fs::read_to_string(dir.join("proxy.stderr")).unwrap_or_default()
+        )
+    })
+}
+
+/// Collection mode confines the agent's TCP egress to the listener (AL19
+/// review): an agent that ignores `HTTPS_PROXY` and dials a host directly is
+/// refused by the kernel and the host sees no connection, while the agent
+/// still reaches the listener. The falsifying control is the same launch
+/// without collection mode, whose direct dial connects.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_mode_confines_the_agents_direct_egress_to_the_listener() {
+    if !llm_api_proxy::collection_mode::egress_confinement_available() {
+        // The launcher refuses collection mode on such a kernel, so there is
+        // no confinement to observe; recorded as a skip, never a pass.
+        ci_skip_tracker::record_skipped_test(
+            "collection_mode_confines_the_agents_direct_egress_to_the_listener",
+            "the kernel has no Landlock network rights (ABI 4)",
+        );
+        return;
+    }
+    let direct = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind the direct-dial target");
+    let direct_addr = direct.local_addr().expect("direct-dial address");
+
+    let control = tempfile::tempdir().expect("tempdir");
+    let dialled = direct_dial_through_the_launcher(control.path(), false, direct_addr).await;
+    assert_eq!(dialled, "direct=connected listener=connected", "control");
+    tokio::time::timeout(std::time::Duration::from_secs(5), direct.accept())
+        .await
+        .expect("the control's direct dial arrived")
+        .expect("accept the control's dial");
+
+    let confined = tempfile::tempdir().expect("tempdir");
+    let dialled = direct_dial_through_the_launcher(confined.path(), true, direct_addr).await;
+    assert_eq!(
+        dialled,
+        format!("direct=refused:{} listener=connected", libc::EACCES),
+        "only the listener is reachable"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), direct.accept())
+            .await
+            .is_err(),
+        "the directly dialled host saw no connection"
+    );
+}

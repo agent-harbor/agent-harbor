@@ -12045,6 +12045,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rustls-pemfile 2.2.0",
+ "sandbox-landlock",
  "serde",
  "serde_json",
  "serde_yaml",

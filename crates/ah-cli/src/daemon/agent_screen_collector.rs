@@ -354,6 +354,11 @@ impl AccountLimitCollector for AgentScreenCollector {
                 && (account.credential_kind == Some(CredentialKindFact::LongLivedIssuedToken)
                     || account.lacks_oauth_scope(CLAUDE_USAGE_SCOPE)))
             && self.launches.binary(account.agent).is_some()
+            // Collection mode refuses to run an agent whose TCP egress it
+            // cannot confine to its listener (`llm_api_proxy::collection_mode`,
+            // "Egress confinement"); on such a host this collector serves no
+            // account rather than failing every run.
+            && llm_api_proxy::collection_mode::egress_confinement_available()
     }
 
     fn host(&self, _account: &AccountRef) -> String {

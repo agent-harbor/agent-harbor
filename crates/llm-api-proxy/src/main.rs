@@ -2434,10 +2434,13 @@ async fn run_raw_tls_mitm_launch(
         ))
     })?;
     // Collection mode (AL19) is decided before any side effect too: an agent
-    // with no allow-list is refused rather than launched with forwarding.
+    // with no allow-list is refused rather than launched with forwarding, and
+    // so is a host that cannot confine the agent's egress to the listener
+    // (`collection_mode::confine_agent_egress`).
     let collection_guard = collection_mode
         .as_deref()
         .map(|agent| {
+            llm_api_proxy::collection_mode::require_egress_confinement()?;
             llm_api_proxy::collection_mode::CollectionGuard::new(
                 agent,
                 Some(out_dir.join(llm_api_proxy::collection_mode::COLLECTION_REFUSED_FILE)),
@@ -2451,6 +2454,8 @@ async fn run_raw_tls_mitm_launch(
                 e.to_string(),
             ))
         })?;
+
+    let collection_confined = collection_guard.is_some();
 
     // ---- THE PLAINTEXT-ARTIFACT WRITER, SECOND, AND BEFORE ANY SIDE EFFECT ----
     //
@@ -3117,6 +3122,14 @@ async fn run_raw_tls_mitm_launch(
         );
     }
     redirector.inject(&mut child);
+    // Collection mode (AL19): the agent's only TCP egress is the listener,
+    // whatever proxy variables or redirector it honours.
+    if collection_confined {
+        llm_api_proxy::collection_mode::confine_agent_egress(&mut child, mitm_addr.port())
+            .map_err(|e| -> Box<dyn std::error::Error> {
+                Box::new(std::io::Error::other(e.to_string()))
+            })?;
+    }
 
     // The launcher waits for this process in the agent's place, so a stop
     // addressed to it must reach the agent, and the agent must not outlive
