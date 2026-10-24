@@ -1066,20 +1066,23 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 # `*args` reach nextest one-for-one with their quoting intact, so a multi-term
 # filter works: `just test-rust-package ah-rest-server -E 'test(a) | test(b)'`
 # (see `quote-args` at the top of this file).
+#
+# A LINE recipe, not a `#!/usr/bin/env bash` one: a shebang recipe bypasses
+# `set shell` (`scripts/nix-env.sh`), so run from a terminal outside the dev
+# shell it found the user's own cargo but not the dev shell's PostgreSQL, and
+# `with-ephemeral-postgres.sh` refused with "'initdb' not found on PATH" while
+# `test-rust-package-focused` (a line recipe) passed. `"$1"` is `pkg`; the
+# caller's `*args` are `"${@:2}"`.
 [doc("Run one package's tests in either workspace (pre-builds the helper binaries)")]
 [positional-arguments]
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # "$1" is `pkg`; what remains is the caller's `*args`.
-    shift
     if [ -f "{{commercial-manifest}}" ] && \
        cargo metadata --no-deps --format-version 1 --manifest-path "{{commercial-manifest}}" 2>/dev/null \
-         | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then
-      echo "{{pkg}} is a commercial platform crate — running it there."
-      exec just test-platform-package "{{pkg}}" "$@"
-    fi
-    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$({{quote-args}})"
+         | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then \
+      echo "{{pkg}} is a commercial platform crate — running it there."; \
+      exec just test-platform-package "{{pkg}}" "${@:2}"; \
+    fi; \
+    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$(shift; {{quote-args}})"
 
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
