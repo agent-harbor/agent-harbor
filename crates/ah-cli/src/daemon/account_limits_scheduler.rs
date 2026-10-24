@@ -95,12 +95,25 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
                 .map_err(|_| "the configuration could not be loaded".to_string())?;
             settings_from_resolved_json(&config.resolved_json)
         }),
-        accounts: Arc::new(RegistryAccountSource::new(registry.clone())),
+        accounts: Arc::new(account_source(&registry)),
         sessions: Arc::new(DatabaseSessionActivity::new(database, org_id)),
         collectors,
         clock: Arc::new(SystemClock),
         jitter: Arc::new(RandomJitter),
     }))
+}
+
+/// The daemon's account source: the accounts of `registry`, with each
+/// browser-profile account's profile metadata under the Agent Harbor profile
+/// root fingerprinted beside its credential files, so signing the profile in
+/// again lifts a signed-out stop of the browser collector (AL13). Without a
+/// resolvable profile root only the credential files count.
+fn account_source(registry: &ah_credentials::CredentialsConfig) -> RegistryAccountSource {
+    let source = RegistryAccountSource::new(registry.clone());
+    match agent_browser_profiles::resolve_base_dir() {
+        Ok(root) => source.with_browser_profiles_root(root),
+        Err(_) => source,
+    }
 }
 
 /// The collectors a device daemon runs, for unattended refresh and the

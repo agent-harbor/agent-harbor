@@ -47,7 +47,9 @@
 //! stops that collector for that account until its credential changes: the
 //! fingerprint of `accounts.toml` and the account's files under `keys/`
 //! differs from the one seen when it stopped (a vault sync materializes into
-//! those files too). After a daemon restart the stop survives as long as no
+//! those files too), or, for an account the registry gives an Agent Harbor
+//! browser profile, that profile's `metadata.json` changed (signing the
+//! profile in again rewrites it, AL13). After a daemon restart the stop survives as long as no
 //! credential file was modified after the attempt that stopped it. The
 //! scheduler never polls the provider to find out, never holds a
 //! `RefreshOrchestrator` and never reaches a login driver.
@@ -236,12 +238,25 @@ pub const COLLECTORS_DISABLED: &str = "collectors_disabled";
 #[derive(Debug, Clone)]
 pub struct RegistryAccountSource {
     registry: ah_credentials::CredentialsConfig,
+    browser_profiles_root: Option<PathBuf>,
 }
 
 impl RegistryAccountSource {
     /// The accounts of the registry `registry` names.
     pub fn new(registry: ah_credentials::CredentialsConfig) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            browser_profiles_root: None,
+        }
+    }
+
+    /// Also fingerprint, for an account the registry gives a browser profile,
+    /// that profile's `metadata.json` under `root` (the Agent Harbor browser
+    /// profile root), so that signing the profile in again lifts a signed-out
+    /// stop (milestone AL13; [`browser_profile_fingerprint`]).
+    pub fn with_browser_profiles_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.browser_profiles_root = Some(root.into());
+        self
     }
 }
 
@@ -257,8 +272,25 @@ impl AccountSource for RegistryAccountSource {
         for account in &registry.accounts {
             match ah_credentials::account_limits::account_ref_for(&self.registry, account).await {
                 Ok(reference) => {
-                    let (generation, changed_at_ms) =
+                    let (mut generation, mut changed_at_ms) =
                         credential_files_fingerprint(&self.registry, &account.name);
+                    // A browser-profile account's session lives in its
+                    // profile, not in the credential files, so a re-sign-in
+                    // there must lift a signed-out stop too (AL13).
+                    if let (Some(root), Some(profile)) = (
+                        &self.browser_profiles_root,
+                        reference.browser_profile.as_deref(),
+                    ) {
+                        if let Some((profile_generation, profile_changed_at_ms)) =
+                            browser_profile_fingerprint(root, profile)
+                        {
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            generation.hash(&mut hasher);
+                            profile_generation.hash(&mut hasher);
+                            generation = hasher.finish();
+                            changed_at_ms = changed_at_ms.max(profile_changed_at_ms);
+                        }
+                    }
                     accounts.push(ScheduledAccount {
                         account: reference,
                         credential_generation: generation,
@@ -342,6 +374,37 @@ pub fn credential_files_fingerprint(
         }
     }
     (hasher.finish(), newest)
+}
+
+/// A fingerprint of `<root>/<profile>/metadata.json`, the Agent Harbor browser
+/// profile `profile`'s metadata (its size and modification time, never its
+/// contents), and that modification time, Unix milliseconds; `None` when the
+/// name is not a single path component or the file is not a regular file (a
+/// symbolic link is not followed).
+///
+/// Only `metadata.json`: Agent Harbor rewrites it when it signs the profile in
+/// again (`ah browser-profiles` login and cookie import record the signed-in
+/// origins there), and a collector's own headless run never writes it. The
+/// browser's own files, its cookie database among them, change on every run,
+/// so fingerprinting them would lift the very stop a run just recorded; they
+/// are neither read nor examined.
+pub fn browser_profile_fingerprint(root: &Path, profile: &str) -> Option<(u64, Option<i64>)> {
+    let mut components = Path::new(profile).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return None,
+    }
+    let path = root.join(profile).join("metadata.json");
+    let metadata = std::fs::symlink_metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|since| i64::try_from(since.as_millis()).ok());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    metadata.len().hash(&mut hasher);
+    modified.hash(&mut hasher);
+    Some((hasher.finish(), modified))
 }
 
 fn collect_credential_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
