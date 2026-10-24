@@ -456,6 +456,9 @@ pub struct TickReport {
     pub skipped_fresh: usize,
     /// Due calls deferred by the per-host cap.
     pub deferred_by_host_cap: usize,
+    /// Due calls a collector's own pacing held back because another run of
+    /// it collected the account while they waited for the host.
+    pub spaced: usize,
 }
 
 /// Why a manual refresh made no call.
@@ -618,6 +621,10 @@ enum CallResult {
     SkippedFresh,
     /// The host cap deferred it.
     Deferred(i64),
+    /// The collector's own pacing held it back until the given time: another
+    /// run of it for the account (a manual refresh, or a tick) took the host
+    /// lock first and has just collected.
+    Spaced(i64),
 }
 
 /// The refresh scheduler (module docs).
@@ -670,15 +677,9 @@ impl AccountLimitsScheduler {
             .deps
             .collectors
             .iter()
-            .filter(|collector| match collector.rank() {
-                CollectorRank::ProviderApi => {
-                    settings.allows(AccountLimitsCollectorKind::ProviderApi)
-                }
-                CollectorRank::BrowserPage => {
-                    settings.allows(AccountLimitsCollectorKind::BrowserPage)
-                }
-                // Passive ranks are never scheduled.
-                CollectorRank::Passive | CollectorRank::AgentOutput => false,
+            // Passive ranks have no class and are never scheduled.
+            .filter(|collector| {
+                collector_kind(collector.rank()).is_some_and(|kind| settings.allows(kind))
             })
             .cloned()
             .collect();
@@ -741,6 +742,7 @@ impl AccountLimitsScheduler {
                 CallResult::Called(..) => report.calls += 1,
                 CallResult::SkippedFresh => report.skipped_fresh += 1,
                 CallResult::Deferred(_) => report.deferred_by_host_cap += 1,
+                CallResult::Spaced(_) => report.spaced += 1,
             }
         }
         if report.calls > 0 || report.deferred_by_host_cap > 0 {
@@ -823,6 +825,17 @@ impl AccountLimitsScheduler {
         }
         if let Some(until) = state.backoff_until_ms.filter(|until| *until > now_ms) {
             return Standing::BackingOff(until);
+        }
+        // A collector's own pacing (the agent-screen collector's 15 minutes
+        // per account, spec § Rank 3, active, "Paced"): no run, scheduled or
+        // manual, before it has passed since the last one.
+        if let (Some(spacing), Some(last_attempt_ms)) =
+            (collector.min_spacing(), state.last_attempt_at_ms)
+        {
+            let until = last_attempt_ms.saturating_add(duration_ms(spacing));
+            if until > now_ms {
+                return Standing::BackingOff(until);
+            }
         }
         let cannot_serve = matches!(state.last_outcome, Some(CollectorOutcome::Unsupported))
             || state.last_error_code.as_deref()
@@ -1040,6 +1053,27 @@ impl AccountLimitsScheduler {
         let lock = self.host_lock(&host);
         let _in_flight = lock.lock().await;
         let now_ms = self.deps.clock.now_ms();
+        // A collector with its own pacing (the agent-screen collector: one run
+        // per account per 15 minutes) is judged again under the host lock.
+        // The standing was read before the lock, so concurrent refreshes of
+        // one account (a POST storm, or a manual refresh racing a tick) all
+        // passed it and queued here; only the first may run.
+        let mut state = state;
+        if let Some(spacing) = collector.min_spacing() {
+            state = match self.collector_state(account, collector).await {
+                Ok(fresh) => fresh,
+                // Unreadable: run nothing rather than risk a second run.
+                Err(_) => return CallResult::Spaced(now_ms.saturating_add(duration_ms(spacing))),
+            };
+            if let Some(until) = state
+                .as_ref()
+                .and_then(|row| row.last_attempt_at_ms)
+                .map(|last| last.saturating_add(duration_ms(spacing)))
+                .filter(|until| *until > now_ms)
+            {
+                return CallResult::Spaced(until);
+            }
+        }
         if let Err(retry_at_ms) =
             self.take_host_slots(&host, Self::slots_of(collector, reference), now_ms)
         {
@@ -1052,6 +1086,12 @@ impl AccountLimitsScheduler {
         };
         let result = collector.collect(reference, &ctx).await;
         let finished_ms = self.deps.clock.now_ms();
+        // Whatever the outcome, what the run had refused locally (collection
+        // mode) replaces the previous run's list.
+        if let Some(refused) = collector.take_refused_requests(reference) {
+            state.get_or_insert_with(|| empty_state(reference, collector)).refused_requests =
+                refused;
+        }
         self.record(
             account,
             collector,
@@ -1324,11 +1364,14 @@ impl AccountLimitsScheduler {
             // Say whether the configuration, not the credential, is why.
             // Only the ranks a refresh ever runs count (passive ranks are
             // never scheduled, whatever the settings).
+            // A class that is listed but switched off by its own key (the
+            // browser and agent-screen collectors, opt-in fallbacks) is not
+            // what `collectors_disabled` names: the account simply has no
+            // collector, and the CLI then gives the credential's reason.
             let disabled = self.deps.collectors.iter().any(|collector| {
-                matches!(
-                    collector.rank(),
-                    CollectorRank::ProviderApi | CollectorRank::BrowserPage
-                ) && serves(collector)
+                collector_kind(collector.rank())
+                    .is_some_and(|kind| !settings.collectors.contains(&kind))
+                    && serves(collector)
             });
             return Err(if disabled {
                 RefreshRefusal::CollectorsDisabled
@@ -1430,6 +1473,9 @@ impl AccountLimitsScheduler {
                 CallResult::Deferred(retry_at_ms) => {
                     refusal = RefreshRefusal::HostCap { retry_at_ms };
                 }
+                CallResult::Spaced(until_ms) => {
+                    refusal = RefreshRefusal::Backoff { until_ms };
+                }
                 CallResult::Called(outcome, windows, can_fall_back) => {
                     if !can_fall_back {
                         return ManualRefreshOutcome::Called {
@@ -1482,6 +1528,17 @@ fn merge_collected_facts(
     Some(facts)
 }
 
+/// The configuration class of a scheduled collector rank; `None` for the
+/// passive ranks, which are never scheduled.
+fn collector_kind(rank: CollectorRank) -> Option<AccountLimitsCollectorKind> {
+    match rank {
+        CollectorRank::ProviderApi => Some(AccountLimitsCollectorKind::ProviderApi),
+        CollectorRank::AgentScreen => Some(AccountLimitsCollectorKind::AgentScreen),
+        CollectorRank::BrowserPage => Some(AccountLimitsCollectorKind::BrowserPage),
+        CollectorRank::Passive | CollectorRank::AgentOutput => None,
+    }
+}
+
 fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> CollectorStateRow {
     CollectorStateRow {
         account_id: account.account_id.clone(),
@@ -1494,6 +1551,7 @@ fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> C
         last_outcome: None,
         last_error_code: None,
         updated_at_ms: 0,
+        refused_requests: Vec::new(),
     }
 }
 

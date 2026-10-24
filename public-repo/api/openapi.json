@@ -308,6 +308,13 @@
             ],
             "format": "int64",
             "description": "Next scheduled run."
+          },
+          "refused_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitRefusedRequest"
+            },
+            "description": "What the collector's last run refused locally instead of sending to\nthe provider, by host and path template (the agent-screen collector's\ncollection mode, milestone AL19); empty for every other collector.\nNever a body, a header or a query string."
           }
         }
       },
@@ -475,6 +482,31 @@
             "type": "integer",
             "format": "int64",
             "description": "The sender's clock when it sent the batch (Unix milliseconds); the\nserver estimates the sender's clock skew from it."
+          }
+        }
+      },
+      "AccountLimitRefusedRequest": {
+        "type": "object",
+        "description": "One request a collection refused locally (spec § Collectors, \"Rank 3,\nactive: the agents' own usage screens\").",
+        "required": [
+          "host",
+          "path",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many requests to it the run refused.",
+            "minimum": 0
+          },
+          "host": {
+            "type": "string",
+            "description": "The origin host."
+          },
+          "path": {
+            "type": "string",
+            "description": "The path template: the path without its query, identifiers replaced\nby `{id}`."
           }
         }
       },

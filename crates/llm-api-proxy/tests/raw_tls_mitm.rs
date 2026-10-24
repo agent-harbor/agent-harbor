@@ -92,6 +92,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");
@@ -230,6 +231,7 @@ async fn raw_tls_mitm_emits_live_request_timing() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");
@@ -382,6 +384,7 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");
@@ -519,6 +522,7 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");
@@ -620,6 +624,7 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");
@@ -973,6 +978,7 @@ async fn e2e_secret_shield_round_trip() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");
@@ -1118,6 +1124,7 @@ async fn test_ahr_persists_shielded_form_only() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");
@@ -1323,6 +1330,7 @@ async fn transparent_mitm_tee_round_trips_to_committed_fixture_byte_identical() 
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");
@@ -1541,6 +1549,7 @@ async fn raw_tls_mitm_local_connect_passthrough_unchanged() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind mitm");

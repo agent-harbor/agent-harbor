@@ -86,7 +86,7 @@ wait-out, which today read the merged snapshot.
 | Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Agent screens (the agents' own usage screens)           | ☐      | AL19, the active agent-output fallback; pulled ahead of AL13 on 2026-10-23                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                 |
 | Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Variant recognition in the fallback and body parsers    | ☐      | AL24                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Opt-in breakage telemetry (client wiring)               | ☐      | AL22, against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -1042,11 +1042,11 @@ changes how the screen is rendered, which variant recognition detects
 **Drivers.** Each agent has a driver with up to two routes. The first one
 the agent's version supports is used:
 
-| Agent       | Structured route (preferred)                                                                                                                                                                                                                                                                                                         | Screen route                                                                                                                                                                                                                                |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code | `claude -p /usage`. The 2.1.300 bundle defines a second `usage` command of type `local` with `supportsNonInteractive`, enabled when the session is not interactive (**C** that it exists; **U** that `-p` runs it without a model call and what it prints)                                                                           | `/usage` in the interactive TUI (**C** command; **U** layout)                                                                                                                                                                               |
-| Codex       | `codex app-server`, JSON-RPC `account/rateLimits/read`, which answers `rateLimits` and `rateLimitsByLimitId` (**C**, `third-party/codex/codex-rs/app-server-protocol/src/protocol/v2/account.rs` `GetAccountRateLimitsResponse`). Agent Harbor already drives the app server (`crates/ah-agents/src/agent_fork/codex_app_server.rs`) | `/status`: a "Limits" block with one row per window, labelled from the window length (`5h`, `weekly`, …) with "(resets …)" (**C**, `tui/src/status/card.rs`, `status/rate_limits.rs`, `chatwidget/rate_limits.rs` `limit_label_for_window`) |
-| Gemini CLI  | none known                                                                                                                                                                                                                                                                                                                           | `/stats`, which refreshes the quota (`refreshUserQuota`) before rendering; the per-model quota rows are on `/stats model` or `/model` depending on the version (**C**, `packages/cli/src/ui/commands/statsCommand.ts`; **U** layout)        |
+| Agent       | Structured route (preferred)                                                                                                                                                                                                                                                                                                                                                                                | Screen route                                                                                                                                                                                                                                               |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | `claude -p /usage`. The 2.1.300 bundle defines a second `usage` command of type `local` with `supportsNonInteractive`, enabled when the session is not interactive (**C** that it exists, and that a `local` command answers without a model turn; **C** from the bundle what it prints: a preamble and `Current session: N% used · resets Oct 25, 3pm (UTC)` lines; **U** on the wire until the live step) | `/usage` in the interactive TUI (**C** command; **C** from the bundle the wide layout: title, bar with `N% used`, `Resets …`; **U** on the wire)                                                                                                           |
+| Codex       | `codex app-server`, JSON-RPC `account/rateLimits/read`, which answers `rateLimits` and `rateLimitsByLimitId` (**C**, `third-party/codex/codex-rs/app-server-protocol/src/protocol/v2/account.rs` `GetAccountRateLimitsResponse`). Agent Harbor already drives the app server (`crates/ah-agents/src/agent_fork/codex_app_server.rs`)                                                                        | `/status`: a "Limits" block with one row per window, labelled from the window length (`5h`, `weekly`, …) with "(resets …)" (**C**, `tui/src/status/card.rs`, `status/rate_limits.rs`, `chatwidget/rate_limits.rs` `limit_label_for_window`)                |
+| Gemini CLI  | none known                                                                                                                                                                                                                                                                                                                                                                                                  | `/model` (AL19: in `third-party/gemini-cli` at 76e4d7c04, `/stats` refreshes the quota but prints "Use /model to view model quota information"; `/model` refreshes it too and draws "Model usage" rows, **C**, `ModelQuotaDisplay.tsx`; **U** on the wire) |
 
 A structured route is still agent output: the agent makes the usage call
 and Agent Harbor reads the agent's answer, not the provider's.
@@ -1128,6 +1128,59 @@ request cannot leave the device. The tests check it three ways:
    ordinary drift; `refused_requests` lists any inference request an agent
    attempted.
 
+**As built (AL19).** `ah_account_limits::screens` holds the pure parsers
+(one declared variant per known layout, sign-in screens included, read
+through `ah_account_limits::variants`) and the allow-lists; the collector is
+`AgentScreenCollector` in `ah-cli`'s daemon (`agent_screen`, rank 3, Unix
+only). What differs from, or settles, the design above:
+
+- _Routes._ Claude Code: `claude -p /usage`, then the TUI's `/usage` only
+  when the first route prints nothing. Codex: the app server's
+  `account/rateLimits/read` (with `excludeResetCreditDetails`), then `/status`
+  only when the app server does not know the method; the `/status` variant
+  knows the `codex` bucket only and refuses a card with other buckets.
+  Gemini CLI: `/model`. Only `initialize`, `initialized` and the read are
+  sent to the app server, and a TUI receives only the command, Enter and
+  Esc (which closes the usage screen); never a prompt.
+- _No refresh token._ The credential is projected without its refresh
+  token (Codex's is emptied, as its `auth.json` requires the member), so a
+  rotation cannot happen and there is nothing to write back; the agents'
+  token endpoints are also off every allow-list.
+- _Collection mode_ also refuses a `CONNECT` to a host without a route
+  (outside collection mode it is tunnelled), and the agent is given the
+  listener as its `HTTPS_PROXY`, so a host the redirector does not know
+  reaches the listener and is refused rather than dialled.
+- _Egress confinement._ The proxy variables and the redirector reach an
+  agent that honours them; neither binds one that does not (a client
+  library that ignores `HTTPS_PROXY`, a provider address the redirector was
+  not given, a static binary the preload never loads into). So in
+  collection mode the launcher confines the agent, and every process it
+  starts, with a Landlock ruleset (ABI 4, `LANDLOCK_ACCESS_NET_CONNECT_TCP`)
+  that allows a TCP connect to the listener's port only; any other connect
+  fails with `EACCES` and the listener is the agent's only TCP egress. A
+  host that cannot enforce it (macOS, a Linux kernel before 6.7) refuses
+  collection mode, and the collector then supports no account there:
+  agent-screen collection is Linux-only until macOS has an equivalent
+  confinement (a Seatbelt profile that allows outbound connections to the
+  listener only). Landlock governs TCP only; UDP is not confined, which
+  matters only for an agent that speaks HTTP/3, and none of the three does.
+- _Cleanup._ The run's process group is killed on every way out of a run,
+  the collector's own future being dropped included, so no process the
+  agent started outlives it; the throwaway home is removed with it, and one
+  a killed daemon left behind is removed by a later run once it is older
+  than 10 minutes.
+- _Pacing under concurrency._ The 15-minute spacing is judged again after
+  the run takes the device's run lock, so concurrent refreshes of one
+  account (a burst of manual refreshes, or one racing a tick) run the agent
+  once and the others are refused with `backoff`.
+- _Drift or hang._ A screen no variant knows is drift once the agent has
+  drawn something after the command and stopped changing it; an agent that
+  draws nothing after the command is hung and ends at the bound.
+- _Time._ Every agent runs with `TZ=UTC`; Claude Code's printed zone must
+  match the clock the parser is given, or the reading is refused.
+- The plan an agent reports (Codex's `planType`) is not recorded as a fact
+  yet.
+
 **Claude setup-token accounts.** This collector was proposed as the
 natural route for Claude accounts that hold only a `claude setup-token`
 credential, which cannot read `/api/oauth/usage` (see
@@ -1140,7 +1193,9 @@ no plan usage, or only what the process learned from the limit headers of
 its own earlier responses, and a collection run makes none. AL19's live
 step settles what `/usage` prints under a setup token. Until then the
 driver's `supports` is false for setup-token-only Claude accounts, and the
-choice of a route for them is [Open Question 7](#open-questions).
+choice of a route for them is [Open Question 7](#open-questions). As built
+(AL19), the collector does not support such an account, starts nothing for
+it, and `ah credentials status --refresh` says why.
 
 #### Rank 4: browser pages
 
@@ -2441,6 +2496,11 @@ credentials status --refresh` says so for each such account. Whether the
      Whether it carries them, accepts a setup token and is free of rate
      limit cost is unconfirmed; finding out needs one live call.
 
+   AL19 (2026-10-24) changes nothing here: the agent-screen collector does
+   not support a setup-token-only account and never starts the agent for
+   one. AL19's live step (step 4) reports what `/usage` shows under a setup
+   token; until then Option A stands as built.
+
 8. **Decision Needed (owner of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md)):
    reporting a fallback disagreement.** Report contract v1 has no error
    class for "two collection paths read different values", and an
@@ -2471,7 +2531,8 @@ credentials status --refresh` says so for each such account. Whether the
     like `browser-enabled`, because it starts agent processes on the device.
     The agent-screen collector spends no model quota and needs no browser
     profile, so the developer may prefer it on whenever `refresh-enabled`
-    is on.
+    is on. As built (AL19): off, the proposal; flipping it is a one-line
+    change of `AccountLimitsSettings::default`.
 
 ## Planned Changes
 

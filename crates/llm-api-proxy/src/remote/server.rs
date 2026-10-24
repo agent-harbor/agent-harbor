@@ -393,6 +393,7 @@ impl Generation {
                 monitor_bootstrap: None,
                 notification_injector: None,
                 task_tracker: None,
+                collection_mode: None,
             },
             ca.cert_pem(),
             ca.key_pem(),

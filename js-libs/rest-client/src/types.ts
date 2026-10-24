@@ -7932,6 +7932,20 @@ export interface AccountLimitCollector {
   last_success_at_ms: number | null;
   next_due_at_ms: number | null;
   backoff_until_ms: number | null;
+  /**
+   * What the collector's last run refused locally (the agent-screen
+   * collector's collection mode, milestone AL19), by host and path template.
+   * Absent for every other collector.
+   */
+  refused_requests?: AccountLimitRefusedRequest[];
+}
+
+/** One request a collection refused locally instead of sending it upstream. */
+export interface AccountLimitRefusedRequest {
+  host: string;
+  /** The path template: no query string, identifiers replaced by `{id}`. */
+  path: string;
+  count: number;
 }
 
 /** One account's limits. */
