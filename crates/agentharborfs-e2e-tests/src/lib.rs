@@ -331,6 +331,10 @@ pub fn find_helper_binary() -> PathBuf {
     ah_test_paths::require_executable("agentharborfs-e2e-test-helper")
 }
 
+// AgentHarborFS-Persistence § Testing 2, 3 and 5 over the interpose transport.
+#[cfg(all(test, target_os = "linux"))]
+mod interpose_persistence;
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[cfg(test)]
 mod tests {

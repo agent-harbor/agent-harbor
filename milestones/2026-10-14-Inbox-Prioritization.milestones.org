@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 surface catalog and warmth function (crates/ah-llm-cost data/cache-surfaces.toml, loader, ah_llm_cost::warmth); M0 leftovers in its Outstanding Tasks (ah review / ah agent record carry no --priority)
-  :last_updated: 2026-10-17
-  :current_milestone: M1
-  :executive_summary: M0 done: sessions carry a user-set priority (CLI/env/[inbox] config, REST PATCH + SSE event, fork inheritance); detached and recorded foreground launches store it on the session row they register, and the launches that create no listable session (--no-record, standalone ah agent start) validate it and warn that it is not stored. Next: M1 warmth model.
+  :next_steps: M2 server-side warmth estimate (REST cacheWarmth + cache_warmth SSE over ah_llm_cost::warmth, injectable clock, activity-only source with a catalog activity-margin, persisted gap samples); M1 leftovers in its Outstanding Tasks (endpoint hosts unconfirmed by captures, effort exception on 5.5-family models, Kimi TTL locked at first write); M0 leftovers (ah review / ah agent record carry no --priority)
+  :last_updated: 2026-10-24
+  :current_milestone: M2
+  :executive_summary: M0 done: user-set session priority on every surface. M1 done: a 33-row surface catalog mirroring the lifetime table (overlap/evidence-checked) and the pure ah_llm_cost::warmth estimate (anchor, directive/learned/default lifetime, fixed vs sliding, invalidation, idle compaction, plan flip, price-free stake); OpenRouter's class cell now reads estimated. Next: M2 REST cacheWarmth.
   :END:
 
 * Introduction
@@ -523,63 +523,123 @@
 
 ** M1: Surface catalog and warmth function
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] crates/ah-llm-cost/data/cache-surfaces.toml, one row per row of the lifetime table in specs/3rd-Party-Agents/Prompt-Caching.md: match rules (provider host, model glob, agent and version, auth mode), mechanism, default lifetime, sliding or fixed expiry, timer class (exact, estimated, learned, capacity, neutral), fork keep-warm status, and evidence (dossier or experiment link).
-    - [ ] Loader with validation: unknown timer class, overlapping match rules and missing evidence are errors.
-    - [ ] ah_llm_cost::warmth: a pure function of the session's observations, the catalog, the price table and the current time, returning CacheWarmth (state, deadline, confidence, surface, ttl, anchor, prefix tokens, stake, source).
-    - [ ] Anchor selection: the start of the last session-tied request; requests with is_session_tied = false are ignored.
-    - [ ] Lifetime from request directives (Anthropic cache_control.ttl, OpenAI and Kimi prompt_cache_options.ttl), else the catalog default; sliding and fixed expiry.
-    - [ ] Invalidation: model, effort, tool-set or agent-version change; compaction; Claude Code idle compaction (200,000 tokens or more, about 54 minutes) moves the deadline.
-    - [ ] Plan-state flip: a Claude Code subscription on usage credits drops the main conversation to 5 minutes.
-    - [ ] Stake in base-input-token equivalents, prefix_tokens × (cold − warm multiplier); prefill seconds for local inference; none on neutral surfaces; none for unpriced models.
-    - [ ] Learned lifetimes: fit from (idle gap, hit) pairs per surface and model; catalog default until 20 pairs exist.
-    - [ ] Capacity surfaces: warm while no other session used the same model on the same server since the anchor.
+    - [x] crates/ah-llm-cost/data/cache-surfaces.toml, one row per row of the lifetime table in specs/3rd-Party-Agents/Prompt-Caching.md: match rules (provider host, model glob, agent and version, auth mode), mechanism, default lifetime, sliding or fixed expiry, timer class (exact, estimated, learned, capacity, neutral), fork keep-warm status, and evidence (dossier or experiment link).
+    - [x] Loader with validation: unknown timer class, overlapping match rules and missing evidence are errors.
+    - [x] ah_llm_cost::warmth: a pure function of the session's observations, the catalog, the price table and the current time, returning CacheWarmth (state, deadline, confidence, surface, ttl, anchor, prefix tokens, stake, source).
+    - [x] Anchor selection: the start of the last session-tied request; requests with is_session_tied = false are ignored.
+    - [x] Lifetime from request directives (Anthropic cache_control.ttl, OpenAI and Kimi prompt_cache_options.ttl), else the catalog default; sliding and fixed expiry.
+    - [x] Invalidation: model, effort, tool-set or agent-version change; compaction; Claude Code idle compaction (200,000 tokens or more, about 54 minutes) moves the deadline.
+    - [x] Plan-state flip: a Claude Code subscription on usage credits drops the main conversation to 5 minutes.
+    - [x] Stake in base-input-token equivalents, prefix_tokens × (cold − warm multiplier); prefill seconds for local inference; none on neutral surfaces; none for unpriced models.
+    - [x] Learned lifetimes: fit from (idle gap, hit) pairs per surface and model; catalog default until 20 pairs exist.
+    - [x] Capacity surfaces: warm while no other session used the same model on the same server since the anchor.
 
 *** Verification
     - test_name: test_cache_surface_catalog_mirrors_lifetime_table
+      file: crates/ah-llm-cost/src/surfaces_tests.rs
       description: Unit, crates/ah-llm-cost. The shipped catalog loads; every row has evidence; its rows correspond one-to-one with the rows of the lifetime table parsed from specs/3rd-Party-Agents/Prompt-Caching.md.
-      status: pending
-      falsifying_mutation: Deleting a catalog row, or adding a table row, fails the test
+      status: passing 2026-10-24
+      falsifying_mutation: Deleting a catalog row, or adding a table row, fails the test (applied 2026-10-24: removing the xai row and inserting an "Example New Provider" table row each turned it red, "the lifetime table row `xAI` has no catalog row" / "... `Example New Provider` has no catalog row"; reverted)
     - test_name: test_cache_surface_catalog_rejects_invalid_rows
+      file: crates/ah-llm-cost/src/surfaces_tests.rs
       description: Same loader as the acceptance test with one field changed per case; unknown timer class, overlapping match rules and missing evidence each fail with a message naming the row.
-      status: pending
+      status: passing 2026-10-24
+      falsifying_mutation: Disabling the loader's overlap check turns it red (applied 2026-10-24; reverted)
     - test_name: test_warmth_per_catalog_row
+      file: crates/ah-llm-cost/src/warmth_tests.rs
       description: Unit, crates/ah-llm-cost. Table-driven over every catalog row with the real catalog and price-table files; asserts state, deadline, confidence and stake at one second after the anchor, one second before the deadline and one second after it.
-      status: pending
-      vacuity_guard: Asserts the case table covers every catalog row
+      status: passing 2026-10-24
+      vacuity_guard: Asserts the case table covers every catalog row (the case ids equal the catalog's row ids, one case each)
     - test_name: test_warmth_anchor_ignores_auxiliary_requests
+      file: crates/ah-llm-cost/src/warmth_tests.rs
       description: A title or subagent request after the main turn does not move the anchor.
-      status: pending
-      falsifying_mutation: Anchoring on the latest request of any kind fails the test
+      status: passing 2026-10-24
+      falsifying_mutation: Anchoring on the latest request of any kind fails the test (applied 2026-10-24: rposition over every request; red, the anchor read the subagent's start; reverted)
     - test_name: test_warmth_fixed_expiry_is_not_extended_by_reads
+      file: crates/ah-llm-cost/src/warmth_tests.rs
       description: An explicit Gemini cache keeps its expireTime across reads, while a sliding Anthropic entry under the same read sequence moves its deadline.
-      status: pending
+      status: passing 2026-10-24
+      falsifying_mutation: Computing the fixed deadline from the anchor (as sliding) turns it red (applied 2026-10-24; reverted)
     - test_name: test_warmth_invalidation_and_idle_compaction
+      file: crates/ah-llm-cost/src/warmth_tests.rs
       description: Model, effort and tool-set changes make the cache cold; a 1-hour Claude Code session of 200,000 tokens or more gets the compaction time as its deadline, and one of 199,999 tokens does not.
-      status: pending
+      status: passing 2026-10-24
+      falsifying_mutation: Requiring more than 200,000 tokens for idle compaction, or ignoring changes after the anchor, each turns it red (applied 2026-10-24; reverted)
     - test_name: test_warmth_plan_state_flip_to_five_minutes
-      description: A RateLimitInfo showing usage credits shortens a subscription session's deadline to 5 minutes from the anchor; the same session within plan keeps 1 hour.
-      status: pending
+      file: crates/ah-llm-cost/src/warmth_tests.rs
+      description: The account's windows recorded from Claude subscription headers (parsed by the ah-account-limits header table) and held as RateLimitInfo show usage credits (5-hour window rejected, overage window allowed); that shortens a subscription session's deadline to 5 minutes from the anchor. The same session within plan, or with its credits spent too, keeps 1 hour, and after the 5-hour reset the account is back within plan.
+      status: passing 2026-10-24
+      falsifying_mutation: Each applied 2026-10-24 and reverted: honouring the anchor request's 1-hour ttl under the usage-credits rule turns it red (ttl 3600 instead of 300); dropping the overage-window condition from LimitSnapshotSource::draws_on_usage_credits (a spent plan alone counts as credits) turns it red on "credits spent" (UsageCredits instead of WithinPlan); dropping the spent-plan condition turns it red on "within plan" (UsageCredits instead of WithinPlan)
+    - test_name: test_draws_on_usage_credits_from_the_overage_window
+      file: crates/ah-credentials/src/account_limits/snapshot.rs
+      description: Unit, crates/ah-credentials. Claude Code's isUsingOverage rule over recorded Claude subscription headers, through the store source and the RateLimitInfo source: credits while the 5-hour window is rejected and the overage window allows (or warns); not after the reset, not within plan, not when the overage window rejects too; None without an overage window.
+      status: passing 2026-10-24
+      falsifying_mutation: Each applied 2026-10-24 and reverted: in the store source, treating the overage window as open whatever its status turns it red on the overage-rejected case (Some(true) instead of Some(false)), and dropping the spent-plan condition on the within-plan case; in the default (RateLimitInfo) method, dropping either condition turns it red ((Some(false), Some(true)) instead of (Some(false), Some(false)))
     - test_name: test_warmth_learned_fit_from_gap_samples
-      description: With 19 samples the default applies; with synthetic samples the fitted lifetime is the gap where hits stop.
-      status: pending
-      negative_control: Samples from another model do not affect the fit
+      file: crates/ah-llm-cost/src/warmth_tests.rs
+      description: With 19 samples the default applies; with synthetic samples the fitted lifetime is the gap where hits stop, and a tie between two thresholds fits the shorter.
+      status: passing 2026-10-24
+      falsifying_mutation: A tie (hits to 300 s, a miss at 330 s, a hit at 360 s, misses from 390 s; T = 300 and T = 360 each misclassify one sample) must fit the shorter 300 s; changing =errors < best.0= to =<== in fit_learned_lifetime turns it red, Some(360) instead of Some(300) (applied 2026-10-24; reverted)
+      negative_control: Samples from another model do not affect the fit (40 hits at long gaps from gpt-6-sol, and 40 from another surface, leave the fit at 240 s and alone do not reach 20 samples; dropping the model filter from fit_learned_lifetime turned it red, 2400 instead of 240, applied 2026-10-24 and reverted)
     - test_name: test_warmth_from_recorded_agent_requests
+      file: crates/ah-llm-cost/tests/warmth_recorded_requests.rs
       description: Crate integration, crates/ah-llm-cost/tests (new). The recorded Claude Code requests under crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/claude-code/ feed CacheObservation; the estimate reads the 5-minute directives from the real request bytes.
-      status: pending
-      vacuity_guard: Asserts at least one fixture carries cache_control and that the derived ttl is 300 s
+      status: passing 2026-10-24
+      vacuity_guard: Asserts at least one fixture carries cache_control and that the derived ttl is 300 s (also under a subscription, whose catalog default is 1 h, so the bytes decide; making the Anthropic directive unread turned it red, 3600 instead of 300, applied 2026-10-24 and reverted)
+
+*** Implementation Details
+    - Catalog: crates/ah-llm-cost/data/cache-surfaces.toml (schema 1, version 2026-10-24.1), one [[surface]] per row of the lifetime table (33 rows), compiled in by =SurfaceCatalog::builtin= (crates/ah-llm-cost/src/surfaces.rs). Each row: =id=, =surface= (the table's first cell verbatim), =mechanism= (explicit-breakpoints, implicit-prefix, cached-content, router, quota, local-kv), =default_lifetime_secs= (absent exactly on neutral and capacity rows), optional =max_lifetime_secs= (OpenRouter's 10-minute cap), =expiry= (sliding / fixed), =timer_class=, =cost= (tokens / latency / none), =fork_keep_warm= (confirmed / expected / unreliable / not-possible / unknown / not-applicable, from Fork-Keep-Warm.md's verdict or, where it is more specific, the row's own experiment: Antigravity's is =unknown=, its experiment found keep-warm "not testable, and probably moot"), =evidence= (a list of repo paths with #heading anchors, every one of which the mirror test resolves; a row covering several products cites each, e.g. Amp and the OpenHands provider, Gemini CLI and Jules, the Gemini API and Vertex), optional =idle_compaction= (Claude Code 2.1.286+, 200,000 tokens, 90% of 1 h), and [[surface.match]] rules.
+    - Match dimensions (=SurfaceKey=): host (=*= globs; local servers by host:port), model (globs over the price table's =base_model_id= normalisation, now =pub(crate)=), agent (=AgentSoftware= spellings, include or exclude list), agent version bounds (=min_agent_version= / =below_agent_version=, =AgentVersion= compares dotted numbers), auth mode (subscription / api-key), plan product (include / exclude: Copilot =premium-requests=, Z.ai =legacy-prompts=), plan state (unknown / within-plan / usage-credits), the anchor request's own caching (explicit / implicit) and OpenAI retention (none / in_memory / 24h). The rows the table splits by mechanism (Gemini implicit vs CachedContent, Alibaba and MiniMax explicit vs passive, OpenAI 24h vs in_memory) are told apart by the request's directives, which is why those two request dimensions exist.
+    - Loader validation (=SurfaceCatalog::from_toml_str=): enum-like fields are read as strings and converted with the row in hand, so every error names the row (=SurfaceCatalogError::InvalidRow { row, reason }=); unknown fields are refused (=deny_unknown_fields=); a row needs evidence, a match rule, and a class/cost/lifetime that agree (neutral ⇔ cost none, capacity ⇒ latency, timed ⇒ a default); a rule must name hosts or agents. Overlap: every pair of rules of different rows is checked dimension by dimension (=MatchRule::disjoint_on=); glob intersection is a memoised DP over two =*=-only patterns (=globs_intersect=), name sets treat the universe as open (two exclusion lists always overlap), version ranges overlap unless one ends at or before the other starts. Overlap errors name both rows (=SurfaceCatalogError::Overlap=). Because rules are disjoint, =identify= returns the one matching row and row order decides nothing.
+    - Warmth (=ah_llm_cost::warmth::warmth(&SessionObservations, &SurfaceCatalog, &PriceTable, now) -> CacheWarmth=, crates/ah-llm-cost/src/warmth.rs), pure. Input: =SessionContext= (host, agent, version, auth, plan, =PlanState=), the session's =ObservedRequest=s in order (start time, =is_session_tied=, model, optional =CacheObservation=, billed =UsageBreakdown=, =RequestShape= with the reasoning settings and a tool-set fingerprint, agent version), timed =SessionChange=s (model, effort, tool set, agent version, compaction), an optional provider expiry, the last foreign use of a capacity server, a prefill rate, installation-wide =GapSample=s and the =ReachMargin= (auto: 60 s up to 10-minute lifetimes, 3 min above).
+    - Anchor: the start of the last request with =is_session_tied=. Every request is still replayed through =CacheClassifier= (auxiliary requests' observations are delta-encoding bases); the anchor's prefix counts as stored when the provider billed a read or write for it, or the classifier holds its deepest cache point's fingerprint (=CacheClassifier::predicted_expiry=; that covers implicit writes above the provider minimum), or the surface is local (KV cache). Nothing stored ⇒ cold with no deadline.
+    - Lifetime: the anchor request's directive (Anthropic: the deepest explicit cache point's lifetime as =prompt::cache_points= derives it, i.e. =cache_control.ttl= or the API's 5-minute default for a marker without one; OpenAI dialects, which Kimi uses: =prompt_cache_options.ttl=; Gemini: none, the TTL lives on the CachedContent resource), else on a learned row a fit from >= 20 samples, else the row default; capped by =max_lifetime_secs=. OpenAI =prompt_cache_retention= =24h= is a maximum and only selects the row. Consequence: the wire wins over the catalog default, so the recorded API-key Claude Code requests (markers without ttl) get 5 minutes even under a subscription; the subscription row's 1 h default applies when the request carries no Anthropic markers (no capture).
+    - Plan flip: =PlanState::from_usage_credits(source.draws_on_usage_credits(account_id, now_ms))=, with the new =ah_credentials::LimitSnapshotSource::draws_on_usage_credits= (crates/ah-credentials/src/account_limits/snapshot.rs). It applies the rule observed in Claude Code (2.1.300 bundle, not yet checked against a live response: =isUsingOverage = unified-status == "rejected" && overage-status in {allowed, allowed_warning}=) to the windows ah-account-limits already records from =anthropic-ratelimit-unified-*= headers: a plan window holds (=exhausted_window=, the rule the proxy's reset fallback reads, reused) while the =overage= window (=WindowKind::Overage=, read as a =RateLimitInfo= through =window(account, Overage, "")=) does not; =None= (plan state unknown) when no overage window was observed. The default trait method reads the =RateLimitInfo= values (=info_holds=, the in-memory =exhausted_window= predicate factored out); =StoreLimitSnapshots= overrides it to read the stored statuses, which keep a provider =rejected= that carries no share. A subscription in =usage-credits= is identified as the "Claude Code, API key, cloud provider, or plan usage credits" row through a rule with =request_ttl = "ignored"=, so the plan, not the anchor's 1 h directive, sets the 5-minute lifetime; unknown plan state is the documented within-plan default.
+    - Deadline: sliding = anchor + lifetime; fixed = provider expiry (source provider, confidence exact) or the first session-tied use of the same =cachedContent= + lifetime (confidence estimated: the creation time is not on the wire); reads never move it. Idle compaction (the row's =idle_compaction=, lifetime 3600, prefix >= 200,000 tokens, version >= 2.1.286 or unknown) brings it to anchor + 3240 s. Invalidation: changes after the anchor and at or before =now= are applied in time order; a compaction always invalidates, and otherwise the session is cold from the last change when the resulting model (normalised), effort, tool set or agent version differs from the anchor's (a change reverted before the next turn invalidates nothing); the deadline becomes that time.
+    - State: cold when nothing is stored, invalidated, or now >= deadline; expiring when less than the reach margin is left; else warm. Neutral rows: neutral, no deadline or stake. Capacity rows: no deadline; warm unless another session used the model on the server after the anchor (then unknown). No session-tied request, or no matching row: unknown.
+    - Confidence from the class (exact and neutral → exact; estimated and capacity → estimated; learned → learned), lowered for a fixed expiry without the provider's expireTime and raised to exact with it. Source: provider, learned (fit used) or capture; agent and activity are reserved for M3 / M2.
+    - Stake: token surfaces =round(prefix × (cold − warm))= with =PriceTable::rates= for the anchor's model and date; cold is the write multiplier of the lifetime tier (3600 → 1h, 300 → 5m, else the provider's default, falling back by the table's own rules), warm the read multiplier; prefix = the anchor's whole prompt (=UsageBreakdown::prompt=). Unpriced models and neutral rows: none. Latency rows: =PrefillSeconds(prefix / prefill rate)= when a rate was observed. =CacheWarmth= deliberately does not derive =Serialize= (it carries the stake); its enums do, for M2's contract.
+    - Learned fit (=fit_learned_lifetime=): samples of the same surface and normalised model, at least =MIN_LEARNED_SAMPLES= (20); the threshold T ("hit iff gap <= T") with the fewest misclassified samples, ties to the shorter T.
+    - =RequestShape::from_request= reads =thinking=, =output_config.effort=, =reasoning=, =reasoning_effort= and =generationConfig.thinkingConfig= (canonically serialised with the prefix fingerprint's =canonical=, now =pub(crate)=) and fingerprints the =tools= array with the same hash chain, seeded without a model.
+    - crates/ah-llm-cost/src/prompt.rs: an OpenAI-compatible request's =cache_control= on a content PART (Alibaba Model Studio / Qwen's explicit cache) is now recorded as a breakpoint of that message, so the explicit Alibaba row can be identified; the prefix fingerprint is unchanged (=canonical= already strips =cache_control=), and OpenAI-dialect cache points are unaffected. Unit test =a_cache_control_on_an_openai_compatible_content_part_is_a_breakpoint=.
+    - Spec changes: specs/3rd-Party-Agents/Prompt-Caching.md, OpenRouter's Class cell "as upstream, capped" → "estimated (as upstream, capped)" (see Deviations); specs/Inbox-Prioritization.md § Surface identification describes the match dimensions, the cost and fork keep-warm fields and the loader's refusals.
+    - Test runs (2026-10-24, through scripts/run-test-suite.sh): ah-llm-cost 38/38; ah-credentials, ah-analytics and ah-llm-cost together 601/604 — the 3 failures are ah-credentials::config_precedence_integration (=test_config_precedence_repo_over_user=, =..._user_over_system=, =test_credentials_config_extraction_from_merged_config=, "missing path: credentials"), which fail identically with ah-credentials' types.rs at HEAD; after review 1, ah-llm-cost, ah-credentials and ah-account-limits together 617/620, the same 3 failures (ah-credentials' types.rs is now at HEAD and its tests directory untouched); llm-api-proxy + ah-active-proxy 1025/1026 — =test_muse_capture_harness_records_first_inference_request= compares the installed Muse binary's tool set with a committed fixture and does not touch ah-llm-cost. cargo fmt and clippy -D warnings (all targets) clean for ah-llm-cost and ah-credentials.
+
+*** Key Source Files
+    - crates/ah-llm-cost/data/cache-surfaces.toml - the surface catalog (header documents every field)
+    - crates/ah-llm-cost/src/surfaces.rs - =SurfaceCatalog= loader and validation, =SurfaceKey=, =MatchRule= matching and overlap, =PlanState=, =AgentVersion=
+    - crates/ah-llm-cost/src/surfaces_tests.rs - mirror and rejection tests, glob, identification and version-range unit tests
+    - crates/ah-llm-cost/src/warmth.rs - =warmth=, =CacheWarmth=, =SessionObservations=, =RequestShape=, =fit_learned_lifetime=, =ReachMargin=
+    - crates/ah-llm-cost/src/warmth_tests.rs - the table-driven per-row test and the anchor, fixed-expiry, invalidation, plan-flip and learned-fit tests
+    - crates/ah-llm-cost/tests/warmth_recorded_requests.rs - the estimate from the recorded Claude Code request bytes
+    - crates/ah-llm-cost/src/prompt.rs - content-part =cache_control= breakpoints for OpenAI-compatible requests
+    - crates/ah-credentials/src/account_limits/snapshot.rs - =LimitSnapshotSource::draws_on_usage_credits= (the overage-window signal) and its unit test =test_draws_on_usage_credits_from_the_overage_window=
+    - specs/3rd-Party-Agents/Prompt-Caching.md - the lifetime table the catalog mirrors
+
+*** Outstanding Tasks
+    - [ ] The catalog's hosts are the providers' documented API endpoints; the dossiers name few of them. Confirm from captures the hosts of Alibaba's Coding Plan (=coding*.dashscope.aliyuncs.com=), Kimi Code (=api.kimi.com=), Jules (=jules.googleapis.com=), the OpenHands provider and Cursor before relying on those rows; until then a session on another host is =unknown=, not misfiled.
+    - [ ] Effort changes always invalidate (as the spec says), although the Anthropic dossier (§ 4.4) notes effort changes do not break the cache on 5.5-family and Fable 5.1 models; settle against the spec and add a catalog field if confirmed.
+    - [ ] Kimi K3's lifetime is "locked at first write": a later request asking for another TTL does not change it. The estimate uses the anchor request's directive.
+    - [ ] Rows the table gives two model-dependent lifetimes (Copilot: 1 h, 24 h for OpenAI models; Cursor: 5 min on Claude, 30 on GPT-5.6) use the shorter one; per-rule lifetimes would need a catalog field.
+    - [ ] The catalog has no =activity-margin= yet: M2's activity-only source adds it with its first consumer.
+
+*** Deviations
+    - specs/3rd-Party-Agents/Prompt-Caching.md: OpenRouter's Class cell read "as upstream, capped", which is none of the five timer classes the table defines and the catalog needs one per row. It now reads "estimated (as upstream, capped)": the deadline follows from documented rules (the upstream's lifetime, capped at 10 minutes) but the upstream is not known from the host. The catalog row uses a 5-minute default and a 10-minute cap.
+    - "A RateLimitInfo showing usage credits": no single =RateLimitInfo= says it, since the per-window value has no status or overage field. The signal is the pair Claude Code itself reads: the account's =overage= window (recorded by ah-account-limits from =anthropic-ratelimit-unified-overage-*=) still allowing while a plan window is spent, both read as the account's =RateLimitInfo= windows through =LimitSnapshotSource= (=draws_on_usage_credits=). The warmth function receives the result as =PlanState=, not the =RateLimitInfo= itself: the deriving method lives in ah-credentials and ah-llm-cost has ah-credentials and ah-account-limits only as dev-dependencies, so the library stays free of the credentials stack (ah-analytics and ah-active-proxy, which depend on ah-llm-cost, do not pull in ah-credentials). Through =RateLimitInfo= alone, an overage =rejected= without a utilization share is not visible (the type keeps no status), so the default method would read it as open; and an =other= window such as =slow-budget= at 100 % with a reset ahead counts as a spent plan in the default method, while the store records its status as =unknown= and holds nothing. Production reads the store source, which reads the stored statuses; only the in-memory source uses the default. specs/Inbox-Prioritization.md § Surface identification now names the overage window and the rule.
+    - =CacheWarmth.surface= and =CacheWarmth.source= are =Option=s (the spec's sketch shows them bare): an =unknown= session has no row and nothing to estimate from. =neutral= rows report confidence exact and =capacity= rows estimated, since the spec's confidence enum has no value for "no deadline".
 
 *** Modules to Study & Entry Points
     - crates/ah-llm-cost/src/classify.rs - CacheClassifier, PrefixState::expiry, CacheClassifier::observe; the warmth function reuses its prefix tracking and refresh rules
     - crates/ah-llm-cost/src/observation.rs - CacheObservation (directives and fingerprint chain)
     - crates/ah-llm-cost/src/usage.rs - normalize_usage and UsageBreakdown (cache read and write by tier)
     - crates/ah-llm-cost/src/prices.rs and crates/ah-llm-cost/data/price-table.toml - multipliers by lifetime tier
-    - crates/ah-credentials/src/types.rs - RateLimitInfo, for the plan-state flip
+    - crates/ah-credentials/src/account_limits/snapshot.rs - LimitSnapshotSource (window, exhausted_window), for the plan-state flip; crates/ah-account-limits/src/headers.rs records the overage window
     - specs/3rd-Party-Agents/Prompt-Caching.md, section Cache Lifetime by Surface - the rows the catalog mirrors
     - docs/research/Prompt-Cache-Lifetimes/ - evidence per row
 

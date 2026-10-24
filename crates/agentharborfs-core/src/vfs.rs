@@ -8781,6 +8781,92 @@ impl FsCore {
         }
     }
 
+    /// [`Self::mknod`] in a specific branch — what a FUSE host's `MKNOD`
+    /// under `/branches/<id>/` makes.
+    ///
+    /// Like the other branch-explicit calls that make a name, the parent is
+    /// resolved in `branch` and copied up first when only the lower layer
+    /// has it ([`Self::resolve_dir_for_new_name_in_branch`]). Before
+    /// 2026-10-24 the FUSE host sent every `MKNOD` to [`Self::mknod`], which
+    /// resolves the path against the calling process's branch, so a `mkfifo`
+    /// (or a `mknod` of a regular file) through `/branches/<id>/` failed
+    /// `ENOENT` — the path, `branches/<id>/…`, names nothing there.
+    pub fn mknod_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        mode: u32,
+        dev: u64,
+    ) -> FsResult<()> {
+        let file_type = mode & platform::S_IFMT;
+        let kind = match file_type {
+            t if t == 0 || t == platform::S_IFREG => {
+                let opts = OpenOptions {
+                    create: true,
+                    write: true,
+                    ..Default::default()
+                };
+                let handle = self.create_in_branch(branch, pid, path, &opts)?;
+                let set_mode = self.set_mode_in_branch(branch, pid, path, mode & 0o7777);
+                self.close(pid, handle)?;
+                return set_mode;
+            }
+            t if t == platform::S_IFIFO => SpecialNodeKind::Fifo,
+            t if t == platform::S_IFCHR => SpecialNodeKind::CharDevice { dev },
+            t if t == platform::S_IFBLK => SpecialNodeKind::BlockDevice { dev },
+            t if t == platform::S_IFSOCK => SpecialNodeKind::Socket,
+            _ => return Err(FsError::Unsupported),
+        };
+
+        let user_opt = self.user_for_process(pid);
+        if self.resolve_path_impl(branch, path, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let parent_id =
+            self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
+        self.ensure_parent_dir_allows_creation(branch, pid, parent_id)?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(branch, &parent_id).ok_or(FsError::NotFound)?;
+            if let NodeKind::Directory { children } = &parent_node.kind {
+                if crate::casefold::contains_key(children, name, self.case_sensitivity()) {
+                    return Err(FsError::AlreadyExists);
+                }
+            } else {
+                return Err(FsError::NotADirectory);
+            }
+        }
+
+        let node_id = self.create_special_node(branch, kind)?;
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(branch, &node_id) {
+                node.mode = mode & 0o7777;
+                if let Some(user) = &user_opt {
+                    node.uid = user.uid;
+                    node.gid = user.gid;
+                }
+            }
+        }
+
+        self.link_child_into_parent(branch, parent_id, name, node_id)?;
+        // A name deleted from the lower layer earlier is visible again now.
+        self.clear_whiteout_in_branch(branch, path);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
     /// Open `path` and return a handle.  When the path resolves
     /// to a lower-layer entry, this triggers `copy_up_from_lower`
     /// *even for read-only opens* — that is intentional and the

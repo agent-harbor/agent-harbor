@@ -7176,8 +7176,17 @@ exit {}
         Ok(())
     }
 
-    /// Tests explicit dirty starting-point mode accepts a dirty repo without
-    /// sweeping pre-existing staged changes into the task metadata commit.
+    /// An explicit dirty starting point continues from the working copy as it
+    /// is, staged changes included, and never sweeps them into a commit.
+    ///
+    /// Since task files were retired (328e73b25) the only commit `ah task
+    /// create` makes is the metadata-only one, which is not path-limited, so
+    /// the clean-tree guard applies whenever that commit is asked for — under
+    /// a dirty starting point too. So: with metadata commits (the default) the
+    /// launch is refused before anything changes; without them it succeeds,
+    /// the task branch carries no commit, and the staged change is still
+    /// staged. This test used to expect the first case to succeed, which was
+    /// the pre-328e73b25 behaviour.
     #[test]
     fn integration_test_dirty_starting_point_preserves_staged_changes() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -7194,75 +7203,102 @@ exit {}
             "integration_test_dirty_starting_point_preserves_staged_changes-{}-{timestamp}.log",
             std::process::id(),
         ));
+        let mut evidence = String::new();
 
-        let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
+        let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         fs::write(repo_dir.path().join("foo.txt"), "foo")?;
         Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
 
-        let status_before_output = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&repo_dir)
-            .output()?;
-        let status_before = String::from_utf8(status_before_output.stdout)?;
+        let git = |args: &[&str]| -> Result<String> {
+            let output = Command::new("git").args(args).current_dir(&repo_dir).output()?;
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        let status_before = git(&["status", "--porcelain"])?;
+        assert_eq!(status_before, "A  foo.txt\n");
 
-        let output = Command::new(get_ah_binary_path())
-            .args([
-                "task",
-                "create",
-                "dirty-starting-point",
-                "--prompt",
-                "task",
-                "--push-to-remote",
-                "false",
-                "--starting-point",
-                "dirty",
-                "--non-interactive",
-                "--yes",
-            ])
-            .current_dir(repo_dir.path())
-            .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "echo")
-            .env("SSH_ASKPASS", "echo")
-            .env("AH_HOME", ah_home_dir.path())
-            .output()?;
+        let create = |evidence: &mut String,
+                      branch: &str,
+                      metadata_commits: &str|
+         -> Result<bool> {
+            let output = Command::new(get_ah_binary_path())
+                .args([
+                    "task",
+                    "create",
+                    branch,
+                    "--prompt",
+                    "task",
+                    "--push-to-remote",
+                    "false",
+                    "--starting-point",
+                    "dirty",
+                    "--create-metadata-commits",
+                    metadata_commits,
+                    "--non-interactive",
+                    "--yes",
+                ])
+                .current_dir(repo_dir.path())
+                .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "echo")
+                .env("SSH_ASKPASS", "echo")
+                .env("AH_HOME", ah_home_dir.path())
+                .output()?;
+            evidence.push_str(&format!(
+                "== {branch} (metadata commits: {metadata_commits}) status={:?}\nstdout:\n{}\nstderr:\n{}\n",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            ));
+            fs::write(&log_path, &*evidence)?;
+            Ok(output.status.success())
+        };
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        fs::write(
-            &log_path,
-            format!(
-                "status={:?}\nstdout:\n{}\nstderr:\n{}",
-                output.status, stdout, stderr
-            ),
-        )?;
-
+        // A metadata commit is not path-limited: refused, nothing changed.
         assert!(
-            output.status.success(),
-            "dirty starting point should allow dirty task creation; log={}",
+            !create(&mut evidence, "dirty-with-metadata", "yes")?,
+            "a metadata commit over a dirty working copy must be refused; log={}",
+            log_path.display()
+        );
+        assert!(
+            evidence.contains("uncommitted or staged changes"),
+            "refused for another reason; log={}",
+            log_path.display()
+        );
+        assert_eq!(git(&["status", "--porcelain"])?, status_before);
+        assert_eq!(git(&["branch", "--show-current"])?.trim(), "main");
+        assert!(
+            git(&["branch", "--list", "dirty-with-metadata"])?.trim().is_empty(),
+            "the refused launch left its branch behind; log={}",
             log_path.display()
         );
 
-        let status_after_output = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&repo_dir)
-            .output()?;
-        let status_after = String::from_utf8(status_after_output.stdout)?;
+        // Without one, the dirty starting point is accepted as it is.
+        assert!(
+            create(&mut evidence, "dirty-starting-point", "no")?,
+            "a dirty starting point without metadata commits must be accepted; log={}",
+            log_path.display()
+        );
         assert_eq!(
+            git(&["status", "--porcelain"])?,
             status_before,
-            status_after,
-            "pre-existing staged changes must be preserved; log={}",
+            "pre-existing staged changes must stay staged; log={}",
             log_path.display()
         );
-
-        assert_task_branch_created_integration(
-            repo_dir.path(),
-            remote_dir.path(),
-            "dirty-starting-point",
-            false,
-        )?;
+        assert_eq!(
+            git(&["rev-list", "--count", "main..dirty-starting-point"])?.trim(),
+            "0",
+            "no commit may be made on the task branch; log={}",
+            log_path.display()
+        );
+        assert!(
+            git(&["show", "--name-only", "--format=", "dirty-starting-point"])?
+                .lines()
+                .all(|file| file != "foo.txt"),
+            "the staged change was committed; log={}",
+            log_path.display()
+        );
 
         Ok(())
     }

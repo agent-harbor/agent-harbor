@@ -4105,6 +4105,166 @@ export interface RevenueMetrics {
 }
 
 // =============================================================================
+// Breakage Triage Types (Breakage-Ingestion-API.md, milestone BI6)
+// =============================================================================
+//
+// The response and request bodies of the operator triage routes
+// `/operator/v1/breakage/*` (specs/Breakage-Ingestion-API.md § Operator REST).
+// They mirror the serde types of
+// `platform/crates/ah-breakage-ingest/src/triage/model.rs` member for member
+// (snake_case, as on the wire). Every string a group carries is either a
+// member of the report contract's closed vocabulary, a version, a time, a
+// maintainer's own note, or an `https://` issue link: reports hold no free
+// text, so nothing else exists to display.
+
+/** A group's triage status (spec § Lifecycle). */
+export type BreakageGroupStatus = 'open' | 'acknowledged' | 'resolved' | 'ignored' | 'regressed';
+
+/** The list orders; every order is descending, ties broken by the group id. */
+export type BreakageSortKey = 'last_seen' | 'first_seen' | 'reporters' | 'occurrences';
+
+/** One changed field of a group's shape. */
+export interface BreakageChangedField {
+  /** The field path (registry-closed grammar, dynamic positions as `*`). */
+  path: string;
+  /** What the parser expected. */
+  expected: string;
+  /** What it observed. */
+  observed: string;
+}
+
+/** A breakage group as the list and the detail show it. */
+export interface BreakageGroupSummary {
+  /** The group id (a UUID). */
+  id: string;
+  subsystem: string;
+  provider: string;
+  collection_path: string;
+  surface: string;
+  variant: string;
+  error_class: string;
+  /** 32 hex digits identifying the shape (computable from `changed_fields`). */
+  shape_fingerprint: string;
+  changed_fields: BreakageChangedField[];
+  status: BreakageGroupStatus;
+  /** When the status last changed (RFC 3339, UTC). */
+  status_changed_at: string;
+  /** The operator subject that changed it; `null` when the service did. */
+  status_changed_by: string | null;
+  /** The first version carrying the fix, when resolved with one. */
+  fixed_in_version: string | null;
+  /** When an ignored group may reopen (RFC 3339, UTC). */
+  ignored_until: string | null;
+  /** The linked issue (`https://`, no query or fragment). */
+  issue_url: string | null;
+  regression_count: number;
+  /** The earliest reported hour (RFC 3339, UTC, a whole hour). */
+  first_seen_at: string;
+  /** The latest reported hour (RFC 3339, UTC, a whole hour). */
+  last_seen_at: string;
+  /** A lower bound: each report contributes a power of ten. */
+  occurrences_at_least: number;
+  /** Accepted reports. */
+  reports: number;
+  /** Distinct reporters of the current and previous epoch. */
+  distinct_reporters: number;
+  /** Of those, the ones registered at least 72 hours before they reported. */
+  distinct_established_reporters: number;
+}
+
+/** A page of groups: `{ items, next_cursor }`. */
+export interface BreakageGroupList {
+  items: BreakageGroupSummary[];
+  /** Pass as `cursor` for the next page; `null` on the last page. */
+  next_cursor: string | null;
+}
+
+/** One row of a group's per-day, per-version breakdown. */
+export interface BreakageDailyBreakdown {
+  /** The UTC day (`YYYY-MM-DD`). */
+  day: string;
+  app_version: string;
+  component: string;
+  os_family: string;
+  component_version: string | null;
+  /** A lower bound of the occurrences that day. */
+  occurrences_at_least: number;
+  reports: number;
+}
+
+/** A maintainer's note on a group. */
+export interface BreakageNote {
+  id: number;
+  /** The operator subject that wrote it. */
+  author: string;
+  body: string;
+  /** RFC 3339, UTC. */
+  created_at: string;
+}
+
+/** One maintainer status change, from the audit log. */
+export interface BreakageStatusChange {
+  at: string;
+  operator_id: string;
+  old_status: BreakageGroupStatus;
+  new_status: BreakageGroupStatus;
+  reason: string | null;
+}
+
+/** A distinct reporter of the current or previous epoch (`breakage.revoke` only). */
+export interface BreakageReporter {
+  /** 32 lower-case hex digits. */
+  reporter_hash: string;
+  epoch: number;
+  established: boolean;
+  /** `YYYY-MM-DD`. */
+  first_seen_on: string;
+}
+
+/** One group with everything the triage detail shows. */
+export interface BreakageGroupDetail extends BreakageGroupSummary {
+  /** The latest day first. */
+  daily: BreakageDailyBreakdown[];
+  /** Oldest first. */
+  notes: BreakageNote[];
+  /** Oldest first. */
+  history: BreakageStatusChange[];
+  /** Present only for a caller holding `breakage.revoke`. */
+  reporters?: BreakageReporter[];
+}
+
+/** The filters, sort and page of `GET /operator/v1/breakage/groups`. */
+export interface BreakageGroupQuery {
+  /** Any of these statuses (empty or absent: all). */
+  status?: BreakageGroupStatus[];
+  subsystem?: string;
+  provider?: string;
+  collection_path?: string;
+  surface?: string;
+  error_class?: string;
+  /** Groups with a report from this version. */
+  app_version?: string;
+  /** RFC 3339: groups whose latest reported hour is at or after it. */
+  seen_since?: string;
+  sort?: BreakageSortKey;
+  cursor?: string;
+  /** 1 to 100 (server default 50). */
+  limit?: number;
+}
+
+/**
+ * The body of `PATCH /operator/v1/breakage/groups/{id}`. `fixed_in_version`
+ * only with `status: 'resolved'`, `ignored_until` only with `status: 'ignored'`.
+ */
+export interface BreakageGroupPatch {
+  status?: BreakageGroupStatus;
+  fixed_in_version?: string;
+  ignored_until?: string;
+  /** A URL to set the link, `null` to clear it, absent to leave it. */
+  issue_url?: string | null;
+}
+
+// =============================================================================
 // Memory Types
 // =============================================================================
 
