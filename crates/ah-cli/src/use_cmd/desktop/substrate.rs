@@ -314,6 +314,26 @@ pub(crate) fn teardown_binding() -> Result<GuiAssert> {
     )?)
 }
 
+/// A binding of its own for an agent-owned (`--lifetime owner`) session
+/// (spec § "Sessions"): always the serve transport over a `--stdio` daemon
+/// that is this process's child, never the shared [`binding`] and never a
+/// socket of another daemon, whatever `AH_GUIASSERT_TRANSPORT` and
+/// `AH_GUIASSERT_SOCKET` say. GuiAssert ties an owner session to its
+/// client's connection, so the session ends when this process does, however
+/// it ends: a killed process closes the daemon's standard input, and the
+/// daemon stops the session (GuiAssert spec §8.7). The other `AH_GUIASSERT_*`
+/// variables apply as for every binding.
+pub(crate) fn owner_binding() -> Result<GuiAssert> {
+    let default_state_dir = super::session::metadata_dir().join("guiassert");
+    let mut config = ah_desktop_guiassert::GuiAssertConfig::from_env(
+        TransportKind::Serve,
+        Some(default_state_dir),
+    )?;
+    config.transport = TransportKind::Serve;
+    config.socket = None;
+    Ok(GuiAssert::new(config))
+}
+
 /// Run a blocking binding call off the async runtime.
 pub(crate) async fn blocking<T, F>(call: F) -> Result<T, GuiAssertError>
 where

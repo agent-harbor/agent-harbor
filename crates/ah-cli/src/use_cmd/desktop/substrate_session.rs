@@ -565,6 +565,220 @@ fn accessibility_handle(session: &Session) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Agent-owned sessions (`ah agent start --with-desktop`)
+// ---------------------------------------------------------------------------
+
+/// The desktop of an agent-owned Agent Harbor session on the GuiAssert
+/// substrate (spec § "Sessions"), held by the `ah agent start` process for as
+/// long as the agent runs.
+///
+/// GuiAssert starts it as a `--lifetime owner` session on a serve daemon that
+/// is this process's own `--stdio` child ([`super::substrate::owner_binding`]),
+/// so its lifetime is bound three ways:
+///
+/// * an orderly end (the agent exits, an error unwinds) drops this value,
+///   which removes the registry entry, stops the desktop and shuts the
+///   daemon down;
+/// * this process killed outright (`SIGKILL`) closes the daemon's standard
+///   input, and GuiAssert stops every owner session of the closed connection
+///   (GuiAssert spec §8.7);
+/// * should the daemon die with it before it can, the owner record names
+///   this process, so the next orphan sweep ([`reap_orphaned_desktops`])
+///   stops the desktop.
+///
+/// Agent Harbor keeps the policy as for `session new`: the `sessionId` (also
+/// the GuiAssert session's name), the registry entry (owned by this process,
+/// never idle-reaped) and the `DesktopSession` metadata.
+pub(crate) struct AgentOwnedDesktop {
+    ga: GuiAssert,
+    ah_id: String,
+    session: Session,
+    /// Whether GuiAssert started a desktop for it (`false` for a `local`
+    /// session, which attaches to `host` and never stops it).
+    started: bool,
+    registered: bool,
+    metadata_path: Option<std::path::PathBuf>,
+}
+
+/// The environment an agent-owned session hands to the agent: the
+/// variables to set and the ones the agent must not inherit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentDesktopEnv {
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+}
+
+/// Where the agent's own `ah desktop` processes (its desktop MCP server
+/// among them) must look for the state this session lives in. Pinned in the
+/// agent's environment because `Session.env` replaces `XDG_RUNTIME_DIR` (and
+/// with it the default registry directory) with the session's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentDesktopState {
+    pub registry_dir: Option<std::path::PathBuf>,
+    pub metadata_dir: std::path::PathBuf,
+    pub guiassert_state_dir: Option<std::path::PathBuf>,
+    /// `AH_GUIASSERT_BIN`, when one is configured (otherwise the agent
+    /// resolves `guiassert` on its `PATH`, as this process did).
+    pub guiassert_bin: Option<std::path::PathBuf>,
+}
+
+/// The agent's environment for Agent Harbor session `ah_id` on GuiAssert
+/// session `session` (pure, for testing): `Session.env`, then Agent Harbor's
+/// own targeting variables (the session, the substrate, and `state`), and
+/// `Session.envUnset` minus anything set (change request C6).
+pub(crate) fn agent_desktop_env(
+    ah_id: &str,
+    session: &Session,
+    state: &AgentDesktopState,
+) -> AgentDesktopEnv {
+    let mut set: Vec<(String, String)> =
+        session.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let path = |p: &std::path::Path| p.display().to_string();
+    set.push(("AH_DESKTOP_SESSION".to_string(), ah_id.to_string()));
+    set.push((
+        super::substrate::SUBSTRATE_ENV.to_string(),
+        "guiassert".to_string(),
+    ));
+    if let Some(dir) = &state.registry_dir {
+        set.push(("AH_AUTOMATION_SESSIONS_DIR".to_string(), path(dir)));
+    }
+    set.push((
+        "AH_DESKTOP_SESSION_METADATA_DIR".to_string(),
+        path(&state.metadata_dir),
+    ));
+    if let Some(dir) = &state.guiassert_state_dir {
+        set.push((
+            ah_desktop_guiassert::config::STATE_DIR_ENV.to_string(),
+            path(dir),
+        ));
+    }
+    if let Some(bin) = &state.guiassert_bin {
+        set.push((ah_desktop_guiassert::config::BIN_ENV.to_string(), path(bin)));
+    }
+    let unset = session
+        .env_unset
+        .iter()
+        .filter(|name| !set.iter().any(|(k, _)| k == *name))
+        .cloned()
+        .collect();
+    AgentDesktopEnv { set, unset }
+}
+
+impl AgentOwnedDesktop {
+    /// Start the agent-owned desktop: `session-start --lifetime owner --name
+    /// <sessionId>` over this process's own serve daemon (a `local` session
+    /// attaches to `host` instead), then register it and write its metadata.
+    /// Anything that fails after the start stops the desktop again.
+    pub(crate) fn start(session_name: Option<&str>) -> Result<Self> {
+        let kind = session_kind(DesktopSessionBackend::from_env())?;
+        reap_orphaned_desktops();
+        super::session::ensure_unique_name(session_name)?;
+        let ga = super::substrate::owner_binding()?;
+        let ah_id = super::session::new_session_id();
+        let session = match kind {
+            Some(kind) => ga.session_start(&SessionStartRequest {
+                name: Some(ah_id.clone()),
+                lifetime: Lifetime::Owner,
+                ..SessionStartRequest::new(kind)
+            })?,
+            None => ga.session_info(HOST_SESSION)?,
+        };
+        let started = kind.is_some();
+        // From here on dropping `desktop` undoes everything done so far.
+        let mut desktop = Self {
+            ga,
+            ah_id,
+            session,
+            started,
+            registered: false,
+            metadata_path: None,
+        };
+        if started {
+            // This process stops the desktop; if it dies first, the record
+            // makes the desktop an orphan for the next sweep.
+            record_owner(&desktop.ah_id, &desktop.session.id);
+        }
+        check_started_session(
+            &desktop.session,
+            if started {
+                &desktop.ah_id
+            } else {
+                HOST_SESSION
+            },
+        )?;
+        if started && desktop.session.lifetime != Lifetime::Owner {
+            bail!(
+                "GuiAssert started session `{}` with a detached lifetime; an agent-owned \
+                 desktop must end with the agent (`--lifetime owner`)",
+                desktop.session.id
+            );
+        }
+
+        let artifacts_dir = super::session::desktop_session_artifacts_dir(&desktop.ah_id);
+        std::fs::create_dir_all(&artifacts_dir)
+            .with_context(|| format!("create desktop artifacts dir {}", artifacts_dir.display()))?;
+        super::session::save_metadata(&session_metadata(
+            &desktop.ah_id,
+            &desktop.session,
+            &artifacts_dir.display().to_string(),
+        ))?;
+        desktop.metadata_path = Some(super::session::metadata_path(&desktop.ah_id));
+        super::session::register_current_process_guiassert_session(
+            &desktop.ah_id,
+            session_name.map(ToOwned::to_owned),
+            &desktop.session.id,
+        )?;
+        desktop.registered = true;
+        Ok(desktop)
+    }
+
+    /// The Agent Harbor session id.
+    pub(crate) fn session_id(&self) -> &str {
+        &self.ah_id
+    }
+
+    /// The environment to hand to the agent (see [`agent_desktop_env`]).
+    pub(crate) fn agent_env(&self) -> AgentDesktopEnv {
+        let config = self.ga.config();
+        let state = AgentDesktopState {
+            registry_dir: ah_automation_sessions::runtime_dir().ok(),
+            metadata_dir: super::session::metadata_dir(),
+            guiassert_state_dir: config.state_dir.clone(),
+            guiassert_bin: (config.binary
+                != std::path::Path::new(ah_desktop_guiassert::config::DEFAULT_BINARY))
+            .then(|| config.binary.clone()),
+        };
+        agent_desktop_env(&self.ah_id, &self.session, &state)
+    }
+}
+
+impl Drop for AgentOwnedDesktop {
+    fn drop(&mut self) {
+        if self.registered {
+            super::session::unregister_session(&self.ah_id);
+        }
+        if self.started {
+            match stop_desktop_with(&self.ga, &self.session.id) {
+                // A desktop known stopped forgets its owner record; one that
+                // could not be stopped stays an orphan for the next sweep.
+                Ok(()) => forget_session(&self.ah_id, &self.session.id),
+                Err(error) => eprintln!(
+                    "warning: stopping GuiAssert session {}: {error:#}",
+                    self.session.id
+                ),
+            }
+        }
+        // Closing the connection also stops any owner session left behind.
+        if let Err(error) = self.ga.shutdown(false) {
+            eprintln!("warning: shutting down the GuiAssert serve daemon: {error}");
+        }
+        if let Some(path) = &self.metadata_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // session list / info, and stopping
 // ---------------------------------------------------------------------------
 
@@ -1056,5 +1270,67 @@ mod tests {
         assert_eq!(ah_state(Some(&running), false), "ready");
         assert_eq!(ah_state(Some(&running), true), "degraded");
         assert_eq!(ah_state(None, false), "stopped");
+    }
+
+    #[test]
+    fn the_agent_gets_session_env_minus_env_unset_and_agent_harbors_targeting() {
+        let session: Session = serde_json::from_value(json!({
+            "id": "d-agentowned01", "name": "d-agentowned01", "kind": "headless",
+            "backend": "linux-sway", "platform": "linux", "state": "running",
+            "stateReason": null, "lifetime": "owner",
+            "isolation": {"pixels": true, "input": true, "clipboard": true},
+            "displays": [], "env": {"WAYLAND_DISPLAY": "wayland-1",
+              "XDG_RUNTIME_DIR": "/run/user/1000/ga-y",
+              "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/ga-y/bus"},
+            // `XDG_RUNTIME_DIR` is set by the session, so it is never also
+            // removed, whatever envUnset says.
+            "envUnset": ["DISPLAY", "NO_AT_BRIDGE", "XDG_RUNTIME_DIR"], "vnc": null,
+            "backends": {"capture": "linux-wlr", "tree": "linux-atspi", "input": "linux-wlr-virtual"},
+            "createdAt": "2026-10-24T00:00:00Z", "hostPid": 42
+        }))
+        .unwrap();
+        let state = AgentDesktopState {
+            registry_dir: Some("/run/user/1000/agent-harbor".into()),
+            metadata_dir: "/tmp/ah-desktop-session-metadata".into(),
+            guiassert_state_dir: Some("/tmp/ah-desktop-session-metadata/guiassert".into()),
+            guiassert_bin: None,
+        };
+        let env = agent_desktop_env("d-agentowned01", &session, &state);
+        let get = |k: &str| env.set.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("WAYLAND_DISPLAY"), Some("wayland-1"));
+        assert_eq!(get("XDG_RUNTIME_DIR"), Some("/run/user/1000/ga-y"));
+        assert_eq!(
+            get("DBUS_SESSION_BUS_ADDRESS"),
+            Some("unix:path=/run/user/1000/ga-y/bus")
+        );
+        assert_eq!(get("AH_DESKTOP_SESSION"), Some("d-agentowned01"));
+        assert_eq!(get("AH_DESKTOP_SUBSTRATE"), Some("guiassert"));
+        // Pinned, because the session's XDG_RUNTIME_DIR would move the
+        // default registry directory.
+        assert_eq!(
+            get("AH_AUTOMATION_SESSIONS_DIR"),
+            Some("/run/user/1000/agent-harbor")
+        );
+        assert_eq!(
+            get("AH_GUIASSERT_STATE_DIR"),
+            Some("/tmp/ah-desktop-session-metadata/guiassert")
+        );
+        assert_eq!(get("AH_GUIASSERT_BIN"), None, "the PATH lookup is kept");
+        assert_eq!(
+            env.unset,
+            vec!["DISPLAY".to_string(), "NO_AT_BRIDGE".to_string()]
+        );
+        let with_bin = agent_desktop_env(
+            "d-agentowned01",
+            &session,
+            &AgentDesktopState {
+                guiassert_bin: Some("/opt/guiassert/bin/guiassert".into()),
+                ..state
+            },
+        );
+        assert!(with_bin.set.contains(&(
+            "AH_GUIASSERT_BIN".to_string(),
+            "/opt/guiassert/bin/guiassert".to_string()
+        )));
     }
 }

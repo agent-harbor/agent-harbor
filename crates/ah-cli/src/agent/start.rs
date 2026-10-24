@@ -7764,6 +7764,16 @@ impl AgentStartArgs {
         } else {
             None
         };
+        // The variables the agent must not inherit from this process
+        // (GuiAssert's `Session.envUnset`, specs/Computer-Use/GuiAssert-Substrate.md
+        // § "Sessions"; empty on the native substrate and without a desktop).
+        // Removed from the prepared agent command on both Linux launch paths
+        // that keep the lifecycle alive: the namespace sandbox and spawn+wait.
+        #[cfg(target_os = "linux")]
+        let desktop_env_unset: Vec<String> = _desktop_lifecycle
+            .as_ref()
+            .map(crate::use_cmd::desktop::lifecycle::DesktopSessionLifecycle::env_unset)
+            .unwrap_or_default();
 
         #[cfg(not(target_os = "linux"))]
         if self.with_desktop.is_some() {
@@ -8811,13 +8821,19 @@ impl AgentStartArgs {
                 // request capture's exact --out-dir, including its generated
                 // default, is writable inside the sandbox.
                 tracing::debug!("Linux sandbox: preparing agent launch command");
-                let (cmd, capture_wrapped) = self
+                let (mut cmd, capture_wrapped) = self
                     .prepare_agent_command_with_optional_request_capture(
                         agent.as_ref(),
                         agent_software,
                         config.clone(),
                     )
                     .await?;
+                // The desktop session's `envUnset` (empty without
+                // --with-desktop) is never inherited by the agent; the
+                // sandbox environment built below honours a removed variable.
+                for name in &desktop_env_unset {
+                    cmd.env_remove(name);
+                }
 
                 // Create sandbox configuration from CLI parameters
                 tracing::debug!("Linux sandbox: creating sandbox configuration");
@@ -9769,6 +9785,10 @@ impl AgentStartArgs {
                         config,
                     )
                     .await?;
+                // The desktop session's `envUnset` is never inherited.
+                for name in &desktop_env_unset {
+                    command.env_remove(name);
+                }
                 let mut wait = LaunchWait::prepare(self.adopted_session_row.as_ref()).await?;
                 let mut child = wait.spawn(&mut command).await?;
                 launch_preparation.handoff();
