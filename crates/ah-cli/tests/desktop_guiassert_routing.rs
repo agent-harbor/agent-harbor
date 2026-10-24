@@ -390,6 +390,65 @@ fn e2e_ah_desktop_session_lifecycle_via_guiassert() {
     assert_eq!(ids(&last), vec!["host".to_string()], "{last}");
 }
 
+/// A lifecycle host killed with SIGKILL runs none of its teardown, and the
+/// registry drops its entry silently; the GuiAssert session it owned is an
+/// orphan until Agent Harbor's next sweep (`session list` here) stops it.
+/// Another session, whose host is alive, is untouched.
+#[test]
+fn e2e_ah_desktop_orphan_of_a_killed_host_is_stopped_via_guiassert() {
+    let test = "e2e_ah_desktop_orphan_of_a_killed_host_is_stopped_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let kept = new_session(&mut env, &["--name", "kept-desk", "--idle-timeout", "0"]);
+    let doomed = new_session(&mut env, &["--name", "doomed-desk", "--idle-timeout", "0"]);
+    let (kept_id, doomed_id) = (
+        kept["id"].as_str().expect("id").to_string(),
+        doomed["id"].as_str().expect("id").to_string(),
+    );
+    let private = env.root().join("metadata/guiassert-ah");
+    let owner_record = |id: &str| private.join(format!("owner-{id}.json"));
+    assert!(owner_record(&kept_id).exists() && owner_record(&doomed_id).exists());
+    let host_pid = doomed["pid"].as_u64().expect("host pid");
+    assert!(pid_alive(host_pid));
+    let killed = Command::new("kill")
+        .args(["-KILL", &host_pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    wait_for("the host to die", Duration::from_secs(10), || {
+        !pid_alive(host_pid)
+    });
+
+    // Negative control: nothing has stopped the desktop yet.
+    let (code, info) = env.guiassert("orphan before the sweep", &["session-info", &doomed_id]);
+    assert_eq!(code, Some(0), "{info}");
+    assert_eq!(info["data"]["session"]["state"], "running", "{info}");
+
+    // The sweep: the orphan is stopped and forgotten; the live one is kept.
+    let list = json(&env.ok("session list (sweep)", &["session", "list", "--json"]));
+    let listed: Vec<&str> = list["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(listed, vec![kept_id.as_str()], "{list}");
+    let (code, gone) = env.guiassert("orphan after the sweep", &["session-info", &doomed_id]);
+    assert_eq!(code, Some(3), "the orphan is stopped: {gone}");
+    assert!(!owner_record(&doomed_id).exists());
+    let (code, info) = env.guiassert("kept after the sweep", &["session-info", &kept_id]);
+    assert_eq!(code, Some(0), "{info}");
+    assert_eq!(info["data"]["session"]["state"], "running");
+    assert!(owner_record(&kept_id).exists());
+    assert!(pid_alive(kept["pid"].as_u64().unwrap()));
+
+    // An orderly kill leaves no record behind either.
+    env.ok("session kill kept", &["session", "kill", "kept-desk"]);
+    assert!(!owner_record(&kept_id).exists());
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+}
+
 // ---------------------------------------------------------------------------
 // Recordings
 // ---------------------------------------------------------------------------

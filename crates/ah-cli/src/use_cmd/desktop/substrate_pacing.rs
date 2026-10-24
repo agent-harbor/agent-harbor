@@ -315,18 +315,15 @@ fn desktop_bounds(ga: &GuiAssert) -> Result<Rect, GuiAssertError> {
 // Where Agent Harbor last put the pointer
 // ---------------------------------------------------------------------------
 
-/// The file remembering the pointer of GuiAssert session `session`, or
-/// `None` for a session id that is not a plain file name.
+/// The file remembering the pointer of GuiAssert session `session`, in Agent
+/// Harbor's private GuiAssert directory (`0700`, owned by this user; see
+/// [`super::substrate_session::private_state_dir`]), or `None` for a session
+/// id that is not a plain file name or when that directory is not private.
 fn pointer_file(session: &str) -> Option<PathBuf> {
-    let plain = !session.is_empty()
-        && session.len() <= 128
-        && session.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && !session.starts_with('.');
-    plain.then(|| {
-        super::session::metadata_dir()
-            .join("guiassert-pointer")
-            .join(format!("{session}.json"))
-    })
+    if !super::substrate_session::plain_file_stem(session) {
+        return None;
+    }
+    Some(super::substrate_session::private_state_dir()?.join(format!("pointer-{session}.json")))
 }
 
 /// Remember that Agent Harbor put the pointer of `session` at `at`.
@@ -335,12 +332,19 @@ pub(crate) fn remember_pointer(session: &str, at: Point) {
     let Some(path) = pointer_file(session) else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
+    // Written beside, then renamed over, so a concurrent reader never sees
+    // half a position.
+    let partial = path.with_extension("json.partial");
+    if std::fs::write(&partial, serde_json::json!({ "at": at }).to_string()).is_ok() {
+        let _ = std::fs::rename(&partial, &path);
     }
-    let _ = std::fs::write(&path, serde_json::json!({ "at": at }).to_string());
+}
+
+/// Forget the pointer of `session`, whose desktop has ended.
+pub(crate) fn forget_pointer(session: &str) {
+    if let Some(path) = pointer_file(session) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Where Agent Harbor last put the pointer of `session`, if it remembers.
@@ -431,8 +435,9 @@ mod tests {
     #[test]
     fn the_pointer_is_remembered_per_plain_session_name_only() {
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: this test module's only environment mutation; the
-        // metadata directory is read through it.
+        // SAFETY: nextest runs each test in its own process, so nothing
+        // else reads the environment concurrently; the metadata directory is
+        // read through it.
         unsafe { std::env::set_var("AH_DESKTOP_SESSION_METADATA_DIR", dir.path()) };
         remember_pointer("d-0123456789ab", [12, 34]);
         assert_eq!(recall_pointer("d-0123456789ab"), Some([12, 34]));
@@ -440,5 +445,31 @@ mod tests {
         remember_pointer("../escape", [1, 1]);
         assert!(pointer_file("../escape").is_none());
         assert!(!dir.path().join("escape.json").exists());
+        // The directory is private to this user.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = dir.path().join("guiassert-ah");
+            let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        }
+        forget_pointer("d-0123456789ab");
+        assert_eq!(recall_pointer("d-0123456789ab"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pointer_directory_open_to_others_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: this test process's only environment mutation (nextest
+        // runs each test in its own process).
+        unsafe { std::env::set_var("AH_DESKTOP_SESSION_METADATA_DIR", dir.path()) };
+        let shared = dir.path().join("guiassert-ah");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        remember_pointer("d-0123456789ab", [5, 6]);
+        assert_eq!(recall_pointer("d-0123456789ab"), None);
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
     }
 }

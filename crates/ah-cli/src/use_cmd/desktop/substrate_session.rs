@@ -44,6 +44,19 @@
 //! `stopped`. Agent Harbor never reads or writes GuiAssert's state directory
 //! itself.
 //!
+//! # A lifecycle host that dies without its teardown
+//!
+//! The GuiAssert session is `detached`, so a lifecycle host killed with
+//! `SIGKILL` (or a `session new` killed before its host took over) would leave
+//! it running with nothing left to stop it: the registry drops the dead
+//! host's entry silently. Whoever is responsible for stopping a GuiAssert
+//! session therefore records itself first, in an owner record in Agent
+//! Harbor's private GuiAssert directory (see [`private_state_dir`]): `session
+//! new` right after `session-start`, and the host, before it registers, in its
+//! place. A record whose process is gone is an orphan, and
+//! [`reap_orphaned_desktops`] stops its desktop (`session list`, `session new`
+//! and `session kill` run it, as they sweep orphaned remote views).
+//!
 //! # Recordings
 //!
 //! GuiAssert's recording ids replace the native single host-global
@@ -119,6 +132,7 @@ fn session_kind(backend: DesktopSessionBackend) -> Result<Option<SessionKind>> {
 /// `ah desktop session new` on the GuiAssert substrate.
 pub(crate) async fn run_new(ga: &GuiAssert, args: &NewSessionArgs) -> Result<()> {
     let kind = session_kind(DesktopSessionBackend::from_env())?;
+    reap_orphaned_desktops();
     if let Some(scale) = args.scale {
         if !(scale.is_finite() && scale > 0.0) {
             bail!("--scale must be a positive number");
@@ -158,9 +172,15 @@ pub(crate) async fn run_new(ga: &GuiAssert, args: &NewSessionArgs) -> Result<()>
         }
     };
     let started = kind.is_some();
+    if started {
+        // Until the host takes over, this process is the one that has to stop
+        // the desktop; if it dies first, the record makes it an orphan.
+        record_owner(&id, &session.id);
+    }
     if let Err(error) = check_started_session(&session, if started { &id } else { HOST_SESSION }) {
         if started {
             let _ = stop_desktop_with(ga, &session.id);
+            forget_session(&id, &session.id);
         }
         return Err(error);
     }
@@ -178,6 +198,7 @@ pub(crate) async fn run_new(ga: &GuiAssert, args: &NewSessionArgs) -> Result<()>
             // ever stop the desktop GuiAssert started for it.
             if started {
                 let _ = stop_desktop_with(ga, &session.id);
+                forget_session(&id, &session.id);
             }
             return Err(error);
         }
@@ -271,6 +292,10 @@ pub(crate) async fn run_host(args: &InternalSessionHostArgs, guiassert_id: &str)
     let metadata_path = super::session::metadata_path(&args.id);
 
     let self_ref = super::session::self_process_ref()?;
+    // From here on this host stops the desktop (see the module docs).
+    if guiassert_id != HOST_SESSION {
+        record_owner(&args.id, guiassert_id);
+    }
     let entity = match registry.register(NewEntity {
         id: args.id.clone(),
         name: args.name.clone(),
@@ -284,6 +309,7 @@ pub(crate) async fn run_host(args: &InternalSessionHostArgs, guiassert_id: &str)
     }) {
         Ok(entity) => entity,
         Err(error) => {
+            // `session new` still owns the start and stops it.
             let _ = std::fs::remove_file(&metadata_path);
             return Err(error.into());
         }
@@ -332,11 +358,152 @@ pub(crate) async fn run_host(args: &InternalSessionHostArgs, guiassert_id: &str)
     // registry entry, its remote view and its desktop end here too.
     let _ = registry.remove(&entity.id);
     super::session::teardown_session_remote_view(&entity.id);
-    if let Err(error) = stop_desktop_with(&ga, guiassert_id) {
-        eprintln!("warning: stopping GuiAssert session {guiassert_id}: {error:#}");
+    match stop_desktop_with(&ga, guiassert_id) {
+        // Only a desktop known to be stopped forgets its owner record; one
+        // that could not be stopped stays an orphan for the next sweep.
+        Ok(()) => forget_session(&entity.id, guiassert_id),
+        Err(error) => eprintln!("warning: stopping GuiAssert session {guiassert_id}: {error:#}"),
     }
     let _ = std::fs::remove_file(&metadata_path);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Owner records and orphaned desktops
+// ---------------------------------------------------------------------------
+
+/// Agent Harbor's private directory for its own GuiAssert-substrate state
+/// (owner records and remembered pointer positions), under the desktop
+/// session metadata directory. It is created `0700`, and it is used only when
+/// it is a real directory (not a symlink) owned by this user, so another
+/// local user can neither read it nor plant records in it (the metadata
+/// directory's default is under the shared temporary directory). `None` when
+/// that does not hold; every caller treats the state as best-effort.
+pub(crate) fn private_state_dir() -> Option<std::path::PathBuf> {
+    let dir = super::session::metadata_dir().join("guiassert-ah");
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        let private = meta.file_type().is_dir()
+            && meta.uid() == nix::unistd::geteuid().as_raw()
+            && meta.permissions().mode() & 0o077 == 0;
+        private.then_some(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }
+}
+
+/// Whether `id` can name a file in [`private_state_dir`]: a plain name of
+/// GuiAssert's session-id alphabet.
+pub(crate) fn plain_file_stem(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// The owner record of Agent Harbor session `ah_id`.
+fn owner_record_path(ah_id: &str) -> Option<std::path::PathBuf> {
+    if !plain_file_stem(ah_id) {
+        return None;
+    }
+    Some(private_state_dir()?.join(format!("owner-{ah_id}.json")))
+}
+
+/// Record that this process is the one that stops GuiAssert session
+/// `guiassert_id` (Agent Harbor session `ah_id`). Best-effort: without the
+/// record a crash leaves the orphan for an operator, as before.
+fn record_owner(ah_id: &str, guiassert_id: &str) {
+    let (Some(path), Ok(me)) = (owner_record_path(ah_id), super::session::self_process_ref())
+    else {
+        return;
+    };
+    let record = json!({
+        "agentHarborSession": ah_id,
+        "guiassertSession": guiassert_id,
+        "pid": me.pid,
+        "pidStartTime": me.start_time,
+    });
+    // Written beside, then renamed over, so a reader never sees half a record.
+    let partial = path.with_extension("json.partial");
+    if std::fs::write(&partial, record.to_string()).is_ok() {
+        let _ = std::fs::rename(&partial, &path);
+    }
+}
+
+/// Forget Agent Harbor session `ah_id`, whose GuiAssert session
+/// `guiassert_id` is stopped: its owner record and remembered pointer.
+fn forget_session(ah_id: &str, guiassert_id: &str) {
+    if let Some(path) = owner_record_path(ah_id) {
+        let _ = std::fs::remove_file(path);
+    }
+    super::substrate_pacing::forget_pointer(guiassert_id);
+}
+
+/// The orphans among the owner records in `dir`: `(ah_id, guiassert_id)` of
+/// every record whose recorded process is no longer the one alive under that
+/// pid. Pure but for reading `dir` and the process table, for testing.
+fn orphaned_records(dir: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?;
+            if !(name.starts_with("owner-") && name.ends_with(".json")) {
+                return None;
+            }
+            let record: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            let ah_id = record.get("agentHarborSession")?.as_str()?.to_string();
+            let guiassert_id = record.get("guiassertSession")?.as_str()?.to_string();
+            let owner = ah_automation_sessions::ProcessRef {
+                pid: u32::try_from(record.get("pid")?.as_u64()?).ok()?,
+                start_time: record.get("pidStartTime")?.as_u64()?,
+            };
+            let ours = name == format!("owner-{ah_id}.json");
+            (ours && guiassert_id != HOST_SESSION && !ah_automation_sessions::process_alive(owner))
+                .then_some((ah_id, guiassert_id))
+        })
+        .collect()
+}
+
+/// Stop the desktop of every GuiAssert session whose Agent Harbor owner died
+/// without stopping it (see the module docs), and forget it. Starts no
+/// GuiAssert process when there is no orphan, so the native substrate pays
+/// nothing for it. Returns the Agent Harbor session ids it reaped.
+pub(crate) fn reap_orphaned_desktops() -> Vec<String> {
+    let Some(dir) = private_state_dir() else {
+        return Vec::new();
+    };
+    let orphans = orphaned_records(&dir);
+    if orphans.is_empty() {
+        return Vec::new();
+    }
+    let Ok(ga) = super::substrate::teardown_binding() else {
+        return Vec::new();
+    };
+    let mut reaped = Vec::new();
+    for (ah_id, guiassert_id) in orphans {
+        if stop_desktop_with(&ga, &guiassert_id).is_ok() {
+            forget_session(&ah_id, &guiassert_id);
+            let _ = std::fs::remove_file(super::session::metadata_path(&ah_id));
+            reaped.push(ah_id);
+        }
+    }
+    reaped
 }
 
 /// Agent Harbor's `DesktopSession` metadata for a GuiAssert session.
@@ -562,13 +729,16 @@ fn degraded_features(features: &[ah_desktop_guiassert::contract::FeatureReport])
 }
 
 /// Stop GuiAssert session `guiassert_id`'s desktop (never `host`), for
-/// `session kill`.
-pub(crate) fn stop_desktop(guiassert_id: &str) -> Result<()> {
+/// `session kill` of Agent Harbor session `ah_id`, and forget its owner
+/// record.
+pub(crate) fn stop_desktop(ah_id: &str, guiassert_id: &str) -> Result<()> {
     if guiassert_id == HOST_SESSION {
         return Ok(());
     }
     let ga = super::substrate::teardown_binding()?;
-    stop_desktop_with(&ga, guiassert_id)
+    stop_desktop_with(&ga, guiassert_id)?;
+    forget_session(ah_id, guiassert_id);
+    Ok(())
 }
 
 /// `session-stop`, reconciled (spec § "Error mapping": a session verb whose
@@ -766,6 +936,63 @@ mod tests {
             recording_to_stop(&two, "d-one", Some("rec-zz")).unwrap(),
             "rec-zz"
         );
+    }
+
+    #[test]
+    fn only_records_of_dead_owners_are_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = super::super::session::self_process_ref().unwrap();
+        let write = |file: &str, ah: &str, ga: &str, pid: u32, start: u64| {
+            std::fs::write(
+                dir.path().join(file),
+                json!({"agentHarborSession": ah, "guiassertSession": ga,
+                       "pid": pid, "pidStartTime": start})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        // Alive: this test process.
+        write(
+            "owner-d-alive.json",
+            "d-alive",
+            "d-alive",
+            me.pid,
+            me.start_time,
+        );
+        // Dead: this pid with another start time is not this process.
+        write(
+            "owner-d-dead.json",
+            "d-dead",
+            "d-dead",
+            me.pid,
+            me.start_time + 1,
+        );
+        // Never `host`, never a record whose file name is not its own, and
+        // never anything that is not a record.
+        write(
+            "owner-d-host.json",
+            "d-host",
+            HOST_SESSION,
+            me.pid,
+            me.start_time + 1,
+        );
+        write(
+            "owner-d-other.json",
+            "d-elsewhere",
+            "d-elsewhere",
+            me.pid,
+            me.start_time + 1,
+        );
+        std::fs::write(dir.path().join("owner-d-junk.json"), "not json").unwrap();
+        std::fs::write(dir.path().join("pointer-d-dead.json"), "{}").unwrap();
+        assert_eq!(
+            orphaned_records(dir.path()),
+            vec![("d-dead".to_string(), "d-dead".to_string())]
+        );
+        assert!(plain_file_stem("d-0123456789ab"));
+        for bad in ["", "../x", ".hidden", "a/b", "x\0"] {
+            assert!(!plain_file_stem(bad), "{bad:?}");
+        }
     }
 
     #[test]

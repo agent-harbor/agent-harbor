@@ -1049,6 +1049,8 @@ impl ListSessionsArgs {
         // host running. Sweep those before listing: this is the reachable
         // backstop described on `reap_orphaned_surfaces`.
         let _ = super::session_remote_view::reap_orphaned_surfaces();
+        // Likewise a GuiAssert desktop whose lifecycle host died that way.
+        let _ = super::substrate_session::reap_orphaned_desktops();
         let registry = Registry::open(EntityKind::Desktop)?;
         let mut entities = registry.list()?;
         entities.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1171,6 +1173,7 @@ impl KillSessionArgs {
         // (which resolves `--session` against the desktop registry), so the
         // operator clearing out sessions is the natural moment to reap it.
         let _ = super::session_remote_view::reap_orphaned_surfaces();
+        let _ = super::substrate_session::reap_orphaned_desktops();
         Ok(())
     }
 }
@@ -2383,7 +2386,7 @@ fn kill_one(registry: &Registry, target: &str) -> Result<()> {
     // SIGKILL deadline, and a desktop that cannot be stopped keeps its
     // registry entry so the kill can be retried.
     if let Some(guiassert_session) = guiassert_session_of(&entity) {
-        super::substrate_session::stop_desktop(&guiassert_session)?;
+        super::substrate_session::stop_desktop(&entity.id, &guiassert_session)?;
     }
     let _ = registry.remove(&entity.id)?;
     // Before the host itself is signalled, and unconditionally: the surface's
