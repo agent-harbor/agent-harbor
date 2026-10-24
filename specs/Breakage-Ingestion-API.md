@@ -10,7 +10,9 @@
 > rate limits and the `ah-auth` keyed limiter); BI3 (the operator triage
 > REST and the `ah-breakage-triage` CLI); BI4 (retention, epoch key
 > destruction, the regression rule, metrics); BI5 (the client runtime behind
-> the `client` feature) | ☐ Planned: BI5b-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
+> the `client` feature); BI5b (the daemon's outbox routes and
+> `ah breakage-reports`, implemented and reviewed on `agents` @ `88eb4d8e0`;
+> its test binaries pass there) | ☐ Planned: BI6-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and
@@ -92,7 +94,7 @@ It has four parts:
 | Operator triage REST and the triage CLI                                | ✓      | BI3: `platform/crates/ah-breakage-ingest/src/triage/`, `src/triage_cli.rs` (platform agents @ 809e4d7) |
 | Retention jobs, regression reopening and service metrics               | ✓      | BI4: `src/retention.rs`, `src/regression.rs`, `src/metrics.rs` (platform agents @ bcb2def)             |
 | Client runtime: configuration, consent gate, outbox, sender, local log | ✓      | BI5: `crates/ah-breakage-report/src/client/`, `ah-config-types/src/breakage_reports.rs`                |
-| Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                                                   |
+| Daemon outbox route and `ah breakage-reports`                          | ✓      | BI5b: `ah-rest-server/src/handlers/breakage_reports.rs`, `ah-cli/src/breakage_reports_cmd.rs`          |
 | Admin WebUI triage page                                                | ☐      | BI6                                                                                                    |
 | End-to-end check and production deployment                             | ☐      | BI7                                                                                                    |
 | Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                                                   |
@@ -817,7 +819,9 @@ Serves: BI-AREQ2, BI-AREQ3, BI-AREQ4.
   `occurrences` and `client`. It is validated by the same
   rules (pre-flight) before it is accepted into the outbox.
 - A self-hosted AH server (`ah server start`) is an installation too, with
-  `component = "server"`, when its operator opts in on that host.
+  `component = "server"`, when its operator opts in on that host. As
+  implemented (BI5b), only the device daemon installs an outbox; a server's
+  outbox routes answer `503`, so this leg is still open.
 
 ### Builder
 
@@ -2280,6 +2284,73 @@ kill_switches)`, `decide(receipt)`), `GateDecision` (`mode`, `endpoints`,
 - `src/client/time.rs`: `Timer` (`now_unix`, `sleep`), `SystemTimer`,
   `RandomSource` (`up_to`), `OsRandom`.
 
+The daemon's outbox and `ah breakage-reports` (BI5b, on `agents` @
+`88eb4d8e0` plus BI5b, reviewed; the BI5b test binaries below pass there):
+
+- `ah-breakage-report/src/builder.rs`: the event's wire form,
+  `BreakageEvent::to_json_bytes` and `from_json_bytes`: the report's members
+  without `client`, `window_start` and `occurrences`, plus the optional
+  `component_version` and `changed_fields_truncated`. Reading one applies
+  what the service applies to a report: the 8 KiB cap, strict JSON (a
+  repeated member is refused), a closed member set, then the real validator
+  over the builder's probe report. Nothing is repaired (unsorted or
+  duplicate changed fields and a `component_version` the builder would drop
+  are refused), and the `Rejection`'s pointer is into the event.
+- `ah-breakage-report/src/client/service.rs`: `OutboxService` (one per
+  daemon: the `Outbox` behind a mutex, the `InstallationStore`, a
+  `GateSource`): `submit` (an event's wire form into the outbox under the
+  last gate's subsystem allow-list; a refused event is not counted),
+  `preview` (the gate rebuilt, an hour that has ended closed, the exact
+  bodies, the open keys and drop counters), `run_sender` (forever
+  `Sender::run_cycle_with`, with the gate rebuilt at the moment of deciding,
+  after the hour and the 0-10 minute waits, so a force-off or opt-out during
+  the wait counts) and `closed_gate` (what a gate source returns when the
+  configuration cannot be read: off). `Sender::run_cycle` is now
+  `run_cycle_with` over a fixed gate; the sender still reads the
+  installation file before each request.
+- `ah-rest-server/src/handlers/breakage_reports.rs`:
+  `POST /api/v1/breakage-reports/outbox` (`202 {outcome}`: `new_key`, `counted`,
+  `overflow`, `clock_out_of_range`, `subsystem_not_allowed`; `422` with the
+  reason code and pointer in the detail, never the value; `400` for a body
+  that is not JSON; `413` above the cap; a 16 KiB extractor limit) and
+  `GET /api/v1/breakage-reports/preview`
+  (`{mode, off_reason, reports, open_keys, stats}`, each report a JSON string holding the exact bytes,
+  so that re-encoding the answer cannot change them). Both answer `503`
+  where no outbox is installed (`ServerConfig::breakage_reports`, `None` by
+  default), and are mounted on the open server only.
+- `ah-rest-server/src/data_auth.rs`: `is_breakage_reports_route` and
+  `authorize_breakage_reports_route`, run first by the data-auth layer: the
+  GUI token, a REST credential when REST authentication is configured (the
+  tenant middleware validates it) and the WebUI cookie for `GET` only; a
+  session capability token or an SDK token is `403`; no credential, an
+  unknown scheme, an unknown GUI token or an unverifiable REST credential is
+  `401`; a multi-tenant deployment has no outbox.
+- `ah-cli/src/breakage_reports_cmd.rs`: `Commands::BreakageReports`
+  (`status`, `enable [--yes]`, `disable [--keep-log]`,
+  `preview [--example]`, `log`; `--json` is the global flag). `gate_from_config`
+  builds the `ConsentGate` from `ConfigResult::effective` (every layer's
+  section with its tier) and `Provenance::enforced`, the same way for the
+  command and the daemon. `enable` refuses a pinned `enabled = false` with
+  "cannot change 'breakage-reports.enabled': it is enforced by system
+  configuration" before showing the text, registering or writing anything;
+  without `--yes` it asks `[y/N]` on a terminal and refuses when stdin is
+  not one; an installation that is not stopped is kept (its receipt
+  renewed), otherwise a new one is registered; then the user file gets
+  `enabled = true`. `disable` runs `opt_out`, then writes `enabled = false`
+  (not when the key is pinned) and says whether the service row was
+  deleted. `status --json` reports `state` (`on`, `dry_run`, `off`,
+  `stopped`) and `reason` (an `OffReason` or a `StoppedReason`), the
+  resolved keys, the consent receipt and the running daemon's outbox.
+  `preview` asks the running daemon (`GET …/preview` with a
+  connection-bound GUI token; a daemon is never started for it) and prints
+  each body on its own line on stdout, the summary on stderr.
+  `daemon_outbox_service` and `spawn_daemon_sender` are the daemon's: the
+  device daemon (`UnifiedServerConfig::account_limits_scheduler`, the flag
+  that already marks it) installs the service with `Component::Daemon`,
+  this build's version and OS family, a gate source that reloads the
+  configuration (`load_config`) and fails closed, and runs the sender on a
+  detached task. Servers install none.
+
 ## Key Integration Tests
 
 All in `crates/ah-breakage-report/tests/`, run with
@@ -2303,7 +2374,11 @@ All in `crates/ah-breakage-report/tests/`, run with
   `test_bi1_registry_account_limits_entry_matches_the_model`.
 - `dependency_closure.rs`:
   `test_bi1_default_features_reach_no_network_or_credentials` (since BI1b it
-  also requires `sha2` in the closure),
+  also requires `sha2` in the closure; since BI5b, when workspace members
+  enable `client`, `cargo metadata` unifies it into the graph, so taint is
+  computed with the crate's own optional edges removed, and a name also
+  declared non-optional is never treated as optional; a temporary
+  non-optional `ah-credentials` makes it fail with 92 violations),
   `test_bi1_sources_name_no_io_or_network_api`.
 - `builder.rs` (BI1b): `test_bi1b_builder_output_always_validates` (5,000
   seeded cases of arbitrary parser-side keys, dynamic markers, array
@@ -2340,6 +2415,46 @@ false`, no receipt, an outdated receipt, `AH_DISABLE_BREAKAGE_REPORTS`,
   during a retry: no request, log line or write after it).
 - `crates/ah-config-types/tests/breakage_reports_floor.rs`:
   `test_bi5_repo_scope_cannot_enable_or_redirect`.
+
+The daemon's outbox and the command's (BI5b; passing on `agents` @
+`88eb4d8e0` plus BI5b, 2026-10-24, each binary run alone with
+`just test-rust-package-focused <crate> --test <binary>`), against
+the same loopback fixture server (included by path; justified in each
+file's header):
+
+- `crates/ah-rest-server/tests/breakage_reports_outbox.rs`, run with
+  `just test-rust-package ah-rest-server -E 'binary(breakage_reports_outbox)'`:
+  `test_bi5b_daemon_outbox_route_validates_events` (the real server and
+  data-auth layer: a GUI token's event accepted, then counted; a synthetic
+  secret in a field path `422 secret_detected` with no outbox entry and no
+  echo; an unregistered surface `422`, a non-JSON body `400`; a session
+  capability token `403`; no credential, an unknown scheme, a forged GUI
+  token and an unverifiable `Bearer` `401`; the WebUI cookie on the `POST` `403`, with or without
+  `Sec-Fetch-Site: same-origin`, and `200` on the preview; the preview's own
+  refusals; a
+  scan of the captured server log for the secret's marker, with a positive
+  control), `test_bi5b_preview_bytes_equal_sent_bytes` (events posted
+  through the route, the preview after the hour, one sender cycle with the
+  gate rebuilt from the real configuration files: the bodies the fixture
+  received equal the previewed bytes, the real validator accepted each, and
+  the local log holds them).
+- `crates/ah-cli/tests/breakage_reports_cli.rs` (the real `ah` binary in a
+  private namespace), run with
+  `just test-rust-package ah-cli -E 'binary(breakage_reports_cli)'`:
+  `test_bi5b_cli_enable_refused_when_enforced` (a pinned `enabled = false`:
+  `enable --yes` fails with the enforced message, no receipt, no request,
+  no write; `status --json` names `enforced_off`; the same namespace
+  without the pin enables, the positive control),
+  `test_bi5b_cli_enable_disable_round_trip` (`enable` without `--yes` off a
+  terminal refuses; `enable --yes` registers once, writes the `0600` file
+  in a `0700` directory with consent text version 1, sets `enabled`;
+  `status` is `on`; `log` prints the log; `disable` sends `DELETE self`
+  with the token, removes the file and the log and sets `enabled = false`;
+  with the fixture stopped, `disable` still removes the local state and
+  says the service-side installation was not deleted; neither token appears
+  in any command's output or in any file left in the namespace).
+- `ah-breakage-report/src/builder.rs` unit test
+  `wire_form_round_trips_and_refuses_what_build_would_repair`.
 
 The ingest service's (BI2), in `platform/crates/ah-breakage-ingest/tests/`, run
 with `just test-rust-package ah-breakage-ingest` against an ephemeral

@@ -29,10 +29,12 @@
 //!   service to delete the installation; offline, the local deletion still
 //!   happens and the service row is left to the 180-day idle rule.
 //!
-//! The daemon route that feeds the outbox and the `ah breakage-reports`
-//! command are milestone BI5b. They hold one [`Outbox`] behind a mutex,
-//! re-evaluate the [`ConsentGate`] before each cycle, and call
-//! [`Sender::run_cycle`] in a loop.
+//! The daemon (milestone BI5b) holds one [`OutboxService`]: the [`Outbox`]
+//! behind a mutex, fed by its local route with events in their wire form
+//! ([`crate::BreakageEvent::from_json_bytes`]), read by `preview`, and
+//! drained by [`OutboxService::run_sender`], which calls
+//! [`Sender::run_cycle_with`] in a loop with the [`ConsentGate`] rebuilt from
+//! the configuration at the moment of deciding.
 
 mod consent;
 mod credential;
@@ -40,6 +42,7 @@ mod gate;
 mod local_log;
 mod outbox;
 mod sender;
+mod service;
 mod time;
 mod transport;
 
@@ -60,5 +63,6 @@ pub use sender::{
     RegistrationError, SendOutcome, Sender, ServiceDeletion, backoff_delay, opt_out,
     register_installation,
 };
+pub use service::{GateSource, OutboxPreview, OutboxService};
 pub use time::{OsRandom, RandomSource, SystemTimer, Timer};
 pub use transport::{HttpTransport, TransportBuildError};
