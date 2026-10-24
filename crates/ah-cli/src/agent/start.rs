@@ -7039,6 +7039,17 @@ impl AgentStartArgs {
         } else {
             None
         };
+        // SDS7 review: the directory of the daemon this launch belongs to,
+        // resolved as the daemon resolves its database. It must be resolved
+        // now: `scrub_internal_env_vars` removes `AH_HOME` and
+        // `AH_DAEMON_DB_PATH` from this process before the sandbox is built,
+        // after which the sandbox could no longer tell which daemon's state
+        // to hide and whose step-up factor file to protect.
+        #[cfg(target_os = "linux")]
+        let agent_harbor_daemon_dir = ah_server::recorder::default_daemon_db_path()
+            .parent()
+            .filter(|dir| dir.is_absolute())
+            .map(Path::to_path_buf);
 
         // Where this launch runs. Settled here — after the delegated scope, so
         // a scope relaunch cannot prepare a second workspace, and before
@@ -8633,6 +8644,7 @@ impl AgentStartArgs {
                     &self.directory_exposure.hidden,
                     &self.directory_exposure.read_only,
                     delegated_cgroup_root,
+                    agent_harbor_daemon_dir.as_deref(),
                 )?;
 
                 tracing::debug!("Linux sandbox: sandbox configuration created successfully");

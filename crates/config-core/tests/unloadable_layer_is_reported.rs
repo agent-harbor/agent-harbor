@@ -558,3 +558,54 @@ fn every_documented_default_agents_shape_loads_as_a_layer() {
         );
     }
 }
+
+/// An **empty** user `config.toml` is an empty layer: it resolves exactly as a
+/// missing one does, under both file policies, and reports nothing.
+///
+/// A sandbox launch creates the user configuration files that are missing as
+/// empty files, so that the sandbox has a path to seal read-only and the
+/// workload cannot create one of its own there
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` § 5.2,
+/// `ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig`). That is
+/// sound only if the placeholder changes nothing: not the resolved values, not
+/// the provenance's layer list, and not the strict policy's verdict.
+///
+/// @tag config-core
+/// @tag unit
+#[test]
+fn an_empty_user_layer_resolves_like_a_missing_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let missing = tmp.path().join("missing").join("config.toml");
+    let empty = write(tmp.path(), "");
+    for policy in [
+        FileLayerPolicy::IgnoreInvalid,
+        FileLayerPolicy::RejectInvalid,
+    ] {
+        let absent = load_all_with_policy(&user_scope_only(&missing), None, &[], policy)
+            .expect("resolve without a user file");
+        let placeholder = load_all_with_policy(&user_scope_only(&empty), None, &[], policy)
+            .expect("an empty user file must load under either policy");
+        assert_eq!(
+            placeholder.json, absent.json,
+            "{policy:?}: an empty user file changed the resolved configuration"
+        );
+        assert!(
+            placeholder.layer_errors.is_empty(),
+            "{policy:?}: an empty user file reported {:?}",
+            placeholder.layer_errors
+        );
+        let contributing = |resolved: &config_core::Resolved| {
+            resolved
+                .sandbox_effective_config()
+                .layers()
+                .iter()
+                .filter(|layer| layer.document.as_object().is_some_and(|o| !o.is_empty()))
+                .count()
+        };
+        assert_eq!(
+            contributing(&placeholder),
+            contributing(&absent),
+            "{policy:?}: an empty user file contributed a non-empty layer"
+        );
+    }
+}

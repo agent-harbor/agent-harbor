@@ -485,6 +485,104 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Keep Agent Harbor's configuration and step-up factors out of the
+    /// workload's reach, in every posture (SDS7 review; see
+    /// [`ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig`]).
+    /// Runs after [`Self::apply_sealing`]: a writable area re-opened there
+    /// (a workspace at `$HOME`, a `--mount-rw` over `~/.config`) must not
+    /// re-open what is sealed here.
+    ///
+    /// - The user configuration directories are bound onto themselves and
+    ///   made read-only, recursively: nothing in them can be written, created,
+    ///   renamed or removed.
+    /// - The user configuration files elsewhere are bound read-only onto
+    ///   themselves: they cannot be written, and, being mount points, not
+    ///   replaced by a rename or removed either.
+    /// - The step-up factor file of the launch's daemon is covered by
+    ///   `/dev/null`, as the hidden set covers it: writes vanish and the file
+    ///   cannot be replaced. The hidden set is resolved from the workload's
+    ///   environment and this one from the launcher's, so a file the hidden
+    ///   set did not cover (or a re-opened writable area uncovered) is
+    ///   covered here; one that still is not fails the launch.
+    ///
+    /// None of that stops a workload from renaming a writable ANCESTOR of
+    /// such a path (`mv ~/.config ~/.config.old`) and creating a directory of
+    /// its own in its place, which is what Agent Harbor would then read. So
+    /// every ancestor the workload could rename is "pinned" first: bound onto
+    /// itself (recursively, so everything below it stays as it is, flags
+    /// included), which makes it a mount point, and the kernel refuses to
+    /// rename or remove a mount point of the caller's own mount namespace
+    /// (`EBUSY`, see rename(2)). The workload cannot unmount it: it holds no
+    /// capability, and a nested namespace receives the mounts locked.
+    ///
+    /// Every step fails closed.
+    pub(super) fn protect_agent_harbor_config(
+        &self,
+        protected: &ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
+    ) -> Result<()> {
+        // The launcher created every protected path on the host before it
+        // forked (`AgentHarborProtectedConfig::ensure_exist`), before the
+        // workload existed. One that is absent here is absent from this
+        // sandbox's VIEW (a session sandbox replaces the home directory):
+        // what the workload creates at that path cannot reach the host one.
+        let in_view = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+        let absent = |path: &Path| {
+            debug!(path = %path.display(), "protected path not in the sandbox view; nothing to seal");
+        };
+        pin_renamable_ancestors(protected.all())?;
+        for dir in &protected.config_dirs {
+            if !in_view(dir) {
+                absent(dir);
+                continue;
+            }
+            warn_if_link(dir);
+            mount_api::bind_onto_itself(dir)
+                .and_then(|()| mount_api::set_readonly_recursive(dir, true))
+                .map_err(|e| {
+                    fs_err(
+                        &format!("seal the configuration directory {}", dir.display()),
+                        e,
+                    )
+                })?;
+            debug!(dir = %dir.display(), "Agent Harbor configuration directory sealed read-only");
+        }
+        for file in &protected.config_files {
+            if !in_view(file) {
+                absent(file);
+                continue;
+            }
+            warn_if_link(file);
+            mount_api::bind_readonly(file, file).map_err(|e| {
+                fs_err(
+                    &format!("seal the configuration file {}", file.display()),
+                    e,
+                )
+            })?;
+            debug!(file = %file.display(), "Agent Harbor configuration file sealed read-only");
+        }
+        if let Some(file) = &protected.daemon_step_up_factors {
+            if !in_view(file) {
+                absent(file);
+            } else {
+                if !is_hidden_file(file) {
+                    mount_api::hide_file(file).map_err(|e| {
+                        fs_err(
+                            &format!("hide the step-up factor file {}", file.display()),
+                            e,
+                        )
+                    })?;
+                }
+                if !is_hidden_file(file) {
+                    return Err(Error::Execution(format!(
+                        "the step-up factor file {} is not hidden in the sandbox",
+                        file.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn seal_tree(&self, plan: &WritePlan, mounted_overlays: &[PathBuf]) -> Result<()> {
         if plan.seal_root {
             mount_api::set_readonly_recursive(Path::new("/"), true)
@@ -527,6 +625,111 @@ impl ProcessManager {
     }
 }
 
+/// The configuration paths to protect for a launch from this process: from
+/// its environment, its development-build worktree suffix (both of which
+/// select the daemon it talks to, as `ah_local_db::Database::default_daemon_path`
+/// resolves it in this process), and the system configuration file's
+/// `user-config-location` key. `daemon_dir`, when the launcher names it
+/// ([`super::ProcessManager::with_agent_harbor_daemon_dir`]), replaces the
+/// daemon directory the environment resolves.
+pub(super) fn host_protected_config(
+    daemon_dir: Option<&Path>,
+) -> ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig {
+    use ah_domain_types::agent_harbor_state::{
+        STEP_UP_FACTORS_FILE_NAME, StatePlatform, agent_harbor_protected_config,
+    };
+    // The system file `config_core::paths::system_config_path` reads on
+    // Linux. Unreadable or without the key: no redirection to protect.
+    let system_key = std::fs::read_to_string("/etc/agent-harbor/config.toml")
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("user-config-location")?.as_str().map(str::to_owned));
+    let worktree_suffix = ah_domain_types::workspace::get_worktree_suffix();
+    let mut protected = agent_harbor_protected_config(
+        StatePlatform::Linux,
+        &|key| std::env::var_os(key),
+        system_key.as_deref(),
+        worktree_suffix.as_deref(),
+    );
+    if let Some(dir) = daemon_dir {
+        protected.daemon_step_up_factors = Some(dir.join(STEP_UP_FACTORS_FILE_NAME));
+    }
+    protected
+}
+
+/// The ancestors of `paths` (not the paths themselves, nor `/`), each once,
+/// outermost first.
+pub(crate) fn ancestors_outermost_first<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.parent().is_some() && !out.iter().any(|a| a == ancestor) {
+                out.push(ancestor.to_path_buf());
+            }
+        }
+    }
+    out.sort_by_key(|a| a.components().count());
+    out
+}
+
+/// Pin every ancestor of `paths` that the workload could rename: bind it
+/// onto itself, outermost first, so it becomes a mount point (see
+/// [`ProcessManager::protect_agent_harbor_config`]). An ancestor can be
+/// renamed when its parent directory is writable; this process holds
+/// capabilities in the sandbox's user namespace, so `access(2)` here can only
+/// over-report what the workload may write, never under-report it.
+fn pin_renamable_ancestors<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+    use nix::unistd::{AccessFlags, access};
+    for ancestor in ancestors_outermost_first(paths) {
+        let Some(parent) = ancestor.parent() else {
+            continue;
+        };
+        if access(parent, AccessFlags::W_OK).is_err() {
+            continue;
+        }
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // A link cannot be made a mount point (a mount follows it).
+                warn!(
+                    path = %ancestor.display(),
+                    "a renamable ancestor of Agent Harbor's configuration is a symbolic link: \
+                     the sandbox cannot stop the workload from replacing it"
+                );
+                continue;
+            }
+            _ => continue,
+        }
+        mount_api::bind_onto_itself(&ancestor)
+            .map_err(|e| fs_err(&format!("pin {} against renaming", ancestor.display()), e))?;
+        debug!(dir = %ancestor.display(), "pinned against renaming");
+    }
+    Ok(())
+}
+
+/// Whether `file` is covered the way the hidden set covers a file: by
+/// `/dev/null` (`mount_api::hide_file`), so it reads as a character device.
+fn is_hidden_file(file: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::metadata(file).is_ok_and(|m| m.file_type().is_char_device())
+}
+
+/// A protected path that is a symbolic link is protected at its target: the
+/// link itself, in a directory the workload may write, could be replaced.
+/// Agent Harbor's own directory is sealed as a whole, so a link INSIDE it
+/// (a home-manager `config.toml`) is safe; this reports the case that is not.
+fn warn_if_link(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        warn!(
+            path = %path.display(),
+            "Agent Harbor configuration path is a symbolic link: its target is sealed \
+             read-only, but the link itself can be replaced from inside the sandbox"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +758,29 @@ mod tests {
             vec![p("/tmp/ws")]
         );
         assert!(top_level_under(Path::new("/srv"), &mounts).is_empty());
+    }
+
+    /// The ancestors pinned for the protected configuration: each once,
+    /// outermost first, never `/` and never a protected path itself.
+    #[test]
+    fn ancestors_are_deduplicated_outermost_first() {
+        let paths = [
+            p("/home/u/.config/agent-harbor"),
+            p("/home/u/.local/share/agent-harbor/step-up-factors.json"),
+            p("/home/u/.local/state/agent-harbor/step-up-factors.json"),
+        ];
+        assert_eq!(
+            ancestors_outermost_first(&paths),
+            vec![
+                p("/home"),
+                p("/home/u"),
+                p("/home/u/.config"),
+                p("/home/u/.local"),
+                p("/home/u/.local/share"),
+                p("/home/u/.local/state"),
+                p("/home/u/.local/share/agent-harbor"),
+                p("/home/u/.local/state/agent-harbor"),
+            ]
+        );
     }
 }
