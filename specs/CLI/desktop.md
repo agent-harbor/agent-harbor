@@ -10,7 +10,7 @@
 
 CLI subcommands for inspecting host desktop UI accessibility trees, window matching, OCR captures, synthetic input injection for GUI-class agent sessions, and interactive agent browser login sessions.
 
-Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal arguments, options, and streaming outputs. For OS accessibility backend integration, display virtualization, and computer-use sandboxing, see the domain specification: [Computer-Use/Computer-Use.md](../Computer-Use/Computer-Use.md). For the opt-in GuiAssert desktop substrate (🚧, GA3) (`--substrate guiassert`, `AH_DESKTOP_SUBSTRATE`) and how each subcommand maps onto it, see [Computer-Use/GuiAssert-Substrate.md](../Computer-Use/GuiAssert-Substrate.md).
+Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal arguments, options, and streaming outputs. For OS accessibility backend integration, display virtualization, and computer-use sandboxing, see the domain specification: [Computer-Use/Computer-Use.md](../Computer-Use/Computer-Use.md). For the GuiAssert desktop substrate (🚧; the default on Linux since GA5a, opt-in elsewhere: `--substrate`, `AH_DESKTOP_SUBSTRATE`) and how each subcommand maps onto it, see [Computer-Use/GuiAssert-Substrate.md](../Computer-Use/GuiAssert-Substrate.md).
 
 ### ah desktop
 
@@ -52,9 +52,12 @@ OPTIONS
   --display <ID>               Target display index for multi-monitor setups
   --json                       Output machine-readable JSON
   --substrate <native|guiassert>
-                               Desktop substrate for this command (global; default native;
-                               overrides AH_DESKTOP_SUBSTRATE). guiassert never falls back
-                               to native: a subcommand it does not route is refused
+                               Desktop substrate for this command (global; overrides
+                               AH_DESKTOP_SUBSTRATE). Default: guiassert on Linux, native
+                               on macOS and Windows. guiassert never falls back to
+                               native: a subcommand it does not route is refused, and a
+                               missing guiassert binary is an error naming the fix
+                               (--substrate native among it)
 
 SESSION NEW OPTIONS (GuiAssert substrate only)
   --width <W> --height <H>     Size of the session's display in logical pixels

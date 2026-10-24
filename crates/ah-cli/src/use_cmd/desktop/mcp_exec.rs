@@ -393,6 +393,8 @@ mod tests {
 
     #[tokio::test]
     async fn describe_only_when_no_isolated_route_is_selected() {
+        // The native posture (GuiAssert, the Linux default, always runs).
+        super::super::substrate::select_native_for_tests();
         // The default posture on every platform and in CI: the server must not
         // start driving a desktop just because a tool was called.
         let request = DesktopToolRequest::Shared(DesktopRequest::GetTree {
@@ -410,6 +412,7 @@ mod tests {
     /// have added a verb that runs where every other one describes.
     #[tokio::test]
     async fn desktop_windows_is_describe_only_without_an_isolated_route() {
+        super::super::substrate::select_native_for_tests();
         let request = DesktopToolRequest::Windows(WindowsToolRequest {
             app: None,
             focused: false,

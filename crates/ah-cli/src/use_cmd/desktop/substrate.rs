@@ -10,14 +10,20 @@
 //! * `ah desktop --substrate native|guiassert` selects the substrate for one
 //!   command (and for `ah desktop mcp-server`, every tool call it serves);
 //!   `AH_DESKTOP_SUBSTRATE` selects it for every command; the flag wins.
-//!   `native` is the default on every platform.
+//!   With neither, the platform default applies ([`PLATFORM_DEFAULT`]):
+//!   `guiassert` on Linux (GA5a, after GuiAssert's Linux parity, GS13/GS15),
+//!   `native` on macOS and Windows until their parity milestones (GS12,
+//!   GS14). `native` stays selectable everywhere until the native backends
+//!   are removed (GA6 / GS16).
 //! * When `guiassert` is selected, each routed verb calls the
 //!   `ah-desktop-guiassert` binding instead of its native branch. The
 //!   functions here only translate arguments and render results; every
 //!   desktop mechanism is a GuiAssert verb.
-//! * An explicit selection never falls back: a verb that is not routed yet is
-//!   refused ([`prepare`]), and a missing or mismatched `guiassert` binary is
-//!   a capability / contract error, not a reason to run natively.
+//! * A selection never falls back, the platform default included: a verb
+//!   that is not routed yet is refused ([`prepare`]), and a missing or
+//!   mismatched `guiassert` binary is a capability / contract error naming
+//!   the fix (the dev shell, the `ah` package, `AH_GUIASSERT_BIN`, or
+//!   `--substrate native`), not a reason to run natively.
 //!
 //! The selection is process-wide state (a [`OnceLock`] set once from the
 //! parsed command line) because the verbs and the MCP server reach the
@@ -55,13 +61,37 @@ pub const SUBSTRATE_ENV: &str = "AH_DESKTOP_SUBSTRATE";
 const SESSION_ENV: &str = "AH_DESKTOP_SESSION";
 
 /// Which implementation runs the desktop mechanisms.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum DesktopSubstrate {
-    /// Agent Harbor's own per-platform backends (the default).
-    #[default]
+    /// Agent Harbor's own per-platform backends (the default on macOS and
+    /// Windows).
     Native,
-    /// GuiAssert's `guiassert` CLI / `guiassert serve`.
+    /// GuiAssert's `guiassert` CLI / `guiassert serve` (the default on
+    /// Linux).
     Guiassert,
+}
+
+/// The substrate used when neither `--substrate` nor `AH_DESKTOP_SUBSTRATE`
+/// selects one (specs/Computer-Use/GuiAssert-Substrate.md § "Configuration
+/// and selection"). The default flips per platform only after GuiAssert's
+/// parity evidence for that platform: Linux has it (GuiAssert GS13, Agent
+/// Harbor GA5a); macOS waits for GS12 and Windows for GS14.
+#[cfg(target_os = "linux")]
+pub const PLATFORM_DEFAULT: DesktopSubstrate = DesktopSubstrate::Guiassert;
+/// The substrate used when neither `--substrate` nor `AH_DESKTOP_SUBSTRATE`
+/// selects one; see the Linux definition.
+#[cfg(not(target_os = "linux"))]
+pub const PLATFORM_DEFAULT: DesktopSubstrate = DesktopSubstrate::Native;
+
+impl DesktopSubstrate {
+    /// The spelling of `--substrate` and `AH_DESKTOP_SUBSTRATE` (and of the
+    /// `substrate` field `ah desktop doctor` reports).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Guiassert => "guiassert",
+        }
+    }
 }
 
 impl DesktopSubstrate {
@@ -85,17 +115,29 @@ static PREFER_SERVE: OnceLock<()> = OnceLock::new();
 /// call and input is serialized per session across all of them.
 static BINDING: Mutex<Option<GuiAssert>> = Mutex::new(None);
 
-/// Resolve a selection from the flag and the environment value (pure, for
-/// testing). An unknown environment value is a usage error, never `native`.
+/// Resolve a selection from the flag and the environment value, with this
+/// platform's default ([`PLATFORM_DEFAULT`]).
 pub(crate) fn resolve(
     flag: Option<DesktopSubstrate>,
     env: Option<OsString>,
+) -> Result<DesktopSubstrate> {
+    resolve_with_default(flag, env, PLATFORM_DEFAULT)
+}
+
+/// Resolve a selection from the flag, the environment value and a platform
+/// default (pure, so every platform's default is testable on one host). The
+/// flag wins, then a non-empty variable; an unknown variable value is a
+/// usage error, never the default.
+pub(crate) fn resolve_with_default(
+    flag: Option<DesktopSubstrate>,
+    env: Option<OsString>,
+    default: DesktopSubstrate,
 ) -> Result<DesktopSubstrate> {
     if let Some(flag) = flag {
         return Ok(flag);
     }
     match env.filter(|v| !v.is_empty()) {
-        None => Ok(DesktopSubstrate::Native),
+        None => Ok(default),
         Some(raw) => {
             let text = raw.to_string_lossy();
             DesktopSubstrate::parse(&text).ok_or_else(|| {
@@ -110,6 +152,15 @@ pub(crate) fn resolve(
 /// The substrate selected for this process.
 pub fn selected() -> Result<DesktopSubstrate> {
     resolve(FLAG.get().copied(), std::env::var_os(SUBSTRATE_ENV))
+}
+
+/// Select the native substrate for this whole test process, as
+/// `--substrate native` does for a command: for unit tests of the native
+/// paths, which would otherwise run on the Linux default (GuiAssert). A
+/// process-wide choice, like the flag it stands in for.
+#[cfg(test)]
+pub(crate) fn select_native_for_tests() {
+    let _ = FLAG.set(DesktopSubstrate::Native);
 }
 
 /// Make long-running callers (the MCP server) use the serve transport unless
@@ -1275,6 +1326,7 @@ pub(crate) async fn run_doctor(ga: &GuiAssert, args: &super::doctor::DoctorArgs)
             version.contract.major,
             version.contract.minor
         ),
+        substrate: DesktopSubstrate::Guiassert.as_str(),
         capabilities: doctor_entries(&capabilities.features),
     };
     if args.json {
@@ -1447,24 +1499,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_is_the_default_and_the_flag_wins() {
-        assert_eq!(resolve(None, None).unwrap(), DesktopSubstrate::Native);
-        assert_eq!(
-            resolve(None, Some("".into())).unwrap(),
-            DesktopSubstrate::Native
-        );
-        assert_eq!(
-            resolve(None, Some("guiassert".into())).unwrap(),
+    fn the_default_is_per_platform_and_guiassert_on_linux() {
+        // The platform default: GuiAssert on Linux (GA5a), native elsewhere
+        // until GS12 (macOS) and GS14 (Windows).
+        let expected = if cfg!(target_os = "linux") {
             DesktopSubstrate::Guiassert
-        );
-        assert_eq!(
-            resolve(Some(DesktopSubstrate::Native), Some("guiassert".into())).unwrap(),
+        } else {
             DesktopSubstrate::Native
-        );
-        assert_eq!(
-            resolve(Some(DesktopSubstrate::Guiassert), None).unwrap(),
-            DesktopSubstrate::Guiassert
-        );
+        };
+        assert_eq!(PLATFORM_DEFAULT, expected);
+        assert_eq!(resolve(None, None).unwrap(), expected);
+        assert_eq!(resolve(None, Some("".into())).unwrap(), expected);
+        // The default is only a default: either substrate can be selected
+        // over it, by the variable and by the flag.
+        for default in [DesktopSubstrate::Native, DesktopSubstrate::Guiassert] {
+            assert_eq!(resolve_with_default(None, None, default).unwrap(), default);
+            assert_eq!(
+                resolve_with_default(None, Some("native".into()), default).unwrap(),
+                DesktopSubstrate::Native
+            );
+            assert_eq!(
+                resolve_with_default(None, Some("guiassert".into()), default).unwrap(),
+                DesktopSubstrate::Guiassert
+            );
+            assert_eq!(
+                resolve_with_default(
+                    Some(DesktopSubstrate::Native),
+                    Some("guiassert".into()),
+                    default
+                )
+                .unwrap(),
+                DesktopSubstrate::Native
+            );
+            assert_eq!(
+                resolve_with_default(
+                    Some(DesktopSubstrate::Guiassert),
+                    Some("native".into()),
+                    default
+                )
+                .unwrap(),
+                DesktopSubstrate::Guiassert
+            );
+        }
     }
 
     #[test]

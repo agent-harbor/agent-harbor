@@ -47,6 +47,10 @@ pub struct DoctorArgs {
 pub struct CapabilityReport {
     pub host: String,
     pub execution_mode: String,
+    /// The desktop substrate that answered: `native` or `guiassert`
+    /// (specs/Computer-Use/Computer-Use.md § "Capability Discovery"), so a
+    /// caller can tell which implementation the platform default selected.
+    pub substrate: &'static str,
     pub capabilities: Vec<CapabilityEntry>,
 }
 
@@ -286,6 +290,7 @@ fn build_linux_report() -> CapabilityReport {
     CapabilityReport {
         host,
         execution_mode,
+        substrate: super::substrate::DesktopSubstrate::Native.as_str(),
         capabilities: caps,
     }
 }
@@ -443,6 +448,7 @@ pub(crate) fn render_human(report: &CapabilityReport) {
     println!("========================");
     println!("Host:            {}", report.host);
     println!("Execution mode:  {}", report.execution_mode);
+    println!("Substrate:       {}", report.substrate);
     println!();
     println!("{:<25} {:<14} DETAILS", "FEATURE", "STATE");
     println!("{}", "-".repeat(70));
@@ -490,6 +496,7 @@ impl DoctorArgs {
                 let report = CapabilityReport {
                     host: std::env::consts::OS.to_string(),
                     execution_mode: "native".to_string(),
+                    substrate: super::substrate::DesktopSubstrate::Native.as_str(),
                     capabilities: vec![],
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -891,6 +898,7 @@ fn build_macos_report() -> CapabilityReport {
     CapabilityReport {
         host: "macos".to_string(),
         execution_mode: "local".to_string(),
+        substrate: super::substrate::DesktopSubstrate::Native.as_str(),
         capabilities,
     }
 }
