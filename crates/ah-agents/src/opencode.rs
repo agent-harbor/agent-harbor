@@ -88,6 +88,138 @@ pub fn state_paths() -> Vec<PathBuf> {
     vec![PathBuf::from(".local/state/opencode/model.json")]
 }
 
+/// The variable OpenCode reads its whole `auth.json` content from.
+///
+/// OpenCode 1.19's `Auth.all` returns `JSON.parse(OPENCODE_AUTH_CONTENT)` when
+/// the variable is set (and non-empty) and reads
+/// `$XDG_DATA_HOME/opencode/auth.json` otherwise; `Auth.set`, which an OAuth
+/// refresh calls, still writes that file. Agent Harbor uses it to carry a
+/// stored account into a launch that keeps the caller's HOME
+/// (specs/Credentials-Management.md § "Stored accounts with the host HOME").
+pub use ah_credentials::opencode_login::AUTH_CONTENT_ENV;
+
+/// The environment variables OpenCode reads a provider's API key from, by
+/// OpenCode provider id.
+///
+/// OpenCode takes each provider's key variables from the models.dev catalog
+/// (`env` of the provider entry, <https://models.dev/api.json>). Listed are the
+/// providers Agent Harbor can name for OpenCode: those its model policy uses
+/// and those a stored account can hold.
+pub fn provider_env_keys(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "google" => &["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+        "xai" => &["XAI_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "opencode" => &["OPENCODE_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// Whether `entry` is one `auth.json` entry as OpenCode decodes it: an `api`
+/// key, an `oauth` login or a `wellknown` token.
+fn is_native_auth_entry(entry: &serde_json::Value) -> bool {
+    let text = |key: &str| entry.get(key).and_then(serde_json::Value::as_str).is_some();
+    match entry.get("type").and_then(serde_json::Value::as_str) {
+        Some("api") => text("key"),
+        Some("oauth") => text("refresh") || text("access"),
+        Some("wellknown") => text("key") && text("token"),
+        _ => false,
+    }
+}
+
+/// OpenCode's `auth.json` content for a stored OpenCode account.
+///
+/// An account stored in OpenCode's own `auth.json` shape keeps its entries.
+/// Otherwise the provider keys it holds, in the spellings Agent Harbor's
+/// credential store accepts for OpenCode (`OPENAI_API_KEY`,
+/// `{"anthropic": {"key": …}}`, `{"providers": {"google": {"api_key": …}}}`,
+/// OpenCode's own `OPENCODE_API_KEY`, …), become `{"<provider>": {"type":
+/// "api", "key": …}}` entries. `None` when the account holds nothing OpenCode
+/// can use.
+pub fn auth_content_from_account(
+    credentials: &serde_json::Value,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let object = credentials.as_object()?;
+    let native: serde_json::Map<_, _> = object
+        .iter()
+        .filter(|(_, entry)| is_native_auth_entry(entry))
+        .map(|(provider, entry)| (provider.clone(), entry.clone()))
+        .collect();
+    if !native.is_empty() {
+        return Some(native);
+    }
+
+    let at = |path: &[&str]| {
+        let mut value = credentials;
+        for key in path {
+            value = value.get(key)?;
+        }
+        value.as_str().map(str::trim).filter(|key| !key.is_empty()).map(str::to_string)
+    };
+    let first = |paths: &[&[&str]]| paths.iter().find_map(|path| at(path));
+    let mut content = serde_json::Map::new();
+    for (provider, paths) in [
+        (
+            "openai",
+            &[
+                &["OPENAI_API_KEY"][..],
+                &["openai", "api_key"],
+                &["openai", "apiKey"],
+                &["openai", "key"],
+                &["providers", "openai", "api_key"],
+                &["providers", "openai", "key"],
+            ][..],
+        ),
+        (
+            "anthropic",
+            &[
+                &["ANTHROPIC_API_KEY"][..],
+                &["anthropic", "api_key"],
+                &["anthropic", "apiKey"],
+                &["anthropic", "key"],
+                &["providers", "anthropic", "api_key"],
+                &["providers", "anthropic", "key"],
+            ][..],
+        ),
+        (
+            "google",
+            &[
+                &["GOOGLE_API_KEY"][..],
+                &["GEMINI_API_KEY"],
+                &["google", "api_key"],
+                &["google", "apiKey"],
+                &["google", "key"],
+                &["gemini", "api_key"],
+                &["gemini", "key"],
+                &["providers", "google", "api_key"],
+                &["providers", "google", "key"],
+            ][..],
+        ),
+        (
+            "opencode",
+            &[&["OPENCODE_API_KEY"][..], &["api_key"], &["apiKey"]][..],
+        ),
+    ] {
+        if let Some(key) = first(paths) {
+            content.insert(
+                provider.to_string(),
+                serde_json::json!({"type": "api", "key": key}),
+            );
+        }
+    }
+    (!content.is_empty()).then_some(content)
+}
+
+/// Whether `content` holds an OAuth login, which OpenCode refreshes by
+/// rewriting `auth.json` in its data directory.
+pub fn auth_content_has_oauth(content: &serde_json::Map<String, serde_json::Value>) -> bool {
+    content
+        .values()
+        .any(|entry| entry.get("type").and_then(serde_json::Value::as_str) == Some("oauth"))
+}
+
 fn snapshot_command_argv(snapshot_cmd: &str) -> AgentResult<(String, Vec<String>)> {
     let mut parts = shell_words::split(snapshot_cmd).map_err(|e| {
         AgentError::ConfigCreationFailed(format!(

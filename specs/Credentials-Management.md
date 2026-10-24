@@ -540,12 +540,14 @@ cannot be attributed to a permitted account.
 The credential travels in the agent's environment, or in an AH-owned config
 directory that holds only the auth file the agent reads:
 
-| Agent  | Account kind             | Carrier                                                                                                                                  |
-| ------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| claude | setup token              | `CLAUDE_CODE_OAUTH_TOKEN`                                                                                                                |
-| claude | claude.ai OAuth          | `ANTHROPIC_AUTH_TOKEN`, from the projected file named by `AH_CLAUDE_CREDENTIALS_JSON_FILE`                                               |
-| codex  | ChatGPT login or API key | `CODEX_HOME` naming a directory that holds only the account's `auth.json`; an API key also travels as `OPENAI_API_KEY` / `CODEX_API_KEY` |
-| grok   | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
+| Agent    | Account kind             | Carrier                                                                                                                                  |
+| -------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| claude   | setup token              | `CLAUDE_CODE_OAUTH_TOKEN`                                                                                                                |
+| claude   | claude.ai OAuth          | `ANTHROPIC_AUTH_TOKEN`, from the projected file named by `AH_CLAUDE_CREDENTIALS_JSON_FILE`                                               |
+| codex    | ChatGPT login or API key | `CODEX_HOME` naming a directory that holds only the account's `auth.json`; an API key also travels as `OPENAI_API_KEY` / `CODEX_API_KEY` |
+| grok     | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
+| opencode | provider API keys        | `OPENCODE_AUTH_CONTENT`: the account as OpenCode's `auth.json` content, which OpenCode reads instead of its `auth.json`                  |
+| amp      | access token             | `AMP_API_KEY`                                                                                                                            |
 
 Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
 the projected config directory, so for that launch they do not see the
@@ -553,17 +555,64 @@ caller's `~/.codex` or `~/.grok` configuration and sessions; anything they write
 there is discarded with the directory (see below). A Codex launch routed to a
 custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
 API-key home instead, and the account travels as the key or through the
-proxy. Other agents have no carrier yet: an explicit `--account` for one is
-refused with an error that names the agent, and without `--account` they keep
-their host login. A sandboxed launch with `--account` is refused too, because
-the projection directory is released only by a launcher that waits for its
-agent.
+proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
+credential is the account's.
+
+What each agent reads, verified against the installed CLIs (2026-10-23):
+OpenCode 1.19.0's `Auth.all` returns `JSON.parse(OPENCODE_AUTH_CONTENT)` when
+that variable is set and reads `$XDG_DATA_HOME/opencode/auth.json` otherwise;
+Amp (0.0.1792022479) documents `AMP_API_KEY` as its access token and warns
+that it "takes precedence over stored credentials". An OpenCode account is
+given as its `auth.json` content: the stored payload when it already has that
+shape (provider entries of `type` `api`, `oauth` or `wellknown`), otherwise
+`{"<provider>": {"type": "api", "key": …}}` built from the provider keys it
+holds (OpenAI, Anthropic, Google, OpenCode's own key).
+
+The credential registry holds OpenCode accounts (`ah credentials import
+opencode`, which stores each servable login in OpenCode's own `auth.json`
+shape) and Amp accounts. Agent Harbor has no login flow for Amp, but an Amp
+account imported or pulled into the registry is launched like any other.
+
+A projection that would write the real HOME is refused instead, with an error
+that names the agent and the reason:
+
+- **OpenCode OAuth.** OpenCode refreshes an OAuth login by rewriting
+  `auth.json` (`Auth.set`), whose location `OPENCODE_AUTH_CONTENT` does not
+  change, so a host-home launch of an account holding an `oauth` entry is
+  refused; use `--home-isolation isolated`, where that file is the managed
+  home's.
+- **AntiGravity (agy).** Its CLI stack reads
+  `<GEMINI_DIR>/antigravity-cli/antigravity-oauth-token`, but its login and
+  language-server stack reads `$HOME/.gemini/jetski-standalone-oauth-token`
+  whatever `GEMINI_DIR` says, and agy 1.4.x prefers the OS keyring (service
+  `gemini`, account `antigravity`) to a token file. Keeping it off the keyring
+  takes marker files under `$HOME/.gemini`. No environment or config-directory
+  carrier reaches both stacks without writing the real HOME, so an explicit
+  `--account` with `--home-isolation host` is refused for agy.
+- **Every other agent** without a carrier in the table (Gemini CLI among
+  them) is refused the same way.
+
+Without `--account`, an agent or an account that cannot be projected keeps
+the host login: agy is never auto-selected, and an OpenCode OAuth account the
+launch chose itself is skipped (logged) for the host login. A sandboxed launch
+with `--account` is refused too, because the projection directory is released
+only by a launcher that waits for its agent.
+
+In an isolated launch (`--home-isolation isolated`) the account lands where the
+agent reads it in its AH-managed home: OpenCode's
+`.local/share/opencode/auth.json` (the managed home is its `XDG_DATA_HOME`), in
+the `auth.json` shape above; agy's two token files; and for Amp the payload at
+`.local/share/amp/secrets.json` while the token travels as `AMP_API_KEY`.
+Nothing is projected to an unread `.credentials/<agent>.json` for these
+agents.
 
 The projected credential **takes precedence over ambient credentials.** Every
 other spelling of the agent's credential that the caller exported
 (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY_FILE`,
 `CLAUDE_CODE_OAUTH_TOKEN`; `OPENAI_API_KEY`, `CODEX_API_KEY`,
-`OPENAI_API_KEY_FILE`; `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY`) is removed or
+`OPENAI_API_KEY_FILE`; `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY`; for OpenCode,
+the key variables of the providers the account holds, such as
+`ANTHROPIC_API_KEY`; Amp's `AMP_API_KEY` is replaced) is removed or
 blanked for the agent, so a resolved account stays tier 1 of
 [Credential Precedence](#credential-precedence-for-proxied-agent-sessions).
 Transparent request capture, on by default, then carries the projected

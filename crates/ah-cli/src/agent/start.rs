@@ -11718,6 +11718,22 @@ impl AgentStartArgs {
                             "Ignoring unreadable implicit stored credential account; the agent keeps its own host login"
                         );
                     }
+                    // Likewise an account the launch chose itself that cannot
+                    // be projected without writing the real HOME (an OpenCode
+                    // OAuth login).
+                    Err(error)
+                        if self.account.is_none()
+                            && error
+                                .downcast_ref::<host_home_projection::HostHomeProjectionRefusal>()
+                                .is_some() =>
+                    {
+                        tracing::warn!(
+                            account = %account.name,
+                            agent = ?account.agent,
+                            error = %error,
+                            "Implicit stored credential account cannot be projected with the host HOME; the agent keeps its own host login"
+                        );
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -12109,13 +12125,30 @@ impl AgentStartArgs {
         account: &ah_credentials::Account,
     ) -> anyhow::Result<AgentLaunchConfig> {
         if !host_home_projection::has_host_home_carrier(account.agent) {
-            anyhow::bail!(
-                "--home-isolation host cannot project stored account '{}' for {}: Agent Harbor \
-                 has no credential carrier for that agent that leaves the real HOME untouched; \
-                 omit --account or use --home-isolation isolated",
-                account.name,
-                account.agent.display_name()
-            );
+            return Err(host_home_projection::HostHomeProjectionRefusal::no_carrier(
+                account.agent,
+                &account.name,
+            )
+            .into());
+        }
+        if account.agent == AgentSoftware::Opencode {
+            // OpenCode refreshes an OAuth login by rewriting `auth.json` under
+            // the real HOME, which `OPENCODE_AUTH_CONTENT` does not redirect.
+            let credentials = ah_credentials::storage::read_account_credentials(
+                &self.load_credentials_config()?,
+                account,
+                None,
+            )
+            .await
+            .context("Failed to read credentials from registry")?;
+            if ah_agents::opencode::auth_content_from_account(&credentials)
+                .is_some_and(|content| ah_agents::opencode::auth_content_has_oauth(&content))
+            {
+                return Err(
+                    host_home_projection::HostHomeProjectionRefusal::opencode_oauth(&account.name)
+                        .into(),
+                );
+            }
         }
         if self.sandbox {
             // The projection home lives under the AH state root and is
@@ -12203,6 +12236,20 @@ impl AgentStartArgs {
                 config = config.env("XAI_API_KEY", credential.token);
             }
         }
+        if account.agent == AgentSoftware::Amp {
+            // Amp's access token, which it prefers to any stored login; the
+            // adapter applies the launch environment after an inherited
+            // `AMP_API_KEY`, so the account's wins.
+            if let Some(key) = ah_agents::amp::api_key_from_account(&projection.credentials) {
+                config = config.env("AMP_API_KEY", key);
+            }
+        }
+        if account.agent == AgentSoftware::Opencode && host_projection_home.is_none() {
+            // In a managed home the account is the home's `auth.json`; an
+            // inherited `OPENCODE_AUTH_CONTENT` would replace it (OpenCode
+            // treats an empty value as unset).
+            config = config.env(ah_agents::opencode::AUTH_CONTENT_ENV, "");
+        }
 
         if let Some(home) = host_projection_home {
             config = self.apply_host_home_config_dirs(config, account, home);
@@ -12272,6 +12319,28 @@ impl AgentStartArgs {
                     home.join(".grok").to_string_lossy().to_string(),
                 );
                 config = blank(config, &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"]);
+            }
+            AgentSoftware::Opencode => {
+                // OpenCode reads `OPENCODE_AUTH_CONTENT` instead of its
+                // `auth.json`, so the account is its whole login while its
+                // configuration and sessions stay the caller's. The key
+                // variables of the account's providers are blanked so an
+                // exported key cannot stand in for the account's.
+                let credential = std::fs::read(home.join(
+                    Self::agent_home_credential_relative_path(AgentSoftware::Opencode),
+                ))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|value| value.as_object().cloned());
+                if let Some(content) = credential {
+                    for provider in content.keys() {
+                        config = blank(config, ah_agents::opencode::provider_env_keys(provider));
+                    }
+                    config = config.env(
+                        ah_agents::opencode::AUTH_CONTENT_ENV,
+                        serde_json::Value::Object(content).to_string(),
+                    );
+                }
             }
             _ => {}
         }
@@ -12525,6 +12594,15 @@ impl AgentStartArgs {
             // and the agy adapter launches it with `GEMINI_DIR=<HOME>/.gemini`.
             AgentSoftware::AntiGravity => Path::new(ah_agents::antigravity::AGY_STATE_SUBDIR)
                 .join(ah_agents::antigravity::AGY_CLI_TOKEN_FILE_NAME),
+            // OpenCode reads `$XDG_DATA_HOME/opencode/auth.json`; the adapter
+            // sets `XDG_DATA_HOME=<HOME>/.local/share` for a managed home.
+            AgentSoftware::Opencode => {
+                ah_core::agent_paths::opencode_data_dir_relative().join("auth.json")
+            }
+            // Amp's `secrets.json` in its data directory (`$XDG_DATA_HOME/amp`
+            // on Linux, `~/.local/share/amp` on macOS); the token itself
+            // travels as `AMP_API_KEY` (`apply_projected_account_env`).
+            AgentSoftware::Amp => PathBuf::from(".local/share/amp/secrets.json"),
             _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
         }
     }
@@ -13710,6 +13788,12 @@ impl AgentStartArgs {
                 }
                 _ => material.credentials.clone(),
             }
+        } else if account.agent == AgentSoftware::Opencode {
+            // OpenCode reads `auth.json` entries only; an account stored in
+            // another accepted shape is written in that one.
+            ah_agents::opencode::auth_content_from_account(&material.credentials)
+                .map(serde_json::Value::Object)
+                .unwrap_or_else(|| material.credentials.clone())
         } else if account.agent == AgentSoftware::Claude
             && ah_credentials::provider_headers::claude_setup_token(&material.credentials).is_some()
         {
