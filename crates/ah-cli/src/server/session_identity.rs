@@ -1095,9 +1095,34 @@ mod tests {
         }) else {
             panic!("no unprivileged second account (nobody/daemon/bin) on this host");
         };
-        let dir = tempfile::tempdir().expect("temp dir");
+        // `refuse_daemon_equivalent_account` requires the search bit on every
+        // ancestor of the secret, not only on its own directory: an account
+        // that cannot traverse the path cannot read the key, which is what the
+        // last case in this test asserts. The suite runs with TMPDIR set to a
+        // private per-run root (`scripts/run-test-suite.sh`) and the Nix dev
+        // shell sets its own `/tmp/nix-shell.*`; both are 0700, so a fixture
+        // built with `tempfile::tempdir()` is unreachable for `other` whatever
+        // its own bits say, nothing is refused, and the `expect_err` below
+        // fails for the environment rather than for the behaviour. Build it
+        // under /tmp, which is 1777, as the socket fixtures in ah-agents do.
+        let dir = tempfile::Builder::new()
+            .prefix("ah-e1-secrets-")
+            .tempdir_in("/tmp")
+            .expect("temp dir");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
             .expect("chmod dir");
+        // State that precondition instead of letting it surface as a confusing
+        // "is refused: ()" further down.
+        for ancestor in dir.path().ancestors().skip(1) {
+            let mode = std::fs::metadata(ancestor).expect("ancestor metadata").permissions().mode();
+            assert!(
+                mode & 0o001 != 0,
+                "every ancestor of the fixture must be searchable by another \
+                 account for this test to mean anything; {} is {:o}",
+                ancestor.display(),
+                mode & 0o7777
+            );
+        }
         let key = dir.path().join("identity.key");
         std::fs::write(&key, b"e1-svid-private-key").expect("key");
         let secrets = [DaemonSecret {
