@@ -524,9 +524,10 @@ pub const AGENTS: &[AgentCoverage] = &[
     },
     AgentCoverage {
         agent: AgentSoftware::Goose,
+        // No `github-copilot`: only OpenCode's GitHub credential is known to
+        // be a Copilot login (`limit_provider_for`).
         providers: &[
             LimitProvider::OpenRouter,
-            LimitProvider::GithubCopilot,
             LimitProvider::AnthropicApi,
             LimitProvider::OpenAiApi,
             LimitProvider::GoogleApi,
