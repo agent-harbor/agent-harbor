@@ -9,9 +9,10 @@
 # suite (tests/computer-use/e2e_linux_*) through `ah desktop` with
 # AH_DESKTOP_SUBSTRATE=guiassert, against Agent Harbor's own GTK fixture
 # (fixtures/computer-use/gtk/fixture.py) inside private GuiAssert sessions
-# (linux-sway and linux-xvfb) that this script starts with the pinned
-# `guiassert session-start`, because `ah desktop session new` is not routed
-# through the substrate yet. Each scenario row records:
+# (linux-sway and linux-xvfb) that this script starts with `ah desktop session
+# new` (GuiAssert runs the desktop; GUIASSERT_SESSION_BACKEND, a GuiAssert
+# variable this harness sets and Agent Harbor never does, picks the session
+# backend). Each scenario row records:
 #
 #   checks  the scenario's postconditions, restated where the native e2e test
 #           asserts something only the native substrate produces; every effect
@@ -25,10 +26,11 @@
 #           contract does not promise, so the native test is restated
 #           instead; GA5a lists each).
 #
-# Verbs that Agent Harbor refuses under the substrate (session lifecycle,
-# record-start/stop, capture-pass, run-script, --cadence, --motion) are rows
-# of result "gap", each checked to be refused with the "not routed" error
-# rather than silently skipped. With --with-native, the native e2e scripts
+# The verbs GA5a routed after GS13 (the session lifecycle, record-start/stop,
+# capture-pass, run-script, --cadence and --motion) are rows G1-G10, each a
+# real check with its effect read back through GuiAssert itself (a separate
+# `guiassert` process on the same state directory), the tree, the file or
+# ffprobe, and a negative control. With --with-native, the native e2e scripts
 # also run unchanged (each in its own private XDG_RUNTIME_DIR) for comparison.
 #
 # Usage: tests/computer-use/parity_linux_guiassert_substrate.sh
@@ -110,6 +112,18 @@ mkdir -p "$STATE_DIR"
 
 ga() { GUIASSERT_STATE_DIR="$STATE_DIR" "$GA" "$@"; }
 
+# What every `ah desktop` call of this script runs with: the GuiAssert
+# substrate and binary, and a private session registry, metadata directory
+# and GuiAssert state directory, so nothing here sees or touches another
+# campaign's sessions.
+AH_ENV=(
+  AH_DESKTOP_SUBSTRATE=guiassert
+  AH_GUIASSERT_BIN="$GA"
+  AH_GUIASSERT_STATE_DIR="$STATE_DIR"
+  AH_AUTOMATION_SESSIONS_DIR="$RUN_DIR/ah-sessions"
+  AH_DESKTOP_SESSION_METADATA_DIR="$RUN_DIR/ah-metadata"
+)
+
 # proc_start PID: the process's start time in clock ticks since boot (field 22
 # of /proc/PID/stat, proc(5)), or nothing when it is gone. A pid together with
 # its start time names one process, so a recycled pid is never mistaken for
@@ -140,6 +154,9 @@ cleanup() {
   while read -r pid start; do
     still_running "$pid" "$start" && kill -TERM "$pid" 2>/dev/null
   done < <(cat "$RUN_DIR"/pids-* 2>/dev/null)
+  # Agent Harbor's own teardown first (it stops the desktops and ends the
+  # lifecycle hosts), then GuiAssert's directly for anything left.
+  [[ -x "${AH:-}" ]] && env "${AH_ENV[@]}" "$AH" desktop session kill --all >/dev/null 2>&1
   for name in "${STARTED_SESSIONS[@]}"; do
     ga session-stop "$name" >/dev/null 2>&1 || ga session-stop "$name" --force >/dev/null 2>&1
   done
@@ -226,8 +243,7 @@ AH="$TARGET_DIR/debug/ah"
 ah_g() {
   local out=$1
   shift
-  AH_DESKTOP_SUBSTRATE=guiassert AH_GUIASSERT_BIN="$GA" AH_GUIASSERT_STATE_DIR="$STATE_DIR" \
-    AH_DESKTOP_SESSION="$SESSION" "$AH" desktop "$@" >"$out" 2>"$out.err"
+  env "${AH_ENV[@]}" AH_DESKTOP_SESSION="$SESSION" "$AH" desktop "$@" >"$out" 2>"$out.err"
 }
 
 # wait_tree FILTER: poll the tree until the jq FILTER holds (5 s).
@@ -266,8 +282,7 @@ launch() {
     shift
   done
   shift
-  env "${envs[@]}" AH_DESKTOP_SUBSTRATE=guiassert AH_GUIASSERT_BIN="$GA" \
-    AH_GUIASSERT_STATE_DIR="$STATE_DIR" AH_DESKTOP_SESSION="$SESSION" \
+  env "${envs[@]}" "${AH_ENV[@]}" AH_DESKTOP_SESSION="$SESSION" \
     "$AH" desktop launch --json --timeout 30 -- "$@" >"$out" 2>"$out.err" || return 1
   LAST_PID=$(jq -er '.data.app.pid' "$out") || return 1
   printf '%s %s\n' "$LAST_PID" "$(proc_start "$LAST_PID")" >>"$RUN_DIR/pids-$SESSION"
@@ -610,59 +625,257 @@ scenario_fallback() {
   fi
 }
 
-refused() {
-  # refused ID TITLE ARGS...: the verb is refused under the substrate with
-  # the "not routed" error, and nothing ran natively.
-  local id=$1 title=$2
-  shift 2
-  if ah_g "$RUN_DIR/refused-$id.json" "$@" </dev/null; then
-    chk "refused under the GuiAssert substrate" false "it ran"
-  else
-    chk "refused under the GuiAssert substrate with the not-routed error" \
-      "$(grep -q "not routed through the GuiAssert" "$RUN_DIR/refused-$id.json.err" && echo true || echo false)" \
-      "$(tail -1 "$RUN_DIR/refused-$id.json.err" | cut -c1-160)"
-  fi
-  gap "$title is not routed through the GuiAssert substrate"
-  local result=gap
-  jq -e '.ok' <<<"${CHECKS[-1]}" >/dev/null || result=fail
-  row "$SESSION_BACKEND" "$id" "-" "$title" "$result"
+# ah_s OUT ARGS...: `ah desktop ARGS` on the substrate with no session named.
+ah_s() {
+  local out=$1
+  shift
+  env "${AH_ENV[@]}" "$AH" desktop "$@" >"$out" 2>"$out.err"
 }
 
-scenario_gaps() {
-  refused G1 "session new" session new --json
-  refused G2 "session list" session list --json
-  refused G3 "session kill" session kill d-parity
-  refused G4 "record-start" record-start --json
-  refused G5 "record-stop" record-stop --json
-  refused G6 "capture-pass" capture-pass --plan "$RUN_DIR/no-plan.json" --content-dir "$RUN_DIR/content"
-  refused G7 "run-script" run-script --output-dir "$RUN_DIR/script-out"
-  refused G8 "type --cadence" type --cadence human hello
-  refused G9 "click --motion" click --motion human 10 10
-  refused G10 "drag --motion" drag --motion human --from 1,1 --to 5,5
+# err_has FILE TEXT: "true" when FILE.err contains TEXT.
+err_has() { grep -qF -- "$2" "$1.err" 2>/dev/null && echo true || echo false; }
+
+ffdim() { ffprobe -v error -select_streams v:0 -show_entries "stream=$2" -of csv=p=0 "$1" 2>/dev/null || echo 0; }
+
+# label_count: the fixture's sign-in count ("Status: Logged in <n>"), 0 when
+# the status reads anything else.
+label_count() {
+  ah_g "$RUN_DIR/labels.json" find --role label --json || {
+    echo 0
+    return
+  }
+  jq -r 'first(.[] | .name // "" | capture("^Status: Logged in (?<n>[0-9]+)$").n) // "0"' "$RUN_DIR/labels.json"
+}
+
+scenario_session_rows() {
+  # G1 (session new) and G2 (session list / info), right after `session new`.
+  chk "session new reports the session ready on the GuiAssert substrate" \
+    "$(jq --arg s "$SESSION" '.id == $s and .state == "ready" and .backend == "guiassert" and .guiassertSession == $s' "$SESSION_JSON")" \
+    "$(jq -c '{state, backend, guiassertSession}' "$SESSION_JSON")"
+  ga session-info "$SESSION" >"$RUN_DIR/g1-info.json" 2>/dev/null
+  chk "GuiAssert runs it: running, on $SESSION_BACKEND, 1280x800" \
+    "$(jq --arg b "$SESSION_BACKEND" '.data.session.state == "running" and .data.session.backend == $b and .data.session.displays[0].bounds == [0,0,1280,800]' "$RUN_DIR/g1-info.json")" \
+    "$(jq -c '.data.session | {state, backend, d: .displays[0].bounds}' "$RUN_DIR/g1-info.json" 2>/dev/null)"
+  chk "its lifecycle host (Agent Harbor's policy) runs" "$(bool still_running "$HOST_PID" "$HOST_START")" "pid $HOST_PID"
+  chk "displayHandle comes from Session.env" \
+    "$(jq '(.displayHandle | type == "string" and length > 0) and .displayHandle != "unknown-display"' "$SESSION_JSON")" \
+    "$(jq -r '.displayHandle' "$SESSION_JSON" | sed 's|.*/||')"
+  local n_before n_after
+  n_before=$(ga session-list | jq '.data.sessions | length')
+  ah_s "$RUN_DIR/g1-dup.json" session new --name "$SESSION_NAME" --json
+  chk "the same name again is refused (negative control)" "$(err_has "$RUN_DIR/g1-dup.json" "already in use")" \
+    "$(tail -1 "$RUN_DIR/g1-dup.json.err" | cut -c1-120)"
+  n_after=$(ga session-list | jq '.data.sessions | length')
+  chk "and starts no second GuiAssert session" "$(bool test "$n_before" -eq "$n_after")" "$n_before -> $n_after"
+  row "$SESSION_BACKEND" G1 e2e_linux_zero_touch_session_bootstrap "session new"
+
+  expect "session list --json succeeds" ah_s "$RUN_DIR/g2-list.json" session list --json
+  chk "the list has the session, ready, joined with GuiAssert's record" \
+    "$(jq --arg s "$SESSION" 'any(.sessions[]; .id == $s and .state == "ready" and .guiassert.id == $s)' "$RUN_DIR/g2-list.json")"
+  expect "session info by friendly name succeeds" ah_s "$RUN_DIR/g2-info.json" session info "$SESSION_NAME" --json
+  chk "the name resolves to the session" "$(jq --arg s "$SESSION" '.id == $s and .state == "ready"' "$RUN_DIR/g2-info.json")" \
+    "$(jq -c '{id, state, degradedFeatures}' "$RUN_DIR/g2-info.json")"
+  local status=0
+  ah_s "$RUN_DIR/g2-none.json" session info "no-such-session-$$" || status=$?
+  chk "an unknown session is not found, exit 69 (negative control)" "$(bool test "$status" -eq 69)" "exit $status"
+  row "$SESSION_BACKEND" G2 - "session list and info"
+}
+
+scenario_record_async() {
+  # G4 record-start and G5 record-stop: recording ids, GuiAssert's measured
+  # duration.
+  local mp4="$RUN_DIR/rec-async-$SESSION_BACKEND.mp4" rid="" d w
+  ah_g "$RUN_DIR/g4-none.json" record-stop --json
+  chk "record-stop with nothing recording is refused (negative control)" \
+    "$(err_has "$RUN_DIR/g4-none.json" "no recording in progress")"
+  if ah_g "$RUN_DIR/g4.json" record-start --output "$mp4" --json; then
+    rid=$(jq -r '.recordingId' "$RUN_DIR/g4.json")
+    chk "record-start reports a recording id in the session" \
+      "$(jq --arg s "$SESSION" '.status == "recording" and .sessionId == $s and (.recordingId | length > 0)' "$RUN_DIR/g4.json")"
+    chk "GuiAssert lists it as recording" \
+      "$(ga --session "$SESSION" recordings | jq --arg r "$rid" 'any(.data.recordings[]; .id == $r and .state == "recording")')"
+  else
+    chk "record-start succeeds" false "$(tail -1 "$RUN_DIR/g4.json.err" | cut -c1-160)"
+  fi
+  row "$SESSION_BACKEND" G4 e2e_linux_screenshot_recording_pipeline "record-start"
+  sleep 3
+  expect "record-stop succeeds" ah_g "$RUN_DIR/g5.json" record-stop --json
+  d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$mp4" 2>/dev/null || echo 0)
+  w=$(ffdim "$mp4" width)
+  chk "the MP4 is finalized: the display's width and about 3 s" \
+    "$(jq -n --argjson d "${d:-0}" --argjson w "${w:-0}" '$w == 1280 and $d >= 2.0 and $d <= 6.0')" "${w} px, ${d} s"
+  chk "the manifest's duration is the measured one" \
+    "$(jq --argjson d "${d:-0}" '(.artifacts[0].durationSecs // .artifacts[0].duration_secs // 0) as $m | ($m - $d) | fabs < 0.3' "$RUN_DIR/g5.json" 2>/dev/null || echo false)"
+  chk "GuiAssert lists it stopped" \
+    "$(ga --session "$SESSION" recordings | jq --arg r "$rid" 'any(.data.recordings[]; .id == $r and .state == "stopped")')"
+  row "$SESSION_BACKEND" G5 e2e_linux_screenshot_recording_pipeline "record-stop"
+}
+
+SPACER_SCRIPT='
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+win = Gtk.Window(title="Parity Spacer")
+win.set_default_size(320, 240)
+# Something to see: capture-pass rejects a single-colour frame.
+win.add(Gtk.Label(label="Parity spacer: the second tile"))
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+GLib.timeout_add_seconds(120, Gtk.main_quit)
+Gtk.main()
+'
+
+# focused_window OUT: the focused window (windows --focused) into OUT; prints
+# its width and height.
+focused_window() {
+  ah_g "$1" windows --focused --json || return 1
+  jq -r '"\(.[0].bounds[2] // 0) \(.[0].bounds[3] // 0)"' "$1"
+}
+
+scenario_capture_pass() {
+  # G6: the plan, settling, frame validation and manifest are Agent
+  # Harbor's; the probe (windows), the steps and the capture are GuiAssert's.
+  # It runs last on the fixture: it may add a window, which moves the focus.
+  local plan="$RUN_DIR/g6-plan.json" content="$RUN_DIR/g6-content" png ww wh spacer=""
+  printf '%s' '{"settleMs":300,"routes":[{"name":"start","steps":[]}]}' >"$plan"
+  read -r ww wh <<<"$(focused_window "$RUN_DIR/g6-win.json" || echo "0 0")"
+  # The size check below tells a window capture from a display capture only
+  # when the focused window is smaller than the display. A tiling compositor
+  # (linux-sway) gives a single window the whole output, so a second window
+  # is opened there: the two tiles are each smaller than the display.
+  if [[ "$ww" -ge 1280 && "$wh" -ge 800 ]] && launch -- python3 -c "$SPACER_SCRIPT"; then
+    spacer=$LAST_PID
+    for _ in $(seq 1 50); do
+      read -r ww wh <<<"$(focused_window "$RUN_DIR/g6-win.json" || echo "0 0")"
+      [[ "$(jq -r '.[0].title // ""' "$RUN_DIR/g6-win.json")" == "Parity Spacer" && "$ww" -lt 1280 ]] && break
+      sleep 0.1
+    done
+  fi
+  chk "the focused window is smaller than the display, so a display capture fails the size check (precondition)" \
+    "$(bool test "$ww" -gt 0 -a "$wh" -gt 0 -a "$((ww * wh))" -lt $((1280 * 800)))" \
+    "${ww}x${wh}$([[ -n "$spacer" ]] && echo ", beside a second window")"
+  expect "capture-pass succeeds" ah_g "$RUN_DIR/g6.json" capture-pass --plan "$plan" --content-dir "$content" --json
+  chk "one screen, titled as the focused window" \
+    "$(jq --slurpfile w "$RUN_DIR/g6-win.json" '(.screens | length) == 1 and .screens[0].title == $w[0][0].title' "$RUN_DIR/g6.json" 2>/dev/null || echo false)" \
+    "$(jq -c '[.screens[]?.title]' "$RUN_DIR/g6.json" 2>/dev/null)"
+  png="$content/$(jq -r '.screens[0].src // "none"' "$RUN_DIR/g6.json" 2>/dev/null)"
+  chk "the capture is the focused window's size (ffprobe)" \
+    "$(bool test "$(ffdim "$png" width)x$(ffdim "$png" height)" = "${ww}x${wh}")" "$(ffdim "$png" width)x$(ffdim "$png" height) vs ${ww}x${wh}"
+  chk "the manifest names it" "$(bool test -s "$content/data/captures.json")"
+  ah_g "$RUN_DIR/g6-none.json" capture-pass --plan "$plan" --content-dir "$RUN_DIR/g6-none" --session "d-nosuch$$" --json
+  chk "a session that does not exist is refused as display-gone, storing nothing (negative control)" \
+    "$(jq '.reason == "display-gone"' "$RUN_DIR/g6-none.json" 2>/dev/null || echo false)$(test -e "$RUN_DIR/g6-none/data/captures.json" && echo -stored)"
+  [[ -n "$spacer" ]] && quit_pid "$spacer"
+  row "$SESSION_BACKEND" G6 - "capture-pass"
+}
+
+scenario_run_script() {
+  # G7: the script's desktop API reaches the routed verbs over serve.
+  local script="$RUN_DIR/g7.js" out="$RUN_DIR/g7-artifacts" want
+  cat >"$script" <<'JS'
+const buttons = await desktop.findElements({ role: 'push button', name: 'login' });
+const login = buttons.find((b) => b.name === 'Login' && (b.actions || []).length > 0) || buttons[0];
+await desktop.doAction(login.path, 'click');
+const shot = await desktop.screenshot('g7.png');
+return { buttons: buttons.length, shot: shot.path };
+JS
+  want="Status: Logged in $(($(label_count) + 1))"
+  chk "the status does not read \"$want\" before the script (negative control)" \
+    "$(jq --arg w "$want" 'all(.[]; .name != $w)' "$RUN_DIR/labels.json")"
+  expect "run-script succeeds" ah_g "$RUN_DIR/g7.json" run-script "$script" --output-dir "$out" --json
+  chk "the script reports success" "$(jq '.success == true and .output.buttons >= 1' "$RUN_DIR/g7.json" 2>/dev/null || echo false)" \
+    "$(jq -c '.output // .stderr' "$RUN_DIR/g7.json" 2>/dev/null | cut -c1-160)"
+  expect "its click signed in once more" wait_tree "any(.. | objects; .name? == \"$want\")"
+  chk "its screenshot is the display (ffprobe)" "$(bool test "$(ffdim "$out/g7.png" width)x$(ffdim "$out/g7.png" height)" = 1280x800)"
+  printf '%s' "await desktop.findElements({ xpath: '//button' });" >"$RUN_DIR/g7-bad.js"
+  ah_g "$RUN_DIR/g7-bad.json" run-script "$RUN_DIR/g7-bad.js" --output-dir "$out"
+  chk "an XPath query is refused with a clear error (negative control)" "$(err_has "$RUN_DIR/g7-bad.json" "XPath is not supported")"
+  row "$SESSION_BACKEND" G7 - "run-script"
+}
+
+scenario_cadence() {
+  # G8: per-character `type` requests with Agent Harbor's timing and
+  # corrected typos.
+  local entry t0 t1 text=harborline
+  ah_g "$RUN_DIR/g8-entries.json" find --role text --state editable --json
+  entry=$(jq -er '.[0].path' "$RUN_DIR/g8-entries.json") || entry=""
+  expect "clear the entry" ah_g "$RUN_DIR/g8-clear.json" action "$entry" clear --json
+  ah_g "$RUN_DIR/g8-bad.json" type --cadence human "$text"
+  chk "an invalid --cadence is refused (negative control)" "$(err_has "$RUN_DIR/g8-bad.json" "invalid --cadence")"
+  chk "and typed nothing" "$(ah_g "$RUN_DIR/g8-e0.json" element "$entry" --json && jq '((.value // .text // "") | length) == 0' "$RUN_DIR/g8-e0.json")"
+  ah_g "$RUN_DIR/g8-focus.json" focus "$entry" --json
+  t0=$(date +%s%N)
+  expect "type --cadence succeeds" ah_g "$RUN_DIR/g8.json" type --json \
+    --cadence '{"target_wpm":120,"jitter":0,"typo_rate":0.3}' "$text"
+  t1=$(date +%s%N)
+  chk "every character was its own keystroke, typos corrected, text never echoed" \
+    "$(jq --arg t "$text" '.data.cadence.length == ($t | length) and .data.cadence.keystrokes == (.data.cadence.length + .data.cadence.typos) and (tostring | contains($t) | not)' "$RUN_DIR/g8.json")" \
+    "$(jq -c '.data.cadence' "$RUN_DIR/g8.json")"
+  chk "at Agent Harbor's pace (9 gaps of 100 ms at least)" "$(bool test $(((t1 - t0) / 1000000)) -ge 900)" "$(((t1 - t0) / 1000000)) ms"
+  expect "the entry holds exactly the text" wait_tree "any(.. | objects; .role? == \"text\" and ((.value? // .text? // \"\") == \"$text\"))"
+  row "$SESSION_BACKEND" G8 - "type --cadence"
+}
+
+scenario_motion() {
+  # G9 click --motion and G10 drag --motion.
+  local b x y w h want
+  want="Status: Logged in $(($(label_count) + 1))"
+  chk "the status does not read \"$want\" before the click (negative control)" \
+    "$(jq --arg w "$want" 'all(.[]; .name != $w)' "$RUN_DIR/labels.json")"
+  b=$(node_bounds '.name? == "Login" and (.actions? // [] | length) > 0') || b=""
+  if [[ -n "$b" ]]; then
+    IFS=, read -r x y w h <<<"$b"
+    expect "click --motion succeeds" ah_g "$RUN_DIR/g9.json" click --json --motion '{"preset":"quick"}' $((x + w / 2)) $((y + h / 2))
+    expect "the curved approach ends in the click on Login" wait_tree "any(.. | objects; .name? == \"$want\")"
+  else
+    chk "the Login button has bounds" false
+  fi
+  row "$SESSION_BACKEND" G9 e2e_linux_click_scroll_drag_roundtrip "click --motion"
+
+  ah_g "$RUN_DIR/nb.json" tree --json
+  b=$(jq -er '[.. | objects | select(.role? == "slider" and .bounds != null)] | max_by(.bounds[2]) | .bounds | map(floor) | @csv' "$RUN_DIR/nb.json") || b=""
+  if [[ -n "$b" ]]; then
+    IFS=, read -r x y w h <<<"$b"
+    local low='any(.. | objects; (.name? // "") | (capture("^Status: Slider (?<n>[0-9]+)$").n // "999" | tonumber) <= 40)'
+    chk "no low slider status before the drag (negative control)" "$(jq "$low | not" "$RUN_DIR/nb.json")"
+    expect "drag --motion succeeds" ah_g "$RUN_DIR/g10.json" drag --json --motion '{"preset":"quick","overshoot_rate":0}' \
+      --from "$((x + w - 2)),$((y + h / 2))" --to "$((x + w / 5)),$((y + h / 2))"
+    chk "it was one drag through a curved path" "$(jq '(.data.input.path | length) >= 3' "$RUN_DIR/g10.json")" \
+      "$(jq -c '.data.input.path | length' "$RUN_DIR/g10.json")"
+    expect "the drag moves the slider down" wait_tree "$low"
+  else
+    chk "the slider has bounds" false
+  fi
+  row "$SESSION_BACKEND" G10 e2e_linux_click_scroll_drag_roundtrip "drag --motion"
 }
 
 # --- the sessions --------------------------------------------------------------
 
 IFS=, read -r -a SESSION_LIST <<<"$SESSIONS"
 for SESSION_BACKEND in "${SESSION_LIST[@]}"; do
-  SESSION="ah-parity-${SESSION_BACKEND#linux-}-$$"
-  say "==> $SESSION_BACKEND: session-start $SESSION"
+  SESSION_NAME="parity-${SESSION_BACKEND#linux-}-$$"
+  SESSION_JSON="$RUN_DIR/session-$SESSION_BACKEND.json"
+  say "==> $SESSION_BACKEND: ah desktop session new --name $SESSION_NAME"
   if ! (
     unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS SWAYSOCK XDG_CURRENT_DESKTOP
-    ga --session-backend "$SESSION_BACKEND" session-start --kind headless --name "$SESSION" \
-      --width 1280 --height 800 >"$RUN_DIR/session-$SESSION_BACKEND.json"
+    env "${AH_ENV[@]}" GUIASSERT_SESSION_BACKEND="$SESSION_BACKEND" "$AH" desktop session new \
+      --name "$SESSION_NAME" --idle-timeout 0 --width 1280 --height 800 --json >"$SESSION_JSON" 2>"$SESSION_JSON.err"
   ); then
-    chk "guiassert session-start" false "$(jq -r '.error.message? // empty' "$RUN_DIR/session-$SESSION_BACKEND.json" | cut -c1-160)"
-    row "$SESSION_BACKEND" A0 e2e_linux_zero_touch_session_bootstrap "launch and tree contract"
+    chk "ah desktop session new" false "$(tail -1 "$SESSION_JSON.err" | cut -c1-160)"
+    row "$SESSION_BACKEND" G1 e2e_linux_zero_touch_session_bootstrap "session new"
     continue
   fi
+  SESSION=$(jq -r '.id' "$SESSION_JSON")
   STARTED_SESSIONS+=("$SESSION")
+  HOST_PID=$(jq -r '.pid' "$SESSION_JSON")
+  HOST_START=$(proc_start "$HOST_PID")
   (
     # A failing verb is a failed check, never the end of the run.
     set +e
     # The caller's own display must not leak into the verbs: each targets the
     # session through AH_DESKTOP_SESSION.
     unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS SWAYSOCK XDG_CURRENT_DESKTOP
+    scenario_session_rows
     scenario_wait
     if scenario_bootstrap; then
       scenario_pointer
@@ -672,22 +885,36 @@ for SESSION_BACKEND in "${SESSION_LIST[@]}"; do
       scenario_ocr
       scenario_capture
       scenario_fallback
+      scenario_record_async
+      scenario_run_script
+      scenario_cadence
+      scenario_motion
+      scenario_capture_pass
     fi
-    scenario_gaps
     quit_pid "${FIXTURE_PID:-0}"
   )
-  # Teardown (part of the zero-touch scenario): stopping the session leaves
-  # nothing of it, and nothing the scenarios launched into it, behind.
-  runtime_dir=$(jq -r '.data.session.env.XDG_RUNTIME_DIR // empty' "$RUN_DIR/session-$SESSION_BACKEND.json")
-  if ga session-stop "$SESSION" >"$RUN_DIR/stop-$SESSION_BACKEND.json"; then
-    chk "session-stop reports the session stopped" \
-      "$(jq '.data.session.state == "stopped"' "$RUN_DIR/stop-$SESSION_BACKEND.json")"
-  else
-    chk "session-stop reports the session stopped" false "$(jq -c '.error.reason?' "$RUN_DIR/stop-$SESSION_BACKEND.json")"
-  fi
+  # Teardown (G3, and the zero-touch scenario's A9): `session kill` stops
+  # the desktop through GuiAssert and ends the lifecycle host; nothing of the
+  # session, and nothing launched into it, is left behind.
+  runtime_dir=$(jq -r '.guiassert.env.XDG_RUNTIME_DIR // empty' "$SESSION_JSON")
+  ga session-info "$SESSION" >"$RUN_DIR/g3-before.json" 2>/dev/null
+  chk "before the kill GuiAssert runs the session (negative control)" "$(jq '.data.session.state == "running"' "$RUN_DIR/g3-before.json")"
+  expect "ah desktop session kill succeeds" ah_s "$RUN_DIR/g3.json" session kill "$SESSION_NAME"
   info_status=0
   ga session-info "$SESSION" >/dev/null 2>&1 || info_status=$?
-  chk "session-info no longer finds it (exit 3)" "$(bool test "$info_status" -eq 3)" "exit $info_status"
+  chk "GuiAssert no longer finds it (exit 3)" "$(bool test "$info_status" -eq 3)" "exit $info_status"
+  ah_s "$RUN_DIR/g3-list.json" session list --json
+  chk "Agent Harbor no longer lists it" "$(jq --arg s "$SESSION" 'all(.sessions[]; .id != $s)' "$RUN_DIR/g3-list.json")"
+  left_host=1
+  for _ in $(seq 1 100); do
+    still_running "$HOST_PID" "$HOST_START" || {
+      left_host=0
+      break
+    }
+    sleep 0.1
+  done
+  chk "its lifecycle host has exited" "$(bool test "$left_host" -eq 0)"
+  row "$SESSION_BACKEND" G3 e2e_linux_zero_touch_session_bootstrap "session kill"
   left=""
   for _ in $(seq 1 100); do
     left=""
@@ -769,7 +996,7 @@ AH_COMMIT=$(git -C "$REPO_ROOT" describe --always --dirty --abbrev=10 2>/dev/nul
 mkdir -p "$(dirname "$EVIDENCE")"
 jq -s --arg commit "$AH_COMMIT" --argjson ga "$GA_VERSION" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg kernel "$(uname -r)" --arg arch "$(uname -m)" \
-  '{schema: "ah-guiassert-parity/1", milestone: "GS13 (GuiAssert) / GA5a input",
+  '{schema: "ah-guiassert-parity/1", milestone: "GS13/GS15 (GuiAssert) / GA5a",
     platform: "linux", arch: $arch, kernel: $kernel, measuredAt: $at,
     agentHarbor: {commit: $commit}, guiassert: $ga, display: [1280, 800],
     rows: .}' "$ROWS" |

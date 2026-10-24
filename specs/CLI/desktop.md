@@ -37,7 +37,10 @@ SUBCOMMANDS
   drag <X1> <Y1> <X2> <Y2>     Inject synthetic drag-and-drop gesture
   screenshot [PATH]            Capture a display or window screenshot
   record                       Record desktop screen session
-  record-start / record-stop   Begin or end asynchronous screen recording
+  record-start / record-stop   Begin or end asynchronous screen recording (GuiAssert
+                               substrate: record-start prints a recording id;
+                               record-stop [ID] [--session S] stops it, or the
+                               session's only recording in progress)
   remote-view-start / stop     Manage nested compositor remote-view streams
   login-session                Open managed interactive login session for an agent profile
   mcp-server                   Run local desktop automation as an MCP server
@@ -52,6 +55,12 @@ OPTIONS
                                Desktop substrate for this command (global; default native;
                                overrides AH_DESKTOP_SUBSTRATE). guiassert never falls back
                                to native: a subcommand it does not route is refused
+
+SESSION NEW OPTIONS (GuiAssert substrate only)
+  --width <W> --height <H>     Size of the session's display in logical pixels
+  --scale <S>                  Physical pixels per logical pixel of the display
+  --vnc                        Expose the display on a loopback VNC endpoint
+                               (reported as `vnc` in the session record)
 ```
 
 ### ah desktop login-session

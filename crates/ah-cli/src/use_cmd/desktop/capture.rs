@@ -82,6 +82,11 @@ pub struct RecordStartArgs {
     #[arg(long, short)]
     pub output: Option<String>,
 
+    /// Desktop session ID or friendly name to record (GuiAssert substrate;
+    /// the native recorder records the ambient display)
+    #[arg(long)]
+    pub session: Option<String>,
+
     /// Output in JSON format.
     #[arg(long)]
     pub json: bool,
@@ -90,6 +95,15 @@ pub struct RecordStartArgs {
 /// Stop a previously started asynchronous recording.
 #[derive(Args, Clone, Debug)]
 pub struct RecordStopArgs {
+    /// The recording to stop, as `record-start` printed it (GuiAssert
+    /// substrate; default: the only recording in progress in the session)
+    pub recording_id: Option<String>,
+
+    /// Desktop session ID or friendly name whose recording to stop
+    /// (GuiAssert substrate)
+    #[arg(long)]
+    pub session: Option<String>,
+
     /// Output in JSON format.
     #[arg(long)]
     pub json: bool,
@@ -784,6 +798,16 @@ impl RecordArgs {
 
 impl RecordStartArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert substrate (GA5a): a recording id in the targeted session.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_session::run_record_start(&ga, &self).await;
+        }
+        if self.session.is_some() {
+            anyhow::bail!(
+                "--session is honoured by the GuiAssert desktop substrate only; the native \
+                 recorder records the ambient display"
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
@@ -865,6 +889,16 @@ impl RecordStartArgs {
 
 impl RecordStopArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert substrate (GA5a): stop a recording by id.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_session::run_record_stop(&ga, &self).await;
+        }
+        if self.session.is_some() || self.recording_id.is_some() {
+            anyhow::bail!(
+                "a recording id and --session are honoured by the GuiAssert desktop substrate \
+                 only; the native recorder keeps a single host-wide recording"
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
@@ -2141,6 +2175,11 @@ pub struct CapturePassArgs {
 
 impl CapturePassArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert substrate (GA5a): the same pass, with GuiAssert's verbs as
+        // its probe, steps and captures (super::substrate_runner).
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_runner::run_capture_pass(&ga, &self).await;
+        }
         let plan = CapturePlan::load(&self.plan)?;
         let content_dir = std::path::absolute(&self.content_dir)
             .with_context(|| format!("resolve content directory {}", self.content_dir.display()))?;
@@ -2157,50 +2196,58 @@ impl CapturePassArgs {
         })
         .await
         .context("the capture pass task panicked")?;
+        report_capture_pass(result, &self)
+    }
+}
 
-        match result {
-            Ok(manifest) => {
-                if self.json {
-                    println!("{}", serde_json::to_string_pretty(&manifest)?);
-                } else {
-                    for screen in &manifest.screens {
-                        let routes: Vec<&str> =
-                            screen.routes.iter().map(|route| route.name.as_str()).collect();
-                        println!(
-                            "{} ({}x{}) <- {}  [{}]",
-                            screen.src,
-                            screen.width,
-                            screen.height,
-                            routes.join(", "),
-                            screen.title.as_deref().unwrap_or("untitled")
-                        );
-                    }
+/// Print a capture pass's outcome (its manifest, or its error with the
+/// stable reason code under `--json`) and return the error, if any.
+pub(crate) fn report_capture_pass(
+    result: Result<CaptureManifest>,
+    args: &CapturePassArgs,
+) -> Result<()> {
+    match result {
+        Ok(manifest) => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                for screen in &manifest.screens {
+                    let routes: Vec<&str> =
+                        screen.routes.iter().map(|route| route.name.as_str()).collect();
                     println!(
-                        "{} screen(s) captured; manifest: {}",
-                        manifest.screens.len(),
-                        self.content_dir
-                            .join(ah_rest_api_contract::FEEDBACK_CAPTURE_MANIFEST_PATH)
-                            .display()
+                        "{} ({}x{}) <- {}  [{}]",
+                        screen.src,
+                        screen.width,
+                        screen.height,
+                        routes.join(", "),
+                        screen.title.as_deref().unwrap_or("untitled")
                     );
                 }
-                Ok(())
+                println!(
+                    "{} screen(s) captured; manifest: {}",
+                    manifest.screens.len(),
+                    args.content_dir
+                        .join(ah_rest_api_contract::FEEDBACK_CAPTURE_MANIFEST_PATH)
+                        .display()
+                );
             }
-            Err(error) => {
-                if self.json {
-                    let reason = error.chain().find_map(|cause| {
-                        cause.downcast_ref::<CaptureUnavailable>().map(CaptureUnavailable::code)
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "command": "desktop_capture_pass",
-                            "error": format!("{error:#}"),
-                            "reason": reason,
-                        }))?
-                    );
-                }
-                Err(error)
+            Ok(())
+        }
+        Err(error) => {
+            if args.json {
+                let reason = error.chain().find_map(|cause| {
+                    cause.downcast_ref::<CaptureUnavailable>().map(CaptureUnavailable::code)
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "command": "desktop_capture_pass",
+                        "error": format!("{error:#}"),
+                        "reason": reason,
+                    }))?
+                );
             }
+            Err(error)
         }
     }
 }

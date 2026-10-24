@@ -24,6 +24,7 @@ pub mod auto_answer;
 pub mod autocomplete;
 pub mod branch;
 pub mod branch_context;
+pub mod breakage_reports_cmd;
 pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
@@ -424,6 +425,10 @@ pub enum Commands {
     Webui(webui::WebuiArgs),
     /// Inspect the daemon's audit logs (`ah audit data-sources`)
     Audit(data_access_cmd::AuditArgs),
+    /// Opt in to, preview and audit breakage reports sent to the Agent Harbor
+    /// maintainers
+    #[command(name = "breakage-reports")]
+    BreakageReports(breakage_reports_cmd::BreakageReportsArgs),
     /// Install or print shell completions for the ah CLI
     #[command(name = "shell-completion")]
     ShellCompletion(completions::ShellCompletionArgs),
@@ -885,6 +890,7 @@ impl Cli {
             Some(Commands::Daemon(_)) => {}
             Some(Commands::Webui(_)) => {}
             Some(Commands::Audit(_)) => {}
+            Some(Commands::BreakageReports(_)) => {}
             Some(Commands::ShellCompletion(_)) => {}
             Some(Commands::Autocomplete(_)) => {}
             Some(Commands::Repo(_)) => {}

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BI1 is implemented (crates/ah-breakage-report, on agents); BI1b (field path builder, event builder, fingerprint, hourly aggregation) is implemented in the same crate on top of agents @ 8c5fd14e2, reviewed. BI2 (platform/crates/ah-breakage-ingest: registration, authentication, storage, grouping) is implemented, reviewed and landed as platform agents @ 57ce57d, pinned here. BI2b (the ah-auth keyed limiter, per-IP limits keyed by an HMAC of the address, the per-installation limits, 429 with Retry-After) is implemented, reviewed and landed as platform agents @ 1b69ced. BI3 (the operator triage REST and CLI, the shared ah-auth require_operator_bearer, audited writes, Idempotency-Key replay, the revocation function with a pg_temp-safe search_path, serve-triage) is implemented, reviewed and landed as platform agents @ 809e4d7, pinned here. BI4 (retention, epoch key destruction, the regression rule, metrics) is implemented, reviewed and landed as platform agents @ bcb2def, pinned here. The goals BI-AREQ1..BI-AREQ10 and the Open Questions (ingest origin, operator token issuance, Sybil resistance, PRD role mapping, DO_NOT_TRACK, GUI opt-in, registry-closed field paths, occurrence precision) still await the developer. BI5 (client runtime: the [breakage-reports] keys through the policy floor, with dry-run registered as a fourth security-critical key; the consent gate; outbox, sender, installation credential, local log, opt-out; behind the client feature) is implemented and reviewed on top of agents @ 19a13bf3e. The review fixed an opt-out during a retry being ignored (the sender now re-reads the installation file before every request and after every answer, and never writes it back after a withdrawal), opt-out failing on a damaged file, a widened state directory staying open, Retry-After: 0 allowing a request every 2 s, and an HTTP_PROXY seeing the token of a plain-http loopback endpoint. Next is BI5b (daemon outbox route and ah breakage-reports).
+  :next_steps: BI1 is implemented (crates/ah-breakage-report, on agents); BI1b (field path builder, event builder, fingerprint, hourly aggregation) is implemented in the same crate on top of agents @ 8c5fd14e2, reviewed. BI2 (platform/crates/ah-breakage-ingest: registration, authentication, storage, grouping) is implemented, reviewed and landed as platform agents @ 57ce57d, pinned here. BI2b (the ah-auth keyed limiter, per-IP limits keyed by an HMAC of the address, the per-installation limits, 429 with Retry-After) is implemented, reviewed and landed as platform agents @ 1b69ced. BI3 (the operator triage REST and CLI, the shared ah-auth require_operator_bearer, audited writes, Idempotency-Key replay, the revocation function with a pg_temp-safe search_path, serve-triage) is implemented, reviewed and landed as platform agents @ 809e4d7, pinned here. BI4 (retention, epoch key destruction, the regression rule, metrics) is implemented, reviewed and landed as platform agents @ bcb2def, pinned here. The goals BI-AREQ1..BI-AREQ10 and the Open Questions (ingest origin, operator token issuance, Sybil resistance, PRD role mapping, DO_NOT_TRACK, GUI opt-in, registry-closed field paths, occurrence precision) still await the developer. BI5 (client runtime: the [breakage-reports] keys through the policy floor, with dry-run registered as a fourth security-critical key; the consent gate; outbox, sender, installation credential, local log, opt-out; behind the client feature) is implemented and reviewed on top of agents @ 19a13bf3e. The review fixed an opt-out during a retry being ignored (the sender now re-reads the installation file before every request and after every answer, and never writes it back after a withdrawal), opt-out failing on a damaged file, a widened state directory staying open, Retry-After: 0 allowing a request every 2 s, and an HTTP_PROXY seeing the token of a plain-http loopback endpoint. BI5b (the daemon's outbox service and routes, the event wire form, ah breakage-reports) is implemented and reviewed on top of agents @ 88eb4d8e0; its test binaries pass. The review added the WebUI-cookie CSRF assertions to the route test and tightened the dependency-closure test's optional-name set. Next is BI6 (admin WebUI triage page).
   :last_updated: 2026-10-24
-  :current_milestone: BI5b
-  :executive_summary: Opt-in, payload-free breakage reports (contract in agent-harbor, ingest + triage in platform). BI1 done: the contract crate's closed types, registry, validator and detectors DS1-DS8. BI1b done: FieldPath with client-side collapsing, the validating event builder, the shape fingerprint and group key (golden vectors), the bounded hourly aggregator. BI2 done: the ingest service crate (registration, installation tokens, the allow-list enforced server-side, the accept transaction with grouping and natural-key duplicates, refusal counters, its own append-only migrations and roles). BI2b done: the ah-auth keyed limiter, per-IP limits on an HMAC of the address (IPv6 by /64) with trusted-proxy X-Forwarded-For and bounded memory, per-installation hourly, daily and new-group limits, 429 with Retry-After. BI3 done: the operator triage REST and CLI on a separate process, operator tokens only (mfa for writes), every write audited, Idempotency-Key replay, revocation by reporter hash. BI4 done: the retention job (bounded, idempotent, one run at a time), epoch key destruction with an exactly-once fold, the regression rule and ignored_until reopening audited through a definer function, content-free /metrics on the internal triage listener. BI5 done: the client runtime behind the client feature (consent gate over the policy floor, admin force-off, kill switches, outbox, sender with spacing, backoff and Retry-After, 0600 credential, 1 MiB local log, offline opt-out). BI5b-BI7 planned.
+  :current_milestone: BI6
+  :executive_summary: Opt-in, payload-free breakage reports (contract in agent-harbor, ingest + triage in platform). BI1 done: the contract crate's closed types, registry, validator and detectors DS1-DS8. BI1b done: FieldPath with client-side collapsing, the validating event builder, the shape fingerprint and group key (golden vectors), the bounded hourly aggregator. BI2 done: the ingest service crate (registration, installation tokens, the allow-list enforced server-side, the accept transaction with grouping and natural-key duplicates, refusal counters, its own append-only migrations and roles). BI2b done: the ah-auth keyed limiter, per-IP limits on an HMAC of the address (IPv6 by /64) with trusted-proxy X-Forwarded-For and bounded memory, per-installation hourly, daily and new-group limits, 429 with Retry-After. BI3 done: the operator triage REST and CLI on a separate process, operator tokens only (mfa for writes), every write audited, Idempotency-Key replay, revocation by reporter hash. BI4 done: the retention job (bounded, idempotent, one run at a time), epoch key destruction with an exactly-once fold, the regression rule and ignored_until reopening audited through a definer function, content-free /metrics on the internal triage listener. BI5 done: the client runtime behind the client feature (consent gate over the policy floor, admin force-off, kill switches, outbox, sender with spacing, backoff and Retry-After, 0600 credential, 1 MiB local log, offline opt-out). BI5b done: the daemon's outbox routes (GUI token or validated REST credential, never a session token or the WebUI cookie for writes) and ah breakage-reports (status, enable with the enforced-off refusal, offline-safe disable, preview, log). BI6-BI7 planned.
   :END:
 
 * Introduction
@@ -482,7 +482,7 @@
 
 ** BI5b: Daemon outbox route and ah breakage-reports
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: BI5
    :complexity: medium
    :END:
@@ -495,29 +495,39 @@
     session tokens.
 
 *** Deliverables
-    - [ ] The daemon: one outbox per daemon, the local route =POST /api/v1/breakage-reports/outbox= (GUI token or validated REST credential; no session capability token), and =GET /api/v1/breakage-reports/preview= for the CLI.
-    - [ ] =ah breakage-reports status|enable|disable|preview|log= (=Commands::BreakageReports=), with the versioned consent text of the spec; =disable= works offline as spec § Retention and deletion states.
+    - [x] The daemon: one outbox per daemon, the local route =POST /api/v1/breakage-reports/outbox= (GUI token or validated REST credential; no session capability token), and =GET /api/v1/breakage-reports/preview= for the CLI. (=ah-breakage-report/src/client/service.rs= =OutboxService=; the event wire form =BreakageEvent::to_json_bytes= / =from_json_bytes= in =builder.rs=; =Sender::run_cycle_with=, the gate rebuilt at the moment of deciding; =ah-rest-server/src/handlers/breakage_reports.rs=, =data_auth.rs= =authorize_breakage_reports_route=, =ServerConfig::breakage_reports=; installed by the device daemon only, in =ah-cli/src/daemon/runtime.rs=.)
+    - [x] =ah breakage-reports status|enable|disable|preview|log= (=Commands::BreakageReports=), with the versioned consent text of the spec; =disable= works offline as spec § Retention and deletion states. (=ah-cli/src/breakage_reports_cmd.rs=.)
 
 *** Verification
     - test_name: test_bi5b_cli_enable_refused_when_enforced
       file: crates/ah-cli/tests/breakage_reports_cli.rs
-      description: With a system config pinning breakage-reports.enabled = false, ah breakage-reports enable --yes exits non-zero with the enforced-by-system message and writes no receipt; status --json names the enforcement as the reason.
-      status: pending
+      description: With a configuration pinning breakage-reports.enabled = false, ah breakage-reports enable --yes exits non-zero with the enforced-by-system message and writes no receipt; status --json names the enforcement as the reason. Deviation: the pin is declared in the user file, because the system path is fixed per platform with no override; config-core registers every layer's enforced array through the same code, and the command reads Provenance::enforced as ah daemon remote-tasks does.
+      status: passing (just test-rust-package-focused ah-cli --test breakage_reports_cli, 2/2; agents @ 88eb4d8e0 + BI5b, 2026-10-24)
+      allowed_mocks: The loopback fixture server of BI5, for the same reason.
     - test_name: test_bi5b_cli_enable_disable_round_trip
       file: crates/ah-cli/tests/breakage_reports_cli.rs
       description: enable --yes against the fixture registers, writes the 0600 credential file with the consent receipt and sets enabled; disable sends DELETE self, removes the credential file and the log, and sets enabled = false; with the fixture stopped, disable still removes the local state and says the service row was not deleted; the token never appears in stdout, stderr or the test log.
-      status: pending
+      status: passing (same run, agents @ 88eb4d8e0 + BI5b, 2026-10-24)
       allowed_mocks: The loopback fixture server of BI5, for the same reason.
     - test_name: test_bi5b_daemon_outbox_route_validates_events
       file: crates/ah-rest-server/tests/breakage_reports_outbox.rs
-      description: The local route accepts a valid event with a GUI token, refuses an event with a secret-shaped path with 422 and no outbox entry, refuses a session capability token with 403 and an unauthenticated request with 401.
-      status: pending
+      description: The local route accepts a valid event with a GUI token, refuses an event with a secret-shaped path with 422 and no outbox entry, refuses a session capability token with 403 and an unauthenticated request with 401; the WebUI cookie is refused on the POST (403, with and without Sec-Fetch-Site: same-origin) and admitted on the preview. Negative control: with the cookie admitted on every method the test fails.
+      status: passing (just test-rust-package-focused ah-rest-server --test breakage_reports_outbox, 2/2; agents @ 88eb4d8e0 + BI5b, 2026-10-24)
+      allowed_mocks: The loopback fixture server of BI5 (used by the preview test only).
+    - test_name: test_bi5b_preview_bytes_equal_sent_bytes
+      file: crates/ah-rest-server/tests/breakage_reports_outbox.rs
+      description: Events posted through the route, the preview after the hour, then one sender cycle with the gate rebuilt from real configuration files: the bodies the fixture receives equal the previewed bytes, the real validator accepts each, and the local log holds them.
+      status: passing (same run, agents @ 88eb4d8e0 + BI5b, 2026-10-24)
+      allowed_mocks: The loopback fixture server of BI5, for the same reason.
+    - test_name: just test-rust-package ah-breakage-report --features client
+      description: The crate's tests with and without the client feature, including the new wire-form unit test. test_bi1_default_features_reach_no_network_or_credentials failed once ah-cli and ah-rest-server enabled client (cargo metadata unifies features, so the subject's own node carried its optional edges and counted as tainted); the test now computes taint over the graph with the subject's optional edges removed (a name also declared non-optional is never treated as optional). Negative control: a temporary non-optional ah-credentials dependency makes it fail with 92 violations.
+      status: passing via just test-rust-package-focused (50/50 default, 60/60 --features client, 60/60 --all-features; agents @ 88eb4d8e0 + BI5b, 2026-10-24)
     - test_name: just test-rust-package ah-cli -E 'binary(breakage_reports_cli)'
-      description: The CLI tests.
-      status: pending
+      description: The CLI tests, with the neighbouring binaries cli_tests, cli_help_snapshots and tpwi_m17_policy_floor.
+      status: passing via just test-rust-package-focused ah-cli --test <binary> (one binary at a time: the full recipe builds every test binary and does not fit the host disk); cli_doc_flag_parity fails on 'ah health fix-proxy-trust' listed as unimplemented, which BI5b does not touch (agents @ 88eb4d8e0 + BI5b, 2026-10-24)
     - test_name: just test-rust-package ah-rest-server -E 'binary(breakage_reports_outbox)'
-      description: The daemon route tests.
-      status: pending
+      description: The daemon route tests, with data_endpoint_auth, account_limits_api and openapi_spec_test.
+      status: passing via just test-rust-package-focused ah-rest-server --test <binary> (27/27; agents @ 88eb4d8e0 + BI5b, 2026-10-24)
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/daemon/modes.rs= (=ModeVerb=, =run_remote_tasks=: enforced-key refusal and the user-scope write); =crates/ah-cli/src/lib.rs= (=Commands=).
