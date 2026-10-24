@@ -1650,6 +1650,133 @@ impl AccountLimitCollector for GatedCollector {
     }
 }
 
+/// A collector that serves either the accounts with a browser profile (a
+/// slow rank-4 collection, held at a gate until the test opens it) or those
+/// without one (an immediate rank-2 answer), recording whom it collected.
+struct SplitCollector {
+    browser: bool,
+    gate: tokio::sync::Semaphore,
+    collected: Mutex<Vec<String>>,
+}
+
+impl SplitCollector {
+    fn new(browser: bool) -> Self {
+        Self {
+            browser,
+            gate: tokio::sync::Semaphore::new(0),
+            collected: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn collected(&self) -> usize {
+        self.collected.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for SplitCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId(if self.browser {
+            "fixture.slow_browser"
+        } else {
+            "fixture.api"
+        })
+    }
+    fn rank(&self) -> CollectorRank {
+        if self.browser {
+            CollectorRank::BrowserPage
+        } else {
+            CollectorRank::ProviderApi
+        }
+    }
+    fn supports(&self, account: &AccountRef) -> bool {
+        account.browser_profile.is_some() == self.browser
+    }
+    // One API host per account, so the per-host minute cap (6 calls) is not
+    // what holds the eight API accounts back.
+    fn host(&self, account: &AccountRef) -> String {
+        if self.browser {
+            "browser.example.com".to_string()
+        } else {
+            format!("{}.api.example.com", account.account_name)
+        }
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        self.collected.lock().unwrap().push(account.account_id.clone());
+        if self.browser {
+            let _permit = self.gate.acquire().await.expect("the gate");
+        }
+        Ok(CollectedLimits {
+            windows: vec![observation(
+                &account.account_id,
+                WindowKind::Rolling5h,
+                20.0,
+                LimitSource::ProviderApi,
+                ctx.now_ms,
+            )],
+            facts: None,
+            retry_after: None,
+        })
+    }
+}
+
+/// Milestone AL13: a slow browser collection (it paces itself and may take
+/// two minutes) does not hold back the other accounts' provider API
+/// collections in the same tick, even past the first `ACCOUNT_CONCURRENCY`
+/// (8) accounts: every API account is collected while the browser one is
+/// still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_slow_browser_collection_does_not_hold_back_other_accounts() {
+    let harness = Harness::new().await;
+    let mut slow = fixed_account("slow");
+    slow.account.browser_profile = Some("slow-profile".to_string());
+    let mut accounts = vec![slow];
+    accounts.extend((0..8).map(|index| fixed_account(&format!("fast-{index}"))));
+    let browser = Arc::new(SplitCollector::new(true));
+    let api = Arc::new(SplitCollector::new(false));
+    let settings: Arc<dyn SettingsSource> = {
+        let settings = AccountLimitsSettings {
+            refresh_enabled: true,
+            browser_enabled: true,
+            collectors: vec![
+                ah_config_types::account_limits::AccountLimitsCollectorKind::ProviderApi,
+                ah_config_types::account_limits::AccountLimitsCollectorKind::BrowserPage,
+            ],
+            ..AccountLimitsSettings::default()
+        };
+        Arc::new(move || Ok(settings.clone()))
+    };
+    let scheduler = Arc::new(harness.scheduler(
+        settings,
+        Arc::new(FixedAccounts(accounts)),
+        vec![browser.clone(), api.clone()],
+    ));
+    let tick = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.tick().await }
+    });
+    eventually("the browser collection to start", || {
+        browser.collected() == 1
+    })
+    .await;
+    eventually(
+        "every API account while the browser collection runs",
+        || api.collected() == 8,
+    )
+    .await;
+    assert!(
+        !tick.is_finished(),
+        "the browser collection is still running"
+    );
+    browser.gate.add_permits(1);
+    let report = tick.await.expect("the tick");
+    assert_eq!(report.calls, 9, "{report:?}");
+}
+
 /// POSTs for an account whose refresh is still running, concurrent or
 /// sequential, answer that refresh's id and make no second call; the
 /// all-accounts route lists the account as `in_progress`. Once it finishes,

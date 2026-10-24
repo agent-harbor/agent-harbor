@@ -790,15 +790,26 @@ impl AccountLimitsScheduler {
             return report;
         }
 
-        // Accounts in batches of `ACCOUNT_CONCURRENCY`; the per-host lock
-        // serializes the calls to one host within a batch.
+        // At most `ACCOUNT_CONCURRENCY` accounts' turns at once; the per-host
+        // lock serializes the calls to one host. A turn starts as soon as any
+        // running turn ends, not when a whole batch has ended: one slow turn
+        // (a browser collection paces itself and may take two minutes,
+        // AL13) must not hold back the other accounts' cheaper collectors.
         let mut results: Vec<CallResult> = Vec::new();
-        for batch in accounts.chunks(ACCOUNT_CONCURRENCY) {
-            let turns: Vec<_> = batch
-                .iter()
-                .map(|account| self.tick_account(account, &collectors, &settings))
-                .collect();
-            results.extend(futures::future::join_all(turns).await.into_iter().flatten());
+        {
+            use futures::StreamExt as _;
+            let mut waiting = accounts.iter();
+            let mut running = futures::stream::FuturesUnordered::new();
+            loop {
+                while running.len() < ACCOUNT_CONCURRENCY {
+                    let Some(account) = waiting.next() else { break };
+                    running.push(self.tick_account(account, &collectors, &settings));
+                }
+                match running.next().await {
+                    Some(turn) => results.extend(turn),
+                    None => break,
+                }
+            }
         }
         for result in results {
             match result {
