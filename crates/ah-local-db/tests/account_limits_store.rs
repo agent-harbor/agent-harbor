@@ -497,6 +497,7 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
         last_error_code: Some("http_429".into()),
         updated_at_ms: NOW,
         refused_requests: Vec::new(),
+        last_variant: None,
     };
     store.upsert_collector_state(&org, &state).await.expect("collector state");
     assert_eq!(
@@ -552,6 +553,43 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
             .expect("a row")
             .refused_requests,
         Vec::new()
+    );
+
+    // Milestone AL24: the last variant round-trips, `unknown` included; a
+    // value outside the registry's variant grammar is refused, so the column
+    // holds identifiers only.
+    let mut variant = recovered.clone();
+    for id in ["v1", "unknown", "claude_dom_meters_v1"] {
+        variant.last_variant = Some(id.into());
+        store.upsert_collector_state(&org, &variant).await.expect("variant state");
+        assert_eq!(
+            store
+                .collector_state(&org, account, "anthropic.oauth_usage")
+                .await
+                .expect("read state")
+                .expect("a row")
+                .last_variant
+                .as_deref(),
+            Some(id)
+        );
+    }
+    for refused_id in ["V1", "five_hour: 42%", "", "abcdefghijklmnopqrstuvwxy"] {
+        variant.last_variant = Some(refused_id.into());
+        assert!(
+            store.upsert_collector_state(&org, &variant).await.is_err(),
+            "{refused_id:?} is not a variant id"
+        );
+    }
+    assert_eq!(
+        store
+            .collector_state(&org, account, "anthropic.oauth_usage")
+            .await
+            .expect("read state")
+            .expect("a row")
+            .last_variant
+            .as_deref(),
+        Some("claude_dom_meters_v1"),
+        "a refused write changes nothing"
     );
 }
 

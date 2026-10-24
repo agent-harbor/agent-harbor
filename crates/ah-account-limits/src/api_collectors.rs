@@ -128,7 +128,10 @@ use ah_domain_types::AgentSoftware;
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
-use crate::bodies::{BodyWindow, UsageEndpoint, parse_chatgpt_wham_plan_type, parse_copilot_plan};
+use crate::bodies::{
+    BodyWindow, UsageBodyError, UsageEndpoint, parse_chatgpt_wham_plan_type, parse_copilot_plan,
+    read_load_code_assist,
+};
 use crate::collector::{
     AccountLimitCollector, AccountRef, CollectContext, CollectError, CollectedLimits, CollectorId,
     CollectorRank,
@@ -438,7 +441,9 @@ async fn send(
     surface: &'static str,
     now_ms: i64,
 ) -> Result<Answer, CollectError> {
-    let drift = || CollectError::Drift { surface };
+    // A redirect or an oversized body is no usage body at all: no known
+    // variant matches it.
+    let drift = || CollectError::unknown_variant(surface);
     let response = request.send().await.map_err(|error| CollectError::Transport {
         code: if error.is_timeout() {
             "timeout"
@@ -493,6 +498,12 @@ async fn send(
         body: body.to_vec(),
         retry_after,
     })
+}
+
+/// A body that no known variant read, as the collector's drift (the
+/// surface, the variant and the field class; never the body).
+fn body_drift(error: &UsageBodyError) -> CollectError {
+    CollectError::drift(error.surface(), error.variant_error())
 }
 
 /// `windows` as `provider_api` observations of `account` by this device.
@@ -641,15 +652,14 @@ impl AccountLimitCollector for AnthropicOauthUsageCollector {
             account,
         );
         let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
-        let windows =
-            endpoint.parse(&answer.body, ctx.now_ms).map_err(|_| CollectError::Drift {
-                surface: endpoint.surface(),
-            })?;
+        let (variant, windows) =
+            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
         Ok(CollectedLimits {
             windows: observations(windows, account, ctx),
             // The body names no plan, and the collector invents none.
             facts: None,
             retry_after: answer.retry_after,
+            variant: Some(variant),
         })
     }
 }
@@ -746,16 +756,15 @@ impl AccountLimitCollector for ChatgptWhamUsageCollector {
             account,
         );
         let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
-        let windows =
-            endpoint.parse(&answer.body, ctx.now_ms).map_err(|_| CollectError::Drift {
-                surface: endpoint.surface(),
-            })?;
+        let (variant, windows) =
+            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
         let plan =
             parse_chatgpt_wham_plan_type(&answer.body).and_then(|plan| plan_tier_name(&plan));
         Ok(CollectedLimits {
             windows: observations(windows, account, ctx),
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: answer.retry_after,
+            variant: Some(variant),
         })
     }
 }
@@ -764,73 +773,11 @@ impl AccountLimitCollector for ChatgptWhamUsageCollector {
 // google_code_assist.retrieve_user_quota
 // ---------------------------------------------------------------------------
 
-/// What a `loadCodeAssist` answer says about the account
-/// (`LoadCodeAssistResponse` in
-/// `third-party/gemini-cli/packages/core/src/code_assist/types.ts`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CodeAssistSetup {
-    /// Whether the account has a current tier, i.e. is onboarded.
-    onboarded: bool,
-    /// `paidTier.id`, else `currentTier.id` (the order of `setupUser`).
-    tier: Option<String>,
-    /// `cloudaicompanionProject`, the project the service assigned.
-    project: Option<String>,
-}
-
-/// The members of `LoadCodeAssistResponse` (Gemini CLI's `types.ts`).
-const LOAD_CODE_ASSIST_MEMBERS: &[&str] = &[
-    "currentTier",
-    "allowedTiers",
-    "ineligibleTiers",
-    "cloudaicompanionProject",
-    "paidTier",
-];
-
-/// Parse a `loadCodeAssist` body. `None` (drift) when it is not a JSON
-/// object, when it has none of the response's members, or when `currentTier`, `paidTier`, a tier's `id` or
-/// `cloudaicompanionProject` has a type the response type does not allow.
-/// Missing and `null` members are absent (proto3 JSON omits defaults,
-/// <https://protobuf.dev/programming-guides/json/>, and the TypeScript type
-/// allows `null`).
-fn parse_load_code_assist(body: &[u8]) -> Option<CodeAssistSetup> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let root = value.as_object()?;
-    // A body with none of the response's members is not this response: an
-    // account that is not onboarded is still offered its tiers
-    // (`allowedTiers`) or told why not (`ineligibleTiers`).
-    if !LOAD_CODE_ASSIST_MEMBERS.iter().any(|name| root.contains_key(*name)) {
-        return None;
-    }
-    fn member<'a>(object: &'a Map<String, Value>, name: &str) -> Option<Option<&'a Value>> {
-        match object.get(name) {
-            None | Some(Value::Null) => Some(None),
-            Some(value) => Some(Some(value)),
-        }
-    }
-    fn tier(root: &Map<String, Value>, name: &str) -> Option<Option<Option<String>>> {
-        match member(root, name)? {
-            None => Some(None),
-            Some(Value::Object(tier)) => match member(tier, "id")? {
-                None => Some(Some(None)),
-                Some(Value::String(id)) => Some(Some(Some(id.trim().to_string()))),
-                Some(_) => None,
-            },
-            Some(_) => None,
-        }
-    }
-    let current = tier(root, "currentTier")?;
-    let paid = tier(root, "paidTier")?;
-    let project = match member(root, "cloudaicompanionProject")? {
-        None => None,
-        Some(Value::String(project)) => Some(project.trim().to_string()),
-        Some(_) => return None,
-    };
-    let non_empty = |text: Option<String>| text.filter(|text| !text.is_empty());
-    Some(CodeAssistSetup {
-        onboarded: current.is_some(),
-        tier: non_empty(paid.flatten()).or_else(|| non_empty(current.flatten())),
-        project: non_empty(project),
-    })
+/// A `loadCodeAssist` body's setup, or `None` when it drifted (the unit
+/// tests' view of [`read_load_code_assist`]).
+#[cfg(test)]
+fn parse_load_code_assist(body: &[u8]) -> Option<crate::bodies::CodeAssistSetup> {
+    read_load_code_assist(body).ok().map(|(_, setup)| setup)
 }
 
 /// A project id fit to send: trimmed, non-empty, at most
@@ -973,9 +920,6 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
             return Err(CollectError::CredentialExpiredAwaitingAgentRefresh);
         }
         let endpoint = UsageEndpoint::GeminiRetrieveUserQuota;
-        let drift = || CollectError::Drift {
-            surface: endpoint.surface(),
-        };
         let configured = account.google_cloud_project.as_deref().and_then(usable_project);
 
         let setup = self
@@ -986,7 +930,7 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
                 ctx.now_ms,
             )
             .await?;
-        let parsed = parse_load_code_assist(&setup.body).ok_or_else(drift)?;
+        let (_, parsed) = read_load_code_assist(&setup.body).map_err(|error| body_drift(&error))?;
         // Not onboarded: Gemini CLI would onboard the account (a write) on
         // its next start; a collector never does.
         if !parsed.onboarded {
@@ -1009,12 +953,14 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
                 ctx.now_ms,
             )
             .await?;
-        let windows = endpoint.parse(&quota.body, ctx.now_ms).map_err(|_| drift())?;
+        let (variant, windows) =
+            endpoint.read(&quota.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
         let plan = parsed.tier.as_deref().and_then(plan_tier_name);
         Ok(CollectedLimits {
             windows: observations(windows, account, ctx),
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: later(setup.retry_after, quota.retry_after),
+            variant: Some(variant),
         })
     }
 }
@@ -1113,15 +1059,14 @@ impl AccountLimitCollector for GithubCopilotUserCollector {
             account,
         );
         let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
-        let windows =
-            endpoint.parse(&answer.body, ctx.now_ms).map_err(|_| CollectError::Drift {
-                surface: endpoint.surface(),
-            })?;
+        let (variant, windows) =
+            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
         let plan = parse_copilot_plan(&answer.body).and_then(|plan| plan_tier_name(&plan));
         Ok(CollectedLimits {
             windows: observations(windows, account, ctx),
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: answer.retry_after,
+            variant: Some(variant),
         })
     }
 }
@@ -1214,16 +1159,15 @@ impl AccountLimitCollector for OpenRouterKeyCollector {
             account,
         );
         let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
-        let windows =
-            endpoint.parse(&answer.body, ctx.now_ms).map_err(|_| CollectError::Drift {
-                surface: endpoint.surface(),
-            })?;
+        let (variant, windows) =
+            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
         Ok(CollectedLimits {
             windows: observations(windows, account, ctx),
             // `is_free_tier` says whether credits were ever bought, not a
             // plan; no plan is invented from it.
             facts: None,
             retry_after: answer.retry_after,
+            variant: Some(variant),
         })
     }
 }
@@ -1231,6 +1175,7 @@ impl AccountLimitCollector for OpenRouterKeyCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bodies::CodeAssistSetup;
 
     #[test]
     fn only_loopback_base_urls_are_honoured() {

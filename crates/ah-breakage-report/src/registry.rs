@@ -104,9 +104,10 @@ const ACCOUNT_LIMITS_COLLECTION_PATHS: &[&str] = &[
 /// `crates/ah-account-limits/src/bodies.rs`).
 const USAGE_BODY_PATHS: &[&str] = &["proxy_body", "provider_api"];
 
-/// The first subsystem (spec § Account limits handoff). Header, browser and
-/// agent-output surfaces are added by the milestones that create their
-/// collectors (AL13, AL19), server first.
+/// The first subsystem (spec § Account limits handoff). The surfaces are
+/// added by the milestones that create their collectors (AL8, AL14, AL19,
+/// AL24 for AL13's pages), server first; the header parser has no variants
+/// and no surface.
 pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
     id: "account-limits",
     // `LimitProvider` spellings with `has_limit_source()` (every provider but
@@ -140,11 +141,14 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: USAGE_BODY_PATHS,
             variants: &["v1"],
         },
+        // The Code Assist surface also names the collector's first call,
+        // `loadCodeAssist` (milestone AL24: `load_code_assist_v1`,
+        // `ah_account_limits::bodies::LOAD_CODE_ASSIST_VARIANT`).
         SurfaceSpec {
             id: "google_code_assist.retrieve_user_quota",
             provider: "google-code-assist",
             collection_paths: USAGE_BODY_PATHS,
-            variants: &["v1"],
+            variants: &["v1", "load_code_assist_v1"],
         },
         // Milestone AL14: GitHub Copilot's quota snapshot and OpenRouter's key
         // endpoint (`UsageEndpoint::CopilotInternalUser`, `OpenRouterKey`).
@@ -196,8 +200,40 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: AGENT_SCREEN_PATHS,
             variants: &["tui_model_usage_v1", "tui_model_no_usage_v1", "tui_auth_v1"],
         },
+        // The browser collector's pages (milestones AL13 and AL24;
+        // `ah_account_limits::browser_pages::BrowserService`, whose
+        // `variant_ids` lists the same ids per surface): the in-page JSON
+        // and the DOM fallback are variants of one surface.
+        SurfaceSpec {
+            id: "anthropic.claude_ai_usage_page",
+            provider: "anthropic",
+            collection_paths: BROWSER_PAGE_PATHS,
+            variants: &["claude_json_v1", "claude_dom_meters_v1"],
+        },
+        SurfaceSpec {
+            id: "openai_chatgpt.usage_page",
+            provider: "openai-chatgpt",
+            collection_paths: BROWSER_PAGE_PATHS,
+            variants: &["chatgpt_json_v1", "chatgpt_dom_meters_v1"],
+        },
+        SurfaceSpec {
+            id: "cursor.dashboard_usage_page",
+            provider: "cursor",
+            collection_paths: BROWSER_PAGE_PATHS,
+            variants: &["cursor_json_v1", "cursor_dom_meters_v1"],
+        },
+        SurfaceSpec {
+            id: "xai.grok_rate_limits",
+            provider: "xai",
+            collection_paths: BROWSER_PAGE_PATHS,
+            variants: &["grok_json_v1"],
+        },
     ],
 };
+
+/// The browser page surfaces' collection path: the observations they yield
+/// carry `source = browser_page` (milestone AL13).
+const BROWSER_PAGE_PATHS: &[&str] = &["browser_page"];
 
 /// The agent-screen surfaces' collection path: the observations they yield
 /// carry `source = agent_output` (milestone AL19).

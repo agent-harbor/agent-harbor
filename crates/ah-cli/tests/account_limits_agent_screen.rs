@@ -760,9 +760,9 @@ async fn e2e_agent_screen_collector_stops_at_a_login_screen() {
     );
     assert_eq!(
         collector.collect(&gemini, &ctx).await,
-        Err(CollectError::Drift {
-            surface: "google_code_assist.gemini_cli_stats"
-        })
+        Err(CollectError::unknown_variant(
+            "google_code_assist.gemini_cli_stats"
+        ))
     );
     let keys = std::fs::read(world.keylog("gemini")).expect("gemini key log");
     assert_eq!(keys, b"/model\r", "no key is pressed on an unknown screen");

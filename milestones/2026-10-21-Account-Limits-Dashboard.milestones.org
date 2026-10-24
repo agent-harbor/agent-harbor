@@ -3748,7 +3748,7 @@
 
 ** AL24: Variant recognition in the browser and body parsers
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL8 AL13 AL19
    :complexity: medium
    :END:
@@ -3768,48 +3768,211 @@
     records no partial window, and two accounts served different variants
     both parse.
 
+*** Status
+    Partially completed (2026-10-24). Every automated verification of the
+    daemon, store, REST, CLI and parser paths passes under cargo nextest
+    (real Chromium through the Electron automation host for the browser
+    e2e), with the falsifying mutations below. Not done: the Electron
+    adapters' variant lists and their unit test (the adapters are still
+    not on the collector's path, AL13 deviation 1; out of scope for this
+    run by the operator's instruction); the =just= recipe leg (snapshot
+    daemon restart pending operator sudo); the NEEDS-LIVE step.
+
+    - *Bodies.* =ah_account_limits::bodies= reads every body through
+      =variants::read_variant=: each endpoint declares =v1=
+      (=UsageEndpoint::variants=) with a structural recogniser (Anthropic:
+      =five_hour= or =seven_day= present; ChatGPT: =plan_type= a string;
+      Code Assist: =buckets= present or the empty proto3 object; Copilot:
+      =quota_snapshots= an object, empty or with a known feature;
+      OpenRouter: =data= an object with =limit= or =usage=) and a strict
+      parse returning every window or a =FieldClass= (=missing_field=,
+      =type_mismatch=, =out_of_range=). =UsageBodyError::Drift= now carries
+      the =VariantError= (ids only); a body that is not JSON or matches no
+      recogniser is =unknown_variant=. The public =parse_*= functions and
+      =UsageEndpoint::parse= keep their signatures; =read_usage_body= /
+      =UsageEndpoint::read= also return the variant id. The outputs were
+      pinned before the refactor (every JSON input of the module's tests
+      through every endpoint at two clocks, plus non-JSON bodies: 605
+      lines) and are byte-identical after it.
+    - *loadCodeAssist.* The parser moved from =api_collectors= to
+      =bodies::read_load_code_assist= as variant =load_code_assist_v1= of the
+      =google_code_assist.retrieve_user_quota= surface (the collector's first
+      call; =UsageEndpoint::recognisers= lists both lists of the surface).
+    - *Pages.* =browser_pages= already read through variants (AL13); its
+      JSON variants now take the body parse's field class instead of a
+      blanket =type_mismatch=, and =BrowserService= gained =limit_provider=
+      and =variant_ids=. *Runtime*: a lookup step of the JSON plan
+      (claude.ai's =api/organizations=) answering JSON without the member the
+      plan takes from it used to answer =unavailable= and fall back to the
+      DOM, a guess after the JSON route drifted; it now answers
+      =unknown_variant= (=PageCapture::UnknownVariant=), which the collector
+      maps to =Drift= with no window. A missing route (403/404/405/410, not
+      JSON) still falls back to the DOM, as the spec says.
+    - *Collector framework.* =CollectError::Drift= gained =variant= and
+      =error_class= (=CollectError::drift=, =CollectError::unknown_variant=
+      for answers that are no usage body at all: a redirect, an oversized
+      body, a capture of no known form); =CollectedLimits= gained
+      =variant=. The API, agent-screen and browser collectors fill both.
+    - *State.* =last_variant= in =account_limit_collector_state=
+      (=20261024000400_account_limit_last_variant=, SQLite and PostgreSQL,
+      checksum manifest and its hash updated); the store refuses a value
+      outside the registry's variant grammar (=unknown= allowed). The
+      scheduler sets it from a success's variant or a drift's variant
+      (=unknown= when none matched) and logs a change at info level with
+      the two ids only; other outcomes leave it.
+    - *Visible.* REST =collectors[].last_variant= (contract, OpenAPI golden
+      =public-repo/api/openapi.json=, TS =AccountLimitCollector.last_variant?:
+      string | null=); =ah credentials status <account>= prints
+      =Collector <id>  <outcome> (variant <id>)=. The WebUI card is unchanged:
+      the spec's rule 6 names REST and the CLI only.
+    - *Registry.* Server first, append-only: the four page surfaces
+      (=anthropic.claude_ai_usage_page=, =openai_chatgpt.usage_page=,
+      =cursor.dashboard_usage_page=, =xai.grok_rate_limits=, path
+      =browser_page=) with their seven variants, and =load_code_assist_v1= on
+      the Code Assist surface; snapshot lines appended. The registry test now
+      checks every body, screen and page surface's registered variants
+      against the parsers' declared ids, and the surface count against the
+      three families.
+    - *Deviations.* (1) The exactly-one test runs a screen fixture through
+      the recognisers of its own route, not of every route of its surface:
+      a collector reads each capture through its route's list only, and
+      across routes the sign-in variants share the agent's login hint
+      (=p_signed_out_v1= and =tui_login_v1= both anchor on "Please run
+      /login"), which is harmless. Bodies and pages run every recogniser of
+      the surface (Code Assist: both lists). (2) Code Assist's drift test
+      breaks a bucket with a mistyped =remainingAmount= (=type_mismatch=),
+      not a missing member: its buckets have no required member (Gemini CLI
+      skips a bucket without =modelId= or =remainingFraction=, and so does
+      the parser). (3) The scheduler's two-variant test scripts the page
+      captures (the browser lives in =ah-cli=, whose e2e drives it) and
+      reads them with the production page parser; the JSON arm is the
+      =ah-cred-test-server= claude.ai body. (4) A signed-out or no-plan-usage
+      screen variant ends in =SignedOut= / =Unsupported=, which carry no
+      variant, so =last_variant= is left as it was there.
+    - *Test runs* (2026-10-24, =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=
+      inside =scripts/nix-env.sh=, after a fresh rebuild): ah-account-limits
+      98 of 98, with =--features test-support= 98 of 98 (includes
+      =dependency_closure=); ah-cred-test-server 39 of 39; ah-breakage-report
+      50 of 50, with =--features test-registry= 50 of 50; ah-rest-api-contract
+      =public_contract_tests= 7 of 7; llm-api-proxy =account_limits_recording=
+      8 of 8 and lib =account_limits= 13 of 13; ah-rest-server
+      =account_limits_api= and =account_limits_scheduler= 36 of 36, lib
+      =account_limits= 14 of 14; ah-cli =credentials_status=,
+      =account_limits_agent_screen=, =account_limits_browser=,
+      =account_limits_scheduler_spawn= and =browser_instance= 54 of 54 (the
+      browser e2e really ran, =electron-app/dist-electron= present), lib
+      (=daemon::=, =credentials::status=, =chat_history=, =browser::=,
+      =usage_refresh=) 110 of 110; ah-local-db lib, =account_limits_store=,
+      =migration_policy=, =chat_history_sync_state= and
+      =account_limit_changes= 501 of 501 under
+      =scripts/with-ephemeral-postgres.sh=. =yarn workspace
+      @agent-harbor/rest-client run typecheck= and =test:run= (196 of 196);
+      =yarn workspace ah-webui-ssr-sidecar run type-check=. =cargo clippy
+      --locked -D warnings= clean for ah-account-limits (all targets, also
+      =test-support=), ah-breakage-report (all targets, also
+      =test-registry=), ah-rest-api-contract, ah-rest-server, llm-api-proxy
+      and ah-cred-test-server (all targets), ah-local-db (lib,
+      =account_limits_store=, =migration_policy=) and ah-cli (lib, bins,
+      =credentials_status=, =account_limits_browser=,
+      =account_limits_agent_screen=). =prek run --files= on every changed
+      file passes.
+    - *Falsifying mutations* (each applied alone, the named tests red,
+      restored): (a) =read_variant= taking the first match: the
+      ambiguous-fixture test and =variants::tests::exactly_one_recogniser_must_match=
+      fail. (b) The Code Assist =v1= recogniser also accepting =currentTier=
+      (a sibling's fixture): the exactly-one test fails (and the property
+      test). (c) The Anthropic recogniser reading =five_hour.utilization=
+      (< 50): only =test_recognisers_read_no_values= fails. (d) A
+      =limits[]= entry without =percent= skipped instead of refused: the
+      no-partial-window test fails. (e) The scheduler not recording a
+      drift's variant, and (e') never replacing a recorded one: the
+      two-variant scheduler test fails. (f) The runtime's unknown lookup
+      answering =unavailable= again: the unknown-page e2e fails (the DOM
+      fallback read 3 windows). (g) An extra page variant registered: the
+      registry cross-check fails. (h) The REST view dropping =last_variant=:
+      the list, manual-refresh and last-variant REST tests fail. (i) The
+      store guard disabled: the store round trip fails ("V1" stored).
+    - *Weak spots.* The live variants are unknown: the page anchors are
+      AL13's inferences and the bodies' =v1= the cited client layouts, so the
+      first live run will most likely add variants (NEEDS-LIVE). The browser
+      e2e's DOM-unknown leg is covered by the existing
+      =e2e_browser_collector_reads_chatgpt_cursor_and_grok_usage= (now also
+      asserting =last_variant=): run as a second leg of the new test within
+      the binary's first seconds, the Electron automation host exited during
+      the 5 s meter wait in 5 of 6 parallel runs ("Electron process exited
+      before sessionEvalScript response", =INTERNAL=), never when run
+      serially (4 of 4); an automation-host stability issue under parallel
+      Chromium load, not variant logic, left for the browser campaign. The
+      proxy's passive body recording keeps no collector state, so
+      =last_variant= is a scheduled collector's only.
+
 *** Deliverables
-    - [ ] Browser runtime and adapters: a declared variant list per service, with recognisers over the collector's logical elements and the in-page JSON's members; an unrecognised page returns an unknown-variant error that the browser collector maps to =Drift= (=unknown_variant=) with no window. The DOM fallback is a variant of its own, never a guess after the JSON variant failed to match.
-    - [ ] The five body parsers (=ah_account_limits::bodies=, AL14's Copilot and OpenRouter ones included) declare their one known variant =v1= with a structural recogniser; a body that matches none yields =Drift= (=unknown_variant=); a collection that ends in =Drift= records no window.
-    - [ ] =last_variant= in =account_limit_collector_state= (one additive migration, SQLite and Postgres), in =collectors[]= of the REST list and the TypeScript client's type, and in =ah credentials status <account>=; a change of variant for an account is logged at info level with the two ids only.
-    - [ ] Every variant id of the AL13 browser surfaces and the AL8 body surfaces registered in =ah_breakage_report::registry= with the snapshot updated, server first.
+    - [-] Browser runtime and adapters: a declared variant list per service, with recognisers over the collector's logical elements and the in-page JSON's members; an unrecognised page returns an unknown-variant error that the browser collector maps to =Drift= (=unknown_variant=) with no window. The DOM fallback is a variant of its own, never a guess after the JSON variant failed to match. (Runtime and daemon parsers done; the Electron adapters not changed, see Status.)
+    - [x] The five body parsers (=ah_account_limits::bodies=, AL14's Copilot and OpenRouter ones included) declare their one known variant =v1= with a structural recogniser; a body that matches none yields =Drift= (=unknown_variant=); a collection that ends in =Drift= records no window.
+    - [x] =last_variant= in =account_limit_collector_state= (one additive migration, SQLite and Postgres), in =collectors[]= of the REST list and the TypeScript client's type, and in =ah credentials status <account>=; a change of variant for an account is logged at info level with the two ids only.
+    - [x] Every variant id of the AL13 browser surfaces and the AL8 body surfaces registered in =ah_breakage_report::registry= with the snapshot updated, server first.
 
 *** Verification
     - test_name: test_every_known_variant_fixture_matches_exactly_one_recogniser
       file: crates/ah-account-limits/tests/variants.rs
       description: Iterates every declared variant of every body and screen parser and runs every recogniser of its surface over the variant's fixture. Exactly one matches, and it is the variant's own.
-      status: pending
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-account-limits --test variants inside scripts/nix-env.sh; bodies, screens and pages, 12 surfaces, every declared id with a fixture; screens per route, Status deviation 1; mutations (b) and (a) fail it or its sibling)
       vacuity_guard: The iteration covers at least one variant per registered surface of the account-limits subsystem.
       falsifying_mutation: Loosening one recogniser so that it also matches a sibling variant's fixture turns the test red.
     - test_name: test_recognisers_read_no_values
       file: crates/ah-account-limits/tests/variants.rs
       description: Property test. Replacing every value in a fixture by another value of the same type (numbers, strings, timestamps) never changes which variant is recognised.
-      status: pending
+      status: passing (2026-10-24, same run; 128 seeds over every known fixture: JSON numbers, strings, timestamps and booleans, a screen's percentages, a structured screen's numbers; mutation (c) fails it)
     - test_name: test_drift_in_a_known_variant_records_no_partial_window
       file: crates/ah-account-limits/tests/variants.rs
       description: A v1 body of each endpoint with one window's member missing yields Drift with missing_field and variant v1, and no window at all, though the other windows parsed.
-      status: pending
+      status: passing (2026-10-24, same run; Code Assist with a mistyped member, Status deviation 2; mutation (d) fails it)
       negative_control: The intact v1 fixture yields every window.
     - test_name: e2e_browser_collector_refuses_an_unknown_page_variant
       file: crates/ah-cli/tests/account_limits_browser.rs
       description: Real Chromium through the automation host on an unknown-variant fixture page yields Drift unknown_variant, writes no window and sets last_variant to unknown; the known-variant page in the same run records its windows and its variant id.
-      status: pending
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --test account_limits_browser inside scripts/nix-env.sh, real Chromium, headless; claude.ai's unknown lookup JSON and grok.com's unknown usage JSON; the DOM-unknown page in the sibling e2e, Status weak spots; mutation (f) fails it)
       allowed_mocks: Fixture pages replace the providers' pages (no real accounts; the anti-abuse blast radius); the browser, host and CLI are real.
     - test_name: test_two_accounts_on_different_variants_both_parse
       file: crates/ah-rest-server/tests/account_limits_scheduler.rs
       description: The fixture serves variant A to work-a and variant B to work-b of the same provider at once. Both record windows, and their last_variant values differ.
-      status: pending
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test account_limits_scheduler; also an unknown arm on work-c drifting alone, and work-a's variant following a change of arm; Status deviation 3; mutations (e) and (e') fail it)
       allowed_mocks: ah-cred-test-server replaces the provider.
     - test_name: e2e_account_limits_rest_lists_last_variant
       file: crates/ah-rest-server/tests/account_limits_api.rs
       description: collectors[] in the list and the one-account route carry last_variant; the TypeScript client's type has the field.
-      status: pending
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-rest-server --test account_limits_api; mutation (h) fails it)
     - test_name: just test-rust-package ah-account-limits
       description: The crate's tests.
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; the crate's tests pass under cargo nextest, 98 of 98)
     - test_name: yarn workspace agent-harbor-gui run test --project=unit src/main/browser-automation/adapters/__tests__/usage-adapters.test.ts
       description: The Electron adapter unit tests, with the variant lists.
-      status: pending
+      status: pending (not run: the Electron adapters were not changed, Status)
+
+    - test_name: test_unknown_variant_fixtures_drift_with_ids_only_and_no_window
+      file: crates/ah-account-limits/tests/variants.rs
+      description: Added. An unknown fixture per body surface, the three agents' unknown screens and an unknown JSON or DOM page per browser service, and non-JSON bodies, are unknown_variant drift with no window, matching no recogniser, with no fixture identifier or value in the error.
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-account-limits --test variants)
+    - test_name: test_an_ambiguous_fixture_is_unknown_variant_drift
+      file: crates/ah-account-limits/tests/variants.rs
+      description: Added. A Claude Code print screen with the anchors of p_no_usage_v1 and p_signed_out_v1 (fixtures/agent_screens/claude/p_ambiguous.txt), and a body read through v1 plus an overlapping canary v2, are unknown_variant drift naming both ids, never resolved by list order.
+      status: passing (2026-10-24, same run; mutation (a) fails it)
+    - test_name: test_the_runtime_s_unknown_variant_answer_is_a_capture_of_its_own
+      file: crates/ah-account-limits/tests/browser_pages.rs
+      description: Added. The runtime's unknown_variant answer deserializes as PageCapture::UnknownVariant.
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-account-limits)
+    - test_name: the_single_account_view_prints_each_collector_s_variant
+      file: crates/ah-cli/src/credentials/status.rs
+      description: Added. ah credentials status <account> prints each collector's last variant beside its outcome, unknown included, and the outcome alone when none was recorded.
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --lib credentials::status)
+    - test_name: test_store_round_trips_windows_history_and_facts_on_both_backends (last_variant leg)
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: Extended. last_variant round-trips on SQLite and PostgreSQL, unknown included; a value outside the variant grammar is refused and changes nothing.
+      status: passing (2026-10-24, scripts/with-ephemeral-postgres.sh -- AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-local-db --test account_limits_store; mutation (i) fails it)
+    - test_name: test_bi1_registry_account_limits_entry_matches_the_model
+      file: crates/ah-breakage-report/tests/registry.rs
+      description: Extended. Every body, screen and page surface's registered variants are the ones its parsers declare, and the registry lists no other surface.
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-breakage-report, with and without test-registry; mutation (g) fails it)
 
 *** Manual steps required
     NEEDS-LIVE (the operator): after a browser and an agent-screen refresh of

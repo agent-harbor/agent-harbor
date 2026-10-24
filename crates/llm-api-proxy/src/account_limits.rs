@@ -926,7 +926,10 @@ mod tests {
                 5_000
             ),
             Err(UsageBodyError::Drift {
-                surface: UsageEndpoint::ChatgptWhamUsage.surface()
+                surface: UsageEndpoint::ChatgptWhamUsage.surface(),
+                error: ah_account_limits::variants::VariantError::UnknownVariant {
+                    matched: Vec::new()
+                },
             })
         );
     }

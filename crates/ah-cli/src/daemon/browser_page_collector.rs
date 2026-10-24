@@ -634,9 +634,7 @@ impl BrowserPageCollector {
                 surface = service.surface(),
                 "account limits: browser capture has no known form"
             );
-            return Err(CollectError::Drift {
-                surface: service.surface(),
-            });
+            return Err(CollectError::unknown_variant(service.surface()));
         };
 
         // 5. What the page said.
@@ -654,6 +652,15 @@ impl BrowserPageCollector {
                 });
             }
             PageCapture::NoSource => return Ok(CollectedLimits::default()),
+            PageCapture::UnknownVariant => {
+                info!(
+                    surface = service.surface(),
+                    variant = ah_account_limits::variants::UNKNOWN_VARIANT,
+                    error_class = "unknown_variant",
+                    "account limits: browser page drift"
+                );
+                return Err(CollectError::unknown_variant(service.surface()));
+            }
             PageCapture::Transport { code } => {
                 return Err(CollectError::Transport {
                     code: transport_code(code),
@@ -683,6 +690,7 @@ impl BrowserPageCollector {
                         .collect(),
                     facts: None,
                     retry_after: None,
+                    variant: Some(variant),
                 })
             }
             Err(drift) => {
@@ -692,9 +700,7 @@ impl BrowserPageCollector {
                     error_class = drift.error.error_class(),
                     "account limits: browser page drift"
                 );
-                Err(CollectError::Drift {
-                    surface: drift.surface,
-                })
+                Err(CollectError::drift(drift.surface, &drift.error))
             }
         }
     }

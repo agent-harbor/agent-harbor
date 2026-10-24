@@ -62,9 +62,24 @@
 //!
 //! A body is parsed in memory and only the derived window fields leave this
 //! module: no identifier, email or other text of the body is kept (the label
-//! of a window is the provider's fixed window name or limit name). A body
-//! whose shape is not the one above yields [`UsageBodyError::Drift`] and no
-//! window, rather than a guess.
+//! of a window is the provider's fixed window name or limit name).
+//!
+//! # Variants
+//!
+//! Each endpoint declares the shapes it knows as variants
+//! ([`crate::variants`]; spec § Collector health, "Variant recognition";
+//! milestone AL24), today one each, `v1`, the layout above
+//! ([`UsageEndpoint::variants`]). A variant's recogniser looks only at which
+//! members are present and their types, never at a value; exactly one must
+//! match, and its strict parse yields every window or none. A body no
+//! variant recognises (not JSON, another object) is
+//! [`UsageBodyError::Drift`] with `unknown_variant`; a recognised body with a
+//! missing, mistyped or out-of-range member is `Drift` with that field class
+//! and the variant's id. Either way no window is recorded, not even those
+//! that parsed. The `loadCodeAssist` answer the Code Assist collector reads
+//! before the quota is a variant of the same surface
+//! ([`LOAD_CODE_ASSIST_VARIANT`], [`read_load_code_assist`]). Every id is
+//! registered for its surface in `ah_breakage_report::registry`.
 
 use serde_json::{Map, Value};
 
@@ -77,6 +92,7 @@ use crate::model::{
     FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, ResetBasis, SEVEN_DAYS_SECONDS,
     WindowKind, WindowObservation, WindowStatus, WindowValues,
 };
+use crate::variants::{FieldClass, Variant, VariantError, read_variant};
 
 /// The largest used percentage a usage body may state (150 %). A limit can be
 /// exceeded, so values above 100 occur; anything beyond this is taken as a
@@ -198,6 +214,50 @@ impl UsageEndpoint {
     pub fn parse(self, body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
         parse_usage_body(self, body, now_ms)
     }
+
+    /// Read a body of this endpoint ([`read_usage_body`]): the recognised
+    /// variant's id and every window.
+    pub fn read(
+        self,
+        body: &[u8],
+        now_ms: i64,
+    ) -> Result<(&'static str, Vec<BodyWindow>), UsageBodyError> {
+        read_usage_body(self, body, now_ms)
+    }
+
+    /// The declared variants of this endpoint's body (module docs,
+    /// "Variants").
+    pub fn variants(self) -> &'static [BodyVariant] {
+        match self {
+            UsageEndpoint::AnthropicOauthUsage => ANTHROPIC_VARIANTS,
+            UsageEndpoint::ChatgptWhamUsage => CHATGPT_VARIANTS,
+            UsageEndpoint::GeminiRetrieveUserQuota => GEMINI_VARIANTS,
+            UsageEndpoint::CopilotInternalUser => COPILOT_VARIANTS,
+            UsageEndpoint::OpenRouterKey => OPENROUTER_VARIANTS,
+        }
+    }
+
+    /// Every recogniser of this endpoint's surface, with its variant id: the
+    /// body's variants and, for Code Assist, the `loadCodeAssist` answer's
+    /// (the collector's other call, a variant of the same surface). Tests run
+    /// every one over every known fixture of the surface to prove that
+    /// exactly one matches.
+    pub fn recognisers(self) -> Vec<BodyRecogniser> {
+        let mut recognisers: Vec<BodyRecogniser> =
+            self.variants().iter().map(|variant| (variant.id, variant.recognise)).collect();
+        if self == UsageEndpoint::GeminiRetrieveUserQuota {
+            recognisers.extend(
+                LOAD_CODE_ASSIST_VARIANTS.iter().map(|variant| (variant.id, variant.recognise)),
+            );
+        }
+        recognisers
+    }
+
+    /// Every variant id of this endpoint's surface, in declaration order
+    /// (the ids `ah_breakage_report::registry` lists for the surface).
+    pub fn variant_ids(self) -> Vec<&'static str> {
+        self.recognisers().into_iter().map(|(id, _)| id).collect()
+    }
 }
 
 /// `host` without a `:port` suffix (an IPv6 literal keeps its brackets).
@@ -225,14 +285,44 @@ fn target_path(target: &str) -> &str {
 /// Why a usage body yielded no windows.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UsageBodyError {
-    /// The body is not the shape this module knows: not JSON, a missing
-    /// required member, a member of the wrong type, or a value out of range.
-    /// The body itself is never part of the error.
-    #[error("the {surface} usage body does not have the known shape")]
+    /// The body is not a shape this module knows: no variant recognises it
+    /// (not JSON, another object: `unknown_variant`), or the recognised
+    /// variant's strict parse failed on a missing, mistyped or out-of-range
+    /// member (the field class and the variant id). The body itself is
+    /// never part of the error, only identifiers.
+    #[error("the {surface} usage body does not have a known shape ({error})")]
     Drift {
         /// [`UsageEndpoint::surface`].
         surface: &'static str,
+        /// Which variant was recognised, if any, and what failed.
+        error: VariantError,
     },
+}
+
+impl UsageBodyError {
+    /// The surface that drifted.
+    pub fn surface(&self) -> &'static str {
+        match self {
+            UsageBodyError::Drift { surface, .. } => surface,
+        }
+    }
+
+    /// The variant error (identifiers only).
+    pub fn variant_error(&self) -> &VariantError {
+        match self {
+            UsageBodyError::Drift { error, .. } => error,
+        }
+    }
+
+    /// The variant a report names: the recognised one, or `unknown`.
+    pub fn variant(&self) -> &'static str {
+        self.variant_error().variant()
+    }
+
+    /// `unknown_variant`, or the field class of the failed parse.
+    pub fn error_class(&self) -> &'static str {
+        self.variant_error().error_class()
+    }
 }
 
 /// One window read from a usage body: everything an observation holds except
@@ -305,6 +395,38 @@ impl BodyWindow {
     }
 }
 
+/// A usage body as its variants read it: the parsed JSON document and the
+/// observing clock that a relative reset in it is anchored to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageBody {
+    /// The body's JSON.
+    pub value: Value,
+    /// When it was observed, Unix milliseconds.
+    pub now_ms: i64,
+}
+
+impl UsageBody {
+    /// `body` as JSON, observed at `now_ms`; `None` when it is not JSON (no
+    /// variant can recognise it).
+    pub fn from_bytes(body: &[u8], now_ms: i64) -> Option<Self> {
+        serde_json::from_slice(body).ok().map(|value| UsageBody { value, now_ms })
+    }
+
+    /// The document's top-level members, when it is an object.
+    fn members(&self) -> Option<&Map<String, Value>> {
+        self.value.as_object()
+    }
+}
+
+/// One known shape of a usage body.
+pub type BodyVariant = Variant<UsageBody, Vec<BodyWindow>>;
+
+/// A variant id with its recogniser ([`UsageEndpoint::recognisers`]).
+pub type BodyRecogniser = (&'static str, fn(&UsageBody) -> bool);
+
+/// The id of each endpoint's first known body layout.
+pub const BODY_VARIANT_V1: &str = "v1";
+
 /// Parse the body of one `endpoint` response, observed at `now_ms` (the
 /// clock relative resets are anchored to). The windows are returned in a
 /// deterministic order.
@@ -313,41 +435,64 @@ pub fn parse_usage_body(
     body: &[u8],
     now_ms: i64,
 ) -> Result<Vec<BodyWindow>, UsageBodyError> {
-    match endpoint {
-        UsageEndpoint::AnthropicOauthUsage => parse_anthropic_oauth_usage(body),
-        UsageEndpoint::ChatgptWhamUsage => parse_chatgpt_wham_usage(body, now_ms),
-        UsageEndpoint::GeminiRetrieveUserQuota => parse_gemini_retrieve_user_quota(body),
-        UsageEndpoint::CopilotInternalUser => parse_copilot_internal_user(body),
-        UsageEndpoint::OpenRouterKey => parse_openrouter_key(body, now_ms),
-    }
+    read_usage_body(endpoint, body, now_ms).map(|(_, windows)| windows)
+}
+
+/// Read the body of one `endpoint` response through the endpoint's variants
+/// (module docs, "Variants"): the recognised variant's id and every window,
+/// or [`UsageBodyError::Drift`] and no window at all.
+pub fn read_usage_body(
+    endpoint: UsageEndpoint,
+    body: &[u8],
+    now_ms: i64,
+) -> Result<(&'static str, Vec<BodyWindow>), UsageBodyError> {
+    let drift = |error| UsageBodyError::Drift {
+        surface: endpoint.surface(),
+        error,
+    };
+    let body = UsageBody::from_bytes(body, now_ms).ok_or_else(|| {
+        drift(VariantError::UnknownVariant {
+            matched: Vec::new(),
+        })
+    })?;
+    read_variant(endpoint.variants(), &body).map_err(drift)
+}
+
+/// Read an already parsed body `value` of `endpoint` (the browser collector's
+/// in-page JSON, whose layout is the endpoint's own).
+pub(crate) fn read_usage_value(
+    endpoint: UsageEndpoint,
+    value: &Value,
+    now_ms: i64,
+) -> Result<(&'static str, Vec<BodyWindow>), VariantError> {
+    let body = UsageBody {
+        value: value.clone(),
+        now_ms,
+    };
+    read_variant(endpoint.variants(), &body)
 }
 
 // ---------------------------------------------------------------------------
 // Typed reads of a JSON object. A missing member and `null` read as `None`; a
-// member of another type is drift.
+// member of another type is a type mismatch. A recogniser never calls these:
+// they read values, and only a parse function may.
 // ---------------------------------------------------------------------------
 
-/// A JSON object of one endpoint's body, reporting drift as that endpoint.
+/// A strict parse step: a value, or the class of the field that failed.
+type Field<T> = Result<T, FieldClass>;
+
+/// A JSON object of a body.
 #[derive(Clone, Copy)]
 struct Object<'a> {
     members: &'a Map<String, Value>,
-    endpoint: UsageEndpoint,
 }
 
 impl<'a> Object<'a> {
-    fn root(endpoint: UsageEndpoint, body: &'a Value) -> Result<Self, UsageBodyError> {
-        Object::of(endpoint, body)
-    }
-
-    fn of(endpoint: UsageEndpoint, value: &'a Value) -> Result<Self, UsageBodyError> {
+    fn of(value: &'a Value) -> Field<Self> {
         match value {
-            Value::Object(members) => Ok(Object { members, endpoint }),
-            _ => Err(drift(endpoint)),
+            Value::Object(members) => Ok(Object { members }),
+            _ => Err(FieldClass::TypeMismatch),
         }
-    }
-
-    fn drift(&self) -> UsageBodyError {
-        drift(self.endpoint)
     }
 
     fn has(&self, key: &str) -> bool {
@@ -358,81 +503,81 @@ impl<'a> Object<'a> {
         self.members.get(key).filter(|value| !value.is_null())
     }
 
-    fn object(&self, key: &str) -> Result<Option<Object<'a>>, UsageBodyError> {
-        self.value(key).map(|value| Object::of(self.endpoint, value)).transpose()
+    fn object(&self, key: &str) -> Field<Option<Object<'a>>> {
+        self.value(key).map(Object::of).transpose()
     }
 
-    fn array(&self, key: &str) -> Result<Option<&'a Vec<Value>>, UsageBodyError> {
+    fn array(&self, key: &str) -> Field<Option<&'a Vec<Value>>> {
         match self.value(key) {
             None => Ok(None),
             Some(Value::Array(items)) => Ok(Some(items)),
-            Some(_) => Err(self.drift()),
+            Some(_) => Err(FieldClass::TypeMismatch),
         }
     }
 
-    fn number(&self, key: &str) -> Result<Option<f64>, UsageBodyError> {
+    fn number(&self, key: &str) -> Field<Option<f64>> {
         match self.value(key) {
             None => Ok(None),
             Some(value) => value
                 .as_f64()
                 .filter(|number| number.is_finite())
                 .map(Some)
-                .ok_or_else(|| self.drift()),
+                .ok_or(FieldClass::TypeMismatch),
         }
     }
 
-    fn string(&self, key: &str) -> Result<Option<&'a str>, UsageBodyError> {
+    fn string(&self, key: &str) -> Field<Option<&'a str>> {
         match self.value(key) {
             None => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.as_str())),
-            Some(_) => Err(self.drift()),
+            Some(_) => Err(FieldClass::TypeMismatch),
         }
     }
 
-    fn bool(&self, key: &str) -> Result<Option<bool>, UsageBodyError> {
+    fn bool(&self, key: &str) -> Field<Option<bool>> {
         match self.value(key) {
             None => Ok(None),
             Some(Value::Bool(flag)) => Ok(Some(*flag)),
-            Some(_) => Err(self.drift()),
+            Some(_) => Err(FieldClass::TypeMismatch),
         }
     }
 
     /// A reset time given as an ISO 8601 / RFC 3339 string or as Unix
     /// seconds or milliseconds ([`parse_reset_time_ms`]). An unreadable one
-    /// is drift.
-    fn reset_time(&self, key: &str) -> Result<Option<i64>, UsageBodyError> {
+    /// is a type mismatch (an unparseable form).
+    fn reset_time(&self, key: &str) -> Field<Option<i64>> {
         match self.value(key) {
             None => Ok(None),
             Some(Value::String(text)) => {
-                parse_reset_time_ms(text).map(Some).ok_or_else(|| self.drift())
+                parse_reset_time_ms(text).map(Some).ok_or(FieldClass::TypeMismatch)
             }
             Some(Value::Number(number)) => number
                 .as_f64()
                 .and_then(|seconds| parse_reset_time_ms(&seconds.to_string()))
                 .map(Some)
-                .ok_or_else(|| self.drift()),
-            Some(_) => Err(self.drift()),
+                .ok_or(FieldClass::TypeMismatch),
+            Some(_) => Err(FieldClass::TypeMismatch),
         }
     }
 
     /// A used percentage within `[0, BODY_USED_PERCENT_MAX]`.
-    fn used_percent(&self, key: &str) -> Result<Option<f64>, UsageBodyError> {
+    fn used_percent(&self, key: &str) -> Field<Option<f64>> {
         let value = self.number(key)?;
         if value.is_some_and(|used| !(0.0..=BODY_USED_PERCENT_MAX).contains(&used)) {
-            return Err(self.drift());
+            return Err(FieldClass::OutOfRange);
         }
         Ok(value)
     }
 }
 
-fn drift(endpoint: UsageEndpoint) -> UsageBodyError {
-    UsageBodyError::Drift {
-        surface: endpoint.surface(),
-    }
+/// A member the variant requires: absent (or `null`) is a missing field.
+fn required<T>(value: Option<T>) -> Field<T> {
+    value.ok_or(FieldClass::MissingField)
 }
 
-fn json(endpoint: UsageEndpoint, body: &[u8]) -> Result<Value, UsageBodyError> {
-    serde_json::from_slice(body).map_err(|_| drift(endpoint))
+/// The top-level object of a body a recogniser accepted.
+fn root(body: &UsageBody) -> Field<Object<'_>> {
+    Object::of(&body.value)
 }
 
 // ---------------------------------------------------------------------------
@@ -500,21 +645,37 @@ pub(crate) fn scope_from_display_name(name: &str) -> String {
     scope.trim_end_matches('_').to_string()
 }
 
+/// The Anthropic body's variants.
+const ANTHROPIC_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: anthropic_v1_recognise,
+    parse: anthropic_v1_parse,
+}];
+
+/// `v1`: an object with a `five_hour` or a `seven_day` member (either may be
+/// `null`).
+fn anthropic_v1_recognise(body: &UsageBody) -> bool {
+    body.members().is_some_and(|members| {
+        members.contains_key("five_hour") || members.contains_key("seven_day")
+    })
+}
+
 /// Parse a `GET /api/oauth/usage` body. The body must be an object with a
 /// `five_hour` or a `seven_day` member (either may be `null`).
 pub fn parse_anthropic_oauth_usage(body: &[u8]) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    // The body states absolute resets only, so no clock is needed.
+    parse_usage_body(UsageEndpoint::AnthropicOauthUsage, body, 0)
+}
+
+fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::AnthropicOauthUsage;
-    let value = json(ENDPOINT, body)?;
-    let root = Object::root(ENDPOINT, &value)?;
-    if !root.has("five_hour") && !root.has("seven_day") {
-        return Err(root.drift());
-    }
+    let root = root(body)?;
     let mut windows = Vec::new();
     let utilization_window = |key: &str,
                               kind: WindowKind,
                               scope: &str,
                               window_seconds: Option<i64>|
-     -> Result<Option<BodyWindow>, UsageBodyError> {
+     -> Field<Option<BodyWindow>> {
         let Some(window) = root.object(key)? else {
             return Ok(None);
         };
@@ -570,7 +731,7 @@ pub fn parse_anthropic_oauth_usage(body: &[u8]) -> Result<Vec<BodyWindow>, Usage
     // Other kinds are not known and are ignored.
     if let Some(limits) = root.array("limits")? {
         for entry in limits {
-            let entry = Object::of(ENDPOINT, entry)?;
+            let entry = Object::of(entry)?;
             if entry.string("kind")? != Some("weekly_scoped") {
                 continue;
             }
@@ -591,7 +752,7 @@ pub fn parse_anthropic_oauth_usage(body: &[u8]) -> Result<Vec<BodyWindow>, Usage
             {
                 continue;
             }
-            let used_percent = entry.used_percent("percent")?.ok_or_else(|| entry.drift())?;
+            let used_percent = required(entry.used_percent("percent")?)?;
             windows.push(BodyWindow {
                 endpoint: ENDPOINT,
                 window_kind: WindowKind::Weekly,
@@ -612,13 +773,13 @@ pub fn parse_anthropic_oauth_usage(body: &[u8]) -> Result<Vec<BodyWindow>, Usage
     // `extra_usage`: the paid usage beyond the plan, a balance (`credits`).
     // Disabled extra usage is no balance and records nothing.
     if let Some(extra) = root.object("extra_usage")? {
-        let enabled = extra.bool("is_enabled")?.ok_or_else(|| extra.drift())?;
+        let enabled = required(extra.bool("is_enabled")?)?;
         if enabled {
             let currency = extra.string("currency")?.unwrap_or("USD").to_ascii_lowercase();
             let used_minor = extra.number("used_credits")?;
             let limit_minor = extra.number("monthly_limit")?;
             if used_minor.is_some_and(|used| used < 0.0) || limit_minor.is_some_and(|l| l < 0.0) {
-                return Err(extra.drift());
+                return Err(FieldClass::OutOfRange);
             }
             // No monthly limit is an unlimited balance, as Claude Code reads it.
             let (limit_value, label) = match limit_minor {
@@ -664,12 +825,12 @@ fn chatgpt_rate_limit(
     limit_name: Option<&str>,
     now_ms: i64,
     windows: &mut Vec<BodyWindow>,
-) -> Result<(), UsageBodyError> {
+) -> Field<()> {
     for slot in ["primary", "secondary"] {
         let Some(window) = details.object(&format!("{slot}_window"))? else {
             continue;
         };
-        let used_percent = window.used_percent("used_percent")?.ok_or_else(|| window.drift())?;
+        let used_percent = required(window.used_percent("used_percent")?)?;
         let window_seconds = window
             .number("limit_window_seconds")?
             .map(|seconds| seconds as i64)
@@ -717,18 +878,35 @@ pub(crate) fn codex_limit_id(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+/// The ChatGPT body's variants.
+const CHATGPT_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: chatgpt_v1_recognise,
+    parse: chatgpt_v1_parse,
+}];
+
+/// `v1`: an object with a `plan_type` string (required by
+/// `RateLimitStatusPayload`). The member's type is an anchor; its value is
+/// not read.
+fn chatgpt_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .is_some_and(|members| members.get("plan_type").is_some_and(Value::is_string))
+}
+
 /// Parse a `GET /backend-api/wham/usage` body. The body must be an object
 /// with a `plan_type` string (required by `RateLimitStatusPayload`).
 pub fn parse_chatgpt_wham_usage(
     body: &[u8],
     now_ms: i64,
 ) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::ChatgptWhamUsage, body, now_ms)
+}
+
+fn chatgpt_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::ChatgptWhamUsage;
-    let value = json(ENDPOINT, body)?;
-    let root = Object::root(ENDPOINT, &value)?;
-    if root.string("plan_type")?.is_none() {
-        return Err(root.drift());
-    }
+    let now_ms = body.now_ms;
+    let root = root(body)?;
+    required(root.string("plan_type")?)?;
     let mut windows = Vec::new();
     if let Some(details) = root.object("rate_limit")? {
         chatgpt_rate_limit(details, CODEX_DEFAULT_LIMIT_ID, None, now_ms, &mut windows)?;
@@ -738,16 +916,12 @@ pub fn parse_chatgpt_wham_usage(
     // header family) and `limit_name` as its display name.
     if let Some(additional) = root.array("additional_rate_limits")? {
         for entry in additional {
-            let entry = Object::of(ENDPOINT, entry)?;
-            let (Some(feature), Some(limit_name)) = (
-                entry.string("metered_feature")?,
-                entry.string("limit_name")?,
-            ) else {
-                return Err(entry.drift());
-            };
+            let entry = Object::of(entry)?;
+            let feature = required(entry.string("metered_feature")?)?;
+            let limit_name = required(entry.string("limit_name")?)?;
             let id = codex_limit_id(feature);
             if id.is_empty() {
-                return Err(entry.drift());
+                return Err(FieldClass::TypeMismatch);
             }
             if let Some(details) = entry.object("rate_limit")? {
                 chatgpt_rate_limit(details, &id, Some(limit_name), now_ms, &mut windows)?;
@@ -755,17 +929,19 @@ pub fn parse_chatgpt_wham_usage(
         }
     }
     if let Some(credits) = root.object("credits")? {
-        let (Some(has_credits), Some(unlimited)) =
-            (credits.bool("has_credits")?, credits.bool("unlimited")?)
-        else {
-            return Err(credits.drift());
-        };
+        let has_credits = required(credits.bool("has_credits")?)?;
+        let unlimited = required(credits.bool("unlimited")?)?;
         // The balance is a decimal string (`CreditStatusDetails.balance`).
         let balance = credits
             .string("balance")?
-            .map(|text| text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(()))
-            .transpose()
-            .map_err(|()| credits.drift())?;
+            .map(|text| {
+                text.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or(FieldClass::TypeMismatch)
+            })
+            .transpose()?;
         let (limit_value, label) = codex_credits_balance(has_credits, unlimited, balance);
         windows.push(BodyWindow {
             endpoint: ENDPOINT,
@@ -797,8 +973,22 @@ pub fn parse_chatgpt_wham_plan_type(body: &[u8]) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Gemini Code Assist /v1internal:retrieveUserQuota
+// Gemini Code Assist /v1internal:retrieveUserQuota and /v1internal:loadCodeAssist
 // ---------------------------------------------------------------------------
+
+/// The Code Assist quota body's variants.
+const GEMINI_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: gemini_v1_recognise,
+    parse: gemini_v1_parse,
+}];
+
+/// `v1`: an object with a `buckets` member, or the empty object (proto3 JSON
+/// omits an empty repeated field; [`parse_gemini_retrieve_user_quota`]).
+fn gemini_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .is_some_and(|members| members.contains_key("buckets") || members.is_empty())
+}
 
 /// Parse a `POST /v1internal:retrieveUserQuota` body. The body must be an
 /// object with a `buckets` array (an empty array is no windows). An empty
@@ -816,30 +1006,34 @@ pub fn parse_chatgpt_wham_plan_type(body: &[u8]) -> Option<String> {
 /// are derived as Gemini CLI derives them (`limit = round(remaining /
 /// remainingFraction)`), in the bucket's token type as the unit.
 pub fn parse_gemini_retrieve_user_quota(body: &[u8]) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::GeminiRetrieveUserQuota, body, 0)
+}
+
+fn gemini_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::GeminiRetrieveUserQuota;
-    let value = json(ENDPOINT, body)?;
-    let root = Object::root(ENDPOINT, &value)?;
+    let root = root(body)?;
     let buckets = match root.array("buckets")? {
         Some(buckets) => buckets.as_slice(),
         None if root.members.is_empty() => &[],
-        None => return Err(root.drift()),
+        // `buckets: null` beside other members.
+        None => return Err(FieldClass::MissingField),
     };
     let mut windows: Vec<BodyWindow> = Vec::new();
     for bucket in buckets {
-        let bucket = Object::of(ENDPOINT, bucket)?;
+        let bucket = Object::of(bucket)?;
         let model_id = bucket.string("modelId")?.map(str::trim).filter(|id| !id.is_empty());
         let fraction = bucket.number("remainingFraction")?;
         let token_type = bucket.string("tokenType")?.map(str::trim).filter(|t| !t.is_empty());
         let reset_at_ms = bucket.reset_time("resetTime")?;
         let remaining = bucket
             .string("remainingAmount")?
-            .map(|text| text.trim().parse::<i64>().map_err(|_| bucket.drift()))
+            .map(|text| text.trim().parse::<i64>().map_err(|_| FieldClass::TypeMismatch))
             .transpose()?;
         let (Some(model_id), Some(fraction)) = (model_id, fraction) else {
             continue;
         };
         if !(0.0..=1.0).contains(&fraction) || remaining.is_some_and(|amount| amount < 0) {
-            return Err(bucket.drift());
+            return Err(FieldClass::OutOfRange);
         }
         let used_percent = (1.0 - fraction) * 100.0;
         let (used, limit_value) = match remaining {
@@ -874,6 +1068,93 @@ pub fn parse_gemini_retrieve_user_quota(body: &[u8]) -> Result<Vec<BodyWindow>, 
         });
     }
     Ok(windows)
+}
+
+/// What a `loadCodeAssist` answer says about the account
+/// (`LoadCodeAssistResponse` in
+/// `third-party/gemini-cli/packages/core/src/code_assist/types.ts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeAssistSetup {
+    /// Whether the account has a current tier, i.e. is onboarded.
+    pub onboarded: bool,
+    /// `paidTier.id`, else `currentTier.id` (the order of `setupUser`).
+    pub tier: Option<String>,
+    /// `cloudaicompanionProject`, the project the service assigned.
+    pub project: Option<String>,
+}
+
+/// The id of the `loadCodeAssist` answer's first known layout, a variant of
+/// the `google_code_assist.retrieve_user_quota` surface (the Code Assist
+/// collector's first call; module docs, "Variants").
+pub const LOAD_CODE_ASSIST_VARIANT: &str = "load_code_assist_v1";
+
+/// The members of `LoadCodeAssistResponse` (Gemini CLI's `types.ts`).
+const LOAD_CODE_ASSIST_MEMBERS: &[&str] = &[
+    "currentTier",
+    "allowedTiers",
+    "ineligibleTiers",
+    "cloudaicompanionProject",
+    "paidTier",
+];
+
+/// The `loadCodeAssist` answer's variants.
+const LOAD_CODE_ASSIST_VARIANTS: &[Variant<UsageBody, CodeAssistSetup>] = &[Variant {
+    id: LOAD_CODE_ASSIST_VARIANT,
+    recognise: load_code_assist_v1_recognise,
+    parse: load_code_assist_v1_parse,
+}];
+
+/// `load_code_assist_v1`: an object with at least one of the response's
+/// members. A body with none of them is not this response: an account that
+/// is not onboarded is still offered its tiers (`allowedTiers`) or told why
+/// not (`ineligibleTiers`).
+fn load_code_assist_v1_recognise(body: &UsageBody) -> bool {
+    body.members().is_some_and(|members| {
+        LOAD_CODE_ASSIST_MEMBERS.iter().any(|name| members.contains_key(*name))
+    })
+}
+
+/// Read a `loadCodeAssist` body through its variants. Missing and `null`
+/// members are absent (proto3 JSON omits defaults,
+/// <https://protobuf.dev/programming-guides/json/>, and the TypeScript type
+/// allows `null`); `currentTier`, `paidTier`, a tier's `id` or
+/// `cloudaicompanionProject` of a type the response type does not allow is
+/// a type mismatch.
+pub fn read_load_code_assist(
+    body: &[u8],
+) -> Result<(&'static str, CodeAssistSetup), UsageBodyError> {
+    let drift = |error| UsageBodyError::Drift {
+        surface: UsageEndpoint::GeminiRetrieveUserQuota.surface(),
+        error,
+    };
+    let body = UsageBody::from_bytes(body, 0).ok_or_else(|| {
+        drift(VariantError::UnknownVariant {
+            matched: Vec::new(),
+        })
+    })?;
+    read_variant(LOAD_CODE_ASSIST_VARIANTS, &body).map_err(drift)
+}
+
+fn load_code_assist_v1_parse(body: &UsageBody) -> Field<CodeAssistSetup> {
+    let root = root(body)?;
+    /// `None` when the tier is absent; `Some(id)` (itself optional) when not.
+    fn tier(root: &Object<'_>, name: &str) -> Field<Option<Option<String>>> {
+        match root.object(name)? {
+            None => Ok(None),
+            Some(tier) => Ok(Some(tier.string("id")?.map(|id| id.trim().to_string()))),
+        }
+    }
+    let current = tier(&root, "currentTier")?;
+    let paid = tier(&root, "paidTier")?;
+    let project = root
+        .string("cloudaicompanionProject")?
+        .map(|project| project.trim().to_string());
+    let non_empty = |text: Option<String>| text.filter(|text| !text.is_empty());
+    Ok(CodeAssistSetup {
+        onboarded: current.is_some(),
+        tier: non_empty(paid.flatten()).or_else(|| non_empty(current.flatten())),
+        project: non_empty(project),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -953,6 +1234,25 @@ fn utc_midnight_of_date(text: &str) -> Option<i64> {
 /// `copilot-api`; module docs). Others are ignored.
 pub const COPILOT_QUOTA_FEATURES: &[&str] = &["premium_interactions", "chat", "completions"];
 
+/// The Copilot body's variants.
+const COPILOT_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: copilot_v1_recognise,
+    parse: copilot_v1_parse,
+}];
+
+/// `v1`: an object whose `quota_snapshots` is an object, empty or holding at
+/// least one of [`COPILOT_QUOTA_FEATURES`] (member names only).
+fn copilot_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .and_then(|members| members.get("quota_snapshots"))
+        .and_then(Value::as_object)
+        .is_some_and(|snapshots| {
+            snapshots.is_empty()
+                || COPILOT_QUOTA_FEATURES.iter().any(|feature| snapshots.contains_key(*feature))
+        })
+}
+
 /// Parse a `GET /copilot_internal/user` body. The body must be an object
 /// with a `quota_snapshots` object; a non-empty one must hold at least one
 /// of [`COPILOT_QUOTA_FEATURES`].
@@ -966,21 +1266,19 @@ pub const COPILOT_QUOTA_FEATURES: &[&str] = &["premium_interactions", "chat", "c
 /// `percent_remaining`, a share outside `[0, 150]` %, or a negative
 /// entitlement is drift.
 pub fn parse_copilot_internal_user(body: &[u8]) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::CopilotInternalUser, body, 0)
+}
+
+fn copilot_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::CopilotInternalUser;
-    let value = json(ENDPOINT, body)?;
-    let root = Object::root(ENDPOINT, &value)?;
-    let snapshots = root.object("quota_snapshots")?.ok_or_else(|| root.drift())?;
-    if !snapshots.members.is_empty()
-        && !COPILOT_QUOTA_FEATURES.iter().any(|feature| snapshots.has(feature))
-    {
-        return Err(snapshots.drift());
-    }
+    let root = root(body)?;
+    let snapshots = required(root.object("quota_snapshots")?)?;
     let reset_at_ms = match root.string("quota_reset_date")?.map(str::trim) {
         None => None,
         Some(text) => Some(
             utc_midnight_of_date(text)
                 .or_else(|| crate::headers::parse_rfc3339_ms(text))
-                .ok_or_else(|| root.drift())?,
+                .ok_or(FieldClass::TypeMismatch)?,
         ),
     };
     let mut windows = Vec::new();
@@ -991,7 +1289,7 @@ pub fn parse_copilot_internal_user(body: &[u8]) -> Result<Vec<BodyWindow>, Usage
         let entitlement = snapshot.number("entitlement")?;
         let remaining = snapshot.number("remaining")?;
         if entitlement.is_some_and(|entitlement| entitlement < 0.0) {
-            return Err(snapshot.drift());
+            return Err(FieldClass::OutOfRange);
         }
         let window = if snapshot.bool("unlimited")?.unwrap_or(false) {
             BodyWindow {
@@ -1009,11 +1307,10 @@ pub fn parse_copilot_internal_user(body: &[u8]) -> Result<Vec<BodyWindow>, Usage
                 window_seconds: None,
             }
         } else {
-            let percent_remaining =
-                snapshot.number("percent_remaining")?.ok_or_else(|| snapshot.drift())?;
+            let percent_remaining = required(snapshot.number("percent_remaining")?)?;
             let used_percent = 100.0 - percent_remaining;
             if !(0.0..=BODY_USED_PERCENT_MAX).contains(&used_percent) {
-                return Err(snapshot.drift());
+                return Err(FieldClass::OutOfRange);
             }
             let used = match (entitlement, remaining) {
                 (Some(entitlement), Some(remaining)) => Some((entitlement - remaining).max(0.0)),
@@ -1061,13 +1358,29 @@ const OPENROUTER_USAGE_WINDOWS: &[(&str, WindowKind)] = &[
     ("usage_monthly", WindowKind::Monthly),
 ];
 
-/// A non-negative number at `key`, or drift.
-fn non_negative(object: &Object<'_>, key: &str) -> Result<Option<f64>, UsageBodyError> {
+/// A non-negative number at `key`; a negative one is out of range.
+fn non_negative(object: &Object<'_>, key: &str) -> Field<Option<f64>> {
     let value = object.number(key)?;
     if value.is_some_and(|number| number < 0.0) {
-        return Err(object.drift());
+        return Err(FieldClass::OutOfRange);
     }
     Ok(value)
+}
+
+/// The OpenRouter body's variants.
+const OPENROUTER_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: openrouter_v1_recognise,
+    parse: openrouter_v1_parse,
+}];
+
+/// `v1`: an object whose `data` object has a `limit` or a `usage` member
+/// (Cline's older subset is this variant too: it has both).
+fn openrouter_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .and_then(|members| members.get("data"))
+        .and_then(Value::as_object)
+        .is_some_and(|data| data.contains_key("limit") || data.contains_key("usage"))
 }
 
 /// Parse a `GET /api/v1/key` body observed at `now_ms`. The body must be an
@@ -1093,23 +1406,24 @@ fn non_negative(object: &Object<'_>, key: &str) -> Result<Option<f64>, UsageBody
 /// A negative amount, a share above 150 % or a member of the wrong type is
 /// drift.
 pub fn parse_openrouter_key(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::OpenRouterKey, body, now_ms)
+}
+
+fn openrouter_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::OpenRouterKey;
-    let value = json(ENDPOINT, body)?;
-    let root = Object::root(ENDPOINT, &value)?;
-    let data = root.object("data")?.ok_or_else(|| root.drift())?;
-    if !data.has("limit") && !data.has("usage") {
-        return Err(data.drift());
-    }
+    let now_ms = body.now_ms;
+    let root = root(body)?;
+    let data = required(root.object("data")?)?;
     // The all-time spend is an anchor of the shape; it makes no window (the
     // periodic counters below do), but a value of another type is drift.
     non_negative(&data, "usage")?;
-    let share = |used: f64, limit: f64| -> Result<Option<f64>, UsageBodyError> {
+    let share = |used: f64, limit: f64| -> Field<Option<f64>> {
         if limit <= 0.0 {
             return Ok(None);
         }
         let percent = used / limit * 100.0;
         if percent > BODY_USED_PERCENT_MAX {
-            return Err(drift(ENDPOINT));
+            return Err(FieldClass::OutOfRange);
         }
         Ok(Some(percent))
     };
@@ -1184,16 +1498,13 @@ pub fn parse_openrouter_key(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>,
 
     if let Some(free) = data.object("free_model_daily_requests")? {
         let limit = non_negative(&free, "limit")?;
-        let used = match (
-            non_negative(&free, "used")?,
-            non_negative(&free, "remaining")?,
-        ) {
-            (Some(used), _) => Some(used),
-            (None, Some(remaining)) => limit.map(|limit| (limit - remaining).max(0.0)),
-            (None, None) => None,
-        };
-        let (Some(limit), Some(used)) = (limit, used) else {
-            return Err(free.drift());
+        let used = non_negative(&free, "used")?;
+        let remaining = non_negative(&free, "remaining")?;
+        let limit = required(limit)?;
+        let used = match (used, remaining) {
+            (Some(used), _) => used,
+            (None, Some(remaining)) => (limit - remaining).max(0.0),
+            (None, None) => return Err(FieldClass::MissingField),
         };
         let used_percent = share(used, limit)?;
         windows.push(BodyWindow {
@@ -1419,25 +1730,38 @@ mod tests {
         // The bucket without a model id is skipped, as Gemini CLI skips it.
         assert_eq!(gemini.len(), 3, "{gemini:#?}");
 
-        // A drifted body yields Drift and no window.
-        for (endpoint, drifted) in [
+        // A drifted body yields Drift and no window: the recognised
+        // variant and the field class, or `unknown_variant`.
+        for (endpoint, drifted, expected) in [
             (
                 UsageEndpoint::AnthropicOauthUsage,
                 json!({"five_hour": {"utilization": "42%", "resets_at": null}}),
+                VariantError::Parse {
+                    variant: "v1",
+                    class: FieldClass::TypeMismatch,
+                },
             ),
             (
                 UsageEndpoint::ChatgptWhamUsage,
                 json!({"plan_type": "pro", "rate_limit": {"primary_window": {"used": 37}}}),
+                VariantError::Parse {
+                    variant: "v1",
+                    class: FieldClass::MissingField,
+                },
             ),
             (
                 UsageEndpoint::GeminiRetrieveUserQuota,
                 json!({"quota": [{"modelId": "gemini-2.5-pro", "remainingFraction": 0.5}]}),
+                VariantError::UnknownVariant {
+                    matched: Vec::new(),
+                },
             ),
         ] {
             assert_eq!(
                 endpoint.parse(&bytes(drifted), NOW_MS),
                 Err(UsageBodyError::Drift {
-                    surface: endpoint.surface()
+                    surface: endpoint.surface(),
+                    error: expected,
                 })
             );
         }
@@ -1450,7 +1774,10 @@ mod tests {
                 assert_eq!(
                     endpoint.parse(body, NOW_MS),
                     Err(UsageBodyError::Drift {
-                        surface: endpoint.surface()
+                        surface: endpoint.surface(),
+                        error: VariantError::UnknownVariant {
+                            matched: Vec::new()
+                        },
                     }),
                     "{endpoint:?} accepted {:?}",
                     String::from_utf8_lossy(body)

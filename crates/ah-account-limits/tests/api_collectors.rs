@@ -233,9 +233,7 @@ async fn test_api_collectors_map_401_429_and_drift() {
         ),
         (
             UsageReply::drifted(),
-            CollectError::Drift {
-                surface: "anthropic.oauth_usage",
-            },
+            CollectError::unknown_variant("anthropic.oauth_usage"),
         ),
     ];
     for (reply, expected) in scripted {
@@ -707,7 +705,10 @@ fn scripted_failures(surface: &'static str) -> Vec<(UsageReply, CollectError)> {
                 retry_after: Some(Duration::from_secs(120)),
             },
         ),
-        (UsageReply::drifted(), CollectError::Drift { surface }),
+        (
+            UsageReply::drifted(),
+            CollectError::unknown_variant(surface),
+        ),
     ]
 }
 

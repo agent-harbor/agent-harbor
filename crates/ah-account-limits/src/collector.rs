@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use crate::model::{
     CredentialFacts, CredentialKindFact, LimitProvider, LimitSource, WindowKind, WindowObservation,
 };
+use crate::variants::VariantError;
 
 /// A collector's stable id, the `collector` column of
 /// `account_limit_collector_state` (`anthropic.oauth_usage`, …).
@@ -234,6 +235,11 @@ pub struct CollectedLimits {
     /// A throttling hint the provider sent with a successful answer
     /// (`Retry-After`): no call before it has passed.
     pub retry_after: Option<Duration>,
+    /// The id of the known variant the answer was read through (spec
+    /// § Collector health, "Variant recognition", rule 6), stored as the
+    /// collector's `last_variant`; `None` when nothing was parsed (a page
+    /// with no limit source).
+    pub variant: Option<&'static str>,
 }
 
 /// Why a collection produced nothing (spec § Collectors). The provider
@@ -253,12 +259,23 @@ pub enum CollectError {
         /// How long the provider asked to wait, when it said.
         retry_after: Option<Duration>,
     },
-    /// The response no longer has the shape the parser knows (the existing
-    /// `USAGE_DOM_DRIFT` generalized).
-    #[error("the {surface} response does not have the known shape")]
+    /// The response no longer has a shape the parser knows (the existing
+    /// `USAGE_DOM_DRIFT` generalized; spec § Collector health, "Variant
+    /// recognition"): no known variant matched, or the recognised one did
+    /// not parse in full. Built by [`CollectError::drift`] or
+    /// [`CollectError::unknown_variant`]; identifiers only.
+    #[error(
+        "the {surface} response does not have a known shape ({error_class}, variant {variant})"
+    )]
     Drift {
         /// The collector id or page that drifted.
         surface: &'static str,
+        /// The recognised variant's id, or `unknown`
+        /// ([`crate::variants::UNKNOWN_VARIANT`]).
+        variant: &'static str,
+        /// `unknown_variant`, or the failed parse's field class
+        /// (`missing_field`, `type_mismatch`, `out_of_range`).
+        error_class: &'static str,
     },
     /// The collector does not support this account.
     #[error("the collector does not support this account")]
@@ -283,6 +300,27 @@ pub enum CollectError {
 }
 
 impl CollectError {
+    /// The drift of `surface` that `error` describes.
+    pub fn drift(surface: &'static str, error: &VariantError) -> Self {
+        CollectError::Drift {
+            surface,
+            variant: error.variant(),
+            error_class: error.error_class(),
+        }
+    }
+
+    /// A drift of `surface` that no known variant matched: an answer that is
+    /// not a usage body at all (a redirect, an oversized body, a capture of
+    /// no known form).
+    pub fn unknown_variant(surface: &'static str) -> Self {
+        CollectError::drift(
+            surface,
+            &VariantError::UnknownVariant {
+                matched: Vec::new(),
+            },
+        )
+    }
+
     /// The typed code stored as `last_error_code`, never a body.
     pub fn code(&self) -> &'static str {
         match self {
@@ -440,5 +478,26 @@ mod tests {
             "credential_expired_awaiting_agent_refresh"
         );
         assert_eq!(CollectError::NoUsageScope.code(), "no_usage_scope");
+        // A drift names the variant and the class, never anything read.
+        assert_eq!(
+            CollectError::unknown_variant("anthropic.oauth_usage"),
+            CollectError::Drift {
+                surface: "anthropic.oauth_usage",
+                variant: "unknown",
+                error_class: "unknown_variant",
+            }
+        );
+        let parse = CollectError::drift(
+            "openrouter.key",
+            &VariantError::Parse {
+                variant: "v1",
+                class: crate::variants::FieldClass::MissingField,
+            },
+        );
+        assert_eq!(parse.code(), "drift");
+        assert_eq!(
+            parse.to_string(),
+            "the openrouter.key response does not have a known shape (missing_field, variant v1)"
+        );
     }
 }

@@ -32,7 +32,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::bodies::{BodyWindow, parse_anthropic_oauth_usage, parse_chatgpt_wham_usage};
+use crate::bodies::{BodyWindow, UsageEndpoint, read_usage_value};
 use crate::headers::{ObservedAccount, parse_reset_time_ms, status_from_used_percent};
 use crate::model::{
     FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, ResetBasis, SEVEN_DAYS_SECONDS,
@@ -98,8 +98,26 @@ impl BrowserService {
         }
     }
 
+    /// The limit provider whose limits the page shows (the breakage
+    /// registry's provider of [`BrowserService::surface`]).
+    pub fn limit_provider(self) -> LimitProvider {
+        match self {
+            BrowserService::Claude => LimitProvider::Anthropic,
+            BrowserService::Chatgpt => LimitProvider::OpenAiChatgpt,
+            BrowserService::Cursor => LimitProvider::Cursor,
+            BrowserService::Grok => LimitProvider::Xai,
+        }
+    }
+
+    /// Every variant id of the page surface, in declaration order: the ids
+    /// `ah_breakage_report::registry` lists for [`BrowserService::surface`]
+    /// (milestone AL24).
+    pub fn variant_ids(self) -> Vec<&'static str> {
+        self.variants().iter().map(|variant| variant.id).collect()
+    }
+
     /// The page surface's id (the breakage registry's naming,
-    /// `<provider>.<surface>`; AL24 registers the ids and their variants).
+    /// `<provider>.<surface>`; registered with its variants by AL24).
     pub fn surface(self) -> &'static str {
         match self {
             BrowserService::Claude => "anthropic.claude_ai_usage_page",
@@ -236,6 +254,11 @@ pub enum PageCapture {
     /// The service has no JSON route and no DOM fallback that answered: no
     /// limit source (Grok without `/rest/rate-limits`).
     NoSource,
+    /// The JSON route answered a shape the runtime's request plan does not
+    /// know (a lookup without the member the plan takes from it). Never
+    /// followed by the DOM fallback: the collector reports it as drift with
+    /// `unknown_variant` and records no window (milestone AL24).
+    UnknownVariant,
     /// The page or its JSON failed on the way.
     Transport {
         /// A fixed code (`status_5xx`, `status_other`, `navigation`).
@@ -457,33 +480,33 @@ fn dom_meters_recognise(reading: &PageReading<'_>) -> bool {
 
 // --- Parsers: strict, every window or none. ---
 
-fn json_bytes(reading: &PageReading<'_>) -> Result<Vec<u8>, FieldClass> {
-    match reading {
-        PageReading::Json { body, .. } => {
-            serde_json::to_vec(body).map_err(|_| FieldClass::TypeMismatch)
-        }
-        PageReading::Dom(_) => Err(FieldClass::MissingField),
-    }
+/// Read the in-page JSON through `endpoint`'s body variants: the page's
+/// usage JSON has that endpoint's layout. A field class of the body's parse
+/// is the page's; a body the endpoint's variants do not recognise (this
+/// page variant's anchors matched, the body's did not) is a type mismatch.
+fn json_body_parse(
+    endpoint: UsageEndpoint,
+    reading: &PageReading<'_>,
+) -> Result<Vec<PageWindow>, FieldClass> {
+    let PageReading::Json { body, now_ms } = reading else {
+        return Err(FieldClass::MissingField);
+    };
+    let (_, windows) = read_usage_value(endpoint, body, *now_ms).map_err(|error| match error {
+        VariantError::Parse { class, .. } => class,
+        VariantError::UnknownVariant { .. } => FieldClass::TypeMismatch,
+    })?;
+    non_empty(windows.into_iter().map(PageWindow::from_body).collect())
 }
 
 fn claude_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
-    // The usage-body parser does not say which field failed (AL24 brings
-    // field classes to the bodies); a refusal is a type mismatch.
-    let windows =
-        parse_anthropic_oauth_usage(&json_bytes(reading)?).map_err(|_| FieldClass::TypeMismatch)?;
-    non_empty(windows.into_iter().map(PageWindow::from_body).collect())
+    json_body_parse(UsageEndpoint::AnthropicOauthUsage, reading)
 }
 
 fn chatgpt_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
     // A reset is absolute (`reset_at`) or relative to the response
     // (`reset_after_seconds`, used only when `reset_at` is absent, as Codex
     // does), anchored to the clock the page was read at.
-    let PageReading::Json { now_ms, .. } = reading else {
-        return Err(FieldClass::MissingField);
-    };
-    let windows = parse_chatgpt_wham_usage(&json_bytes(reading)?, *now_ms)
-        .map_err(|_| FieldClass::TypeMismatch)?;
-    non_empty(windows.into_iter().map(PageWindow::from_body).collect())
+    json_body_parse(UsageEndpoint::ChatgptWhamUsage, reading)
 }
 
 fn cursor_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {

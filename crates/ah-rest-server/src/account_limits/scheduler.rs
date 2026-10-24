@@ -1201,6 +1201,9 @@ impl AccountLimitsScheduler {
         };
         let (outcome, windows, can_fall_back) = match result {
             Ok(collected) => {
+                if let Some(variant) = collected.variant {
+                    note_variant(&mut row, variant);
+                }
                 let windows = self.record_collected(&collected, finished_ms).await;
                 // The interval from the merged windows, observations of other
                 // devices included.
@@ -1237,7 +1240,10 @@ impl AccountLimitsScheduler {
                         row.last_outcome = Some(CollectorOutcome::Error);
                         (CollectorOutcome::Error, 0, false)
                     }
-                    CollectError::Drift { .. } => {
+                    CollectError::Drift { variant, .. } => {
+                        // The recognised variant whose parse failed, or
+                        // `unknown`; no window is recorded (rule 5).
+                        note_variant(&mut row, variant);
                         row.consecutive_failures = i64::from(failures(&row));
                         self.back_off(&mut row, started_ms, DRIFT_BACKOFF_MS);
                         row.last_outcome = Some(CollectorOutcome::Drift);
@@ -1626,7 +1632,28 @@ fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> C
         last_error_code: None,
         updated_at_ms: 0,
         refused_requests: Vec::new(),
+        last_variant: None,
     }
+}
+
+/// Record `variant` as the collector's `last_variant` (spec § Collector
+/// health, "Variant recognition", rule 6). A change of variant for an
+/// account is logged at info level with the two ids only: on a provider A/B
+/// test or canary, the accounts on each arm show which shape they get.
+fn note_variant(row: &mut CollectorStateRow, variant: &'static str) {
+    if row.last_variant.as_deref() == Some(variant) {
+        return;
+    }
+    if let Some(previous) = row.last_variant.as_deref() {
+        info!(
+            account_id = %row.account_id,
+            collector = %row.collector,
+            previous,
+            variant,
+            "account limits: the collector's answer is another variant"
+        );
+    }
+    row.last_variant = Some(variant.to_string());
 }
 
 fn duration_ms(duration: Duration) -> i64 {
@@ -1819,6 +1846,7 @@ mod tests {
                 }],
                 facts: None,
                 retry_after: None,
+                variant: None,
             })
         }
     }

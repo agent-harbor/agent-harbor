@@ -271,9 +271,7 @@ impl AccountLimitCollector for ScriptedUsageCollector {
             ScriptedAnswer::Invalid => return Err(CollectError::Invalid),
             ScriptedAnswer::NoUsageScope => return Err(CollectError::NoUsageScope),
             ScriptedAnswer::Drift => {
-                return Err(CollectError::Drift {
-                    surface: SCRIPTED_COLLECTOR_ID,
-                });
+                return Err(CollectError::unknown_variant(SCRIPTED_COLLECTOR_ID));
             }
             ScriptedAnswer::Error => return Err(CollectError::Transport { code: "connect" }),
         };
@@ -311,6 +309,7 @@ impl AccountLimitCollector for ScriptedUsageCollector {
             windows,
             facts: None,
             retry_after: None,
+            variant: None,
         })
     }
 }
@@ -439,6 +438,7 @@ async fn seed_account_limits(
             last_error_code: None,
             updated_at_ms: now_ms,
             refused_requests: Vec::new(),
+            last_variant: None,
         };
         if let Err(error) = store.upsert_collector_state(&org_id, &row).await {
             return internal(format!("store the collector state: {error:#}"));

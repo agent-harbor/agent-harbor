@@ -8098,6 +8098,13 @@ export interface AccountLimitCollector {
    * Absent for every other collector.
    */
   refused_requests?: AccountLimitRefusedRequest[];
+  /**
+   * The id of the known variant the collector's last parsed answer matched
+   * (a breakage-registry variant id such as `v1` or `claude_dom_meters_v1`),
+   * or `unknown` when none did; `null` until a run parsed an answer
+   * (milestone AL24). Optional for servers that predate it.
+   */
+  last_variant?: string | null;
 }
 
 /** One request a collection refused locally instead of sending it upstream. */

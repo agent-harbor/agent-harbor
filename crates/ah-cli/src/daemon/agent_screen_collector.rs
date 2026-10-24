@@ -431,6 +431,7 @@ impl AccountLimitCollector for AgentScreenCollector {
                         .collect(),
                     facts: None,
                     retry_after: None,
+                    variant: Some(read.variant),
                 })
             }
             ScreenState::SignedOut => Err(CollectError::SignedOut),
@@ -732,9 +733,7 @@ fn drift(route: ScreenRoute, error: &VariantError) -> CollectError {
         error_class = error.error_class(),
         "account limits: the agent's usage screen is not a known variant"
     );
-    CollectError::Drift {
-        surface: route.surface().id(),
-    }
+    CollectError::drift(route.surface().id(), error)
 }
 
 fn wall_clock_ms() -> i64 {

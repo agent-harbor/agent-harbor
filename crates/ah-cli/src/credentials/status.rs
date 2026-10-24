@@ -2114,15 +2114,20 @@ fn render_account_details(
             detail_line(text, 4, &name, &value);
         }
     }
-    // The collectors this device ran for the account, and what the
+    // The collectors this device ran for the account, the variant each
+    // last read (milestone AL24: the id, or `unknown`), and what the
     // agent-screen collector's collection mode refused (milestone AL19).
     for collector in &account.collectors {
         let outcome = collector.last_outcome.as_deref().unwrap_or("not run yet");
+        let value = match collector.last_variant.as_deref() {
+            Some(variant) => format!("{outcome} (variant {variant})"),
+            None => outcome.to_string(),
+        };
         detail_line(
             text,
             2,
             &format!("Collector {}", collector.collector),
-            outcome,
+            &value,
         );
         if !collector.refused_requests.is_empty() {
             detail_line(text, 4, "refused requests", "");
@@ -3008,6 +3013,43 @@ amp:main                       -     -           -          no limit source  unk
             ),
             "No accounts.\n"
         );
+    }
+
+    /// Milestone AL24 (spec § Collector health, "Variant recognition", rule
+    /// 6): the single-account view prints each collector's last variant
+    /// beside its outcome, `unknown` included; a collector that never parsed
+    /// an answer shows its outcome alone.
+    #[test]
+    fn the_single_account_view_prints_each_collector_s_variant() {
+        let collector = |name: &str, outcome: Option<&str>, variant: Option<&str>| {
+            ah_rest_api_contract::AccountLimitCollector {
+                collector: name.into(),
+                last_outcome: outcome.map(str::to_string),
+                last_success_at_ms: None,
+                next_due_at_ms: None,
+                backoff_until_ms: None,
+                refused_requests: Vec::new(),
+                last_variant: variant.map(str::to_string),
+            }
+        };
+        let mut one = account(Vec::new());
+        one.collectors = vec![
+            collector("anthropic.oauth_usage", Some("ok"), Some("v1")),
+            collector("browser_page", Some("drift"), Some("unknown")),
+            collector("agent_screen", None, None),
+        ];
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![one],
+        };
+        let view = render_view(&list, false, &HeldCells::default(), true);
+        for line in [
+            "  Collector anthropic.oauth_usage ok (variant v1)\n",
+            "  Collector browser_page drift (variant unknown)\n",
+            "  Collector agent_screen not run yet\n",
+        ] {
+            assert!(view.contains(line), "{line:?} in:\n{view}");
+        }
     }
 
     /// The single-account view: the full breakdown of the agent credential,

@@ -257,8 +257,13 @@ const ahBrowserUsage = (() => {
   //    page, with the page's own session, as a declared plan of requests (a
   //    session or account lookup, then the usage call). A 401 answers
   //    `signed_out`, a 429 `throttled` with its Retry-After. A route that is
-  //    not there (403/404/405/410, or not JSON) falls back to the DOM. Only
-  //    the last response's body leaves the page: an access token a lookup
+  //    not there (403/404/405/410, or not JSON) falls back to the DOM. A
+  //    lookup that answers JSON without the member the plan takes from it
+  //    (its anchor; the value is not read) is a JSON variant this runtime
+  //    does not know, and answers `unknown_variant`: the DOM fallback is a
+  //    variant of its own, never a guess after the JSON route drifted (spec
+  //    § Collector health, "Variant recognition"; milestone AL24). Only the
+  //    last response's body leaves the page: an access token a lookup
   //    returns stays inside the in-page function.
   // 4. The DOM fallback: the page's usage meters as logical elements, their
   //    anchors' raw values and text. A service without a DOM fallback (Grok)
@@ -407,7 +412,7 @@ const ahBrowserUsage = (() => {
         if (typeof value !== 'string' || value === '') {
           return step.missing === 'signed_out'
             ? { kind: 'signed_out', marker: `json_no_${name}` }
-            : { kind: 'unavailable' };
+            : { kind: 'unknown_variant' };
         }
         vars[name] = value;
       }
@@ -486,6 +491,8 @@ const ahBrowserUsage = (() => {
         return { outcome: 'signed_out', marker: json.marker };
       case 'transport':
         return { outcome: 'transport', code: json.code };
+      case 'unknown_variant':
+        return { outcome: 'unknown_variant' };
       default:
         break;
     }

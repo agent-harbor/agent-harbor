@@ -265,3 +265,13 @@ fn test_unknown_browser_page_layouts_drift_with_no_window() {
     assert_eq!(drift.error.variant(), "chatgpt_dom_meters_v1");
     assert_eq!(drift.error.error_class(), "type_mismatch");
 }
+
+/// Milestone AL24: the runtime's `unknown_variant` answer (a JSON lookup of
+/// an unknown shape) is a capture of its own, never the DOM fallback.
+#[test]
+fn test_the_runtime_s_unknown_variant_answer_is_a_capture_of_its_own() {
+    use ah_account_limits::browser_pages::PageCapture;
+    let capture: PageCapture =
+        serde_json::from_value(json!({"outcome": "unknown_variant"})).expect("a known form");
+    assert_eq!(capture, PageCapture::UnknownVariant);
+}
