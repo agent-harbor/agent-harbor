@@ -1,0 +1,59 @@
+#+TITLE: ah-cli does not build on macOS because launch_wait.rs uses libc::SI_USER
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor agents @ 67bec2c22 (and every revision since 7f6b51a82); macOS (aarch64-darwin)
+  :area: crates/ah-cli/src/agent/launch_wait.rs
+  :END:
+
+* Observed
+
+  =crates/ah-cli/src/agent/launch_wait.rs= uses =libc::SI_USER= in the
+  =SignalOrigin::Sent= / =SignalOrigin::Unknown= arm (line 184) and in the
+  macOS-only =siginfo_origin= (line 1161). The =libc= crate at the locked
+  version 0.2.186 does not define =SI_USER= for Apple targets, so the =ah-cli=
+  library fails to compile on macOS:
+
+  #+begin_example
+  error[E0425]: cannot find value `SI_USER` in crate `libc`
+  #+end_example
+
+  Nothing that depends on =ah-cli= builds there, including the =ah= binary
+  itself. Every macOS developer is blocked from building =ah= from source, and
+  the =milestone-lint= pre-commit hook, which builds =ah= to run =ah lint=,
+  fails for every commit that touches a milestone or issue file.
+
+* Expected
+
+  =ah-cli= builds on macOS, a developer platform the repository supports
+  (=AGENTS.md= documents the dev shell's macOS mode; CI has macOS workflows).
+
+* Evidence
+
+  - =nix develop --command cargo check -p ah-cli --lib= on macOS at
+    =origin/agents= fails with the error above (first seen at 51b40652a,
+    still present at 67bec2c22).
+  - With =libc::SI_USER= replaced by =0x10001= in an uncommitted scratch edit,
+    =ah-cli= builds on macOS and its =breakage_reports_cli= integration tests
+    pass, so this is the only error in the library and the binary.
+
+* Suggested direction
+
+  Darwin's =SI_USER= is =0x10001= (=<sys/signal.h>=,
+  https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/signal.h).
+  Define it locally under =#[cfg(target_os = "macos")]= with that link, or
+  move to a =libc= release that exports it for Apple targets. Check on a
+  macOS host with =cargo build -p ah-cli --bin ah=.
+
+* Related
+
+  - [[file:2026-10-24-the-workspace-does-not-build-on-macos-so-no-rust-commit-passes-its-hooks.org][the macOS hook failures]], which this is one cause of.
+
+* Owner
+
+  The Inbox Prioritization plan
+  ([[file:../milestones/2026-10-14-Inbox-Prioritization.milestones.org][milestones/2026-10-14-Inbox-Prioritization.milestones.org]]),
+  milestone M0: commit 7f6b51a82 ("feat(sessions): user-set session
+  priority") introduced the use.

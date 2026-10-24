@@ -1,0 +1,62 @@
+#+TITLE: The safety harness and an agent-start unit test do not build on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor agents @ 67bec2c22; macOS (aarch64-darwin)
+  :area: tests/safety-harness/src/lib.rs, tests/safety-harness/src/bounded.rs, crates/ah-cli/src/agent/start_tests.rs
+  :END:
+
+* Observed
+
+  Two test targets fail to compile on macOS. Neither affects the =ah= binary,
+  but both fail =cargo clippy --workspace --all-targets=, which the =clippy=
+  pre-commit hook runs on every commit that touches a =.rs= file:
+
+  - =tests/safety-harness/src/lib.rs= declares =pub mod bounded;= with no
+    target gate, and =bounded.rs= uses =ah_proc_contain::linux::cgroup= and
+    =ah_proc_contain::linux::process_tree=. =ah_proc_contain= exports =linux=
+    only under =#[cfg(target_os = "linux")]=:
+    #+begin_example
+    error[E0433]: failed to resolve: could not find `linux` in `ah_proc_contain`
+    #+end_example
+  - =crates/ah-cli/src/agent/start_tests.rs= calls
+    =build_sandbox_process_environment= (around line 1095), which
+    =crates/ah-cli/src/agent/start.rs= defines only under
+    =#[cfg(target_os = "linux")]= (line 3879), so the =ah-cli= lib test target
+    does not build on macOS.
+
+* Expected
+
+  The workspace's test targets build on macOS, so the clippy hook can pass
+  there. Code that needs Linux-only primitives is gated to Linux.
+
+* Evidence
+
+  - Commits from macOS fail the =clippy= hook on =ah-safety-harness= at every
+    base since be3445dea (seen at 2b497877d, 123df81da and 67bec2c22).
+  - On a Linux host the same hook passes for the same change set (the
+    breakage-reports fix 0810d1d30 was committed from one for this reason).
+
+* Suggested direction
+
+  Gate =pub mod bounded;= (and any harness item or test that uses it) on
+  =#[cfg(target_os = "linux")]=, and gate the =start_tests.rs= case that calls
+  =build_sandbox_process_environment= the same way. Check on a macOS host
+  that =cargo clippy --workspace --all-targets -- -D warnings= gets past
+  these two crates.
+
+* Related
+
+  - [[file:2026-10-24-the-workspace-does-not-build-on-macos-so-no-rust-commit-passes-its-hooks.org][the macOS hook failures]], which this is one cause of.
+
+* Owner
+
+  The Agent Safety Prompts plan
+  ([[file:../milestones/2026-10-17-Agent-Safety-Prompts.milestones.org][milestones/2026-10-17-Agent-Safety-Prompts.milestones.org]]):
+  milestone S4's commit be3445dea ("test(safety-prompts): the seven defence
+  layers, the 68 scenario cases and the headless gate") added the harness
+  module, and 9d9e27cca ("feat(agent-start): the sandbox posture, the
+  in-sandbox safety preflight and the agent's home"), the launcher side of the
+  same gate, added the unit test case.
