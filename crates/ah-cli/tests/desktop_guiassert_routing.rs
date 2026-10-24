@@ -927,6 +927,17 @@ fn e2e_ah_desktop_human_cadence_via_guiassert() {
         "the text is never echoed"
     );
     assert_eq!(count("type"), 6, "one serve request per character");
+    // The characters travel on the request's standard input, never in its
+    // argv (spec "Secrets are not echoed").
+    for (verb, argv) in logged_runs(&requests) {
+        if verb == "type" {
+            assert!(argv.iter().any(|a| a == "--stdin"), "{argv:?}");
+            assert!(
+                !argv.iter().any(|a| a.len() == 1 && "Tamsin".contains(a.as_str())),
+                "a typed character in argv: {argv:?}"
+            );
+        }
+    }
     assert!(
         elapsed >= Duration::from_millis(5 * 190),
         "five inter-keystroke delays of 200 ms: {elapsed:?}"
