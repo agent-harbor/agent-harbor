@@ -42,6 +42,7 @@ use ah_domain_types::desktop_protocol::{AccessibilityNode, DesktopResult};
 use anyhow::Result;
 use clap::ValueEnum;
 
+use super::substrate_pacing;
 use super::{DesktopArgs, DesktopCommands};
 
 /// Selects the desktop substrate for every `ah desktop` command and the MCP
@@ -147,7 +148,7 @@ pub fn prepare(args: &DesktopArgs) -> Result<()> {
     if let Some(flag) = args.substrate {
         let _ = FLAG.set(flag);
     }
-    if matches!(args.subcommand, DesktopCommands::McpServer(_)) {
+    if prefers_serve(&args.subcommand) {
         prefer_serve_transport();
     }
     if selected()? != DesktopSubstrate::Guiassert {
@@ -155,7 +156,7 @@ pub fn prepare(args: &DesktopArgs) -> Result<()> {
     }
     if let Some(verb) = unrouted_verb(&args.subcommand) {
         anyhow::bail!(
-            "`ah desktop {verb}` is not routed through the GuiAssert desktop substrate yet \
+            "`ah desktop {verb}` is not routed through the GuiAssert desktop substrate \
              (specs/Computer-Use/GuiAssert-Substrate.md); select `--substrate native` to use \
              the native backends"
         );
@@ -163,22 +164,47 @@ pub fn prepare(args: &DesktopArgs) -> Result<()> {
     Ok(())
 }
 
-/// The verbs that need the GuiAssert substrate but are not routed through it
-/// yet. Verbs that are Agent Harbor policy and not delegated (remote view,
-/// login sessions, speech capture, browser profiles) run unchanged on both
+/// Whether a command is a long-running or multi-step user of GuiAssert, which
+/// defaults to the serve transport (spec "Transports"): the MCP server, a
+/// script, a capture pass, and an input verb with human cadence or motion,
+/// which is composed from per-step requests that are ordered per session and
+/// cost no process start only over serve (spec "Inputs that differ between
+/// transports"). `AH_GUIASSERT_TRANSPORT` still overrides the default.
+fn prefers_serve(command: &DesktopCommands) -> bool {
+    match command {
+        DesktopCommands::McpServer(_)
+        | DesktopCommands::RunScript(_)
+        | DesktopCommands::CapturePass(_) => true,
+        DesktopCommands::Type(args) => args.cadence.is_some(),
+        DesktopCommands::Click(args) => args.motion.is_some(),
+        DesktopCommands::Drag(args) => args.motion.is_some(),
+        _ => false,
+    }
+}
+
+/// The verbs that need the GuiAssert substrate but are not routed through it.
+/// Verbs that are Agent Harbor policy and not delegated (remote view, login
+/// sessions, speech capture, browser profiles, and the registry-only session
+/// verbs `attach`, `shell`, `bind` and `show`) run unchanged on both
 /// substrates and are not listed.
+///
+/// * `session restart-appium` restarts the native session's Appium server;
+///   a GuiAssert session has none.
+/// * `webdriver-run` runs an application under the native AT-SPI WebDriver,
+///   which GuiAssert's own session host replaces.
+/// * `internal-session-host` is routed only as the policy host of a GuiAssert
+///   session (`--guiassert-session`, spawned by `session new`); without it
+///   the host would bootstrap the native desktop.
 fn unrouted_verb(command: &DesktopCommands) -> Option<&'static str> {
     use super::session::SessionCommands;
     match command {
         DesktopCommands::Session(args) => match args.command {
-            SessionCommands::RemoteView(_) => None,
-            _ => Some("session"),
+            SessionCommands::RestartAppium(_) => Some("session restart-appium"),
+            _ => None,
         },
-        DesktopCommands::CapturePass(_) => Some("capture-pass"),
-        DesktopCommands::RecordStart(_) => Some("record-start"),
-        DesktopCommands::RecordStop(_) => Some("record-stop"),
-        DesktopCommands::RunScript(_) => Some("run-script"),
-        DesktopCommands::InternalSessionHost(_) => Some("internal-session-host"),
+        DesktopCommands::InternalSessionHost(args) if args.guiassert_session.is_none() => {
+            Some("internal-session-host")
+        }
         DesktopCommands::WebdriverRun(_) => Some("webdriver-run"),
         _ => None,
     }
@@ -188,18 +214,73 @@ fn unrouted_verb(command: &DesktopCommands) -> Option<&'static str> {
 // Plumbing
 // ---------------------------------------------------------------------------
 
-/// The binding bound to the session a verb targets: the explicit `--session`,
-/// else `AH_DESKTOP_SESSION`, else GuiAssert's default (`host`).
-fn in_session(ga: &GuiAssert, explicit: Option<&str>) -> GuiAssert {
-    let implicit = std::env::var(SESSION_ENV).ok().filter(|s| !s.is_empty());
-    match explicit.map(str::to_string).or(implicit) {
+/// The binding bound to the session a verb targets ([`target_session`]).
+pub(crate) fn in_session(ga: &GuiAssert, explicit: Option<&str>) -> GuiAssert {
+    match target_session(explicit) {
         Some(session) => ga.with_session(session),
         None => ga.clone(),
     }
 }
 
+/// The GuiAssert session a verb targets, resolved the way every `ah desktop`
+/// verb resolves its session (specs/Computer-Use/GuiAssert-Substrate.md §
+/// "Sessions", "Session targeting"):
+///
+/// 1. the explicit `--session`, else `AH_DESKTOP_SESSION`: an Agent Harbor
+///    session id or friendly name in the registry is translated to the
+///    GuiAssert session its desktop is (the same id for an isolated session,
+///    `host` for a `local` one); any other value is passed through as a
+///    GuiAssert session id, so a GuiAssert session Agent Harbor did not start
+///    (and `host`) can still be named, and an unknown name is GuiAssert's
+///    session-gone error, never another session;
+/// 2. otherwise Agent Harbor's default resolution (the process-tree owner
+///    walk, then the unique live session), over GuiAssert-backed sessions
+///    only;
+/// 3. otherwise `None`: GuiAssert's own default, the `host` session.
+///
+/// A resolved registry entry is touched, which keeps the lifecycle host's
+/// idle reaper from ending a session that is in use. The registry is
+/// best-effort here: when it cannot be opened (no runtime directory), the
+/// name is passed through unchanged.
+pub(crate) fn target_session(explicit: Option<&str>) -> Option<String> {
+    use ah_automation_sessions::{EntityKind, Registry};
+    let named = explicit
+        .map(str::to_string)
+        .or_else(|| std::env::var(SESSION_ENV).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let registry = Registry::open(EntityKind::Desktop).ok();
+    let entity = match (&named, &registry) {
+        (Some(name), Some(registry)) => registry.get(name).ok().flatten(),
+        (None, Some(registry)) => registry
+            .resolve_default(std::process::id(), Some(super::session::GUIASSERT_PROFILE))
+            .ok()
+            .flatten(),
+        (_, None) => None,
+    };
+    let resolved = entity.as_ref().and_then(super::session::guiassert_session_of);
+    if let (Some(entity), Some(_), Some(registry)) = (&entity, &resolved, &registry) {
+        let _ = registry.touch(&entity.id);
+    }
+    resolved.or(named)
+}
+
+/// A binding for stopping a GuiAssert-backed session's desktop, whichever
+/// substrate this command selected: the session's registry entry records that
+/// GuiAssert owns its desktop, so this is not a fallback.
+pub(crate) fn teardown_binding() -> Result<GuiAssert> {
+    if let Some(binding) = binding()? {
+        return Ok(binding);
+    }
+    let default_state_dir = super::session::metadata_dir().join("guiassert");
+    Ok(GuiAssert::from_env(
+        TransportKind::Cli,
+        Some(default_state_dir),
+    )?)
+}
+
 /// Run a blocking binding call off the async runtime.
-async fn blocking<T, F>(call: F) -> Result<T, GuiAssertError>
+pub(crate) async fn blocking<T, F>(call: F) -> Result<T, GuiAssertError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, GuiAssertError> + Send + 'static,
@@ -271,7 +352,7 @@ fn invalid(message: String) -> GuiAssertError {
 
 /// An absolute output path inside the current directory, as the native
 /// capture verbs default to; GuiAssert writes exactly where it is told.
-fn absolute(path: PathBuf) -> Result<PathBuf, GuiAssertError> {
+pub(crate) fn absolute(path: PathBuf) -> Result<PathBuf, GuiAssertError> {
     if path.is_absolute() {
         return Ok(path);
     }
@@ -337,16 +418,32 @@ pub(crate) async fn perform_action(
     action: &str,
     value: Option<&str>,
 ) -> Result<AccessibilityNode> {
+    let ga = in_session(ga, session);
+    let path = path.to_string();
+    let action = action.to_string();
+    let value = value.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        perform_action_blocking(&ga, &path, &action, value.as_deref())
+    })
+    .await
+    .map_err(|join| anyhow::anyhow!("the GuiAssert call panicked or was cancelled: {join}"))?
+}
+
+/// [`perform_action`] on an already bound handle, blocking.
+pub(crate) fn perform_action_blocking(
+    ga: &GuiAssert,
+    path: &str,
+    action: &str,
+    value: Option<&str>,
+) -> Result<AccessibilityNode> {
     let (mapped, implied) = mapping::element_action(action).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown desktop action `{action}` (expected click, activate, set_value, clear, \
              select, expand, collapse, scroll or focus)"
         )
     })?;
-    let ga = in_session(ga, session);
-    let path = path.to_string();
-    let value = implied.map(str::to_string).or_else(|| value.map(str::to_string));
-    let data = blocking(move || ga.element_action(&path, mapped, value.as_deref())).await?;
+    let value = implied.or(value);
+    let data = ga.element_action(path, mapped, value)?;
     Ok(mapping::accessibility_node(&data.element))
 }
 
@@ -456,15 +553,34 @@ fn input_outcome(
 /// `ah desktop type`. The text goes to GuiAssert over standard input, and
 /// Agent Harbor's own output reports only its length.
 pub(crate) async fn run_type(ga: &GuiAssert, args: &super::actions::TypeArgs) -> Result<()> {
-    if args.cadence.is_some() {
-        anyhow::bail!(
-            "--cadence is composed from per-step requests and needs the serve transport; \
-             it is not routed through the GuiAssert substrate yet"
-        );
-    }
+    let cadence = args.cadence.as_deref().map(substrate_pacing::parse_cadence).transpose()?;
     let ga = in_session(ga, args.session.as_deref());
     let session = ga.session().to_string();
     let text = args.text.clone();
+    if let Some(cadence) = cadence {
+        let delivery =
+            substrate_pacing::delivery(&ga, "--cadence", substrate_pacing::is_strict(&cadence))?;
+        if delivery == substrate_pacing::Delivery::Composed {
+            let outcome =
+                blocking(move || substrate_pacing::type_with_cadence(&ga, &text, &cadence)).await;
+            return report(
+                "desktop_type",
+                args.json,
+                &session,
+                outcome.map(|paced| {
+                    (
+                        serde_json::json!({ "input": { "kind": "type", "length": paced.length },
+                                            "cadence": paced }),
+                        format!(
+                            "typed {} character(s) with human cadence ({} keystroke(s), {} \
+                             corrected typo(s))",
+                            paced.length, paced.keystrokes, paced.typos
+                        ),
+                    )
+                }),
+            );
+        }
+    }
     let outcome = blocking(move || ga.type_text(&text, None)).await;
     report(
         "desktop_type",
@@ -492,7 +608,7 @@ pub(crate) async fn run_key(ga: &GuiAssert, args: &super::actions::KeyArgs) -> R
     )
 }
 
-fn click_request(
+pub(crate) fn click_request(
     x: f64,
     y: f64,
     button: &super::pointer::MouseButton,
@@ -525,17 +641,21 @@ fn click_request(
 
 /// `ah desktop click`.
 pub(crate) async fn run_click(ga: &GuiAssert, args: &super::pointer::ClickArgs) -> Result<()> {
-    if args.motion.is_some() {
-        anyhow::bail!(
-            "--motion is composed from per-step requests and needs the serve transport; \
-             it is not routed through the GuiAssert substrate yet"
-        );
-    }
+    let motion = args.motion.as_deref().map(substrate_pacing::parse_motion).transpose()?;
     let ga = in_session(ga, args.session.as_deref());
     let session = ga.session().to_string();
     let request = click_request(args.x, args.y, &args.button, args.modifiers.as_deref());
     let outcome = match request {
-        Ok(request) => blocking(move || ga.click(&request)).await,
+        Ok(request) => {
+            let paced = match &motion {
+                Some(_) => {
+                    substrate_pacing::delivery(&ga, "--motion", false)?
+                        == substrate_pacing::Delivery::Composed
+                }
+                None => false,
+            };
+            blocking(move || click_paced(&ga, &request, motion.as_ref().filter(|_| paced))).await
+        }
         Err(e) => Err(e),
     };
     report(
@@ -552,6 +672,39 @@ pub(crate) async fn run_click(ga: &GuiAssert, args: &super::pointer::ClickArgs) 
             )
         }),
     )
+}
+
+/// A click, with a curved approach when `motion` is given, remembering
+/// where it left the pointer (the start of the session's next motion).
+fn click_paced(
+    ga: &GuiAssert,
+    request: &ClickRequest,
+    motion: Option<&ah_domain_types::desktop_cadence::MouseMotionOpts>,
+) -> Result<InputReport, GuiAssertError> {
+    match motion {
+        Some(motion) => substrate_pacing::click_with_motion(ga, request, motion),
+        None => {
+            let input = ga.click(request)?;
+            substrate_pacing::remember_pointer(ga.session(), request.at);
+            Ok(input)
+        }
+    }
+}
+
+/// A drag, curved through `motion`'s path when it is given.
+fn drag_paced(
+    ga: &GuiAssert,
+    request: &DragRequest,
+    motion: Option<&ah_domain_types::desktop_cadence::MouseMotionOpts>,
+) -> Result<InputReport, GuiAssertError> {
+    match motion {
+        Some(motion) => substrate_pacing::drag_with_motion(ga, request, motion),
+        None => {
+            let input = ga.drag(request)?;
+            substrate_pacing::remember_pointer(ga.session(), request.to);
+            Ok(input)
+        }
+    }
 }
 
 fn scroll_direction(direction: &super::pointer::ScrollDirection) -> mapping::ScrollDirection {
@@ -597,12 +750,7 @@ pub(crate) async fn run_scroll(ga: &GuiAssert, args: &super::pointer::ScrollArgs
 
 /// `ah desktop drag`.
 pub(crate) async fn run_drag(ga: &GuiAssert, args: &super::pointer::DragArgs) -> Result<()> {
-    if args.motion.is_some() {
-        anyhow::bail!(
-            "--motion is a curved `drag --path` composed by Agent Harbor; it is not routed \
-             through the GuiAssert substrate yet"
-        );
-    }
+    let motion = args.motion.as_deref().map(substrate_pacing::parse_motion).transpose()?;
     let ga = in_session(ga, args.session.as_deref());
     let session = ga.session().to_string();
     let from = super::pointer::parse_coordinate_pair(&args.from)?;
@@ -613,10 +761,24 @@ pub(crate) async fn run_drag(ga: &GuiAssert, args: &super::pointer::DragArgs) ->
             to: point(to.0, to.1)?,
             path: Vec::new(),
             button: None,
+            duration_ms: None,
         })
     });
     let outcome = match request {
-        Ok(request) => blocking(move || ga.drag(&request)).await,
+        Ok(request) => {
+            // A curved drag is one `drag --path`, so unlike typing and
+            // clicking it is not composed of separate requests; it still
+            // follows the CLI transport's best-effort rule, so every motion
+            // option behaves alike on every transport.
+            let paced = match &motion {
+                Some(_) => {
+                    substrate_pacing::delivery(&ga, "--motion", false)?
+                        == substrate_pacing::Delivery::Composed
+                }
+                None => false,
+            };
+            blocking(move || drag_paced(&ga, &request, motion.as_ref().filter(|_| paced))).await
+        }
         Err(e) => Err(e),
     };
     report(
@@ -789,6 +951,16 @@ pub(crate) async fn run_record(ga: &GuiAssert, args: &super::capture::RecordArgs
     let duration_ms = (args.duration * 1000.0).round() as u64;
     let recording =
         blocking(move || session.record(&out, duration_ms, &CaptureTarget::PrimaryDisplay)).await?;
+    print_recording_manifest(&session_id, &recording, args.json)
+}
+
+/// Print a finalized recording as Agent Harbor's capture manifest, with the
+/// duration GuiAssert measured from the finalized file (C12).
+pub(crate) fn print_recording_manifest(
+    session_id: &str,
+    recording: &ah_desktop_guiassert::contract::Recording,
+    json: bool,
+) -> Result<()> {
     let dims = [recording.width, recording.height].map(|d| u32::try_from(d).unwrap_or(u32::MAX));
     let mime = if recording.format == "mp4" {
         "video/mp4"
@@ -796,14 +968,18 @@ pub(crate) async fn run_record(ga: &GuiAssert, args: &super::capture::RecordArgs
         "image/png"
     };
     let measured = recording.duration_ms.unwrap_or_default() as f64 / 1000.0;
-    let entry = super::capture::build_video_artifact_measured(
+    let mut entry = super::capture::build_video_artifact_measured(
         std::path::Path::new(&recording.path),
         mime,
         dims,
         measured,
     )?;
-    let manifest = super::capture::single_artifact_manifest_for_session(session_id, entry);
-    super::capture::print_capture_manifest(&manifest, args.json, "Recording");
+    // GuiAssert counts the finalized file's frames too (C12), so the
+    // manifest's frame count is measured, never estimated from a rate.
+    entry.frame_count = recording.frames.and_then(|f| u32::try_from(f).ok());
+    let manifest =
+        super::capture::single_artifact_manifest_for_session(session_id.to_string(), entry);
+    super::capture::print_capture_manifest(&manifest, json, "Recording");
     Ok(())
 }
 
@@ -1149,12 +1325,24 @@ pub(crate) async fn execute_mcp(
             Ok(serde_json::json!({ "ok": true, "path": path, "action": "focus", "element": node }))
         }
         DesktopRequest::Type { text, cadence } => {
-            if cadence.is_some() {
-                anyhow::bail!(
-                    "desktop_type cadence is not routed through the GuiAssert substrate yet"
-                );
-            }
             let text = text.clone();
+            if let Some(cadence) = cadence.clone() {
+                let delivery = substrate_pacing::delivery(
+                    &bound,
+                    "desktop_type cadence",
+                    substrate_pacing::is_strict(&cadence),
+                )?;
+                if delivery == substrate_pacing::Delivery::Composed {
+                    let paced = blocking(move || {
+                        substrate_pacing::type_with_cadence(&bound, &text, &cadence)
+                    })
+                    .await?;
+                    // The length, never the text (spec "Secrets are not echoed").
+                    return Ok(serde_json::json!({
+                        "ok": true, "action": "type", "length": paced.length, "cadence": paced
+                    }));
+                }
+            }
             let input = blocking(move || bound.type_text(&text, None)).await?;
             // The length, never the text (spec "Secrets are not echoed").
             Ok(serde_json::json!({ "ok": true, "action": "type", "length": input.length }))
@@ -1171,11 +1359,6 @@ pub(crate) async fn execute_mcp(
             modifiers,
             motion,
         } => {
-            if motion.is_some() {
-                anyhow::bail!(
-                    "desktop_click motion is not routed through the GuiAssert substrate yet"
-                );
-            }
             let button = match button.as_deref().unwrap_or("left") {
                 "left" => super::pointer::MouseButton::Left,
                 "right" => super::pointer::MouseButton::Right,
@@ -1184,7 +1367,15 @@ pub(crate) async fn execute_mcp(
                 other => anyhow::bail!("unknown mouse button `{other}`"),
             };
             let request = click_request(*x, *y, &button, modifiers.as_deref())?;
-            let input = blocking(move || bound.click(&request)).await?;
+            let paced = match motion {
+                Some(_) => {
+                    substrate_pacing::delivery(&bound, "desktop_click motion", false)?
+                        == substrate_pacing::Delivery::Composed
+                }
+                None => false,
+            };
+            let motion = motion.clone().filter(|_| paced);
+            let input = blocking(move || click_paced(&bound, &request, motion.as_ref())).await?;
             Ok(serde_json::json!({ "ok": true, "action": "click", "input": input }))
         }
         DesktopRequest::ListApps => Ok(to_value(&list_apps(ga, session).await?)),

@@ -365,6 +365,9 @@ ah-agents = { workspace = true }
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
 ah-authenticator = { workspace = true }
+# Human cadence on the GuiAssert desktop substrate: Agent Harbor samples the
+# timing and the pointer path (use_cmd/desktop/substrate_pacing.rs).
+ah-automation-pacing = { workspace = true }
 ah-automation-sessions = { workspace = true }
 ah-bot-manager = { workspace = true }
 ah-browser-detect = { workspace = true }
@@ -391,6 +394,7 @@ ah-devcontainer = { workspace = true }
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+rand = { version = "0.8", features = ["std", "std_rng"] }
 # M23 CM5: the forwarding-playbook CLI holds API tokens in `Zeroizing`.
 zeroize = "1.6"
 
