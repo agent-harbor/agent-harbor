@@ -3929,6 +3929,10 @@ webui-build-mock:
     # launcher's preflight would report the binary missing.
     CARGO_TARGET_DIR="{{target_dir}}" cargo build \
         --manifest-path "{{commercial-manifest}}" -p ah-admin-api --bin ah-admin-api
+    # The breakage ingest + triage service (BI6): start-servers.sh runs its
+    # serve-ingest and serve-triage processes for the admin breakage spec.
+    CARGO_TARGET_DIR="{{target_dir}}" cargo build \
+        --manifest-path "{{commercial-manifest}}" -p ah-breakage-ingest --bin ah-breakage-ingest
     cargo build -p ah-cli --bin ah
 
 # Exercise E2E harness path resolution, lock cleanup, and browser provisioning

@@ -25,6 +25,12 @@ import type {
   AdminCustomer,
   AdminCustomerDetail,
   AdminExecutorFleetItem,
+  BreakageGroupDetail,
+  BreakageGroupList,
+  BreakageGroupPatch,
+  BreakageGroupQuery,
+  BreakageGroupSummary,
+  BreakageNote,
   RevenueMetrics,
 } from '@agent-harbor/rest-client';
 
@@ -48,6 +54,55 @@ export interface FleetPageProps {
 }
 export interface RevenuePageProps {
   api: AdminApi;
+}
+
+/** What the operator may do on the breakage triage routes (mirrors the commercial type). */
+export interface BreakageOperatorCapabilities {
+  read: boolean;
+  triage: boolean;
+  mfa: boolean;
+}
+
+/** Options of a triage write (mirrors the commercial type). */
+export interface BreakageWriteOptions {
+  idempotencyKey: string;
+}
+
+/** A refused triage request (mirrors the commercial type). */
+export interface BreakageApiFailure {
+  status: number;
+  reason: string;
+  pointer?: string;
+}
+
+/** The breakage triage client slice (mirrors the commercial `BreakageTriageApi`). */
+export interface BreakageTriageApi {
+  listBreakageGroups(query: BreakageGroupQuery): Promise<BreakageGroupList>;
+  getBreakageGroup(groupId: string): Promise<BreakageGroupDetail>;
+  updateBreakageGroup(
+    groupId: string,
+    patch: BreakageGroupPatch,
+    options: BreakageWriteOptions,
+  ): Promise<BreakageGroupSummary>;
+  addBreakageNote(
+    groupId: string,
+    body: string,
+    options: BreakageWriteOptions,
+  ): Promise<BreakageNote>;
+  breakageOperatorCapabilities(): BreakageOperatorCapabilities;
+}
+
+/** The whole admin-plane client (mirrors the commercial type). */
+export interface AdminPlaneApi extends AdminApi, BreakageTriageApi {}
+
+export interface BreakageGroupsPageProps {
+  api: BreakageTriageApi;
+  basePath?: string;
+}
+export interface BreakageGroupDetailPageProps {
+  api: BreakageTriageApi;
+  groupId: string;
+  basePath?: string;
 }
 
 function CloudNotice(props: { title: string }): JSX.Element {
@@ -75,4 +130,12 @@ export function FleetPage(_props: FleetPageProps): JSX.Element {
 
 export function RevenuePage(_props: RevenuePageProps): JSX.Element {
   return <CloudNotice title="The revenue dashboard" />;
+}
+
+export function BreakageGroupsPage(_props: BreakageGroupsPageProps): JSX.Element {
+  return <CloudNotice title="Breakage triage" />;
+}
+
+export function BreakageGroupDetailPage(_props: BreakageGroupDetailPageProps): JSX.Element {
+  return <CloudNotice title="Breakage triage" />;
 }
