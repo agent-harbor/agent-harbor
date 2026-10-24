@@ -350,6 +350,45 @@ pub(crate) async fn perform_action(
     Ok(mapping::accessibility_node(&data.element))
 }
 
+/// `find` with an Agent Harbor `--role` (its AT-SPI spellings, see
+/// [`mapping::ah_role`]): one `find --role` per GuiAssert role that can carry
+/// that name ([`mapping::contract_roles`]), then only the nodes whose
+/// translated role is the one asked for (`password text` and `text` are both
+/// GuiAssert `text-field`s). A name outside the table (a platform role name
+/// that [`mapping::ah_role`] passes through, or GuiAssert's own spelling) is
+/// matched the same way against an unfiltered `find`, so the result is
+/// always exactly the nodes whose Agent Harbor role is `role`, as the CLI's
+/// `find --role` filter over the mapped tree gives (`elements::ElementFilter`).
+fn find_by_ah_role(
+    ga: &GuiAssert,
+    query: ElementQuery,
+    role: Option<&str>,
+) -> Result<Vec<AccessibilityNode>, GuiAssertError> {
+    let Some(role) = role else {
+        let found = ga.find(&query)?;
+        return Ok(found.elements.iter().map(mapping::accessibility_node).collect());
+    };
+    let contract: Vec<Option<String>> = match mapping::contract_roles(role) {
+        roles if roles.is_empty() => vec![None],
+        roles => roles.into_iter().map(|r| Some(r.to_string())).collect(),
+    };
+    let mut nodes = Vec::new();
+    for contract_role in contract {
+        let found = ga.find(&ElementQuery {
+            role: contract_role,
+            ..query.clone()
+        })?;
+        nodes.extend(
+            found
+                .elements
+                .iter()
+                .map(mapping::accessibility_node)
+                .filter(|node| node.role.eq_ignore_ascii_case(role)),
+        );
+    }
+    Ok(nodes)
+}
+
 // ---------------------------------------------------------------------------
 // The CLI verbs
 // ---------------------------------------------------------------------------
@@ -849,11 +888,143 @@ pub(crate) async fn run_ocr(ga: &GuiAssert, args: &super::ocr::OcrArgs) -> Resul
     Ok(())
 }
 
+/// Agent Harbor's stable feature keys (`specs/Computer-Use/Computer-Use.md`
+/// § "Capability Discovery") that GuiAssert's features back, each with the
+/// GuiAssert features (GuiAssert `Desktop-Substrate.md` §7.5, "Features") it
+/// needs: `tree.write` is the element actions and both kinds of input,
+/// `screenshot` every capture target `ah desktop screenshot` offers (the
+/// display, `--app`'s window, `--region`), `ocr` the engine and the display
+/// capture it reads.
+const DERIVED_FEATURES: &[(&str, &[&str])] = &[
+    ("tree.read", &["tree-read"]),
+    (
+        "tree.write",
+        &["element-actions", "pointer-input", "keyboard-input"],
+    ),
+    (
+        "screenshot",
+        &["display-capture", "window-capture", "region-capture"],
+    ),
+    ("recording", &["recording"]),
+    ("ocr", &["ocr", "display-capture"]),
+];
+
+/// A GuiAssert feature state as Agent Harbor's. GuiAssert's `supported` (its
+/// probe confirmed the feature) and `available` (present, not probed) are both
+/// Agent Harbor's `available`: Agent Harbor's schema requires a `reasonCode`
+/// on every entry that is not `available` (Computer-Use.md, the
+/// `reasonCode` row), and GuiAssert gives none for either.
+fn ah_state(state: ah_desktop_guiassert::contract::FeatureState) -> super::doctor::CapabilityState {
+    use super::doctor::CapabilityState;
+    use ah_desktop_guiassert::contract::FeatureState;
+    match state {
+        FeatureState::Supported | FeatureState::Available => CapabilityState::Available,
+        FeatureState::Degraded => CapabilityState::Degraded,
+        FeatureState::Unavailable => CapabilityState::Unavailable,
+    }
+}
+
+/// How bad a state is, for taking the worst of several.
+fn severity(state: &super::doctor::CapabilityState) -> u8 {
+    use super::doctor::CapabilityState;
+    match state {
+        CapabilityState::Supported | CapabilityState::Available => 0,
+        CapabilityState::Degraded => 1,
+        CapabilityState::Unavailable => 2,
+    }
+}
+
+/// `ah desktop doctor`'s entries on the GuiAssert substrate (pure, for
+/// testing): first Agent Harbor's stable feature keys, each derived from the
+/// GuiAssert features it needs ([`DERIVED_FEATURES`]; the worst of their
+/// states, with the worst one's reason as `reasonCode`, and a feature
+/// GuiAssert did not report counted as `unavailable` / `not-reported`); then
+/// the features Agent Harbor implements itself on every substrate
+/// (`doctor::agent_harbor_policy_entries`, passed in as `policy`); then
+/// GuiAssert's own features, for diagnosis, as `guiassert.<feature>` (two
+/// of GuiAssert's names, `recording` and `ocr`, are also Agent Harbor keys
+/// with a different derivation, and each key appears once). Every entry
+/// that is not `available` carries a `reasonCode`.
+pub(crate) fn doctor_entries_with(
+    features: &[ah_desktop_guiassert::contract::FeatureReport],
+    policy: Vec<super::doctor::CapabilityEntry>,
+) -> Vec<super::doctor::CapabilityEntry> {
+    use super::doctor::{CapabilityEntry, CapabilityState};
+
+    let mut entries = Vec::new();
+    for (key, sources) in DERIVED_FEATURES {
+        let mut state = CapabilityState::Available;
+        let mut reason = None;
+        let mut requires = Vec::new();
+        let mut problems = Vec::new();
+        for source in *sources {
+            let (this, why, detail) = match features.iter().find(|f| f.feature == *source) {
+                Some(f) => {
+                    requires.push(format!("guiassert:{}@{}", f.feature, f.backend));
+                    (
+                        ah_state(f.state),
+                        f.reason.clone(),
+                        f.remedy.clone().or_else(|| f.reason.clone()),
+                    )
+                }
+                None => {
+                    requires.push(format!("guiassert:{source}"));
+                    (
+                        CapabilityState::Unavailable,
+                        Some("not-reported".to_string()),
+                        Some("GuiAssert does not report this feature".to_string()),
+                    )
+                }
+            };
+            if severity(&this) > 0 {
+                problems.push(format!("{source}: {}", detail.unwrap_or_default()));
+            }
+            if severity(&this) > severity(&state) {
+                state = this;
+                reason = why;
+            }
+        }
+        if state != CapabilityState::Available && reason.is_none() {
+            // GuiAssert always names a reason for these; never emit an entry
+            // that breaks Agent Harbor's schema if one ever does not.
+            reason = Some("unspecified".to_string());
+        }
+        entries.push(CapabilityEntry {
+            feature: (*key).to_string(),
+            state,
+            requires,
+            reason_code: reason,
+            details: (!problems.is_empty()).then(|| problems.join("; ")),
+        });
+    }
+    entries.extend(policy);
+    for f in features {
+        let state = ah_state(f.state);
+        let reason_code = match state {
+            CapabilityState::Available => None,
+            _ => Some(f.reason.clone().unwrap_or_else(|| "unspecified".to_string())),
+        };
+        entries.push(CapabilityEntry {
+            feature: format!("guiassert.{}", f.feature),
+            state,
+            requires: vec![format!("guiassert:{}", f.backend)],
+            reason_code,
+            details: f.remedy.clone(),
+        });
+    }
+    entries
+}
+
+fn doctor_entries(
+    features: &[ah_desktop_guiassert::contract::FeatureReport],
+) -> Vec<super::doctor::CapabilityEntry> {
+    doctor_entries_with(features, super::doctor::agent_harbor_policy_entries())
+}
+
 /// `ah desktop doctor`: `version` and `capabilities --probe`, with Agent
 /// Harbor's features derived from `capabilities.features`.
 pub(crate) async fn run_doctor(ga: &GuiAssert, args: &super::doctor::DoctorArgs) -> Result<()> {
-    use super::doctor::{CapabilityEntry, CapabilityReport, CapabilityState};
-    use ah_desktop_guiassert::contract::FeatureState;
+    use super::doctor::CapabilityReport;
 
     let ga = in_session(ga, None);
     let request_permissions = args.request_permissions;
@@ -873,22 +1044,7 @@ pub(crate) async fn run_doctor(ga: &GuiAssert, args: &super::doctor::DoctorArgs)
             version.contract.major,
             version.contract.minor
         ),
-        capabilities: capabilities
-            .features
-            .iter()
-            .map(|feature| CapabilityEntry {
-                feature: feature.feature.clone(),
-                state: match feature.state {
-                    FeatureState::Supported => CapabilityState::Supported,
-                    FeatureState::Available => CapabilityState::Available,
-                    FeatureState::Degraded => CapabilityState::Degraded,
-                    FeatureState::Unavailable => CapabilityState::Unavailable,
-                },
-                requires: vec![format!("guiassert:{}", feature.backend)],
-                reason_code: feature.reason.clone(),
-                details: feature.remedy.clone(),
-            })
-            .collect(),
+        capabilities: doctor_entries(&capabilities.features),
     };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -954,15 +1110,13 @@ pub(crate) async fn execute_mcp(
             // Agent Harbor's `--name` is a case-insensitive substring (C13).
             let query = ElementQuery {
                 scope: app.clone().map(TreeScope::App),
-                role: role.clone(),
                 name_contains: name.clone(),
                 ignore_case: name.is_some(),
                 states: state.iter().cloned().collect(),
                 ..ElementQuery::default()
             };
-            let found = blocking(move || bound.find(&query)).await?;
-            let nodes: Vec<AccessibilityNode> =
-                found.elements.iter().map(mapping::accessibility_node).collect();
+            let role = role.clone();
+            let nodes = blocking(move || find_by_ah_role(&bound, query, role.as_deref())).await?;
             Ok(to_value(&nodes))
         }
         DesktopRequest::GetElement { path } => {
@@ -1089,5 +1243,177 @@ mod tests {
             request.modifiers,
             vec!["ctrl".to_string(), "shift".to_string()]
         );
+    }
+
+    fn feature(
+        name: &str,
+        state: ah_desktop_guiassert::contract::FeatureState,
+        reason: Option<&str>,
+    ) -> ah_desktop_guiassert::contract::FeatureReport {
+        ah_desktop_guiassert::contract::FeatureReport {
+            feature: name.to_string(),
+            backend: "linux-test".to_string(),
+            state,
+            reason: reason.map(str::to_string),
+            remedy: reason.map(|r| format!("fix {r}")),
+        }
+    }
+
+    #[test]
+    fn doctor_reports_agent_harbors_feature_keys_derived_from_guiassert() {
+        use super::super::doctor::{CapabilityEntry, CapabilityState};
+        use ah_desktop_guiassert::contract::FeatureState as G;
+        // A sway-like report: window capture degraded (window-crop),
+        // recording unavailable, `region-capture` not reported at all.
+        let features = vec![
+            feature("tree-read", G::Supported, None),
+            feature("element-actions", G::Supported, None),
+            feature("pointer-input", G::Available, None),
+            feature("keyboard-input", G::Supported, None),
+            feature("display-capture", G::Supported, None),
+            feature("window-capture", G::Degraded, Some("window-crop")),
+            feature("recording", G::Unavailable, Some("missing-tool")),
+            feature("ocr", G::Supported, None),
+        ];
+        let policy = vec![CapabilityEntry {
+            feature: "remote_view".to_string(),
+            state: CapabilityState::Unavailable,
+            requires: vec!["rustdesk".to_string()],
+            reason_code: Some("missing_dependency".to_string()),
+            details: None,
+        }];
+        let entries = doctor_entries_with(&features, policy);
+        let get = |name: &str| {
+            let found: Vec<_> = entries.iter().filter(|e| e.feature == name).collect();
+            assert_eq!(found.len(), 1, "{name} exactly once: {entries:?}");
+            found[0]
+        };
+        // `supported` is Agent Harbor's `available`, with no reasonCode.
+        assert_eq!(get("tree.read").state, CapabilityState::Available);
+        assert_eq!(get("tree.read").reason_code, None);
+        assert_eq!(
+            get("tree.read").requires,
+            vec!["guiassert:tree-read@linux-test"]
+        );
+        assert_eq!(get("tree.write").state, CapabilityState::Available);
+        assert_eq!(get("ocr").state, CapabilityState::Available);
+        // The worst source wins, with its reason.
+        let shot = get("screenshot");
+        assert_eq!(shot.state, CapabilityState::Unavailable);
+        assert_eq!(shot.reason_code.as_deref(), Some("not-reported"));
+        assert!(shot.details.as_deref().unwrap().contains("window-capture: fix window-crop"));
+        let rec = get("recording");
+        assert_eq!(rec.state, CapabilityState::Unavailable);
+        assert_eq!(rec.reason_code.as_deref(), Some("missing-tool"));
+        // Agent Harbor's own features come from its own probes.
+        assert_eq!(get("remote_view").requires, vec!["rustdesk"]);
+        // GuiAssert's own names stay, for diagnosis.
+        assert_eq!(
+            get("guiassert.window-capture").state,
+            CapabilityState::Degraded
+        );
+        assert_eq!(
+            get("guiassert.window-capture").reason_code.as_deref(),
+            Some("window-crop")
+        );
+        assert_eq!(get("guiassert.ocr").requires, vec!["guiassert:linux-test"]);
+        // GuiAssert's `supported` is never passed on as Agent Harbor's, whose
+        // schema would then want a reasonCode for it.
+        assert_eq!(get("guiassert.tree-read").state, CapabilityState::Available);
+        assert_eq!(get("guiassert.tree-read").reason_code, None);
+        // Agent Harbor's schema rule holds for every entry.
+        for e in &entries {
+            assert_ne!(e.state, CapabilityState::Supported, "{e:?}");
+            assert_eq!(
+                e.state == CapabilityState::Available,
+                e.reason_code.is_none(),
+                "reasonCode exactly when not available: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_degraded_source_degrades_the_derived_feature() {
+        use super::super::doctor::CapabilityState;
+        use ah_desktop_guiassert::contract::FeatureState as G;
+        let features = vec![
+            feature("display-capture", G::Supported, None),
+            feature("window-capture", G::Degraded, Some("window-crop")),
+            feature("region-capture", G::Supported, None),
+        ];
+        let entries = doctor_entries_with(&features, Vec::new());
+        let shot = entries.iter().find(|e| e.feature == "screenshot").unwrap();
+        assert_eq!(shot.state, CapabilityState::Degraded);
+        assert_eq!(shot.reason_code.as_deref(), Some("window-crop"));
+    }
+
+    /// The real, Nix-pinned `guiassert-fixture` (GuiAssert's sanctioned
+    /// fixture backend, spec §9.2; the binding's contract tests use it the
+    /// same way), or `None` with a recorded skip; under
+    /// `AH_REQUIRE_GUIASSERT_FIXTURE=1` its absence fails.
+    fn fixture_binding(test: &str) -> Option<(GuiAssert, tempfile::TempDir)> {
+        let fixture = std::env::var_os("AH_GUIASSERT_FIXTURE_BIN")
+            .map(PathBuf::from)
+            .or_else(|| which::which("guiassert-fixture").ok());
+        let Some(fixture) = fixture.filter(|p| p.is_file()) else {
+            let reason = "GuiAssert `guiassert-fixture` not found (enter the Nix dev shell)";
+            if std::env::var("AH_REQUIRE_GUIASSERT_FIXTURE").as_deref() == Ok("1") {
+                panic!("AH_REQUIRE_GUIASSERT_FIXTURE=1 but {reason}");
+            }
+            ci_skip_tracker::record_skipped_test(test, reason);
+            return None;
+        };
+        let state = tempfile::tempdir().expect("tempdir");
+        let mut config = ah_desktop_guiassert::GuiAssertConfig::new(fixture, TransportKind::Cli);
+        config.state_dir = Some(state.path().to_path_buf());
+        config.timeout_ms = Some(20_000);
+        let config = config.with_child_env("GUIASSERT_BACKEND", "fixture");
+        Some((GuiAssert::new(config), state))
+    }
+
+    /// `desktop_find_elements` takes Agent Harbor's role names and answers in
+    /// them, against GuiAssert's built-in fixture form (a `Name` text field,
+    /// a protected `Password` field, a `Submit` button).
+    #[test]
+    fn mcp_find_matches_agent_harbors_role_names() {
+        let Some((ga, _state)) = fixture_binding("mcp_find_matches_agent_harbors_role_names")
+        else {
+            return;
+        };
+        let names = |role: &str| -> Vec<(String, String)> {
+            let mut found = find_by_ah_role(&ga, ElementQuery::default(), Some(role))
+                .expect("find")
+                .into_iter()
+                .map(|n| (n.role, n.name))
+                .collect::<Vec<_>>();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            names("push button"),
+            vec![("push button".to_string(), "Submit".to_string())]
+        );
+        // `text` is the plain field only; the protected one is `password text`.
+        assert_eq!(
+            names("text"),
+            vec![("text".to_string(), "Name".to_string())]
+        );
+        assert_eq!(
+            names("password text"),
+            vec![("password text".to_string(), "Password".to_string())]
+        );
+        assert_eq!(
+            names("check box"),
+            vec![("check box".to_string(), "Subscribe".to_string())]
+        );
+        // Negative controls: GuiAssert's own spellings are not Agent
+        // Harbor's role names, so they match nothing (as `find --role` over
+        // the mapped tree), and neither does an invented one.
+        assert!(names("button").is_empty());
+        assert!(names("text-field").is_empty());
+        assert!(names("teleporter").is_empty());
+        // No role: everything, translated.
+        let all = find_by_ah_role(&ga, ElementQuery::default(), None).expect("find all");
+        assert!(all.iter().any(|n| n.role == "frame" && n.name == "Fixture Form"));
     }
 }

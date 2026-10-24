@@ -18,9 +18,12 @@
 #           is read back through the accessibility tree, the produced file or
 #           ffprobe, and every scenario has a negative control;
 #   gaps    assertions of the native e2e test that do not hold under the
-#           GuiAssert substrate (vocabulary or shape differences), which the
-#           switch-over (GuiAssert GS15 / GA5a) must close before the native
-#           test can run unchanged.
+#           GuiAssert substrate, each with a disposition: "open" (the
+#           switch-over, GuiAssert GS15 / GA5a, must close it before the
+#           native test can run unchanged) or "native-specific" (it asserts a
+#           detail of the native implementation that Agent Harbor's output
+#           contract does not promise, so the native test is restated
+#           instead; GA5a lists each).
 #
 # Verbs that Agent Harbor refuses under the substrate (session lifecycle,
 # record-start/stop, capture-pass, run-script, --cadence, --motion) are rows
@@ -160,9 +163,18 @@ chk() {
   CHECKS+=("$(jq -cn --arg n "$1" --argjson ok "$ok" --arg o "${3:-}" \
     '{check: $n, ok: $ok, observed: $o}')")
 }
-# gap NAME [OBSERVED]: a native assertion that does not hold on the substrate.
+# gap NAME [OBSERVED]: a native assertion that does not hold on the substrate
+# yet, and that the switch-over has to close (disposition "open").
 gap() {
-  GAPS+=("$(jq -cn --arg n "$1" --arg o "${2:-}" '{assertion: $n, observed: $o}')")
+  GAPS+=("$(jq -cn --arg n "$1" --arg o "${2:-}" '{assertion: $n, observed: $o, disposition: "open"}')")
+}
+# native_only NAME [OBSERVED]: a native assertion on a detail of the native
+# implementation that Agent Harbor's documented output contract does not
+# promise (a tool name, the shape of a root no spec defines); the substrate is
+# not made to imitate it, and the native test is restated at the switch-over
+# (disposition "native-specific", GA5a).
+native_only() {
+  GAPS+=("$(jq -cn --arg n "$1" --arg o "${2:-}" '{assertion: $n, observed: $o, disposition: "native-specific"}')")
 }
 # expect NAME COMMAND...: chk NAME by the command's success.
 expect() {
@@ -314,12 +326,21 @@ scenario_bootstrap() {
       any(.. | objects; .name? == "Username") and any(.. | objects; .name? == "Password") and
       any(.. | objects; .name? == "Login") and any(.. | objects; .name? == "Status: Ready")'
   ah_g "$RUN_DIR/tree.json" tree --json
+  # The substrate spec maps `tree` without --app to `tree --focused`
+  # (GuiAssert-Substrate.md, the `tree` row): the root is the focused
+  # application, not the native reader's desktop.
   jq -e '.role == "desktop frame"' "$RUN_DIR/tree.json" >/dev/null ||
-    gap "tree root role is \"desktop frame\" (no --app reads the focused application)" "$(jq -r .role "$RUN_DIR/tree.json")"
-  jq -e 'any(.. | objects; .role? == "frame" and .name? == "Agent Harbor Test Fixture")' "$RUN_DIR/tree.json" >/dev/null ||
-    gap "the fixture window has role \"frame\"" "$(jq -r 'first(.. | objects | select(.name? == "Agent Harbor Test Fixture")) | .role' "$RUN_DIR/tree.json")"
+    native_only "tree root role is \"desktop frame\" (no --app reads the focused application)" "$(jq -r .role "$RUN_DIR/tree.json")"
+  chk "tree without --app is the focused application" \
+    "$(jq '.role == "application" and any(.children[]?; .name? == "Agent Harbor Test Fixture")' "$RUN_DIR/tree.json")" \
+    "$(jq -r .role "$RUN_DIR/tree.json")"
+  # Roles are Agent Harbor's AT-SPI spellings on both substrates
+  # (ah_desktop_guiassert::mapping::ah_role).
+  chk "the fixture window has role \"frame\"" \
+    "$(jq 'any(.. | objects; .role? == "frame" and .name? == "Agent Harbor Test Fixture")' "$RUN_DIR/tree.json")" \
+    "$(jq -r 'first(.. | objects | select(.name? == "Agent Harbor Test Fixture")) | .role' "$RUN_DIR/tree.json")"
   jq -e '.data.launch_method == "swaymsg"' "$LAST_LAUNCH" >/dev/null ||
-    gap "launch reports .data.launch_method == \"swaymsg\" (native launcher detail)" "$(jq -c '.data | keys' "$LAST_LAUNCH")"
+    native_only "launch reports .data.launch_method == \"swaymsg\" (native launcher detail)" "$(jq -c '.data | keys' "$LAST_LAUNCH")"
   row "$SESSION_BACKEND" A0 e2e_linux_zero_touch_session_bootstrap "launch and tree contract"
 }
 
@@ -335,7 +356,7 @@ scenario_pointer() {
     IFS=, read -r x y w h <<<"$b"
     expect "desktop click reports success" ah_g "$RUN_DIR/click.json" click --json $((x + w / 2)) $((y + h / 2))
     jq -e '.data.provider == "wlrctl"' "$RUN_DIR/click.json" >/dev/null ||
-      gap "click reports .data.provider == \"wlrctl\" (native provider name)" "$(jq -c '.data.input.delivery' "$RUN_DIR/click.json")"
+      native_only "click reports .data.provider == \"wlrctl\" (native provider name)" "$(jq -c '.data.input.delivery' "$RUN_DIR/click.json")"
     expect "the coordinate click activates Login" wait_tree 'any(.. | objects; .name? == "Status: Logged in 1")'
   else
     chk "the Login button has bounds" false
@@ -372,19 +393,22 @@ scenario_pointer() {
 
 scenario_find() {
   # e2e_linux_find_elements_filters_role_name_and_state.
-  ah_g "$RUN_DIR/find-push.json" find --role "push button" --json || true
-  jq -e 'length >= 1' "$RUN_DIR/find-push.json" >/dev/null 2>&1 ||
-    gap "find --role \"push button\" finds buttons (AT-SPI role names)" "$(jq -c 'length' "$RUN_DIR/find-push.json" 2>/dev/null)"
-  expect "find --role button finds Login and the disabled button" \
-    ah_g "$RUN_DIR/find-b.json" find --role button --json
-  chk "both buttons, each with path and role" \
-    "$(jq '([.[].name] | index("Login") != null and index("Disabled Action") != null) and all(.path and .role)' "$RUN_DIR/find-b.json")" \
+  # The native test's own role name (AT-SPI spelling, Agent Harbor's role
+  # vocabulary on both substrates).
+  expect "find --role \"push button\" finds Login and the disabled button" \
+    ah_g "$RUN_DIR/find-b.json" find --role "push button" --json
+  chk "both buttons, each with path and role \"push button\"" \
+    "$(jq '([.[].name] | index("Login") != null and index("Disabled Action") != null) and all(.path and .role == "push button")' "$RUN_DIR/find-b.json")" \
     "$(jq -c '[.[].name]' "$RUN_DIR/find-b.json")"
+  # Negative control: GuiAssert's own spelling is not Agent Harbor's.
+  ah_g "$RUN_DIR/find-gb.json" find --role button --json || true
+  chk "find --role button (GuiAssert's spelling) finds none of them (negative control)" \
+    "$(jq 'all(.[]?; .name != "Login")' "$RUN_DIR/find-gb.json" 2>/dev/null || echo true)"
   expect "find --state enabled" ah_g "$RUN_DIR/find-e.json" find --state enabled --json
   chk "every element found by state enabled has it" \
     "$(jq 'length >= 1 and ([.[] | .states | index("enabled")] | all)' "$RUN_DIR/find-e.json")"
   chk "the disabled button is not among them (negative control)" \
-    "$(jq 'all(.role != "button" or .name != "Disabled Action")' "$RUN_DIR/find-e.json")"
+    "$(jq 'all(.role != "push button" or .name != "Disabled Action")' "$RUN_DIR/find-e.json")"
   expect "find --name (substring, any case)" ah_g "$RUN_DIR/find-n.json" find --name "login" --json
   chk "name filter finds Login" "$(jq 'any(.name == "Login")' "$RUN_DIR/find-n.json")"
   row "$SESSION_BACKEND" A2 e2e_linux_find_elements_filters_role_name_and_state "find by role, name and state"
@@ -392,18 +416,27 @@ scenario_find() {
 
 scenario_form() {
   # e2e_linux_form_fill_submit_and_status_readback.
-  ah_g "$RUN_DIR/form-text.json" find --role text --state editable --json || true
-  jq -e 'length >= 1' "$RUN_DIR/form-text.json" >/dev/null 2>&1 ||
-    gap "find --role text --state editable finds the entries (AT-SPI role names)" "$(jq -c length "$RUN_DIR/form-text.json" 2>/dev/null)"
   local entry
-  ah_g "$RUN_DIR/form-entries.json" find --role text-field --state editable --json
-  # The native test takes the first editable text entry; the protected
-  # password entry is never first in the fixture.
-  entry=$(jq -er 'map(select(.states | index("protected") | not)) | .[0].path' "$RUN_DIR/form-entries.json") || entry=""
-  chk "the first editable entry is found by role text-field and state" "$([[ -n "$entry" ]] && echo true || echo false)"
+  # The native test's query and its first result. The password entry is a
+  # `password text` (protected), so `--role text` never returns it.
+  expect "find --role text --state editable" \
+    ah_g "$RUN_DIR/form-entries.json" find --role text --state editable --json
+  entry=$(jq -er '.[0].path' "$RUN_DIR/form-entries.json") || entry=""
+  chk "the first editable entry is found by role text and state, and is not protected" \
+    "$(jq 'length >= 1 and (.[0].states | index("protected") | not)' "$RUN_DIR/form-entries.json" 2>/dev/null || echo false)" \
+    "$(jq -c '[.[].name]' "$RUN_DIR/form-entries.json" 2>/dev/null)"
+  # Negative control for the focus: move the focus to the password entry
+  # first, so focusing the username entry has to move it.
+  local pw
+  pw=$(node_path '.role? == "password text"') || pw=""
+  chk "the password entry is a \"password text\"" "$(bool test -n "$pw")"
+  [[ -n "$pw" ]] && ah_g "$RUN_DIR/focus-pw.json" focus "$pw" --json
   expect "desktop focus on it" ah_g "$RUN_DIR/focus.json" focus "$entry" --json
   chk "focus reports success" "$(jq '.success == true' "$RUN_DIR/focus.json" 2>/dev/null || echo false)" \
     "$(tail -1 "$RUN_DIR/focus.json.err" | cut -c1-160)"
+  chk "the entry reports focused, and nothing else does" \
+    "$(ah_g "$RUN_DIR/focused.json" find --state focused --json && jq --arg p "$entry" '[.[].path] == [$p]' "$RUN_DIR/focused.json")" \
+    "$(jq -c '[.[].name]' "$RUN_DIR/focused.json" 2>/dev/null)"
   if ! jq -e '.success == true' "$RUN_DIR/focus.json" >/dev/null 2>&1; then
     # Not the native flow: click into the entry so the rest of the form can
     # still be checked; the focus failure above stays a failed check.
@@ -417,7 +450,7 @@ scenario_form() {
   chk "type reports success and only the length" \
     "$(jq '.success == true and (tostring | contains("testuser") | not)' "$RUN_DIR/type.json")"
   expect "the entry holds the typed text" wait_tree \
-    'any(.. | objects; .role? == "text-field" and ((.value? // .text? // "") | contains("testuser")))'
+    'any(.. | objects; .role? == "text" and ((.value? // .text? // "") | contains("testuser")))'
   local login
   login=$(node_path '.name? == "Login" and (.actions? // [] | length) > 0') || login=""
   # The fixture counts sign-ins ("Status: Logged in <n>") and the pointer
@@ -433,8 +466,15 @@ scenario_form() {
   expect "desktop action click on Login" ah_g "$RUN_DIR/submit.json" action "$login" click --json
   expect "the status label reads the next sign-in after submit" wait_tree \
     "any(.. | objects; .role? == \"label\" and .name? == \"$want\")"
+  # The keyboard focus survives between verbs (GuiAssert keeps the session's
+  # seat keyboard; the native flow does not assert it, the Tab only has to
+  # succeed): focus the entry again, Tab, and the focus is elsewhere.
+  ah_g "$RUN_DIR/focus-again.json" focus "$entry" --json
   expect "desktop key Tab" ah_g "$RUN_DIR/key.json" key Tab --json
   chk "key reports success" "$(jq '.success == true' "$RUN_DIR/key.json")"
+  chk "after Tab one element reports focused, and it is not the entry" \
+    "$(ah_g "$RUN_DIR/focused-tab.json" find --state focused --json && jq --arg p "$entry" 'length == 1 and .[0].path != $p' "$RUN_DIR/focused-tab.json")" \
+    "$(jq -c '[.[].name]' "$RUN_DIR/focused-tab.json" 2>/dev/null)"
   row "$SESSION_BACKEND" A3 e2e_linux_form_fill_submit_and_status_readback "form fill, submit and status readback"
 }
 
@@ -448,18 +488,20 @@ scenario_doctor() {
     "$(jq 'all(.capabilities[]; (.state | IN("supported","available","degraded","unavailable")) and
             (.requires | type == "array") and
             (if .state | IN("available","supported") then (has("reasonCode") | not) else (.reasonCode | type == "string" and length > 0) end))' "$RUN_DIR/doctor.json")"
-  jq -e 'all(.capabilities[]; .state == "available" or (.reasonCode | type == "string" and length > 0))' "$RUN_DIR/doctor.json" >/dev/null ||
-    gap "every non-available entry carries a reasonCode (\"supported\" entries carry none)" \
-      "$(jq -c '[.capabilities[] | select(.state != "available" and (has("reasonCode") | not)) | .feature]' "$RUN_DIR/doctor.json")"
-  chk "the session's tree reading is usable (the zero-touch doctor probe)" \
-    "$(jq 'any(.capabilities[]; .feature == "tree-read" and (.state | IN("available","supported")))' "$RUN_DIR/doctor.json")"
-  jq -e 'any(.capabilities[]; .feature == "tree.read" and .state == "available")' "$RUN_DIR/doctor.json" >/dev/null ||
-    gap "doctor reports tree.read available (the zero-touch probe's native name and state)"
+  # The native test's rule exactly: a reasonCode on every entry that is not
+  # `available` (Computer-Use.md, Capability Discovery).
+  chk "every entry that is not available carries a reasonCode, and no available one does" \
+    "$(jq 'all(.capabilities[]; if .state == "available" then (has("reasonCode") | not) else (.reasonCode | type == "string" and length > 0) end)' "$RUN_DIR/doctor.json")" \
+    "$(jq -c '[.capabilities[] | select((.state != "available") != has("reasonCode")) | .feature]' "$RUN_DIR/doctor.json")"
+  chk "the session's tree reading is usable (the zero-touch doctor probe: tree.read available)" \
+    "$(jq 'any(.capabilities[]; .feature == "tree.read" and .state == "available")' "$RUN_DIR/doctor.json")"
+  chk "tree.read is derived from GuiAssert's tree-read" \
+    "$(jq 'any(.capabilities[]; .feature == "tree.read" and any(.requires[]; startswith("guiassert:tree-read@")))' "$RUN_DIR/doctor.json")"
   local f
   for f in tree.read tree.write screenshot recording ocr screen_reader remote_view; do
-    jq -e --arg f "$f" '[.capabilities[] | select(.feature == $f)] | length == 1' "$RUN_DIR/doctor.json" >/dev/null ||
-      gap "doctor reports feature \"$f\" exactly once (native feature names)" \
-        "$(jq -c '[.capabilities[].feature]' "$RUN_DIR/doctor.json")"
+    chk "doctor reports feature \"$f\" exactly once (Agent Harbor's stable feature keys)" \
+      "$(jq --arg f "$f" '[.capabilities[] | select(.feature == $f)] | length == 1' "$RUN_DIR/doctor.json")" \
+      "$(jq -c --arg f "$f" '[.capabilities[] | select(.feature == $f) | .state]' "$RUN_DIR/doctor.json")"
   done
   row "$SESSION_BACKEND" A4 e2e_linux_doctor_reports_capabilities "capability report"
 }
@@ -493,10 +535,10 @@ ocr_words() { jq -r '[.words[]?.text] | join(" ")' "$1"; }
 
 scenario_ocr() {
   # e2e_linux_ocr_extracts_text_from_canvas_fixture.
-  # The whole session display as a region (x1,y1,x2,y2): `ah desktop ocr`
-  # with no --region or --app sends no capture target, which guiassert
-  # refuses (a gap row below).
-  ah_g "$RUN_DIR/ocr-before.json" ocr --region 0,0,1280,800 --json || true
+  # `ah desktop ocr` with no --region or --app reads the session's primary
+  # display, as the native verb does (the binding resolves it through
+  # `displays`, since guiassert's ocr needs a target).
+  ah_g "$RUN_DIR/ocr-before.json" ocr --json || true
   chk "before the canvas, OCR does not read its words (negative control)" \
     "$(ocr_words "$RUN_DIR/ocr-before.json" | grep -qi "Hello" && echo false || echo true)"
   local pid
@@ -510,19 +552,17 @@ scenario_ocr() {
   # still be pending. One second covers it (a missed draw fails the word
   # check below, it cannot pass it).
   sleep 1
-  if ah_g "$RUN_DIR/ocr-default.json" ocr --json; then
-    chk "desktop ocr with no target reads the display" true
-  else
-    gap "ah desktop ocr with no --region or --app (the binding sends no --display; guiassert needs a target)" \
-      "$(tail -1 "$RUN_DIR/ocr-default.json.err" | cut -c1-160)"
-  fi
-  expect "desktop ocr --region (the display) succeeds" ah_g "$RUN_DIR/ocr.json" ocr --region 0,0,1280,800 --json
+  expect "desktop ocr with no target (the native test's call) succeeds" \
+    ah_g "$RUN_DIR/ocr.json" ocr --json
   local text found=0 word
   text=$(ocr_words "$RUN_DIR/ocr.json")
   for word in Hello OCR Test Agent Harbor; do
     grep -qi "$word" <<<"$text" && found=$((found + 1))
   done
   chk "at least 4 of the 5 painted words are read" "$(bool test "$found" -ge 4)" "$found/5"
+  expect "desktop ocr --region (the display) succeeds" ah_g "$RUN_DIR/ocr-region.json" ocr --region 0,0,1280,800 --json
+  chk "the region OCR of the whole display reads the same words" \
+    "$(bool test "$(ocr_words "$RUN_DIR/ocr-region.json" | grep -ci hello)" -ge 1)"
   chk "boxes are in desktop coordinates inside the session display" \
     "$(jq '[.words[] | .bbox | .[0] >= 0 and .[1] >= 0 and .[0] + .[2] <= 1280 and .[1] + .[3] <= 800] | all' "$RUN_DIR/ocr.json")"
   quit_pid "$pid"

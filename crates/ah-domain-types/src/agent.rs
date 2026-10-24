@@ -356,6 +356,7 @@ impl AgentSoftware {
                 | AgentSoftware::Gemini
                 | AgentSoftware::Grok
                 | AgentSoftware::AntiGravity
+                | AgentSoftware::Opencode
         )
     }
 
@@ -369,6 +370,7 @@ impl AgentSoftware {
             AgentSoftware::Gemini,
             AgentSoftware::Grok,
             AgentSoftware::AntiGravity,
+            AgentSoftware::Opencode,
         ]
     }
 
@@ -1129,10 +1131,20 @@ impl AgentSoftware {
             ProviderHost::new("cloudcode-pa.googleapis.com", Prod),
             ProviderHost::new("generativelanguage.googleapis.com", Prod),
         ];
+        // OpenCode's gateway (Zen `/zen/v1`, Go `/zen/go/v1`), the provider
+        // APIs its API keys reach, and the inference hosts of its
+        // subscription logins (`specs/3rd-Party-Agents/OpenCode.md`
+        // § Credentials): the ChatGPT login's Codex backend, the SuperGrok
+        // login's xAI API (not grok CLI's chat proxy) and the Copilot login's
+        // API. In remote mode `api.githubcopilot.com` is session-scoped
+        // ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]).
         const OPENCODE: &[ProviderHost] = &[
             ProviderHost::new("opencode.ai", Prod),
             ProviderHost::new("api.openai.com", Prod),
             ProviderHost::new("api.anthropic.com", Prod),
+            ProviderHost::new("chatgpt.com", Prod),
+            ProviderHost::new("api.x.ai", Prod),
+            ProviderHost::new(REMOTE_PROXY_GITHUB_COPILOT_HOST, Prod),
         ];
         // Qwen's production plan is Alibaba's Qwen Coding Plan (Model Studio /
         // DashScope): qwen-code defaults to the dedicated *coding* subdomain
@@ -1539,6 +1551,16 @@ pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 3] =
 /// API (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy)).
 pub const REMOTE_PROXY_IDENTITY_HOSTS: [&str; 1] = ["www.googleapis.com"];
 
+/// GitHub Copilot's inference API, where OpenCode's Copilot login (a static
+/// `gho_` GitHub OAuth token) is presented (`specs/Remote-LLM-Proxy-Coverage.md`
+/// G5). The remote proxy routes it for OpenCode sessions only: it is
+/// session-scoped ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]), because the
+/// `copilot` agent and editors reach it with their own GitHub logins, which
+/// the proxy does not hold (G9), and it is an optional CA host
+/// ([`remote_proxy_optional_ca_hosts`]), because it joined the intercepted
+/// set after the first proxy CAs were generated.
+pub const REMOTE_PROXY_GITHUB_COPILOT_HOST: &str = "api.githubcopilot.com";
+
 /// The intercepted hosts that joined the set after the first remote proxy
 /// CAs were generated ([`REMOTE_PROXY_AUTH_HOSTS`] and
 /// [`REMOTE_PROXY_IDENTITY_HOSTS`]). A CA may lack any of them: the proxy
@@ -1546,7 +1568,10 @@ pub const REMOTE_PROXY_IDENTITY_HOSTS: [&str; 1] = ["www.googleapis.com"];
 /// `remote_proxy_ca_rotation_required` (decision Q26, per host since Q32),
 /// rather than refusing to start.
 pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
-    REMOTE_PROXY_AUTH_HOSTS.into_iter().chain(REMOTE_PROXY_IDENTITY_HOSTS)
+    REMOTE_PROXY_AUTH_HOSTS
+        .into_iter()
+        .chain(REMOTE_PROXY_IDENTITY_HOSTS)
+        .chain([REMOTE_PROXY_GITHUB_COPILOT_HOST])
 }
 
 /// The intercepted hosts the device relay forwards to the remote proxy only
@@ -1562,8 +1587,16 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
 /// `www.googleapis.com`, so routing them for every session would break that
 /// traffic for every agent (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins
 /// (agy), "Hosts").
-pub const REMOTE_PROXY_SESSION_SCOPED_HOSTS: [&str; 2] =
-    ["oauth2.googleapis.com", "www.googleapis.com"];
+///
+/// GitHub Copilot's API ([`REMOTE_PROXY_GITHUB_COPILOT_HOST`], OpenCode's
+/// Copilot login) is session-scoped for the same reason: the `copilot` agent,
+/// editors and `gh` extensions reach it with the device's own GitHub login,
+/// which the proxy does not hold.
+pub const REMOTE_PROXY_SESSION_SCOPED_HOSTS: [&str; 3] = [
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    REMOTE_PROXY_GITHUB_COPILOT_HOST,
+];
 
 /// The hosts the device relay of one session forwards to the remote proxy:
 /// [`remote_proxy_intercept_hosts`] without the
@@ -2567,7 +2600,14 @@ mod tests {
         );
         assert_eq!(
             host_names(AgentSoftware::Opencode.provider_model().connect_redirect_hosts()),
-            vec!["opencode.ai", "api.openai.com", "api.anthropic.com"]
+            vec![
+                "opencode.ai",
+                "api.openai.com",
+                "api.anthropic.com",
+                "chatgpt.com",
+                "api.x.ai",
+                "api.githubcopilot.com"
+            ]
         );
         assert_eq!(
             host_names(AgentSoftware::Qwen.provider_model().connect_redirect_hosts()),
@@ -2657,7 +2697,14 @@ mod tests {
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::Opencode.provider_model()),
-            vec!["opencode.ai", "api.openai.com", "api.anthropic.com"]
+            vec![
+                "opencode.ai",
+                "api.openai.com",
+                "api.anthropic.com",
+                "chatgpt.com",
+                "api.x.ai",
+                "api.githubcopilot.com"
+            ]
         );
         // Production redirects only the OpenAI-compatible fallback for Qwen; the
         // DashScope hosts are hermetic-test-only.
@@ -2733,6 +2780,9 @@ mod tests {
             hosts,
             vec![
                 "api.anthropic.com",
+                // OpenCode's Copilot login (G5); session-scoped and an
+                // optional CA host.
+                "api.githubcopilot.com",
                 "api.openai.com",
                 "api.x.ai",
                 "api2.cursor.sh",
@@ -2819,7 +2869,18 @@ mod tests {
 
         let agy =
             super::remote_proxy_relay_hosts(&[" OAuth2.googleapis.com", "www.googleapis.com"]);
-        assert_eq!(agy, all);
+        let all_but_copilot: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|host| *host != super::REMOTE_PROXY_GITHUB_COPILOT_HOST)
+            .collect();
+        assert_eq!(agy, all_but_copilot);
+        // OpenCode's Copilot login (G5): Copilot's API is forwarded for its
+        // sessions only.
+        assert!(!unscoped.contains(&super::REMOTE_PROXY_GITHUB_COPILOT_HOST));
+        let copilot = super::remote_proxy_relay_hosts(&[super::REMOTE_PROXY_GITHUB_COPILOT_HOST]);
+        assert!(copilot.contains(&super::REMOTE_PROXY_GITHUB_COPILOT_HOST));
+        assert!(!copilot.contains(&"www.googleapis.com"));
         // A name outside the intercepted set never widens the relay's set.
         assert_eq!(
             super::remote_proxy_relay_hosts(&["example.com", "storage.googleapis.com"]),

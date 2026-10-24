@@ -1582,6 +1582,7 @@ mod tests {
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
+            priority: Default::default(),
         }
     }
 

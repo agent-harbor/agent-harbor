@@ -1405,8 +1405,16 @@ async fn create_acp_session(
                 None => None,
             };
             let session_id = uuid::Uuid::new_v4().to_string();
-            let internal =
-                crate::handlers::tasks::hosted_task_session(&session_id, &request, &agent);
+            let priority =
+                crate::models::creation_priority(app_state.session_store.as_ref(), &request)
+                    .await
+                    .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+            let internal = crate::handlers::tasks::hosted_task_session(
+                &session_id,
+                &request,
+                &agent,
+                priority,
+            );
             let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
                 .map_err(|err| {
                     ServerError::Internal(format!("failed to create the ACP session: {err}"))
@@ -3234,6 +3242,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     })
 }
 

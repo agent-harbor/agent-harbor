@@ -1378,11 +1378,46 @@ the machine and its last-seen time).
 - `POST /api/v1/sessions/{id}/pause`
 - `POST /api/v1/sessions/{id}/resume`
 
-#### Update Session (reserved)
+#### Update Session
 
-- `PUT /api/v1/sessions/{id}`
+- `PATCH /api/v1/sessions/{id}` with `UpdateSessionRequest` → the updated session (`200`, the same shape as `GET /api/v1/sessions/{id}`). `PUT` on the same path is accepted as an alias.
 
-> **Status: Reserved.** A handler exists at `handlers/sessions.rs::update_session` but currently returns `501 Not Implemented`. The endpoint is registered to lock in the canonical path for future session-metadata updates (e.g., labels, delivery configuration); request/response schema is not yet stable. Callers should not depend on it.
+  The fields a client may change. Today that is only `priority`
+  ([Inbox-Prioritization.md](../Inbox-Prioritization.md#session-priority)):
+
+  ```json
+  { "priority": "high" }
+  ```
+
+  A change is recorded on the session's timeline as a `priority_changed` event and
+  broadcast over the session's SSE stream, so every open view re-sorts:
+
+  ```json
+  {
+    "type": "priority_changed",
+    "from": "normal",
+    "to": "high",
+    "by": "user",
+    "timestamp": 1760000000000
+  }
+  ```
+
+  `by` is the authenticated user id when the request carried one, otherwise
+  `user`. Setting the level the session already has changes nothing and records
+  nothing.
+
+  Errors: `400` for an unknown level (`"critical"`), an unknown field or a body
+  that names no field — the session is left untouched and no event is recorded;
+  `404` for a session this tenant cannot see; `409` for a session that has no
+  session record to keep a level on (a direct local launch reconstructed from its
+  recording).
+
+  Every session object — in `GET /api/v1/sessions`, `GET /api/v1/sessions/{id}`
+  and task responses — carries `priority` (`urgent`, `high`, `normal` or `low`;
+  `normal` for a session created without one). `CreateTaskRequest.priority` sets
+  it at creation; a request without one starts at its `parentSessionId`'s level,
+  or at `normal`. A branch (`POST /api/v1/sessions/{id}/branch`) and an SDK
+  sub-session start at their parent's level and are independent afterwards.
 
 #### Task-level Pause / Resume / Stop
 

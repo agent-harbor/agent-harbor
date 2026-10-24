@@ -195,6 +195,13 @@ pub fn supervise_command(
             return Err(io::Error::last_os_error());
         }
     }
+    // Darwin has no queued signals, so the retirement's signals cannot be
+    // marked tree-wide (`walk::TREE_SIGNAL`): name this supervisor to the
+    // command instead, so a forwarding launcher in the tree (`ah agent
+    // start` waiting for its agent) does not pass on a stop its child was
+    // sent too. Every signal this supervisor sends its tree is such a stop.
+    #[cfg(target_os = "macos")]
+    command.env(crate::walk::TREE_SIGNAL_SENDER_ENV, pid.to_string());
     unsafe {
         let mut restore_dispositions = inherited.child_restore_hook();
         let mut restore_mask = signals.child_restore_hook();

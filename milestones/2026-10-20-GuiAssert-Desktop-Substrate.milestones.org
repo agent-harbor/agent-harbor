@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: GuiAssert GS13 (Linux parity evidence) is implemented and reviewed (GuiAssert cf8ebcb), in_progress until its consumer leg is green; that leg, tests/computer-use/parity_linux_guiassert_substrate.sh, measured the GA5a inputs listed under GA5a. Run just test-guiassert-binding itself to close GA4 (reviewed; operator sudo is needed for the snapshot daemon); the GS8 consumer follow-up is ticked in GuiAssert's ledger. Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), and run just test-guiassert-binding itself once this worktree's snapshot daemon can be started (operator sudo). GA1 keeps its open lint-milestone-files task.
-:last_updated: 2026-10-23
+:next_steps: GA5a step one (GS13-Linux completion) is done and independently verified 2026-10-24 by review: with the pinned guiassert (GuiAssert agents 09ce0ce; flake.lock bumped in 58e3624576) the consumer leg, tests/computer-use/parity_linux_guiassert_substrate.sh, passes every GuiAssert row on linux-sway and linux-xvfb (evidence: GuiAssert tests/parity/evidence/linux-consumer-substrate.json, at df7083c12b). Next, steps 1-5 of the GA5a plan: route the session lifecycle, recordings, capture-pass, run-script and cadence, restate the native-specific e2e assertions, flip the Linux default. Run just test-guiassert-binding itself to close GA4 (reviewed; operator sudo is needed for the snapshot daemon); the GS8 consumer follow-up is ticked in GuiAssert's ledger. Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), and run just test-guiassert-binding itself once this worktree's snapshot daemon can be started (operator sudo). GA1 keeps its open lint-milestone-files task.
+:last_updated: 2026-10-24
 :current_milestone: GA4
 :executive_summary: GuiAssert Nix packaging verified complete; the binding and its fixture contract tests are reviewed and green, with session, recording-start/stop, capture-pass and script routing still open; GA4 (vision verbs, archive change and window detection, X11 scroll units) is implemented and reviewed, awaiting only a run of its gate recipe; native stays default.
 :END:
@@ -354,8 +354,8 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 
 ** GA5a: Default flip on Linux
 :PROPERTIES:
-:status: planned
-:status_note: Not started. Its parity input exists: GuiAssert GS13 (implemented and reviewed 2026-10-23, GuiAssert cf8ebcb; in_progress until this leg is green) passes all nine restated scenarios in private linux-sway and linux-xvfb sessions, and this repository's consumer leg, tests/computer-use/parity_linux_guiassert_substrate.sh, ran the Linux e2e scenarios through ah desktop with AH_DESKTOP_SUBSTRATE=guiassert against fixtures/computer-use/gtk/fixture.py in GuiAssert sessions (2026-10-23, at agents 2b417dd984 with the pinned guiassert of GuiAssert dfff95f): per session 7 of 8 scenario rows pass, the form row fails at desktop focus on GTK 4, and 25 gaps are recorded (Outstanding Tasks). Re-measured at review (agents ad6fe9586f, after the review fixes): 8 of 9 rows per session with the new teardown row A9, the form row still failing only at desktop focus. Evidence: GuiAssert tests/parity/evidence/linux-consumer-substrate.json.
+:status: in_progress
+:status_note: First step (GS13-Linux completion, the start of GuiAssert GS15) implemented 2026-10-23 and independently verified 2026-10-24 by review: every consumer-leg row passes on linux-sway and linux-xvfb with the pinned guiassert (GuiAssert agents 09ce0ce, which carries the GuiAssert half), and the Agent Harbor half maps Agent Harbor's documented output contract onto GuiAssert's (roles, doctor feature keys and reasonCode rule, ocr with no target). The deferred verbs (session lifecycle, record-start/stop, capture-pass, run-script, --cadence/--motion), the default flip and the native removal are the next steps (plan below). Before this step: GuiAssert GS13 (cf8ebcb) passed its nine restated scenarios, and this leg (agents ad6fe9586f, pinned guiassert of GuiAssert dfff95f) passed 8 of 9 rows per session, failing A3 at desktop focus on GTK 4, with 25 gaps. Evidence: GuiAssert tests/parity/evidence/linux-consumer-substrate.json.
 :depends_on: GA3
 :external_prereqs: GuiAssert/GS13
 :requires: os.linux desktop.automation
@@ -369,6 +369,76 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 - [ ] Every change request the Linux mappings rely on is in the contract.
 - [ ] The Linux default of =AH_DESKTOP_SUBSTRATE= becomes =guiassert=;
   =--substrate native= still works.
+- [X] The GS13 consumer-leg inputs that block the scenario rows (done
+  2026-10-23 by companion/linux, verified 2026-10-24 by review):
+  1. =ah desktop focus <path>= on GTK 4 (form row A3): fixed in GuiAssert
+     (linux-atspi =element-action focus= focuses the element's window, then
+     uses GrabFocus, a set-focus action or, on a toolkit with neither, as GTK
+     4 has none, a click at the centre of an editable, focusable, visible
+     text field; it succeeds only once the element reports =focused=;
+     GuiAssert ledger GS13 / GS7). Nothing changes in Agent Harbor's
+     mapping (=focus= → =element-action <path> focus=).
+  2. =ah desktop ocr= with no =--region= / =--app=: the binding
+     (=GuiAssert::ocr=) sends =--display <primary id>= from =displays=, as
+     the native verb reads the whole primary screen; GuiAssert's own =ocr=
+     requires a target (spec request (a) in GuiAssert's ledger).
+  3. Focus after Tab on sway: fixed in GuiAssert (its linux-sway session
+     holds a keyboard device for the session's lifetime, so the toolkit keeps
+     the keyboard focus between verbs); the leg's A3 now checks it.
+  4. Vocabulary (=ah_desktop_guiassert::mapping=, =substrate.rs=), decided per
+     item against Agent Harbor's documented output contract:
+     - roles: TRANSLATED. Computer-Use.md documents the AT-SPI spellings
+       (=push button=, =text=, =frame=, and =password text= for a protected
+       field) and the native macOS reader already translates into them, so
+       =mapping::ah_role= maps GuiAssert's normalized roles onto them on
+       every platform (paths stay GuiAssert's); the MCP =desktop_find_elements=
+       maps an Agent Harbor =role= back (=mapping::contract_roles=) and keeps
+       exactly the nodes whose translated role matches, as the CLI's =find=
+       filter over the mapped tree does.
+     - doctor feature names and the reasonCode rule: TRANSLATED.
+       =substrate::doctor_entries_with= reports Agent Harbor's stable keys
+       (=tree.read= ← =tree-read=; =tree.write= ← =element-actions=,
+       =pointer-input=, =keyboard-input=; =screenshot= ← =display-capture=,
+       =window-capture=, =region-capture=; =recording= ← =recording=; =ocr= ←
+       =ocr=, =display-capture=; the worst state wins, with its reason), then
+       the features Agent Harbor implements itself on both substrates
+       (=doctor::agent_harbor_policy_entries=: =script=, =screen_reader=,
+       =remote_view=, =browser_profile_login=), then GuiAssert's own features
+       as =guiassert.<feature>=. GuiAssert's =supported= and =available= are
+       both Agent Harbor's =available=, so every non-available entry carries a
+       =reasonCode= as Computer-Use.md requires.
+     - the =desktop frame= tree root: NATIVE-SPECIFIC. GuiAssert-Substrate.md
+       maps =tree= without =--app= to =tree --focused=; no spec promises a
+       desktop root. The zero-touch e2e test is restated at the flip.
+     - =click= =.data.provider == "wlrctl"= and =launch=
+       =.data.launch_method == "swaymsg"=: NATIVE-SPECIFIC (implementation
+       tool names no spec documents); the zero-touch and pointer e2e tests are
+       restated at the flip.
+     - =get-text --fallback --trace=: OPEN, on neither substrate (the native
+       test skips); the policy test is Agent Harbor's to write.
+  Tests (2026-10-23, inside nix develop, AH_TEST_RESOURCE_GUARD=1
+  AH_REQUIRE_GUIASSERT_FIXTURE=1, none touching AgentHarborFS, snapshots or
+  Postgres): cargo nextest -p ah-desktop-guiassert -p ah-screen-activity
+  57/57 (new: =test_ah_ocr_without_a_target_reads_the_primary_display= on both
+  transports, the role translation and role-filter mapping tests); -p ah-cli
+  for =desktop::substrate=, =desktop::doctor= and =desktop::elements= 29/29
+  (new: the doctor derivation tests and =mcp_find_matches_agent_harbors_role_names=
+  against the pinned guiassert-fixture) and =--test
+  desktop_substrate_selection= 1/1; cargo fmt --check, cargo clippy
+  --all-targets -D warnings for both crates and prek on the changed files
+  clean. At review (2026-10-24, after merging origin/agents at 1a066c72da,
+  same environment): -p ah-desktop-guiassert -p ah-screen-activity 57/57,
+  -p ah-cli every =use_cmd::desktop::= test plus =desktop_substrate_selection=
+  359/359; cargo fmt --check and the pre-commit hook's workspace clippy
+  (=--workspace --all-targets --all-features -D warnings=) clean, the latter
+  after fe50079c88 repaired two test files that broke it on agents (a
+  =SelfTestOutcome= missing two new fields in ah-agents, a
+  bool_assert_comparison in ah-local-db; the latter touches Postgres and was
+  compile-checked only). Mutations re-applied and reverted: =GuiAssert::ocr=
+  without the primary-display resolution (=test_ah_ocr_without_a_target_reads_the_primary_display=
+  red), =doctor_entries_with= passing GuiAssert's features through unchanged
+  (=doctor_reports_agent_harbors_feature_keys_derived_from_guiassert= and
+  =a_degraded_source_degrades_the_derived_feature= red).
 
 *** Verification
 
@@ -380,25 +450,62 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
   status: pending
 - test_name: just computer-use-guiassert-parity-linux
   file: Justfile
-  description: GS13's consumer leg (tests/computer-use/parity_linux_guiassert_substrate.sh). The Linux e2e scenarios through ah desktop with AH_DESKTOP_SUBSTRATE=guiassert against Agent Harbor's GTK 4 fixture in linux-sway and linux-xvfb sessions started with the pinned guiassert (session new is not routed yet); every effect read back through the tree, the file or ffprobe, a negative control per scenario; native e2e assertions that do not hold on the substrate recorded as gaps, unrouted verbs as gap rows checked to be refused; --with-native runs the native e2e scripts unchanged, each in a private runtime directory, for comparison. Needs no AgentHarborFS, snapshot, branch or database.
-  status: failing 2026-10-23 on one row (A3; x86_64-linux, inside nix develop): linux-sway and linux-xvfb each A0 launch and tree contract, A1 click/scroll/drag, A2 find, A4 doctor, A5 OCR of a canvas, A6 screenshot and recording, A7 timer dialog and (since the review) A9 session teardown pass; A3 form fails at desktop focus (GTK 4); A8 fallback trace n/a; G1–G10 gaps (re-measured at review on agents ad6fe9586f: the same, 9/11 checks in A3). Native, same host: doctor pass; zero-touch and click/scroll/drag fail at their cleanup check only, intermittently (at review each passed in one of two runs); find, form, wait, fallback skip (no Appium); OCR and screenshot/recording fail.
-  falsifying_mutation: against a guiassert built with a click 40 px off, no enabled state, the last typed character dropped, OCR boxes 2000 px off, a screenshot width one pixel off and a filterless wait: A1, A2, A5 and A6 red and A3 one more check red; with dialog roles mapped to window and tree-read left out of capabilities: A7 and A4 red (2026-10-23, GuiAssert reverted). Re-applied at review: a guiassert with no enabled state and dialog roles mapped to window turned A2 and A7 red on linux-xvfb.
+  description: GS13's consumer leg (tests/computer-use/parity_linux_guiassert_substrate.sh). The Linux e2e scenarios through ah desktop with AH_DESKTOP_SUBSTRATE=guiassert against Agent Harbor's GTK 4 fixture in linux-sway and linux-xvfb sessions started with guiassert (session new is not routed yet); every effect read back through the tree, the file or ffprobe, a negative control per scenario; native e2e assertions that do not hold on the substrate recorded as gaps with a disposition (open, or native-specific: not promised by Agent Harbor's output contract), unrouted verbs as gap rows checked to be refused; --with-native runs the native e2e scripts unchanged, each in a private runtime directory, for comparison. Needs no AgentHarborFS, snapshot, branch or database.
+  status: passing for every GuiAssert row 2026-10-24 at review with the PINNED guiassert (GuiAssert agents 09ce0ce, no dev-build wrapper; x86_64-linux, inside nix develop, Agent Harbor df7083c12b, --with-native; evidence GuiAssert tests/parity/evidence/linux-consumer-substrate.json): the same rows and counts as the run below. Implemented 2026-10-23 (Agent Harbor 07e0ece025 plus this step, uncommitted; guiassert = GuiAssert cf8ebcb plus its GS13-Linux completion, uncommitted, run as AH_GUIASSERT_BIN through a wrapper with the pinned package's environment): linux-sway and linux-xvfb each A0 (4/4), A1 (10/10), A2 (8/8), A3 form (15/15, now with focus moved from the password entry, read back as the entry's own focused state, and focus after Tab), A4 doctor (13/13, Agent Harbor's keys and reasonCode rule), A5 OCR with no target (6/6), A6 (7/7), A7 (3/3), A9 (4/4) pass; A8 n/a; G1–G10 gap rows (refused); 28 gaps per run, 6 native-specific and 22 open (the ten unrouted verbs per session and the fallback trace). The script exits 1 only for the native rows (--with-native, same host: doctor pass; zero-touch and click/scroll/drag fail at their cleanup check; find, form, wait, fallback skip with no Appium; OCR and screenshot/recording fail, as in GS13).
+  falsifying_mutation: the same leg against the pinned guiassert (GuiAssert dfff95f, which has neither focus fix): A3 red on both sessions ("desktop focus on it", "the entry reports focused") and, on sway only, "after Tab one element reports focused" (the seat-keyboard defect); the binding with no primary-display resolution and the mapping with no role translation turn the fixture contract test test_ah_ocr_without_a_target_reads_the_primary_display and the mapping tests red (cargo nextest, 2026-10-23, reverted); doctor_entries_with passing GuiAssert's supported through turns doctor_reports_agent_harbors_feature_keys_derived_from_guiassert red; find_by_ah_role without its role filter turns mcp_find_matches_agent_harbors_role_names red (password text returned for text).
 
 *** Outstanding Tasks
 
-- [ ] Close the GS13 consumer-leg inputs before the flip (GuiAssert ledger,
-  GS13 Outstanding Tasks, "Inputs to GS15"): route session new/list/info/kill,
-  record-start/record-stop, capture-pass, run-script and --cadence/--motion
-  (GA3); decide the GTK 4 =focus <path>= fallback (GTK 4 nodes offer no AT-SPI
-  focus, so element-action focus is exit 5 / tree-failed); send a capture target
-  for =ah desktop ocr= with no --region or --app (guiassert ocr needs
-  --display, --window or --region); map or restate the AT-SPI role names, the
-  desktop-root tree, the doctor feature names and the reasonCode rule, and the
-  native-only provider / launch_method fields the e2e scripts assert.
+- [ ] The next GS15 step, in order (not started; each is a reviewed change
+  of its own, with a fixture contract test and the consumer leg's gap row
+  turned into checked rows):
+  1. Route =ah desktop session new / list / info / kill= (and the
+     =with_desktop_*= MCP tools) in =session.rs=: =new= keeps allocating the
+     =sessionId=, the registry entry and the =DesktopSession= metadata and
+     still runs the lifecycle host for policy only (idle reaper, owner
+     tracking, remote-view teardown); the desktop is =session-start --kind
+     <AH_DESKTOP_SESSION_BACKEND mapped: real → headless, macos-isolated →
+     isolated, local → host> --name <sessionId> --lifetime detached
+     [--width W --height H] [--vnc]=, its =Session.env= fills
+     =displayHandle= / =accessibilityHandle=; =list= joins =session-list= with
+     the registry; =info= / status is =session-info= (=state: error= is
+     dead); =kill= is =session-stop= (never =host=). The leg then starts its
+     sessions with =ah desktop session new= (rows G1–G3 become checks of A0 /
+     A9).
+  2. Route =record-start= / =record-stop= through recording ids (stored in
+     the session metadata; Agent Harbor keeps the manifest), then
+     =capture-pass= (plan, settling rule, frame validation and manifest stay
+     Agent Harbor's; probe, steps and captures are routed verbs over the serve
+     transport) and =run-script= (its verbs under the serve transport).
+  3. =--cadence= / =--motion=: per-step serve requests (=type= in chunks with
+     Agent Harbor's intervals; =drag --path= and =move= paths with Agent
+     Harbor's curve, then =click=).
+  4. A recipe =just computer-use-guiassert-linux= running the unchanged
+     =e2e_linux_*= scripts with =AH_DESKTOP_SUBSTRATE=guiassert=, with the
+     native-specific assertions restated (zero-touch: the root is the focused
+     application, no =launch_method=; pointer: no =provider=); the fallback
+     trace policy test written.
+  5. Flip the Linux default in =substrate::resolve= (=cfg(target_os =
+     "linux")=), with =e2e_linux_desktop_substrate_default_is_guiassert=;
+     =--substrate native= stays until GA6.
+  6. DONE 2026-10-24 (review): =flake.lock='s =guiassert= input bumped to
+     GuiAssert 09ce0ce, which carries the GS13-Linux completion
+     (58e3624576), and the leg re-run with the pinned package.
+- [ ] Agent Harbor spec question: Computer-Use.md requires a =reasonCode= on
+  every capability that is not =available=, while the native macOS doctor
+  reports =supported= entries without one (=doctor::build_macos_report=);
+  either the rule exempts =supported= or the macOS report is wrong. The
+  GuiAssert substrate avoids the question by reporting =available=.
 - [ ] The native suite is not green on the companion host either (cleanup of
   portal and gvfs daemons in zero-touch and click/scroll/drag, no Appium for
   four scripts, unconfigured sway in OCR and screenshot/recording): the GA5a
   gate compares against the substrate rows.
+- [X] Commit order for this step (the GuiAssert half is a dependency):
+  commit GuiAssert first (its GS13-Linux completion on =agents=), then bump
+  this repository's =guiassert= flake input to it, then commit this
+  repository's half. Done 2026-10-24 by review: GuiAssert agents 09ce0ce,
+  then cfc1b92125 (this step), 58e3624576 (the bump) and df7083c12b (the
+  focus row of GuiAssert-Substrate.md).
 
 ** GA5b: Default flip on macOS
 :PROPERTIES:

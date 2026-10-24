@@ -64,6 +64,7 @@ fn managed_home_relative(agent: AgentSoftware) -> Option<&'static str> {
     match agent {
         AgentSoftware::Codex => Some(".codex/auth.json"),
         AgentSoftware::Grok => Some(".grok/auth.json"),
+        AgentSoftware::Opencode => Some(".local/share/opencode/auth.json"),
         _ => None,
     }
 }
@@ -76,7 +77,9 @@ pub fn managed_home_file(agent: AgentSoftware) -> Option<PathBuf> {
 }
 
 /// Every place a copy of an `agent` login may live on this host: the native
-/// files (`$CODEX_HOME`, `~/.codex`; Grok alike) and the AH-managed home.
+/// files (`$CODEX_HOME`, `~/.codex`; Grok alike; OpenCode's `auth.json` for
+/// both, decision Q39) and the AH-managed homes (the agent's own, and
+/// OpenCode's).
 pub fn copy_candidates(agent: AgentSoftware) -> Vec<(PathBuf, CopyOwner)> {
     let mut candidates: Vec<(PathBuf, CopyOwner)> =
         custody::native_login_files(agent, dirs::home_dir().as_deref())
@@ -85,6 +88,11 @@ pub fn copy_candidates(agent: AgentSoftware) -> Vec<(PathBuf, CopyOwner)> {
             .collect();
     if let Some(managed) = managed_home_file(agent) {
         candidates.push((managed, CopyOwner::AgentHarbor));
+    }
+    if holdable_agent(agent) {
+        if let Some(managed) = managed_home_file(AgentSoftware::Opencode) {
+            candidates.push((managed, CopyOwner::AgentHarbor));
+        }
     }
     candidates
 }

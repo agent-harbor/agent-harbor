@@ -23,3 +23,6 @@ self-hosted-runner:
     # Trusted single-tenant runner holding the cred-live agenix identity
     # (Credential-Automation M15, cred-live-nightly.yml).
     - cred-live
+    # agent-harbor ah-sandbox GARM pool (AH8 W3): trusted push-to-dev jobs
+    # only (ci-badge.yml status, gui-tests.yml pty-tests and gui-tests-x11).
+    - ah-sandbox

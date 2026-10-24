@@ -834,6 +834,10 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
                 serde_json::to_string(&event).unwrap_or_default()
             ),
         }],
+        SessionEvent::PriorityChanged { from, to, by, .. } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!("[priority] {from} -> {to} (by {by})"),
+        }],
     }
 }
 

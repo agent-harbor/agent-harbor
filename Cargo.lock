@@ -1199,12 +1199,19 @@ name = "ah-breakage-report"
 version = "0.6.16"
 dependencies = [
  "ah-account-limits",
+ "ah-config-types",
  "ah-domain-types",
+ "axum 0.7.9",
+ "config-core",
+ "rand 0.8.6",
  "regex",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "utoipa",
 ]
 
@@ -1420,6 +1427,7 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "signal-hook",
+ "signal-hook-registry",
  "slog",
  "spiffe",
  "sqlx",
@@ -3566,7 +3574,11 @@ name = "ah-safety-harness"
 version = "0.6.16"
 dependencies = [
  "ah-command-trace-proto",
+ "ah-command-trace-server",
+ "ah-proc-contain",
+ "ah-recorder",
  "libc",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
 ]
@@ -11651,6 +11663,9 @@ dependencies = [
  "ah-agents",
  "ah-core",
  "ah-fs-snapshots-traits",
+ "ah-local-db",
+ "ah-rest-api-contract",
+ "ah-rest-server",
  "ah-test-paths",
  "anyhow",
  "assert_cmd",
@@ -11662,6 +11677,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "which 7.0.3",
 ]
 

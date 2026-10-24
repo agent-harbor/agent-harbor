@@ -637,7 +637,11 @@ fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String
 /// and a regular file is read only up to [`DETACH_TITLE_READ_LIMIT`]. A file
 /// that cannot be read falls back to the placeholder: a missing file is the
 /// detached run's failure to report.
-fn detach_summary(prompt: Option<&str>, prompt_file: Option<&Path>, agent: &str) -> String {
+pub(crate) fn detach_summary(
+    prompt: Option<&str>,
+    prompt_file: Option<&Path>,
+    agent: &str,
+) -> String {
     let file_prompt = match (prompt, prompt_file) {
         (None, Some(path)) => read_title_prefix(path),
         _ => None,
@@ -2485,6 +2489,25 @@ impl AgentLaunch {
             .await?;
         }
 
+        // `--priority` > `AH_PRIORITY` > `[inbox] default-priority` > normal
+        // (`specs/Inbox-Prioritization.md`). Resolved once, here, before the
+        // detach decision: an invalid level refuses the launch before any work
+        // is done, the session row the launch registers (detached or recorded
+        // foreground) records the level, and writing it back into the flag
+        // hands every later consumer (the Direct API request, the re-exec'd
+        // child) the same answer.
+        let resolved_priority =
+            crate::session_priority::resolve_session_priority_with_source_from_config(
+                self.common.priority,
+                &crate::config::load_config(
+                    self.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+                    None,
+                    None,
+                )?,
+            )?;
+        let priority = resolved_priority.level;
+        self.common.priority = Some(priority);
+
         // The detach decision, resolved through the one helper every
         // launching command uses, before any work is done — so a
         // detached launch costs the caller a liveness grace and not an
@@ -2522,8 +2545,16 @@ impl AgentLaunch {
             json,
             branch: self.common.branch.clone(),
             final_message: self.final_message_format(),
+            priority: Some(priority),
         };
-        crate::detach::run_detachable(work, self.run_in_this_process()).await
+        // The same session facts the detached registration writes, for the
+        // row a recorded foreground launch registers itself.
+        let launch_session = work.launch_session();
+        crate::detach::run_detachable(
+            work,
+            self.run_in_this_process(launch_session, resolved_priority),
+        )
+        .await
     }
 
     /// Where this launch's agent leaves its final message in the detached log,
@@ -2564,7 +2595,11 @@ impl AgentLaunch {
         }
     }
 
-    async fn run_in_this_process(self) -> anyhow::Result<()> {
+    async fn run_in_this_process(
+        self,
+        launch_session: crate::detach::LaunchSession,
+        priority: crate::session_priority::ResolvedPriority,
+    ) -> anyhow::Result<()> {
         let agent = self.agent;
         // Check recording flags before consuming self
         let should_record = !self.common.no_record;
@@ -2576,8 +2611,27 @@ impl AgentLaunch {
         if should_record {
             // Wrap execution with the recorder: re-invoke ourselves
             // with --no-record as a child of RecordArgs.
-            return self.run_with_recording(headless, prompt).await;
+            return self.run_with_recording(headless, prompt, launch_session).await;
         }
+
+        // An unrecorded launch. Its level reaches a session record only when
+        // something holds one (`crate::session_priority::session_record_holder`,
+        // the same answer `ah agent start` acts on): a remote server, the
+        // launcher that started this process, or the task manager an enclosing
+        // recorder reports to — and when that recorder reports to the local
+        // daemon and nothing wrote the row yet (a bare `ah agent record … --
+        // ah <agent> --no-record`), this launch writes it. Otherwise nothing
+        // that lists sessions will ever see this launch, and a level a layer
+        // asked for is said to be dropped rather than dropped in silence.
+        let adopted = crate::session_priority::settle_unrecorded_launch_priority(
+            &priority,
+            None,
+            move || launch_session,
+            "a `--no-record` launch creates no session record that a session list, the \
+             inbox or `ah session priority` can see; launch without `--no-record` (or with \
+             `--detach`) to give the session a priority",
+        )
+        .await;
 
         // No recording — run the agent directly
         let mut common = self.common;
@@ -2600,7 +2654,13 @@ impl AgentLaunch {
         // was re-split on whitespace and only its `KEY=VALUE` tokens survived
         // (as environment variables), so nothing after `--` reached the agent.
         args.passthrough_args = self.extra_args;
-        args.run().await
+        // The agent run below may end this process (`process::exit`) rather
+        // than return, so it is told which row to settle first, and is given
+        // the stop-signal handling to take over before it re-runs itself.
+        adopted.hand_to(&mut args);
+        let result = args.run().await;
+        adopted.settle(&result).await;
+        result
     }
 
     /// Whether this is an **empty start**, refusing the combinations
@@ -2650,6 +2710,7 @@ impl AgentLaunch {
         self,
         headless: bool,
         prompt: Option<String>,
+        launch_session: crate::detach::LaunchSession,
     ) -> anyhow::Result<()> {
         let agent = self.agent;
         // In a detached child, the session IS the one the launcher registered
@@ -2662,8 +2723,9 @@ impl AgentLaunch {
         // This is the same pinning `DETACHED_RUN_DIR_ENV` exists for in
         // `ah review`, whose documentation calls an unpinned child "the single
         // worst outcome available here".
-        let session_id = crate::detach::detached_child_session_id()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let detached_session_id = crate::detach::detached_child_session_id();
+        let foreground = detached_session_id.is_none();
+        let session_id = detached_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // `subcommand_words`, not a hard-coded 1: `--no-record` has to land
         // after the whole subcommand path, and `ah session new` is two
         // words where `ah claude` is one.
@@ -2696,6 +2758,16 @@ impl AgentLaunch {
 
         let mut env_vars = recording_env_vars_for_agent(agent);
         env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
+        // Tells the `--no-record` child this recorder re-execs that the
+        // session it runs in has a session row — registered below for a
+        // foreground launch, by the launcher for a detached one — so the
+        // child does not warn that its priority is not stored. Scrubbed from
+        // the agent's environment (`crate::agent::start::INTERNAL_ENV_VARS`),
+        // so a launch the agent makes of its own is judged on its own.
+        env_vars.push(format!(
+            "{}={session_id}",
+            crate::session_priority::LAUNCH_SESSION_REGISTERED_ENV
+        ));
 
         // THE FORK CAPABILITY's primary host (agentic-UX M10).
         //
@@ -2820,6 +2892,32 @@ impl AgentLaunch {
             ));
         }
 
+        // M-S4 (d): the home the agent will really be presented, resolved
+        // HERE — one level before the recorder is spawned — because the
+        // recorder cannot see it otherwise.
+        //
+        // `ah agent start` derives the same path in `build_agent_config`
+        // (`managed_agent_home_path` under the AH-managed state root when
+        // home isolation is on, the real user home otherwise), but it does so
+        // *inside* the recorded child, where the session's removal policy has
+        // already been built. Without this field that policy protects the
+        // recorder's home instead of the agent's, and the agent's is left to
+        // the writable-root rule — which is weaker exactly when the launcher
+        // binds the isolated home read-write.
+        //
+        // A failure to resolve it is not fatal: the recorder then falls back
+        // to the child's own `HOME`, which is what it did before.
+        let agent_home = if self.common.home_isolation.enabled() {
+            crate::agent::start::ah_managed_state_root()
+                .map(|root| {
+                    crate::agent::start::AgentStartArgs::managed_agent_home_path(&root, agent)
+                })
+                .ok()
+        } else {
+            ah_core::resolve_real_user_home()
+        }
+        .map(|home| home.display().to_string());
+
         let mut record_args = ah_tui::record::RecordArgs {
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {
                 ah_recorder::passthrough_recorder::SessionExitObserver {
@@ -2834,7 +2932,7 @@ impl AgentLaunch {
             brotli_q: 4,
             repo,
             cols: None,
-            session_id: Some(session_id),
+            session_id: Some(session_id.clone()),
             agent_software: Some(agent.cli_arg().to_string()),
             agent_model,
             process_timeouts_mode: None,
@@ -2855,6 +2953,8 @@ impl AgentLaunch {
             hooks_available,
             no_monitoring: !monitoring_enabled,
             task_manager_socket: recording_task_manager_socket(monitoring_enabled),
+            // Set below, from the foreground registration's daemon start.
+            daemon_unreachable_after: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -2900,6 +3000,7 @@ impl AgentLaunch {
             // because `safety-prompts` is a category `all` does not include
             // (`specs/Agent-Safety-Prompts.md`).
             session_state_dir: None,
+            agent_home,
             auto_answer: self
                 .common
                 .auto_answer
@@ -2963,6 +3064,36 @@ impl AgentLaunch {
             {
                 record_args.task_manager_socket = None;
             }
+        }
+
+        // A recorded launch is a session every session view lists — the
+        // daemon reconstructs it from its recording even with no row — so a
+        // foreground one registers a session ROW before its recorder starts,
+        // exactly as the detached launcher registers one before its child
+        // starts. The row carries the level the launch resolved, is what
+        // `PATCH /api/v1/sessions/{id}` (`ah session priority`) changes, and is
+        // where the prompt and workspace are read from
+        // (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle). A
+        // detached child's row is its launcher's, already written. The daemon
+        // is started first only when the recorder will dial it.
+        let registered = if foreground {
+            let registration = crate::detach::register_launch_session(
+                &launch_session,
+                &session_id,
+                crate::detach::FOREGROUND_LAUNCH_ROLE,
+                record_args.task_manager_socket.is_some(),
+            )
+            .await;
+            // The daemon this launch just failed to start is the one the
+            // recorder would dial next; tell it so, rather than have the
+            // launch wait for the same failing discovery twice.
+            record_args.daemon_unreachable_after = registration.daemon_unreachable_after();
+            registration.registered()
+        } else {
+            None
+        };
+
+        let result = if recording_backend == RecordingBackend::PassthroughApi {
             await_direct_launcher_owned_recorded_child(
                 ah_tui::record::execute_with_passthrough_api(record_args),
             )
@@ -2988,16 +3119,37 @@ impl AgentLaunch {
                     );
                 }
             }
-            let deps = crate::tui::TuiArgs::get_headless_record_dependencies(
+            match crate::tui::TuiArgs::get_headless_record_dependencies(
                 None,               // repo
                 None,               // experimental_features
                 None,               // repositories config
                 Default::default(), // tui config
             )
-            .await?;
-            await_direct_launcher_owned_recorded_child(ah_tui::record::execute(deps, record_args))
-                .await
+            .await
+            {
+                Ok(deps) => {
+                    await_direct_launcher_owned_recorded_child(ah_tui::record::execute(
+                        deps,
+                        record_args,
+                    ))
+                    .await
+                }
+                Err(error) => Err(error),
+            }
+        };
+
+        // The row this launch registered reaches a terminal state whichever
+        // way the recorder ended. (The daemon also settles it when the
+        // recorder drains cleanly; an operator's `stopped` is kept.)
+        if foreground {
+            let outcome = if result.is_ok() {
+                ah_notification_routing::TerminalOutcome::Succeeded
+            } else {
+                ah_notification_routing::TerminalOutcome::Failed
+            };
+            crate::detach::settle_launch_session(registered.as_ref(), &session_id, outcome).await;
         }
+        result
     }
 }
 

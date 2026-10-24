@@ -92,6 +92,11 @@ pub enum SessionCommands {
     Stop(SessionControlArgs),
     /// Force-cancel a REST session.
     Cancel(SessionControlArgs),
+    /// Change a session's priority (urgent, high, normal or low).
+    ///
+    /// Recorded on the session's timeline as `priority_changed` and broadcast
+    /// to every open view. See `specs/Inbox-Prioritization.md`.
+    Priority(SessionPriorityArgs),
     /// List files modified in a session.
     Files(SessionFilesArgs),
     /// Preview one file from a session snapshot.
@@ -343,6 +348,18 @@ pub struct SessionControlArgs {
     pub session_id: String,
     #[arg(long)]
     pub reason: Option<String>,
+}
+
+/// Args for `ah session priority <SESSION_ID> <LEVEL>`.
+#[derive(Args, Clone)]
+pub struct SessionPriorityArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session to change.
+    pub session_id: String,
+    /// The new level: urgent, high, normal or low.
+    #[arg(value_enum)]
+    pub level: ah_domain_types::SessionPriority,
 }
 
 #[derive(Args, Clone)]
@@ -1139,6 +1156,24 @@ pub async fn handle_session_command(
                 write_stdout_line(format!("cancelled {}", args.session_id))
             }
         }
+        SessionCommands::Priority(args) => {
+            // `PATCH /api/v1/sessions/{id}`: the server owns the change, the
+            // `priority_changed` timeline event and its SSE broadcast. The level
+            // was validated by clap, so nothing invalid is ever sent.
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let session = target
+                .rest_client()
+                .update_session_priority(&args.session_id, args.level)
+                .await?;
+            if json {
+                print_json_value(serde_json::to_value(&session)?)
+            } else {
+                write_stdout_line(format!(
+                    "{} priority {}",
+                    args.session_id, session.session.priority
+                ))
+            }
+        }
         SessionCommands::Resume(args) => {
             // Session-Lifecycle M2: `/resume` now runs the production resume
             // continuation (SessionForker + import_session + resume flags),
@@ -1638,6 +1673,7 @@ fn session_id_slots(
             slots.push(same(&a.rest, &mut a.session_id));
         }
         SessionCommands::Resume(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Priority(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Files(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::File(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Diff(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -4491,6 +4527,9 @@ fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     out.push_str(&format!("Status:    {}\n", session.status));
+    // The user-set priority (`specs/Inbox-Prioritization.md`), shown for every
+    // level so `ah session show` answers what `ah session priority` changed.
+    out.push_str(&format!("Priority:  {}\n", session.priority));
     out.push_str(&format!(
         "Awaiting input: {}\n",
         session.activity.awaiting_input
@@ -5153,6 +5192,7 @@ mod tests {
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
+            priority: Default::default(),
         }
     }
 

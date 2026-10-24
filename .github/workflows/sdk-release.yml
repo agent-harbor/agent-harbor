@@ -55,6 +55,9 @@ on:
         required: false
         type: string
   pull_request:
+    # Never on PRs into `agents`: no CI runs there (branching-policy.md,
+    # operator decision 2026-09-29); tests/agents_branch_ci_contract.py pins it.
+    branches: [dev]
     paths:
       - js-libs/embed/**
       - platform/crates/ah-platform-api/src/third_party/sdk/**

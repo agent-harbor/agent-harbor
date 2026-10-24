@@ -9,8 +9,8 @@
 > (BI2: registration, authentication, storage, grouping; BI2b: the ingest
 > rate limits and the `ah-auth` keyed limiter); BI3 (the operator triage
 > REST and the `ah-breakage-triage` CLI); BI4 (retention, epoch key
-> destruction, the regression rule, metrics) | ☐ Planned:
-> BI5-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
+> destruction, the regression rule, metrics); BI5 (the client runtime behind
+> the `client` feature) | ☐ Planned: BI5b-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and
@@ -91,7 +91,7 @@ It has four parts:
 | Ingest rate limits (`ah-auth` keyed limiter)                           | ✓      | BI2b: `platform/crates/ah-breakage-ingest/src/limits.rs`, `ah-auth` (platform agents @ 1b69ced)        |
 | Operator triage REST and the triage CLI                                | ✓      | BI3: `platform/crates/ah-breakage-ingest/src/triage/`, `src/triage_cli.rs` (platform agents @ 809e4d7) |
 | Retention jobs, regression reopening and service metrics               | ✓      | BI4: `src/retention.rs`, `src/regression.rs`, `src/metrics.rs` (platform agents @ bcb2def)             |
-| Client runtime: configuration, consent gate, outbox, sender, local log | ☐      | BI5                                                                                                    |
+| Client runtime: configuration, consent gate, outbox, sender, local log | ✓      | BI5: `crates/ah-breakage-report/src/client/`, `ah-config-types/src/breakage_reports.rs`                |
 | Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                                                   |
 | Admin WebUI triage page                                                | ☐      | BI6                                                                                                    |
 | End-to-end check and production deployment                             | ☐      | BI7                                                                                                    |
@@ -942,11 +942,12 @@ dry-run = false
 # subsystems = ["account-limits"]
 ```
 
-`enabled`, `endpoint` and `subsystems` are registered as
+`enabled`, `dry-run`, `endpoint` and `subsystems` are registered as
 **security-critical keys** (`security_critical_keys!` in
 `crates/ah-config-types/src/policy_floor.rs`). Under ordinary precedence the
 repository scopes rank above the user scope, so a repository's
-`.agents/config.toml` could otherwise turn reporting on, or point the
+`.agents/config.toml` could otherwise turn reporting on (directly, or with
+`dry-run = false` over the operator's `dry-run = true`), or point the
 endpoint (and with it the installation token) at its own server. The
 declarations use the macro's existing lattices:
 
@@ -954,18 +955,30 @@ declarations use the macro's existing lattices:
   `AbsentFloor::SafeValueIsTheDefault`, so an untrusted (repository) scope
   can turn reporting off but its `true` is clamped to the trusted scopes'
   value;
+- `dry-run`: `Monotonicity::BoolSafe(true)` with
+  `AbsentFloor::LowerScopeStands` (its default `false` is not the safe
+  value), so an untrusted scope can turn a dry run on, never off over a
+  trusted `true` (added in BI5; the first draft named three keys);
 - `endpoint`: `Monotonicity::TrustedScopesOnly`, so an untrusted scope's
   value is ignored (reported as `UntrustedValueIgnored`) and the trusted
   value, or the compiled-in default, stands;
-- `subsystems`: `Monotonicity::GrowIsRelaxing`, so an untrusted scope may
-  only remove entries.
+- `subsystems`: `Monotonicity::GrowIsRelaxing` with
+  `AbsentFloor::LowerScopeStands` (the default is every registered subsystem,
+  the widest list), so an untrusted scope may only remove entries.
+
+Until the hosted ingest origin is decided (Open Question 1), there is no
+compiled-in endpoint (`ah_config_types::breakage_reports::DEFAULT_ENDPOINT`
+is `None`): without a trusted `endpoint` the gate answers `no_endpoint` and
+nothing is sent. The client accepts only an `https://` endpoint, or
+`http://` to a loopback host, without credentials, query or fragment.
 
 The floor is not applied by the generic configuration loader: each consumer
 of a security-critical key resolves it through
 `policy_floor::apply_policy_floor` with the per-scope history, as
 `crates/ah-credentials/src/config.rs` and `crates/ah-cli/src/security_floor.rs`
-do. The client's `ConsentGate` is that consumer for these three keys, and no
-other code reads them.
+do. The client's `ConsentGate` is that consumer for these four keys
+(through `ah_config_types::breakage_reports::resolve_breakage_reports`), and
+no other code reads them.
 
 **Administrator force-off.** The administrator pins the key in the system
 file (or the organization's database layer, which uses the same
@@ -988,7 +1001,8 @@ force-on: consent is per operator and cannot be given by an administrator.
 reporting in that process, in the style of `AH_DISABLE_KEYCHAIN_FALLBACK`. It
 is read by hand: the automatic `AH_*` mapping (`env_overlay` in
 `crates/config-core/src/env.rs`) does not map nested keys. It can only
-disable. `DO_NOT_TRACK=1` is honored the same way.
+disable. `DO_NOT_TRACK=1` is honored the same way (any value other than
+empty, `0` or `false`; Open Question 5).
 
 ### `ah breakage-reports`
 
@@ -1926,8 +1940,8 @@ BI1b adds, in the same crate:
   `SystemClock`, `ReportingClient` (grammar-checked client fields),
   `round_occurrences`, `format_window_start`; see [Aggregation](#aggregation).
 
-Features: `default` (pure), `utoipa`, `test-registry`, and `client`, empty
-until BI5.
+Features: `default` (pure), `utoipa`, `test-registry`, and `client` (BI5,
+below).
 
 The ingest service (BI2) is `platform/crates/ah-breakage-ingest`, a member of
 the platform workspace, with `ah-breakage-report` (feature `utoipa`) and
@@ -2192,6 +2206,80 @@ text, text, text, timestamptz)` (`SECURITY DEFINER`, `search_path`
   edge's result. The checksum manifest gains two lines and its pinned hash
   moves.
 
+The client runtime (BI5), behind the `client` feature (measured on
+`agents` @ `19a13bf3e` plus BI5, reviewed). The feature
+adds the optional dependencies `ah-config-types`, `reqwest`, `tokio` and
+`rand` and nothing else; `uuid` was not needed, since the installation id is
+the service's to draw:
+
+- `ah-config-types/src/breakage_reports.rs`: `BreakageReportsConfig` (the
+  section, in `config-core`'s `SchemaRoot` and the published schema),
+  `BreakageReportsLayer::from_layer_document` (one `config_core::ResolvedLayer`
+  with its loaded tier), `resolve_breakage_reports(layers, enforced)` (the
+  four keys through `apply_policy_floor`; for a pinned key, or a pinned
+  `breakage-reports` table, only the lowest layer naming it is read, so the
+  pin binds even on unmasked layers) and `DEFAULT_ENDPOINT` (`None`).
+  `policy_floor.rs` declares the four keys.
+- `src/client/gate.rs`: `ConsentGate` (`new(layers, enforced,
+kill_switches)`, `decide(receipt)`), `GateDecision` (`mode`, `endpoints`,
+  `subsystems`, `resolved`), `GateMode` (`Send`, `DryRun`, `Off(OffReason)`),
+  `OffReason` (`kill_switch`, `do_not_track`, `enforced_off`, `not_enabled`,
+  `no_consent`, `consent_outdated`, `no_endpoint`, `invalid_endpoint`, in that
+  order of precedence), `KillSwitches` (`from_process_env`, `from_lookup`),
+  `SubsystemFilter` and `Endpoints` (the three routes below the configured
+  report route). A dry run needs no consent receipt, since nothing leaves the
+  host.
+- `src/client/consent.rs`: `CONSENT_TEXT`, `CONSENT_TEXT_VERSION` (1) and
+  `ConsentReceipt` (version and date; one for another version reads as
+  `consent_outdated`).
+- `src/client/credential.rs`: `InstallationToken` (the service's strict
+  grammar, `Debug` redacted, no `Display`, its value read only by the
+  transport), `InstallationRecord` (`token`, `consent`, `stopped`),
+  `InstallationStore` (`installation.json`: a `0700` directory, an exclusively
+  created `0600` temporary file renamed into place, a group- or
+  world-readable file narrowed back to `0600` on read and a widened
+  directory back to `0700` on write, 64 KiB read cap),
+  `StoppedReason` and `default_state_dir`. The stop reason is persisted so a
+  restart does not resend with a refused credential.
+- `src/client/local_log.rs`: `LocalLog` (`append`, `read_lines`, `delete`):
+  the report bytes are copied into the line, not re-serialized; outcomes
+  `accepted`, `duplicate`, `dry_run`, `dropped_queue_full`,
+  `retry_exhausted`, `subsystem_not_allowed`, or a reason code (anything
+  else from the network becomes `unrecognized_reason`); rotation to
+  `log.jsonl.1` before a line would pass 1 MiB.
+- `src/client/outbox.rs`: `Outbox` (the `HourlyAggregator` with the
+  `ReportingClient` and the injected timer; `record` applies the subsystem
+  filter, `preview` returns the canonical bytes of the unsent reports).
+- `src/client/sender.rs`: `Sender` (`decide`, `run_cycle`: sleep to the hour
+  boundary, close the window there so `preview` is final, sleep 0-600 s,
+  decide, `drain`), `register_installation`, `opt_out` (`OptOutReport`,
+  `ServiceDeletion`, `NotDeletedReason`) and `backoff_delay`: uniform in
+  `[max(60, upper / 2), upper]`, `upper = min(120 · 2^retry, 3600)` seconds,
+  which keeps every wait between 1 minute and 1 hour with equal jitter. The
+  24-hour budget covers every retry of one report, `Retry-After` waits
+  included; a `Retry-After` is honoured between 1 minute and 24 hours, so
+  `Retry-After: 0` cannot turn one report into a request every 2 seconds.
+  A transient failure of the re-registration (`429`, `5xx`, no
+  answer) is retried like the report; another refusal stops as
+  `installation_unknown`. A status the spec does not list (a redirect, which
+  is never followed, or `404`) is dropped as `http_<status>`. Every body is
+  validated again at send time. Before every request, and again after each
+  answer, the installation file is read back: if it is gone (an opt-out
+  while a report was being retried), holds another token, is stopped or
+  lacks a current consent receipt, the drain ends (`withdrawn`) with no
+  further request, log line, re-registration or write, so a withdrawal is
+  honoured within one wait and a late save cannot recreate a deleted
+  credential. `opt_out` deletes the local file even when it is malformed or
+  not a regular file.
+- `src/client/transport.rs`: `HttpTransport` (`reqwest`, rustls, no
+  redirects, 10 s connect and 30 s request timeouts, 16 KiB answer cap; only
+  the problem's reason code is read). A loopback endpoint is reached without
+  any proxy, so an `HTTP_PROXY` never sees the token over plain `http://`;
+  other endpoints honour the environment's proxy settings, which see only
+  the TLS tunnel.
+- `src/client/time.rs`: `Timer` (`now_unix`, `sleep`), `SystemTimer`,
+  `RandomSource` (`up_to`), `OsRandom`.
+
 ## Key Integration Tests
 
 All in `crates/ah-breakage-report/tests/`, run with
@@ -2227,6 +2315,31 @@ All in `crates/ah-breakage-report/tests/`, run with
   `test_bi1b_shape_fingerprint_and_group_key_are_canonical` (golden vectors
   for the example and the empty list, computed independently).
 - `aggregate.rs` (BI1b): `test_bi1b_aggregation_is_bounded_per_hour`.
+- `dependency_closure.rs` (BI5): `test_bi5_client_feature_is_the_only_path_to_network`
+  (the manifest's split, the client closure reaching the HTTP stack only
+  through the optional dependencies and never `ah-credentials`, the client
+  sources only under the gated `src/client/`).
+
+The client runtime's (BI5), run with
+`just test-rust-package ah-breakage-report --features client` (the two files
+declare `required-features = ["client"]`), against the loopback fixture
+server of `tests/client_common/mod.rs` (the real validator, scripted
+statuses; justified there, see [Tests and fixtures](#tests-and-fixtures)):
+
+- `client_gate.rs`: `test_bi5_nothing_is_sent_without_consent` (`enabled =
+false`, no receipt, an outdated receipt, `AH_DISABLE_BREAKAGE_REPORTS`,
+  `DO_NOT_TRACK=1`, a dry run, the administrator's pin and a repository's
+  `enabled = true` through the real `config-core` loader: no request, the
+  reports kept for `preview`; then a repository endpoint receives nothing
+  while the trusted one gets every report, the positive control).
+- `client_sender.rs`: `test_bi5_sender_handles_each_status`,
+  `test_bi5_preview_matches_sent_bytes_and_log` (also the rotation at 1 MiB
+  and the 0-10 minute delay of `run_cycle`),
+  `test_bi5_installation_credential_is_private`,
+  `test_bi5_opt_out_deletes_locally_and_works_offline` (also an opt-out
+  during a retry: no request, log line or write after it).
+- `crates/ah-config-types/tests/breakage_reports_floor.rs`:
+  `test_bi5_repo_scope_cannot_enable_or_redirect`.
 
 The ingest service's (BI2), in `platform/crates/ah-breakage-ingest/tests/`, run
 with `just test-rust-package ah-breakage-ingest` against an ephemeral
@@ -2374,8 +2487,8 @@ BI4's, same crate and recipe:
 
 ## Planned Changes
 
-All of this document except BI1, BI1b, BI2, BI2b, BI3 and BI4 is planned
-work. The milestones in
+All of this document except BI1, BI1b, BI2, BI2b, BI3, BI4 and BI5 is
+planned work. The milestones in
 [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org)
 implement it in dependency order:
 
@@ -2389,8 +2502,9 @@ implement it in dependency order:
    implemented); operator triage REST and the triage CLI (BI3, implemented);
    retention, epoch rotation, the regression rule and metrics (BI4, implemented).
 3. **The client (BI5, BI5b).** Configuration keys and the policy floor, the
-   consent gate, the outbox, the sender and the local log (BI5); the
-   daemon's outbox route and `ah breakage-reports` (BI5b).
+   consent gate, the outbox, the sender and the local log (BI5,
+   implemented); the daemon's outbox route and
+   `ah breakage-reports` (BI5b).
 4. **The WebUI page (BI6).**
 5. **End to end and deployment (BI7).** The client runtime against the real
    service, and the live deployment checks.

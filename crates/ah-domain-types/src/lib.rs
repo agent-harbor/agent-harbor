@@ -47,6 +47,7 @@ pub mod secret_patterns;
 pub mod session;
 pub mod session_account;
 pub mod session_event;
+pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;
 pub mod speech_events;
@@ -61,7 +62,8 @@ pub use agent::{
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
     AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
     ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, REMOTE_PROXY_AUTH_HOSTS,
-    REMOTE_PROXY_IDENTITY_HOSTS, REMOTE_PROXY_SESSION_SCOPED_HOSTS, remote_proxy_intercept_hosts,
+    REMOTE_PROXY_GITHUB_COPILOT_HOST, REMOTE_PROXY_IDENTITY_HOSTS,
+    REMOTE_PROXY_SESSION_SCOPED_HOSTS, remote_proxy_intercept_hosts,
     remote_proxy_optional_ca_hosts, remote_proxy_provider_hosts, remote_proxy_relay_hosts,
 };
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
@@ -92,6 +94,7 @@ pub use session_event::{
     PlanEntry, PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
     TokenUsage, TokenUsagePhase, TokenUsageSource,
 };
+pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;
 pub use session_supervision::{
     ActivationPayloadIdentity, ActivationPayloadSource, AhrContinuationCheckpoint, AhrImportMode,

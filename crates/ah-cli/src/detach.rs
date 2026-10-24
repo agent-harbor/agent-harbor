@@ -644,6 +644,11 @@ pub struct DetachableWork {
     /// direct agent launch whose output has a readable one; `None` for every
     /// other command. See [`FinalMessageFormat`].
     pub final_message: Option<FinalMessageFormat>,
+    /// The resolved priority of the session the work creates
+    /// (`specs/Inbox-Prioritization.md`), recorded on the session row the
+    /// detached launcher registers. `None` for a command that takes no
+    /// `--priority`; the row then starts at `normal`.
+    pub priority: Option<ah_domain_types::SessionPriority>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -722,19 +727,84 @@ where
     result
 }
 
-/// The detached half of [`run_detachable`].
-async fn hand_off(work: DetachableWork) -> Result<()> {
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let report_store = crate::session_report::launch_reports_dir();
-    let report_path = ah_core::session_report_file::session_report_file(&session_id);
-    let run_dir = detached_run_dir(&session_id)?;
-    std::fs::create_dir_all(&run_dir)
-        .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
+/// The session row role of a launch the shared detach helper handed to a
+/// detached child.
+pub const DETACHED_LAUNCH_ROLE: &str = "detached-launch";
+
+/// The session row role of a **recorded foreground** agent launch
+/// (`ah <agent>` / `ah session new` without `--detach`).
+///
+/// Its own role rather than [`DETACHED_LAUNCH_ROLE`], because the row is read
+/// by people and agents and "detached" would be false; the daemon treats both
+/// as CLI run parents that own their task's lifetime
+/// (`ah_rest_server::executor`, `final_task_status_from_session_records`).
+pub const FOREGROUND_LAUNCH_ROLE: &str = "foreground-launch";
+
+/// What the session a launch registers records about the launch: the facts a
+/// [`DetachableWork`] carries, owned, so the foreground path can register the
+/// same row after the work itself has been handed to [`run_detachable`].
+#[derive(Debug, Clone)]
+pub struct LaunchSession {
+    /// The command, as it is spelled (`claude`, `codex`, …).
+    pub unit: &'static str,
+    /// One line describing the work, for the session row's prompt.
+    pub summary: String,
+    /// The checkout the launch was started from.
+    pub repo_root: Option<PathBuf>,
+    /// The agent, for the row's agent configuration.
+    pub agent: Option<AgentSoftware>,
+    /// The `--branch` the work runs in, when it names one.
+    pub branch: Option<String>,
+    /// The resolved priority the session starts at
+    /// (`specs/Inbox-Prioritization.md`, Session Priority).
+    pub priority: ah_domain_types::SessionPriority,
+}
+
+impl DetachableWork {
+    /// The session facts of this work, for [`register_launch_session`].
+    #[must_use]
+    pub fn launch_session(&self) -> LaunchSession {
+        LaunchSession {
+            unit: self.command.name,
+            summary: self.summary.clone(),
+            repo_root: self.repo_root.clone(),
+            agent: self.agent,
+            branch: self.branch.clone(),
+            priority: self.priority.unwrap_or_default(),
+        }
+    }
+}
+
+/// Register `session_id` as the session of `launch` in the caller's daemon
+/// database, with `role`, and return the handle that settles it.
+///
+/// The one registrar of a launch's session row, shared by the detached launcher
+/// ([`hand_off`]) and a recorded foreground launch
+/// (`crate::agent_launchers`), so the row a session's priority, prompt and
+/// workspace live on is written the same way whichever way the launch runs.
+/// Best-effort like [`crate::run_sessions::RunSessions::register_launch`]: a
+/// row that cannot be written is reported, never fatal to the launch.
+///
+/// `start_daemon` is whether the launch will talk to the local daemon at all.
+/// When it will, the daemon is started first (see below); when it will not —
+/// a foreground `--no-monitoring` launch, whose recorder never dials the
+/// daemon — starting one here would leave a daemon behind that the launch
+/// never asked for.
+///
+/// When starting it fails, the returned [`LaunchRegistration`] says how long
+/// the attempt took, so a recorder about to dial the same daemon can be told
+/// not to repeat it ([`LaunchRegistration::daemon_unreachable_after`]).
+pub async fn register_launch_session(
+    launch: &LaunchSession,
+    session_id: &str,
+    role: &'static str,
+    start_daemon: bool,
+) -> LaunchRegistration {
     // A `--branch` launch runs in the branch's working copy, so that — and the
     // provider that made it — is what the session records. A branch this host
-    // does not know is left to the child, which refuses it with the shared
+    // does not know is left to the launch, which refuses it with the shared
     // branch resolution's own message; this lookup only reads.
-    let branch_workspace = match work.branch.as_deref() {
+    let branch_workspace = match launch.branch.as_deref() {
         Some(branch) => crate::rest_branch_cmd::recorded_branch_workspace(branch)
             .await
             .unwrap_or_else(|error| {
@@ -749,47 +819,186 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     let workspace = branch_workspace
         .as_ref()
         .map(|branch| PathBuf::from(&branch.exec_path))
-        .or_else(|| work.repo_root.clone())
+        .or_else(|| launch.repo_root.clone())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
     // The local daemon must be up BEFORE the session row is written: its startup
-    // sweep stops every `running` row it finds, and the child's recorder would
+    // sweep stops every `running` row it finds, and the launch's recorder would
     // otherwise be what starts it — seconds after this row exists, so the sweep
     // would stop the session being launched. See
     // `crate::rest_cli::ensure_local_daemon_started`. Skipped for a Direct API
     // launch, which bypasses the local daemon by specification
     // (`specs/Remote-Mode.md` §4), and best-effort otherwise: a daemon that
-    // cannot start fails the child with its own, better error.
-    if crate::rest_cli::direct_api_base_url_for(&Default::default()).is_none() {
+    // cannot start fails the launch with its own, better error.
+    let mut daemon_unreachable_after = None;
+    if start_daemon && crate::rest_cli::direct_api_base_url_for(&Default::default()).is_none() {
+        let attempt_started = Instant::now();
         if let Err(error) = crate::rest_cli::ensure_local_daemon_started().await {
             tracing::warn!(
-                "could not start the local daemon before registering the detached session: \
+                "could not start the local daemon before registering the launch's session: \
                  {error:#}"
             );
+            daemon_unreachable_after = Some(attempt_started.elapsed());
         }
     }
 
-    // Registered BEFORE the child is spawned, so the id the coordinates name
-    // resolves from the moment they are printed rather than whenever the child
-    // gets round to it.
-    let sessions = crate::run_sessions::RunSessions::open(&session_id).await;
+    let sessions = crate::run_sessions::RunSessions::open(session_id).await;
     if let Some(sessions) = sessions.as_ref() {
         sessions
             .register_launch(&crate::run_sessions::LaunchRunDescriptor {
-                unit: work.command.name,
-                role: "detached-launch",
+                unit: launch.unit,
+                role,
                 worker_noun: "workers",
-                prompt: launch_prompt(work.command.name, &work.summary),
+                prompt: launch_prompt(launch.unit, &launch.summary),
                 workspace_path: &workspace,
                 workspace_provider: branch_workspace
                     .as_ref()
                     .map(|branch| branch.provider.as_str()),
-                agent: work.agent,
+                agent: launch.agent,
                 workers: &[],
+                priority: launch.priority,
             })
             .await;
     }
+    LaunchRegistration {
+        sessions,
+        workspace,
+        daemon_unreachable_after,
+    }
+}
+
+/// What [`register_launch_session`] did.
+pub struct LaunchRegistration {
+    sessions: Option<crate::run_sessions::RunSessions>,
+    workspace: PathBuf,
+    daemon_unreachable_after: Option<Duration>,
+}
+
+impl LaunchRegistration {
+    /// The handle that settles the registered row, or `None` when no row could
+    /// be written.
+    #[must_use]
+    pub fn registered(self) -> Option<crate::run_sessions::RunSessions> {
+        self.sessions
+    }
+
+    /// The registered row's handle, borrowed.
+    #[must_use]
+    pub fn sessions(&self) -> Option<&crate::run_sessions::RunSessions> {
+        self.sessions.as_ref()
+    }
+
+    /// The working copy the registered row records as the session's
+    /// workspace (the `--branch`'s working copy, else the checkout, else the
+    /// current directory).
+    #[must_use]
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// How long the failed attempt to start the local daemon took, when the
+    /// registration asked for the daemon and could not get it.
+    ///
+    /// A recorded foreground launch hands this to its recorder
+    /// (`ah_tui::record::RecordArgs::daemon_unreachable_after`), whose daemon
+    /// client would otherwise run the same failing discovery again — the same
+    /// respawn attempts against the same PID file and sockets — before the
+    /// agent's first event, doubling the time a launch waits for a daemon that
+    /// cannot start.
+    #[must_use]
+    pub fn daemon_unreachable_after(&self) -> Option<Duration> {
+        self.daemon_unreachable_after
+    }
+}
+
+/// Settle the session row a **foreground** launch registered with
+/// [`register_launch_session`], once its work has returned.
+///
+/// The row alone: a foreground launch started no stored report and its caller
+/// is holding the terminal, so there is no `session.finished` to publish for
+/// it. The daemon also settles the row when the launch's recorder drains
+/// cleanly; this is what settles it when the recorder did not get that far.
+pub async fn settle_launch_session(
+    sessions: Option<&crate::run_sessions::RunSessions>,
+    session_id: &str,
+    outcome: TerminalOutcome,
+) {
+    settle_session_row(sessions, session_id, outcome).await;
+}
+
+/// Settle the session row a foreground launch registered as `stopped`: the
+/// launch was told to terminate (a signal) before its agent reached an outcome.
+/// An operator's `stopped` / `cancelled` is kept, as by
+/// [`settle_launch_session`].
+pub async fn settle_stopped_launch_session(
+    sessions: Option<&crate::run_sessions::RunSessions>,
+    session_id: &str,
+) {
+    let Some(sessions) = sessions else {
+        return;
+    };
+    if operator_stopped(Some(sessions)).await {
+        sessions.reconcile_parent_task(session_id).await;
+    } else {
+        sessions.stop_run().await;
+    }
+}
+
+/// Write a run's terminal status to its session row — unless an operator
+/// already stopped it, which it keeps — and reconcile its task.
+async fn settle_session_row(
+    sessions: Option<&crate::run_sessions::RunSessions>,
+    session_id: &str,
+    outcome: TerminalOutcome,
+) {
+    let Some(sessions) = sessions else {
+        return;
+    };
+    if operator_stopped(Some(sessions)).await {
+        sessions.reconcile_parent_task(session_id).await;
+    } else {
+        // Children before parents, enforced inside `finish_run`
+        // (`specs/Task-Resource-Management.md` §6).
+        sessions.finish_run(outcome, true).await;
+    }
+}
+
+/// Whether an operator already stopped or cancelled the run's session.
+///
+/// `ah session stop` signals the launch's process tree, which then ends with an
+/// error of its own; settling on that error would rewrite the operator's
+/// `stopped` as `failed`.
+async fn operator_stopped(sessions: Option<&crate::run_sessions::RunSessions>) -> bool {
+    match sessions {
+        Some(sessions) => matches!(
+            sessions.run_status().await.as_deref(),
+            Some("stopped" | "stopping" | "cancelled")
+        ),
+        None => false,
+    }
+}
+
+/// The detached half of [`run_detachable`].
+async fn hand_off(work: DetachableWork) -> Result<()> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let report_store = crate::session_report::launch_reports_dir();
+    let report_path = ah_core::session_report_file::session_report_file(&session_id);
+    let run_dir = detached_run_dir(&session_id)?;
+    std::fs::create_dir_all(&run_dir)
+        .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
+    // Registered BEFORE the child is spawned, so the id the coordinates name
+    // resolves from the moment they are printed rather than whenever the child
+    // gets round to it.
+    let registration = register_launch_session(
+        &work.launch_session(),
+        &session_id,
+        DETACHED_LAUNCH_ROLE,
+        true,
+    )
+    .await;
+    let workspace = registration.workspace().to_path_buf();
+    let sessions = registration.registered();
     if let Err(error) =
         report_store
             .as_deref()
@@ -1071,13 +1280,7 @@ async fn publish_terminal_state(
     // error of its own, and settling on that error would rewrite the operator's
     // `stopped` as `failed`. The run is reported as cancelled, which is what
     // happened to it.
-    let operator_stopped = match sessions {
-        Some(sessions) => matches!(
-            sessions.run_status().await.as_deref(),
-            Some("stopped" | "stopping" | "cancelled")
-        ),
-        None => false,
-    };
+    let operator_stopped = operator_stopped(sessions).await;
     let outcome = if operator_stopped {
         TerminalOutcome::Cancelled
     } else {
@@ -1132,13 +1335,7 @@ async fn publish_terminal_state(
     {
         channel.publish_finished(&finished).await;
     }
-    if let Some(sessions) = sessions.filter(|_| !operator_stopped) {
-        // Children before parents, enforced inside `finish_run`
-        // (`specs/Task-Resource-Management.md` §6).
-        sessions.finish_run(outcome, true).await;
-    } else if let Some(sessions) = sessions {
-        sessions.reconcile_parent_task(session_id).await;
-    }
+    settle_session_row(sessions, session_id, outcome).await;
 }
 
 /// What a detached run's settlement reads from its result and its log.
@@ -2413,5 +2610,112 @@ mod tests {
         let mut child = spawned.expect("spawn a process that exits immediately");
         child.wait().expect("reap it");
         child
+    }
+
+    /// A registered foreground-launch row in a fresh daemon database, and a
+    /// second connection to read it back through.
+    async fn launch_row(
+        directory: &tempfile::TempDir,
+        session_id: &str,
+    ) -> (crate::run_sessions::RunSessions, ah_local_db::Database) {
+        let path = directory.path().join("daemon.sqlite");
+        let sessions = crate::run_sessions::RunSessions::with_database_path(&path, session_id)
+            .await
+            .expect("open the daemon database");
+        sessions
+            .register_launch(&crate::run_sessions::LaunchRunDescriptor {
+                unit: "agent start",
+                role: FOREGROUND_LAUNCH_ROLE,
+                worker_noun: "workers",
+                prompt: "a launch told to stop".to_string(),
+                workspace_path: directory.path(),
+                workspace_provider: None,
+                agent: None,
+                workers: &[],
+                priority: ah_domain_types::SessionPriority::High,
+            })
+            .await;
+        let database =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("reopen the daemon database");
+        (sessions, database)
+    }
+
+    async fn status_and_end(
+        database: &ah_local_db::Database,
+        session_id: &str,
+    ) -> (String, Option<String>, ah_domain_types::SessionPriority) {
+        let tenant = ah_local_db::TenantContext::default();
+        let row = ah_local_db::SessionStore::new(database.pool(), &tenant)
+            .get(session_id)
+            .await
+            .expect("read the row")
+            .expect("the row is registered");
+        (row.status, row.ended_at, row.priority)
+    }
+
+    /// A launch told to stop settles its live row `stopped`, with an end
+    /// time and its level kept; with no row handle it does nothing.
+    ///
+    /// Real SQLite, read back through a second connection.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[tokio::test]
+    async fn test_settle_stopped_launch_session_stops_a_live_row() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let session_id = "6f1e5b0e-0000-4000-8000-0000000000b2";
+        let (sessions, database) = launch_row(&directory, session_id).await;
+        assert_eq!(
+            status_and_end(&database, session_id).await.0,
+            "running",
+            "vacuity: the registered row is live"
+        );
+
+        settle_stopped_launch_session(None, session_id).await;
+        assert_eq!(
+            status_and_end(&database, session_id).await.0,
+            "running",
+            "without a row handle nothing is written"
+        );
+
+        settle_stopped_launch_session(Some(&sessions), session_id).await;
+        let (status, ended_at, priority) = status_and_end(&database, session_id).await;
+        assert_eq!(status, "stopped");
+        assert!(ended_at.is_some(), "a stopped row records when it ended");
+        assert_eq!(priority, ah_domain_types::SessionPriority::High);
+    }
+
+    /// An operator's `stopped` or `cancelled`, written before the launch was
+    /// signalled, is kept by the launch's own settlement: same status, same end
+    /// time (`stopped` would otherwise be written again with a new one, and a
+    /// `cancelled` rewritten as `stopped`).
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[tokio::test]
+    async fn test_settle_stopped_launch_session_keeps_an_operators_status() {
+        for operators in ["stopped", "cancelled"] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let session_id = "6f1e5b0e-0000-4000-8000-0000000000b3";
+            let (sessions, database) = launch_row(&directory, session_id).await;
+            let ended = "2026-10-18T00:00:00+00:00";
+            ah_local_db::SessionStore::new(database.pool(), &ah_local_db::TenantContext::default())
+                .update_status(session_id, operators, Some(ended))
+                .await
+                .expect("the operator's write");
+
+            settle_stopped_launch_session(Some(&sessions), session_id).await;
+
+            let (status, ended_at, _) = status_and_end(&database, session_id).await;
+            assert_eq!(
+                (status.as_str(), ended_at.as_deref()),
+                (operators, Some(ended)),
+                "the operator's {operators} is kept as written"
+            );
+        }
     }
 }

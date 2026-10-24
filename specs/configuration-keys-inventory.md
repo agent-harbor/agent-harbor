@@ -167,6 +167,24 @@ applied after configuration is merged and the execution engine resolved.
 
 **Subsystem Config Type**: `ManagerConfig`
 
+### 4b-inbox. Inbox Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`
+
+Configuration keys (under the `[inbox]` section):
+
+- `inbox.default-priority` (enum string: `urgent`|`high`|`normal`|`low`) - Priority of a session created without one. Forks and child sessions inherit their parent's level instead.
+  - **CLI**: `--priority <level>` on `ah task`, `ah agent start`, `ah session new` and the direct launchers · **Env**: `AH_PRIORITY` · **REST**: `priority` on `CreateTaskRequest`
+  - **Default**: `normal`, applied after merge.
+  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Session Priority")
+
+Precedence: CLI flag > `AH_PRIORITY` env > config file (repo-user/repo/user/system).
+Declared as `Option<SessionPriority>` in clap (no `default_value`). The schema types the
+value as a string; `crate::session_priority` in `ah-cli` validates every layer and names
+the layer that holds an invalid level.
+
+**Subsystem Config Type**: `InboxConfig`
+
 ### 4c. Extensions Configuration (ah-config-types, ah-cli, ah-extensions crates)
 
 **Primary Crates**: `ah-config-types`, `ah-cli`, `ah-extensions`
@@ -345,6 +363,31 @@ Configuration keys (re-read on every scheduler tick):
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
 
 **Subsystem Config Type**: `AccountLimitsConfig`
+
+### 6c. Breakage Reports (ah-config-types, ah-breakage-report crates)
+
+**Primary Crate**: `ah-config-types` (`BreakageReportsConfig`, `resolve_breakage_reports`);
+consumed only by `ah-breakage-report`'s `client` feature (`client::ConsentGate`), which the
+device daemon runs (milestone BI5b)
+
+Configuration keys (all security-critical; a repository scope may only make them stricter):
+
+- `breakage-reports.enabled` (boolean, default `false`) - Send breakage reports to the Agent
+  Harbor maintainers; needs the operator's consent receipt as well. Pinnable off with
+  `enforced = ["breakage-reports.enabled"]`
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys", Configuration.md
+    §"`[breakage-reports]` Section"
+- `breakage-reports.dry-run` (boolean, default `false`) - Build, aggregate and log, never send
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys"
+- `breakage-reports.endpoint` (string, no default yet) - The ingest report route; trusted
+  scopes only
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys", §"Open Questions" (1)
+- `breakage-reports.subsystems` (array of strings, default every registered subsystem) -
+  Subsystems allowed to report
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys"
+- ENV (read by hand, disable only): `AH_DISABLE_BREAKAGE_REPORTS` (any value), `DO_NOT_TRACK=1`
+
+**Subsystem Config Type**: `BreakageReportsConfig`
 
 ### Fleet Configuration
 

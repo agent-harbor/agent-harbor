@@ -122,6 +122,7 @@ pub mod session_id_resolve;
 pub mod session_import;
 pub mod session_join;
 pub mod session_migrate_cmd;
+pub mod session_priority;
 pub mod session_progress;
 pub mod session_report;
 pub mod session_settle;

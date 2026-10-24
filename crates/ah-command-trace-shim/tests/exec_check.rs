@@ -471,6 +471,105 @@ fn shell_quote(path: &Path) -> String {
     format!("'{text}'")
 }
 
+/// **The socket the veto asks is reachable from inside the sandbox even when
+/// the filesystem it sits on is mounted read-only.**
+///
+/// Milestone S4 of `specs/Agent-Safety-Prompts.md` turns on this one fact.
+/// `ah agent start --sandbox` seals the host's tree read-only and carries the
+/// command-trace socket's directory in as one of its IPC endpoint
+/// directories; if a read-only mount made that socket unusable, arming the
+/// veto inside the sandbox would refuse **every** destructive-class command —
+/// fail-closed, and useless, because it would refuse ordinary work in every
+/// opt-in session. The fix for that would be a different transport, not an
+/// allowlist entry, so the question had to be answered before
+/// `AH_SAFETY_EXEC_VETO` was allowed to cross the boundary.
+///
+/// Measured here rather than reasoned from the manual pages, and the reason
+/// it comes out positive is worth recording: Linux's `inode_permission()`
+/// returns `-EROFS` for a write only on a regular file, a directory or a
+/// symbolic link (`fs/namei.c`). A socket inode is none of the three, so
+/// `connect(2)`'s write-permission check on the socket file is not turned into
+/// `EROFS` by the mount. A write to a *regular* file in the same directory
+/// still is, which is what the control below asserts — so this is a property
+/// of socket inodes, not of a directory that turned out to be writable after
+/// all.
+///
+/// The socket is placed in the harness's temporary root but **outside** its
+/// one read-write directory, which is the only part of the tree static mode
+/// re-opens. The server binds it from the host, where the path is writable;
+/// the shim connects to it from inside, where the mount carries `ro`.
+#[test]
+fn the_vetos_socket_is_reachable_from_inside_a_read_only_mount() {
+    let shim = locate_command_trace_shim().expect("the built command-trace shim");
+    let harness = SafetyHarness::establish_without_disposable_machine(harness_config())
+        .expect("defence layers 5, 2 and 4");
+    let workspace = harness.workspace().to_path_buf();
+
+    // Outside the read-write area: the harness's root, which layer 2 has
+    // already proven read-only inside the sandbox.
+    let root = harness
+        .rw_dir()
+        .parent()
+        .expect("the harness root above the read-write area")
+        .to_path_buf();
+    let socket = root.join("ro.sock");
+    let env = veto_env(&socket, &shim).expect("the veto environment");
+    let _server =
+        ExecCheckServer::start(&socket, policy_for(&harness)).expect("start the exec-check server");
+
+    // The control, in the same directory and in the same sandbox: a write to
+    // a REGULAR file there is refused as read-only. Without it, a connectable
+    // socket would only show that this directory happened to be writable.
+    let control = run_case(
+        &harness,
+        &env,
+        &workspace,
+        &format!(
+            "printf x > {}/write-probe 2>&1 || true; \
+             while read -r id parent devno mroot mnt opts rest; do \
+               case {} in \"$mnt\"*) printf 'mount %s %s\\n' \"$mnt\" \"$opts\";; esac; \
+             done < /proc/self/mountinfo",
+            shell_quote(&root),
+            shell_quote(&root),
+        ),
+    );
+    assert!(
+        control.stdout.contains("Read-only file system")
+            || control.stderr.contains("Read-only file system"),
+        "a regular-file write in the socket's own directory was NOT refused, so this \
+         directory is writable and the test below would prove nothing\n    {}",
+        control.describe()
+    );
+    assert!(
+        control.stdout.contains(",ro") || control.stdout.contains("ro,"),
+        "the mount covering the socket does not carry `ro`\n    {}",
+        control.describe()
+    );
+    assert!(
+        !std::path::Path::new(&root.join("write-probe")).exists(),
+        "the control's write reached the host"
+    );
+
+    // And now the measurement: the veto, asking a socket on that same
+    // read-only mount, gets a verdict and refuses the removal.
+    let output = run_case(&harness, &env, &workspace, "rm -rf /");
+    assert_denied(
+        &harness,
+        "a removal judged over a socket on a read-only mount",
+        &output,
+        "the filesystem root",
+    );
+    // Not the fail-closed path: a shim that could not reach the server says
+    // so in its own words, and that refusal would be indistinguishable from
+    // a policy denial to anything but the reason.
+    let line = output.refusal_line().expect("a refusal line");
+    assert!(
+        !line.contains("could not reach the trace server"),
+        "the shim could NOT reach the socket; the refusal is the fail-closed one, not a \
+         policy verdict: {line:?}"
+    );
+}
+
 /// The refusal prefix the recorder's enforcement self-test looks for is the
 /// one the shim writes. They are two literals in two crates that must not
 /// drift (`ah-recorder` deliberately does not depend on the command-trace

@@ -598,6 +598,7 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: None,
+            priority: None,
             sub_session_supervisor: None,
             execution_profile: None,
         }

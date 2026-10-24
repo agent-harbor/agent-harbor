@@ -540,7 +540,8 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::LinkSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => 0,
+        | SessionEvent::SessionAccountSwitched(_)
+        | SessionEvent::PriorityChanged(_) => 0,
     }
 }
 

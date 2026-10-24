@@ -32,7 +32,9 @@ pub mod validation;
 pub mod workflow;
 
 pub use account_limits::*;
-pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
+pub use ah_domain_types::{
+    AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
+};
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
@@ -175,6 +177,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
+            SessionPriorityChangedEvent,
+            ah_domain_types::SessionPriority,
+            UpdateSessionRequest,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,

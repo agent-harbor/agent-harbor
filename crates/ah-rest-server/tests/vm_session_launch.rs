@@ -1766,6 +1766,7 @@ fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 
