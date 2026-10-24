@@ -28,8 +28,8 @@ use crate::contract::{
 use crate::error::GuiAssertError;
 use crate::requests::{
     AppLaunchRequest, CaptureTarget, ClickRequest, DragRequest, ElementAction, ElementQuery,
-    OcrRequest, ScrollRequest, ScrollUnit, SessionStartRequest, TreeScope, VerbCall, VerbClass,
-    VisionSegmentRequest, WindowsQuery,
+    OcrRequest, OcrSource, ScrollRequest, ScrollUnit, SessionStartRequest, TreeScope, VerbCall,
+    VerbClass, VisionSegmentRequest, WindowsQuery,
 };
 use crate::serve::{ReadyInfo, ServeConnection, ServeEndpoint, ServeEvent, ShutdownSummary};
 use crate::transport::{RawOutcome, interpret};
@@ -420,8 +420,49 @@ impl GuiAssert {
         Ok(self.call_typed::<RecordingsData>(&VerbCall::recordings())?.recordings)
     }
 
+    /// `ocr`. A capture of [`CaptureTarget::PrimaryDisplay`] is sent as
+    /// `--display <id>` of the session's primary display (`displays`):
+    /// GuiAssert's `ocr` requires one of `--display` / `--window` /
+    /// `--region` with `--out` and refuses none (exit 2 /
+    /// `missing-argument`; GuiAssert `Desktop-Substrate.md` §7.5, the `ocr`
+    /// row), whereas the contract's capture verbs default to the primary
+    /// display (§7.5, "Capture"). Agent Harbor's `ah desktop ocr` without
+    /// `--region` / `--app` reads the whole primary screen on the native
+    /// path, so the binding resolves the default itself (GuiAssert
+    /// `Desktop-Substrate.milestones.org`, GS13 spec request (a)).
     pub fn ocr(&self, request: &OcrRequest) -> Result<OcrData, GuiAssertError> {
-        self.call_typed(&VerbCall::ocr(request))
+        match &request.source {
+            OcrSource::Capture {
+                target: CaptureTarget::PrimaryDisplay,
+                out,
+            } => {
+                let target = CaptureTarget::Display(self.primary_display()?.id);
+                self.call_typed(&VerbCall::ocr(&OcrRequest {
+                    source: OcrSource::Capture {
+                        target,
+                        out: out.clone(),
+                    },
+                    languages: request.languages.clone(),
+                }))
+            }
+            _ => self.call_typed(&VerbCall::ocr(request)),
+        }
+    }
+
+    /// The session's primary display (`Display.primary`), not-found when
+    /// `displays` reports none.
+    pub fn primary_display(&self) -> Result<Display, GuiAssertError> {
+        self.displays()?
+            .into_iter()
+            .find(|d| d.primary)
+            .ok_or_else(|| GuiAssertError::NotFound {
+                verb: "displays".to_string(),
+                object: crate::error::NotFoundObject::Display,
+                message: format!(
+                    "the session `{}` reports no primary display to capture",
+                    self.session()
+                ),
+            })
     }
 
     pub fn tree(

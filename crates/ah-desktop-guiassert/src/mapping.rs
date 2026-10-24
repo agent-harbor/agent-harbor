@@ -14,13 +14,15 @@ use crate::requests::ElementAction;
 
 /// A GuiAssert node as Agent Harbor's canonical [`AccessibilityNode`].
 ///
-/// Paths, roles and states are GuiAssert's own: a path read through the
-/// GuiAssert substrate is only ever handed back to it. A node with no name
-/// gets the empty name Agent Harbor's shape requires.
+/// Paths and states are GuiAssert's own: a path read through the GuiAssert
+/// substrate is only ever handed back to it, and GuiAssert's state names are
+/// the AT-SPI ones Agent Harbor's shape already uses. The **role** is
+/// translated into Agent Harbor's documented role vocabulary ([`ah_role`]).
+/// A node with no name gets the empty name Agent Harbor's shape requires.
 pub fn accessibility_node(node: &Node) -> AccessibilityNode {
     AccessibilityNode {
         path: node.path.clone(),
-        role: node.role.clone(),
+        role: ah_role(node),
         name: node.name.clone().unwrap_or_default(),
         states: node.states.clone(),
         value: node.value.clone(),
@@ -29,6 +31,82 @@ pub fn accessibility_node(node: &Node) -> AccessibilityNode {
         actions: node.actions.clone(),
         children: node.children.iter().map(accessibility_node).collect(),
     }
+}
+
+/// GuiAssert's normalized roles and Agent Harbor's spelling of each (see
+/// [`ah_role`]). A protected `text-field` is `password text` instead.
+const ROLES: &[(&str, &str)] = &[
+    ("application", "application"),
+    ("window", "frame"),
+    ("dialog", "dialog"),
+    ("button", "push button"),
+    ("checkbox", "check box"),
+    ("radio", "radio button"),
+    ("text-field", "text"),
+    ("text-area", "text"),
+    ("label", "label"),
+    ("link", "link"),
+    ("menu", "menu"),
+    ("menu-item", "menu item"),
+    ("list", "list"),
+    ("list-item", "list item"),
+    ("table", "table"),
+    ("row", "table row"),
+    ("cell", "table cell"),
+    ("tab", "page tab"),
+    ("tab-list", "page tab list"),
+    ("tree", "tree"),
+    ("tree-item", "tree item"),
+    ("combo-box", "combo box"),
+    ("slider", "slider"),
+    ("scroll-area", "scroll pane"),
+    ("toolbar", "tool bar"),
+    ("image", "image"),
+    ("group", "panel"),
+];
+
+/// Agent Harbor's spelling of a protected text field.
+const PASSWORD_TEXT: &str = "password text";
+
+/// The role of a GuiAssert node in Agent Harbor's role vocabulary.
+///
+/// `ah desktop` documents its roles in the AT-SPI spellings (`push button`,
+/// `text`, `frame`; `specs/Computer-Use/Computer-Use.md` § "macOS specifics",
+/// and `ah desktop find --role`), and the native macOS reader translates
+/// `AXRole`s into the same spellings (`desktop::macos_substrate::
+/// normalize_role`), so scripts and assertions are portable across
+/// platforms. GuiAssert reports its own normalized vocabulary (GuiAssert
+/// `Desktop-Substrate.md` §7.5, "Accessibility"); translating it here keeps
+/// `ah desktop`'s output the same on both substrates. The table ([`ROLES`])
+/// follows the macOS translation where the two overlap. A protected text
+/// field is `password text` (as on AT-SPI and on macOS); a role GuiAssert
+/// calls `unknown`, or one this table does not know, keeps the platform's own
+/// role name (`Node.nativeRole`), else GuiAssert's.
+pub fn ah_role(node: &Node) -> String {
+    if node.role == "text-field" && node.states.iter().any(|s| s == "protected") {
+        return PASSWORD_TEXT.to_string();
+    }
+    match ROLES.iter().find(|(contract, _)| *contract == node.role) {
+        Some((_, ah)) => (*ah).to_string(),
+        None if !node.native_role.is_empty() => node.native_role.clone(),
+        None => node.role.clone(),
+    }
+}
+
+/// The GuiAssert roles whose nodes [`ah_role`] can spell `ah_role_name`
+/// (case-insensitive), for passing an Agent Harbor `--role` filter to
+/// GuiAssert's `find`. `text` is both `text-field` and `text-area`; `password
+/// text` is `text-field` (the caller keeps only the protected ones). Empty
+/// for a name that is not in Agent Harbor's vocabulary.
+pub fn contract_roles(ah_role_name: &str) -> Vec<&'static str> {
+    if ah_role_name.eq_ignore_ascii_case(PASSWORD_TEXT) {
+        return vec!["text-field"];
+    }
+    ROLES
+        .iter()
+        .filter(|(_, ah)| ah.eq_ignore_ascii_case(ah_role_name))
+        .map(|(contract, _)| *contract)
+        .collect()
 }
 
 /// An Agent Harbor action name (`ah desktop action <path> <name>`,
@@ -250,10 +328,92 @@ mod tests {
         .unwrap();
         let ah = accessibility_node(&node);
         assert_eq!(ah.path, "/app[1]/window[0]");
+        assert_eq!(ah.role, "frame", "the role is Agent Harbor's");
+        assert_eq!(ah.children[0].role, "label");
+        assert_eq!(
+            ah.children[0].path, "/app[1]/window[0]/label[0]",
+            "the path keeps GuiAssert's roles"
+        );
         assert_eq!(ah.name, "");
         assert_eq!(ah.bounds, Some([1.0, 2.0, 3.0, 4.0]));
         assert_eq!(ah.children[0].text.as_deref(), Some("Status"));
         assert_eq!(ah.children[0].bounds, None);
+    }
+
+    fn node_with(role: &str, native: &str, states: &[&str]) -> Node {
+        serde_json::from_value(serde_json::json!({
+            "path": "/app[1]/x[0]", "role": role, "nativeRole": native,
+            "name": null, "value": null, "text": null, "description": null,
+            "bounds": null, "states": states, "actions": [], "childCount": 0,
+            "children": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn roles_are_translated_into_agent_harbors_atspi_vocabulary() {
+        // The spellings `ah desktop` documents and its native readers emit
+        // (Computer-Use.md; `macos_substrate::normalize_role`).
+        for (contract, ah) in [
+            ("application", "application"),
+            ("window", "frame"),
+            ("dialog", "dialog"),
+            ("button", "push button"),
+            ("checkbox", "check box"),
+            ("radio", "radio button"),
+            ("text-field", "text"),
+            ("text-area", "text"),
+            ("label", "label"),
+            ("link", "link"),
+            ("menu", "menu"),
+            ("menu-item", "menu item"),
+            ("list", "list"),
+            ("list-item", "list item"),
+            ("table", "table"),
+            ("row", "table row"),
+            ("cell", "table cell"),
+            ("tab", "page tab"),
+            ("tab-list", "page tab list"),
+            ("tree", "tree"),
+            ("tree-item", "tree item"),
+            ("combo-box", "combo box"),
+            ("slider", "slider"),
+            ("scroll-area", "scroll pane"),
+            ("toolbar", "tool bar"),
+            ("image", "image"),
+            ("group", "panel"),
+        ] {
+            assert_eq!(
+                ah_role(&node_with(contract, "native", &[])),
+                ah,
+                "{contract}"
+            );
+        }
+        assert_eq!(
+            ah_role(&node_with("text-field", "password text", &["protected"])),
+            "password text"
+        );
+        // `unknown` keeps the platform's name; a role of a later contract
+        // minor with no native name stays as GuiAssert spelled it.
+        assert_eq!(ah_role(&node_with("unknown", "terminal", &[])), "terminal");
+        assert_eq!(ah_role(&node_with("meter", "", &[])), "meter");
+    }
+
+    #[test]
+    fn agent_harbor_role_filters_name_the_guiassert_roles_they_match() {
+        assert_eq!(contract_roles("push button"), vec!["button"]);
+        assert_eq!(contract_roles("Push Button"), vec!["button"]);
+        assert_eq!(contract_roles("text"), vec!["text-field", "text-area"]);
+        assert_eq!(contract_roles("password text"), vec!["text-field"]);
+        assert_eq!(contract_roles("frame"), vec!["window"]);
+        assert_eq!(contract_roles("panel"), vec!["group"]);
+        // Not Agent Harbor's vocabulary (GuiAssert's own spelling included).
+        assert!(contract_roles("text-field").is_empty());
+        assert!(contract_roles("teleporter").is_empty());
+        // Every translation is invertible.
+        for (contract, ah) in ROLES {
+            assert!(contract_roles(ah).contains(contract), "{ah}");
+        }
     }
 
     #[test]
