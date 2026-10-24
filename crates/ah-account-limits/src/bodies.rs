@@ -35,6 +35,30 @@
 //!   modelId}]}` in
 //!   `third-party/gemini-cli/packages/core/src/code_assist/types.ts`, read as
 //!   `refreshUserQuota` in `packages/core/src/config/config.ts` reads it.
+//! * **GitHub Copilot** `GET https://api.github.com/copilot_internal/user`
+//!   ([`parse_copilot_internal_user`]; milestone AL14). The endpoint is
+//!   internal and undocumented; the layout is the one the community
+//!   `copilot-api` proxy reads (`CopilotUsageResponse` in
+//!   <https://github.com/ericc-ch/copilot-api/blob/master/src/services/github/get-copilot-usage.ts>):
+//!   `copilot_plan`, `quota_reset_date` and
+//!   `quota_snapshots.{premium_interactions, chat, completions}` of
+//!   `{entitlement, remaining, percent_remaining, unlimited, overage_count,
+//!   overage_permitted, quota_id, quota_remaining}`. **Unconfirmed on the
+//!   wire** (no client source in this workspace calls it; AL14's live step
+//!   confirms it). The monthly reset at 00:00 UTC is documented: "Premium
+//!   request counters reset on the 1st of each month at 00:00:00 UTC"
+//!   (<https://docs.github.com/en/copilot/concepts/billing/copilot-requests>).
+//! * **OpenRouter** `GET https://openrouter.ai/api/v1/key`
+//!   ([`parse_openrouter_key`]; milestone AL14): `{data: {limit,
+//!   limit_remaining, limit_reset, usage, usage_daily, usage_weekly,
+//!   usage_monthly, is_free_tier, free_model_daily_requests: {used, limit,
+//!   remaining}, …}}` as OpenRouter documents it
+//!   (<https://openrouter.ai/docs/api-reference/limits>: the daily counters
+//!   are per "current UTC day", the weekly one per "current UTC week,
+//!   starting Monday", the monthly one per "current UTC month"); Cline reads
+//!   the older subset `{label, usage, is_free_tier, is_provisioning_key,
+//!   rate_limit, limit}` with `Authorization: Bearer <key>`
+//!   (`third-party/cline/apps/vscode/webview-ui/src/components/ui/hooks/useOpenRouterKeyInfo.ts`).
 //!
 //! A body is parsed in memory and only the derived window fields leave this
 //! module: no identifier, email or other text of the body is kept (the label
@@ -69,6 +93,12 @@ pub enum UsageEndpoint {
     /// `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
     /// (Gemini CLI's quota refresh).
     GeminiRetrieveUserQuota,
+    /// `GET https://api.github.com/copilot_internal/user` (GitHub Copilot's
+    /// quota snapshot; milestone AL14).
+    CopilotInternalUser,
+    /// `GET https://openrouter.ai/api/v1/key` (the key's credit limit, usage
+    /// and free-model requests; milestone AL14).
+    OpenRouterKey,
 }
 
 impl UsageEndpoint {
@@ -77,6 +107,8 @@ impl UsageEndpoint {
         UsageEndpoint::AnthropicOauthUsage,
         UsageEndpoint::ChatgptWhamUsage,
         UsageEndpoint::GeminiRetrieveUserQuota,
+        UsageEndpoint::CopilotInternalUser,
+        UsageEndpoint::OpenRouterKey,
     ];
 
     /// The request path, without a query string. It is the window's
@@ -86,13 +118,18 @@ impl UsageEndpoint {
             UsageEndpoint::AnthropicOauthUsage => "/api/oauth/usage",
             UsageEndpoint::ChatgptWhamUsage => "/backend-api/wham/usage",
             UsageEndpoint::GeminiRetrieveUserQuota => "/v1internal:retrieveUserQuota",
+            UsageEndpoint::CopilotInternalUser => "/copilot_internal/user",
+            UsageEndpoint::OpenRouterKey => "/api/v1/key",
         }
     }
 
     /// The request method.
     pub fn method(self) -> &'static str {
         match self {
-            UsageEndpoint::AnthropicOauthUsage | UsageEndpoint::ChatgptWhamUsage => "GET",
+            UsageEndpoint::AnthropicOauthUsage
+            | UsageEndpoint::ChatgptWhamUsage
+            | UsageEndpoint::CopilotInternalUser
+            | UsageEndpoint::OpenRouterKey => "GET",
             UsageEndpoint::GeminiRetrieveUserQuota => "POST",
         }
     }
@@ -113,6 +150,10 @@ impl UsageEndpoint {
                 "daily-cloudcode-pa.googleapis.com",
                 "businessaicode.googleapis.com",
             ],
+            // GitHub Enterprise Cloud hosts (`api.<tenant>.ghe.com`) are not
+            // matched: nothing here is known to call the endpoint there.
+            UsageEndpoint::CopilotInternalUser => &["api.github.com"],
+            UsageEndpoint::OpenRouterKey => &["openrouter.ai"],
         }
     }
 
@@ -122,6 +163,8 @@ impl UsageEndpoint {
             UsageEndpoint::AnthropicOauthUsage => LimitProvider::Anthropic,
             UsageEndpoint::ChatgptWhamUsage => LimitProvider::OpenAiChatgpt,
             UsageEndpoint::GeminiRetrieveUserQuota => LimitProvider::GoogleCodeAssist,
+            UsageEndpoint::CopilotInternalUser => LimitProvider::GithubCopilot,
+            UsageEndpoint::OpenRouterKey => LimitProvider::OpenRouter,
         }
     }
 
@@ -132,6 +175,8 @@ impl UsageEndpoint {
             UsageEndpoint::AnthropicOauthUsage => "anthropic.oauth_usage",
             UsageEndpoint::ChatgptWhamUsage => "openai_chatgpt.wham_usage",
             UsageEndpoint::GeminiRetrieveUserQuota => "google_code_assist.retrieve_user_quota",
+            UsageEndpoint::CopilotInternalUser => "github_copilot.copilot_internal_user",
+            UsageEndpoint::OpenRouterKey => "openrouter.key",
         }
     }
 
@@ -272,6 +317,8 @@ pub fn parse_usage_body(
         UsageEndpoint::AnthropicOauthUsage => parse_anthropic_oauth_usage(body),
         UsageEndpoint::ChatgptWhamUsage => parse_chatgpt_wham_usage(body, now_ms),
         UsageEndpoint::GeminiRetrieveUserQuota => parse_gemini_retrieve_user_quota(body),
+        UsageEndpoint::CopilotInternalUser => parse_copilot_internal_user(body),
+        UsageEndpoint::OpenRouterKey => parse_openrouter_key(body, now_ms),
     }
 }
 
@@ -829,6 +876,344 @@ pub fn parse_gemini_retrieve_user_quota(body: &[u8]) -> Result<Vec<BodyWindow>, 
     Ok(windows)
 }
 
+// ---------------------------------------------------------------------------
+// UTC calendar boundaries (Copilot's monthly reset, OpenRouter's counters)
+// ---------------------------------------------------------------------------
+
+const DAY_MS: i64 = 86_400_000;
+
+/// The proleptic Gregorian `(year, month, day)` of a count of days since
+/// 1970-01-01 (the `civil_from_days` algorithm of
+/// <https://howardhinnant.github.io/date_algorithms.html#civil_from_days>),
+/// the inverse of `crate::headers::days_from_civil`.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// The next 00:00 UTC strictly after `now_ms` that starts a `kind` period:
+/// a day, a week starting Monday, or a calendar month. `None` for any other
+/// kind.
+fn next_utc_boundary_ms(kind: WindowKind, now_ms: i64) -> Option<i64> {
+    let today = now_ms.div_euclid(DAY_MS);
+    let next_day = match kind {
+        WindowKind::Daily => today + 1,
+        // 1970-01-01 was a Thursday: `(days + 3) mod 7` is 0 on a Monday.
+        WindowKind::Weekly => today + 7 - (today + 3).rem_euclid(7),
+        WindowKind::Monthly => {
+            let (year, month, _) = civil_from_days(today);
+            let (year, month) = if month == 12 {
+                (year + 1, 1)
+            } else {
+                (year, month + 1)
+            };
+            crate::headers::days_from_civil(year, month, 1)
+        }
+        _ => return None,
+    };
+    next_day.checked_mul(DAY_MS)
+}
+
+/// `YYYY-MM-DD` as 00:00 UTC of that date, Unix milliseconds.
+fn utc_midnight_of_date(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<i64> {
+        let slice = text.get(range)?;
+        slice.bytes().all(|b| b.is_ascii_digit()).then(|| slice.parse().ok())?
+    };
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    if !(1..=12).contains(&month) || day < 1 || day > crate::headers::days_in_month(year, month) {
+        return None;
+    }
+    Some(crate::headers::days_from_civil(year, month, day) * DAY_MS)
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Copilot /copilot_internal/user
+// ---------------------------------------------------------------------------
+
+/// The `quota_snapshots` members read, each a `monthly` window scoped by its
+/// name (`CopilotUsageResponse.quota_snapshots` in the community
+/// `copilot-api`; module docs). Others are ignored.
+pub const COPILOT_QUOTA_FEATURES: &[&str] = &["premium_interactions", "chat", "completions"];
+
+/// Parse a `GET /copilot_internal/user` body. The body must be an object
+/// with a `quota_snapshots` object; a non-empty one must hold at least one
+/// of [`COPILOT_QUOTA_FEATURES`].
+///
+/// Each feature is a `monthly` window scoped by its name, reset at 00:00 UTC
+/// of `quota_reset_date` (a `YYYY-MM-DD` date; an RFC 3339 timestamp is read
+/// as given). An `unlimited` feature is `ok` with no used share or limit,
+/// labelled `unlimited`. Otherwise `used_percent = 100 - percent_remaining`,
+/// the limit is `entitlement` and the used amount `entitlement - remaining`
+/// (never below 0), in `requests`. A limited feature without
+/// `percent_remaining`, a share outside `[0, 150]` %, or a negative
+/// entitlement is drift.
+pub fn parse_copilot_internal_user(body: &[u8]) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::CopilotInternalUser;
+    let value = json(ENDPOINT, body)?;
+    let root = Object::root(ENDPOINT, &value)?;
+    let snapshots = root.object("quota_snapshots")?.ok_or_else(|| root.drift())?;
+    if !snapshots.members.is_empty()
+        && !COPILOT_QUOTA_FEATURES.iter().any(|feature| snapshots.has(feature))
+    {
+        return Err(snapshots.drift());
+    }
+    let reset_at_ms = match root.string("quota_reset_date")?.map(str::trim) {
+        None => None,
+        Some(text) => Some(
+            utc_midnight_of_date(text)
+                .or_else(|| crate::headers::parse_rfc3339_ms(text))
+                .ok_or_else(|| root.drift())?,
+        ),
+    };
+    let mut windows = Vec::new();
+    for feature in COPILOT_QUOTA_FEATURES {
+        let Some(snapshot) = snapshots.object(feature)? else {
+            continue;
+        };
+        let entitlement = snapshot.number("entitlement")?;
+        let remaining = snapshot.number("remaining")?;
+        if entitlement.is_some_and(|entitlement| entitlement < 0.0) {
+            return Err(snapshot.drift());
+        }
+        let window = if snapshot.bool("unlimited")?.unwrap_or(false) {
+            BodyWindow {
+                endpoint: ENDPOINT,
+                window_kind: WindowKind::Monthly,
+                scope: (*feature).to_string(),
+                label: Some("unlimited".to_string()),
+                used_percent: None,
+                used: None,
+                limit_value: None,
+                unit: Some("requests".to_string()),
+                status: WindowStatus::Ok,
+                reset_at_ms,
+                reset_basis: ResetBasis::Absolute,
+                window_seconds: None,
+            }
+        } else {
+            let percent_remaining =
+                snapshot.number("percent_remaining")?.ok_or_else(|| snapshot.drift())?;
+            let used_percent = 100.0 - percent_remaining;
+            if !(0.0..=BODY_USED_PERCENT_MAX).contains(&used_percent) {
+                return Err(snapshot.drift());
+            }
+            let used = match (entitlement, remaining) {
+                (Some(entitlement), Some(remaining)) => Some((entitlement - remaining).max(0.0)),
+                _ => None,
+            };
+            BodyWindow {
+                endpoint: ENDPOINT,
+                window_kind: WindowKind::Monthly,
+                scope: (*feature).to_string(),
+                label: Some((*feature).to_string()),
+                used_percent: Some(used_percent),
+                used,
+                limit_value: entitlement,
+                unit: Some("requests".to_string()),
+                status: status_from_used_percent(Some(used_percent)),
+                reset_at_ms,
+                reset_basis: ResetBasis::Absolute,
+                window_seconds: None,
+            }
+        };
+        windows.push(window);
+    }
+    Ok(windows)
+}
+
+/// The plan a `GET /copilot_internal/user` body names (`copilot_plan`:
+/// `individual`, `business`, …), trimmed; `None` when the body is not JSON or
+/// names none. The caller decides whether it is a plausible plan name
+/// (`crate::api_collectors::plan_tier_name`).
+pub fn parse_copilot_plan(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let plan = value.get("copilot_plan")?.as_str()?.trim();
+    (!plan.is_empty()).then(|| plan.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// OpenRouter /api/v1/key
+// ---------------------------------------------------------------------------
+
+/// The usage counters of `data`, each a window of its UTC period (module
+/// docs).
+const OPENROUTER_USAGE_WINDOWS: &[(&str, WindowKind)] = &[
+    ("usage_daily", WindowKind::Daily),
+    ("usage_weekly", WindowKind::Weekly),
+    ("usage_monthly", WindowKind::Monthly),
+];
+
+/// A non-negative number at `key`, or drift.
+fn non_negative(object: &Object<'_>, key: &str) -> Result<Option<f64>, UsageBodyError> {
+    let value = object.number(key)?;
+    if value.is_some_and(|number| number < 0.0) {
+        return Err(object.drift());
+    }
+    Ok(value)
+}
+
+/// Parse a `GET /api/v1/key` body observed at `now_ms`. The body must be an
+/// object whose `data` object has a `limit` or a `usage` member.
+///
+/// * **`credits`**: the key's credit limit. A `null` `limit` is an unlimited
+///   key (label `unlimited`, no balance). Otherwise, when `limit_remaining`
+///   is given, the balance is `limit_remaining`, the used amount `limit -
+///   limit_remaining` and the share their ratio; a key whose limit resets
+///   (`limit_reset` `daily`, `weekly` or `monthly`) resets at the next UTC
+///   boundary of that period and is labelled `limit_<period>`, any other
+///   `limit_reset` is labelled `limit` with no reset. Unlike a prepaid
+///   balance, an exhausted key limit refuses requests, so the status follows
+///   the share. Without `limit_remaining` (the older shape Cline reads) no
+///   balance is guessed and no credits window is recorded.
+/// * **`daily`, `weekly`, `monthly`**: `usage_daily`, `usage_weekly`,
+///   `usage_monthly`, the credits spent in the current UTC day, week
+///   (starting Monday) and month, resetting at the next boundary. A spend
+///   counter has no limit and refuses nothing by itself: `ok`, no share.
+/// * **`daily/free_requests`**: `free_model_daily_requests.{used, limit,
+///   remaining}` in `requests`, resetting at the next 00:00 UTC.
+///
+/// A negative amount, a share above 150 % or a member of the wrong type is
+/// drift.
+pub fn parse_openrouter_key(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::OpenRouterKey;
+    let value = json(ENDPOINT, body)?;
+    let root = Object::root(ENDPOINT, &value)?;
+    let data = root.object("data")?.ok_or_else(|| root.drift())?;
+    if !data.has("limit") && !data.has("usage") {
+        return Err(data.drift());
+    }
+    // The all-time spend is an anchor of the shape; it makes no window (the
+    // periodic counters below do), but a value of another type is drift.
+    non_negative(&data, "usage")?;
+    let share = |used: f64, limit: f64| -> Result<Option<f64>, UsageBodyError> {
+        if limit <= 0.0 {
+            return Ok(None);
+        }
+        let percent = used / limit * 100.0;
+        if percent > BODY_USED_PERCENT_MAX {
+            return Err(drift(ENDPOINT));
+        }
+        Ok(Some(percent))
+    };
+    let mut windows = Vec::new();
+
+    let limit = non_negative(&data, "limit")?;
+    let limit_remaining = non_negative(&data, "limit_remaining")?;
+    let reset_period = match data.string("limit_reset")?.map(str::trim) {
+        Some("daily") => Some(("limit_daily", WindowKind::Daily)),
+        Some("weekly") => Some(("limit_weekly", WindowKind::Weekly)),
+        Some("monthly") => Some(("limit_monthly", WindowKind::Monthly)),
+        _ => None,
+    };
+    let credits = match (data.has("limit"), limit, limit_remaining) {
+        (true, None, _) => Some((None, None, None, Some("unlimited"), None)),
+        (_, Some(limit), Some(remaining)) => {
+            let used = (limit - remaining).max(0.0);
+            let (label, reset_at_ms) = match reset_period {
+                Some((label, kind)) => (label, next_utc_boundary_ms(kind, now_ms)),
+                None => ("limit", None),
+            };
+            Some((
+                Some(remaining),
+                Some(used),
+                share(used, limit)?,
+                Some(label),
+                reset_at_ms,
+            ))
+        }
+        _ => None,
+    };
+    if let Some((limit_value, used, used_percent, label, reset_at_ms)) = credits {
+        windows.push(BodyWindow {
+            endpoint: ENDPOINT,
+            window_kind: WindowKind::Credits,
+            scope: String::new(),
+            label: label.map(str::to_string),
+            used_percent,
+            used,
+            limit_value,
+            unit: Some("credits".to_string()),
+            status: if used_percent.is_some() {
+                status_from_used_percent(used_percent)
+            } else {
+                WindowStatus::Ok
+            },
+            reset_at_ms,
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: None,
+        });
+    }
+
+    for (key, kind) in OPENROUTER_USAGE_WINDOWS {
+        let Some(spent) = non_negative(&data, key)? else {
+            continue;
+        };
+        windows.push(BodyWindow {
+            endpoint: ENDPOINT,
+            window_kind: *kind,
+            scope: String::new(),
+            label: Some((*key).to_string()),
+            used_percent: None,
+            used: Some(spent),
+            limit_value: None,
+            unit: Some("credits".to_string()),
+            status: WindowStatus::Ok,
+            reset_at_ms: next_utc_boundary_ms(*kind, now_ms),
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: None,
+        });
+    }
+
+    if let Some(free) = data.object("free_model_daily_requests")? {
+        let limit = non_negative(&free, "limit")?;
+        let used = match (
+            non_negative(&free, "used")?,
+            non_negative(&free, "remaining")?,
+        ) {
+            (Some(used), _) => Some(used),
+            (None, Some(remaining)) => limit.map(|limit| (limit - remaining).max(0.0)),
+            (None, None) => None,
+        };
+        let (Some(limit), Some(used)) = (limit, used) else {
+            return Err(free.drift());
+        };
+        let used_percent = share(used, limit)?;
+        windows.push(BodyWindow {
+            endpoint: ENDPOINT,
+            window_kind: WindowKind::Daily,
+            scope: "free_requests".to_string(),
+            label: Some("free_model_daily_requests".to_string()),
+            used_percent,
+            used: Some(used),
+            limit_value: Some(limit),
+            unit: Some("requests".to_string()),
+            status: status_from_used_percent(used_percent),
+            reset_at_ms: next_utc_boundary_ms(WindowKind::Daily, now_ms),
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: Some(86_400),
+        });
+    }
+    Ok(windows)
+}
+
 #[cfg(test)]
 mod tests {
     //! Fixture bodies are invented values in the real shapes cited in the
@@ -1275,7 +1660,20 @@ mod tests {
             ),
             Some(E::GeminiRetrieveUserQuota)
         );
+        assert_eq!(
+            E::for_request("api.github.com", "GET", "/copilot_internal/user"),
+            Some(E::CopilotInternalUser)
+        );
+        assert_eq!(
+            E::for_request("openrouter.ai:443", "GET", "/api/v1/key"),
+            Some(E::OpenRouterKey)
+        );
         for (host, method, target) in [
+            // Copilot's token exchange is not a usage call.
+            ("api.github.com", "GET", "/copilot_internal/v2/token"),
+            ("github.com", "GET", "/copilot_internal/user"),
+            ("openrouter.ai", "GET", "/api/v1/keys"),
+            ("openrouter.ai", "POST", "/api/v1/key"),
             ("api.anthropic.com", "POST", "/api/oauth/usage"),
             ("api.anthropic.com", "GET", "/api/oauth/usage/extra"),
             ("api.anthropic.com", "GET", "/v1/messages"),
@@ -1325,6 +1723,221 @@ mod tests {
         assert_eq!(observation.values.device_id, "device-a");
         assert_eq!(observation.values.observed_at_ms, NOW_MS);
         assert_eq!(observation.observed_at_raw_ms, NOW_MS);
+    }
+
+    /// An invented `/copilot_internal/user` body in the layout the community
+    /// `copilot-api` reads (module docs).
+    fn copilot_body() -> Value {
+        json!({
+            "access_type_sku": "fixture_sku",
+            "analytics_tracking_id": "fixture-tracking-0001",
+            "assigned_date": "2026-01-05T10:00:00Z",
+            "can_signup_for_limited": false,
+            "chat_enabled": true,
+            "copilot_plan": "individual",
+            "organization_login_list": ["fixture-org-0001"],
+            "organization_list": [],
+            "quota_reset_date": "2026-11-01",
+            "quota_snapshots": {
+                "chat": {"entitlement": 0, "overage_count": 0, "overage_permitted": false,
+                         "percent_remaining": 100.0, "quota_id": "chat", "quota_remaining": 0.0,
+                         "remaining": 0, "unlimited": true},
+                "completions": {"entitlement": 0, "overage_count": 0, "overage_permitted": false,
+                                "percent_remaining": 100.0, "quota_id": "completions",
+                                "quota_remaining": 0.0, "remaining": 0, "unlimited": true},
+                "premium_interactions": {"entitlement": 300, "overage_count": 0,
+                                         "overage_permitted": false, "percent_remaining": 62.5,
+                                         "quota_id": "premium_interactions",
+                                         "quota_remaining": 187.5, "remaining": 187,
+                                         "unlimited": false}
+            }
+        })
+    }
+
+    #[test]
+    fn copilot_snapshots_map_to_monthly_windows() {
+        let windows = parse_copilot_internal_user(&bytes(copilot_body())).expect("parses");
+        assert_eq!(windows.len(), 3, "{windows:#?}");
+        // 2026-11-01T00:00:00Z.
+        let reset = rfc3339("2026-11-01T00:00:00Z");
+        let premium = window(&windows, WindowKind::Monthly, "premium_interactions");
+        assert_close(premium.used_percent, 37.5);
+        assert_close(premium.limit_value, 300.0);
+        assert_close(premium.used, 113.0);
+        assert_eq!(premium.unit.as_deref(), Some("requests"));
+        assert_eq!(premium.status, WindowStatus::Ok);
+        assert_eq!(premium.reset_at_ms, reset);
+        assert_eq!(premium.label.as_deref(), Some("premium_interactions"));
+        for feature in ["chat", "completions"] {
+            let unlimited = window(&windows, WindowKind::Monthly, feature);
+            assert_eq!(unlimited.used_percent, None, "{feature}");
+            assert_eq!(unlimited.limit_value, None, "{feature}");
+            assert_eq!(unlimited.status, WindowStatus::Ok, "{feature}");
+            assert_eq!(unlimited.label.as_deref(), Some("unlimited"));
+            assert_eq!(unlimited.reset_at_ms, reset, "{feature}");
+        }
+        assert_eq!(
+            parse_copilot_plan(&bytes(copilot_body())).as_deref(),
+            Some("individual")
+        );
+
+        let parse = |value: Value| parse_copilot_internal_user(&bytes(value));
+        // `quota_snapshots` is required, and must name a known feature.
+        assert!(parse(json!({"copilot_plan": "individual"})).is_err());
+        assert!(parse(json!({"quota_snapshots": {"agent_mode": {"unlimited": true}}})).is_err());
+        assert_eq!(parse(json!({"quota_snapshots": {}})), Ok(vec![]));
+        // A limited feature needs its share; the share must be in range.
+        assert!(
+            parse(json!({"quota_snapshots": {"chat": {"entitlement": 50, "remaining": 5}}}))
+                .is_err()
+        );
+        assert!(parse(json!({"quota_snapshots": {"chat": {"percent_remaining": -60.0}}})).is_err());
+        assert!(parse(json!({"quota_snapshots": {"chat": {"percent_remaining": 101}}})).is_err());
+        assert!(parse(json!({"quota_snapshots": {"chat": {"percent_remaining": "50%"}}})).is_err());
+        // An exhausted feature is limited.
+        let exhausted = parse(json!({"quota_reset_date": "2026-12-01",
+            "quota_snapshots": {"premium_interactions": {"entitlement": 50, "remaining": 0,
+            "percent_remaining": 0.0, "unlimited": false}}}))
+        .expect("parses");
+        assert_eq!(exhausted[0].status, WindowStatus::Limited);
+        assert_close(exhausted[0].used, 50.0);
+        // An unreadable reset date is drift; an RFC 3339 one is read as given.
+        assert!(
+            parse(json!({"quota_reset_date": "next month",
+            "quota_snapshots": {"chat": {"unlimited": true}}}))
+            .is_err()
+        );
+        let timestamped = parse(json!({"quota_reset_date": "2026-11-01T00:00:00Z",
+            "quota_snapshots": {"chat": {"unlimited": true}}}))
+        .expect("parses");
+        assert_eq!(timestamped[0].reset_at_ms, reset);
+    }
+
+    /// An invented `/api/v1/key` body in the documented layout.
+    fn openrouter_body() -> Value {
+        json!({"data": {
+            "label": "fixture-key-label",
+            "limit": 20.0,
+            "limit_remaining": 15.0,
+            "limit_reset": "monthly",
+            "include_byok_in_limit": false,
+            "usage": 42.25,
+            "usage_daily": 1.5,
+            "usage_weekly": 4.0,
+            "usage_monthly": 5.0,
+            "byok_usage": 0, "byok_usage_daily": 0, "byok_usage_weekly": 0,
+            "byok_usage_monthly": 0,
+            "is_free_tier": false,
+            "free_model_daily_requests": {"used": 12, "limit": 1000, "remaining": 988},
+            "rate_limit": {"requests": -1, "interval": "10s"}
+        }})
+    }
+
+    #[test]
+    fn openrouter_key_maps_to_credit_usage_and_free_request_windows() {
+        // 2026-10-21T13:00:00Z, a Wednesday.
+        let now = rfc3339("2026-10-21T13:00:00Z").expect("a time");
+        let windows = parse_openrouter_key(&bytes(openrouter_body()), now).expect("parses");
+        assert_eq!(windows.len(), 5, "{windows:#?}");
+        let credits = window(&windows, WindowKind::Credits, "");
+        assert_close(credits.limit_value, 15.0);
+        assert_close(credits.used, 5.0);
+        assert_close(credits.used_percent, 25.0);
+        assert_eq!(credits.unit.as_deref(), Some("credits"));
+        assert_eq!(credits.label.as_deref(), Some("limit_monthly"));
+        assert_eq!(credits.reset_at_ms, rfc3339("2026-11-01T00:00:00Z"));
+        for (kind, spent, reset) in [
+            (WindowKind::Daily, 1.5, "2026-10-22T00:00:00Z"),
+            (WindowKind::Weekly, 4.0, "2026-10-26T00:00:00Z"),
+            (WindowKind::Monthly, 5.0, "2026-11-01T00:00:00Z"),
+        ] {
+            let usage = window(&windows, kind, "");
+            assert_close(usage.used, spent);
+            assert_eq!(usage.used_percent, None, "{kind:?}");
+            assert_eq!(usage.limit_value, None, "{kind:?}");
+            assert_eq!(usage.status, WindowStatus::Ok, "{kind:?}");
+            assert_eq!(usage.reset_at_ms, rfc3339(reset), "{kind:?}");
+        }
+        let free = window(&windows, WindowKind::Daily, "free_requests");
+        assert_close(free.used, 12.0);
+        assert_close(free.limit_value, 1000.0);
+        assert_close(free.used_percent, 1.2);
+        assert_eq!(free.unit.as_deref(), Some("requests"));
+        assert_eq!(free.reset_at_ms, rfc3339("2026-10-22T00:00:00Z"));
+        assert_eq!(free.window_seconds, Some(86_400));
+
+        let parse = |value: Value| parse_openrouter_key(&bytes(value), now);
+        // An unlimited key: a labelled credits window with no balance.
+        let unlimited = parse(json!({"data": {"limit": null, "usage": 3.0}})).expect("parses");
+        assert_eq!(unlimited.len(), 1);
+        assert_eq!(unlimited[0].label.as_deref(), Some("unlimited"));
+        assert_eq!(unlimited[0].limit_value, None);
+        // The older shape (Cline's): a limit without its remainder records no
+        // guessed balance.
+        assert_eq!(
+            parse(json!({"data": {"label": "k", "usage": 1.0, "limit": 10.0,
+                "is_free_tier": true, "is_provisioning_key": false,
+                "rate_limit": {"requests": 10, "interval": "10s"}}})),
+            Ok(vec![])
+        );
+        // An exhausted key limit refuses requests; an unknown reset period
+        // is no reset.
+        let exhausted = parse(json!({"data": {"limit": 10.0, "limit_remaining": 0.0,
+            "limit_reset": "yearly"}}))
+        .expect("parses");
+        assert_eq!(exhausted[0].status, WindowStatus::Limited);
+        assert_eq!(exhausted[0].label.as_deref(), Some("limit"));
+        assert_eq!(exhausted[0].reset_at_ms, None);
+        // Drift: no `data`, no anchor, a negative amount, a string amount, a
+        // share above 150 %, a free-request object without its limit.
+        for drifted in [
+            json!({"limit": 10.0}),
+            json!({"data": {"label": "k"}}),
+            json!({"data": {"limit": -1.0}}),
+            json!({"data": {"usage": "1.0"}}),
+            json!({"data": {"usage": 1.0, "free_model_daily_requests": {"used": 900, "limit": 50}}}),
+            json!({"data": {"usage": 1.0, "free_model_daily_requests": {"used": 1}}}),
+        ] {
+            assert!(parse(drifted.clone()).is_err(), "{drifted}");
+        }
+    }
+
+    #[test]
+    fn utc_boundaries_follow_the_calendar() {
+        let at = |text: &str| rfc3339(text).expect("a time");
+        // The last day of a leap February; a Sunday; the turn of a year.
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Monthly, at("2028-02-29T23:59:59Z")),
+            Some(at("2028-03-01T00:00:00Z"))
+        );
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Weekly, at("2026-10-25T23:00:00Z")),
+            Some(at("2026-10-26T00:00:00Z"))
+        );
+        // A Monday at midnight starts the next week, not the current one.
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Weekly, at("2026-10-26T00:00:00Z")),
+            Some(at("2026-11-02T00:00:00Z"))
+        );
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Monthly, at("2026-12-15T08:00:00Z")),
+            Some(at("2027-01-01T00:00:00Z"))
+        );
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Daily, at("2026-12-31T23:59:59Z")),
+            Some(at("2027-01-01T00:00:00Z"))
+        );
+        assert_eq!(next_utc_boundary_ms(WindowKind::Credits, 0), None);
+        for days in [-800_000, -1, 0, 59, 365, 11_016, 20_000, 2_932_896] {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(
+                crate::headers::days_from_civil(year, month, day),
+                days,
+                "{days}"
+            );
+        }
+        assert_eq!(utc_midnight_of_date("2026-02-30"), None);
+        assert_eq!(utc_midnight_of_date("2026-1-01"), None);
     }
 
     #[test]

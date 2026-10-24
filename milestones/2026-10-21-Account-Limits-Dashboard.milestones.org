@@ -3495,7 +3495,7 @@
 
 ** AL14: Provider API collectors: Copilot, OpenRouter and the coverage table
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL12
    :complexity: medium
    :END:
@@ -3506,38 +3506,179 @@
     =no_limit_source=, with no silent gap. Accepted when each collector
     passes its fixture test and the coverage test passes.
 
+*** Status
+    Partially completed (2026-10-24). Both collectors, their fixtures, the
+    coverage table and their tests are in, and every automated verification
+    passes under cargo nextest. Open: the Copilot endpoint's confirmation
+    from a recorded response (the third deliverable needs a live call, which
+    is the operator's; NEEDS-LIVE below), the just-recipe leg (snapshot
+    daemon restart pending operator sudo) and the live steps (after the
+    batched re-pin).
+
+    - *Collectors.* =GithubCopilotUserCollector= (=github_copilot.copilot_internal_user=,
+      =GET https://api.github.com/copilot_internal/user=) and
+      =OpenRouterKeyCollector= (=openrouter.key=, =GET
+      https://openrouter.ai/api/v1/key=) in
+      =crates/ah-account-limits/src/api_collectors.rs=, on the shared request
+      path (no redirects, 20 s, 1 MiB; 401 =Invalid=, 403 =NoUsageScope=,
+      429 and 503 + =Retry-After= =Throttled=, unknown body =Drift=; an
+      expired access token is =CredentialExpiredAwaitingAgentRefresh= with
+      no request), one host-cap slot each, base URLs overridable only in a
+      =test-support= build for loopback (=AH_ACCOUNT_LIMITS_TEST_GITHUB_BASE_URL=,
+      =AH_ACCOUNT_LIMITS_TEST_OPENROUTER_BASE_URL=; all five overrides are
+      now =api_collectors::BASE_URL_OVERRIDE_ENVS=). Registered in
+      =collectors()= of =crates/ah-cli/src/daemon/account_limits_scheduler.rs=.
+    - *Parsers (AL8's module).* =UsageEndpoint::{CopilotInternalUser,
+      OpenRouterKey}= with =parse_copilot_internal_user=,
+      =parse_copilot_plan= and =parse_openrouter_key= in =bodies.rs=. The
+      proxy's passive matcher therefore also matches these two calls (no
+      registry agent is known to make them; spec § Coverage), and the
+      breakage registry gained both surfaces (=v1=, both body paths; the
+      snapshot appended; the server must deploy it first). Copilot: each of
+      =premium_interactions=, =chat=, =completions= is =monthly/<feature>=
+      reset at =quota_reset_date= 00:00 UTC; unlimited is =ok= with no used
+      share; =used_percent = 100 - percent_remaining=; =copilot_plan= is the
+      plan. OpenRouter: =credits= (the key limit: balance =limit_remaining=,
+      =null= limit unlimited, =limit_reset= period resets at the next UTC
+      boundary, status from the share since an exhausted key limit refuses
+      requests), =daily=/=weekly=/=monthly= spend counters (credits, no
+      limit, resetting at the next UTC day, Monday, month; the docs' "current
+      UTC day/week starting Monday/month"), and =daily/free_requests=.
+      =is_free_tier= is not stored as a plan.
+    - *Citations and marks.* Copilot: the community =copilot-api=
+      (=CopilotUsageResponse=, =githubHeaders=; no client in =third-party/=
+      calls the endpoint), GitHub's billing docs for the 1st-of-month 00:00
+      UTC reset, GitHub's REST docs for =Bearer= and the required
+      =User-Agent=. The collector sends =Accept= and an Agent Harbor
+      =User-Agent= only, not =copilot-api='s VS Code editor headers, and the
+      spec keeps the endpoint **U** (Open Question 11). OpenRouter: the docs
+      (re-checked 2026-10-24) and Cline's =useOpenRouterKeyInfo.ts= for the
+      bearer. =ah-account-limits= gained no dependency.
+    - *Copilot token exchange.* The spec allows no collector to mint a
+      credential and is silent on the exchange, so the collector never
+      calls =/copilot_internal/v2/token= (nor GitHub's
+      =/login/oauth/access_token=): =/copilot_internal/user= takes the
+      GitHub token itself. Recorded as Open Question 11. The fixture counts
+      both endpoints and the tests assert zero calls, with positive controls.
+    - *Which accounts (a finding).* The registry holds only agents whose
+      credentials it stores (=AgentSoftware::supports_credentials=): the
+      Copilot CLI's PAT is a vault object only (=VAULT_OBJECT_ONLY_AGENTS=)
+      and Goose and Qwen accounts cannot be registered. Both collectors
+      therefore serve OpenCode accounts: OpenCode's GitHub Copilot login
+      (=auth.json github-copilot=, the non-expiring =gho_= token; mapped to
+      limit provider =github-copilot= by a new =limit_provider_for= arm for
+      the GitHub credential family) and an OpenCode OpenRouter key
+      (=openrouter: {type: api, key}=), which =provider_headers= does not
+      present: =account_ref_for= reads it for the collector only
+      (=opencode_openrouter_headers=/=_shape= in
+      =crates/ah-credentials/src/account_limits/account_ref.rs=), so the
+      proxy is unchanged, as AL12b did for the Gemini bearer. Nothing reads
+      =gh=, VS Code or Copilot CLI token stores. An OpenCode row names its
+      provider only after its first window (=registry_shape= reads registry
+      metadata), so the first refresh selects by agent (Open Question 12).
+    - *Coverage table.* =crates/ah-account-limits/src/coverage.rs=:
+      =AGENTS= (every =AgentSoftware= and the providers its shapes resolve
+      to), =PROVIDERS= (per provider: source, surface, built/planned with
+      milestone, evidence C/U, agent and credential-kind filters,
+      requirements such as =LinuxEgressConfinement= for every agent screen
+      and =BrowserProfile=), and =decide= (=NoLimitSource= with a reason:
+      provider reports none, no source for this account, or not a registry
+      account). DeepSeek, Kimi and Z.ai are =planned= AL20; Grok is the AL13
+      browser candidate; the setup-token gap (proxy headers and the browser
+      page only) and the agent screens' Linux-only restriction (macOS needs
+      the Seatbelt lock, AL19c) are stated. Built sources are checked
+      against the collectors' =supports=, =UsageEndpoint=, =BrowserService=,
+      =ScreenSurface= and =HeaderFamily=. The spec's § Coverage mirrors it.
+    - *CLI.* =no_refresh_source= names the Copilot and OpenRouter reasons.
+    - *Weak spots.* The Copilot shape and headers are unconfirmed on the
+      wire, and a Copilot Free account's shape is unknown (=Drift=, nothing
+      recorded). A Copilot 4xx other than 401/403 (an endpoint wanting editor
+      headers) shows as =status_other=. Usage counters resetting on UTC
+      boundaries use the observing device's clock to pick the period. The
+      body parsers are not on =variants= yet (AL24). =no_limit_source= stays
+      provider-level, so Antigravity and an OpenCode account before its first
+      window disagree with the coverage table (Open Question 12).
+
 *** Deliverables
-    - [ ] Collectors and fixtures:
+    - [x] Collectors and fixtures:
       - =github_copilot.copilot_internal_user= (monthly scopes; =quota_reset_date=);
       - =openrouter.key= (=limit_remaining= as credits, =usage_daily/weekly/monthly=, =free_model_daily_requests= as =daily/free_requests=).
-    - [ ] The coverage table in =ah-account-limits=, with a test that fails when a new agent variant is added without a decision. DeepSeek, Kimi and Z.ai map to their AL20 collectors, recorded as =planned= until AL20 lands; Grok maps to the AL13 browser candidate.
-    - [ ] Confirm the Copilot endpoint from a recorded response (values replaced). Update the mark in the spec.
+    - [x] The coverage table in =ah-account-limits=, with a test that fails when a new agent variant is added without a decision. DeepSeek, Kimi and Z.ai map to their AL20 collectors, recorded as =planned= until AL20 lands; Grok maps to the AL13 browser candidate.
+    - [ ] Confirm the Copilot endpoint from a recorded response (values replaced). Update the mark in the spec. (Needs a live call: NEEDS-LIVE step 1; the spec says **U** until then, with what the collector sends and why.)
 
 *** Verification
+    Every cargo run below: =AH_TEST_RESOURCE_GUARD=1 cargo nextest run …=
+    inside =./scripts/nix-env.sh=, 2026-10-24, on account-limits =
+    origin/agents @ 2a38e65b2c plus this change.
+
     - test_name: e2e_copilot_internal_user_collector_produces_monthly_windows
       file: crates/ah-account-limits/tests/api_collectors.rs
-      description: The premium_interactions, chat and completions snapshots map to monthly windows with reset at quota_reset_date 00:00 UTC. Unlimited snapshots map to status ok with no used_percent.
-      status: pending
+      description: The premium_interactions, chat and completions snapshots map to monthly windows with reset at quota_reset_date 00:00 UTC. Unlimited snapshots map to status ok with no used_percent. copilot_plan is the plan; the request carries the bearer and the fixed headers only; no token exchange or GitHub token-endpoint call.
+      status: passing (-p ah-account-limits -p ah-cred-test-server -p ah-breakage-report: 180 of 180; --features test-support: 91 of 91; red with used_percent = percent_remaining, with the reset a day late, and with a token-exchange GET before the call)
+      allowed_mocks: ah-cred-test-server replaces api.github.com.
     - test_name: e2e_openrouter_key_collector_produces_credit_and_usage_windows
       file: crates/ah-account-limits/tests/api_collectors.rs
       description: The fixture /api/v1/key yields a credits window, daily, weekly and monthly usage windows, and daily/free_requests from free_model_daily_requests.{used, limit, remaining}.
-      status: pending
+      status: passing (same runs; red with the daily boundary at today's midnight, and with free_model_daily_requests unread)
+      allowed_mocks: ah-cred-test-server replaces openrouter.ai.
+    - test_name: test_api_collectors_map_401_429_and_drift_copilot_and_openrouter
+      file: crates/ah-account-limits/tests/api_collectors.rs
+      description: Added. 401, 403, 429 + Retry-After, 503 + Retry-After and drift map to Invalid, NoUsageScope, Throttled, Throttled and Drift, one call each, no credential or body text in an error; an expired Copilot token makes no call at all.
+      status: passing (same runs; red with the Copilot expiry check removed)
     - test_name: test_every_agent_variant_has_a_limit_source_decision
       file: crates/ah-account-limits/src/coverage.rs
       description: Iterates every agent variant and credential shape. Each resolves to at least one collector, a planned collector, or no_limit_source.
-      status: pending
+      status: passing (same runs; the named mutation, removing the Grok entry, turns it red)
       falsifying_mutation: Removing the Grok entry turns the test red.
+    - test_name: built_sources_match_the_code_that_implements_them, the_coverage_table_states_the_known_gaps
+      file: crates/ah-account-limits/src/coverage.rs
+      description: Added. Built sources equal the collectors' supports (every agent, provider and kind), the usage endpoints, browser services, agent screens and header families; the setup-token gap, Grok, AL20, OpenCode's Copilot and OpenRouter, the unregistrable agents and the Linux-only agent screens are pinned.
+      status: passing (same runs; red with the openrouter.key provider_api row removed, and with LinuxEgressConfinement dropped from the agent-screen requirements)
+    - test_name: test_api_collectors_never_use_refresh_tokens_copilot_and_openrouter
+      file: crates/ah-rest-server/tests/account_limits_scheduler.rs
+      description: Added. account_ref_for builds OpenCode's Copilot login and OpenRouter key references (providers github-copilot and openrouter, the stored token or key as bearer); a manual refresh of each records 3 and 5 windows with one call; no token exchange or GitHub token-endpoint call (positive controls count); credential files byte-identical; no credential byte in the daemon database.
+      status: passing (-p ah-rest-server -p ah-credentials, selection binary(account_limits_api) | binary(account_limits_scheduler) | test(account_limits) | test(account_ref) | test(data_auth): 76 of 76)
+      allowed_mocks: ah-cred-test-server replaces the providers and the token endpoints.
+    - test_name: account_ref_carries_opencode_copilot_and_openrouter_credentials
+      file: crates/ah-credentials/src/account_limits/account_ref.rs
+      description: Added. OpenCode's Copilot login and OpenRouter key yield their bearers and providers; an OpenAI key beside an OpenRouter key keeps openai-api; another agent's openrouter member is not read.
+      status: passing (in the 76; red with the OpenRouter fallback removed)
+    - test_name: e2e_manual_refresh_reaches_the_copilot_and_openrouter_fixtures
+      file: crates/ah-cli/tests/credentials_status.rs
+      description: Added. The real ah against the daemon it starts: status --refresh --agent opencode calls both endpoints once; --provider github-copilot lists the monthly windows (28 %, limit 300, chat/completions unlimited) with plan individual; --refresh --provider openrouter refreshes the key again and lists credits (15), spend and free-request windows; no token endpoint; leak count 0; no marker printed.
+      status: passing (-p ah-cli -p llm-api-proxy, selection credentials_status, account_limits_agent_screen, account_limits_browser, account_limits_scheduler_spawn, cli_doc_flag_parity, account_limits_recording and the account-limits unit tests: 54 of 55, the failure the known cli_doc_flag_parity fix-proxy-trust entry)
+      allowed_mocks: ah-cred-test-server replaces the providers.
+    - test_name: a_shipped_build_reads_no_base_url_override (extended to the five overrides)
+      file: crates/ah-account-limits/src/api_collectors.rs
+      description: Extended. A build without test-support ignores every collector's base-URL override, the GitHub and OpenRouter ones included.
+      status: passing (red with the cfg removed)
     - test_name: just test-rust-package ah-account-limits
       description: All ah-account-limits tests.
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; the tests pass under cargo nextest, above)
+
+    Also run (2026-10-24): ah-breakage-report --features test-registry 50 of 50 (registry snapshot and corpus with the two surfaces); ah-cred-test-server mock_server (usage fixtures, the GitHub token endpoints); cargo clippy --locked --all-targets -D warnings for ah-account-limits (also test-support), ah-cred-test-server, ah-breakage-report, ah-credentials, ah-rest-server and ah-cli: clean; cargo fmt --check clean; cargo metadata --locked in platform passes (no Cargo.lock change).
 
 *** Manual steps required
-    NEEDS-LIVE (the operator):
+    NEEDS-LIVE (the operator, on the macOS workstation, after the batched
+    re-pin; unattended refresh may stay off; only accounts in Agent Harbor's
+    registry):
 
-    1. =ah credentials status --refresh --provider github-copilot=; compare with github.com Copilot settings.
-    2. =ah credentials status --refresh --provider openrouter=; compare the balance and the daily free-request count with the OpenRouter console.
-    3. =ah credentials status --provider google-api= shows "no limit source" and the signed-in state, not an error.
-    4. Repeat the secret grep of AL12.
+    1. For an OpenCode account holding a GitHub Copilot login: =ah
+       credentials status --refresh --agent opencode= once (its row names no
+       provider before the first window), then =ah credentials status
+       --refresh --provider github-copilot=; compare the premium-request
+       share and the reset date with github.com Copilot settings. Record the
+       response shape as an issue only with values replaced (confirms the
+       endpoint and closes deliverable 3; report whether it needed editor
+       headers, Open Question 11).
+    2. For an OpenCode account holding an OpenRouter key: =ah credentials
+       status --refresh --provider openrouter= (or by agent on the first
+       run); compare the key's remaining limit, the spend and the daily
+       free-request count with the OpenRouter console.
+    3. =ah credentials status --provider google-api= shows "no limit source"
+       and the signed-in state, not an error.
+    4. Repeat the secret grep of AL12: =ah credentials status --json | grep
+       -ciE 'bearer|sk-|ya29|eyJ|gho_'= prints =0=.
 
 ** AL24: Variant recognition in the browser and body parsers
    :PROPERTIES:

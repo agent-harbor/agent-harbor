@@ -432,6 +432,13 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
                 family: F::OpenRouter,
                 ..
             }) => LimitProvider::OpenRouter,
+            // OpenCode's GitHub Copilot login (a GitHub OAuth token sent to
+            // Copilot's API; `opencode_provider_key_info` in
+            // `ah_credentials::provider_headers`): Copilot's limits
+            // (milestone AL14).
+            Some(CredentialShape {
+                family: F::GitHub, ..
+            }) => LimitProvider::GithubCopilot,
             Some(CredentialShape {
                 family: F::Anthropic,
                 auth: ApiKey,
@@ -787,6 +794,10 @@ mod tests {
         assert_eq!(
             limit_provider_for(A::Opencode, Some(api_key(F::OpenRouter))),
             LimitProvider::OpenRouter
+        );
+        assert_eq!(
+            limit_provider_for(A::Opencode, Some(api_key(F::GitHub))),
+            LimitProvider::GithubCopilot
         );
         assert_eq!(limit_provider_for(A::Goose, None), LimitProvider::Unknown);
         assert_eq!(limit_provider_for(A::Amp, None), LimitProvider::Unknown);

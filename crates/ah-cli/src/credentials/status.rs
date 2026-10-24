@@ -1102,6 +1102,17 @@ fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
         ("google-code-assist", _) => {
             "no refresh source yet: this agent's quota API is not confirmed"
         }
+        // Milestone AL14: the Copilot and OpenRouter collectors serve every
+        // account of their provider whose stored credential presents a
+        // bearer, so a refusal means it presents none.
+        ("github-copilot", _) => {
+            "no refresh source: this Copilot account's stored credential presents no GitHub \
+             token (the collector uses the stored token only, and never exchanges it for a \
+             Copilot token)"
+        }
+        ("openrouter", _) => {
+            "no refresh source: this account's stored credential presents no OpenRouter key"
+        }
         _ => "no refresh source yet for this account",
     }
 }
@@ -2303,8 +2314,10 @@ mod tests {
         assert!(phrase("gemini", "google-code-assist").contains("Code Assist names no tier"));
         assert!(phrase("agy", "google-code-assist").contains("not confirmed"));
         assert!(phrase("claude", "anthropic").contains("user:profile"));
+        assert!(phrase("copilot", "github-copilot").contains("presents no GitHub token"));
+        assert!(phrase("opencode", "openrouter").contains("presents no OpenRouter key"));
         assert_eq!(
-            phrase("copilot", "github-copilot"),
+            phrase("cursor", "cursor"),
             "no refresh source yet for this account"
         );
         assert_eq!(

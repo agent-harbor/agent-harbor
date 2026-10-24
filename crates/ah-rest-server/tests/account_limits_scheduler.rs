@@ -2465,3 +2465,192 @@ async fn test_facts_recomputation_keeps_a_plan_recorded_concurrently() {
         "the concurrently recorded plan survives the recomputation: {stored:?}"
     );
 }
+
+/// Milestone AL14, the Copilot and OpenRouter legs of
+/// `test_api_collectors_never_use_refresh_tokens`. The registry holds two
+/// OpenCode accounts (the agent whose credentials the registry stores for
+/// these providers): `work-p`, OpenCode's GitHub Copilot login (`auth.json`
+/// `github-copilot`, the non-expiring `gho_` GitHub token as `refresh` and
+/// `access`), and `work-r`, an OpenRouter key (`openrouter: {type: "api",
+/// key}`). `account_ref_for`, the builder the daemon runtime uses, gives them
+/// the limit providers `github-copilot` and `openrouter` and the stored
+/// token or key as the bearer. A manual refresh of each calls its usage
+/// endpoint once and records its windows; neither calls Copilot's token
+/// exchange nor GitHub's token endpoint (each counter is proven to count at
+/// the end); both credential files are byte-identical afterwards; and no
+/// credential byte reaches the daemon database.
+#[tokio::test]
+async fn test_api_collectors_never_use_refresh_tokens_copilot_and_openrouter() {
+    use ah_account_limits::{GithubCopilotUserCollector, OpenRouterKeyCollector};
+    use ah_cred_test_server::usage::{GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS};
+    const COPILOT_TOKEN: &str = "gho_AL14MARKER-scheduler-opencode-copilot-2c4e";
+    const OPENROUTER_KEY: &str = "sk-or-v1-AL14MARKER-scheduler-openrouter-5d1f";
+
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let base_url = format!("http://{address}");
+
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let copilot = Account::new("work-p".to_string(), AgentSoftware::Opencode);
+    let openrouter = Account::new("work-r".to_string(), AgentSoftware::Opencode);
+    let mut accounts = AccountRegistry::new();
+    accounts.add_account(copilot.clone());
+    accounts.add_account(openrouter.clone());
+    ah_credentials::storage::save_registry(&registry, &accounts)
+        .await
+        .expect("write the fixture registry");
+    let credentials = [
+        (
+            &copilot,
+            serde_json::json!({ "github-copilot": {
+                "type": "oauth", "refresh": COPILOT_TOKEN, "access": COPILOT_TOKEN,
+                "expires": 0,
+            }}),
+        ),
+        (
+            &openrouter,
+            serde_json::json!({ "openrouter": { "type": "api", "key": OPENROUTER_KEY } }),
+        ),
+    ];
+    let mut before = Vec::new();
+    for (account, payload) in &credentials {
+        ah_credentials::storage::write_account_credentials(&registry, account, payload, None, None)
+            .await
+            .expect("write the fixture credential");
+        let path = ah_credentials::storage::credential_file_path(
+            &registry,
+            &account.name,
+            &account.agent,
+            false,
+        )
+        .expect("the credential path");
+        let bytes = std::fs::read(&path).expect("read the stored credential");
+        before.push((path, bytes));
+    }
+
+    let copilot_collector = Arc::new(GithubCopilotUserCollector::with_base_url(&base_url));
+    let openrouter_collector = Arc::new(OpenRouterKeyCollector::with_base_url(&base_url));
+    for (account, provider, secret, collector) in [
+        (
+            &copilot,
+            LimitProvider::GithubCopilot,
+            COPILOT_TOKEN,
+            copilot_collector.clone() as Arc<dyn AccountLimitCollector>,
+        ),
+        (
+            &openrouter,
+            LimitProvider::OpenRouter,
+            OPENROUTER_KEY,
+            openrouter_collector.clone() as Arc<dyn AccountLimitCollector>,
+        ),
+    ] {
+        let reference = ah_credentials::account_limits::account_ref_for(&registry, account)
+            .await
+            .expect("a reference");
+        assert_eq!(reference.limit_provider, provider, "{}", account.name);
+        assert_eq!(
+            reference.headers.get("authorization"),
+            Some(format!("Bearer {secret}").as_str()),
+            "{}: the stored token is the bearer",
+            account.name
+        );
+        assert_eq!(reference.access_expires_at_ms, None, "{}", account.name);
+        assert!(collector.supports(&reference), "{}", account.name);
+    }
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![copilot_collector, openrouter_collector],
+    );
+    for (account_id, expected_collector, expected_windows) in [
+        ("opencode:work-p", "github_copilot.copilot_internal_user", 3),
+        ("opencode:work-r", "openrouter.key", 5),
+    ] {
+        match scheduler.refresh_account(account_id).await {
+            ManualRefreshOutcome::Called {
+                collector,
+                outcome,
+                windows,
+            } => {
+                assert_eq!(collector, expected_collector, "{account_id}");
+                assert_eq!(outcome, CollectorOutcome::Ok, "{account_id}");
+                assert_eq!(windows, expected_windows, "{account_id}");
+            }
+            other => panic!("{account_id} is refreshed: {other:?}"),
+        }
+    }
+
+    let calls = provider_state.usage_calls();
+    assert_eq!(calls.get("copilot").copied(), Some(1), "{calls:?}");
+    assert_eq!(calls.get("openrouter").copied(), Some(1), "{calls:?}");
+    for key in [GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS] {
+        assert_eq!(
+            calls.get(key).copied().unwrap_or(0),
+            0,
+            "no call under {key}"
+        );
+    }
+    for (path, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(path).expect("read the stored credential"),
+            bytes,
+            "the stored credential {} is untouched",
+            path.display()
+        );
+    }
+    let stored = harness
+        .store()
+        .latest_windows(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("read the windows");
+    assert_eq!(stored.len(), 8, "{stored:?}");
+    // No credential byte reached the daemon database (the file and its WAL).
+    for entry in std::fs::read_dir(harness.dir.path()).expect("list the harness directory") {
+        let path = entry.expect("an entry").path();
+        let is_database = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("daemon.sqlite"));
+        if !is_database {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read the database file");
+        assert!(
+            !bytes.windows(10).any(|window| window == b"AL14MARKER"),
+            "{} holds no part of a credential",
+            path.display()
+        );
+    }
+
+    // Positive control: each counter counts under the key read above.
+    let client = reqwest::Client::new();
+    let exchange = client
+        .get(format!("{base_url}/copilot_internal/v2/token"))
+        .send()
+        .await
+        .expect("reach the fixture token exchange");
+    assert_eq!(exchange.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let refresh = client
+        .post(format!("{base_url}/login/oauth/access_token"))
+        .body("grant_type=refresh_token")
+        .send()
+        .await
+        .expect("reach the fixture token endpoint");
+    assert_eq!(refresh.status(), reqwest::StatusCode::BAD_REQUEST);
+    let calls = provider_state.usage_calls();
+    for key in [GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS] {
+        assert_eq!(calls.get(key).copied(), Some(1), "{key} counts a call");
+    }
+    provider.abort();
+}

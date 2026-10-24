@@ -7,12 +7,13 @@
 //! AL12 (Claude slice) names its tests here; milestone AL12b adds the
 //! `openai_chatgpt.wham_usage` and `google_code_assist.retrieve_user_quota`
 //! legs (the tests suffixed `_chatgpt_and_gemini` and the two `e2e_` tests
-//! that name them).
+//! that name them); milestone AL14 the `github_copilot.copilot_internal_user`
+//! and `openrouter.key` legs.
 //!
 //! # Mocks
 //!
-//! `ah-cred-test-server` replaces `api.anthropic.com`, `chatgpt.com` and
-//! `cloudcode-pa.googleapis.com`: tests must not call a
+//! `ah-cred-test-server` replaces `api.anthropic.com`, `chatgpt.com`,
+//! `cloudcode-pa.googleapis.com`, `api.github.com` and `openrouter.ai`: tests must not call a
 //! real provider (no real accounts in CI, external determinism, and blast
 //! radius on the operator's accounts). The collector, its HTTP client and the
 //! body parser are the production code. Account names and tokens are invented.
@@ -22,8 +23,9 @@ use std::time::Duration;
 
 use ah_account_limits::{
     AccountHeaders, AccountLimitCollector, AccountRef, AnthropicOauthUsageCollector,
-    ChatgptWhamUsageCollector, CollectContext, CollectError, GoogleCodeAssistQuotaCollector,
-    LimitProvider, LimitSource, SignedInState, WindowKind,
+    ChatgptWhamUsageCollector, CollectContext, CollectError, GithubCopilotUserCollector,
+    GoogleCodeAssistQuotaCollector, LimitProvider, LimitSource, OpenRouterKeyCollector,
+    SignedInState, WindowKind, WindowStatus,
     api_collectors::{
         ANTHROPIC_OAUTH_BETA, ANTHROPIC_OAUTH_USAGE_CLIENT_HEADERS,
         CHATGPT_WHAM_USAGE_CLIENT_HEADERS, CODE_ASSIST_CLIENT_HEADERS,
@@ -807,6 +809,14 @@ async fn test_api_collectors_refuse_a_header_less_browser_profile_reference() {
             Box::new(GoogleCodeAssistQuotaCollector::with_base_url(&fixture.url)),
             gemini_account(None, Some("invented-project-al13")),
         ),
+        (
+            Box::new(GithubCopilotUserCollector::with_base_url(&fixture.url)),
+            copilot_account(None),
+        ),
+        (
+            Box::new(OpenRouterKeyCollector::with_base_url(&fixture.url)),
+            openrouter_account(),
+        ),
     ];
     for (collector, with_headers) in &collectors {
         assert!(collector.supports(with_headers), "{}", collector.id());
@@ -826,4 +836,299 @@ async fn test_api_collectors_refuse_a_header_less_browser_profile_reference() {
         "no call at all: {:?}",
         fixture.state.usage_calls()
     );
+}
+
+// ---------------------------------------------------------------------------
+// github_copilot.copilot_internal_user and openrouter.key (milestone AL14)
+// ---------------------------------------------------------------------------
+
+/// Invented credentials of the Copilot and OpenRouter legs, searched for in
+/// every error's text.
+const COPILOT_TOKEN: &str = "gho_AL14MARKER-copilot-github-token-6a2f";
+const OPENROUTER_KEY: &str = "sk-or-v1-AL14MARKER-openrouter-key-8b3c";
+
+fn copilot_account(expires_at_ms: Option<i64>) -> AccountRef {
+    AccountRef {
+        account_id: "copilot:work-p".into(),
+        agent: AgentSoftware::Copilot,
+        account_name: "work-p".into(),
+        limit_provider: LimitProvider::GithubCopilot,
+        credential_kind: Some(CredentialKindFact::LongLivedIssuedToken),
+        headers: AccountHeaders::new([(
+            "authorization".to_string(),
+            format!("Bearer {COPILOT_TOKEN}"),
+        )]),
+        access_expires_at_ms: expires_at_ms,
+        oauth_scopes: None,
+        google_cloud_project: None,
+        browser_profile: None,
+    }
+}
+
+fn openrouter_account() -> AccountRef {
+    AccountRef {
+        account_id: "opencode:work-r".into(),
+        agent: AgentSoftware::Opencode,
+        account_name: "work-r".into(),
+        limit_provider: LimitProvider::OpenRouter,
+        credential_kind: Some(CredentialKindFact::StaticKey),
+        headers: AccountHeaders::new([(
+            "authorization".to_string(),
+            format!("Bearer {OPENROUTER_KEY}"),
+        )]),
+        access_expires_at_ms: None,
+        oauth_scopes: None,
+        google_cloud_project: None,
+        browser_profile: None,
+    }
+}
+
+/// Milestone AL14: against the fixture, the `premium_interactions`, `chat`
+/// and `completions` snapshots map to `monthly` windows scoped by feature,
+/// resetting at `quota_reset_date` 00:00 UTC; the limited one has
+/// `used_percent = 100 - percent_remaining`, its entitlement as the limit and
+/// the used amount, the unlimited ones are `ok` with no used share.
+/// `copilot_plan` lands in the credential facts. The request carries the
+/// stored GitHub token as the bearer and the fixed headers only, and the
+/// token is never exchanged for a Copilot token. Another provider's account
+/// is not supported.
+#[tokio::test]
+async fn e2e_copilot_internal_user_collector_produces_monthly_windows() {
+    use ah_account_limits::api_collectors::GITHUB_COPILOT_USER_CLIENT_HEADERS;
+    use ah_cred_test_server::usage::{GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS};
+
+    let fixture = Fixture::start().await;
+    let collector = GithubCopilotUserCollector::with_base_url(&fixture.url);
+    let login = copilot_account(None);
+    assert_eq!(collector.host(&login), "127.0.0.1");
+    assert!(collector.supports(&login));
+    assert_eq!(collector.calls_per_collection(&login), 1);
+
+    let collected = collector.collect(&login, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("copilot"), 1, "one call per collection");
+    // 2026-11-01T00:00:00Z, the fixture's quota_reset_date at midnight UTC.
+    let reset_ms = 1_793_491_200_000;
+    assert_eq!(collected.windows.len(), 3, "{:?}", collected.windows);
+    let window = |scope: &str| {
+        collected
+            .windows
+            .iter()
+            .find(|window| window.values.scope == scope)
+            .unwrap_or_else(|| panic!("a {scope} window in {:?}", collected.windows))
+    };
+    let premium = window("premium_interactions");
+    assert_eq!(premium.values.used_percent, Some(28.0), "100 - 72");
+    assert_eq!(premium.values.limit_value, Some(300.0));
+    assert_eq!(premium.values.used, Some(84.0), "300 - 216");
+    assert_eq!(premium.values.unit.as_deref(), Some("requests"));
+    assert_eq!(premium.values.status, WindowStatus::Ok);
+    for scope in ["chat", "completions"] {
+        let unlimited = window(scope);
+        assert_eq!(unlimited.values.status, WindowStatus::Ok, "{scope}");
+        assert_eq!(unlimited.values.used_percent, None, "{scope}");
+        assert_eq!(unlimited.values.limit_value, None, "{scope}");
+        assert_eq!(unlimited.values.label.as_deref(), Some("unlimited"));
+    }
+    for window in &collected.windows {
+        assert_eq!(window.values.window_kind, WindowKind::Monthly);
+        assert_eq!(window.values.reset_at_ms, Some(reset_ms));
+        assert_eq!(window.values.source, LimitSource::ProviderApi);
+        assert_eq!(window.values.limit_provider, LimitProvider::GithubCopilot);
+        assert_eq!(window.values.account_id, "copilot:work-p");
+        assert_eq!(window.values.device_id, "dev-al12-collector");
+        assert_eq!(
+            window.values.source_detail.as_deref(),
+            Some("/copilot_internal/user")
+        );
+    }
+    let facts = collected.facts.expect("copilot_plan lands in the credential facts");
+    assert_eq!(facts.plan_tier.as_deref(), Some("individual"));
+    assert_eq!(facts.source, LimitSource::ProviderApi);
+
+    assert_sends_only(
+        &fixture.headers_of(UsageFixture::Copilot),
+        GITHUB_COPILOT_USER_CLIENT_HEADERS,
+        &[],
+    );
+    for key in [GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS] {
+        assert_eq!(fixture.calls_of(key), 0, "no call under {key}");
+    }
+
+    // Not a Copilot account, or no bearer: no call.
+    let other = AccountRef {
+        limit_provider: LimitProvider::Unknown,
+        ..copilot_account(None)
+    };
+    assert!(!collector.supports(&other));
+    assert_eq!(
+        collector.collect(&other, &ctx()).await,
+        Err(CollectError::Unsupported)
+    );
+    assert_eq!(fixture.calls_of("copilot"), 1, "no further call");
+}
+
+/// Milestone AL14: against the fixture, `/api/v1/key` yields a `credits`
+/// window (the key's monthly limit: 15 of 20 credits left, resetting on the
+/// first of next month), `daily`, `weekly` and `monthly` spend windows
+/// resetting at the next UTC day, Monday and month, and `daily/free_requests`
+/// from `free_model_daily_requests.{used, limit, remaining}`. The request
+/// carries the key as the bearer and the fixed headers only.
+#[tokio::test]
+async fn e2e_openrouter_key_collector_produces_credit_and_usage_windows() {
+    use ah_account_limits::api_collectors::OPENROUTER_KEY_CLIENT_HEADERS;
+
+    let fixture = Fixture::start().await;
+    let collector = OpenRouterKeyCollector::with_base_url(&fixture.url);
+    let key = openrouter_account();
+    assert!(collector.supports(&key));
+    // 2027-01-15T08:00:00Z (`NOW_MS`), a Friday.
+    let collected = collector.collect(&key, &ctx()).await.expect("a 200 collects");
+    assert_eq!(fixture.calls_of("openrouter"), 1, "one call per collection");
+    assert_eq!(collected.windows.len(), 5, "{:?}", collected.windows);
+    let window = |kind: WindowKind, scope: &str| {
+        collected
+            .windows
+            .iter()
+            .find(|window| window.values.window_kind == kind && window.values.scope == scope)
+            .unwrap_or_else(|| panic!("a {kind:?}/{scope} window in {:?}", collected.windows))
+    };
+    const DAY: i64 = 86_400_000;
+    // 2027-01-16, 2027-01-18 (a Monday) and 2027-02-01, each 00:00 UTC.
+    let next_day = NOW_MS.div_euclid(DAY) * DAY + DAY;
+    let next_monday = 1_800_230_400_000;
+    let next_month = 1_801_440_000_000;
+
+    let credits = window(WindowKind::Credits, "");
+    assert_eq!(
+        credits.values.limit_value,
+        Some(15.0),
+        "the remaining limit"
+    );
+    assert_eq!(credits.values.used, Some(5.0));
+    assert_eq!(credits.values.used_percent, Some(25.0));
+    assert_eq!(credits.values.unit.as_deref(), Some("credits"));
+    assert_eq!(credits.values.label.as_deref(), Some("limit_monthly"));
+    assert_eq!(credits.values.reset_at_ms, Some(next_month));
+    for (kind, spent, reset) in [
+        (WindowKind::Daily, 1.5, next_day),
+        (WindowKind::Weekly, 4.0, next_monday),
+        (WindowKind::Monthly, 5.0, next_month),
+    ] {
+        let usage = window(kind, "");
+        assert_eq!(usage.values.used, Some(spent), "{kind:?}");
+        assert_eq!(usage.values.used_percent, None, "{kind:?}");
+        assert_eq!(usage.values.reset_at_ms, Some(reset), "{kind:?}");
+        assert_eq!(usage.values.unit.as_deref(), Some("credits"), "{kind:?}");
+    }
+    let free = window(WindowKind::Daily, "free_requests");
+    assert_eq!(free.values.used, Some(12.0));
+    assert_eq!(free.values.limit_value, Some(1000.0));
+    let used = free.values.used_percent.expect("a used share");
+    assert!((used - 1.2).abs() < 1e-9, "12 of 1000: {used}");
+    assert_eq!(free.values.reset_at_ms, Some(next_day));
+    for window in &collected.windows {
+        assert_eq!(window.values.source, LimitSource::ProviderApi);
+        assert_eq!(window.values.limit_provider, LimitProvider::OpenRouter);
+        assert_eq!(window.values.account_id, "opencode:work-r");
+        assert_eq!(window.values.source_detail.as_deref(), Some("/api/v1/key"));
+    }
+    // `is_free_tier` is no plan.
+    assert!(collected.facts.is_none());
+    assert_sends_only(
+        &fixture.headers_of(UsageFixture::OpenRouter),
+        OPENROUTER_KEY_CLIENT_HEADERS,
+        &[],
+    );
+
+    let other = AccountRef {
+        limit_provider: LimitProvider::OpenAiApi,
+        ..openrouter_account()
+    };
+    assert!(!collector.supports(&other));
+    assert_eq!(fixture.calls_of("openrouter"), 1, "no further call");
+}
+
+/// No error of the AL14 legs carries the credential or body text.
+fn assert_no_al14_leak(error: &CollectError) {
+    let text = format!("{error} {error:?}");
+    for secret in [COPILOT_TOKEN, OPENROUTER_KEY] {
+        assert!(!text.contains(secret), "no credential in an error: {text}");
+    }
+    assert!(
+        !text.contains("Fixture") && !text.contains("usage_v2"),
+        "no body text in an error: {text}"
+    );
+}
+
+/// Milestone AL14, the Copilot and OpenRouter legs of the mapping test: the
+/// scripted 401, 403, 429 with `Retry-After` and drifted bodies map to
+/// `Invalid`, `NoUsageScope`, `Throttled` and `Drift`, one call each, and a
+/// 503 with `Retry-After` is `Throttled` too; no error carries body text or
+/// the credential. An expired Copilot token makes no call, and no collection
+/// calls the Copilot token exchange or GitHub's token endpoint.
+#[tokio::test]
+async fn test_api_collectors_map_401_429_and_drift_copilot_and_openrouter() {
+    use ah_cred_test_server::usage::{GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS};
+
+    let fixture = Fixture::start().await;
+    let copilot = GithubCopilotUserCollector::with_base_url(&fixture.url);
+    let openrouter = OpenRouterKeyCollector::with_base_url(&fixture.url);
+    let legs: [(
+        &dyn AccountLimitCollector,
+        AccountRef,
+        UsageFixture,
+        &'static str,
+    ); 2] = [
+        (
+            &copilot,
+            copilot_account(Some(NOW_MS + 3_600_000)),
+            UsageFixture::Copilot,
+            "github_copilot.copilot_internal_user",
+        ),
+        (
+            &openrouter,
+            openrouter_account(),
+            UsageFixture::OpenRouter,
+            "openrouter.key",
+        ),
+    ];
+    for (collector, account, endpoint, surface) in &legs {
+        let mut failures = scripted_failures(surface);
+        failures.push((
+            UsageReply {
+                status: 503,
+                ..UsageReply::throttled(30)
+            },
+            CollectError::Throttled {
+                retry_after: Some(Duration::from_secs(30)),
+            },
+        ));
+        for (reply, expected) in failures {
+            fixture.state.set_usage_script(UsageScript::default().with(*endpoint, reply));
+            let error = collector.collect(account, &ctx()).await.expect_err("scripted");
+            assert_eq!(error, expected, "{surface}");
+            assert_no_al14_leak(&error);
+            assert_eq!(
+                fixture.calls_of(endpoint.as_str()),
+                1,
+                "{surface}: one call per collection"
+            );
+        }
+    }
+
+    // An expired GitHub token: no call at all; the collector never mints a
+    // Copilot token or refreshes the GitHub one.
+    fixture.state.set_usage_script(UsageScript::default());
+    assert_eq!(
+        copilot.collect(&copilot_account(Some(NOW_MS - 1)), &ctx()).await,
+        Err(CollectError::CredentialExpiredAwaitingAgentRefresh)
+    );
+    assert!(
+        fixture.state.usage_calls().is_empty(),
+        "no call at all: {:?}",
+        fixture.state.usage_calls()
+    );
+    for key in [GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS] {
+        assert_eq!(fixture.calls_of(key), 0, "no call under {key}");
+    }
 }
