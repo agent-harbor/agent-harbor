@@ -529,6 +529,20 @@ impl BrowserPageCollector {
         }
     }
 
+    /// The pacing wait of a collection about to start at `now_ms`, after the
+    /// device's last one, and that collection's start (`now_ms` plus the
+    /// wait) recorded as the last one. The start the next collection is
+    /// paced from is when this one actually begins, after its wait, not when
+    /// it was asked for: otherwise two collections could begin closer
+    /// together than the pacing's floor.
+    fn pace(&self, now_ms: i64) -> Duration {
+        let mut last_run_ms = self.last_run_ms.lock().unwrap_or_else(|poison| poison.into_inner());
+        let wait = self.pacing.wait(*last_run_ms, now_ms);
+        let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+        *last_run_ms = Some(now_ms.saturating_add(wait_ms));
+        wait
+    }
+
     /// Extend the shared throttle of `(service, profile)` by `window` from
     /// `now_ms` (module docs, step 6). A failure is logged: the scheduler's
     /// own backoff still holds the collector back.
@@ -601,12 +615,10 @@ impl BrowserPageCollector {
         }
 
         // 3. The pacing after the device's last browser collection.
-        let last_run_ms = *self.last_run_ms.lock().unwrap_or_else(|poison| poison.into_inner());
-        let wait = self.pacing.wait(last_run_ms, ctx.now_ms);
+        let wait = self.pace(ctx.now_ms);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
-        *self.last_run_ms.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(ctx.now_ms);
 
         // 4. The run.
         let payload = self.runner.capture(profile, service).await.map_err(|error| match error {
@@ -847,6 +859,48 @@ mod tests {
                 Some("http://127.0.0.1:9/browser-usage/".to_string())
             )),
             "{fixture:?}"
+        );
+    }
+
+    /// The next collection is paced from when this one actually began (after
+    /// its own wait), not from when it was asked for. With the floor equal
+    /// to the bound the waits are exact: the second collection, asked for
+    /// at the same instant as the first, waits the floor; the third, asked
+    /// for just after the second began, waits about the floor again.
+    #[tokio::test]
+    async fn the_next_collection_is_paced_from_this_one_s_actual_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &dir.path().join("daemon.sqlite"),
+                &Default::default(),
+            )
+            .await
+            .expect("database"),
+        );
+        let gap = Duration::from_secs(20);
+        let collector =
+            BrowserPageCollector::new(database, Arc::new(AhBrowserRunner::new("/nonexistent/ah")))
+                .with_pacing(BrowserPacing {
+                    min_gap: gap,
+                    max_wait: gap,
+                });
+        let now = 1_800_000_000_000;
+        assert_eq!(
+            collector.pace(now),
+            Duration::ZERO,
+            "the first one waits not"
+        );
+        assert_eq!(collector.pace(now), gap);
+        let second_began = now + 20_000;
+        assert_eq!(
+            *collector.last_run_ms.lock().expect("lock"),
+            Some(second_began)
+        );
+        let third = collector.pace(second_began + 1_000);
+        assert!(
+            third >= gap - Duration::from_secs(1),
+            "the third waits after the second's start: {third:?}"
         );
     }
 
