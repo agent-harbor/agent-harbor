@@ -102,7 +102,8 @@ fn config_dir_of(agent: AgentSoftware) -> Option<(&'static str, &'static str)> {
         // later honour it. On macOS the variable also names the Keychain item
         // Claude Code tries first (`Claude Code-credentials-<hash of the
         // directory>`), which no other login uses, so it falls back to the
-        // file (decision Q40).
+        // file (decision Q40). The directory is per placeholder shape, not
+        // per session, so that item is one item (decision Q43).
         AgentSoftware::Claude => Some((CLAUDE_SECURE_STORAGE_DIR_ENV, ".claude")),
         _ => None,
     }
@@ -159,12 +160,14 @@ pub(crate) fn opencode_placeholder_env(
 }
 
 /// The adapter configuration for a held login: no API key of any kind (not
-/// the remote-mode placeholder key either) and no credential copying, so the
-/// agent starts from the placeholder login alone.
+/// the remote-mode placeholder key either), no credential copying, and no
+/// settings-level credential helper (Claude Code's `apiKeyHelper` outranks
+/// its stored login; decision Q44), so the agent starts from the placeholder
+/// login alone.
 pub(crate) fn held_login_config(mut config: AgentLaunchConfig) -> AgentLaunchConfig {
     config.api_key = None;
     config.api_key_is_placeholder = false;
-    config.copy_credentials(false)
+    config.copy_credentials(false).credential_helpers_disabled(true)
 }
 
 /// The variables a held-login launch of `agent` removes from the agent's
@@ -228,6 +231,14 @@ fn prepared_config_dir(prepared: &std::process::Command, agent: AgentSoftware) -
 /// [`STALE_SESSION_DIR_AGE`]. A launch that runs the agent in the caller's
 /// own home uses `out_dir` (the launch's relay directory) instead, so the
 /// operator's home gains nothing.
+///
+/// Claude Code's secure-storage directory is the exception (decision Q43):
+/// it is not per session but per placeholder shape
+/// ([`claude_secure_storage_dir_name`]), holds nothing but the placeholder
+/// `.credentials.json` (nothing is linked into it), and is reused, the
+/// placeholder replaced atomically, by every later session with the same
+/// descriptor, so that on macOS the Keychain item Claude Code names after it
+/// is one item, not one per session.
 pub(crate) fn write_placeholder_home(
     prepared: &std::process::Command,
     agent: AgentSoftware,
@@ -251,17 +262,22 @@ pub(crate) fn write_placeholder_home(
         .ok_or_else(|| anyhow::anyhow!("no login can be held for `{}`", agent.cli_arg()))?;
     let login_file = descriptor.native_login_file();
     let root = session_root(prepared, out_dir);
+    if agent == AgentSoftware::Claude {
+        let dir = root.join(claude_secure_storage_dir_name(descriptor)?);
+        ensure_private_dir(&dir)?;
+        replace_private_file(&dir.join(login_file), &bytes)?;
+        return Ok(PlaceholderHome {
+            vars: vec![(var, dir.clone())],
+            dir,
+        });
+    }
     let dir = root.join(format!("held-login-{}", uuid::Uuid::new_v4().simple()));
     create_private_dir(&dir)?;
 
-    // Claude Code's secure-storage directory holds nothing but its login, so
-    // nothing is linked into it; Codex's and grok's configuration
-    // directories hold their settings too.
+    // Codex's and grok's configuration directories hold their settings too.
     #[cfg(unix)]
-    if agent != AgentSoftware::Claude {
-        if let Some(source) = prepared_config_dir(prepared, agent) {
-            link_entries(&source, &dir, |name| name.starts_with(login_file))?;
-        }
+    if let Some(source) = prepared_config_dir(prepared, agent) {
+        link_entries(&source, &dir, |name| name.starts_with(login_file))?;
     }
     #[cfg(not(unix))]
     let _ = prepared;
@@ -434,6 +450,93 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .with_context(|| format!("write the placeholder login {}", path.display()))
+}
+
+/// Prefix of Claude Code's placeholder secure-storage directories
+/// ([`claude_secure_storage_dir_name`]). Unlike the `held-login-*` session
+/// directories, they are never removed as stale: they are reused by every
+/// later session with the same placeholder.
+pub(crate) const CLAUDE_SECURE_STORAGE_DIR_PREFIX: &str = "claude-login-";
+
+/// The name of the secure-storage directory a device's Claude Code runs with
+/// for `descriptor`: [`CLAUDE_SECURE_STORAGE_DIR_PREFIX`] and the first 16
+/// hex digits of the SHA-256 of the descriptor's JSON.
+///
+/// The name is **stable** (decision Q43): on macOS Claude Code names the
+/// Keychain item it stores a refreshed login in after this directory
+/// (`Claude Code-credentials-<hash of the directory>`), so a directory per
+/// session would leave one Keychain item behind per session whose Claude
+/// Code ever refreshed its placeholder. One directory per descriptor keeps
+/// it to one item per placeholder shape. Sessions with the same descriptor
+/// share the directory, which is safe: the descriptor (scopes, plan, rate
+/// tier) is the whole content of the placeholder apart from its timestamps,
+/// it carries no secret and no account name, and every write of the file is
+/// an atomic replacement ([`replace_private_file`]).
+pub(crate) fn claude_secure_storage_dir_name(
+    descriptor: &PlaceholderDescriptor,
+) -> anyhow::Result<String> {
+    use sha2::Digest as _;
+    let canonical =
+        serde_json::to_vec(descriptor).context("serialise the placeholder descriptor")?;
+    let digest = sha2::Sha256::digest(&canonical);
+    Ok(format!(
+        "{CLAUDE_SECURE_STORAGE_DIR_PREFIX}{}",
+        &hex::encode(digest)[..16]
+    ))
+}
+
+/// Create `dir` owner-only unless it exists, and check that it is a real
+/// directory (not a symbolic link) that only its owner can reach. A
+/// directory another launch created concurrently is accepted.
+fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        if let Err(error) = create_private_dir(dir) {
+            // Another launch may have created it in between.
+            if std::fs::symlink_metadata(dir).is_err() {
+                return Err(error);
+            }
+        }
+    }
+    let metadata =
+        std::fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "{} is not a directory; the placeholder login is not written through it",
+        dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        anyhow::ensure!(
+            metadata.uid() == nix::unistd::geteuid().as_raw(),
+            "{} belongs to another user; the placeholder login is not written there",
+            dir.display()
+        );
+        if metadata.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("restrict {}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Replace the file at `path` with `bytes`, owner-only and atomically: the
+/// bytes go to a new temporary file next to it, which is then renamed over
+/// `path`, so a concurrent reader (another session's agent sharing the
+/// directory) sees the old file or the new one, never a partial one.
+fn replace_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} names no file", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    write_private_file(&temporary, bytes)?;
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        anyhow::Error::new(error)
+            .context(format!("replace the placeholder login {}", path.display()))
+    })
 }
 
 /// Link every entry of `source` into `target`, except those `skip` names
@@ -685,6 +788,144 @@ mod tests {
         );
     }
 
+    fn claude_descriptor(subscription_type: &str) -> PlaceholderDescriptor {
+        PlaceholderDescriptor::ClaudeAiOauth {
+            scopes: vec!["user:inference".into(), "user:profile".into()],
+            subscription_type: Some(subscription_type.into()),
+            rate_limit_tier: None,
+        }
+    }
+
+    /// Decision Q43: Claude Code's secure-storage directory (which names its
+    /// macOS Keychain item) is one per placeholder shape, reused by every
+    /// session: a second launch with the same descriptor gets the same
+    /// directory with the placeholder replaced in place, nothing else
+    /// accumulates there, the stale sweep leaves it alone, and another shape
+    /// gets a directory of its own.
+    #[test]
+    fn claude_secure_storage_directory_is_stable_per_placeholder_shape() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        std::fs::create_dir_all(&home_dir).expect("home");
+        let mut prepared = std::process::Command::new("claude");
+        prepared.env("HOME", &home_dir);
+        let out = temp.path().join("out");
+        let descriptor = claude_descriptor("max");
+        let first = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Claude,
+            &descriptor,
+            &out,
+            now() - chrono::Duration::days(1),
+        )
+        .expect("first launch");
+        let root = home_dir.join(".agent-harbor/held-login");
+        assert_eq!(
+            first.dir,
+            root.join(claude_secure_storage_dir_name(&descriptor).expect("name"))
+        );
+        assert_eq!(
+            first.vars,
+            vec![(CLAUDE_SECURE_STORAGE_DIR_ENV, first.dir.clone())]
+        );
+        let name = first.dir.file_name().expect("name").to_string_lossy().into_owned();
+        assert!(name.starts_with(CLAUDE_SECURE_STORAGE_DIR_PREFIX), "{name}");
+        assert_eq!(name.len(), CLAUDE_SECURE_STORAGE_DIR_PREFIX.len() + 16);
+        let login_path = first.dir.join(".credentials.json");
+        let first_login = std::fs::read(&login_path).expect("first login");
+
+        // Age the directory past the stale-session sweep: it is not a
+        // session directory and is kept.
+        std::fs::File::open(&first.dir)
+            .expect("open")
+            .set_modified(std::time::SystemTime::now() - STALE_SESSION_DIR_AGE * 2)
+            .expect("age the directory");
+        let second =
+            write_placeholder_home(&prepared, AgentSoftware::Claude, &descriptor, &out, now())
+                .expect("second launch");
+        assert_eq!(second.dir, first.dir, "the same shape reuses the directory");
+        let entries: Vec<String> = std::fs::read_dir(&second.dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![".credentials.json".to_string()]);
+        let second_login = std::fs::read(&login_path).expect("second login");
+        assert_ne!(first_login, second_login, "the placeholder was rewritten");
+        let login: serde_json::Value = serde_json::from_slice(&second_login).expect("json");
+        assert!(
+            is_placeholder_login(AgentSoftware::Claude, &login),
+            "{login}"
+        );
+        assert_eq!(login["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(
+            std::fs::metadata(&login_path).expect("login").permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&second.dir).expect("dir").permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!out.exists(), "nothing is written to the launch directory");
+
+        let other = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Claude,
+            &claude_descriptor("pro"),
+            &out,
+            now(),
+        )
+        .expect("another shape");
+        assert_ne!(other.dir, first.dir);
+        assert_eq!(std::fs::read_dir(&root).expect("root").count(), 2);
+    }
+
+    /// The shared directory is never written through a symbolic link, and a
+    /// directory another user could reach is narrowed to its owner.
+    #[test]
+    fn claude_secure_storage_directory_refuses_a_link_and_narrows_its_mode() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        let root = home_dir.join(".agent-harbor/held-login");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut prepared = std::process::Command::new("claude");
+        prepared.env("HOME", &home_dir);
+        let descriptor = claude_descriptor("max");
+        let name = claude_secure_storage_dir_name(&descriptor).expect("name");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, root.join(&name)).expect("link");
+        let error = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Claude,
+            &descriptor,
+            temp.path(),
+            now(),
+        )
+        .expect_err("a link is refused");
+        assert!(
+            format!("{error:#}").contains("not a directory"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).expect("elsewhere").count(), 0);
+
+        std::fs::remove_file(root.join(&name)).expect("unlink");
+        std::fs::create_dir(root.join(&name)).expect("dir");
+        std::fs::set_permissions(root.join(&name), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Claude,
+            &descriptor,
+            temp.path(),
+            now(),
+        )
+        .expect("an existing directory is reused");
+        assert_eq!(
+            std::fs::metadata(&home.dir).expect("dir").permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
     #[test]
     fn a_descriptor_for_another_agent_is_refused_before_anything_is_written() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -735,6 +976,7 @@ mod tests {
         assert!(config.api_key.is_none());
         assert!(!config.api_key_is_placeholder);
         assert!(!config.copy_credentials);
+        assert!(config.credential_helpers_disabled);
         for name in [
             "CODEX_API_KEY",
             "OPENAI_API_KEY",

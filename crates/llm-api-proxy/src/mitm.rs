@@ -1263,6 +1263,24 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// query-string credentials such as `?key=`).
     fn rewrite_upstream_url(&self, url: &mut reqwest::Url);
 
+    /// Refuse a request by its method and the upstream URL it would be sent
+    /// to (after [`UpstreamRequestHooks::rewrite_upstream_url`], so the path
+    /// is the one the provider would see, its dot segments resolved):
+    /// `Some(refusal)` is written to the agent and nothing is looked up or
+    /// forwarded. Called before every other stage, with the request body
+    /// unread. The remote proxy refuses here the paths of an injected host
+    /// that are not on that host's allowlist (`crate::remote::path_policy`);
+    /// the refusal's body must be secret-free. `None` (the default) refuses
+    /// nothing.
+    fn refuse_upstream_request(
+        &self,
+        _origin_host: &str,
+        _method: &str,
+        _upstream_url: &reqwest::Url,
+    ) -> Option<UpstreamRefusal> {
+        None
+    }
+
     /// Answer a request without sending anything upstream: `Some(answer)` is
     /// written to the agent as the response and nothing is forwarded; `None`
     /// forwards the request as usual. Called once the whole request body has
@@ -2139,6 +2157,12 @@ where
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
     }
+    if let Some(refusal) = context.upstream_hooks.as_ref().and_then(|hooks| {
+        hooks.refuse_upstream_request(&origin_host, &request.method, &upstream_url)
+    }) {
+        refusal.write_http11(stream).await?;
+        return Ok(());
+    }
     if let Some(refusal) =
         collection_refusal(&context, &origin_host, &request.method, &request.target)
     {
@@ -2475,6 +2499,14 @@ async fn handle_h2_request(
     }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
+    }
+    if let Some(refusal) = context
+        .upstream_hooks
+        .as_ref()
+        .and_then(|hooks| hooks.refuse_upstream_request(&origin_host, &method, &upstream_url))
+    {
+        refusal.send_h2(&mut respond)?;
+        return Ok(());
     }
     if let Some(refusal) = collection_refusal(&context, &origin_host, &method, target) {
         refusal.send_h2(&mut respond)?;

@@ -1066,6 +1066,19 @@ impl AgentExecutor for ClaudeAgent {
                 rule,
             );
         }
+        // A remote-mode launch on a login the proxy holds (decision Q44):
+        // Claude Code prefers an `apiKeyHelper` to its stored claude.ai login
+        // (2.1.300 drops the stored login whenever a helper is configured),
+        // so a helper in the user's, the project's or the local settings
+        // would take the session off the placeholder login. The flag
+        // settings outrank those three and Claude Code treats an empty
+        // helper as none, so an empty one here unsets theirs for this
+        // process only. A managed (policy) helper still wins; the proxy
+        // replaces whatever credential it produces.
+        if config.credential_helpers_disabled {
+            process_settings.get_or_insert_with(|| serde_json::json!({}))["apiKeyHelper"] =
+                serde_json::json!("");
+        }
         if let Some(settings) = &process_settings {
             session_only_settings = Some(serde_json::to_string_pretty(settings).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
@@ -2316,6 +2329,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         // This should fail because no credentials are available
@@ -2383,6 +2397,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2638,6 +2653,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -2721,6 +2737,7 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             })
             .await
             .unwrap();
@@ -2902,6 +2919,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2972,6 +2990,7 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3058,6 +3077,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3134,6 +3154,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3243,6 +3264,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -3289,6 +3311,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -3508,6 +3531,60 @@ mod tests {
                 "{event} in {settings}"
             );
         }
+    }
+
+    /// Decision Q44: a launch on a login the remote LLM proxy holds passes an
+    /// empty `apiKeyHelper` for this process only, so a helper of the
+    /// user's, the project's or the local settings cannot take Claude Code
+    /// off its placeholder login; nothing is written to a settings file, and
+    /// an ordinary launch passes no helper setting.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_disables_api_key_helpers_for_a_held_login() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let settings_arg = |cmd: &tokio::process::Command| -> Option<serde_json::Value> {
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let at = args.iter().position(|a| a == "--settings")?;
+            Some(serde_json::from_str(&args[at + 1]).unwrap())
+        };
+
+        let mut config = AgentLaunchConfig::new(session_home.path())
+            .credential_helpers_disabled(true)
+            .copy_credentials(false);
+        config.working_dir = work.path().to_path_buf();
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let settings = settings_arg(&cmd).expect("--settings");
+        assert_eq!(
+            settings["apiKeyHelper"],
+            serde_json::json!(""),
+            "{settings}"
+        );
+        assert!(
+            !session_home.path().join(".claude/settings.json").exists(),
+            "the helper override is never written to a settings file"
+        );
+
+        let mut config = AgentLaunchConfig::new(session_home.path()).copy_credentials(false);
+        config.working_dir = work.path().to_path_buf();
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        assert!(
+            settings_arg(&cmd).is_none_or(|settings| settings.get("apiKeyHelper").is_none()),
+            "an ordinary launch leaves the helper settings alone"
+        );
     }
 
     /// EP16: an isolated-HOME launch writes the compaction hooks into the
@@ -4290,6 +4367,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4370,6 +4448,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4439,6 +4518,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4517,6 +4597,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4612,6 +4693,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4671,6 +4753,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4849,6 +4932,7 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             })
             .await
             .expect("prepare_launch");

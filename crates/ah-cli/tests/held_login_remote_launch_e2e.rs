@@ -740,9 +740,20 @@ fn files_under(dirs: &[&Path]) -> Vec<PathBuf> {
     files
 }
 
-/// The session-scoped configuration directories (`held-login-*`) anywhere
-/// on `device` (symbolic links are not followed).
+/// The placeholder login directories anywhere on `device` (symbolic links
+/// are not followed): the session-scoped configuration directories
+/// (`held-login-*`) and Claude Code's secure-storage directories
+/// (`claude-login-*`, one per placeholder shape, decision Q43).
 fn placeholder_homes(device: &Device) -> Vec<PathBuf> {
+    placeholder_dirs(device, &["held-login-", CLAUDE_SECURE_STORAGE_PREFIX])
+}
+
+/// Prefix of Claude Code's secure-storage directories on the device
+/// (`held_placeholder::CLAUDE_SECURE_STORAGE_DIR_PREFIX`).
+const CLAUDE_SECURE_STORAGE_PREFIX: &str = "claude-login-";
+
+/// The directories named with one of `prefixes` anywhere on `device`.
+fn placeholder_dirs(device: &Device, prefixes: &[&str]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack = vec![device.dir.path().to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -750,7 +761,8 @@ fn placeholder_homes(device: &Device) -> Vec<PathBuf> {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            if entry.file_name().to_string_lossy().starts_with("held-login-") {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
                 found.push(entry.path());
             } else {
                 stack.push(entry.path());
@@ -2443,17 +2455,18 @@ const CLAUDE_HERMETIC_ENV: &[(&str, &str)] = &[
 ];
 
 /// macOS: Claude Code reaches the Keychain only through the `security`
-/// tool, which it runs from `PATH` (`security find-generic-password … -s
-/// "Claude Code-credentials-<hash>"`, `add-generic-password -U …`; Claude
-/// Code 2.1.300's `keychain-with-plaintext-fallback` store). A run puts a
-/// stand-in first on `PATH` that answers every lookup "not found" (exit
-/// `44`, `errSecItemNotFound`, which Claude Code reads as an absent item and
-/// falls back to the file) and refuses everything else, recording only the
-/// verb it was called with (never its arguments, which can carry a
-/// secret). The operator's login Keychain is then never read or written,
-/// whatever Claude Code does (`specs/Remote-LLM-Proxy-Trust.md` § Tests: a
-/// test never touches the login Keychain). Returns the `PATH` to run with
-/// and the file the verbs are recorded in.
+/// tool, which it runs from `PATH` (`security find-generic-password -a … -w
+/// -s "Claude Code-credentials-<hash>"`, writes through `security -i`;
+/// Claude Code 2.1.300's `keychain-with-plaintext-fallback` store). A run
+/// puts a stand-in first on `PATH` that answers every lookup "not found"
+/// (exit `44`, `errSecItemNotFound`, which Claude Code reads as an absent
+/// item and falls back to the file) and refuses everything else, recording
+/// only the verb it was called with and the service name it names (`-s`;
+/// never the other arguments, which can carry a secret). The operator's
+/// login Keychain is then never read or written, whatever Claude Code does
+/// (`specs/Remote-LLM-Proxy-Trust.md` § Tests: a test never touches the
+/// login Keychain). Returns the `PATH` to run with and the file the calls
+/// are recorded in, one `verb<TAB>service` line per call.
 #[cfg(target_os = "macos")]
 fn claude_keychain_stand_in(work: &Path) -> (String, PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2464,7 +2477,7 @@ fn claude_keychain_stand_in(work: &Path) -> (String, PathBuf) {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\ncase \"$1\" in\n  find-generic-password|find-internet-password) exit 44 ;;\nesac\necho 'security: refused by the test stand-in' >&2\nexit 1\n",
+            "#!/bin/sh\nverb=\"$1\"\nservice=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = '-s' ]; then service=\"$2\"; fi\n  shift\ndone\nprintf '%s\\t%s\\n' \"$verb\" \"$service\" >> '{}'\ncase \"$verb\" in\n  find-generic-password|find-internet-password) exit 44 ;;\nesac\necho 'security: refused by the test stand-in' >&2\nexit 1\n",
             calls.display()
         ),
     )
@@ -2477,27 +2490,41 @@ fn claude_keychain_stand_in(work: &Path) -> (String, PathBuf) {
     (joined.to_string_lossy().into_owned(), calls)
 }
 
-/// The verbs Claude Code ran the [`claude_keychain_stand_in`] with: lookups
+/// The calls Claude Code made to the [`claude_keychain_stand_in`]: lookups
 /// only (a write would have gone to the operator's login Keychain without
 /// the stand-in). `expect_lookup`: Claude Code's held-login run reads its
 /// login through the Keychain first, so a run that made no lookup did not
 /// run with the stand-in at all, and the isolation would be unproven.
+/// Returns the credentials items Claude Code looked up (`Claude
+/// Code-credentials*` service names), in order.
 #[cfg(target_os = "macos")]
-fn check_claude_keychain_calls(log: &mut TestLog, calls: &Path, expect_lookup: bool) {
+fn check_claude_keychain_calls(
+    log: &mut TestLog,
+    calls: &Path,
+    expect_lookup: bool,
+) -> Vec<String> {
     let recorded = std::fs::read_to_string(calls).unwrap_or_default();
-    let verbs: Vec<&str> = recorded.lines().collect();
-    log.line(format!("keychain stand-in calls: {verbs:?}"));
+    let calls: Vec<(&str, &str)> = recorded
+        .lines()
+        .map(|line| line.split_once('\t').unwrap_or((line, "")))
+        .collect();
+    log.line(format!("keychain stand-in calls: {calls:?}"));
     log.check(
-        verbs.iter().all(|verb| verb.starts_with("find-")),
-        format!("Claude Code made no Keychain write: {verbs:?}"),
+        calls.iter().all(|(verb, _)| verb.starts_with("find-")),
+        format!("Claude Code made no Keychain write: {calls:?}"),
     );
     if expect_lookup {
         log.check(
-            !verbs.is_empty(),
+            !calls.is_empty(),
             "Claude Code looked its login up through the stand-in (so it never reached the \
              login Keychain)",
         );
     }
+    calls
+        .iter()
+        .filter(|(_, service)| service.starts_with("Claude Code-credentials"))
+        .map(|(_, service)| service.to_string())
+        .collect()
 }
 
 /// The real Claude Code (`AH_CLAUDE_BINARY`, else `claude` on `PATH`), 2.1
@@ -2528,22 +2555,56 @@ fn claude_login_host(host: &str) -> bool {
     ["api.anthropic.com", "platform.claude.com"].contains(&host)
 }
 
-/// The placeholder `.credentials.json` a launch on `device` left in its
-/// session-scoped secure-storage directory (the one not in `before`).
-fn launched_claude_placeholder(device: &Device, before: &[PathBuf], log: &mut TestLog) -> Value {
-    let new: Vec<PathBuf> = placeholder_homes(device)
-        .into_iter()
-        .filter(|dir| !before.contains(dir))
-        .collect();
+/// Claude Code's secure-storage directory on `device` and the placeholder
+/// `.credentials.json` in it. Every launch with the same placeholder shape
+/// uses the one directory (decision Q43: on macOS its path names the
+/// Keychain item Claude Code stores a refreshed login in), so there is
+/// exactly one however many sessions ran, and no session directory.
+fn launched_claude_placeholder(device: &Device, log: &mut TestLog) -> (PathBuf, Value) {
+    let dirs = placeholder_homes(device);
     log.check(
-        new.len() == 1,
-        format!("the launch made one session-scoped secure-storage directory: {new:?}"),
+        dirs.len() == 1
+            && dirs[0].file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with(CLAUDE_SECURE_STORAGE_PREFIX)
+            }),
+        format!("the launches share one secure-storage directory: {dirs:?}"),
     );
-    std::fs::read(new[0].join(".credentials.json"))
+    let login = std::fs::read(dirs[0].join(".credentials.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(Value::Null)
+        .unwrap_or(Value::Null);
+    (dirs[0].clone(), login)
 }
+
+/// Write an `apiKeyHelper` into the local settings of the working directory
+/// Claude Code runs in on `device` (`.claude/settings.local.json`). Claude
+/// Code prefers a helper to its stored claude.ai login, so a held-login run
+/// that still refreshes its placeholder login shows that the launch
+/// disabled it (decision Q44). Not the session home's user settings: the
+/// launch replaces that file with its own hooks, which would drop the helper
+/// and leave the check vacuous. The helper's key is a fake test value.
+fn write_claude_api_key_helper(device: &Device) {
+    let dir = device.work.join(".claude");
+    std::fs::create_dir_all(&dir).expect("claude settings dir");
+    std::fs::write(
+        dir.join("settings.local.json"),
+        json!({ "apiKeyHelper": format!("echo {CLAUDE_HELPER_KEY}") }).to_string(),
+    )
+    .expect("claude settings");
+}
+
+/// The fake key [`write_claude_api_key_helper`]'s helper prints.
+const CLAUDE_HELPER_KEY: &str = "sk-ant-api03-fake-device-helper-key";
+
+/// Claude Code routing variables an operator may have exported, which a
+/// remote launch removes (decision Q44). With any of them left in place the
+/// held-login run fails: the Unix socket and the Bedrock provider take every
+/// request away from the relay, and the base URL is unreachable.
+const CLAUDE_ROUTING_ENV: &[(&str, &str)] = &[
+    ("ANTHROPIC_UNIX_SOCKET", "/nonexistent/ah-test-claude.sock"),
+    ("CLAUDE_CODE_USE_BEDROCK", "1"),
+    ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
+];
 
 /// Claude's model requests (`POST /v1/messages`) the simulator received
 /// from index `from` on, as `(status, generation, authorization)`.
@@ -2670,20 +2731,32 @@ async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
         #[cfg(target_os = "macos")]
         env.push(("PATH", stand_in_path.as_str()));
         sleep(Duration::from_secs(3)).await;
-        let launched = launch(
-            &device,
-            "claude",
-            HELD_CLAUDE,
-            &claude,
-            "claude-held",
-            &env,
-            &mut log,
-        )
-        .await;
+        // Two sessions on the same held login (decision Q43): both use the
+        // one secure-storage directory, so Claude Code names one Keychain
+        // item for both, which is the item a refresh would write.
+        let mut launched = None;
+        for run in ["claude-held", "claude-held-again"] {
+            let inferences_before = sim.inferences().len();
+            let this = launch(&device, "claude", HELD_CLAUDE, &claude, run, &env, &mut log).await;
+            check_claude_turn(&mut log, &sim, &this, run, inferences_before);
+            launched = Some(this);
+        }
+        let launched = launched.expect("launched");
         #[cfg(target_os = "macos")]
-        check_claude_keychain_calls(&mut log, &stand_in_calls, true);
+        {
+            let items = check_claude_keychain_calls(&mut log, &stand_in_calls, true);
+            let distinct: std::collections::BTreeSet<&String> = items.iter().collect();
+            log.check(
+                distinct.len() == 1
+                    && distinct.iter().all(|item| item.as_str() != "Claude Code-credentials"),
+                format!(
+                    "both sessions named one Keychain item of their own, never the operator's \
+                     (`Claude Code-credentials`), so no item accumulates per session: \
+                     {distinct:?}"
+                ),
+            );
+        }
         log_records(&mut log, &sim, &proxy);
-        check_claude_turn(&mut log, &sim, &launched, "claude-held", 0);
         log.check(
             sim.grants().iter().all(|grant| grant.outcome == "rotated"),
             "the proxy's refreshes of the held login rotated without reuse",
@@ -2693,7 +2766,7 @@ async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
                 .is_empty(),
             "Claude Code did not refresh its one-year placeholder on the device",
         );
-        let login = launched_claude_placeholder(&device, &[], &mut log);
+        let (_, login) = launched_claude_placeholder(&device, &mut log);
         log.check(
             ah_credentials::held_placeholder::is_placeholder_login(
                 ah_credentials::AgentSoftware::Claude,
@@ -2715,8 +2788,14 @@ async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
         return;
     }
 
-    // --- 1. A forced 401 with the one-year placeholder.
+    // --- 1. A forced 401 with the one-year placeholder, launched with an
+    // `apiKeyHelper` in the local project settings and Claude Code routing variables
+    // exported (decision Q44): the launch disables both, or the turn
+    // fails (routing) or never refreshes its login (helper).
     sim.force_401(Style::Claude);
+    write_claude_api_key_helper(&device);
+    let mut env = CLAUDE_HERMETIC_ENV.to_vec();
+    env.extend_from_slice(CLAUDE_ROUTING_ENV);
     // The stored access token falls due, so the proxy also refreshes before
     // the first request.
     sleep(Duration::from_secs(3)).await;
@@ -2726,7 +2805,7 @@ async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
         HELD_CLAUDE,
         &claude,
         "claude-401",
-        CLAUDE_HERMETIC_ENV,
+        &env,
         &mut log,
     )
     .await;
@@ -2772,7 +2851,13 @@ async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
         proxy.output().contains("answered a device agent's placeholder refresh"),
         "the proxy log records the placeholder refresh it answered",
     );
-    let login = launched_claude_placeholder(&device, &[], &mut log);
+    log.check(
+        !sim.inferences()
+            .iter()
+            .any(|record| record.authorization.contains(CLAUDE_HELPER_KEY)),
+        "the apiKeyHelper's key never reached the API",
+    );
+    let (first_dir, login) = launched_claude_placeholder(&device, &mut log);
     log.check(
         ah_credentials::held_placeholder::is_placeholder_login(
             ah_credentials::AgentSoftware::Claude,
@@ -2790,7 +2875,6 @@ async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
     let backend =
         CloudCodeBackend::start_for(&second_work, &mut log, "claude", CLAUDE_ANSWER_TEXT, 8).await;
     sim.set_anthropic_backend(&backend.url());
-    let homes_before = placeholder_homes(&device);
     let since = chrono::Utc::now();
     let grants_before = sim.grants().len();
     let inferences_before = sim.inferences().len();
@@ -2831,7 +2915,11 @@ async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
             .all(|grant| grant.presented != PLACEHOLDER),
         "the placeholder grant never reached the simulated provider",
     );
-    let login = launched_claude_placeholder(&device, &homes_before, &mut log);
+    let (second_dir, login) = launched_claude_placeholder(&device, &mut log);
+    log.check(
+        second_dir == first_dir,
+        "the second session reused the secure-storage directory of the first",
+    );
     let oauth = &login["claudeAiOauth"];
     log.check(
         oauth["refreshToken"] == PLACEHOLDER

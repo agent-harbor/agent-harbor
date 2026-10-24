@@ -924,6 +924,72 @@ fn session_scoped_hosts(placeholder: Option<&PlaceholderDescriptor>) -> Vec<&'st
         .collect()
 }
 
+/// The variables every remote-mode Claude Code launch removes besides the
+/// credential variables (decision Q44, read from Claude Code 2.1.300): each
+/// takes Claude Code's requests somewhere other than `api.anthropic.com`
+/// through the device relay, or authenticates them with something other than
+/// the session's placeholder.
+///
+/// - Another provider (`CLAUDE_CODE_USE_*`: Bedrock, Vertex, Foundry, the
+///   gateway login, Mantle, Anthropic on AWS or Google Cloud), with its base
+///   URL and credentials. A third-party provider also switches the claude.ai
+///   login off.
+/// - Another endpoint or transport: `ANTHROPIC_BASE_URL` (the inference
+///   client), `CLAUDE_CODE_API_BASE_URL` (the Files API and other calls),
+///   `ANTHROPIC_UNIX_SOCKET` (every API request over a Unix socket, which
+///   also makes Claude Code ignore its stored login), and Claude Code's own
+///   proxy variables, which outrank the relay's `HTTPS_PROXY`.
+/// - Other credentials: the gateway, WebSocket and session-ingress tokens,
+///   the cloud session's access token, a host-supplied credential
+///   (`CLAUDE_CODE_HOST_AUTH_ENV_VAR` names the variable that holds it;
+///   `CLAUDE_CODE_HOST_CREDS_FILE`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`),
+///   workload identity federation (which Claude Code prefers to the claude.ai
+///   login), trusted-device and bridge tokens and the background auth
+///   snapshot.
+///
+/// None of these is needed in remote mode, where the proxy presents the
+/// account; removing one never hands the device a credential.
+const CLAUDE_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_API_BASE_URL",
+    "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_HTTP_PROXY",
+    "CLAUDE_CODE_HTTPS_PROXY",
+    "CLAUDE_CODE_PROXY_URL",
+    "CLAUDE_CODE_GATEWAY_TOKEN",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+    "CLAUDE_SESSION_INGRESS_TOKEN_FILE",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_HOST_CREDS_FILE",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "CLAUDE_TRUSTED_DEVICE_TOKEN",
+    "CLAUDE_BRIDGE_OAUTH_TOKEN",
+    "CLAUDE_BG_AUTH_SNAPSHOT_PATH",
+];
+
 /// grok's extra root bundle variable (grok 1.0.52, `xai-grok-extra-ca`).
 pub(crate) const GROK_EXTRA_CA_BUNDLE_ENV: &str = "GROK_EXTRA_CA_BUNDLE";
 
@@ -1074,6 +1140,12 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
     // it with the placeholder key.
     if agent == AgentSoftware::Amp {
         overrides.push((ah_credentials::amp_login::AMP_URL_ENV, None));
+    }
+    // Claude Code's provider, endpoint, transport and other credential
+    // variables (decision Q44): each would take the session around the
+    // proxy or off the account it serves.
+    if agent == AgentSoftware::Claude {
+        overrides.extend(CLAUDE_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
     }
     for role in launch_credential_roles(agent.cli_arg()) {
         for var in role.vars {
@@ -1349,7 +1421,33 @@ mod tests {
             assert_eq!(last.1, None, "{name} stays removed");
         }
         assert!(overrides.contains(&(RECORD_LLM_PROXY_ENV, None)));
+        // Decision Q44: Claude Code's routing variables are removed and never
+        // set again, whatever the adapter set before them.
+        for name in [
+            "ANTHROPIC_UNIX_SOCKET",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_API_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_GATEWAY",
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+            "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+            "CLAUDE_CODE_HTTPS_PROXY",
+        ] {
+            assert!(
+                CLAUDE_REMOTE_ROUTING_REMOVALS.contains(&name),
+                "{name} is listed"
+            );
+            let last = overrides.iter().rev().find(|(n, _)| *n == name).expect(name);
+            assert_eq!(last.1, None, "{name} is removed for Claude Code");
+        }
         let codex = agent_environment_overrides(AgentSoftware::Codex);
+        assert!(
+            !codex.iter().any(|(name, _)| *name == "ANTHROPIC_UNIX_SOCKET"),
+            "only Claude Code's launch removes Claude Code's routing variables"
+        );
         for name in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
             let last = codex.iter().rev().find(|(n, _)| *n == name).expect(name);
             assert_eq!(last.1, Some(PROXY_PLACEHOLDER_API_KEY));

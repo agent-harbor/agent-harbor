@@ -61,8 +61,9 @@ backend:
   default `grok login` of grok 1.0.52, observed in its device-code request
   to a simulated issuer); a held login carries it, since that login was made
   by grok.
-- **Claude Code** (decision Q40, `.credentials.json` of the session-scoped
-  directory, which `CLAUDE_SECURESTORAGE_CONFIG_DIR` names): a
+- **Claude Code** (decision Q40, `.credentials.json` of the secure-storage
+  directory `CLAUDE_SECURESTORAGE_CONFIG_DIR` names, one per placeholder
+  shape rather than per session, decision Q43): a
   `claudeAiOauth` with an unsigned JWT-shaped `accessToken`,
   `refreshToken` `ah-proxy-managed`, `expiresAt` one year ahead in
   milliseconds, and the held login's `scopes`, `subscriptionType` and
@@ -72,13 +73,30 @@ backend:
   identifiers). The variable moves only Claude Code's login store, so
   nothing else is linked into the directory: its configuration, settings
   and transcripts stay in the managed home. On macOS Claude Code first tries
-  the Keychain item `Claude Code-credentials-<hash of the directory>`, which
-  no other login uses, and then reads the file; a refresh it makes there
-  stores the (secret-free) placeholder answer in that item. Besides the
-  credential variables the launch removes `CLAUDE_CODE_CUSTOM_OAUTH_URL`,
-  `CLAUDE_CODE_OAUTH_CLIENT_ID`, `CLAUDE_CODE_OAUTH_SCOPES`,
-  `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`
-  and `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`.
+  the Keychain item `Claude Code-credentials-<first 8 hex of the
+  directory's SHA-256>`, which no other login uses, and then reads the file;
+  a refresh it makes there stores the (secret-free) placeholder answer in
+  that item. The directory is therefore stable: `claude-login-<first 16 hex
+  of the SHA-256 of the descriptor's JSON>` under
+  `.agent-harbor/held-login/` of the session `HOME`, reused by every
+  session with the same descriptor, with the placeholder file replaced
+  atomically (a new file renamed over it) at each launch and nothing else in
+  it, so the Keychain gains one item per placeholder shape, not one per
+  session (Q43). A launch in the caller's own home (no session `HOME`) still
+  uses its relay directory. Besides the credential variables the launch
+  removes `CLAUDE_CODE_CUSTOM_OAUTH_URL`, `CLAUDE_CODE_OAUTH_CLIENT_ID`,
+  `CLAUDE_CODE_OAUTH_SCOPES`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`,
+  `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` and
+  `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`, and, like every remote-mode Claude
+  Code launch, its provider, endpoint and transport variables (Q44:
+  `CLAUDE_CODE_USE_*`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_API_BASE_URL`,
+  `ANTHROPIC_UNIX_SOCKET`, the third-party providers' base URLs and keys,
+  Claude Code's own proxy variables, the gateway, session and host-supplied
+  credentials, workload identity federation). An `apiKeyHelper` in the
+  user's, the project's or the local settings would outrank the stored
+  login (Claude Code 2.1.300 drops the stored login whenever a helper is
+  configured), so the launch passes `{"apiKeyHelper": ""}` in its
+  process-only `--settings`, which Claude Code reads as no helper (Q44).
 - **The placeholder is never imported.** The managed-home re-import and the
   host-credential import treat a login whose refresh token is
   `ah-proxy-managed` as placeholder material, as they already treat a
@@ -277,11 +295,20 @@ simulated providers these tests share.
   endpoint saw only the proxy's own grants, and no host was tunnelled
   around the proxy. On an API key and on a setup token the device's Claude
   Code ran in API-key mode with the placeholder key and never refreshed.
+  Since Q43 and Q44 the held-login run also launches with an
+  `apiKeyHelper` in the working directory's local settings and with
+  `ANTHROPIC_UNIX_SOCKET`, `CLAUDE_CODE_USE_BEDROCK` and an unreachable
+  `ANTHROPIC_BASE_URL` exported, and still refreshes its placeholder login
+  and completes its turns; every launch on the same descriptor uses the one
+  `claude-login-*` directory. The macOS run makes two sessions and checks
+  that the `security` stand-in saw one `Claude Code-credentials-*` item
+  name for both, never the operator's item without a suffix (written, not yet run
+  on a Mac).
 
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q44) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **What the device's agent sees.**
 
@@ -308,3 +335,68 @@ Resolved open questions of this part. The index of every decision
   `principal_id`, `team_id`). It sends `user_id` nowhere, so the placeholder
   carries `user_id` `ah-proxy-managed` rather than the held login's
   principal, and still no `email` or name.
+
+- **Keychain items of Claude Code's placeholder login on macOS.** Claude
+  Code names the Keychain item it stores a refreshed login in after its
+  secure-storage directory (`Claude Code-credentials-<first 8 hex of the
+SHA-256 of CLAUDE_SECURESTORAGE_CONFIG_DIR>`; Claude Code 2.1.300, darwin
+  build). With a directory per session (Q40), every session whose Claude
+  Code refreshed its placeholder on a Mac left one more item behind.
+
+  _Resolved (Q43, 2026-10-24):_ the directory is stable per placeholder
+  shape (`claude-login-<first 16 hex of the SHA-256 of the descriptor's
+JSON>` under the session `HOME`'s `.agent-harbor/held-login/`), so the
+  item name is too: one item per shape, however many sessions. Sessions
+  on the same shape share the directory. That is safe because the
+  placeholder carries no secret and no account name, its content apart from
+  its timestamps is the descriptor itself, and the launch replaces the file
+  atomically (sessions read the old or the new placeholder, both valid). A
+  directory that is a symbolic link or belongs to another user is refused,
+  and a wider mode is narrowed to `0700`. The stale-session sweep leaves
+  these directories alone. Rejected: deleting the session's item at session
+  end through `security delete-generic-password`. That depends on cleanup
+  running (a crashed session leaks its item anyway), and it relies on
+  recomputing Claude Code's hash, which can change between releases. A
+  wrongly computed name could also delete an item Agent Harbor does not own;
+  Agent Harbor never modifies the Keychain (Q40).
+
+- **Claude Code's routing variables and settings-level credential helpers
+  in remote mode.** Claude Code 2.1.300 reads several variables that take
+  its requests away from `api.anthropic.com` through the relay or replace
+  its login. `ANTHROPIC_UNIX_SOCKET` sends every API request over a Unix
+  socket and makes Claude Code ignore its stored login. The
+  `CLAUDE_CODE_USE_*` providers (Bedrock, Vertex, Foundry, the gateway
+  login, Mantle, Anthropic on AWS or Google Cloud) bring their own hosts and
+  credentials. `ANTHROPIC_BASE_URL` and `CLAUDE_CODE_API_BASE_URL` set
+  other endpoints, and `CLAUDE_CODE_HTTP(S)_PROXY` overrides the relay's
+  `HTTPS_PROXY`. Some variables supply credentials:
+  `CLAUDE_CODE_SESSION_ACCESS_TOKEN` (a cloud session's ingress token),
+  `CLAUDE_CODE_HOST_AUTH_ENV_VAR` (names a variable holding a host-supplied
+  credential), and workload identity federation, which Claude Code prefers
+  to the claude.ai login. In settings, an `apiKeyHelper` outranks the stored
+  claude.ai login.
+
+  _Resolved (Q44, 2026-10-24):_ every remote-mode Claude Code launch removes
+  those variables, together with the third-party providers' base URLs and
+  keys, the gateway, WebSocket and session-ingress tokens, the host
+  credentials file, the trusted-device and bridge tokens and the background
+  auth snapshot (`CLAUDE_REMOTE_ROUTING_REMOVALS` in
+  `ah_cli::agent::remote_llm_proxy`). None of them is needed in remote mode,
+  and removing one never hands the device a credential. A launch on a held
+  login also passes `{"apiKeyHelper": ""}` in Claude Code's process-only
+  `--settings`. Flag settings outrank the user, project and local settings,
+  and Claude Code treats an empty helper as none (checked with Claude Code
+  2.1.300: a user-settings helper otherwise replaced the placeholder
+  login's bearer). Nothing is written to a settings file. A managed (policy)
+  helper still wins. Its credential never reaches the provider, because the
+  proxy replaces every account-bound header, so the only effect is that
+  Claude Code runs in API-key mode instead of on the subscription login.
+  The remaining settings-level helpers (`awsAuthRefresh`,
+  `awsCredentialExport`, `gcpAuthRefresh`) serve the third-party providers,
+  which the removed variables switch off. Open: a settings file's `env`
+  table (user, project or local settings) sets variables in Claude Code's
+  own process after the launch removed them, so it can still bring one of
+  them back. That takes the session off the proxy or off the placeholder
+  login (a failed or a non-subscription session); it presents no proxy
+  credential to the device. Rejected: `--bare`. It also skips
+  hooks, plugins and `CLAUDE.md`, and it ignores the stored login.

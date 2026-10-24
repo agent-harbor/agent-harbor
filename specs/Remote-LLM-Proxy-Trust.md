@@ -294,7 +294,7 @@ installation; `ah health` keeps reporting it.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q41) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q44) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Go clients on macOS.** Go ignores `SSL_CERT_FILE` on macOS, so Go-based
   agents need the CA in the user's login keychain trust settings or an

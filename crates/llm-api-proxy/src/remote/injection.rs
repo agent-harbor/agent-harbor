@@ -422,6 +422,18 @@ pub fn is_identity_request(method: &str, target: &str) -> bool {
         && matches!(path, "/oauth2/v2/userinfo" | "/oauth2/v3/userinfo")
 }
 
+/// The path and the query of a request target (origin-form, or absolute-form
+/// as a proxy request may carry it), as URL parsing resolves them.
+fn split_target(target: &str) -> (String, Option<String>) {
+    match reqwest::Url::parse("https://target.invalid/").and_then(|base| base.join(target)) {
+        Ok(url) => (url.path().to_string(), url.query().map(str::to_string)),
+        Err(_) => (
+            target.split(['?', '#']).next().unwrap_or("").to_string(),
+            None,
+        ),
+    }
+}
+
 /// Whether `host` is an identity host.
 fn is_identity_host(host: &str) -> bool {
     let host = crate::mitm::normalize_host(host);
@@ -1665,6 +1677,26 @@ impl ConnectionInjection {
         }
     }
 
+    /// The `403` [`super::path_policy::PATH_REFUSED`] refusal of a request
+    /// outside its host's allowlist (decision Q42). The log names the path,
+    /// never the query or the body, which can carry identifiers.
+    fn path_refusal(&self, origin_host: &str, method: &str, path: &str) -> UpstreamRefusal {
+        tracing::info!(
+            capture_session_id = %self.session.id(),
+            host = %origin_host,
+            method = %method,
+            path = %path,
+            code = super::path_policy::PATH_REFUSED,
+            "refused a request outside the injected host's allowlist; nothing was forwarded"
+        );
+        UpstreamRefusal {
+            status: 403,
+            retry_after_secs: None,
+            content_type: "application/json",
+            body: super::path_policy::refusal_body(origin_host, method, path),
+        }
+    }
+
     fn event(&self, event: &str, account: &str, reason: &str) -> AccountEventLine {
         AccountEventLine {
             at: chrono::Utc::now(),
@@ -1811,18 +1843,47 @@ impl UpstreamRequestHooks for ConnectionInjection {
         strip_query_credentials(url);
     }
 
+    /// Decision Q42: a request outside its host's allowlist
+    /// ([`super::path_policy`]) is refused before any credential is looked
+    /// up. The identity host keeps its own, stricter rule
+    /// ([`is_identity_request`], in [`Self::answer_locally`]).
+    fn refuse_upstream_request(
+        &self,
+        origin_host: &str,
+        method: &str,
+        upstream_url: &reqwest::Url,
+    ) -> Option<UpstreamRefusal> {
+        if is_identity_host(origin_host)
+            || super::path_policy::is_allowed(origin_host, method, upstream_url.path())
+        {
+            return None;
+        }
+        Some(self.path_refusal(origin_host, method, upstream_url.path()))
+    }
+
     /// On an identity host only the identity lookup is forwarded
     /// ([`is_identity_request`]); everything else is refused here, before
-    /// any credential is looked up.
+    /// any credential is looked up. A request that names an operation in its
+    /// query or body (Amp's `/api/internal`) is refused unless the operation
+    /// is allowed too ([`super::path_policy::rpc_allowed`]), and so is a
+    /// request that asks for another method in a header
+    /// ([`super::path_policy::overrides_method`]), which would make an allowed
+    /// `GET` another operation upstream.
     fn answer_locally<'a>(
         &'a self,
         origin_host: &'a str,
         method: &'a str,
         target: &'a str,
-        _headers: &'a [(String, String)],
-        _body: &'a [u8],
+        headers: &'a [(String, String)],
+        body: &'a [u8],
     ) -> BoxFuture<'a, Option<UpstreamRefusal>> {
         Box::pin(async move {
+            let (path, query) = split_target(target);
+            if super::path_policy::overrides_method(headers)
+                || !super::path_policy::rpc_allowed(origin_host, &path, query.as_deref(), body)
+            {
+                return Some(self.path_refusal(origin_host, method, &path));
+            }
             if !is_identity_host(origin_host) || is_identity_request(method, target) {
                 return None;
             }
@@ -2159,6 +2220,43 @@ mod tests {
         ] {
             assert!(!is_identity_request(method, target), "{method} {target}");
         }
+    }
+
+    /// Decision Q42: every intercepted host with an injection rule has a
+    /// path allowlist (the identity host has its own, stricter rule), and
+    /// every allowlist is of such a host, so a host cannot gain an injection
+    /// rule without one.
+    #[test]
+    fn every_injected_host_has_a_path_allowlist() {
+        let injected: Vec<&str> = ah_domain_types::remote_proxy_intercept_hosts()
+            .into_iter()
+            .filter(|host| has_injection_rule(host))
+            .collect();
+        assert!(injected.contains(&"api.anthropic.com"));
+        for host in &injected {
+            assert_eq!(
+                super::super::path_policy::has_policy(host),
+                !is_identity_host(host),
+                "{host}"
+            );
+        }
+        for (host, _, _) in super::super::path_policy::KNOWN_MINTING {
+            assert!(injected.contains(host), "{host} is an injected host");
+        }
+        assert_eq!(
+            split_target("/api/internal?getUserInfo&x=1"),
+            (
+                "/api/internal".to_string(),
+                Some("getUserInfo&x=1".to_string())
+            )
+        );
+        assert_eq!(
+            split_target("https://ampcode.com/api/../api/internal?createAccessToken"),
+            (
+                "/api/internal".to_string(),
+                Some("createAccessToken".to_string())
+            )
+        );
     }
 
     #[test]

@@ -203,6 +203,7 @@ removed on the proxy host applies without a restart.
 | agy Google login: Google rejected the refresh ([Google OAuth logins](Remote-LLM-Proxy-Google-Logins.md))                                  | `remote_proxy_google_login_needs_login`            | `502`                         | in memory only        |
 | agy Google login: token endpoint unreachable, `5xx`, unparseable                                                                          | `remote_proxy_google_login_refresh_unavailable`    | `503` with `Retry-After`      | in memory only        |
 | Request to the identity host that is not the user-info lookup                                                                             | `remote_proxy_identity_path_refused`               | `403`                         | unchanged             |
+| Request to an injected host outside its allowlist (a credential-minting or account endpoint among others, Q42)                            | `remote_proxy_path_refused`                        | `403`                         | unchanged             |
 
 - The provider's error code is classified as Codex classifies it
   (`classify_refresh_token_failure`): `refresh_token_reused` is reuse;
@@ -291,7 +292,7 @@ and 7 in [Remote-LLM-Proxy-Placeholder-Logins.md § Verification](Remote-LLM-Pro
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q41) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q44) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Subscription credentials.** Some subscription logins (OAuth refresh tokens)
   rotate on use. A proxy injecting them centrally must be their only user, or
@@ -452,3 +453,44 @@ directory's SHA-256>` appended when either variable is set), falling back
   across a fleet (Q10). Running the device's Claude Code on its own
   subscription login, rather than on a setup-token stand-in, keeps the
   behaviour of a real subscription session, including the `401` recovery.
+
+- **Credential minting through injection.** The proxy presents a held
+  login's access token (and every other credential it serves) to the hosts
+  that credential belongs to. Presented on any path there, it serves more
+  than the agent's turns. The bearer that serves Claude Code's
+  `POST /v1/messages` also serves
+  `POST api.anthropic.com/api/oauth/claude_cli/create_api_key`, which
+  answers with a new, durable API key. A device could then keep a credential
+  minted from the held login, and the single holder (Q17) and the rule that
+  devices hold only placeholders (Q20) would no longer hold. Other providers
+  have the same kind of endpoint: OpenAI's admin and project API keys
+  (`/v1/organization/...`) and realtime client secrets, Cursor's
+  `/auth/exchange_user_api_key`, Amp's `createAccessToken`,
+  `createGitAccessToken` and `mintPortalLoginURL`, Anthropic's
+  trusted-device enrollment, and the billing, plugin-install and
+  organisation endpoints, which change the account.
+
+  _Resolved (Q42, 2026-10-24):_ every injected host has an **allowlist** of
+  the requests (method and path) that the agents the proxy serves send there
+  for inference and for the normal operation of a session. Every other
+  request is refused `403` `remote_proxy_path_refused` before any credential
+  is looked up, and nothing is forwarded. Every credential kind is covered,
+  held or not: an API key cannot mint another key on most hosts, but
+  billing, organisation and file endpoints should not receive it either.
+  The path matched is the one the provider receives, with dot segments
+  resolved; a path with `%`, `\`, `;` or an empty segment matches nothing.
+  Two hosts multiplex operations on one path, so their allowlists are of
+  operations. Amp's `POST /api/internal?<method>` needs both the query's
+  method and the body's `"method"` on a list of the 40 session methods Amp
+  0.0.1792022479 calls (of the 117 it calls in all). The Cloud Code API
+  (agy's Google login, not held, Q32) allows its `/v1internal:` namespace
+  less the methods that mint, list or revoke device credentials or write
+  settings, because agy adds methods between releases and no agy 1.4 binary
+  was available to observe. The allowlists, their evidence and the endpoints
+  refused are in
+  [LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote)
+  ("Path allowlist"). An allowlist was preferred to a denylist of known
+  minting endpoints because a provider's next endpoint is not known to be
+  harmless. It costs a refusal of any new endpoint an agent starts calling,
+  which the agent sees as `403` with the code and which the real-binary
+  checks are there to catch.

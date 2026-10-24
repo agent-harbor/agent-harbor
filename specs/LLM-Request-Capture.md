@@ -987,6 +987,162 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `oauth-2025-04-20` entry in `anthropic-beta`. Credential values are never
   logged; `RUST_LOG=trace` cannot enable the one third-party trace line that
   would print a forwarded WebSocket upgrade.
+- **Path allowlist** (decision Q42). The credential is presented only for
+  the requests on its host's allowlist: the method and path that the agents
+  the proxy serves send there for inference and for the normal operation
+  of a session. Any other request to an injected host is answered `403`
+  `{"error": "remote_proxy_path_refused", ...}` before any credential is
+  looked up, and nothing is forwarded, whatever the account (held login,
+  API key, setup token). This keeps a device from turning the proxy's
+  credential into one it keeps: Anthropic's
+  `/api/oauth/claude_cli/create_api_key` answers with a new API key for the
+  bearer that serves `/v1/messages`. The path matched is the upstream URL's
+  path, the one the provider receives, after dot segments are resolved. It
+  is matched exactly, or one `*` segment at a time (a `*` part is
+  `[A-Za-z0-9._~-]+`), or with a final `**`. A path holding `%`, `\`, `;` or
+  an empty segment matches nothing. Queries are not part of the match, except
+  on Amp's `/api/internal`. `HEAD` counts as `GET`, and a WebSocket upgrade
+  is a `GET`. A request carrying a method-override header
+  (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) is
+  refused too: Google's front ends and many web frameworks honour one, which
+  would run an allowed `GET` as a `PATCH` or `DELETE`, and no agent sends it. agy's identity host keeps its own, stricter rule
+  (`remote_proxy_identity_path_refused`). The allowlists
+  (`llm_api_proxy::remote::path_policy`), and the evidence they rest on
+  (the real binaries' code and the requests the real-binary checks
+  recorded):
+  - `api.anthropic.com` (Claude Code 2.1.300; OpenCode 1.19.0's Anthropic
+    provider):
+    - Inference: `POST /v1/messages`, `/v1/messages/count_tokens` and
+      `/v1/messages/cache_touch`; `GET /v1/models` and `/v1/models/*`.
+    - Session: `GET /v1/me`, `GET /v1/mcp_servers`, `GET /api/oauth/profile`,
+      `GET /api/oauth/usage` and `GET /api/oauth/account/settings`;
+      `POST /api/oauth/account/grove_notice_viewed`;
+      `GET /api/claude_cli_profile` and `GET /api/claude_cli/bootstrap`;
+      `GET /api/claude_code/settings`, `/policy_limits` and
+      `/organizations/metrics_enabled`; `POST /api/claude_code/metrics`;
+      `GET /api/claude_code_penguin_mode` and `GET /api/claude_code_grove`;
+      `GET /api/organization/claude_code_first_token_date`;
+      `GET /api/organizations/*/model_selector/*` and
+      `/api/model_selector/*`.
+    - Telemetry and flags: `POST /api/event_logging/batch` and
+      `/api/event_logging/v2/batch`; `GET|POST /api/eval/*` and
+      `/api/eval-authed/*` (GrowthBook).
+    - No credential needed: `GET /api/hello` and `GET /api/web/domain_info`.
+    - Observed: `POST /v1/messages`, `GET /api/oauth/profile`,
+      `GET /v1/mcp_servers`, `GET /api/claude_code/settings`,
+      `GET /api/claude_code/policy_limits`.
+    - Refused, among others: `/api/oauth/claude_cli/create_api_key` (mints
+      an API key), `/api/oauth/claude_cli/roles`, `/api/auth/trusted_devices`
+      (issues a device token), the billing, overage, prepaid-credit and
+      rate-limit-reset endpoints, the account settings `PATCH`, the cloud
+      session, Remote Control, Files, skills and memory APIs, and the admin
+      API of the bundled SDK (`/v1/organizations/...`).
+  - `api.openai.com` (Codex 0.162.1 and OpenCode with an API key):
+    - Allowed: `GET|POST /v1/responses`; `POST /v1/responses/compact` and
+      `/v1/chat/completions`; `GET /v1/models` and `/v1/models/*`;
+      `GET /v1/realtime`; `POST /v1/realtime/calls`; `GET /v1/live`;
+      `POST /v1/images/generations` and `/v1/images/edits`;
+      `POST /v1/alpha/search`.
+    - Refused: `/v1/organization/...` (admin and project API keys, service
+      accounts, users, billing), `/v1/realtime/client_secrets` and the other
+      client-secret endpoints, files, uploads, batches, fine-tuning and
+      `/dashboard/...`.
+  - `chatgpt.com` (Codex 0.162.1 and OpenCode on a ChatGPT login):
+    - Inference: `GET|POST /backend-api/codex/responses` (also as a
+      WebSocket); `GET /backend-api/codex/models`.
+    - Codex tools: `POST /backend-api/codex/alpha/search`, `/images/...` and
+      `/realtime/calls`; `GET /backend-api/codex/realtime` and `/live`.
+    - Analytics: `POST /backend-api/codex/analytics-events/events`.
+    - Session reads: `/backend-api/wham/accounts/check`, `/settings/user`,
+      `/usage` (and `plan_limit_history`, the `thread_usage` and
+      `thread-estimates` queries), `/profiles/me`, `/workspace-messages`,
+      `/config/bundle` and `/agent-identities/jwks`.
+    - Plugins and connectors: the listings (`/backend-api/plugins/featured`,
+      `/plugins/export/curated`, `/ps/plugins/list`, `/installed` and
+      `/suggested/*`), `POST /backend-api/ps/mcp` and `/ps/apps/batch`, and
+      the connector directory.
+    - Observed: the responses, models, accounts check, user settings and
+      plugin requests, and `ps/mcp`.
+    - Refused: cloud tasks and environments (`codex cloud`), plugin install,
+      uninstall and sharing, rate-limit reset credits, billing nudges,
+      security setup, and every ChatGPT web endpoint (`/api/auth/session`,
+      accounts, settings, payments).
+    - Codex's exchange of a ChatGPT login for an API key is a token-exchange
+      grant on `auth.openai.com`, an auth host where the proxy answers only
+      placeholder refreshes.
+  - `api.x.ai` (grok 1.0.52 with an API key; OpenCode's xAI provider):
+    - Allowed: `POST /v1/responses` and `/v1/chat/completions`;
+      `GET /v1/models`, `/v1/models/*` and `/v1/language-models`;
+      `GET /v1/api-key` (the key's read-only description); grok's image and
+      video tools.
+    - xAI's key management is on `management-api.x.ai`, which the proxy does
+      not intercept.
+  - `cli-chat-proxy.grok.com` (`grok login`):
+    - Allowed: `GET /`; `POST /v1/responses` and `/v1/chat/completions`;
+      `GET /v1/models`, `/v1/settings`, `/v1/bundle/archive`,
+      `/v1/feedback/config` and `/v1/user`; and grok's session register and
+      search, consent, trace and tokenizer calls.
+    - Observed: the responses, settings, bundle archive, feedback config,
+      user and `/` requests.
+  - `generativelanguage.googleapis.com` (Gemini CLI with an API key):
+    - Allowed: `POST /v1beta/models/*:generateContent`,
+      `:streamGenerateContent`, `:countTokens`, `:embedContent` and
+      `:batchEmbedContents`; the model list and model reads. The same under
+      `/v1/`.
+  - Cloud Code (`cloudcode-pa`, `daily-cloudcode-pa`, `businessaicode`; agy's
+    Google login):
+    - Allowed: `GET|POST /v1internal:*` and `GET /v1internal/**`.
+    - Denied: `:getBundleWriteMint`, `:listAuthorizedDevices`,
+      `:revokeAuthorizedDevice`, `:registerWebPush`, `:setUserSettings`,
+      `:setCodeAssistGlobalUserSetting`, `:listInstances`,
+      `:connectInstance` and `:proxyCommand`.
+    - This host is a namespace less a denylist: agy adds methods between
+      releases, and no agy 1.4 binary was available to observe. It is the
+      weakest of the allowlists: a minting or account method Google adds
+      later is forwarded until it is added to the denylist. The exposure is
+      bounded because agy's Google login is not held (decision Q32) and its
+      token serves Code Assist only; an allowlist of methods should replace
+      the denylist once an agy 1.4 binary can be observed.
+  - `opencode.ai` (OpenCode's Zen and Go gateways):
+    - Allowed: `POST /zen/v1/responses`, `/chat/completions`, `/messages`,
+      and `/models/*:generateContent` and `:streamGenerateContent`;
+      `GET /zen/v1/models`. The same under `/zen/go/v1/`.
+    - Observed: `POST /zen/v1/responses`.
+    - Refused: the console's device login and token endpoints
+      (`/console/auth/device/...`) and its account API (`/console/api/...`).
+  - `api.githubcopilot.com` (OpenCode's Copilot login):
+    - Allowed: `GET /models`; `POST /chat/completions`, `/responses` and
+      `/v1/messages`.
+  - `ampcode.com` (Amp 0.0.1792022479):
+    - Allowed: `POST /api/internal`, `/api/telemetry`, `/api/thread-actors`,
+      `/api/thread-actors/*` and `/api/user-actor-credentials`;
+      `GET /api/threads/find` and the thread diff captures; attachments;
+      the thread gateway (`GET /actors/metadata`, `/actors`, and the
+      WebSocket `GET /actors/gateway/**`).
+    - `/api/internal` names its method in the query and the body. Both must
+      be one of the 40 session methods, and so must every other bare name
+      in the query; a body that is not a JSON object, or names `"method"`
+      twice (parsers disagree on which duplicate wins), is refused. The
+      40 are: identity and notices, model
+      catalog, modes, plugins and skills, threads (list, read, metadata,
+      labels, archive, messages), web search, page extraction, MCP apps,
+      balance display and reports.
+    - Refused: `createAccessToken`, `createGitAccessToken`,
+      `getGitHubGitAccessToken`, `mintPortalLoginURL`, the provider-key,
+      environment-secret, project, app and automation methods, and
+      `/api/auth/...` (CLI login redemption mints a token; OAuth logout
+      would revoke the held login).
+    - Observed: `POST /api/internal`, `/api/thread-actors`,
+      `/api/telemetry`; `GET /actors/metadata`.
+  - `api2.cursor.sh` (`cursor-agent` 2026.10.14; Connect RPC paths):
+    - Allowed: the agent run, its models, server configuration, analytics,
+      and the dashboard reads it makes at start.
+    - Refused: `/auth/...`. `/auth/exchange_user_api_key` would give the
+      device an access token for the proxy's API key, and `/auth/poll` hands
+      over a login. Also refused: every key, token and secret method, plugin
+      installs, background composers and automations.
+    - A `cursor-cli` API-key account therefore does not run through the
+      proxy (Coverage G7).
 - `--credentials-config FILE` names an Agent Harbor configuration file whose
   `[credentials]` table (`storage-path`, `default-accounts`,
   `[credentials.selection]`, `[credentials.switching]`) locates the registry,

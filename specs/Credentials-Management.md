@@ -746,7 +746,11 @@ push` syncs it by default
    to both. OpenCode's own key belongs to `opencode.ai` only, and an Amp
    account's key or OAuth access token to `ampcode.com` only. A request to
    an intercepted host that no storable account's credential belongs to is
-   refused with `remote_proxy_no_injection_rule`.
+   refused with `remote_proxy_no_injection_rule`. On its own hosts it is presented
+   only for the requests on the host's allowlist (inference and the normal
+   operation of a session); a credential-minting or account endpoint, and
+   any other request, is refused with `remote_proxy_path_refused` (decision
+   Q42).
 
 The mapping from a stored account to provider headers is the one a local
 launch uses (`ah_credentials::provider_headers`), so an account is presented
