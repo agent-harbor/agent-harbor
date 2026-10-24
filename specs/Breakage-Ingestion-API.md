@@ -10,7 +10,11 @@
 > rate limits and the `ah-auth` keyed limiter); BI3 (the operator triage
 > REST and the `ah-breakage-triage` CLI); BI4 (retention, epoch key
 > destruction, the regression rule, metrics); BI5 (the client runtime behind
-> the `client` feature) | ☐ Planned: BI5b-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
+> the `client` feature); BI5b (the daemon's outbox routes and
+> `ah breakage-reports`, implemented and reviewed on `agents` @ `88eb4d8e0`;
+> its test binaries pass there); BI6 (the admin WebUI triage page,
+> implemented, reviewed and landed as platform `agents` @ `50a7ef9`, pinned
+> here) | ☐ Planned: BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and
@@ -83,19 +87,19 @@ It has four parts:
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                                                                                  |
-| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------ |
-| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation))                               |
-| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ✓      | BI1b: `crates/ah-breakage-report` (see [Implementation](#implementation))                              |
-| Ingest service: registration, ingest, storage, grouping                | ✓      | BI2: `platform/crates/ah-breakage-ingest` (see [Implementation](#implementation))                      |
-| Ingest rate limits (`ah-auth` keyed limiter)                           | ✓      | BI2b: `platform/crates/ah-breakage-ingest/src/limits.rs`, `ah-auth` (platform agents @ 1b69ced)        |
-| Operator triage REST and the triage CLI                                | ✓      | BI3: `platform/crates/ah-breakage-ingest/src/triage/`, `src/triage_cli.rs` (platform agents @ 809e4d7) |
-| Retention jobs, regression reopening and service metrics               | ✓      | BI4: `src/retention.rs`, `src/regression.rs`, `src/metrics.rs` (platform agents @ bcb2def)             |
-| Client runtime: configuration, consent gate, outbox, sender, local log | ✓      | BI5: `crates/ah-breakage-report/src/client/`, `ah-config-types/src/breakage_reports.rs`                |
-| Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                                                   |
-| Admin WebUI triage page                                                | ☐      | BI6                                                                                                    |
-| End-to-end check and production deployment                             | ☐      | BI7                                                                                                    |
-| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                                                   |
+| Component                                                              | Status | Notes                                                                                                                    |
+| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------ |
+| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation))                                                 |
+| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ✓      | BI1b: `crates/ah-breakage-report` (see [Implementation](#implementation))                                                |
+| Ingest service: registration, ingest, storage, grouping                | ✓      | BI2: `platform/crates/ah-breakage-ingest` (see [Implementation](#implementation))                                        |
+| Ingest rate limits (`ah-auth` keyed limiter)                           | ✓      | BI2b: `platform/crates/ah-breakage-ingest/src/limits.rs`, `ah-auth` (platform agents @ 1b69ced)                          |
+| Operator triage REST and the triage CLI                                | ✓      | BI3: `platform/crates/ah-breakage-ingest/src/triage/`, `src/triage_cli.rs` (platform agents @ 809e4d7)                   |
+| Retention jobs, regression reopening and service metrics               | ✓      | BI4: `src/retention.rs`, `src/regression.rs`, `src/metrics.rs` (platform agents @ bcb2def)                               |
+| Client runtime: configuration, consent gate, outbox, sender, local log | ✓      | BI5: `crates/ah-breakage-report/src/client/`, `ah-config-types/src/breakage_reports.rs`                                  |
+| Daemon outbox route and `ah breakage-reports`                          | ✓      | BI5b: `ah-rest-server/src/handlers/breakage_reports.rs`, `ah-cli/src/breakage_reports_cmd.rs`                            |
+| Admin WebUI triage page                                                | ✓      | BI6: `platform/src/admin/BreakageGroup*Page.tsx`, `viewmodel/admin-breakage-vm.ts`, `webui/admin` (platform @ `50a7ef9`) |
+| End-to-end check and production deployment                             | ☐      | BI7                                                                                                                      |
+| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                                                                     |
 
 ## Goals `[status:proposed]`
 
@@ -817,7 +821,9 @@ Serves: BI-AREQ2, BI-AREQ3, BI-AREQ4.
   `occurrences` and `client`. It is validated by the same
   rules (pre-flight) before it is accepted into the outbox.
 - A self-hosted AH server (`ah server start`) is an installation too, with
-  `component = "server"`, when its operator opts in on that host.
+  `component = "server"`, when its operator opts in on that host. As
+  implemented (BI5b), only the device daemon installs an outbox; a server's
+  outbox routes answer `503`, so this leg is still open.
 
 ### Builder
 
@@ -1663,6 +1669,72 @@ with the operator bearer token. The deployment therefore routes
 rule on the front proxy), rather than the UI calling a second origin, which
 would need CORS on the triage listener.
 
+As implemented (BI6):
+
+- **The seam.** The pages take a `BreakageTriageApi`, a slice declared beside
+  `AdminApi` in `platform/src/admin/types.ts` (`listBreakageGroups`,
+  `getBreakageGroup`, `updateBreakageGroup`, `addBreakageNote`,
+  `breakageOperatorCapabilities`), and `AdminPlaneApi` is the union the admin
+  artifact's client satisfies. `AdminApi` itself is unchanged, so the tenant
+  tree's `/admin/*` shells, which inject the tenant `apiClient`, keep
+  compiling. The wire types (`BreakageGroupSummary`, `BreakageGroupDetail`,
+  `BreakageGroupQuery`, `BreakageGroupPatch`, …) are in
+  `js-libs/rest-client/src/types.ts`, beside the M12 admin types, mirroring
+  `triage/model.rs` member for member; the open-source stub
+  (`js-libs/platform-contract/src/admin/index.tsx`) mirrors the slice and
+  exports the two pages as "available on Agent Harbor Cloud" notices, so the
+  admin artifact still builds without the submodule.
+- **Routes.** `webui/admin/src/AdminApp.tsx` mounts `/breakage` and
+  `/breakage/:groupId` under `Router base="/admin"`. The pages' links are
+  relative to the router base (`basePath`, default `/breakage`).
+- **The list.** A status checkbox per status (any of them), exact-match text
+  filters for subsystem, provider, collection path, surface, error class and
+  version, a "seen since" UTC day, the four descending sorts, and a "Load
+  more" button that follows `next_cursor` (25 groups a page; the pager drops
+  an id it already holds and discards an answer to a superseded query).
+- **The detail.** The closed-vocabulary fields, the changed fields, the
+  counts (occurrences as "at least N", reports, distinct and established
+  reporters), a per-version chart of daily occurrences (the breakdown summed
+  per day and version, every day between the first and the last shown), the
+  notes, the status history, and the reporter hashes when the service sends
+  them (only with `breakage.revoke`). The controls are exactly the
+  maintainer edges of the lifecycle: acknowledge, resolve (with an optional
+  fixed-in version, checked against the `app_version` grammar), ignore (with
+  an optional UTC day, which must be in the future) and reopen. Each write
+  sends an `Idempotency-Key` (a UUID), kept until the change succeeds, so
+  resubmitting a change whose answer was lost replays it.
+- **Permissions in the UI.** The client decodes (does not verify) the
+  operator token's payload, and the controls follow `Permission::granted_by`:
+  without `mfa = true` they are disabled with the reason ("Changing a group
+  needs the breakage.triage permission, which requires an operator token
+  issued after multi-factor authentication …"). A `403` from the service
+  disables them with the same reason, whatever the token said: the service
+  stays the only authority.
+- **Rendering.** Every server value is rendered as a text node or an
+  attribute value; no markup is built from data. The only link built from a
+  group is its issue link, rendered only when it passes the service's own
+  rule (`https://`, no query or fragment, visible ASCII) and opened with
+  `noopener noreferrer`. The client sends no cookie (`credentials: 'omit'`),
+  never caches (`cache: 'no-store'`), follows no redirect, and its errors
+  name only the status and the problem's reason.
+- **Not in BI6.** Editing the issue link, the revoke action and the
+  rejections view have REST and CLI routes but no page yet.
+- **Development and tests.** `webui/admin/vite.config.ts` reproduces the
+  path rule on its dev and preview servers when `BREAKAGE_TRIAGE_SERVER_URL`
+  names the triage process. `webui/e2e-tests/start-servers.sh`, when the
+  platform submodule is present, re-runs itself inside
+  `scripts/with-ephemeral-postgres.sh`, migrates the database, starts
+  `serve-ingest` (with the JWT secret and the triage login removed from its
+  environment) and `serve-triage` (with a JWT secret generated for the run
+  and handed to the Playwright process alone, never exported to the other
+  servers the harness starts),
+  seeds three groups through the ingest routes
+  (`webui/e2e-tests/seed-breakage-ingest.mjs`: three registered
+  installations, seven reports), and serves the admin artifact on its own
+  loopback origin with the path rule (a RegExp key, `^/operator/v1/breakage/`,
+  so nothing outside the prefix is forwarded). `just webui-build-mock` builds
+  `ah-breakage-ingest`.
+
 ### Running the service
 
 The binary `ah-breakage-ingest` has two subcommands, `serve-ingest` and
@@ -2280,6 +2352,94 @@ kill_switches)`, `decide(receipt)`), `GateDecision` (`mode`, `endpoints`,
 - `src/client/time.rs`: `Timer` (`now_unix`, `sleep`), `SystemTimer`,
   `RandomSource` (`up_to`), `OsRandom`.
 
+The daemon's outbox and `ah breakage-reports` (BI5b, on `agents` @
+`88eb4d8e0` plus BI5b, reviewed; the BI5b test binaries below pass there):
+
+- `ah-breakage-report/src/builder.rs`: the event's wire form,
+  `BreakageEvent::to_json_bytes` and `from_json_bytes`: the report's members
+  without `client`, `window_start` and `occurrences`, plus the optional
+  `component_version` and `changed_fields_truncated`. Reading one applies
+  what the service applies to a report: the 8 KiB cap, strict JSON (a
+  repeated member is refused), a closed member set, then the real validator
+  over the builder's probe report. Nothing is repaired (unsorted or
+  duplicate changed fields and a `component_version` the builder would drop
+  are refused), and the `Rejection`'s pointer is into the event.
+- `ah-breakage-report/src/client/service.rs`: `OutboxService` (one per
+  daemon: the `Outbox` behind a mutex, the `InstallationStore`, a
+  `GateSource`): `submit` (an event's wire form into the outbox under the
+  last gate's subsystem allow-list; a refused event is not counted),
+  `preview` (the gate rebuilt, an hour that has ended closed, the exact
+  bodies, the open keys and drop counters), `run_sender` (forever
+  `Sender::run_cycle_with`, with the gate rebuilt at the moment of deciding,
+  after the hour and the 0-10 minute waits, so a force-off or opt-out during
+  the wait counts) and `closed_gate` (what a gate source returns when the
+  configuration cannot be read: off). `Sender::run_cycle` is now
+  `run_cycle_with` over a fixed gate; the sender still reads the
+  installation file before each request.
+- `ah-rest-server/src/handlers/breakage_reports.rs`:
+  `POST /api/v1/breakage-reports/outbox` (`202 {outcome}`: `new_key`, `counted`,
+  `overflow`, `clock_out_of_range`, `subsystem_not_allowed`; `422` with the
+  reason code and pointer in the detail, never the value; `400` for a body
+  that is not JSON; `413` above the cap; a 16 KiB extractor limit) and
+  `GET /api/v1/breakage-reports/preview`
+  (`{mode, off_reason, reports, open_keys, stats}`, each report a JSON string holding the exact bytes,
+  so that re-encoding the answer cannot change them). Both answer `503`
+  where no outbox is installed (`ServerConfig::breakage_reports`, `None` by
+  default), and are mounted on the open server only.
+- `ah-rest-server/src/data_auth.rs`: `is_breakage_reports_route` and
+  `authorize_breakage_reports_route`, run first by the data-auth layer: the
+  GUI token, a REST credential when REST authentication is configured (the
+  tenant middleware validates it) and the WebUI cookie for `GET` only; a
+  session capability token or an SDK token is `403`; no credential, an
+  unknown scheme, an unknown GUI token or an unverifiable REST credential is
+  `401`; a multi-tenant deployment has no outbox.
+- `ah-cli/src/breakage_reports_cmd.rs`: `Commands::BreakageReports`
+  (`status`, `enable [--yes]`, `disable [--keep-log]`,
+  `preview [--example]`, `log`; `--json` is the global flag). `gate_from_config`
+  builds the `ConsentGate` from `ConfigResult::effective` (every layer's
+  section with its tier) and `Provenance::enforced`, the same way for the
+  command and the daemon. `enable` refuses a pinned `enabled = false` with
+  "cannot change 'breakage-reports.enabled': it is enforced by system
+  configuration" before showing the text, registering or writing anything;
+  without `--yes` it asks `[y/N]` on a terminal and refuses when stdin is
+  not one; an installation that is not stopped is kept (its receipt
+  renewed), otherwise a new one is registered; then the user file gets
+  `enabled = true`. `disable` runs `opt_out`, then writes `enabled = false`
+  (not when the key is pinned) and says whether the service row was
+  deleted. `status --json` reports `state` (`on`, `dry_run`, `off`,
+  `stopped`) and `reason` (an `OffReason` or a `StoppedReason`), the
+  resolved keys, the consent receipt and the running daemon's outbox.
+  `preview` asks the running daemon (`GET …/preview` with a
+  connection-bound GUI token; a daemon is never started for it) and prints
+  each body on its own line on stdout, the summary on stderr.
+  `daemon_outbox_service` and `spawn_daemon_sender` are the daemon's: the
+  device daemon (`UnifiedServerConfig::account_limits_scheduler`, the flag
+  that already marks it) installs the service with `Component::Daemon`,
+  this build's version and OS family, a gate source that reloads the
+  configuration (`load_config`) and fails closed, and runs the sender on a
+  detached task. Servers install none.
+
+The admin WebUI triage page (BI6; details in [WebUI page](#webui-page)):
+
+- `platform/src/viewmodel/admin-breakage-vm.ts`: `buildGroupQuery` (the
+  filter form to a `BreakageGroupQuery`), `BreakageGroupPager` (paging over
+  `next_cursor`), `allowedActions` and `ACTION_TARGET` (the maintainer
+  edges), `triageControls` (enabled, or disabled with the reason),
+  `buildStatusPatch` (the `PATCH` body), `noteError`, `IdempotencyKeys`,
+  `buildVersionChart`, `occurrencesLabel`, `isSafeIssueUrl`,
+  `problemMessage`.
+- `platform/src/admin/BreakageGroupsPage.tsx`, `BreakageGroupDetailPage.tsx`,
+  `BreakageStatusBadge.tsx`; the `BreakageTriageApi` and `AdminPlaneApi`
+  seam in `types.ts`, exported from `index.ts`; stories in
+  `platform/src/stories/admin/Breakage*.stories.tsx` over the invented data
+  and in-memory API of `breakage-fixtures.ts`.
+- `webui/admin/src/adminApiClient.ts`: the triage slice over
+  `/operator/v1/breakage/*` on the admin origin (`BreakageRequestError`
+  carries the status and the problem's reason); `AdminApp.tsx`: the two
+  routes; `vite.config.ts`: the dev and preview path rule.
+- `js-libs/rest-client/src/types.ts`: the wire types;
+  `js-libs/platform-contract/src/admin/index.tsx`: the open-source stubs.
+
 ## Key Integration Tests
 
 All in `crates/ah-breakage-report/tests/`, run with
@@ -2303,7 +2463,11 @@ All in `crates/ah-breakage-report/tests/`, run with
   `test_bi1_registry_account_limits_entry_matches_the_model`.
 - `dependency_closure.rs`:
   `test_bi1_default_features_reach_no_network_or_credentials` (since BI1b it
-  also requires `sha2` in the closure),
+  also requires `sha2` in the closure; since BI5b, when workspace members
+  enable `client`, `cargo metadata` unifies it into the graph, so taint is
+  computed with the crate's own optional edges removed, and a name also
+  declared non-optional is never treated as optional; a temporary
+  non-optional `ah-credentials` makes it fail with 92 violations),
   `test_bi1_sources_name_no_io_or_network_api`.
 - `builder.rs` (BI1b): `test_bi1b_builder_output_always_validates` (5,000
   seeded cases of arbitrary parser-side keys, dynamic markers, array
@@ -2340,6 +2504,46 @@ false`, no receipt, an outdated receipt, `AH_DISABLE_BREAKAGE_REPORTS`,
   during a retry: no request, log line or write after it).
 - `crates/ah-config-types/tests/breakage_reports_floor.rs`:
   `test_bi5_repo_scope_cannot_enable_or_redirect`.
+
+The daemon's outbox and the command's (BI5b; passing on `agents` @
+`88eb4d8e0` plus BI5b, 2026-10-24, each binary run alone with
+`just test-rust-package-focused <crate> --test <binary>`), against
+the same loopback fixture server (included by path; justified in each
+file's header):
+
+- `crates/ah-rest-server/tests/breakage_reports_outbox.rs`, run with
+  `just test-rust-package ah-rest-server -E 'binary(breakage_reports_outbox)'`:
+  `test_bi5b_daemon_outbox_route_validates_events` (the real server and
+  data-auth layer: a GUI token's event accepted, then counted; a synthetic
+  secret in a field path `422 secret_detected` with no outbox entry and no
+  echo; an unregistered surface `422`, a non-JSON body `400`; a session
+  capability token `403`; no credential, an unknown scheme, a forged GUI
+  token and an unverifiable `Bearer` `401`; the WebUI cookie on the `POST` `403`, with or without
+  `Sec-Fetch-Site: same-origin`, and `200` on the preview; the preview's own
+  refusals; a
+  scan of the captured server log for the secret's marker, with a positive
+  control), `test_bi5b_preview_bytes_equal_sent_bytes` (events posted
+  through the route, the preview after the hour, one sender cycle with the
+  gate rebuilt from the real configuration files: the bodies the fixture
+  received equal the previewed bytes, the real validator accepted each, and
+  the local log holds them).
+- `crates/ah-cli/tests/breakage_reports_cli.rs` (the real `ah` binary in a
+  private namespace), run with
+  `just test-rust-package ah-cli -E 'binary(breakage_reports_cli)'`:
+  `test_bi5b_cli_enable_refused_when_enforced` (a pinned `enabled = false`:
+  `enable --yes` fails with the enforced message, no receipt, no request,
+  no write; `status --json` names `enforced_off`; the same namespace
+  without the pin enables, the positive control),
+  `test_bi5b_cli_enable_disable_round_trip` (`enable` without `--yes` off a
+  terminal refuses; `enable --yes` registers once, writes the `0600` file
+  in a `0700` directory with consent text version 1, sets `enabled`;
+  `status` is `on`; `log` prints the log; `disable` sends `DELETE self`
+  with the token, removes the file and the log and sets `enabled = false`;
+  with the fixture stopped, `disable` still removes the local state and
+  says the service-side installation was not deleted; neither token appears
+  in any command's output or in any file left in the namespace).
+- `ah-breakage-report/src/builder.rs` unit test
+  `wire_form_round_trips_and_refuses_what_build_would_repair`.
 
 The ingest service's (BI2), in `platform/crates/ah-breakage-ingest/tests/`, run
 with `just test-rust-package ah-breakage-ingest` against an ephemeral
@@ -2424,6 +2628,49 @@ BI4's, same crate and recipe:
   after real traffic; every name and label value in its closed vocabulary;
   no marker, token, id, hash, key, address or version in the exposition).
 - `schema_pg.rs` extended with the new table, grants and function.
+
+BI6's (measured 2026-10-24 on agent-harbor `agents` @ `d5cc40385` plus the
+BI6 changes, with platform at the tree landed as `agents` @ `50a7ef9`; the
+review re-ran each one there after its fixes):
+
+- `platform/src/viewmodel/__tests__/admin-breakage-vm.test.ts`, run by
+  webui/app's vitest from `webui/app` (`npx vitest run` with the file's
+  path): "admin breakage view model filters, sorts and pages groups" (blank
+  filters left out, statuses in lifecycle order, `seen_since` as the start
+  of the day; paging follows `next_cursor` with the same filters and sort,
+  drops a repeated id, stops on the last page, and discards a late answer to
+  a superseded query; a refusal kept with its reason); "admin breakage view model maps a status change
+  to the PATCH body along the lifecycle edges" (the edges, the fixed-in
+  version grammar, the future ignore-until day, one idempotency key per
+  change kept until it succeeds, the note rules); "admin breakage view model disables the controls
+  with the reason for an operator without mfa" (also after a service
+  `403`); "admin breakage view model labels occurrence sums 'at least'" (and the chart's per-day,
+  per-version sums with gap days); "admin breakage view model renders only https issue links the
+  service accepts". The one stand-in, for `listBreakageGroups`, is justified
+  in the file header. 5 passed.
+- `webui/e2e-tests/tests/admin/e2e_admin_breakage_triage.spec.ts`, run from
+  `webui/e2e-tests` with `./start-servers.sh` and the spec's path, no mocks:
+  `e2e_admin_breakage_triage_flow` (the seeded groups, each sum "at least";
+  the provider filter; the group's counts, reporter counts and per-version
+  chart; resolve with fixed-in `0.7.4`; a note; both writes carrying an
+  `Idempotency-Key`; the list's status and status filter reflecting the
+  change; the service's stored state) and
+  `e2e_admin_breakage_controls_disabled_without_mfa` (the reason shown,
+  every control disabled, no reporter hashes, and the service refusing the
+  same write `403 permission_denied`): 2 passed. With `--repeat-each=2` and
+  `--workers=1`, which makes the second run find the group resolved and
+  reopen it first, 4 passed. Removing the `Idempotency-Key` header from the
+  client makes the flow test fail. The review's run, after its fixes: 2
+  passed; `e2e_admin_hosted_auth_boundary` 2 passed; `just
+webui-admin-build` (the bundle carries the real pages) and `just
+webui-storybook-build` (the five breakage stories) built.
+- Review fixes: the run's operator-token secret reached every server the
+  harness started after the breakage stack (it was exported to the shell);
+  it is now passed to the Playwright run alone. The dev-server path rule
+  matched any path starting with `/operator/v1/breakage`; it now forwards
+  only `/operator/v1/breakage/…`. Found alongside, not fixed here: the M12
+  customer links double the `/admin` prefix in the admin artifact
+  (`platform/issues/2026-10-24-admin-customer-links-double-the-admin-prefix-in-the-admin-artifact.md`).
 
 ## Assumptions
 

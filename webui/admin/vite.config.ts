@@ -51,8 +51,32 @@ const adminAlias = platformPresent
     ]
   : [];
 
+// The operator triage routes (specs/Breakage-Ingestion-API.md § WebUI page).
+// The deployment's front proxy routes `/operator/v1/breakage/*` on the admin
+// origin to the triage process, so the admin client calls one origin with the
+// operator bearer and the triage listener needs no CORS. The dev and preview
+// servers reproduce that path rule when BREAKAGE_TRIAGE_SERVER_URL names the
+// triage process (webui/e2e-tests/start-servers.sh sets it); without it they
+// serve no such route, exactly as before. The rule forwards the bearer and
+// nothing else is added: cookies are never sent by the admin client
+// (`credentials: 'omit'`). `/metrics` is not under the prefix, so it is never
+// reachable through this origin.
+const BREAKAGE_TRIAGE_TARGET = process.env['BREAKAGE_TRIAGE_SERVER_URL']?.trim() || '';
+const triageProxy = BREAKAGE_TRIAGE_TARGET
+  ? {
+      // A RegExp key (Vite treats a key starting with `^` as one): only the
+      // prefix followed by `/` is forwarded, never `/operator/v1/breakage-x`.
+      '^/operator/v1/breakage/': {
+        target: BREAKAGE_TRIAGE_TARGET,
+        changeOrigin: false,
+        secure: true,
+      },
+    }
+  : undefined;
+
 export default defineConfig({
   root: configDir,
+  ...(triageProxy ? { server: { proxy: triageProxy }, preview: { proxy: triageProxy } } : {}),
   define: {
     'import.meta.env.AH_ADMIN_PLANE': JSON.stringify('true'),
   },

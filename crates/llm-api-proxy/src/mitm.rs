@@ -465,6 +465,12 @@ pub struct TlsMitmConfig {
     /// runtime and are killed mid-flight when the runtime is dropped,
     /// silently losing the trailing `LlmRequest` event.
     pub task_tracker: Option<TaskTracker>,
+    /// Collection mode (Account Limits Dashboard AL19;
+    /// [`crate::collection_mode`]): when set, only the guard's allow-list is
+    /// forwarded; every other request, and every `CONNECT` to an unrouted
+    /// host, is answered locally with `403` and counted. `None` forwards as
+    /// usual.
+    pub collection_mode: Option<Arc<crate::collection_mode::CollectionGuard>>,
 }
 
 /// Per-request wall-clock + proxy-wait timing measured around a live MITM
@@ -801,6 +807,7 @@ impl MitmInterceptor {
                 pin_upstream_origin: false,
                 tunnel_host: None,
                 upstream_hooks: None,
+                collection_mode: config.collection_mode,
             },
         })
     }
@@ -975,18 +982,26 @@ async fn handle_connect_proxy_connection(
         bail!("expected CONNECT request, got {}", request.method);
     }
 
-    // The local capture listener tunnels unrouted targets; only the remote
-    // proxy (`crate::remote`) refuses them.
-    match decide_connect(
-        &context.routes,
-        &request.target,
-        ConnectPolicy::TunnelUnrouted,
-    )? {
+    // The local capture listener tunnels unrouted targets; the remote proxy
+    // (`crate::remote`) and collection mode refuse them: a collection forwards
+    // nothing it cannot inspect.
+    let policy = if context.collection_mode.is_some() {
+        ConnectPolicy::DenyUnrouted
+    } else {
+        ConnectPolicy::TunnelUnrouted
+    };
+    match decide_connect(&context.routes, &request.target, policy)? {
         ConnectDecision::Intercept => {}
         ConnectDecision::Tunnel => {
             return tunnel_unconfigured_connect(stream, request.target.trim()).await;
         }
         ConnectDecision::Deny => {
+            if let Some(guard) = &context.collection_mode {
+                guard.refuse_connect(
+                    &connect_authority_host(&request.target)
+                        .unwrap_or_else(|| "unparsed".to_string()),
+                );
+            }
             return write_error_response(&mut stream, 403, "Forbidden").await;
         }
     }
@@ -1211,6 +1226,8 @@ struct MitmProxyContext {
     /// When set it replaces the [`AccountCacheCapture`] rewrite. `None` (the
     /// local listener) keeps the local behaviour unchanged.
     upstream_hooks: Option<Arc<dyn UpstreamRequestHooks>>,
+    /// Collection mode's allow-list ([`TlsMitmConfig::collection_mode`]).
+    collection_mode: Option<Arc<crate::collection_mode::CollectionGuard>>,
 }
 
 /// Per-connection rewriting of what an intercepted request presents upstream,
@@ -1529,6 +1546,30 @@ impl UpstreamRefusal {
     }
 }
 
+/// Collection mode's answer to a request off its allow-list (AL19): a `403`
+/// with a fixed body, counted by host and path template; `None` when the
+/// request may be forwarded (or collection mode is off). Applied before any
+/// other stage, a WebSocket upgrade included, so nothing of a refused
+/// request reaches the provider.
+fn collection_refusal(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    method: &str,
+    target: &str,
+) -> Option<UpstreamRefusal> {
+    let guard = context.collection_mode.as_ref()?;
+    if guard.allows(origin_host, method, target) {
+        return None;
+    }
+    guard.refuse_request(origin_host, target);
+    Some(UpstreamRefusal {
+        status: 403,
+        retry_after_secs: None,
+        content_type: "application/json",
+        body: crate::collection_mode::REFUSAL_BODY.to_string(),
+    })
+}
+
 /// The headers a request is forwarded with: the remote proxy's injection
 /// when it installed one, else the local account-cache rewrite (RAR1).
 /// Returns the headers, the local active credential (RAR1) and the remote
@@ -1672,6 +1713,12 @@ where
     }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
+    }
+    if let Some(refusal) =
+        collection_refusal(&context, &origin_host, &request.method, &request.target)
+    {
+        refusal.write_http11(stream).await?;
+        return Ok(());
     }
     if let Some(hooks) = &context.upstream_hooks {
         if let Some(answer) = hooks
@@ -2001,6 +2048,10 @@ async fn handle_h2_request(
     }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
+    }
+    if let Some(refusal) = collection_refusal(&context, &origin_host, &method, target) {
+        refusal.send_h2(&mut respond)?;
+        return Ok(());
     }
 
     let mut request_body = Vec::new();
@@ -6697,6 +6748,7 @@ mod tests {
             notification_injector: None,
             recorded_notes: None,
             upstream_hooks: None,
+            collection_mode: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -6934,6 +6986,7 @@ mod tests {
             notification_injector: None,
             recorded_notes: None,
             upstream_hooks: None,
+            collection_mode: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -9374,6 +9427,7 @@ data: [DONE]
             notification_injector: None,
             recorded_notes: None,
             upstream_hooks: None,
+            collection_mode: None,
         }
     }
 
@@ -9620,6 +9674,7 @@ data: [DONE]
             monitor_bootstrap: None,
             notification_injector: None,
             task_tracker: None,
+            collection_mode: None,
         })
         .await
         .expect("bind mitm");

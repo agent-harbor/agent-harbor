@@ -342,12 +342,19 @@ Configuration keys (re-read on every scheduler tick):
 - `credentials.account-limits.min-interval` / `max-interval` (duration, defaults `"2m"` /
   `"4h"`; at least 1 minute) - The interval's clamp
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
-- `credentials.account-limits.collectors` (array of `"provider_api"` | `"browser_page"`,
-  default both) - Collector classes this device may run, cheapest first
+- `credentials.account-limits.collectors` (array of `"provider_api"` | `"agent_screen"` |
+  `"browser_page"`, default all three) - Collector classes this device may run, cheapest
+  first
   - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
 - `credentials.account-limits.browser-enabled` (boolean, default `false`) - The browser
   collector may run
   - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.agent-screen-enabled` (boolean or `"true"`/`"false"`, default
+  `false`) - The agent-screen collector may run: it starts the agents' own processes,
+  headless and behind the capture proxy in collection mode, to read their usage screens
+  (milestone AL19)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Rank 3, active: the agents' own usage screens"
 - `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
   this device syncs observations with (milestone AL16)
   - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"

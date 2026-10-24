@@ -80,11 +80,11 @@ impl SessionArgs {
     pub async fn run(self) -> Result<()> {
         match self.command {
             SessionCommands::New(args) => args.run().await,
-            SessionCommands::List(args) => args.run(),
-            SessionCommands::Info(args) => args.run(),
+            SessionCommands::List(args) => args.run().await,
+            SessionCommands::Info(args) => args.run().await,
             SessionCommands::Attach(args) => args.run(),
             SessionCommands::Shell(args) => args.run(),
-            SessionCommands::Kill(args) => args.run(),
+            SessionCommands::Kill(args) => args.run().await,
             SessionCommands::Bind(args) => args.run().await,
             SessionCommands::Show(args) => args.run().await,
             SessionCommands::RestartAppium(args) => args.run().await,
@@ -110,6 +110,33 @@ pub struct NewSessionArgs {
     /// Emit JSON instead of the bare session ID
     #[arg(long)]
     pub json: bool,
+
+    /// Width of the session's display in logical pixels (GuiAssert substrate
+    /// only; requires --height)
+    #[arg(long, requires = "height")]
+    pub width: Option<u32>,
+
+    /// Height of the session's display in logical pixels (GuiAssert substrate
+    /// only; requires --width)
+    #[arg(long, requires = "width")]
+    pub height: Option<u32>,
+
+    /// Physical pixels per logical pixel of the session's display (GuiAssert
+    /// substrate only)
+    #[arg(long)]
+    pub scale: Option<f64>,
+
+    /// Expose the session's display on a loopback VNC endpoint (GuiAssert
+    /// substrate only; reported as `vnc` in the session record)
+    #[arg(long)]
+    pub vnc: bool,
+}
+
+impl NewSessionArgs {
+    /// Whether any option only the GuiAssert substrate honours was given.
+    pub(crate) fn has_guiassert_display_options(&self) -> bool {
+        self.width.is_some() || self.height.is_some() || self.scale.is_some() || self.vnc
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -173,6 +200,13 @@ pub struct InternalSessionHostArgs {
 
     #[arg(long)]
     pub name: Option<String>,
+
+    /// GuiAssert substrate: the GuiAssert session this host keeps Agent
+    /// Harbor's policy for (the idle reaper, the registry entry, remote-view
+    /// teardown). `session new` started it; this host stops it when the
+    /// Agent Harbor session ends.
+    #[arg(long)]
+    pub guiassert_session: Option<String>,
 }
 
 /// `ah desktop session bind` — attach M10 metadata to a session.
@@ -310,7 +344,7 @@ pub(crate) fn metadata_dir() -> PathBuf {
     std::env::temp_dir().join("ah-desktop-session-metadata")
 }
 
-fn metadata_path(session_id: &str) -> PathBuf {
+pub(crate) fn metadata_path(session_id: &str) -> PathBuf {
     metadata_dir().join(format!("{session_id}.json"))
 }
 
@@ -973,10 +1007,24 @@ fn apply_bind(args: &SessionBindArgs) -> Result<DesktopSession> {
 
 impl NewSessionArgs {
     async fn run(self) -> Result<()> {
+        // GuiAssert substrate (GA5a): GuiAssert starts the desktop, Agent
+        // Harbor keeps the session id, the registry entry and the lifecycle
+        // host's policy (super::substrate_session).
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_session::run_new(&ga, &self).await;
+        }
+        if self.has_guiassert_display_options() {
+            bail!(
+                "--width, --height, --scale and --vnc are honoured by the GuiAssert desktop \
+                 substrate only (`--substrate guiassert`); the native Linux session sizes its \
+                 own display"
+            );
+        }
         let created = create_desktop_session(CreateDesktopSessionOptions {
             name: self.name,
             idle_timeout: Duration::from_secs(resolve_requested_idle_timeout(self.idle_timeout)?),
             endpoint: DEFAULT_APPIUM_ENDPOINT.to_string(),
+            guiassert_session: None,
         })
         .await?;
 
@@ -995,15 +1043,23 @@ impl NewSessionArgs {
 }
 
 impl ListSessionsArgs {
-    fn run(self) -> Result<()> {
+    async fn run(self) -> Result<()> {
         // A session that died without running any of its teardown paths (a
         // SIGKILLed host, a crashed machine) leaves its detached remote-view
         // host running. Sweep those before listing: this is the reachable
         // backstop described on `reap_orphaned_surfaces`.
         let _ = super::session_remote_view::reap_orphaned_surfaces();
+        // Likewise a GuiAssert desktop whose lifecycle host died that way.
+        let _ = super::substrate_session::reap_orphaned_desktops();
         let registry = Registry::open(EntityKind::Desktop)?;
         let mut entities = registry.list()?;
         entities.sort_by(|a, b| a.id.cmp(&b.id));
+
+        // GuiAssert substrate: each session joined with GuiAssert's own
+        // `session-list` record (its state, displays, environment).
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_session::run_list(&ga, &entities, self.json).await;
+        }
 
         if self.json {
             let rows: Vec<Value> = entities.iter().map(entity_json).collect();
@@ -1034,12 +1090,18 @@ impl ListSessionsArgs {
 }
 
 impl InfoSessionArgs {
-    fn run(self) -> Result<()> {
+    async fn run(self) -> Result<()> {
         let registry = Registry::open(EntityKind::Desktop)?;
         let entity = match registry.get(&self.id_or_name)? {
             Some(entity) => entity,
             None => exit_session_not_found(&self.id_or_name),
         };
+
+        // GuiAssert substrate: the state is GuiAssert's `session-info`
+        // reading, never the lifecycle host's say-so.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_session::run_info(&ga, &entity, self.json).await;
+        }
 
         if self.json {
             println!("{}", serde_json::to_string_pretty(&entity_json(&entity))?);
@@ -1091,7 +1153,7 @@ impl ShellSessionArgs {
 }
 
 impl KillSessionArgs {
-    fn run(self) -> Result<()> {
+    async fn run(self) -> Result<()> {
         if (self.all && !self.targets.is_empty()) || (!self.all && self.targets.is_empty()) {
             bail!("pass at least one session ID/name, or use --all");
         }
@@ -1111,6 +1173,7 @@ impl KillSessionArgs {
         // (which resolves `--session` against the desktop registry), so the
         // operator clearing out sessions is the natural moment to reap it.
         let _ = super::session_remote_view::reap_orphaned_surfaces();
+        let _ = super::substrate_session::reap_orphaned_desktops();
         Ok(())
     }
 }
@@ -1282,6 +1345,11 @@ impl SessionShowArgs {
 
 impl InternalSessionHostArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert substrate: GuiAssert's session host runs the desktop;
+        // this host keeps only Agent Harbor's policy for it.
+        if let Some(guiassert_session) = self.guiassert_session.clone() {
+            return super::substrate_session::run_host(&self, &guiassert_session).await;
+        }
         let registry = Registry::open(EntityKind::Desktop)?;
         let backend = DesktopSessionBackend::from_env();
 
@@ -1502,6 +1570,9 @@ pub(crate) struct CreateDesktopSessionOptions {
     pub name: Option<String>,
     pub idle_timeout: Duration,
     pub endpoint: String,
+    /// GuiAssert substrate: the GuiAssert session (already started) whose
+    /// policy the lifecycle host keeps. `None` for a native session.
+    pub guiassert_session: Option<String>,
 }
 
 fn resolve_session_endpoint(requested: &str) -> Result<String> {
@@ -1567,7 +1638,7 @@ fn wait_for_webdriver_endpoint(endpoint: &str, timeout: Duration) -> Result<()> 
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn desktop_session_artifacts_dir(session_id: &str) -> PathBuf {
+pub(crate) fn desktop_session_artifacts_dir(session_id: &str) -> PathBuf {
     std::env::temp_dir().join("ah-desktop-artifacts").join(session_id)
 }
 
@@ -1680,19 +1751,35 @@ fn spawn_linux_atspi_webdriver(
 
 pub(crate) async fn create_desktop_session(options: CreateDesktopSessionOptions) -> Result<Entity> {
     ensure_unique_name(options.name.as_deref())?;
-    let registry = Registry::open(EntityKind::Desktop)?;
-    let uuid = uuid::Uuid::now_v7().simple().to_string();
-    let id = format!("d-{}", &uuid[..12]);
-    let owner = owner_process_ref()?;
+    let id = new_session_id();
     let options = CreateDesktopSessionOptions {
         endpoint: resolve_session_endpoint(&options.endpoint)?,
         ..options
     };
+    register_through_lifecycle_host(&id, &options).await
+}
 
-    let (mut host, lifecycle_log_path) = spawn_lifecycle_host(&id, &options, owner)?;
+/// A fresh Agent Harbor desktop `sessionId` (`d-` and 12 hex digits of a v7
+/// UUID). Under the GuiAssert substrate it is also the GuiAssert session's
+/// `--name`, so the two ids coincide.
+pub(crate) fn new_session_id() -> String {
+    let uuid = uuid::Uuid::now_v7().simple().to_string();
+    format!("d-{}", &uuid[..12])
+}
+
+/// Spawn the lifecycle host for session `id` and wait until it has
+/// registered the session (or exited, or timed out). From then on the host's
+/// policy loop owns the session's end.
+pub(crate) async fn register_through_lifecycle_host(
+    id: &str,
+    options: &CreateDesktopSessionOptions,
+) -> Result<Entity> {
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let owner = owner_process_ref()?;
+    let (mut host, lifecycle_log_path) = spawn_lifecycle_host(id, options, owner)?;
     let deadline = std::time::Instant::now() + desktop_session_registration_timeout()?;
     loop {
-        if let Some(entity) = registry.get(&id)? {
+        if let Some(entity) = registry.get(id)? {
             std::mem::forget(host);
             return Ok(entity);
         }
@@ -1764,6 +1851,7 @@ pub(crate) async fn resolve_or_create_target_session(
             name: None,
             idle_timeout: Duration::from_secs(default_idle_timeout_secs()?),
             endpoint: endpoint.to_string(),
+            guiassert_session: None,
         })
         .await?;
         eprintln!("Created desktop session: {}", entity.id);
@@ -1776,6 +1864,7 @@ pub(crate) async fn resolve_or_create_target_session(
                     name: None,
                     idle_timeout: Duration::from_secs(default_idle_timeout_secs()?),
                     endpoint: endpoint.to_string(),
+                    guiassert_session: None,
                 })
                 .await?;
                 (entity, true)
@@ -1969,6 +2058,15 @@ fn spawn_lifecycle_host(
     if let Some(name) = options.name.as_deref() {
         cmd.arg("--name").arg(name);
     }
+    if let Some(guiassert_session) = options.guiassert_session.as_deref() {
+        // The host runs on the GuiAssert substrate too (`--substrate` is per
+        // process): its liveness check and its final `session-stop` go
+        // through the binding.
+        cmd.arg("--guiassert-session")
+            .arg(guiassert_session)
+            .arg("--substrate")
+            .arg("guiassert");
+    }
     let child = cmd.spawn().context("spawning desktop lifecycle host")?;
     Ok((child, log_path))
 }
@@ -2018,7 +2116,7 @@ fn validate_idle_timeout(value: u64) -> Result<u64> {
     Ok(value)
 }
 
-fn resolve_requested_idle_timeout(value: u64) -> Result<u64> {
+pub(crate) fn resolve_requested_idle_timeout(value: u64) -> Result<u64> {
     if value == DEFAULT_IDLE_TIMEOUT_SECS {
         default_idle_timeout_secs()
     } else {
@@ -2051,7 +2149,7 @@ fn default_idle_timeout_secs() -> Result<u64> {
     validate_idle_timeout(value)
 }
 
-fn ensure_unique_name(name: Option<&str>) -> Result<()> {
+pub(crate) fn ensure_unique_name(name: Option<&str>) -> Result<()> {
     let Some(name) = name else {
         return Ok(());
     };
@@ -2066,7 +2164,7 @@ fn ensure_unique_name(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn entity_json(entity: &Entity) -> Value {
+pub(crate) fn entity_json(entity: &Entity) -> Value {
     let mut value = serde_json::to_value(entity).expect("entity serializes");
     if let Value::Object(ref mut map) = value {
         map.insert(
@@ -2092,7 +2190,7 @@ fn entity_json(entity: &Entity) -> Value {
     value
 }
 
-fn should_reap(entity: &Entity) -> bool {
+pub(crate) fn should_reap(entity: &Entity) -> bool {
     if entity.idle_timeout_seconds == 0 {
         return false;
     }
@@ -2130,7 +2228,7 @@ fn owner_process_ref() -> Result<ProcessRef> {
     })
 }
 
-fn self_process_ref() -> Result<ProcessRef> {
+pub(crate) fn self_process_ref() -> Result<ProcessRef> {
     let pid = std::process::id();
     let info = read_process_info(pid)?.ok_or_else(|| anyhow!("current process is not visible"))?;
     Ok(ProcessRef {
@@ -2147,7 +2245,31 @@ fn rpc_endpoint_for_backend(backend: DesktopSessionBackend, endpoint: &str) -> S
     }
 }
 
+/// The registry tag of a GuiAssert-backed session's `rpc_endpoint`: the rest
+/// of the value is the GuiAssert session id (the Agent Harbor session id for
+/// an isolated session, `host` for a `local` one).
+pub(crate) const GUIASSERT_ENDPOINT_PREFIX: &str = "guiassert:";
+
+/// The registry `profile` of GuiAssert-backed sessions, so implicit
+/// resolution under the GuiAssert substrate considers only them
+/// ([`Registry::resolve_default`]'s profile filter).
+pub(crate) const GUIASSERT_PROFILE: &str = "guiassert";
+
+/// The GuiAssert session a registry entry's desktop is, when GuiAssert owns
+/// it.
+pub(crate) fn guiassert_session_of(entity: &Entity) -> Option<String> {
+    entity
+        .rpc_endpoint
+        .as_deref()
+        .and_then(|endpoint| endpoint.strip_prefix(GUIASSERT_ENDPOINT_PREFIX))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 fn backend_from_entity(entity: &Entity) -> &'static str {
+    if guiassert_session_of(entity).is_some() {
+        return "guiassert";
+    }
     match backend_from_entity_kind(entity) {
         DesktopSessionBackend::Real => "real",
         DesktopSessionBackend::Local => "local",
@@ -2159,6 +2281,13 @@ fn backend_from_entity_kind(entity: &Entity) -> DesktopSessionBackend {
     match entity.rpc_endpoint.as_deref() {
         Some(endpoint) if endpoint.starts_with("mock:") => DesktopSessionBackend::Mock,
         Some(endpoint) if endpoint.starts_with("local:") => DesktopSessionBackend::Local,
+        // A GuiAssert session on the caller's own desktop.
+        Some(endpoint)
+            if endpoint.strip_prefix(GUIASSERT_ENDPOINT_PREFIX)
+                == Some(ah_desktop_guiassert::HOST_SESSION) =>
+        {
+            DesktopSessionBackend::Local
+        }
         _ => DesktopSessionBackend::Real,
     }
 }
@@ -2190,7 +2319,7 @@ fn display_entity_name(entity: &Entity) -> &str {
     entity.name.as_deref().unwrap_or(&entity.id)
 }
 
-fn print_shell_banner(entity: &Entity) {
+pub(crate) fn print_shell_banner(entity: &Entity) {
     let idle = if entity.idle_timeout_seconds == 0 {
         "disabled".to_string()
     } else {
@@ -2203,7 +2332,7 @@ fn print_shell_banner(entity: &Entity) {
     );
 }
 
-fn spawn_session_shell(entity: &Entity) -> Result<i32> {
+pub(crate) fn spawn_session_shell(entity: &Entity) -> Result<i32> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let status = Command::new(&shell)
         .arg("-i")
@@ -2249,6 +2378,16 @@ fn kill_one(registry: &Registry, target: &str) -> Result<()> {
             return Ok(());
         }
     };
+    // A GuiAssert-backed session's desktop is stopped through GuiAssert
+    // first, and synchronously, whichever substrate this command selected:
+    // the registry entry records that GuiAssert owns the desktop, so this is
+    // not a fallback. Stopping it before the lifecycle host is signalled
+    // means a slow compositor shutdown is never cut short by the host's
+    // SIGKILL deadline, and a desktop that cannot be stopped keeps its
+    // registry entry so the kill can be retried.
+    if let Some(guiassert_session) = guiassert_session_of(&entity) {
+        super::substrate_session::stop_desktop(&entity.id, &guiassert_session)?;
+    }
     let _ = registry.remove(&entity.id)?;
     // Before the host itself is signalled, and unconditionally: the surface's
     // lifetime is the session's. See `teardown_session_remote_view`.
@@ -2491,7 +2630,7 @@ fn terminate_lifecycle_host_process_group(pid: u32) {
 #[cfg(not(unix))]
 fn terminate_lifecycle_host_process_group(_pid: u32) {}
 
-fn exit_session_not_found(target: &str) -> ! {
+pub(crate) fn exit_session_not_found(target: &str) -> ! {
     eprintln!("Desktop session not found: {target}");
     std::process::exit(EXIT_UNAVAILABLE);
 }

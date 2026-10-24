@@ -104,14 +104,20 @@ fn resolved_graph_with(log: &mut TestLog, features: &[&str]) -> (BTreeMap<String
         .iter()
         .find(|package| package["name"] == SUBJECT)
         .expect("the subject package");
-    let manifest = Manifest {
-        optional: subject_package["dependencies"]
-            .as_array()
-            .expect("dependencies")
+    let declared = subject_package["dependencies"].as_array().expect("dependencies");
+    let names_where = |optional: bool| -> BTreeSet<String> {
+        declared
             .iter()
-            .filter(|dep| dep["optional"] == true && dep["kind"].is_null())
+            .filter(|dep| dep["optional"] == optional && dep["kind"].as_str() != Some("dev"))
             .map(|dep| dep["name"].as_str().expect("dep name").to_string())
-            .collect(),
+            .collect()
+    };
+    // A name that is also declared non-optional (another target, or a build
+    // dependency) is not optional: its edge is always there, so it is never
+    // left out of the default-feature graph.
+    let required = names_where(false);
+    let manifest = Manifest {
+        optional: names_where(true).into_iter().filter(|name| !required.contains(name)).collect(),
         features: serde_json::from_value(subject_package["features"].clone())
             .expect("a feature table"),
     };
@@ -197,6 +203,37 @@ fn default_closure(
     reached
 }
 
+/// `graph` with the subject's edges to its optional dependencies removed.
+fn without_optional_edges(
+    graph: &BTreeMap<String, Node>,
+    subject: &[String],
+    manifest: &Manifest,
+) -> BTreeMap<String, Node> {
+    graph
+        .iter()
+        .map(|(id, node)| {
+            let deps = if subject.contains(id) {
+                node.deps
+                    .iter()
+                    .filter(|dep| {
+                        !graph.get(*dep).is_some_and(|dep| manifest.optional.contains(&dep.name))
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                node.deps.clone()
+            };
+            (
+                id.clone(),
+                Node {
+                    name: node.name.clone(),
+                    deps,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Every package that depends on one named `name`, directly or transitively,
 /// itself included.
 fn dependents_of(graph: &BTreeMap<String, Node>, name: &str) -> BTreeSet<String> {
@@ -248,9 +285,16 @@ fn test_bi1_default_features_reach_no_network_or_credentials() {
         log.location()
     );
 
+    // `cargo metadata` unifies features over the workspace: once a member
+    // enables `client` (the daemon and `ah` do, since BI5b), the subject's
+    // own node carries its optional edges, and every forbidden crate's
+    // dependents would include the subject itself. Taint is therefore
+    // computed over the graph with the subject's optional edges removed,
+    // the graph its default features resolve to.
+    let default_graph = without_optional_edges(&graph, &subject, &manifest);
     let mut violations: Vec<String> = Vec::new();
     for forbidden in FORBIDDEN {
-        let tainted = dependents_of(&graph, forbidden);
+        let tainted = dependents_of(&default_graph, forbidden);
         for id in reached.iter().filter(|id| tainted.contains(*id)) {
             violations.push(format!("{} (reaches {forbidden})", graph[id].name));
         }

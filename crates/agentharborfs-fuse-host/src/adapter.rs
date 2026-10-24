@@ -901,6 +901,30 @@ impl AgentHarborFsFuse {
         }
     }
 
+    /// The inode for a name `mknod` just made: a branch path gets the
+    /// branch-scoped inode `create` and `mkdir` give it, any other path the
+    /// regular one.
+    fn mknod_inode(
+        &mut self,
+        pid: &PID,
+        full_path: &[u8],
+        path: &Path,
+        branch_ctx: &Option<(BranchId, PathBuf)>,
+    ) -> FsResult<u64> {
+        let Some((branch_id, branch_path)) = branch_ctx else {
+            return self.ensure_inode_for_path(pid, full_path, path);
+        };
+        let node_id = self
+            .core
+            .resolve_path_in_branch_public(*branch_id, pid, branch_path)
+            .map(|(nid, _)| nid)
+            .unwrap_or(0);
+        let ino = generate_inode(*branch_id, branch_path, node_id);
+        self.inodes.insert(ino, full_path.to_vec());
+        self.paths.insert(full_path.to_vec(), ino);
+        Ok(ino)
+    }
+
     /// Branch-aware open: routes to `open_in_branch` for paths inside
     /// `/branches/<id>/...`.
     fn branch_open(&self, pid: &PID, path: &Path, options: &OpenOptions) -> FsResult<HandleId> {
@@ -3278,9 +3302,19 @@ impl fuser::Filesystem for AgentHarborFsFuse {
         );
 
         let client_pid = self.get_client_pid(req);
-        match self.core.mknod(&client_pid, path, final_mode, rdev as u64) {
-            Ok(()) => match self.core.getattr(&client_pid, path) {
-                Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
+        // Route a name under `/branches/<id>/` to the branch, the way create,
+        // mkdir, symlink, link and rename do: plain `mknod` resolves the path
+        // against the caller's branch, where `branches/<id>/…` names nothing.
+        let branch_ctx = Self::resolve_branch_context(path);
+        let mknod_result = if let Some((branch_id, ref branch_path)) = branch_ctx {
+            self.core
+                .mknod_in_branch(branch_id, &client_pid, branch_path, final_mode, rdev as u64)
+        } else {
+            self.core.mknod(&client_pid, path, final_mode, rdev as u64)
+        };
+        match mknod_result {
+            Ok(()) => match self.branch_getattr(&client_pid, path) {
+                Ok(attr) => match self.mknod_inode(&client_pid, &full_path, path, &branch_ctx) {
                     Ok(ino) => {
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         // Clear any negative-dentry caching from earlier

@@ -194,6 +194,10 @@ pub struct CollectorStateRow {
     pub last_outcome: Option<CollectorOutcome>,
     /// A typed error code, never a provider response body.
     pub last_error_code: Option<String>,
+    /// What the collector's last run had refused locally, by host and path
+    /// template (the agent-screen collector's collection mode; milestone
+    /// AL19). Empty for every other collector.
+    pub refused_requests: Vec<ah_account_limits::RefusedRequest>,
     /// When the row was last written.
     pub updated_at_ms: i64,
 }
@@ -233,7 +237,34 @@ const FACTS_COLUMNS: &str = "account_id, device_id, signed_in, credential_kind, 
 
 const COLLECTOR_COLUMNS: &str = "account_id, collector, next_due_at_ms, last_attempt_at_ms, \
      last_success_at_ms, consecutive_failures, backoff_until_ms, last_outcome, \
-     last_error_code, updated_at_ms";
+     last_error_code, updated_at_ms, refused_requests";
+
+/// The largest `refused_requests` list stored: a run refusing more distinct
+/// requests keeps the most frequent ones.
+pub const MAX_REFUSED_REQUESTS: usize = 32;
+
+/// `refused_requests` as stored: `NULL` for none, else a JSON array.
+fn refused_requests_json(refused: &[ah_account_limits::RefusedRequest]) -> Result<Option<String>> {
+    if refused.is_empty() {
+        return Ok(None);
+    }
+    let mut refused = refused.to_vec();
+    refused.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.cmp(b)));
+    refused.truncate(MAX_REFUSED_REQUESTS);
+    serde_json::to_string(&refused)
+        .map(Some)
+        .map_err(|error| crate::Error::generic(format!("account limits refused_requests: {error}")))
+}
+
+/// A stored `refused_requests` value.
+fn refused_requests_of(stored: Option<String>) -> Result<Vec<ah_account_limits::RefusedRequest>> {
+    match stored {
+        None => Ok(Vec::new()),
+        Some(text) => serde_json::from_str(&text).map_err(|error| {
+            crate::Error::generic(format!("account limits refused_requests row: {error}"))
+        }),
+    }
+}
 
 /// Map a model parse error of a stored value to a store error.
 fn stored<T>(result: std::result::Result<T, ah_account_limits::ModelError>) -> Result<T> {
@@ -333,6 +364,7 @@ fn collector_row(row: &sqlx::any::AnyRow) -> Result<CollectorStateRow> {
         last_outcome: optional(row.try_get("last_outcome")?, CollectorOutcome::parse)?,
         last_error_code: row.try_get("last_error_code")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
+        refused_requests: refused_requests_of(row.try_get("refused_requests")?)?,
     })
 }
 
@@ -903,7 +935,7 @@ impl<'a> AccountLimitStore<'a> {
             self.pool,
             &format!(
                 "INSERT INTO account_limit_collector_state (org_id, {COLLECTOR_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, account_id, collector) DO UPDATE SET \
                    next_due_at_ms = excluded.next_due_at_ms, \
                    last_attempt_at_ms = excluded.last_attempt_at_ms, \
@@ -912,10 +944,12 @@ impl<'a> AccountLimitStore<'a> {
                    backoff_until_ms = excluded.backoff_until_ms, \
                    last_outcome = excluded.last_outcome, \
                    last_error_code = excluded.last_error_code, \
-                   updated_at_ms = excluded.updated_at_ms"
+                   updated_at_ms = excluded.updated_at_ms, \
+                   refused_requests = excluded.refused_requests"
             ),
         )
         .await?;
+        let refused_requests = refused_requests_json(&state.refused_requests)?;
         sqlx::query(&sql)
             .bind(org_id)
             .bind(state.account_id.as_str())
@@ -928,6 +962,7 @@ impl<'a> AccountLimitStore<'a> {
             .bind(state.last_outcome.map(|outcome| outcome.as_str()))
             .bind(state.last_error_code.as_deref())
             .bind(state.updated_at_ms)
+            .bind(refused_requests)
             .execute(self.pool)
             .await?;
         self.announce(org_id, &state.account_id);

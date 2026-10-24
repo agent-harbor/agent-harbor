@@ -55,6 +55,9 @@ agentharborfs-test-helper = { workspace = true }
 # remote-session daemon's command-exec service and the passthrough recorder
 # against the shim that this crate already builds + discovers.
 [target.'cfg(unix)'.dev-dependencies]
+# AgentHarborFS-Persistence § Testing 2/3/5 over interpose: snapshots,
+# branches and session close through the daemon's control socket.
+agentharborfs-client = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-recorder = { workspace = true }
 ah-remote-exec = { workspace = true, features = ["test-support"] }
@@ -64,4 +67,7 @@ ah-remote-exec = { workspace = true, features = ["test-support"] }
 ah-remote-session = { workspace = true }
 ah-remote-session-daemon = { workspace = true }
 anyhow = { workspace = true }
+# AgentHarborFS-Persistence § Testing 3: the store's metadata rows, read
+# alongside the daemon.
+rusqlite = { workspace = true }
 tokio = { workspace = true }

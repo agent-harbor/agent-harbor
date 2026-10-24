@@ -562,8 +562,13 @@ fn classify_artifact(filename: &str) -> (ArtifactType, String) {
 
 /// Assemble the full script by wrapping user code with the desktop API and epilogue.
 pub(crate) fn assemble_script(user_code: &str, endpoint: &str, output_dir: &str) -> String {
-    let wrapper = generate_desktop_wrapper(endpoint, output_dir);
+    assemble_with_wrapper(&generate_desktop_wrapper(endpoint, output_dir), user_code)
+}
 
+/// Wrap `user_code` with a `desktop` API `wrapper` (which defines `desktop`
+/// and `__ah_cleanup_session`) and the epilogue that prints the script's
+/// return value.
+pub(crate) fn assemble_with_wrapper(wrapper: &str, user_code: &str) -> String {
     // We wrap the user script inside an async IIFE that captures its result.
     // The user code can use `await` directly and can return a value.
     let assembled = format!(
@@ -623,6 +628,11 @@ fn find_node() -> Result<PathBuf> {
 
 impl RunScriptArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert substrate (GA5a): the script's `desktop` API reaches the
+        // routed verbs through Agent Harbor (super::substrate_runner).
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_runner::run_script(&ga, &self).await;
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
@@ -654,32 +664,9 @@ impl RunScriptArgs {
         // 2. Detect language
         let lang = detect_lang(self.script_path.as_deref());
 
-        // 3. For TypeScript, we need to transpile first.
-        //    For now, we require .ts files to be pre-compiled or use a runtime that
-        //    supports TS natively (tsx, ts-node). We'll try tsx first, then ts-node,
-        //    then fall back to requiring JS.
-        let (node_bin, script_content) = if lang == ScriptLang::TypeScript {
-            // Try to find a TS runtime
-            if let Ok(tsx) = which::which("tsx") {
-                (tsx, user_code.clone())
-            } else if let Ok(ts_node) = which::which("ts-node") {
-                (ts_node, user_code.clone())
-            } else {
-                // Fall back: transpile using esbuild if available, else error
-                let esbuild = which::which("esbuild");
-                if let Ok(esbuild_bin) = esbuild {
-                    let transpiled = transpile_with_esbuild(&esbuild_bin, &user_code)?;
-                    (find_node()?, transpiled)
-                } else {
-                    anyhow::bail!(
-                        "TypeScript execution requires tsx, ts-node, or esbuild on PATH. \
-                         Install one of these, or pre-compile your script to JavaScript."
-                    );
-                }
-            }
-        } else {
-            (find_node()?, user_code.clone())
-        };
+        // 3. The program that runs it (a TypeScript runtime, or Node.js with
+        //    the script transpiled by esbuild).
+        let (program, script_content, script_ext) = script_runtime(lang, &user_code)?;
 
         // 4. Ensure output directory exists
         let output_dir = PathBuf::from(&self.output_dir);
@@ -690,107 +677,138 @@ impl RunScriptArgs {
             )
         })?;
 
-        // 5. Assemble the full script
-        let full_script = if lang == ScriptLang::TypeScript
-            && (node_bin.file_name().map(|n| n == "tsx").unwrap_or(false)
-                || node_bin.file_name().map(|n| n == "ts-node").unwrap_or(false))
-        {
-            // For tsx/ts-node, we write the wrapper + user code to a temp .ts file
-            assemble_script(&script_content, target.endpoint(), &self.output_dir)
-        } else {
-            assemble_script(&script_content, target.endpoint(), &self.output_dir)
-        };
-
-        // 6. Write the assembled script to a temp file and execute
-        let session_id = target.entity.id.clone();
-
-        let temp_dir = tempfile::tempdir().context("failed to create temp directory")?;
-        let script_ext = if lang == ScriptLang::TypeScript
-            && (node_bin.file_name().map(|n| n == "tsx").unwrap_or(false)
-                || node_bin.file_name().map(|n| n == "ts-node").unwrap_or(false))
-        {
-            "ts"
-        } else {
-            "js"
-        };
-        let script_file = temp_dir.path().join(format!("ah-script.{}", script_ext));
-        std::fs::write(&script_file, &full_script).context("failed to write temp script")?;
-
-        // 7. Execute the script
-        let output = tokio::process::Command::new(&node_bin)
-            .arg(&script_file)
-            .output()
-            .await
-            .with_context(|| format!("failed to execute script via {}", node_bin.display()))?;
-
-        let exit_code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-        // 8. Scan artifacts
-        let artifacts = scan_artifacts(&output_dir, &session_id)?;
-
-        // 9. Parse stdout as JSON if possible
-        let output_value = if stdout.trim().is_empty() {
-            None
-        } else {
-            match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-                Ok(v) => Some(v),
-                Err(_) => Some(serde_json::Value::String(stdout.clone())),
-            }
-        };
-
-        let result = ScriptResult {
-            success: exit_code == 0,
-            output: output_value,
-            stderr: if stderr.is_empty() {
-                None
-            } else {
-                Some(stderr.clone())
-            },
-            exit_code,
-            artifacts,
-        };
-
-        // 10. Output
-        if self.json {
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        } else {
-            if result.success {
-                if let Some(ref output) = result.output {
-                    match output {
-                        serde_json::Value::String(s) => print!("{}", s),
-                        other => println!("{}", serde_json::to_string_pretty(other)?),
-                    }
-                }
-            } else {
-                eprintln!("Script failed (exit code {})", exit_code);
-                if !stderr.is_empty() {
-                    eprintln!("{}", stderr);
-                }
-            }
-
-            if !result.artifacts.artifacts.is_empty() {
-                eprintln!(
-                    "\n{} artifact(s) in {}",
-                    result.artifacts.artifacts.len(),
-                    result.artifacts.artifacts_dir
-                );
-                for entry in &result.artifacts.artifacts {
-                    eprintln!(
-                        "  {} ({}, {} bytes)",
-                        entry.path, entry.mime_type, entry.size_bytes
-                    );
-                }
-            }
-        }
-
+        // 5. Assemble the full script, then run it and report.
+        let full_script = assemble_script(&script_content, target.endpoint(), &self.output_dir);
+        let exit_code = execute_and_report(
+            &program,
+            script_ext,
+            &full_script,
+            &output_dir,
+            &target.entity.id,
+            self.json,
+        )
+        .await?;
         if exit_code != 0 {
             std::process::exit(exit_code);
         }
-
         Ok(())
     }
+}
+
+/// The program that runs a `lang` script, the code it runs, and the file
+/// extension that program expects. TypeScript runs under `tsx` or `ts-node`
+/// when one is on `PATH`, else it is transpiled with `esbuild` and run by
+/// Node.js.
+pub(crate) fn script_runtime(
+    lang: ScriptLang,
+    user_code: &str,
+) -> Result<(PathBuf, String, &'static str)> {
+    if lang != ScriptLang::TypeScript {
+        return Ok((find_node()?, user_code.to_string(), "js"));
+    }
+    if let Ok(tsx) = which::which("tsx") {
+        return Ok((tsx, user_code.to_string(), "ts"));
+    }
+    if let Ok(ts_node) = which::which("ts-node") {
+        return Ok((ts_node, user_code.to_string(), "ts"));
+    }
+    match which::which("esbuild") {
+        Ok(esbuild_bin) => Ok((
+            find_node()?,
+            transpile_with_esbuild(&esbuild_bin, user_code)?,
+            "js",
+        )),
+        Err(_) => anyhow::bail!(
+            "TypeScript execution requires tsx, ts-node, or esbuild on PATH. \
+             Install one of these, or pre-compile your script to JavaScript."
+        ),
+    }
+}
+
+/// Run an assembled script with `program`, scan the artifacts it wrote to
+/// `output_dir`, and report the [`ScriptResult`] (JSON or text). Returns the
+/// script's exit code; the caller exits with it when it is not 0, once it
+/// has released what it set up for the script.
+pub(crate) async fn execute_and_report(
+    program: &Path,
+    script_ext: &str,
+    full_script: &str,
+    output_dir: &Path,
+    session_id: &str,
+    json: bool,
+) -> Result<i32> {
+    let temp_dir = tempfile::tempdir().context("failed to create temp directory")?;
+    let script_file = temp_dir.path().join(format!("ah-script.{script_ext}"));
+    std::fs::write(&script_file, full_script).context("failed to write temp script")?;
+
+    let output = tokio::process::Command::new(program)
+        .arg(&script_file)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("failed to execute script via {}", program.display()))?;
+
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+    let artifacts = scan_artifacts(output_dir, session_id)?;
+
+    // The script's stdout is its return value: JSON when it parses.
+    let output_value = if stdout.trim().is_empty() {
+        None
+    } else {
+        match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+            Ok(v) => Some(v),
+            Err(_) => Some(serde_json::Value::String(stdout.clone())),
+        }
+    };
+
+    let result = ScriptResult {
+        success: exit_code == 0,
+        output: output_value,
+        stderr: if stderr.is_empty() {
+            None
+        } else {
+            Some(stderr.clone())
+        },
+        exit_code,
+        artifacts,
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        if result.success {
+            if let Some(ref output) = result.output {
+                match output {
+                    serde_json::Value::String(s) => print!("{}", s),
+                    other => println!("{}", serde_json::to_string_pretty(other)?),
+                }
+            }
+        } else {
+            eprintln!("Script failed (exit code {})", exit_code);
+            if !stderr.is_empty() {
+                eprintln!("{}", stderr);
+            }
+        }
+
+        if !result.artifacts.artifacts.is_empty() {
+            eprintln!(
+                "\n{} artifact(s) in {}",
+                result.artifacts.artifacts.len(),
+                result.artifacts.artifacts_dir
+            );
+            for entry in &result.artifacts.artifacts {
+                eprintln!(
+                    "  {} ({}, {} bytes)",
+                    entry.path, entry.mime_type, entry.size_bytes
+                );
+            }
+        }
+    }
+
+    Ok(exit_code)
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +816,6 @@ impl RunScriptArgs {
 // ---------------------------------------------------------------------------
 
 /// Transpile TypeScript to JavaScript using esbuild.
-#[cfg(target_os = "linux")]
 fn transpile_with_esbuild(esbuild_bin: &Path, ts_code: &str) -> Result<String> {
     use std::io::Write;
     use std::process::{Command, Stdio};

@@ -386,6 +386,11 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/chat/completions",
             post(inference::openai_chat_completions),
         )
+        .route("/v1/responses", post(inference::openai_responses))
+        .route(
+            "/backend-api/codex/responses",
+            post(inference::openai_responses),
+        )
         .route("/api/inference/script", post(inference::set_script))
         .route("/api/inference/calls", get(inference::calls))
         // CLI-token consent page + organization-identifying probe (M20 CM3).

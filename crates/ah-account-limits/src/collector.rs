@@ -48,30 +48,46 @@ impl fmt::Display for CollectorId {
 
 /// A collector's cost rank (spec § Collectors). A more expensive collector
 /// runs only when no cheaper one has produced a fresh observation of the
-/// account. Ranks 1 and 3 are passive (they record whatever traffic or
-/// output passes) and are never scheduled; they are listed so that the order
-/// is the spec's.
+/// account. The passive collectors (the proxy's recording, an agent's printed
+/// limit messages) record whatever traffic or output passes and are never
+/// scheduled; they are listed so that the order is the spec's. The variants'
+/// order is the cost order (`Ord`); [`CollectorRank::number`] is the spec's
+/// rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CollectorRank {
     /// Rank 1: the proxy's header and body recording.
-    Passive = 1,
+    Passive,
     /// Rank 2: one small authenticated HTTPS call to a provider usage API.
-    ProviderApi = 2,
-    /// Rank 3: an agent's printed limit message.
-    AgentOutput = 3,
+    ProviderApi,
+    /// Rank 3, passive: an agent's printed limit message.
+    AgentOutput,
+    /// Rank 3, active: a headless agent process reading its own usage screen
+    /// (milestone AL19).
+    AgentScreen,
     /// Rank 4: a headless browser session on the account's profile.
-    BrowserPage = 4,
+    BrowserPage,
 }
 
 impl CollectorRank {
     /// The rank's spelling in `credentials.account-limits.collectors`
-    /// (`provider_api`, `browser_page`), for the scheduled ranks; `None` for
-    /// the passive ranks, which no configuration turns off.
+    /// (`provider_api`, `agent_screen`, `browser_page`), for the scheduled
+    /// ranks; `None` for the passive ranks, which no configuration turns off.
     pub fn config_name(self) -> Option<&'static str> {
         match self {
             CollectorRank::ProviderApi => Some("provider_api"),
+            CollectorRank::AgentScreen => Some("agent_screen"),
             CollectorRank::BrowserPage => Some("browser_page"),
             CollectorRank::Passive | CollectorRank::AgentOutput => None,
+        }
+    }
+
+    /// The spec's rank number (1-4).
+    pub fn number(self) -> u8 {
+        match self {
+            CollectorRank::Passive => 1,
+            CollectorRank::ProviderApi => 2,
+            CollectorRank::AgentOutput | CollectorRank::AgentScreen => 3,
+            CollectorRank::BrowserPage => 4,
         }
     }
 
@@ -80,7 +96,7 @@ impl CollectorRank {
         match self {
             CollectorRank::Passive => LimitSource::ProxyHeader,
             CollectorRank::ProviderApi => LimitSource::ProviderApi,
-            CollectorRank::AgentOutput => LimitSource::AgentOutput,
+            CollectorRank::AgentOutput | CollectorRank::AgentScreen => LimitSource::AgentOutput,
             CollectorRank::BrowserPage => LimitSource::BrowserPage,
         }
     }
@@ -277,6 +293,20 @@ impl CollectError {
     }
 }
 
+/// A request a collection refused locally instead of sending it to the
+/// provider (spec § Rank 3, active, "No model quota"): its host, its path
+/// template (`crate::screens::request_path_template`, no query string) and
+/// how often. Never a body, a header or a query.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct RefusedRequest {
+    /// The origin host.
+    pub host: String,
+    /// The path template.
+    pub path: String,
+    /// How many requests to it were refused.
+    pub count: u64,
+}
+
 /// One active collector (spec § Collectors).
 #[async_trait]
 pub trait AccountLimitCollector: Send + Sync {
@@ -311,6 +341,24 @@ pub trait AccountLimitCollector: Send + Sync {
     fn expected_windows(&self, account: &AccountRef) -> Vec<(WindowKind, String)> {
         let _ = account;
         Vec::new()
+    }
+
+    /// The least time between two collections of one account, whatever the
+    /// adaptive interval or a manual refresh asks for; `None` (the default)
+    /// for none. The agent-screen collector waits 15 minutes (spec § Rank 3,
+    /// active, "Paced"); the scheduler applies it with its injected clock.
+    fn min_spacing(&self) -> Option<Duration> {
+        None
+    }
+
+    /// The requests the last collection of `account` had refused locally
+    /// (collection mode's default-deny), by host and path template, or
+    /// `None` when this collector reports none (the default). The scheduler
+    /// asks after every collection, whatever its outcome, and stores the
+    /// answer as the collector's `refused_requests`.
+    fn take_refused_requests(&self, account: &AccountRef) -> Option<Vec<RefusedRequest>> {
+        let _ = account;
+        None
     }
 
     /// Collect `account`'s limits. Never logs in, never prompts, never opens

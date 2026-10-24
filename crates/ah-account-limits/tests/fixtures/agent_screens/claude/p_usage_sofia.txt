@@ -1,0 +1,4 @@
+You are currently using your subscription to power your Claude Code usage
+
+Current session: 37% used · resets Oct 24, 6pm (Europe/Sofia)
+Current week (all models): 12% used · resets Oct 30, 12pm (Europe/Sofia)

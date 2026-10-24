@@ -966,8 +966,11 @@ sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-num
 # deterministically; see that repo's commit history for the upstream-vs-
 # patch diff (first commit tried `no-apps` alone, confirmed insufficient by
 # a real build still failing on `crypto/aes/aes_cfb.c`; second commit is the
-# one referenced below).
-openssl-src = { git = "https://github.com/agent-harbor/openssl-src-no-apps-windows-patch", rev = "c506342c65ad0c77722627347cf707f7d1f522c8" }
+# one referenced below). The pinned commit on top of those also drops the
+# root `[workspace]` section, whose `testcrate` member the fork never
+# carried: Cargo ignores the dangling member of a git dependency, but
+# Nix's `importCargoLock` vendoring loads the workspace and fails on it.
+openssl-src = { git = "https://github.com/agent-harbor/openssl-src-no-apps-windows-patch", rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca" }
 
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a
 # deliberately memory-hard, CPU-heavy KDF; compiled unoptimized it runs ~10-50x

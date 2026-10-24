@@ -6,9 +6,10 @@
 > contract `guiassert-desktop/1.0`; the Nix packaging (GA2) and the binding
 > crate with its contract tests and the opt-in `--substrate guiassert` routing
 > (GA3) are implemented and await independent verification; the vision verbs and
-> the X11 scroll unit (GA4) are implemented and await verification. Session
-> lifecycle, recording start/stop, capture passes, scripts and human cadence are
-> not routed yet. The native desktop backends remain the default on every platform.
+> the X11 scroll unit (GA4) are implemented and await verification. GA5a steps
+> 1–3 route the session lifecycle, recording start/stop by id, capture passes,
+> scripts and human cadence (implemented, awaiting review). The native desktop
+> backends remain the default on every platform.
 > Execution: [2026-10-20-GuiAssert-Desktop-Substrate.milestones.org](../../milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org).
 
 This is a companion to [Computer-Use.md](Computer-Use.md). It specifies how
@@ -58,7 +59,7 @@ document is corrected.
 | Nix flake input and dev-shell `PATH`                                       | 🚧     | GA2: `guiassert` input, both binaries on the dev-shell `PATH`, `guiassert` on the `ah` runtime `PATH`; awaits verification                                                                                                      |
 | `ah-desktop-guiassert` binding crate (CLI and serve transports)            | 🚧     | GA3: implemented; awaits verification                                                                                                                                                                                           |
 | Contract tests against `guiassert-fixture` (`just test-guiassert-binding`) | 🚧     | GA3: implemented; awaits verification                                                                                                                                                                                           |
-| Opt-in routing of the `ah desktop` verbs and the MCP tools                 | 🚧     | GA3: the verbs listed under [Routed in GA3](#routed-in-ga3); session lifecycle, `record-start`/`record-stop`, `capture-pass`, `run-script` ☐                                                                                    |
+| Opt-in routing of the `ah desktop` verbs and the MCP tools                 | 🚧     | GA3: the verbs listed under [Routed in GA3](#routed-in-ga3); GA5a: session lifecycle, `record-start`/`record-stop`, `capture-pass`, `run-script`, human cadence ([Routed in GA5a](#routed-in-ga5a)); awaits review              |
 | Vision verbs (`vision-compare`, `vision-segment`, `vision-windows`)        | 🚧     | GA4: typed on both transports, consumed by `crates/ah-screen-activity`; awaits verification                                                                                                                                     |
 | Default flip, per platform                                                 | 🚧     | Linux (GA5a): the consumer leg passes every GuiAssert row; vocabulary mapped ([Roles and capability names](#roles-and-capability-names)); session lifecycle routing and the flip ☐. macOS after GS12, Windows after GS14 (GS15) |
 | Removal of the duplicated native Rust backends                             | ☐      | Only after parity on every platform (GS16)                                                                                                                                                                                      |
@@ -172,9 +173,10 @@ are.
 | `drag` / `desktop_drag` (`--from`, `--to`)                                | `drag --from x,y --to x,y`                                                                              |                                                                                                                                                                                                                                                             |
 | `screenshot` / `desktop_screenshot` (`--region`, `--app`, `-o`)           | `screenshot --out <path> [--region x,y,w,h \| --window <id>]`                                           | `x1,y1,x2,y2` → `x,y,w,h`; `--app` resolves to a window through `windows`                                                                                                                                                                                   |
 | `record --duration` / `desktop_record`                                    | `record --out <path> --duration-ms N`                                                                   |                                                                                                                                                                                                                                                             |
-| `record-start` / `record-stop`                                            | `record-start --out <path>`, `record-stop <recording-id>`                                               | Recording ids replace today's single host-global recording                                                                                                                                                                                                  |
+| `record-start` / `record-stop`                                            | `record-start --out <path>`, `record-stop <recording-id>`                                               | Recording ids replace today's single host-global recording; `record-stop` without an id stops the session's only recording in progress (from `recordings`)                                                                                                  |
 | `ocr` / `desktop_ocr` (`--region`, `--app`)                               | `ocr (--region x,y,w,h \| --window <id> \| --display <id>) --out <path> --lang eng`                     | No `--region` / `--app` → `--display <primary id>` (from `displays`; GuiAssert's `ocr` requires a target); Tesseract `eng` stays the version-1 language ([Computer-Use.md § OCR Engine](Computer-Use.md#ocr-engine))                                        |
-| `capture-pass`                                                            | `windows` (probe), `key` / `type` / `click` / `element-action` (steps), `screenshot --window` (capture) | The plan, settling rule, frame validation and manifest stay in Agent Harbor                                                                                                                                                                                 |
+| `capture-pass`                                                            | `windows` (probe), `key` / `type` / `click` / `element-action` (steps), `screenshot --region` (capture) | The plan, settling rule, frame validation and manifest stay in Agent Harbor; the focused window's bounds, cut to the displays, are the region                                                                                                               |
+| `run-script`                                                              | the routed MCP tool verbs above, over serve                                                             | The script runner, its `desktop` API and the artifact manifest stay in Agent Harbor (see [Routed in GA5a](#routed-in-ga5a))                                                                                                                                 |
 | tree-then-OCR fallback (`VisualFallback`)                                 | `element` / `tree`, then `ocr`                                                                          | GuiAssert supplies both stages; the fallback decision stays in Agent Harbor                                                                                                                                                                                 |
 | screen-activity change detection and pixel window detection               | `vision-compare --tiles 4x4`, `vision-segment`, `vision-windows [--ocr]`                                | Session-less; the threshold and keyframe rule stay in Agent Harbor (see [Vision verbs](#vision-verbs))                                                                                                                                                      |
 
@@ -187,13 +189,76 @@ stays Agent Harbor's. With the GuiAssert substrate selected:
   registry entry and the `DesktopSession` metadata, and still runs Agent
   Harbor's lifecycle host process, which now owns only policy: the idle
   reaper (`--idle-timeout`), owner tracking for implicit resolution and
-  `attach`, and teardown of the remote view. It starts the desktop with
-  `session-start --kind <kind> --lifetime detached --name <sessionId>` (the kind
-  mapped in the table above) and
-  records GuiAssert's `Session.id` in the metadata; teardown is
-  `session-stop`. The nested sway, private D-Bus and AT-SPI bootstrap
-  (`LinuxSubstrate`) and the WebDriver service are GuiAssert's session host's
-  job and are not started by Agent Harbor.
+  `attach`, and teardown of the remote view. The `session new` process starts
+  the desktop with `session-start --kind <kind> --lifetime detached --name
+<sessionId> [--width W --height H] [--scale S] [--vnc]` (the kind mapped in
+  the table above; `--width`, `--height`, `--scale` and `--vnc` are `session
+new` options honoured on this substrate only), checks that GuiAssert
+  answered with that id, `running`, and a VNC endpoint on loopback only (any
+  other host stops the session and fails), then spawns the lifecycle host
+  (`internal-session-host --guiassert-session <id>`), which registers the
+  session. A start the host does not take over is stopped again. The
+  registry entry's `rpc_endpoint` is `guiassert:<Session.id>` and its
+  `profile` is `guiassert`. Every way the host's loop ends (`session kill`,
+  the idle reaper, `SIGTERM`, a removed entry, or GuiAssert no longer knowing
+  the session, checked every 5 s) removes the entry, tears down the remote
+  view and runs `session-stop`. The nested sway, private D-Bus and AT-SPI
+  bootstrap (`LinuxSubstrate`) and the WebDriver service are GuiAssert's
+  session host's job and are not started by Agent Harbor. A `local` session
+  is GuiAssert's `host` session (never stopped; its verbs report `host` as
+  the session id), and `AH_DESKTOP_SESSION_BACKEND=mock` is refused.
+- A host that dies without running its loop's end (`SIGKILL`, a crash) would
+  leave a `detached` GuiAssert session with nothing to stop it, because the
+  registry drops a dead host's entry silently. So the process responsible for
+  stopping the session records itself in an **owner record**
+  (`guiassert-ah/owner-<sessionId>.json`, in the private directory described
+  under human cadence: the Agent Harbor and GuiAssert session ids and the
+  owner's pid and start time): `session new` right after `session-start`,
+  and the host, before it registers, in its place. A record whose process is
+  gone is an orphan: `session list`, `session new` and `session kill` (which
+  already sweep orphaned remote views) stop its desktop with the same
+  reconciled `session-stop`, then forget the record, the remembered pointer
+  and the metadata. A record goes only once its desktop is known stopped;
+  with no orphan no GuiAssert process is started, so the native substrate
+  pays nothing.
+- `session list` joins every registry entry with `session-list`; `session
+info` reads `session-info` (and, for a running session, the unprobed
+  `capabilities` of the session, listing `degradedFeatures`). A session's
+  `state` is GuiAssert's reading: `running` is `ready` (`degraded` when
+  `tree-read`, `keyboard-input`, `pointer-input` or `display-capture` is
+  `degraded` or `unavailable`), `error` is `dead`, and a stopped or vanished
+  one is `stopped`. The record carries GuiAssert's `Session` as `guiassert`
+  (its displays, `env`, `envUnset` and loopback `vnc`).
+- `session kill` stops the desktop through GuiAssert before it signals the
+  lifecycle host, whichever substrate the command selected (the registry
+  entry records that GuiAssert owns the desktop): `session-stop`, an already
+  gone session counting as stopped, an outcome-unknown answer reconciled with
+  `session-info`, and one retry with `--force`; a desktop that cannot be
+  stopped keeps its registry entry. `attach`, `shell`, `bind` and `show` read
+  and write only Agent Harbor's registry and metadata and run unchanged;
+  `restart-appium` is refused (there is no Appium server).
+
+#### The session registry and GuiAssert's state directory
+
+The two hold different facts and neither copies the other. Agent Harbor's
+registry (`ah_automation_sessions`, under the automation-session runtime
+directory) is the authority for which Agent Harbor sessions exist, their
+friendly names, owners and idle policy; it is what `--session`, friendly
+names, `attach`, the process-tree owner walk and the unique-session fallback
+resolve against. GuiAssert's state directory (`AH_GUIASSERT_STATE_DIR`, by
+default `guiassert/` under Agent Harbor's desktop session metadata directory)
+is the authority for the state of each desktop and recording; Agent Harbor
+reads it only through GuiAssert's verbs. A verb's session is resolved in this
+order: `--session`, else `AH_DESKTOP_SESSION` — a registry id or friendly name
+becomes the GuiAssert session its entry names, any other value is passed
+through as a GuiAssert session id (so `host` and sessions Agent Harbor did not
+start can be named, and an unknown name is GuiAssert's session-gone error);
+otherwise the registry's default resolution over GuiAssert-backed entries
+only; otherwise `host`. A resolved entry is touched, which keeps the idle
+reaper away from a session in use. Agent Harbor's owner records (above) are a
+third, private store: they hold only which process has to stop each desktop
+it started, and never a copy of either side's state.
+
 - `displayHandle` and `accessibilityHandle` are filled from `Session.env`
   (`WAYLAND_DISPLAY` / `DISPLAY`, the session bus and AT-SPI bus addresses);
   `state: degraded` is Agent Harbor's reading of a `running` session whose
@@ -203,7 +268,10 @@ stays Agent Harbor's. With the GuiAssert substrate selected:
   serve transport with `--lifetime owner`: the daemon is a `--stdio` child of
   that process, so the session ends when the process does. The agent receives
   `Session.env` (minus `Session.envUnset`, change request C6) as today it
-  receives the substrate's environment.
+  receives the substrate's environment. (☐ not routed yet: with the GuiAssert
+  substrate selected, `--with-desktop` is refused rather than booting the
+  native desktop; with it not selected, the native default, it is unchanged.
+  Routing it blocks the Linux default flip, GA5a step 5.)
 - Remote view stays Agent Harbor's: its wayvnc and RustDesk providers attach
   to the display named by `Session.env`, exactly as they attach to the native
   session's display today. GuiAssert's optional loopback `Session.vnc` endpoint
@@ -231,22 +299,59 @@ GA3 routes this subset, and nothing else, through the binding:
   length, not the text), `desktop_key`, `desktop_click`, `desktop_list_apps` and
   `desktop_windows`, over the serve transport by default. Any other tool is
   refused by name.
-- **Refused, not run natively:** `session` (all but `session remote-view`),
-  `record-start`, `record-stop`, `capture-pass`, `run-script`,
-  `internal-session-host` and `webdriver-run` answer a "not routed through the
-  GuiAssert desktop substrate yet" error when GuiAssert is selected, and so do
-  `--cadence` and `--motion`.
-- **Session targeting:** until `session new` is routed, a verb targets the
-  GuiAssert session named by `--session`, else by `AH_DESKTOP_SESSION`, else
-  GuiAssert's `host` session. An unknown name is a session-gone error, never
-  another session.
+- **Refused in GA3, routed in GA5a:** the session lifecycle, `record-start`,
+  `record-stop`, `capture-pass`, `run-script`, `--cadence` and `--motion`
+  (next section).
+
+### Routed in GA5a
+
+GA5a steps 1–3 route the rest of the verbs that need a desktop:
+
+- **Session lifecycle** (`session new` / `list` / `info` / `kill`, with the
+  lifecycle host as policy host): [Sessions](#sessions).
+- **Recordings by id:** `record-start [--session S] [-o PATH]` prints the
+  GuiAssert recording id; `record-stop [ID] [--session S]` stops that one, or
+  the session's only recording in progress (GuiAssert's `recordings` is the
+  record; two in progress must be named, and a recording of another session is
+  refused), and prints Agent Harbor's capture manifest with the duration and
+  frame count GuiAssert measured from the finalized file (C12).
+- **`capture-pass`** runs Agent Harbor's pass (plan, resets, settling, screen
+  identity, blank-frame rejection, staging and manifest) over GuiAssert's
+  primitives on the serve transport: the preflight is `session-info` (not
+  `running` or gone is `display-gone`) and the unprobed `capabilities`
+  (`display-capture` and `region-capture` must not be `unavailable`); the
+  steps are `key`, `type` (on standard input), `click` and `element-action`;
+  the probe is the focused window of `windows`; the capture is `screenshot
+--region` of that window cut to the displays (or the display with
+  `--full-screen`).
+- **`run-script`** keeps Agent Harbor's runner (Node.js, the `desktop` API,
+  the artifact manifest). The script's `desktop` calls travel as NDJSON over a
+  Unix socket in a private (0700) directory to the `ah` process, which runs
+  each through the same routed MCP tool executor the desktop MCP server uses,
+  over serve; a script therefore reaches exactly the MCP surface, and a
+  screenshot name must be a plain file name inside the artifact directory.
+  Each connection's peer must be this user (`SO_PEERCRED`), a second guard
+  behind the directory's mode, and a request line is at most 2 MiB. The
+  bridge is Unix-only; elsewhere `run-script` is refused on this substrate.
+  Element paths are GuiAssert's (as `find` reports them) and `findElements`
+  takes `role` / `name` / `state` / `app`; an XPath query, the native Appium
+  API's, is refused.
+- **`--new`** (on `run-script` and every verb that has it) asks the native
+  lifecycle for a fresh session; on this substrate it is refused up front
+  with a clear error, never ignored: start the session with `session new`
+  and pass it with `--session` or `AH_DESKTOP_SESSION`.
+- **Human cadence:** [Inputs that differ between
+  transports](#inputs-that-differ-between-transports).
+- **Still refused, not run natively:** `session restart-appium` (no Appium
+  server), `webdriver-run`, `internal-session-host` without
+  `--guiassert-session`, and agent-owned sessions (`--with-desktop`).
 
 Not delegated, and therefore unmapped: remote view (`session remote-view …`,
 wayvnc/noVNC/RustDesk providers; the session only reports its loopback VNC
 endpoint, `Session.vnc`), `login-session` and browser profiles, screen-reader
-speech capture (`sr-*`), `run-script` (it calls the verbs above), and the
-`internal-session-host` / `webdriver-run` helpers, which GuiAssert's own session
-host replaces when the substrate is selected.
+speech capture (`sr-*`), the script runner (it calls the verbs above), and the
+`webdriver-run` helper, which GuiAssert's own session host replaces when the
+substrate is selected.
 
 ### Vision verbs
 
@@ -436,11 +541,28 @@ the verb partly ran.
   `ah-automation-pacing` presets); GuiAssert delivers them. Cadenced typing
   (per-character `type` and `key BackSpace` for typo-and-correct) and curved
   pointer motion (a series of `move` before `click`) are composed from per-step
-  requests, and a curved drag is one `drag --path` (change request C17). They
-  are therefore supported only over serve, where ordering per session is
-  guaranteed and a request costs no process start. On the CLI transport a cadence or motion
-  option is refused (`strict`) or ignored with a warning (`best_effort`), as the
-  cadence `backend` field already defines.
+  requests, and a curved drag is one `drag --path` (change request C17) with
+  `--duration-ms` the path's sampled duration. They are therefore supported
+  only over serve, where ordering per session is guaranteed and a request
+  costs no process start, so a `type --cadence`, `click --motion` or `drag
+--motion` command uses serve unless `AH_GUIASSERT_TRANSPORT` says otherwise.
+  On the CLI transport a cadence or motion option is refused (`strict`) or
+  ignored with a warning (`best_effort`, and always for motion, which has no
+  `backend` field), as the cadence `backend` field already defines. Typing is
+  one `type --stdin` per character with the sampled inter-keystroke delay
+  (plus the word and punctuation pauses); a sampled typo is another character
+  of the same class, the delay and a `key BackSpace`. A click's approach is a
+  `move` per path point, sent at the point's own time and kept on the
+  desktop, then the `click` at the requested point. GuiAssert reports no
+  pointer position, so a motion starts where Agent Harbor last put the
+  pointer in that session (remembered in Agent Harbor's private GuiAssert
+  directory, `guiassert-ah/` under the desktop session metadata directory,
+  created `0700` and used only when it is a directory this user owns, since
+  one-shot commands are separate processes; forgotten when the session
+  ends) or at the centre of the primary display; the missing query is a
+  request in GuiAssert's ledger (GS15). The jitter, typos and paths are
+  sampled from a non-cryptographic generator: they are timing, never
+  secrets.
 - **`--lifetime owner`** sessions exist only over serve; on the CLI the binding
   always starts `detached` sessions and Agent Harbor's session registry owns
   their teardown.
@@ -548,20 +670,22 @@ of GuiAssert: the only stand-in is GuiAssert's own sanctioned backend, below the
 CLI, serve and wire contract that the binding is responsible for. No display,
 no permission and no network are needed.
 
-| Test                                                       | What it proves                                                                                                                                                                                                                                                                                                   |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `e2e_ah_drives_guiassert_fixture_over_cli`                 | Every verb Agent Harbor uses, through the binding, each a separate `guiassert-fixture` process: session start/list/stop, launch, windows, tree, find, element action, type, key, click, scroll, drag, screenshot, OCR round-trip, recording                                                                      |
-| `e2e_ah_drives_guiassert_fixture_over_serve`               | The same scenario over `guiassert-fixture serve --stdio`, plus `hello`, cancellation of a delayed verb (exit 8), an owner-lifetime session stopped on shutdown, and per-session ordering of input                                                                                                                |
-| `test_ah_maps_every_guiassert_exit_code`                   | Exit codes 1–8 (each reason of the table), injected through the fixture and produced by it naturally, map to the error in the table above over both transports; the injected `message` is fixed text unrelated to every mapped error, so a binding that read it would fail                                       |
-| `test_ah_rejects_unsupported_guiassert_contract_major`     | A binary answering `contract-unsupported` (CLI) or `accepted: false` (serve) is reported as a contract mismatch and no verb runs                                                                                                                                                                                 |
-| `test_ah_never_puts_typed_text_in_guiassert_argv`          | On the CLI transport the spawned argv never contains the typed text; the envelope reports only its length                                                                                                                                                                                                        |
-| `test_ah_maps_ocr_boxes_to_desktop_coordinates`            | An OCR word box from a fixture capture with a non-zero `origin` and `scale` ≠ 1 maps to the fixture element's desktop bounds                                                                                                                                                                                     |
-| `test_ah_vision_compare_via_guiassert_fixture`             | Over both transports and from a session-bound handle: identical fixture frames compare with SSIM 1.0 (every tile too), a frame after the Submit click compares lower with its label's tile lowest, differently sized frames are an invalid request and a missing image is not-found                              |
-| `test_ah_vision_segment_and_windows_via_guiassert_fixture` | Over both transports: a two-state PNG frame sequence is two segments at the threshold Agent Harbor passes (one at a threshold above the change), and a two-window fixture frame yields the two window rectangles, with their titles under `--ocr`                                                                |
-| `test_ah_scroll_keeps_pixels_where_the_backend_takes_them` | On a backend that takes pixel scrolls the amount is sent as `--unit pixel`, unchanged, and the session's input backend is read once                                                                                                                                                                              |
-| `test_ah_scrolls_x11_sessions_in_wheel_notches` (Linux)    | On a private Xvfb with the real `guiassert` (`linux-xtest`), a pixel scroll is sent as notches and succeeds over both transports, while the same scroll in pixels is GuiAssert's exit 4                                                                                                                          |
-| `test_ah_screen_activity_*` (`ah-screen-activity`)         | Change detection (first, unchanged, label added, resized, unreadable frame), recording segmentation under the same threshold, and pixel window detection mapped to desktop coordinates through a capture's origin                                                                                                |
-| `test_ah_desktop_substrate_defaults_to_native` (`ah-cli`)  | With no selection no `guiassert` process is spawned and `--substrate native` wins over the variable; an unknown value is a usage error; `guiassert` with the binary missing is a capability error, not a native fallback; a verb not routed yet is refused; with `guiassert` selected the verb really reaches it |
+| Test                                                                              | What it proves                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `e2e_ah_drives_guiassert_fixture_over_cli`                                        | Every verb Agent Harbor uses, through the binding, each a separate `guiassert-fixture` process: session start/list/stop, launch, windows, tree, find, element action, type, key, click, scroll, drag, screenshot, OCR round-trip, recording                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `e2e_ah_drives_guiassert_fixture_over_serve`                                      | The same scenario over `guiassert-fixture serve --stdio`, plus `hello`, cancellation of a delayed verb (exit 8), an owner-lifetime session stopped on shutdown, and per-session ordering of input                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `test_ah_maps_every_guiassert_exit_code`                                          | Exit codes 1–8 (each reason of the table), injected through the fixture and produced by it naturally, map to the error in the table above over both transports; the injected `message` is fixed text unrelated to every mapped error, so a binding that read it would fail                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `test_ah_rejects_unsupported_guiassert_contract_major`                            | A binary answering `contract-unsupported` (CLI) or `accepted: false` (serve) is reported as a contract mismatch and no verb runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `test_ah_never_puts_typed_text_in_guiassert_argv`                                 | On the CLI transport the spawned argv never contains the typed text; the envelope reports only its length                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `test_ah_maps_ocr_boxes_to_desktop_coordinates`                                   | An OCR word box from a fixture capture with a non-zero `origin` and `scale` ≠ 1 maps to the fixture element's desktop bounds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `test_ah_vision_compare_via_guiassert_fixture`                                    | Over both transports and from a session-bound handle: identical fixture frames compare with SSIM 1.0 (every tile too), a frame after the Submit click compares lower with its label's tile lowest, differently sized frames are an invalid request and a missing image is not-found                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `test_ah_vision_segment_and_windows_via_guiassert_fixture`                        | Over both transports: a two-state PNG frame sequence is two segments at the threshold Agent Harbor passes (one at a threshold above the change), and a two-window fixture frame yields the two window rectangles, with their titles under `--ocr`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `test_ah_scroll_keeps_pixels_where_the_backend_takes_them`                        | On a backend that takes pixel scrolls the amount is sent as `--unit pixel`, unchanged, and the session's input backend is read once                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `test_ah_scrolls_x11_sessions_in_wheel_notches` (Linux)                           | On a private Xvfb with the real `guiassert` (`linux-xtest`), a pixel scroll is sent as notches and succeeds over both transports, while the same scroll in pixels is GuiAssert's exit 4                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `test_ah_screen_activity_*` (`ah-screen-activity`)                                | Change detection (first, unchanged, label added, resized, unreadable frame), recording segmentation under the same threshold, and pixel window detection mapped to desktop coordinates through a capture's origin                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `test_ah_session_options_and_paced_drag_via_guiassert_fixture`                    | Over both transports: `session-start` with the Agent Harbor id as `--name`, a size and `--scale` (read back in the session's display), `name-in-use` on a second start, `--vnc` reaching GuiAssert (the fixture's missing `session-vnc`), and `drag --path --duration-ms`                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `e2e_ah_desktop_*_via_guiassert` (`ah-cli`, `tests/desktop_guiassert_routing.rs`) | The built `ah` against the fixture, every effect read back by a separate `guiassert-fixture` process: the session lifecycle (new, list, info, friendly-name targeting, kill, the idle reaper, a used name and `mock` refused), recordings by id (and scoped to their session: with one in each of two sessions, `record-stop --session` takes its own, and another session's is refused), `capture-pass`, `run-script` and human cadence (per-character `type` requests at Agent Harbor's pace, never in argv, corrected typos, `move` approach before `click`, one paced `drag --path`); the orphan of a `SIGKILL`ed host stopped by the next `session list`; `--new` refused; `agent start --with-desktop` refused under GuiAssert only |
+| `test_ah_desktop_substrate_defaults_to_native` (`ah-cli`)                         | With no selection no `guiassert` process is spawned and `--substrate native` wins over the variable; an unknown value is a usage error; `guiassert` with the binary missing is a capability error, not a native fallback; a verb not routed yet is refused; with `guiassert` selected the verb really reaches it                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 `just test-guiassert-binding` runs these with `AH_REQUIRE_GUIASSERT_FIXTURE=1`,
 which turns a missing `guiassert-fixture` into a **failure** instead of a

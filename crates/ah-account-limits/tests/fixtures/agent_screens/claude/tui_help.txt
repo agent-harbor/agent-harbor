@@ -1,0 +1,10 @@
+╭──────────────────────────────────────────────────────────────╮
+│  Claude Code v2.1.300                                        │
+│                                                              │
+│  Shortcuts                                                   │
+│  ! for bash mode          double tap esc to clear input      │
+│  / for commands           shift + tab to auto-accept edits   │
+│  @ for file paths         ctrl + o for verbose output        │
+│                                                              │
+│  Signed in as screen-fixture-al19@example.com                │
+╰──────────────────────────────────────────────────────────────╯
