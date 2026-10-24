@@ -5,7 +5,8 @@
 
 use crate::credential_acquisition::CredentialAcquirer;
 use crate::os_keyring::{
-    KeyringEntry, KeyringLookup, KeyringReader, SystemKeyring, decode_go_keyring_value,
+    KeyringEntry, KeyringLookup, KeyringReader, KeyringUnavailableKind, SystemKeyring,
+    decode_go_keyring_value,
 };
 use crate::session::{export_directory, import_directory};
 use crate::traits::{
@@ -249,6 +250,32 @@ impl fmt::Display for AgyCredentialsNotFound {
 
 impl std::error::Error for AgyCredentialsNotFound {}
 
+/// What [`AgyCredentialResolver::login_presence`] could tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgyLoginPresence {
+    /// A login is there (the keyring entry, unread, or a valid token file).
+    Present(AgyCredentialLocation),
+    /// Definitively no login: every location was asked and answered.
+    Absent(AgyCredentialsNotFound),
+    /// No valid token file, and the keyring could not be asked; the reason.
+    Unknown(String),
+}
+
+/// The refusal of a one-shot `agy` launch with no login
+/// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast").
+pub fn one_shot_no_login_refusal(not_found: &AgyCredentialsNotFound) -> String {
+    let checked = not_found
+        .checked
+        .iter()
+        .map(|(location, reason)| format!("{location}: {reason}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "agy: no login found (checked {checked}); run `agy` once on this host and complete its \
+         browser sign-in"
+    )
+}
+
 impl From<AgyCredentialsNotFound> for AgentError {
     fn from(error: AgyCredentialsNotFound) -> Self {
         AgentError::CredentialCopyFailed(error.to_string())
@@ -377,6 +404,50 @@ impl<'a> AgyCredentialResolver<'a> {
                 Err(AgyCredentialsNotFound { checked })
             }
         }
+    }
+
+    /// Whether `agy` has a login, as far as can be known without reading the
+    /// keyring secret.
+    ///
+    /// [`AgyLoginPresence::Absent`] only when the answer is definitive: the
+    /// keyring answered that it has no entry (or there is no session bus, so
+    /// `agy` cannot reach a keyring either, or this resolver has no keyring),
+    /// and neither token file holds a valid login. A keyring that is locked,
+    /// slow, disabled for Agent Harbor or otherwise unavailable may still
+    /// hold the login, so the answer is then [`AgyLoginPresence::Unknown`].
+    /// A one-shot launch is refused only on `Absent`
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast").
+    pub async fn login_presence(&self) -> AgyLoginPresence {
+        let mut keyring_unknown: Option<crate::os_keyring::KeyringUnavailable> = None;
+        if let Some(keyring) = self.keyring {
+            match keyring.contains(&AGY_KEYRING_ENTRY).await {
+                KeyringLookup::Found(()) => {
+                    return AgyLoginPresence::Present(AgyCredentialLocation::Keyring);
+                }
+                KeyringLookup::NotFound => {}
+                KeyringLookup::Unavailable(unavailable)
+                    if unavailable.kind == KeyringUnavailableKind::NoSessionBus => {}
+                KeyringLookup::Unavailable(unavailable) => keyring_unknown = Some(unavailable),
+            }
+        }
+        match self.locate_files().await {
+            Ok(location) => AgyLoginPresence::Present(location),
+            Err(not_found) => match keyring_unknown {
+                Some(unavailable) => AgyLoginPresence::Unknown(format!(
+                    "{}: keyring unavailable: {unavailable}",
+                    AgyCredentialLocation::Keyring
+                )),
+                None => AgyLoginPresence::Absent(self.locate().await.err().unwrap_or(not_found)),
+            },
+        }
+    }
+
+    /// The first valid token file, without consulting the keyring.
+    async fn locate_files(&self) -> Result<AgyCredentialLocation, AgyCredentialsNotFound> {
+        AgyCredentialResolver::new(None, self.locations.clone())
+            .resolve()
+            .await
+            .map(|resolved| resolved.location)
     }
 
     /// The file candidates in resolution order, each with the label used when
@@ -1424,6 +1495,99 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("file must be used: {e}; {}", fx.context()));
         assert_eq!(access_token(&resolved), "fixture-jetski-access");
+    }
+
+    /// HL11: a one-shot launch is refused only when agy definitively has no
+    /// login. The keyring answering "no entry" (or there being no session bus
+    /// at all) with both token files missing or invalid is `Absent`; an entry
+    /// is `Present` unread (a keyring-only login is never refused); a locked
+    /// or otherwise unavailable keyring is `Unknown`, because it may hold the
+    /// login; a valid file is `Present` whatever the keyring says.
+    #[tokio::test]
+    async fn antigravity_login_presence_is_absent_only_when_definitive() {
+        use crate::os_keyring::KeyringUnavailableKind;
+        let fx = ResolverFixture::new("login-presence");
+        let presence = |keyring: Option<&'static FakeKeyring>| {
+            let locations = fx.locations.clone();
+            async move {
+                AgyCredentialResolver::new(keyring.map(|k| k as &dyn KeyringReader), locations)
+                    .login_presence()
+                    .await
+            }
+        };
+        let leak = |keyring: FakeKeyring| -> &'static FakeKeyring { Box::leak(Box::new(keyring)) };
+        let empty = leak(FakeKeyring::empty());
+        let entry = leak(FakeKeyring::holding("fixture-unread-value"));
+        let locked = leak(FakeKeyring::unavailable_as(
+            KeyringUnavailableKind::Locked,
+            "fixture: locked collection",
+        ));
+        let timeout = leak(FakeKeyring::unavailable_as(
+            KeyringUnavailableKind::Timeout,
+            "fixture: no answer",
+        ));
+        let no_bus = leak(FakeKeyring::unavailable_as(
+            KeyringUnavailableKind::NoSessionBus,
+            "fixture: no session bus",
+        ));
+        let disabled = leak(FakeKeyring::unavailable_as(
+            KeyringUnavailableKind::Disabled,
+            "fixture: disabled",
+        ));
+
+        match presence(Some(empty)).await {
+            AgyLoginPresence::Absent(not_found) => {
+                assert_eq!(not_found.checked.len(), 3, "{not_found}; {}", fx.context());
+                let refusal = one_shot_no_login_refusal(&not_found);
+                assert!(
+                    refusal.starts_with("agy: no login found (checked OS keyring")
+                        && refusal.ends_with(
+                            "run `agy` once on this host and complete its browser sign-in"
+                        ),
+                    "{refusal}"
+                );
+            }
+            other => panic!(
+                "NotFound and no files is Absent, got {other:?}; {}",
+                fx.context()
+            ),
+        }
+        assert!(matches!(
+            presence(Some(no_bus)).await,
+            AgyLoginPresence::Absent(_)
+        ));
+        assert!(matches!(presence(None).await, AgyLoginPresence::Absent(_)));
+        assert_eq!(
+            presence(Some(entry)).await,
+            AgyLoginPresence::Present(AgyCredentialLocation::Keyring),
+            "a keyring-only login is never refused"
+        );
+        for unknown in [locked, timeout, disabled] {
+            match presence(Some(unknown)).await {
+                AgyLoginPresence::Unknown(reason) => {
+                    assert!(reason.contains("keyring unavailable: fixture"), "{reason}")
+                }
+                other => panic!("an unavailable keyring is Unknown, got {other:?}"),
+            }
+        }
+
+        // An invalid file is still no login; a valid one is a login.
+        fx.write_cli(r#"{"access_token":"fixture-not-a-stored-token"}"#);
+        assert!(matches!(
+            presence(Some(empty)).await,
+            AgyLoginPresence::Absent(_)
+        ));
+        fx.write_jetski(&stored_token("fixture-jetski-access"));
+        for keyring in [Some(empty), Some(locked), Some(no_bus), None] {
+            assert!(
+                matches!(
+                    presence(keyring).await,
+                    AgyLoginPresence::Present(AgyCredentialLocation::JetskiTokenFile(_))
+                ),
+                "a valid token file is a login; {}",
+                fx.context()
+            );
+        }
     }
 
     /// `locate` reports a keyring entry without reading it, and otherwise

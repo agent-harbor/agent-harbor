@@ -4301,22 +4301,97 @@ impl AgentStartArgs {
         })
     }
 
-    /// How a captured Codex launch built from `config` authenticates.
+    /// How a captured Codex launch authenticates.
     ///
-    /// A scenario key chosen with `AH_REQUEST_CAPTURE_CODEX_API_KEY` keeps the
-    /// hermetic placeholder route. Otherwise a launch with a credential of its
-    /// own ([`ah_agents::codex::launch_has_native_credential`]) keeps it, and
-    /// only a launch with nothing to keep gets the placeholder.
-    async fn codex_capture_auth(
+    /// Only a hermetic test's scenario key (`AH_REQUEST_CAPTURE_CODEX_API_KEY`)
+    /// takes the pinned-key route. Every other launch keeps whatever it has:
+    /// its own credential, or nothing, in which case capture adds only the
+    /// proxy environment and the CA (`specs/LLM-Request-Capture.md` § "Codex
+    /// keeps its own authentication"). A placeholder key used to fill that
+    /// gap and reached OpenAI as a 401 in the first fleet matrix (HL11); a
+    /// one-shot launch with nothing is refused before it starts instead
+    /// ([`Self::one_shot_prelaunch_checks`]).
+    /// The checks a one-shot launch gets before its agent starts
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast"). They
+    /// run here, at the one point every local launch passes through, only for
+    /// a one-shot launch ([`ah_agents::one_shot::is_one_shot_launch`]): an
+    /// interactive agent can show its own login to the person at it.
+    ///
+    /// A launch with nothing to log in with is refused with a message naming
+    /// what was checked and how to log in, instead of being sent to the
+    /// provider (a 401) or left at a login prompt nobody answers until the
+    /// caller's timeout, which is what the first fleet matrix measured (HL11).
+    async fn one_shot_prelaunch_checks(
+        &self,
+        agent_software: AgentSoftware,
         config: &AgentLaunchConfig,
-    ) -> crate::agent_launchers::CodexCaptureAuth {
+    ) -> anyhow::Result<()> {
+        let one_shot = !config.interactive
+            || ah_agents::one_shot::is_one_shot_launch(
+                agent_software,
+                config.output_config.non_interactive,
+                &config.passthrough_args,
+            );
+        if !one_shot {
+            return Ok(());
+        }
+        // A hermetic test's scenario key is the test's own capture route.
+        if matches!(
+            agent_software,
+            AgentSoftware::Codex | AgentSoftware::CloudCodex
+        ) && crate::agent_launchers::request_capture_codex_api_key().is_none()
+        {
+            if let Some(refusal) = ah_agents::codex::one_shot_login_refusal(config).await {
+                anyhow::bail!(refusal);
+            }
+        }
+        // agy keeps its host login with the host HOME (it has no carrier; an
+        // isolated launch reads its managed home instead). It is refused only
+        // when it definitively has none: a keyring that is locked, slow or not
+        // Agent Harbor's to read may hold it, and a keyring-only login is
+        // never refused. Its own `--llm-api` backend is not checked.
+        if agent_software == AgentSoftware::AntiGravity
+            && !config.uses_isolated_home()
+            && config.api_server.is_none()
+        {
+            use ah_agents::antigravity::{AgyCredentialResolver, AgyLoginPresence};
+            match AgyCredentialResolver::system().login_presence().await {
+                AgyLoginPresence::Absent(not_found) => {
+                    anyhow::bail!(ah_agents::antigravity::one_shot_no_login_refusal(
+                        &not_found
+                    ));
+                }
+                AgyLoginPresence::Unknown(reason) => tracing::info!(
+                    %reason,
+                    "agy login presence is unknown; launching (the output watch covers a login \
+                     prompt)"
+                ),
+                AgyLoginPresence::Present(location) => {
+                    tracing::debug!(%location, "agy login found")
+                }
+            }
+        }
+        // OpenCode without a provider credential is a valid setup (OpenCode
+        // Zen's free models), so it is only said, not refused.
+        if agent_software == AgentSoftware::Opencode
+            && !ah_agents::opencode::launch_has_provider_credential(config)
+        {
+            // The user's notice, not log noise: the "CLI user interface
+            // output" escape hatch of `specs/Logging-Guidelines.md`.
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("{}", ah_agents::opencode::NO_PROVIDER_CREDENTIAL_WARNING);
+            }
+        }
+        Ok(())
+    }
+
+    fn codex_capture_auth() -> crate::agent_launchers::CodexCaptureAuth {
         use crate::agent_launchers::CodexCaptureAuth;
-        let auth = if crate::agent_launchers::request_capture_codex_scenario_api_key().is_some() {
-            CodexCaptureAuth::Placeholder
-        } else if ah_agents::codex::launch_has_native_credential(config).await {
-            CodexCaptureAuth::Native
+        let auth = if crate::agent_launchers::request_capture_codex_api_key().is_some() {
+            CodexCaptureAuth::ScenarioKey
         } else {
-            CodexCaptureAuth::Placeholder
+            CodexCaptureAuth::Native
         };
         tracing::info!(
             ?auth,
@@ -4325,8 +4400,8 @@ impl AgentStartArgs {
         auth
     }
 
-    /// The fresh, AH-owned `CODEX_HOME` of a placeholder-authenticated
-    /// captured Codex launch ([`crate::agent_launchers::CodexCaptureAuth::Placeholder`]).
+    /// The fresh, AH-owned `CODEX_HOME` of a captured Codex launch on a test's
+    /// scenario key ([`crate::agent_launchers::CodexCaptureAuth::ScenarioKey`]).
     fn request_capture_codex_home(session_id: &str) -> anyhow::Result<PathBuf> {
         let sanitized_session_id: String = session_id
             .chars()
@@ -4500,6 +4575,9 @@ impl AgentStartArgs {
             .await?;
             return Ok((command, true));
         }
+        // Behind the remote proxy (above) the credential is the proxy's, so
+        // only a launch that authenticates locally is checked.
+        self.one_shot_prelaunch_checks(agent_software, &config).await?;
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
         let codex_capture = capture_requested
             && matches!(
@@ -4507,24 +4585,25 @@ impl AgentStartArgs {
                 AgentSoftware::Codex | AgentSoftware::CloudCodex
             );
         let codex_auth = if codex_capture {
-            Self::codex_capture_auth(&config).await
+            Self::codex_capture_auth()
         } else {
-            crate::agent_launchers::CodexCaptureAuth::Placeholder
+            crate::agent_launchers::CodexCaptureAuth::Native
         };
-        // A Codex launch with a credential of its own keeps it, its
+        // A Codex launch keeps its own credential (or none), its
         // `CODEX_HOME` and its provider origin; the wrapper only routes it
-        // through the MITM's `HTTPS_PROXY` interface.
-        let codex_placeholder_capture =
-            codex_capture && codex_auth == crate::agent_launchers::CodexCaptureAuth::Placeholder;
-        if codex_placeholder_capture {
+        // through the MITM's `HTTPS_PROXY` interface. Only a hermetic test's
+        // scenario key is pinned.
+        let codex_scenario_key = (codex_capture
+            && codex_auth == crate::agent_launchers::CodexCaptureAuth::ScenarioKey)
+            .then(crate::agent_launchers::request_capture_codex_api_key)
+            .flatten();
+        let codex_placeholder_capture = codex_scenario_key.is_some();
+        if let Some(codex_api_key) = &codex_scenario_key {
             // Prepare Codex for the OpenAI-compatible provider origin before
             // building the command so transparent capture can route traffic to
-            // the raw MITM. Do not disable WebSockets here: the MITM records
-            // upgraded Responses streams as semantic request-capture events.
-            // The key is intentionally non-secret: if redirect setup is
-            // broken, the real provider rejects the request. Tests may override
-            // it with a mock-scenario key such as `test-key-main_agent`.
-            let codex_api_key = crate::agent_launchers::request_capture_codex_api_key();
+            // the test's capture backend. Do not disable WebSockets here: the
+            // MITM records upgraded Responses streams as semantic
+            // request-capture events.
             for (key, value) in [
                 ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                 ("OPENAI_API_BASE", "https://api.openai.com/v1"),
@@ -4532,8 +4611,8 @@ impl AgentStartArgs {
             ] {
                 std::env::set_var(key, value);
             }
-            std::env::set_var("OPENAI_API_KEY", &codex_api_key);
-            std::env::set_var("CODEX_API_KEY", &codex_api_key);
+            std::env::set_var("OPENAI_API_KEY", codex_api_key);
+            std::env::set_var("CODEX_API_KEY", codex_api_key);
         }
 
         let session_id = self

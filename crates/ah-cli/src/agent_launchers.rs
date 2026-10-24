@@ -1447,15 +1447,18 @@ pub(crate) enum CodexCaptureAuth {
     /// key and no base URL, because a base URL would also move a ChatGPT login
     /// off `chatgpt.com`.
     Native,
-    /// There is no credential to keep, or a test chose a scenario key with
+    /// A hermetic test chose a scenario key with
     /// `AH_REQUEST_CAPTURE_CODEX_API_KEY`. The wrapper pins Codex to the
-    /// OpenAI API origin with that non-secret key, so a broken redirect is
-    /// rejected by the real provider instead of reaching it with a user token.
-    Placeholder,
+    /// OpenAI API origin with that key (and a fresh AH-owned `CODEX_HOME`), so
+    /// the test's capture route answers it. Production never takes this route:
+    /// a launch with nothing to keep is [`Self::Native`] too, because the
+    /// non-secret `ah-mock-api-key` sent to the real provider only ever
+    /// produced a 401 (the first fleet matrix, HL11).
+    ScenarioKey,
 }
 
 /// [`wrap_command_with_transparent_request_capture_backend`] with no backend
-/// override and [`CodexCaptureAuth::Placeholder`], the shape most wrapper
+/// override and [`CodexCaptureAuth::ScenarioKey`], the shape most wrapper
 /// tests check. Production calls the full form, which `ah agent start` needs
 /// for the Codex authentication choice.
 #[cfg(test)]
@@ -1473,7 +1476,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         session_id,
         agent_version,
         None,
-        CodexCaptureAuth::Placeholder,
+        CodexCaptureAuth::ScenarioKey,
     )
 }
 
@@ -1781,15 +1784,15 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         // origin: `api.openai.com` for a key, `chatgpt.com/backend-api/codex`
         // for a ChatGPT login. Both hosts are capture routes, and the proxy
         // environment above already sends either one through the MITM.
-        if codex_auth == CodexCaptureAuth::Placeholder {
-            // Use the OpenAI-compatible provider origin so transparent capture
-            // has a deterministic route and can intercept either HTTPS or
-            // WebSocket Responses traffic. The key is intentionally
-            // non-secret: if redirect setup is broken, the real provider
-            // rejects the request instead of leaking a user's account token.
-            // Tests may override it with a mock-scenario key such as
-            // `test-key-main_agent`.
-            let codex_api_key = request_capture_codex_api_key();
+        // A hermetic test's scenario key pins the OpenAI-compatible provider
+        // origin, so its capture route answers either HTTPS or WebSocket
+        // Responses traffic deterministically. Without a scenario key nothing
+        // is pinned: there is no placeholder to fall back to, because a
+        // placeholder at the real provider is only a 401.
+        let scenario_key = (codex_auth == CodexCaptureAuth::ScenarioKey)
+            .then(request_capture_codex_api_key)
+            .flatten();
+        if let Some(codex_api_key) = scenario_key {
             for assignment in [
                 "OPENAI_BASE_URL=https://api.openai.com/v1",
                 "OPENAI_API_BASE=https://api.openai.com/v1",
@@ -2281,19 +2284,16 @@ fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
 
 /// The scenario key a hermetic test chose for a captured Codex launch with
 /// `AH_REQUEST_CAPTURE_CODEX_API_KEY`, if any. Choosing one selects
-/// [`CodexCaptureAuth::Placeholder`] even when a native credential exists.
-pub(crate) fn request_capture_codex_scenario_api_key() -> Option<String> {
+/// [`CodexCaptureAuth::ScenarioKey`] even when a native credential exists.
+///
+/// There is deliberately no fallback: outside such a test a captured Codex
+/// launch is given no key at all (`specs/LLM-Request-Capture.md` § "Codex
+/// keeps its own authentication").
+pub(crate) fn request_capture_codex_api_key() -> Option<String> {
     std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-}
-
-/// The key a [`CodexCaptureAuth::Placeholder`] launch gives Codex: the test's
-/// scenario key, else the non-secret Codex placeholder.
-pub(crate) fn request_capture_codex_api_key() -> String {
-    request_capture_codex_scenario_api_key()
-        .unwrap_or_else(|| ah_agents::llm_credentials::CODEX_PLACEHOLDER_API_KEY.to_string())
 }
 
 fn append_loopback_mitm_route(routes: &mut Vec<String>, source_host: &str, loopback_host: &str) {
@@ -3007,6 +3007,15 @@ impl AgentLaunch {
                 .clone()
                 .or_else(ah_tui::record::auto_answer_from_env),
             safety_prompt_notifier: None,
+            // HL11: a one-shot launch is watched for its agent's login prompt
+            // and for long silence (`specs/CLI/direct-launchers.md`
+            // § "One-shot launches fail fast").
+            one_shot_agent: ah_agents::one_shot::is_one_shot_launch(
+                agent,
+                self.common.non_interactive,
+                &self.extra_args,
+            )
+            .then_some(agent),
         };
         // M10: the session's live Anti-Halting Monitor (the recorder's
         // command-trace bridge runs it over the agent's commands).
@@ -5449,23 +5458,48 @@ mod tests {
         );
         let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
         let _socket = EnvGuard::unset("AH_NOTIFICATION_SOCKET");
-        let _codex_capture_key = EnvGuard::unset("AH_REQUEST_CAPTURE_CODEX_API_KEY");
+        let wrap = || {
+            wrap_command_with_transparent_request_capture(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+            )
+            .expect("wrapper should be configured")
+            .1
+        };
 
-        let (_program, args, _used_socket) = wrap_command_with_transparent_request_capture(
-            AgentSoftware::Codex,
-            "codex".to_string(),
-            vec!["exec".to_string(), "say hi".to_string()],
-            "session",
-            None,
-        )
-        .expect("wrapper should be configured");
+        // HL11: without a test's scenario key there is no key to pin, and
+        // never the `ah-mock-api-key` placeholder the first fleet matrix saw
+        // at OpenAI.
+        let unset = EnvGuard::unset("AH_REQUEST_CAPTURE_CODEX_API_KEY");
+        let args = wrap();
+        let pinned: Vec<&String> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--child-env-template")
+            .map(|pair| &pair[1])
+            .filter(|template| {
+                ["OPENAI_API_KEY=", "CODEX_API_KEY=", "OPENAI_BASE_URL="]
+                    .iter()
+                    .any(|prefix| template.starts_with(prefix))
+            })
+            .collect();
+        assert!(
+            pinned.is_empty(),
+            "no scenario key, no pinned key or origin: {pinned:?}"
+        );
+        drop(unset);
 
+        let _codex_capture_key =
+            EnvGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", "test-key-main_agent");
+        let args = wrap();
         for expected in [
             "OPENAI_BASE_URL=https://api.openai.com/v1",
             "OPENAI_API_BASE=https://api.openai.com/v1",
             "CODEX_API_BASE=https://api.openai.com/v1",
-            "OPENAI_API_KEY=ah-mock-api-key",
-            "CODEX_API_KEY=ah-mock-api-key",
+            "OPENAI_API_KEY=test-key-main_agent",
+            "CODEX_API_KEY=test-key-main_agent",
         ] {
             assert!(
                 args.windows(2)

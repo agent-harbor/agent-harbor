@@ -213,15 +213,32 @@ origins are capture routes: `api.openai.com` (API-key authentication) and
   No base URL is set, because Codex's base-URL override also moves a ChatGPT
   login off `chatgpt.com`
   ([`ModelProviderInfo::to_api_provider`](https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs)).
-- **There is nothing to keep, or a hermetic test chose a scenario key with
+- **There is nothing to keep.** Capture still adds only the proxy environment
+  and the CA: no key, no base URL and no `CODEX_HOME`. Codex then behaves as
+  it would without Agent Harbor: an interactive Codex shows its own login,
+  and a one-shot launch (`codex exec`, `--non-interactive`) is refused before
+  it starts, naming what was checked and how to log in
+  ([direct-launchers.md § One-shot launches fail fast](CLI/direct-launchers.md#one-shot-launches-fail-fast)).
+- **A hermetic test chose a scenario key with
   `AH_REQUEST_CAPTURE_CODEX_API_KEY`.** Codex is pinned to the OpenAI API
-  origin with that key, or with the non-secret `ah-mock-api-key` placeholder,
-  and given a fresh AH-owned `CODEX_HOME`. A broken redirect is then rejected
-  by the real provider instead of reaching it with a user's token.
+  origin with that key and given a fresh AH-owned `CODEX_HOME`, so the test's
+  capture route answers it. This is the only route that pins a key, and it is
+  never taken without that variable.
+
+There used to be a third route: with nothing to keep, Codex was pinned to the
+OpenAI API origin with the non-secret `ah-mock-api-key` placeholder. That broke
+the rule above that a placeholder is never sent to a real provider: when the
+redirect was not a test's, the placeholder reached OpenAI, which answered 401
+(the first `ai --ah-lite` fleet matrix, 2026-10-24). Codex's own unattended
+guard did not stop it, because it treated any base URL as an endpoint of the
+caller's own. OpenAI's own origins (`api.openai.com`, `chatgpt.com`) named as
+a base URL are the real provider, so Codex refuses a known placeholder for
+them as it does without a base URL, and never writes its custom-endpoint
+placeholder for them.
 
 Placeholder keys, and an `auth.json` holding only placeholder key material, are
-not credentials and select the second case. Capture never writes the credential
-files themselves
+not credentials, so a launch holding only those has nothing to keep. Capture
+never writes the credential files themselves
 ([Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)).
 
 #### Egress capture guard

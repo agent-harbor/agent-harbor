@@ -165,6 +165,7 @@ pub mod message_router;
 pub mod native_tui_question;
 pub mod notification_capability;
 pub mod oauth_key_exchange;
+pub mod one_shot;
 pub mod os_keyring;
 pub mod passthrough_args;
 pub(crate) mod paths;

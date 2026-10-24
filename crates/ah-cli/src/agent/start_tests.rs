@@ -3046,8 +3046,12 @@ const PLACEHOLDER_ONLY_CODEX_AUTH: &str = r#"{"OPENAI_API_KEY":"ah-mock-api-key"
 enum ExpectedCodexCaptureAuth {
     /// The caller's credential and Codex home are kept.
     Native,
-    /// The hermetic placeholder route (fresh home, non-secret key).
-    Placeholder,
+    /// Nothing to keep (HL11): a one-shot launch is refused before it starts
+    /// with the no-login message, and an interactive one is wrapped exactly as
+    /// [`Self::Native`], with no key, no base URL and no `CODEX_HOME`.
+    NothingToKeep,
+    /// The hermetic scenario-key route (fresh home, the test's key).
+    ScenarioKey,
 }
 
 /// One case of `codex_capture_preserves_native_auth_and_codex_home`.
@@ -3081,13 +3085,18 @@ struct CodexCaptureCase {
 /// only through `HTTPS_PROXY`, and `auth.json` is untouched. Before the fix
 /// every case got a fresh, empty `CODEX_HOME` and the `ah-mock-api-key`
 /// placeholder, which is what made a real captured Codex run fail with
-/// `401 Unauthorized`. The negative controls keep the placeholder route when
-/// there is nothing to keep, or when a test chose a scenario key.
+/// `401 Unauthorized`. A test's scenario key keeps the pinned-key route.
+///
+/// HL11 (the first fleet matrix): with nothing to keep, capture used to pin
+/// Codex to `api.openai.com` with `ah-mock-api-key`, which a real launch sent
+/// to OpenAI (401). Now a one-shot launch with nothing to keep is refused
+/// with the no-login message, and an interactive one gets no key and no base
+/// URL; this fails with the mock fallback restored in `codex_capture_auth`.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn codex_capture_preserves_native_auth_and_codex_home() {
-    use ExpectedCodexCaptureAuth::{Native, Placeholder};
+    use ExpectedCodexCaptureAuth::{Native, NothingToKeep, ScenarioKey};
 
     let log_path = create_test_log("codex-capture-preserves-native-auth");
     let _failure_log = FailureLog(log_path.clone());
@@ -3138,22 +3147,22 @@ async fn codex_capture_preserves_native_auth_and_codex_home() {
             expected: Native,
         },
         CodexCaptureCase {
-            name: "negative control: no credential at all",
+            name: "no credential at all",
             home_isolation: "host",
             home_auth: None,
             explicit_codex_home_auth: None,
             exported_api_key: None,
             scenario_api_key: None,
-            expected: Placeholder,
+            expected: NothingToKeep,
         },
         CodexCaptureCase {
-            name: "negative control: placeholder-only auth.json",
+            name: "placeholder-only auth.json",
             home_isolation: "host",
             home_auth: Some(PLACEHOLDER_ONLY_CODEX_AUTH),
             explicit_codex_home_auth: None,
             exported_api_key: Some("ah-mock-api-key"),
             scenario_api_key: None,
-            expected: Placeholder,
+            expected: NothingToKeep,
         },
         CodexCaptureCase {
             name: "negative control: a test chose a scenario key",
@@ -3162,7 +3171,7 @@ async fn codex_capture_preserves_native_auth_and_codex_home() {
             explicit_codex_home_auth: None,
             exported_api_key: None,
             scenario_api_key: Some("test-key-main_agent"),
-            expected: Placeholder,
+            expected: ScenarioKey,
         },
     ];
     for case in &cases {
@@ -3242,7 +3251,7 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         Some(key) => EnvVarGuard::set("OPENAI_API_KEY", key),
         None => EnvVarGuard::remove("OPENAI_API_KEY"),
     };
-    // Restored after the case: the placeholder route still exports these into
+    // Restored after the case: the scenario-key route still exports these into
     // this process, which must not leak into the next case.
     let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
     let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
@@ -3254,34 +3263,62 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         .map(|path| std::fs::read(path).expect("read auth.json"))
         .collect();
     let session_id = format!("hl3-codex-capture-{}", uuid::Uuid::new_v4());
-    let wrapper = Wrapper::parse_from([
-        "cmd",
-        "--agent",
-        "codex",
-        "--home-isolation",
-        case.home_isolation,
-        "--working-copy",
-        "in-place",
-        "--cwd",
-        workspace.to_str().expect("utf-8 workspace"),
-        "--session-id",
-        &session_id,
-        "--prompt",
-        "hello",
-        "--non-interactive",
-    ]);
-    let config = wrapper
-        .args
-        .build_agent_config(
-            AgentSoftware::Codex,
-            &ResolvedCredentials::EnvironmentFallback,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{name}: config builds: {error:#}"));
+    let parse = |one_shot: bool| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            "codex",
+            "--home-isolation",
+            case.home_isolation,
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            workspace.to_str().expect("utf-8 workspace"),
+            "--session-id",
+            &session_id,
+            "--prompt",
+            "hello",
+        ];
+        if one_shot {
+            argv.push("--non-interactive");
+        }
+        Wrapper::parse_from(argv)
+    };
     let agent = ah_agents::codex();
-    let (cmd, wrapped) = wrapper
-        .args
-        .prepare_agent_command_with_optional_request_capture(&agent, AgentSoftware::Codex, config)
+    let agent = &agent;
+    let prepare = |wrapper: Wrapper| async move {
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{name}: config builds: {error:#}"));
+        wrapper
+            .args
+            .prepare_agent_command_with_optional_request_capture(
+                agent,
+                AgentSoftware::Codex,
+                config,
+            )
+            .await
+    };
+    if case.expected == ExpectedCodexCaptureAuth::NothingToKeep {
+        let refusal = prepare(parse(true))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name}: a one-shot launch with nothing to keep is refused"));
+        assert_eq!(
+            refusal.to_string(),
+            ah_agents::codex::NO_LOGIN_REFUSAL,
+            "{name}: the refusal names what was checked and how to log in"
+        );
+    }
+    // A launch with nothing to keep is otherwise checked interactively, where
+    // Codex shows its own login.
+    let one_shot = case.expected != ExpectedCodexCaptureAuth::NothingToKeep;
+    let (cmd, wrapped) = prepare(parse(one_shot))
         .await
         .unwrap_or_else(|error| panic!("{name}: captured launch prepares: {error:#}"));
 
@@ -3344,7 +3381,7 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         .collect();
 
     match case.expected {
-        ExpectedCodexCaptureAuth::Native => {
+        ExpectedCodexCaptureAuth::Native | ExpectedCodexCaptureAuth::NothingToKeep => {
             assert!(
                 overriding_templates.is_empty(),
                 "{name}: the wrapper must not replace Codex's key or provider origin: \
@@ -3393,16 +3430,16 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
                 ),
             }
         }
-        ExpectedCodexCaptureAuth::Placeholder => {
-            let key = request_capture_codex_api_key();
+        ExpectedCodexCaptureAuth::ScenarioKey => {
+            let key = request_capture_codex_api_key().expect("the case sets a scenario key");
             assert!(
                 overriding_templates.contains(&format!("OPENAI_API_KEY={key}").as_str()),
-                "{name}: the placeholder route pins the scenario/placeholder key: \
+                "{name}: the scenario-key route pins the scenario key: \
                  {overriding_templates:?}"
             );
             assert!(
                 in_capture_home,
-                "{name}: the placeholder route reads a fresh AH-owned Codex home: \
+                "{name}: the scenario-key route reads a fresh AH-owned Codex home: \
                  {effective_codex_home:?}"
             );
         }
@@ -3421,6 +3458,239 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
             let _ = std::fs::remove_dir_all(path);
         }
     }
+}
+
+/// HL11 invariant: no launch Agent Harbor builds hands a known placeholder
+/// key ([`ah_agents::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS`]) to a real
+/// provider. A placeholder may appear in the agent's environment, the capture
+/// wrapper's child-environment templates or the argv only together with a base
+/// URL, and only when every base URL there is loopback or the capture MITM
+/// (`{mitm_addr}`).
+///
+/// Each agent with a host-home launcher runs with an empty temporary HOME (no
+/// credential anywhere, nothing exported), capture on, interactively and
+/// one-shot, through the real `build_agent_config` and
+/// `prepare_agent_command_with_optional_request_capture`; the agent binaries
+/// are stand-ins that only answer `--version`, and the proxy and shim are
+/// named placeholder files, as in `codex_capture_preserves_native_auth_and_codex_home`.
+/// A refused launch carries nothing and passes. The first fleet matrix's Codex
+/// launch broke this (`api.openai.com` with `ah-mock-api-key`), and the test
+/// fails with the mock fallback restored in `codex_capture_auth`.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
+    use super::super::account_resolution::ResolvedCredentials;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    const BASE_URL_VARS: &[&str] = &[
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "CODEX_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "XAI_BASE_URL",
+        "GROK_BASE_URL",
+        "AMP_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+    ];
+    fn local(url: &str) -> bool {
+        if url.contains("{mitm_addr}") {
+            return true;
+        }
+        url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+    }
+
+    let log_path = create_test_log("no-launch-hands-a-placeholder-to-a-real-provider");
+    let _failure_log = FailureLog(log_path.clone());
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    let ah_home = root.path().join("ah-home");
+    let workspace = root.path().join("workspace");
+    let bin = root.path().join("bin");
+    for dir in [&home, &ah_home, &workspace, &bin] {
+        std::fs::create_dir_all(dir).expect("create directory");
+    }
+    let stand_in = bin.join("agent");
+    std::fs::write(&stand_in, "#!/bin/sh\necho 'agent 1.0.0'\n").expect("write stand-in");
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+        .expect("make stand-in executable");
+    let placeholder_file = bin.join("named-only");
+    std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
+
+    let _home = EnvVarGuard::set_path("HOME", &home);
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", &home);
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", &ah_home);
+    let _proxy = EnvVarGuard::set_path("AH_LLM_API_PROXY_BIN", &placeholder_file);
+    let _legacy_proxy = EnvVarGuard::remove("LLM_API_PROXY");
+    let _shim = EnvVarGuard::set_path("AH_CMDTRACE_SHIM_PATH", &placeholder_file);
+    let _capture = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
+    let _active = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE");
+    let _origins = EnvVarGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9");
+    let _out_dir = EnvVarGuard::set_path("AH_REQUEST_CAPTURE_OUT_DIR", &root.path().join("out"));
+    let _socket = EnvVarGuard::set_path("AH_NOTIFICATION_SOCKET", &root.path().join("n.sock"));
+    let _keyring = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+    let mut removed = Vec::new();
+    for key in [
+        "AH_REQUEST_CAPTURE_ROUTES",
+        "AH_REQUEST_CAPTURE_ROUTE",
+        "AH_REQUEST_CAPTURE_BACKEND",
+        "AH_REQUEST_CAPTURE_CODEX_API_KEY",
+        "AH_SESSION_ID",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "XAI_API_KEY",
+        "AMP_API_KEY",
+        "OPENCODE_API_KEY",
+        "OPENCODE_AUTH_CONTENT",
+        "OPENCODE_CONFIG_CONTENT",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+    ]
+    .into_iter()
+    .chain(BASE_URL_VARS.iter().copied())
+    {
+        removed.push(EnvVarGuard::remove(key));
+    }
+
+    let agents = [
+        (AgentSoftware::Codex, "codex", "AH_CODEX_BINARY"),
+        (AgentSoftware::Claude, "claude", "AH_CLAUDE_BINARY"),
+        (AgentSoftware::Grok, "grok", "AH_GROK_BINARY"),
+        (AgentSoftware::Opencode, "opencode", "AH_OPENCODE_BINARY"),
+        (AgentSoftware::Amp, "amp", "AH_AMP_BINARY"),
+        (AgentSoftware::AntiGravity, "agy", "AH_ANTIGRAVITY_BINARY"),
+    ];
+    let mut checked = 0;
+    for (software, name, binary_env) in agents {
+        let _binary = EnvVarGuard::set_path(binary_env, &stand_in);
+        for one_shot in [false, true] {
+            let case = format!("{name} one_shot={one_shot}");
+            let mut argv = vec![
+                "cmd",
+                "--agent",
+                name,
+                "--home-isolation",
+                "host",
+                "--working-copy",
+                "in-place",
+                "--cwd",
+                workspace.to_str().expect("utf-8 workspace"),
+                "--prompt",
+                "hello",
+            ];
+            if one_shot {
+                argv.push("--non-interactive");
+            }
+            let wrapper = Wrapper::parse_from(argv);
+            let config = match wrapper
+                .args
+                .build_agent_config(software, &ResolvedCredentials::EnvironmentFallback)
+                .await
+            {
+                Ok(config) => config,
+                Err(error) => {
+                    writeln!(
+                        std::fs::OpenOptions::new().append(true).open(&log_path).expect("log"),
+                        "{case}: config refused: {error:#}"
+                    )
+                    .expect("append log");
+                    continue;
+                }
+            };
+            let agent =
+                local_agent_executor(software).unwrap_or_else(|| panic!("{case}: no executor"));
+            let (cmd, _wrapped) = match wrapper
+                .args
+                .prepare_agent_command_with_optional_request_capture(
+                    agent.as_ref(),
+                    software,
+                    config,
+                )
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    writeln!(
+                        std::fs::OpenOptions::new().append(true).open(&log_path).expect("log"),
+                        "{case}: launch refused: {error:#}"
+                    )
+                    .expect("append log");
+                    continue;
+                }
+            };
+            checked += 1;
+            let std_cmd = cmd.as_std();
+            // Every assignment the agent can see that Agent Harbor made: the
+            // command's own environment (it inherits nothing placeholder-like,
+            // since nothing was exported), the wrapper's templates, and argv.
+            let mut assignments: Vec<(String, String)> = std_cmd
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    Some((
+                        key.to_string_lossy().into_owned(),
+                        value?.to_string_lossy().into_owned(),
+                    ))
+                })
+                .collect();
+            let args: Vec<String> =
+                std_cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            for pair in args.windows(2) {
+                if pair[0] == "--child-env-template" {
+                    if let Some((key, value)) = pair[1].split_once('=') {
+                        assignments.push((key.to_string(), value.to_string()));
+                    }
+                }
+            }
+            let placeholders: Vec<String> = assignments
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .chain(args.iter().cloned())
+                .filter(|text| {
+                    ah_agents::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS
+                        .iter()
+                        .any(|placeholder| text.contains(placeholder))
+                })
+                .collect();
+            let base_urls: Vec<&String> = assignments
+                .iter()
+                .filter(|(key, _)| BASE_URL_VARS.contains(&key.as_str()))
+                .map(|(_, value)| value)
+                .collect();
+            writeln!(
+                std::fs::OpenOptions::new().append(true).open(&log_path).expect("log"),
+                "{case}: program={:?}\nplaceholders={placeholders:?}\nbase_urls={base_urls:?}\n",
+                std_cmd.get_program()
+            )
+            .expect("append log");
+            if !placeholders.is_empty() {
+                assert!(
+                    !base_urls.is_empty() && base_urls.iter().all(|url| local(url)),
+                    "{case}: a placeholder ({placeholders:?}) reaches the agent with base URLs \
+                     {base_urls:?}, so it would be presented to a real provider"
+                );
+            }
+        }
+    }
+    assert!(
+        checked >= 6,
+        "most launches must actually be built for the invariant to mean anything (built \
+         {checked}); see the log"
+    );
 }
 
 /// An agent launched into its AH-managed home gets the launcher's cache

@@ -73,6 +73,10 @@ const LOGGED_ENV: &[&str] = &[
     "AH_REQUEST_CAPTURE_ACTIVE",
 ];
 
+/// agy's host login in its own `StoredToken` shape (`auth_method` and an
+/// OAuth `token`), carrying [`HOST_MARKER`].
+const AGY_HOST_LOGIN: &str = r#"{"auth_method":"consumer","token":{"access_token":"ya29.hl5-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}}"#;
+
 /// One agent of the no-prompt test.
 struct Agent {
     launcher: &'static str,
@@ -125,7 +129,9 @@ const AGENTS: &[Agent] = &[
         binary_env: "AH_ANTIGRAVITY_BINARY",
         host_login: (
             ".gemini/antigravity-cli/antigravity-oauth-token",
-            r#"{"access_token":"ya29.hl5-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}"#,
+            // agy's own `StoredToken` shape, which a one-shot launch's login
+            // check validates (HL11).
+            AGY_HOST_LOGIN,
         ),
         stored: |index| {
             serde_json::json!({
@@ -419,6 +425,7 @@ impl World {
             "AH_REQUEST_CAPTURE_ORIGINS",
             "AH_REQUEST_CAPTURE_BACKEND",
             "AH_REQUEST_CAPTURE_OUT_DIR",
+            "AH_REQUEST_CAPTURE_CODEX_API_KEY",
             "AH_NOTIFICATION_SOCKET",
             "LLM_API_PROXY",
             "ANTHROPIC_BASE_URL",
@@ -1397,6 +1404,210 @@ async fn host_home_launch_composition_matrix() {
             );
         }
     }
+}
+
+/// How long a one-shot launch with no login may take to fail. It is refused
+/// before the agent starts, so this only bounds a launch that waits instead.
+const NO_LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// HL11 (the first `ai --ah-lite` fleet matrix): the composition matrix's rows
+/// for a host with no login for the agent, which
+/// `host_home_launch_composition_matrix` (it always writes one) does not
+/// cover. The launch is the same: the wrapper's one-shot arguments, stdin not
+/// a terminal, no stored account and no login in the temporary HOME. Not
+/// applicable: claude and grok, whose launchers have no one-shot login check
+/// (the matrix measured grok exiting at once with "not signed in", and
+/// claude's failure was account selection, filed separately).
+///
+/// - codex: refused before the agent starts, fast, with the no-login message;
+///   the stand-in never runs the prompt. Before the fix the launch went to
+///   OpenAI with `ah-mock-api-key` (here: the stand-in ran and the launch
+///   succeeded).
+/// - agy, on a host with no D-Bus session bus (so `agy` has no keyring
+///   either): refused the same way. Fails with the pre-launch check removed
+///   (the stand-in runs).
+/// - amp: there is no reliable file to check (its login store is not known),
+///   so the launch starts; the stand-in prints amp's real device-login prompt
+///   and waits, and the recorder stops it and fails fast with the message.
+///   Fails with the output watch removed (still running at the timeout).
+/// - opencode: no credential is valid (OpenCode Zen); the launch runs and
+///   succeeds, and says that it will use OpenCode Zen over the network.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn host_home_launch_composition_matrix_without_a_host_login() {
+    let mut failures = Vec::new();
+    for launcher in ["codex", "agy", "amp", "opencode"] {
+        let agent = MATRIX.iter().find(|agent| agent.launcher == launcher).expect("matrix agent");
+        let label = format!("no-host-login-{launcher}");
+        let world = World::new(launcher, None);
+        let stand_in = match launcher {
+            "amp" => write_login_prompt_stand_in(
+                &world,
+                launcher,
+                "No API key found. Starting login flow...\nTo log in, visit:\n\n\
+                 https://ampcode.com/auth/cli/device?user_code=HL11-TEST\n\n\
+                 Waiting for confirmation in the browser...\n",
+            ),
+            _ => world.stand_in.clone(),
+        };
+        let runtime_dir = world.workspace.parent().expect("temp root").join("runtime");
+        std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        let ahr_path = world.workspace.parent().expect("temp root").join("session.ahr");
+        let mut extra = vec![
+            (agent.binary_env, stand_in.display().to_string()),
+            ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+        ];
+        // No session bus: neither Agent Harbor nor `agy` can reach a keyring,
+        // so the token files decide.
+        extra.push(("XDG_RUNTIME_DIR", runtime_dir.display().to_string()));
+        let (set, mut removed) = world.launch_env(&extra);
+        removed.extend(["DBUS_SESSION_BUS_ADDRESS", "AH_DISABLE_KEYCHAIN_FALLBACK"]);
+        let mut args = world.launch_args(launcher, None);
+        args.push("--".to_string());
+        args.extend(agent.print_args.iter().map(|arg| (*arg).to_string()));
+        let started = Instant::now();
+        let outcome =
+            run_without_terminal(&world, &args, (set, removed), NO_LOGIN_TIMEOUT, &label).await;
+        let elapsed = started.elapsed();
+        let argv = world.stand_in_argv();
+        append_fixture_log(
+            &outcome.log_path,
+            &format!("\n--- elapsed ---\n{elapsed:?}\n--- stand-in argv ---\n{argv:#?}\n"),
+        );
+        let context = format!("{label}; log={}", outcome.log_path.display());
+        let print_args: Vec<String> =
+            agent.print_args.iter().map(|arg| (*arg).to_string()).collect();
+        // Every row runs, and every failed check is reported together.
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                failures.push(format!("{what}; {context}"));
+            }
+        };
+        match launcher {
+            "codex" | "agy" => {
+                check(
+                    outcome.success == Some(false),
+                    "a one-shot launch with no login fails on its own (None: still running at \
+                     the timeout)",
+                );
+                let expected = if launcher == "codex" {
+                    ah_agents::codex::NO_LOGIN_REFUSAL.to_string()
+                } else {
+                    "agy: no login found (checked OS keyring".to_string()
+                };
+                check(
+                    outcome.output.contains(&expected),
+                    "the failure names what was checked and how to log in",
+                );
+                check(
+                    !argv.ends_with(&print_args),
+                    "the agent must never be started with the prompt",
+                );
+            }
+            "amp" => {
+                check(
+                    outcome.success == Some(false),
+                    "the launch stopped at amp's login prompt fails on its own (None: still \
+                     running at the timeout)",
+                );
+                check(
+                    outcome.output.contains(
+                        "ah: amp has no login on this host; run `amp login` on this host, or \
+                         export AMP_API_KEY",
+                    ),
+                    "the failure says how to log in",
+                );
+            }
+            _ => {
+                check(
+                    outcome.success == Some(true),
+                    "opencode without a credential runs",
+                );
+                check(
+                    outcome.output.contains(ah_agents::opencode::NO_PROVIDER_CREDENTIAL_WARNING),
+                    "the launch says it will use OpenCode Zen",
+                );
+                check(argv.ends_with(&print_args), "the agent ran the prompt");
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// HL11: the recorder's login-prompt watch. agy has a valid host login, so
+/// the pre-launch check lets it start, but the stand-in prints the login
+/// prompt the fleet matrix saw ("Please visit the following URL to
+/// authorize") on stderr and waits. The launch must fail well within the
+/// bound with the no-login message instead of waiting for the caller's
+/// timeout. Fails with the output watch removed from the recorder (still
+/// running at the timeout).
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_launch_stopped_at_a_login_prompt_fails_fast() {
+    let agent = MATRIX.iter().find(|agent| agent.launcher == "agy").expect("agy");
+    let world = World::new("agy", None);
+    world.write_home_file(agent.host_login.0, agent.host_login.1);
+    let stand_in = write_login_prompt_stand_in(
+        &world,
+        "agy",
+        "Please visit the following URL to authorize this application: \
+         https://accounts.google.com/o/oauth2/auth?fixture=hl11\n",
+    );
+    let ahr_path = world.workspace.parent().expect("temp root").join("session.ahr");
+    let env = world.launch_env(&[
+        (agent.binary_env, stand_in.display().to_string()),
+        ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+    ]);
+    let mut args = world.launch_args("agy", None);
+    args.push("--".to_string());
+    args.extend(agent.print_args.iter().map(|arg| (*arg).to_string()));
+    let started = Instant::now();
+    let outcome =
+        run_without_terminal(&world, &args, env, NO_LOGIN_TIMEOUT, "agy-login-prompt").await;
+    let context = format!(
+        "elapsed {:?}; log={}",
+        started.elapsed(),
+        outcome.log_path.display()
+    );
+    assert_eq!(
+        outcome.success,
+        Some(false),
+        "the launch fails on its own (None: still running at the timeout); {context}"
+    );
+    assert!(
+        outcome.output.contains(
+            "ah: agy has no login on this host; run `agy` once on this host and complete its \
+             browser sign-in"
+        ),
+        "the failure says how to log in; {context}"
+    );
+}
+
+/// A stand-in for `launcher` at `<world>/login-prompt/<launcher>` that answers
+/// `--version`, and otherwise logs its argv like `fake_agent_cli`, prints
+/// `prompt` on stdout and stderr, and waits as an agent at a browser login
+/// does.
+#[cfg(unix)]
+fn write_login_prompt_stand_in(world: &World, launcher: &str, prompt: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = world.workspace.parent().expect("temp root").join("login-prompt");
+    std::fs::create_dir_all(&dir).expect("create stand-in dir");
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *' --version '*|*' -v '*) echo 0.0.0; exit 0 ;; esac\n\
+         printf '%s\\n' \"$@\" > {argv}\nprintf '%s' {prompt}\nprintf '%s' {prompt} >&2\n\
+         exec sleep 300\n",
+        argv = quote(&world.argv_log.display().to_string()),
+        prompt = quote(prompt),
+    );
+    let path = dir.join(launcher);
+    std::fs::write(&path, script).expect("write login-prompt stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make stand-in executable");
+    path
 }
 
 /// Write a Claude stand-in at `dir/claude` that runs `fake` with its
