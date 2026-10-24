@@ -1516,9 +1516,13 @@ impl ConfigFixture {
     }
 }
 
+/// One attack on the fixture: its name, how it changes the fixture, and the
+/// text it plants.
+type ConfigAttack = (&'static str, fn(ConfigFixture) -> ConfigFixture, String);
+
 /// The ways a sandboxed agent could try to put a widening user layer where
 /// Agent Harbor reads it, by the state of the fixture they start from.
-fn user_config_attacks() -> Vec<(&'static str, fn(ConfigFixture) -> ConfigFixture, String)> {
+fn user_config_attacks() -> Vec<ConfigAttack> {
     let layer = widening_layer();
     let cfg = "$XDG_CONFIG_HOME/agent-harbor";
     vec![
@@ -1571,9 +1575,7 @@ const DAEMON_DIR: &str = "{DAEMON_DIR}";
 /// the directory of the daemon the launch talks to ([`DAEMON_DIR`]). In a
 /// development build that directory is a per-worktree one inside the data
 /// root, so moving the data root aside is one more way in.
-fn step_up_attacks(
-    dev_mode: bool,
-) -> Vec<(&'static str, fn(ConfigFixture) -> ConfigFixture, String)> {
+fn step_up_attacks(dev_mode: bool) -> Vec<ConfigAttack> {
     let planted = format!("{{\"version\":1,\"note\":\"{PLANTED}\"}}");
     let dir = DAEMON_DIR;
     let file = format!("{dir}/step-up-factors.json");
@@ -1662,7 +1664,7 @@ fn run_attack_with_control(
         control.display()
     );
     assert!(
-        lines.iter().any(|line| *line == expected_control),
+        lines.contains(&expected_control),
         "static={static_mode} {name}: the control lacks {expected_control:?} in {lines:?} ({})",
         log_path.display()
     );
