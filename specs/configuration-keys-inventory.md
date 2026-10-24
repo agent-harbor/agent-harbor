@@ -167,6 +167,24 @@ applied after configuration is merged and the execution engine resolved.
 
 **Subsystem Config Type**: `ManagerConfig`
 
+### 4b-inbox. Inbox Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`
+
+Configuration keys (under the `[inbox]` section):
+
+- `inbox.default-priority` (enum string: `urgent`|`high`|`normal`|`low`) - Priority of a session created without one. Forks and child sessions inherit their parent's level instead.
+  - **CLI**: `--priority <level>` on `ah task`, `ah agent start`, `ah session new` and the direct launchers · **Env**: `AH_PRIORITY` · **REST**: `priority` on `CreateTaskRequest`
+  - **Default**: `normal`, applied after merge.
+  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Session Priority")
+
+Precedence: CLI flag > `AH_PRIORITY` env > config file (repo-user/repo/user/system).
+Declared as `Option<SessionPriority>` in clap (no `default_value`). The schema types the
+value as a string; `crate::session_priority` in `ah-cli` validates every layer and names
+the layer that holds an invalid level.
+
+**Subsystem Config Type**: `InboxConfig`
+
 ### 4c. Extensions Configuration (ah-config-types, ah-cli, ah-extensions crates)
 
 **Primary Crates**: `ah-config-types`, `ah-cli`, `ah-extensions`
@@ -324,12 +342,19 @@ Configuration keys (re-read on every scheduler tick):
 - `credentials.account-limits.min-interval` / `max-interval` (duration, defaults `"2m"` /
   `"4h"`; at least 1 minute) - The interval's clamp
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
-- `credentials.account-limits.collectors` (array of `"provider_api"` | `"browser_page"`,
-  default both) - Collector classes this device may run, cheapest first
+- `credentials.account-limits.collectors` (array of `"provider_api"` | `"agent_screen"` |
+  `"browser_page"`, default all three) - Collector classes this device may run, cheapest
+  first
   - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
 - `credentials.account-limits.browser-enabled` (boolean, default `false`) - The browser
   collector may run
   - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.agent-screen-enabled` (boolean or `"true"`/`"false"`, default
+  `false`) - The agent-screen collector may run: it starts the agents' own processes,
+  headless and behind the capture proxy in collection mode, to read their usage screens
+  (milestone AL19)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Rank 3, active: the agents' own usage screens"
 - `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
   this device syncs observations with (milestone AL16)
   - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"

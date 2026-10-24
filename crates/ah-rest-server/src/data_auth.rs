@@ -731,6 +731,9 @@ pub async fn data_endpoint_auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    if is_breakage_reports_route(&path) {
+        return authorize_breakage_reports_route(&state, req, next, &path).await;
+    }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
         if matches!(
             presented_credential(req.headers()),
@@ -939,6 +942,114 @@ async fn authorize_observations_ingest(state: &AppState, mut req: Request, next:
                 response.headers_mut().insert(
                     header::WWW_AUTHENTICATE,
                     HeaderValue::from_static("AhSessionToken, Bearer"),
+                );
+            }
+            response
+        }
+    }
+}
+
+/// The prefix of the device daemon's breakage-report outbox routes
+/// (`crate::handlers::breakage_reports`, milestone BI5b).
+pub const BREAKAGE_REPORTS_PREFIX: &str = "/api/v1/breakage-reports";
+
+/// Whether `path` is one of the daemon's breakage-report outbox routes.
+pub fn is_breakage_reports_route(path: &str) -> bool {
+    path.strip_prefix(BREAKAGE_REPORTS_PREFIX)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Admit a request to the breakage-report outbox routes
+/// (`specs/Breakage-Ingestion-API.md` § Architecture). They serve no data
+/// source, but filling the outbox makes the operator's installation send
+/// reports, so they never take the tenant-zero fallback. They accept:
+///
+/// * the Electron GUI's token (`AhUiToken`), which `ah breakage-reports`
+///   also mints over the control socket;
+/// * a REST credential (`ApiKey`, `Bearer`) when REST authentication is
+///   configured, so that the tenant middleware validates it;
+/// * the WebUI cookie, for `GET` (the preview) only.
+///
+/// A **session capability token** is refused (`403`): agents hold it, and
+/// an agent must not fill the operator's outbox with fabricated events sent
+/// under the operator's installation. So is an SDK token. A request without
+/// a credential is `401`. A multi-tenant deployment has no device outbox.
+pub async fn authorize_breakage_reports_route(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let resolved: Result<(DataPrincipal, bool), ServerError> =
+        if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+            Err(ServerError::DataAuthRequired(
+                "the breakage-reports outbox exists only on a single-user device daemon"
+                    .to_string(),
+            ))
+        } else {
+            match presented_credential(req.headers()) {
+                Presented::SessionToken(_) => Err(ServerError::Forbidden(
+                    "a session capability token cannot hand events to the breakage-reports \
+                     outbox; it accepts the GUI token or a validated REST credential"
+                        .to_string(),
+                )),
+                Presented::SdkToken(_) => Err(ServerError::Forbidden(
+                    "an SDK token cannot hand events to the breakage-reports outbox".to_string(),
+                )),
+                Presented::UiToken(token) => ui_token_principal(state, token).map(|p| (p, true)),
+                Presented::RestCredential => {
+                    if crate::auth::AuthConfig::from_server_config(&state.config).requires_auth() {
+                        Ok((DataPrincipal::RestCredential, false))
+                    } else {
+                        Err(ServerError::DataAuthRequired(
+                            "this daemon has no REST authentication configured, so an ApiKey or \
+                             Bearer credential cannot be verified; use the GUI token"
+                                .to_string(),
+                        ))
+                    }
+                }
+                Presented::UnknownScheme => Err(ServerError::DataAuthRequired(
+                    "unsupported Authorization scheme for the breakage-reports outbox".to_string(),
+                )),
+                Presented::None => match ui_session_cookie(req.headers()) {
+                    Some(secret) if matches!(*req.method(), Method::GET | Method::HEAD) => {
+                        ui_cookie_principal(state, req.headers(), req.method(), secret)
+                            .map(|p| (p, true))
+                    }
+                    Some(_) => Err(ServerError::Forbidden(
+                        "the WebUI session cookie cannot hand events to the breakage-reports \
+                         outbox"
+                            .to_string(),
+                    )),
+                    None => Err(ServerError::DataAuthRequired(
+                        "the breakage-reports outbox requires the GUI token or a validated REST \
+                         credential"
+                            .to_string(),
+                    )),
+                },
+            }
+        };
+    match resolved {
+        Ok((principal, authenticated_here)) => {
+            if authenticated_here {
+                insert_single_user_context(&mut req, &principal);
+            }
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "breakage_reports_route_refused",
+                path = %path,
+                reason = %error,
+                "refused a breakage-reports outbox request"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhUiToken"),
                 );
             }
             response

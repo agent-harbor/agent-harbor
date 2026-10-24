@@ -566,6 +566,42 @@ pub struct SessionListSnapshot {
     pub(crate) persisted_agent_config_states: HashMap<String, PersistedAgentConfigState>,
 }
 
+/// The priority a session created from `request` starts at
+/// (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).
+///
+/// The request's own level wins. Without one, a session started by another
+/// session (`parentSessionId`) inherits its parent's level at creation; any
+/// other session starts at `normal`. The CLI applies `[inbox]
+/// default-priority` before it sends the request, so the configured default is
+/// already in `request.priority` when one is set.
+///
+/// A parent that cannot be found is not an error here: the request's other
+/// uses of `parentSessionId` decide that, and a session must not fail to start
+/// over its sort order. A store that cannot be read is an error.
+pub(crate) async fn creation_priority<S: SessionStore + ?Sized>(
+    store: &S,
+    request: &CreateTaskRequest,
+) -> anyhow::Result<ah_domain_types::SessionPriority> {
+    if let Some(priority) = request.priority {
+        return Ok(priority);
+    }
+    let Some(parent_id) = request.parent_session_id.as_deref() else {
+        return Ok(ah_domain_types::SessionPriority::default());
+    };
+    let parent = store.get_session(parent_id).await.map_err(|error| {
+        anyhow::anyhow!("failed to read parent session {parent_id} for its priority: {error:#}")
+    })?;
+    Ok(
+        parent.map(|parent| parent.session.priority).unwrap_or_else(|| {
+            warn!(
+                parent_session_id = %parent_id,
+                "parent session not found while resolving a child's priority; using normal"
+            );
+            ah_domain_types::SessionPriority::default()
+        }),
+    )
+}
+
 pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
     sessions.sort_by(|left, right| {
         right.started_at.cmp(&left.started_at).then_with(|| right.id.cmp(&left.id))
@@ -650,6 +686,29 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()>;
+    /// Change a session's user-set priority (`specs/Inbox-Prioritization.md`)
+    /// and return the level it had, or `None` when the store holds no record of
+    /// the session that could carry a level.
+    ///
+    /// Records no event: the caller decides whether the change is worth a
+    /// `priority_changed` timeline entry (it is not when the level is
+    /// unchanged). Stores whose full-row writes could race a concurrent
+    /// lifecycle update override this with a write of the priority alone; the
+    /// default suits stores whose `update_session` replaces the whole session.
+    async fn set_session_priority(
+        &self,
+        session_id: &str,
+        priority: ah_domain_types::SessionPriority,
+    ) -> anyhow::Result<Option<ah_domain_types::SessionPriority>> {
+        let Some(mut session) = self.get_session(session_id).await? else {
+            return Ok(None);
+        };
+        let previous = session.session.priority;
+        session.session.priority = priority;
+        session.touch();
+        self.update_session(session_id, &session).await?;
+        Ok(Some(previous))
+    }
     async fn insert_session(
         &self,
         session: InternalSession,
@@ -1038,6 +1097,7 @@ impl SessionStore for InMemorySessionStore {
         let mut session_ids = Vec::new();
         let now = Utc::now();
         let now_ms = now.timestamp_millis() as u64;
+        let priority = creation_priority(self, request).await?;
 
         for agent_config in &request.agents {
             // Create multiple sessions based on agent count
@@ -1121,6 +1181,7 @@ impl SessionStore for InMemorySessionStore {
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
+                    priority,
                 };
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
@@ -2259,6 +2320,7 @@ impl DatabaseSessionStore {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: session.session.priority,
             governing_data_sources: Vec::new(),
         })
     }
@@ -2427,6 +2489,7 @@ impl DatabaseSessionStore {
                     events: format!("/api/v1/sessions/{}/events", session_id),
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
+                priority: record.priority,
             },
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
@@ -2469,6 +2532,10 @@ impl DatabaseSessionStore {
         if persisted.session.head_snapshot.is_some() {
             cached.session.head_snapshot = persisted.session.head_snapshot;
         }
+        // The column is never NULL, so the durable row always knows the
+        // priority, and it is the one place a change is written
+        // (`set_session_priority`).
+        cached.session.priority = persisted.session.priority;
         cached
     }
 
@@ -3369,6 +3436,7 @@ impl SessionStore for DatabaseSessionStore {
             .map_err(anyhow::Error::msg)?;
         let mut session_ids = Vec::new();
         let owning_team = team.cloned();
+        let priority = creation_priority(self, request).await?;
 
         for agent_config in &request.agents {
             for instance in 0..agent_config.count {
@@ -3463,6 +3531,7 @@ impl SessionStore for DatabaseSessionStore {
                             events: format!("/api/v1/sessions/{}/events", session_id),
                             logs: format!("/api/v1/sessions/{}/logs", session_id),
                         },
+                        priority,
                     },
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -3562,6 +3631,7 @@ impl SessionStore for DatabaseSessionStore {
                         effective_allowed_providers: None,
                         effective_allowed_accounts: None,
                         history_exposed_repositories: Vec::new(),
+                        priority,
                         governing_data_sources: Vec::new(),
                     };
                     let task_launch_params = TaskLaunchParamsRecord {
@@ -3991,6 +4061,11 @@ impl SessionStore for DatabaseSessionStore {
                 if record.starting_point_fallback_reason.is_none() {
                     record.starting_point_fallback_reason = existing.starting_point_fallback_reason;
                 }
+                // A lifecycle update is often written from a copy of the
+                // session read before a concurrent `PATCH` changed its
+                // priority. The priority is changed only through
+                // `set_session_priority`, so the stored level is kept here.
+                record.priority = existing.priority;
             } else {
                 // `update` affects no rows in this branch, but carrying the
                 // binding closes the read-before-insert TOCTOU when the insert
@@ -4012,6 +4087,43 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         Ok(())
+    }
+
+    /// Write the priority alone, to the durable row and to the cached copy.
+    ///
+    /// Not the default read-modify-write: lifecycle writers hold copies of the
+    /// session across awaits, and `update_session` keeps the stored priority
+    /// so that none of them can revert a change made here in the meantime.
+    async fn set_session_priority(
+        &self,
+        session_id: &str,
+        priority: ah_domain_types::SessionPriority,
+    ) -> anyhow::Result<Option<ah_domain_types::SessionPriority>> {
+        let Some(current) = self.get_session(session_id).await? else {
+            return Ok(None);
+        };
+        let previous = current.session.priority;
+        let tenant = self.tenant_context_for_session_record(session_id, Some(&current)).await?;
+        let persisted =
+            self.db_session_store(&tenant).update_priority(session_id, priority).await?;
+        let cached = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get_mut(session_id) {
+                Some(session) => {
+                    session.session.priority = priority;
+                    session.touch();
+                    true
+                }
+                None => false,
+            }
+        };
+        if !persisted && !cached {
+            // Resolved by `get_session` but held by neither: nothing exists
+            // that could carry the new level, and saying it changed would be
+            // a lie the next read exposes.
+            return Ok(None);
+        }
+        Ok(Some(previous))
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
@@ -5042,6 +5154,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         }
     }
 
@@ -6401,6 +6514,7 @@ mod tests {
                     events: format!("/api/v1/sessions/{session_id}/events"),
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
+                priority: Default::default(),
             },
             logs: Vec::new(),
             events: Vec::new(),

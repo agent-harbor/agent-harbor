@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 session priority (domain type, storage, timeline event, REST, CLI, configuration)
-  :last_updated: 2026-10-14
-  :current_milestone: M0
-  :executive_summary: Sessions get a user-set priority; the inbox's Next picks the item to handle first, raising sessions whose prompt cache is warm or that stopped moments ago; auto-answer can be timed against the cache deadline; campaign sessions keep their cache warm with useful maintenance turns. No money is shown.
+  :next_steps: M1 surface catalog and warmth function (crates/ah-llm-cost data/cache-surfaces.toml, loader, ah_llm_cost::warmth); M0 leftovers in its Outstanding Tasks (ah review / ah agent record carry no --priority)
+  :last_updated: 2026-10-17
+  :current_milestone: M1
+  :executive_summary: M0 done: sessions carry a user-set priority (CLI/env/[inbox] config, REST PATCH + SSE event, fork inheritance); detached and recorded foreground launches store it on the session row they register, and the launches that create no listable session (--no-record, standalone ah agent start) validate it and warn that it is not stored. Next: M1 warmth model.
   :END:
 
 * Introduction
@@ -41,47 +41,475 @@
 
 ** M0: Session priority
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] SessionPriority enum (urgent, high, normal, low) in ah-domain-types, serialized lower-case, ordered urgent first.
-    - [ ] Priority column on the session record with a migration; existing rows read as normal.
-    - [ ] SessionEvent::PriorityChanged { from, to, by } in the domain and REST contract enums, persisted to the timeline and broadcast over SSE.
-    - [ ] Forks and child sessions inherit the parent's priority at creation.
-    - [ ] REST: priority on CreateTaskRequest; PATCH /api/v1/sessions/{id} accepts { "priority" } and rejects unknown levels with 400; priority on session list and detail responses; OpenAPI updated.
-    - [ ] CLI: --priority on ah task, ah agent start and ah session new (precedence-participating, no clap default); ah session priority <session-id> <level>; env AH_PRIORITY; [inbox] default-priority applied after the layers merge.
-    - [ ] specs/CLI/session.md, specs/Configuration.md and specs/configuration-keys-inventory.md document the flag, command and key.
+    - [x] SessionPriority enum (urgent, high, normal, low) in ah-domain-types, serialized lower-case, ordered urgent first.
+    - [x] Priority column on the session record with a migration; existing rows read as normal.
+    - [x] SessionEvent::PriorityChanged { from, to, by } in the domain and REST contract enums, persisted to the timeline and broadcast over SSE.
+    - [x] Forks and child sessions inherit the parent's priority at creation.
+    - [x] REST: priority on CreateTaskRequest; PATCH /api/v1/sessions/{id} accepts { "priority" } and rejects unknown levels with 400; priority on session list and detail responses; OpenAPI updated.
+    - [x] CLI: --priority on ah task, ah agent start and ah session new (precedence-participating, no clap default); ah session priority <session-id> <level>; env AH_PRIORITY; [inbox] default-priority applied after the layers merge. Every launch resolves and validates the level; detached and recorded foreground launches store it on the session row they register; an unrecorded launch (--no-record, ah agent start) under a recorder that reports to a task manager — how a local task manager and the daemon's executor run every agent — runs inside that session record without a warning, registering the row with its level when the recorder reports to the local daemon and no row exists yet; launches that create no listable session record warn that it is not stored.
+    - [x] specs/CLI/session.md, specs/Configuration.md and specs/configuration-keys-inventory.md document the flag, command and key.
 
 *** Verification
     - test_name: test_session_priority_serde_and_order
+      file: crates/ah-domain-types/src/session_priority.rs
       description: Unit, crates/ah-domain-types. Each level round-trips through its lower-case string; urgent > high > normal > low; an unknown string is rejected with the same deserializer.
-      status: pending
-      falsifying_mutation: Swapping two variants' declaration order fails the ordering assertion
+      status: passing 2026-10-17
+      falsifying_mutation: Swapping two variants' declaration order fails the ordering assertion (applied 2026-10-15: High and Normal swapped; red on "assertion failed: SessionPriority::High > SessionPriority::Normal"; reverted)
     - test_name: test_session_priority_round_trips_through_local_db
+      file: crates/ah-local-db/src/models.rs
       description: Unit, crates/ah-local-db. Priority written on create and on update reads back; a row inserted with the pre-migration schema and then migrated reads as normal.
-      status: pending
+      status: passing 2026-10-17
       negative_control: Updating another column of the session leaves its priority unchanged
     - test_name: test_priority_resolution_precedence
-      description: Unit, the resolver in crates/ah-cli/src. --priority beats AH_PRIORITY, which beats repo-user, repo, user and system [inbox] default-priority; nothing set resolves to normal; an invalid value in any layer is an error naming the layer.
-      status: pending
+      file: crates/ah-cli/src/session_priority.rs
+      description: Unit, the resolver in crates/ah-cli/src. --priority beats AH_PRIORITY, which beats repo-user, repo, user and system [inbox] default-priority; nothing set resolves to normal; an invalid value in any layer is an error naming the layer by its exact phrase (the message prefix up to the parser's reason is compared, so a mislabelled layer fails).
+      status: passing 2026-10-17
+    - test_name: test_priority_resolution_names_its_source
+      file: crates/ah-cli/src/session_priority.rs
+      description: Unit, the resolver. Each layer that chooses the level is reported by its exact phrase (system, user, repo, repo-user configuration layer, the AH_PRIORITY environment variable, --priority), and the not-stored warning quotes level and layer verbatim.
+      status: passing 2026-10-17
+      negative_control: Nothing set resolves to normal with no source and produces no warning
     - test_name: e2e_rest_patch_session_priority_emits_event_and_sse
+      file: crates/ah-rest-server/tests/session_priority_rest.rs
       description: Crate integration, crates/ah-rest-server/tests/session_priority_rest.rs (new), real server and database. PATCH changes the priority; the timeline holds PriorityChanged with from, to and by; an SSE subscriber opened before the PATCH receives it; list and detail responses show the new level.
-      status: pending
+      status: passing 2026-10-17
       vacuity_guard: Asserts the SSE event was received and carries from and to, not only that PATCH returned 200
     - test_name: e2e_rest_patch_session_priority_rejects_unknown_level
+      file: crates/ah-rest-server/tests/session_priority_rest.rs
       description: Same scaffolding as the acceptance test with the level "critical"; 400, no timeline event, no SSE event, priority unchanged.
-      status: pending
+      status: passing 2026-10-17
+      vacuity_guard: The SSE absence is read up to a sentinel event pushed through the same store after the rejected PATCH, so the reader provably saw everything the PATCH could have broadcast
     - test_name: e2e_fork_inherits_parent_priority_then_diverges
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
       description: Higher layer, extends tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs. A real agent session at high is forked through the REST path; the fork starts at high; changing either afterwards leaves the other unchanged.
-      status: pending
+      status: passing 2026-10-17
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
     - test_name: e2e_cli_task_priority_reaches_rest_session
-      description: Higher layer, tests/e2e-tests/launcher-commands (new test file). ah task --priority high with --agent=mock against a real REST server; the session reads high over REST; ah session priority <id> low changes it and emits PriorityChanged; with no flag and AH_PRIORITY=low in the environment the session is low.
-      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_task_priority.rs
+      description: Higher layer, tests/e2e-tests/launcher-commands (new test file). ah task --priority high with mock-agent against a real REST server; the session reads high over REST; ah session priority <id> low changes it and emits PriorityChanged; with no flag and AH_PRIORITY=low in the environment the session is low. (mock-agent is selected through default-agents as an ACP command, because ah task create refuses --agent=mock; see Deviations.)
+      status: passing 2026-10-17
       allowed_mocks: mock-agent stands in for the LLM-driven agent
+      negative_control: With no flag and no AH_PRIORITY the session is normal, so the high and low readings are the flag and the variable at work
+    - test_name: e2e_cli_session_new_detach_priority_reaches_rest_session
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. ah session new --detach --priority high (mock-agent behind the claude ACP bridge, isolated AH_HOME and local daemon); the printed session reads high over the daemon's REST API (ah --json session show), and ah session priority <id> low changes it to low. Covers DetachableWork.priority -> LaunchRunDescriptor.priority -> session row.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+    - test_name: e2e_cli_session_new_detach_rejects_unknown_priority
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Same scaffolding with the level critical, given as --priority critical and as AH_PRIORITY=critical; each is refused naming the value (the env case with "invalid session priority in the AH_PRIORITY environment variable"), no session id is printed, no detached run directory exists and the session list is empty.
+      status: passing 2026-10-23
+    - test_name: e2e_cli_session_new_foreground_priority_is_stored_and_changeable
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. A recorded foreground ah session new --priority high runs mock-agent to completion with no priority warning; the session list holds exactly that one session at high, its row reads completed after a daemon restart (the restart's startup sweep stops any row still running, so the list then shows the row's status rather than the recording's), ah session show reads high over REST, and ah session priority <id> low is accepted and reads back low (it answered 409 before the foreground launch registered a row).
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Skipping the foreground registration in run_with_recording (registered = None) fails this test (applied 2026-10-15: red, the session read normal over REST; reverted)
+    - test_name: e2e_cli_session_new_foreground_rejects_unknown_priority
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Same scaffolding with --priority critical and with AH_PRIORITY=critical; refused before mock-agent answers, and no session is listed.
+      status: passing 2026-10-23
+    - test_name: e2e_cli_session_new_no_record_priority_warns_unstored
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. ah session new --no-record --priority high runs mock-agent and prints "warning: session priority high (from --priority) is not stored: a `--no-record` launch creates no session record ..." on stderr; the session list stays empty (the launch really creates nothing listable).
+      status: passing 2026-10-23
+      negative_control: The same launch with no level set anywhere prints no warning
+    - test_name: e2e_cli_agent_start_local_priority_warns_unstored
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. A standalone local ah agent start --agent acp --acp-agent-cmd "mock-agent --scenario ..." --priority high runs the agent and prints "warning: session priority high (from --priority) is not stored: `ah agent start` without a task manager creates no session record ..."; ah session list (the local daemon's REST view) stays empty.
+      status: passing 2026-10-23
+      negative_control: With no level set anywhere it prints no warning
+      falsifying_mutation: Removing the check_local_session_priority call (now settle_local_session_priority) from the ah agent start dispatch fails this test and its rejection twin (applied 2026-10-15: both red, no warning and AH_PRIORITY=critical launched the agent; reverted)
+    - test_name: e2e_cli_agent_start_local_rejects_unknown_priority
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Same scaffolding with --priority critical and with AH_PRIORITY=critical; both refused before mock-agent answers (before this, a local ah agent start never resolved the level, so AH_PRIORITY=critical launched the agent).
+      status: passing 2026-10-23
+    - test_name: e2e_cli_recorder_wrapped_no_record_launch_stores_configured_priority
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. With [inbox] default-priority = "high" in the user layer, ah agent record --session-id <id> --headless --task-manager-socket <the fixture daemon's socket> -- ah session new --no-record ... (the shape a task manager starts every agent with) runs mock-agent and prints no priority warning; the session list holds exactly that session at high and its row reads completed after a daemon restart (the row the launch registered is settled when it exits); ah session show reads high, and ah session priority <id> low is accepted. Twin, first in the same fixture: the same --no-record launch without the recorder prints "warning: session priority high (from the user configuration layer) is not stored: a `--no-record` launch creates no session record ..." and leaves nothing listed.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Making session_record_holder ignore AH_TASK_MANAGER_SOCKET fails this test (applied 2026-10-15 and again 2026-10-16: red on the not-stored warning; on 2026-10-15 the agent-start test failed too, on 2026-10-16 only the launchers' env fallback was mutated and the agent-start test, whose socket arrives through its own flag, stayed green); skipping the row registration under the local daemon's recorder fails this test and the agent-start one (applied 2026-10-15: red, the session listed at normal); making settle_adopted_session_row (the settle before process::exit) a no-op fails both (applied 2026-10-16 with ah rebuilt: red, the row read stopped after the restart, i.e. it had stayed running); all reverted
+    - test_name: e2e_cli_recorder_wrapped_agent_start_stores_configured_priority
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Same fixture and recorder around ah agent start --agent acp --acp-agent-cmd "mock-agent ..." with [inbox] default-priority = "high": no warning, and the recorder's session is listed at high with its row completed after a daemon restart. Twin, first: a standalone ah agent start warns naming the user configuration layer. Shows the two unrecorded launch commands act on the one shared answer. Last, the same wrapped launch with --branch no-such-branch fails before its agent starts, returning its error to the dispatch instead of exiting, and its row reads high and failed after a daemon restart.
+      status: passing 2026-10-23
+      falsifying_mutation: Making AdoptedSessionRow::settle (the dispatch's settle of a launch that returns) a no-op fails it (applied 2026-10-16 with ah rebuilt: red, the failed launch's row read stopped, not failed; reverted); before the failing-launch case was added this mutation left the suite green
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+    - test_name: recorder_told_of_a_failed_discovery_does_not_repeat_it
+      file: crates/ah-server/tests/readiness_child_death.rs
+      description: Crate integration, ah-server, real ensure_daemon_running and DaemonSessionClient against a daemon command that exits before readiness. The launcher's failed discovery costs over a second (asserted; its respawn ladder alone sleeps 1.5 s). A client given defer_discovery_after_failure(cost) fails its first send, and a send 400 ms later (past the client's own 100 and 200 ms backoff steps, inside the failure's cost) plus close takes under 250 ms; a client not told pays for discovery on its first send (control); a client deferred by 1 ms attempts discovery again once the window has passed.
+      status: passing 2026-10-17
+      falsifying_mutation: Making defer_discovery_after_failure a no-op fails it (applied 2026-10-15: red, the told client's sends and close took 1.53 s; reverted). Making it open the fixed first ladder step instead, bump_backoff(Duration::ZERO), fails it (applied 2026-10-16: red, the send 400 ms later re-ran discovery, 1.52 s; it passed before this test was tightened; reverted)
+    - test_name: deferred_recorder_delivers_queued_events_to_a_daemon_that_comes_up_later
+      file: crates/ah-cli/tests/daemon_reconnect.rs
+      description: Crate integration, ah-cli, a DaemonSessionClient against the real daemon (ServeArgs::run) started in-process on its first discovery. Deferred by a 1.5 s failed start, its sends at once and 400 ms later fail and start no daemon (spawn count 0); after the window a third send starts the daemon (spawn count 1), and the daemon's events.ahr holds exactly the statuses 1, 2, 3 in order — the two queued while it was unreachable and the third. The daemon start after the window has a 60 s budget (nothing is timed against it): with the file's 10 s default it failed once in a loaded full ah-cli run, when the cold start took longer.
+      status: passing 2026-10-17
+      falsifying_mutation: bump_backoff(Duration::ZERO) in defer_discovery_after_failure fails it (applied 2026-10-16: red, the send 400 ms in dialed and reached the daemon); dropping the pending events when a send is refused inside the window fails it (applied 2026-10-16: red, events.ahr held only status 3); both reverted
+    - test_name: test_an_unreadable_daemon_row_is_not_registered_over
+      file: crates/ah-cli/src/session_priority.rs
+      description: Unit, ah-cli, real SQLite through RunSessions::with_database_path. The daemon-row lookup an unrecorded launch under the local daemon's recorder makes before registering reads an absent row as Absent, a registered row as Stored(level), and a row whose priority cannot be decoded (written past the CHECK constraint) as Unreadable, with RunSessions::run_priority an error rather than None — so the full-upsert registration is never run over a row that exists but could not be read.
+      status: passing 2026-10-17
+      falsifying_mutation: Classifying a read error as Absent fails it (applied 2026-10-16: red, left Absent, right Unreadable; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. The spawn-and-wait path (a recorder-wrapped ah agent start that registered its own row, run_prepared_command_and_exit / settle_adopted_session_row) with an agent that fails: mock-agent given a scenario file that does not exist exits non-zero. Twin, first: the same launch on its own exits non-zero (the code the failure produces). Under ah agent record --session-id <id> --headless --task-manager-socket <the daemon's socket> with [inbox] default-priority = "high", the recorder exits with that same code, and the row read straight from the daemon database (no restart, so no startup sweep can answer for it) is high and failed.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Forcing succeeded = true in settle_adopted_session_row fails it (applied 2026-10-17 with ah rebuilt: red, the row read ("high", "completed"); reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sigterm_stops_agent_and_settles_row
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. Same fixture and recorder around ah agent start whose agent is a shell that notes the signals it receives around a mock-agent that is mid-turn: the turn waits on a real runCmd tool (echo its pid, then exec sleep 600) that ah tui acp-client runs in an ACP terminal. mock-agent waits for a turn's pending terminal commands for at most 10 s and then ends the turn with the command still running (crates/mock-agent/src/executor.rs), so the turn is in progress for 10 s after the tool starts: the test signals within 4 s of seeing the tool start and fails, rather than passing vacuously, if it could not (a delayed assistant step does not hold a turn open at all, because mock-agent's ACP path sends scenario messages without their relativeTime). A first, completed launch in the same fixture starts the daemon, whose pid is noted. SIGTERM to the recorder once the agent, mock-agent and the tool command all run (asserted, with the row read as ("high", "running")): the agent receives SIGTERM; after the recorder exits nothing of the tree it recorded (the tool command, the agent shell, mock-agent, ah tui acp-client, ah agent start) is left running; the row, read straight from the daemon database, is ("high", "stopped"); and the PID file still names the daemon that ran before the signal (no restart, so no startup sweep settled it).
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: (i) Making the recorder's arm_recorded_child_termination deliver no signal (the signal_pty_supervisor call replaced by Ok(()), crates/ah-tui/src/record.rs) fails it (applied 2026-10-18 with ah rebuilt: red, the agent noted no signal; an earlier form of this mutation that still evaluated the signalling closure stayed green and is not evidence). (ii) Making settle_adopted_session_row a no-op fails it (applied 2026-10-18 with ah rebuilt: red, the row stayed running 60 s after the recorder exited). The launch's own signal handling removed (the launch's wait — then wait_for_launched_agent, now LaunchWait::wait — always a plain child.wait(), the code before the fix) fails it (applied 2026-10-18: red, the row stayed running); with both that and the registration's pre-fix ensure_local_daemon_started restored it failed on the daemon pid instead (the row read stopped only because the daemon had been restarted, which is what the review observed). All reverted
+    - test_name: test_a_signal_the_agent_received_by_itself_is_not_forwarded
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli. The forwarding rule of a launch with an adopted row (agent_already_received, delegating on Linux to ah_proc_contain::walk::command_received_forwarded_signal, the rule sandbox-core's launcher follows): a kill(2) of the launch is forwarded; a tree-wide stop (SI_QUEUE marked TREE_SIGNAL) is not, wherever the agent's group is; a terminal's signal (SI_KERNEL) is not when the agent shares the launch's group and is when it left it; a hangup is forwarded by a launch that leads its session, a Ctrl-C is not; with no reported origin (macOS) SIGINT follows the group rule and SIGTERM / SIGHUP are forwarded.
+      status: passing 2026-10-23
+      falsifying_mutation: Forwarding every signal (agent_already_received always false) fails it (applied 2026-10-18: red; reverted)
+    - test_name: test_waited_agent_exit_code_is_the_agents_own
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli. WaitedAgent::exit_code is the agent's own status as its parent sees it (its code — 3 after a SIGINT —, or 128 + N for a death by signal N), whichever signal the launch received; end() is Stopped exactly when a stop signal ended the run, else Succeeded / Failed by the status.
+      status: passing 2026-10-23
+      falsifying_mutation: Exiting 128 + the stop signal the launch received (the code before) fails it (applied 2026-10-18: red; reverted)
+    - test_name: test_the_listener_reads_each_signal_s_origin
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux. The real SA_SIGINFO actions of StopSignalListener in the test process: a kill(2) of itself reads as Sent with its own pid; signals queued to itself with rt_tgsigqueueinfo read as Kernel (SI_KERNEL), TreeWide (SI_QUEUE + TREE_SIGNAL) and Sent (an unmarked SI_QUEUE); one record per delivery, and the process does not die by any of them.
+      status: passing 2026-10-23
+      falsifying_mutation: Reading every delivery as sent with kill(2) (the SI_KERNEL and TREE_SIGNAL cases of siginfo_origin disabled) fails it (applied 2026-10-18: red; reverted)
+    - test_name: test_wait_forwards_a_sigterm_sent_to_the_launch_alone_once
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, a real /bin/sh child that notes each signal. wait_for_adopted_agent given a SIGTERM sent to the launch alone forwards it once (the child notes TERM once), returns the child's own code (143 from its trap), stop_signal SIGTERM, and calls the settle callback exactly once.
+      status: passing 2026-10-23
+      falsifying_mutation: Never forwarding (the kill in forward_unless_received replaced by false) fails it (applied 2026-10-18: red, the child noted nothing; reverted)
+    - test_name: test_wait_does_not_forward_a_tree_wide_sigterm
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux. The child is signalled directly, as the supervisor's retirement does, and has noted it before the waiter is handed the launch's tree-wide copy (so a second delivery would be a separate one, not merged with a pending one); the child notes TERM once, the launch exits 143 and the row is settled once.
+      status: passing 2026-10-23
+      falsifying_mutation: Forwarding every signal fails it (applied 2026-10-18: red, TERM noted twice; reverted)
+    - test_name: test_wait_settles_then_kills_an_agent_that_outlives_the_grace
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli. A child that notes a forwarded SIGHUP and keeps running: the settle callback runs after the settle grace and before the exit grace while it still runs, the child is killed after the exit grace, and the launch's code is 128 + SIGKILL.
+      status: passing 2026-10-23
+      falsifying_mutation: Never forwarding fails it (applied 2026-10-18: red, the child noted nothing; reverted). Exiting 128 + the stop signal fails it (applied 2026-10-18: red, 129; reverted)
+    - test_name: test_wait_forwards_sigint_only_when_the_agent_did_not_get_it
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux. A SIGINT sent to the launch alone is forwarded once and the child's exit 3 is the launch's code, the run stopped and settled once; a terminal's SIGINT (kernel, the child shares the group and has noted its own copy) is not forwarded, and a child that then exits 0 leaves the run Succeeded, unsettled by the waiter.
+      status: passing 2026-10-23
+      falsifying_mutation: Never forwarding fails it (applied 2026-10-18: red; reverted). Forwarding every signal fails it (applied 2026-10-18: red, INT noted twice; reverted). Never ending a run as stopped on a SIGINT fails it (applied 2026-10-18: red; reverted). Exiting 128 + the stop signal the launch received (the code before) fails it (applied 2026-10-18: red, the code was 130; reverted)
+    - test_name: test_wait_without_a_signal_returns_the_agents_status
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli. With no signal the waiter returns the child's own code (5), Failed, and settles nothing (the caller settles the outcome).
+      status: passing 2026-10-23
+      negative_control: The baseline the signal cases differ from
+    - test_name: test_stop_run_stops_the_run_after_its_children
+      file: crates/ah-cli/src/run_sessions.rs
+      description: Unit, ah-cli, real SQLite read back through a second connection. RunSessions::stop_run writes the run stopped with an end time, settles a reviewer still running as cancelled and leaves a reviewer that reported its verdict as it was.
+      status: passing 2026-10-18
+      falsifying_mutation: stop_run without settling its children fails it (applied 2026-10-18: red, the running reviewer was not cancelled; reverted)
+    - test_name: test_settle_stopped_launch_session_stops_a_live_row
+      file: crates/ah-cli/src/detach.rs
+      description: Unit, ah-cli, real SQLite. detach::settle_stopped_launch_session writes a live foreground-launch row stopped with an end time and its level (high) kept; without a row handle it writes nothing.
+      status: passing 2026-10-18
+    - test_name: test_settle_stopped_launch_session_keeps_an_operators_status
+      file: crates/ah-cli/src/detach.rs
+      description: Unit, ah-cli, real SQLite. An operator's stopped and an operator's cancelled, written with an end time before the launch was signalled, are kept by settle_stopped_launch_session, status and end time alike.
+      status: passing 2026-10-18
+      falsifying_mutation: Writing stopped over an operator's status (settle_stopped_launch_session without its operator_stopped check) fails it (applied 2026-10-18: red, the end time changed and cancelled became stopped; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_stops_its_agent
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. The ACP fixture of e2e_cli_recorder_wrapped_agent_start_sigterm_stops_agent_and_settles_row, mid-turn (signalled within 4 s of the tool starting, asserted, with the row running and the tool alive), but SIGTERM goes to ah agent start alone (the parent of ah tui acp-client): nothing else delivers it to the agent, so ah tui acp-client dies by it only if the launch forwards it, and the launch's code as the recorder reports it is 128 + SIGTERM (an agent killed after the grace would give 137). The row reads ("high", "stopped") in the daemon database, the daemon that ran mid-turn still runs, and nothing of the recorded tree is left.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Never forwarding fails it (applied 2026-10-18 with ah rebuilt: red, the launch reported 137; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_stops_its_agent
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: The same with SIGHUP to the launch alone: the launch reports 128 + SIGHUP, the row reads ("high", "stopped"), nothing is left.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Never forwarding fails it (applied 2026-10-18 with ah rebuilt: red; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_interrupts_its_agent
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: The same with kill -INT to the launch alone: the agent shares the launch's process group but did not receive this one, so the launch forwards it; ah tui acp-client dies by it, the launch reports 128 + SIGINT and the row reads ("high", "stopped"). (The 6th review found it swallowed: the turn carried on and the row read completed.)
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Never forwarding fails it (applied 2026-10-18 with ah rebuilt: red; reverted). Never ending a run as stopped on a SIGINT fails it (applied 2026-10-18 with ah rebuilt: red, the row read failed; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_ctrl_c_interrupts_its_agent
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: The ACP fixture mid-turn with SIGINT to the recorder, which types ^C into the recorded terminal, whose driver sends SIGINT to its foreground group (ah agent start and ah tui acp-client alike): ah tui acp-client dies by it, the launch reports 128 + SIGINT, the row reads ("high", "stopped") and nothing is left. Whether the launch adds a second delivery cannot be seen here (ah tui acp-client dies by the first); e2e_cli_recorder_wrapped_agent_start_ctrl_c_reaches_the_agent_once counts it.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Never ending a run as stopped on a SIGINT fails it (applied 2026-10-18 with ah rebuilt: red, the row read failed; reverted). Forwarding every signal leaves it green, as it should: ah tui acp-client dies by the first SIGINT
+    - test_name: e2e_cli_recorder_wrapped_agent_start_recorder_sigterm_reaches_the_agent_once
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. A recorder-wrapped interactive ah agent start --agent claude whose claude (AH_CLAUDE_BINARY) is signal-counting-agent, the launch's own child, which counts each SIGTERM / SIGHUP / SIGINT delivery with a sigaction handler (a shell trap merges deliveries) and keeps counting 800 ms after the first; a placeholder key and a dead-end base URL / HTTP(S) proxy, so nothing reaches a provider. SIGTERM to the recorder: the supervisor's tree-wide stop reaches the agent, and the launch does not forward its own copy — the agent counts TERM exactly once; the launch reports the agent's 143; the row reads ("normal", "stopped") with the same daemon running.
+      status: passing 2026-10-23
+      allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
+      falsifying_mutation: Forwarding every signal fails it (applied 2026-10-18 with ah rebuilt, three runs: red each time, TERM counted twice; reverted). Reading every delivery as sent with kill(2) fails it (applied 2026-10-18 with ah rebuilt: red, TERM counted twice; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_ctrl_c_reaches_the_agent_once
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: The counting fixture with SIGINT to the recorder (^C into the recorded terminal): the agent counts INT exactly once, exits 3 on it, and that is the launch's code as the recorder reports it (the agent's own, not 130); the run counts as stopped.
+      status: passing 2026-10-23
+      allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
+      falsifying_mutation: Forwarding every signal fails it (applied 2026-10-18 with ah rebuilt, three runs: red each time, INT counted twice; reverted). Exiting 128 + the stop signal fails it (applied 2026-10-18 with ah rebuilt: red, the launch reported 130; reverted). Never ending a run as stopped on a SIGINT fails it (applied 2026-10-18 with ah rebuilt: red; reverted). Reading every delivery as sent with kill(2) fails it (applied 2026-10-18 with ah rebuilt: red, INT counted twice; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_reaches_the_agent_once
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: The counting fixture with kill -INT to ah agent start alone: forwarded, the agent counts INT exactly once, and the launch's code is the agent's 3, not 130; the run counts as stopped.
+      status: passing 2026-10-23
+      allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
+      falsifying_mutation: Never forwarding fails it (applied 2026-10-18 with ah rebuilt: red, nothing counted; reverted). Exiting 128 + the stop signal fails it (applied 2026-10-18 with ah rebuilt: red, the launch reported 130; reverted). Never ending a run as stopped on a SIGINT fails it (applied 2026-10-18 with ah rebuilt: red; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: The counting fixture: ah session stop <id> (the daemon's REST stop) settles the row stopped with an end time while the launch and its agent run unsignalled (asserted); a later SIGTERM to the launch alone is forwarded (TERM counted once), the launch reports 143, and the row still reads stopped with the operator's ended_at.
+      status: passing 2026-10-23
+      allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
+      falsifying_mutation: Never forwarding fails it (applied 2026-10-18 with ah rebuilt: red; reverted). Writing stopped over an operator's status fails it (applied 2026-10-18 with ah rebuilt: red, the operator's ended_at was replaced; reverted)
+    - test_name: a_forwarding_launcher_skips_only_what_its_command_received
+      file: crates/ah-proc-contain/src/walk/tests.rs
+      description: Unit, ah-proc-contain, Linux. command_received_forwarded_signal, the rule sandbox-core's launcher and ah agent start's wait share: kill(2) and an unmarked queued signal are forwarded; a tree-wide stop (SI_QUEUE + TREE_SIGNAL) is not; a terminal's signal is not to a command in the launcher's group and is to one outside it; a hangup is forwarded by a session-leading launcher, a Ctrl-C is not.
+      status: passing 2026-10-18
+      falsifying_mutation: Answering false for every queued signal fails it, and sandbox-core's only_a_signal_the_command_did_not_receive_itself_is_forwarded with it (applied 2026-10-18: red; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_cold_start_keeps_the_recorders_daemon
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. A fresh fixture (no daemon ever ran: no PID file, no "daemon PID file written" line in any daemon log) with [inbox] default-priority = "high"; ah agent record --session-id <id> --headless --task-manager-socket <the daemon's socket> -- ah agent start ... (mock-agent) runs without a priority warning; afterwards the daemon logs under the fixture hold exactly one "daemon PID file written" line and no "received shutdown signal" line, the PID file names that one daemon and it still runs, and the row reads ("high", "completed") straight from the daemon database.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Restoring the registration's pre-fix daemon start (register_launch_session(..., true), i.e. crate::rest_cli::ensure_local_daemon_started, instead of join_recording_daemon) fails it 3/3 (applied 2026-10-18 with ah rebuilt: red each time, two daemon starts, e.g. [2909862, 2910431]; reverted)
+    - test_name: e2e_cli_local_task_priority_is_stored_and_changeable
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. A local ah task create (no remote server; isolated AH_HOME, daemon and tmux server) with mock-agent from the repository's default-agents opens a task window running ah agent record ... --task-manager-socket <the task manager's socket> -- ah acp client ...; --priority high lists the task's session at high and completed, AH_PRIORITY=low with no flag at low, and with neither (control) at normal; none prints a priority warning; ah session priority <id> urgent changes the first and leaves the second at low.
+      status: passing 2026-10-18 (on 9b36dfdcee, with the upstream fix 932d49c67c: a local ah task create keeps the daemon-client route; it failed 2026-10-17 on 9497ae0b10 because every recorded ACP launch took the direct route to the task manager's tm-<pid>-0.sock, which is gone once ah task create returns)
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      negative_control: With no flag and no AH_PRIORITY the session is normal
+      falsifying_mutation: Writing SessionPriority::default() instead of the resolved level on the local SessionRecord in TaskCreateArgs (crates/ah-cli/src/task.rs) fails it (applied 2026-10-16 with ah rebuilt: red, ("normal", "completed") for the flagged task; reverted)
+    - test_name: e2e_cli_local_task_rejects_unknown_priority
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Same scaffolding with --priority critical and with AH_PRIORITY=critical; each is refused naming the value (the env case with "invalid session priority in the AH_PRIORITY environment variable"), no task window is opened in the fixture's tmux server and no session is listed.
+      status: passing 2026-10-23
+    - test_name: e2e_cli_local_task_claude_no_record_launch_keeps_task_priority
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. A local ah task create --agent claude --priority low, with [inbox] default-priority = "high" in the user layer, opens a task window that runs ah agent record ... --task-manager-socket <the local task manager's socket> -- ah claude --no-record ...; real Claude Code runs there, pinned to the LLM API Proxy test server through ANTHROPIC_BASE_URL with placeholder credentials (forwarded by the task manager's pane environment), with a dead-end HTTPS proxy as a fence against any other endpoint. The session is listed at low and completed (the launch inside, which resolves high from the same configuration, writes nothing over it), the window shows the scenario's answer and no priority warning, and the proxy served Claude Code's requests.
+      status: passing 2026-10-23
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      falsifying_mutation: Making session_record_holder ignore AH_TASK_MANAGER_SOCKET fails it (applied 2026-10-16 with ah rebuilt: red, the window printed "warning: session priority high (from the user configuration layer) is not stored ..."; reverted)
+
+    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands, Linux (the local sandbox it runs is the Linux one: a user-owned systemd scope, namespaces, slirp4netns). The sandboxed twin of e2e_cli_recorder_wrapped_agent_start_stores_configured_priority — ah agent record --session-id <id> --headless --task-manager-socket <the daemon's socket> -- ah agent start --agent acp --acp-agent-cmd "mock-agent ..." --sandbox with [inbox] default-priority = "high" — runs mock-agent without a priority warning and the row reads ("high", "completed") straight from the daemon database (no restart). The 7th review found it ("high", "running"): the launch relaunches itself into its delegated scope and process::exit-ed with the relaunch's status, and the relaunched process found the row and adopted nothing.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: Dropping the settle in AgentStartArgs::acquire_delegated_cgroup_root (the relaunching process's settle_adopted_session_row) fails it (applied 2026-10-23 with ah rebuilt: red, the row was still running 60 s after the recorder exited; reverted)
+    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: The same with mock-agent given a scenario file that does not exist: the recorder reports a non-zero status of the launch, and the row reads ("high", "failed") straight from the daemon database.
+      status: passing 2026-10-23
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+      falsifying_mutation: The same mutation fails it (applied 2026-10-23 with ah rebuilt: red, the row stayed running; reverted)
+    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_stopped
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands, Linux. A recorder-wrapped interactive ah agent start --agent claude --sandbox whose claude is signal-counting-agent, found running inside the sandbox in the process table (the sandbox sees the fixture read-only; mock-agent cannot hold a turn open there, see Deviations). The recorded tree is checked to hold the relaunch (a second ah agent start) and the row to read ("high", "running"). SIGTERM to the outermost ah agent start: the launch stops its scope with it, the recorder reports 128 + SIGTERM, nothing of the recorded tree (the daemon excepted) is left running, the row reads ("high", "stopped") straight from the daemon database, and the daemon that ran before the signal still runs.
+      status: passing 2026-10-23
+      allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
+      falsifying_mutation: The same mutation fails it (applied 2026-10-23 with ah rebuilt: red, the row stayed running; reverted)
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_stopped
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands. The counting claude with --version-sleep-ms 120000 (its version probe writes version.pid and sleeps), recorder-wrapped interactive ah agent start --agent claude. Once the launch probes the version (the probe runs under ah agent start; the row reads ("normal", "running"); the agent was never spawned), SIGTERM to the launch alone: the recorder reports 128 + SIGTERM, the row reads ("normal", "stopped") straight from the daemon database, the agent was never spawned, neither the launch nor the probe is left running, and the daemon that ran before the signal still runs.
+      status: passing 2026-10-23
+      allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
+      falsifying_mutation: Not installing the stop-signal handling before the row is registered (PendingStopSignals::install replaced by an error in settle_unrecorded_launch_priority, i.e. handling installed only at the spawn, as before) fails it (applied 2026-10-23 with ah rebuilt: red, the row was still running 60 s after the recorder exited; reverted)
+    - test_name: test_a_stop_signal_before_the_spawn_ends_the_launch
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux and macOS. A re-run of the test binary installs PendingStopSignals, watches it with no row and sends itself SIGTERM: it dies by SIGTERM. In the test process, a watcher taken over (AdoptedStopSignals::take, once only) no longer acts: the SIGTERM the process then sends itself arrives in the taker's receiver and the process lives.
+      status: passing 2026-10-23
+      negative_control: The taken-over half, in which the same signal does not end the process
+    - test_name: test_a_launch_ends_as_its_agent_did
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli. exit_like, run in a re-run of the test binary (its soft RLIMIT_CORE raised to the hard limit, so a dump is possible) for each agent wait status: SIGTERM, SIGHUP, SIGINT, SIGKILL, a core-dumping SIGSEGV (0x80 set), SIGABRT and SIGQUIT deaths make the re-run die by the same signal (WIFSIGNALED) with no core flag; exit 7 and 0 give 7 and 0.
+      status: passing 2026-10-23
+      falsifying_mutation: exit_like exiting 128 + N for every signal (the code before review 7) fails it (applied 2026-10-23: red, (None, Some(143)) for SIGTERM; reverted). Review 8: the core-dumping exception reinstated (128 + N for SIGSEGV, ...) fails it (applied 2026-10-23 in one build with the other review-8 mutations of other tests: red, (None, Some(139)) for SIGSEGV; reverted); OWN_CORE_LIMIT 0 instead of 1 fails it (applied 2026-10-23: red, "the launch leaves no core of its own (0x8b)", i.e. systemd-coredump was handed the dump and the parent saw WCOREDUMP; reverted)
+    - test_name: test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux and macOS. A re-run of the test binary (core dumps allowed) spawns a real /bin/sh that kills itself with SIGSEGV, then SIGABRT, through die_with_launch, and a control copy directly; it notes both statuses and ends as its agent did (exit_like). The agent's core flag equals the control's (the agent's own dump is untouched; on this host both dump, systemd-coredump), and the launch dies by the same signal without the core flag.
+      status: passing 2026-10-23
+      falsifying_mutation: The core-dumping exception reinstated fails it (applied 2026-10-23: red, launch (None, false) instead of (Some(11), false); reverted); OWN_CORE_LIMIT 0 fails it (applied 2026-10-23: red, launch (Some(11), true); reverted)
+    - test_name: test_the_agent_dies_with_its_launch
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux. A re-run of the test binary spawns sleep 60 through die_with_launch and notes its pid; the test SIGKILLs the re-run, and the sleep is gone (or a zombie) within 10 s.
+      status: passing 2026-10-23
+      falsifying_mutation: die_with_launch a no-op fails it (applied 2026-10-23: red, the orphan was still sleeping, state S; reverted)
+    - test_name: test_a_signal_inherited_ignored_stays_ignored
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux and macOS. With SIGHUP ignored before StopSignalListener::install (as under nohup) it stays ignored; a /bin/sh spawned afterwards survives kill -HUP $$ and prints survived; a SIGHUP to the process leaves no record while a SIGTERM is recorded.
+      status: passing 2026-10-23
+      falsifying_mutation: Registering an action for a signal inherited ignored (the code before) fails it (applied 2026-10-23: red, SIGHUP no longer ignored; reverted)
+    - test_name: test_a_terminal_hangup_is_forwarded_with_its_sigcont
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux. A noting child stopped with SIGSTOP; the waiter, as a session-leading launch, is handed a kernel SIGHUP: the child notes HUP and exits 129 on its own before the exit grace, settled once.
+      status: passing 2026-10-23
+      falsifying_mutation: Never pairing SIGCONT fails it (applied 2026-10-23: red, the child noted nothing and was killed after the grace; reverted)
+    - test_name: test_a_damaged_record_is_dropped_whole
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli. On the handler-to-listener channel a record, a 5-byte short write and a second record read back as exactly the two records (the short one dropped by itself).
+      status: passing 2026-10-23
+      falsifying_mutation: The byte-stream channel read with read_exact (the code before) fails it (applied 2026-10-23: red, the second record read shifted, [1515870810, 346, 256]; reverted)
+    - test_name: test_a_kill_from_the_supervisor_reads_as_tree_wide
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli. The macOS origin rule (killed_by): a kill(2) whose si_pid is the supervisor named by AH_TREE_SIGNAL_SENDER is tree-wide; from another pid, or with no supervisor named, it is sent to the launch alone. test_a_signal_the_agent_received_by_itself_is_not_forwarded now asserts the tree-wide case on every platform.
+      status: passing 2026-10-23
+      falsifying_mutation: Never reading the supervisor's kill as tree-wide fails it (applied 2026-10-23: red, Sent; reverted)
+    - test_name: a_tree_signal_sender_is_a_pid_above_init
+      file: crates/ah-proc-contain/src/walk/tests.rs
+      description: Unit, ah-proc-contain. The AH_TREE_SIGNAL_SENDER value names a supervisor only as a decimal pid above 1 (blanks allowed); empty, signed, 0, 1, non-numeric and out-of-range values name none.
+      status: passing 2026-10-23
+    - test_name: a_recorded_launch_rerun_in_a_branch_view_settles_completed
+      file: crates/ah-cli/tests/branch_exec.rs
+      description: Integration, ah-cli, Linux with unprivileged user namespaces (no ZFS, no fs-snapshots daemon). Inside unshare -Urm two tmpfs "datasets" stand for a source and its clone (STAGE_TWO_DATASETS); from the source, with the branch's variables set, ah agent record --session-id <id> --headless --task-manager-socket <the fixture daemon's> -- ah claude --no-record --no-sandbox, its daemon state (AH_HOME with [inbox] default-priority = "high", database, sockets, tmux socket) on the host filesystem. The launch registers the row, finds itself outside the view and re-runs itself inside it (enter_branch_view); the fake claude reports the clone's HEAD (clone-only: it ran in the view) and waits to be released. While it waits the row reads ("high", "running") and the daemon PID file names a live process. Released, it exits 0; the recorder exits 0, and the row reads ("high", "completed") straight from the daemon database while that same daemon process is alive and still the pid in server.pid (so no daemon restart's startup sweep wrote the status).
+      status: passing 2026-10-23
+      allowed_mocks: a shell-script claude (AH_CLAUDE_BINARY) stands in for the LLM-driven agent
+      falsifying_mutation: Dropping the settle in enter_branch_view fails it (applied 2026-10-23 with ah rebuilt: red, ("high", "running") 30 s after the launch ended; reverted)
+    - test_name: a_recorded_launch_rerun_in_a_branch_view_settles_failed
+      file: crates/ah-cli/tests/branch_exec.rs
+      description: The same with a claude that exits 3 once released: ("high", "failed"); the recorder exits 1 after reporting "Process exited with non-zero status: 3", and the daemon is the same live process.
+      status: passing 2026-10-23
+      allowed_mocks: a shell-script claude stands in for the LLM-driven agent
+      falsifying_mutation: The same mutation fails it (applied 2026-10-23: red, still running; reverted)
+    - test_name: a_recorded_launch_rerun_in_a_branch_view_settles_stopped_on_sigterm
+      file: crates/ah-cli/tests/branch_exec.rs
+      description: The same with a claude that traps SIGTERM and exits 7; once it runs in the clone (row ("high", "running"), daemon PID recorded), SIGTERM to the ah claude the recorder started (found under the recorder in /proc by its argv). The agent receives it once, the recorder exits 1 after reporting "Process exited with non-zero status: 7" (the agent's own code), and the row reads ("high", "stopped") while the daemon that ran is the same live process and still the pid in server.pid.
+      status: passing 2026-10-23
+      allowed_mocks: a shell-script claude stands in for the LLM-driven agent
+      falsifying_mutation: The same mutation fails it (applied 2026-10-23: red, still running; reverted). Reading the stop from the hold alone (TerminationHold::requested, without sandbox_core::process::termination_signal_received_while_forwarding) fails it (applied 2026-10-23: red, ("high", "failed"): the hold does not see a signal sandbox-core forwards while the re-run runs; reverted). Dropping the settle and replacing the daemon once the launch ends (SIGKILL it, then a second ah agent record -- true starts a new one) fails it on the daemon check alone (applied 2026-10-23: the new daemon's startup sweep wrote ("high", "stopped"), so the row check passed, and the daemon read Some(1709162) where Some(1708039) ran; reverted)
+    - test_name: a_recorded_launch_in_its_own_zfs_clone_settles_completed
+      file: crates/ah-cli/tests/branch_exec.rs
+      description: Integration, ah-cli, ZFS. The recorder-wrapped ah claude --fs-snapshots zfs --working-copy cow-overlay --no-record --no-sandbox in a repository on the AH_test_zfs dataset: the provider makes a clone, the launch re-runs itself in its view (settle_launch_workspace) and removes it afterwards. Once the claude runs the row reads ("high", "running") and the daemon PID file names a live process; released, the claude exits 0, the recorder exits 0, the row reads ("high", "completed") while that same daemon process is alive and still the pid in server.pid, and no dataset is left behind. Twins a_recorded_launch_in_its_own_zfs_clone_settles_failed (exit 3: "failed", the recorder exits 1 reporting the 3) and a_recorded_launch_in_its_own_zfs_clone_settles_stopped_on_sigterm (SIGTERM to the launch; the claude receives it once, traps it and exits 7: "stopped", the recorder exits 1 reporting the 7), with the same daemon check.
+      status: pending (written 2026-10-23, not run: this worktree's ah-fs-snapshots-daemon is down and starting it needs sudo; the cells skip without a reachable daemon)
+      allowed_mocks: a shell-script claude stands in for the LLM-driven agent
+      falsifying_mutation: Dropping the settle in settle_launch_workspace should fail all three (not applied: not runnable here)
+    - test_name: test_a_rerun_settles_the_row_from_how_it_ended
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, no daemon. RerunOutcome::settle — the one function the Linux --sandbox relaunch and both branch-view re-run sites settle the row with — against real SQLite rows registered as a launch registers them: exit 0 completed; exit 3, a death by SIGKILL (the relaunched copy killed), by SIGTERM unasked, and a core-dumping SIGSEGV failed; exit 7 after SIGTERM, SIGTERM after SIGTERM, exit 0 after SIGHUP, SIGQUIT after SIGQUIT and 130 after SIGINT stopped; exit 0 after SIGINT completed. Without a row nothing is written.
+      status: passing 2026-10-23
+    - test_name: test_a_sandbox_relaunch_reads_as_a_rerun_outcome
+      file: crates/ah-cli/src/sandbox.rs
+      description: Unit, ah-cli, Linux. DelegatedRelaunchEnd::outcome: Exited(0) / Exited(3) are those codes with no stop (completed / failed), Signalled(SIGKILL) is a death by SIGKILL with no stop (failed; the launch then dies by SIGKILL through exit_like), Stopped(SIGTERM) is a death by SIGTERM with that stop (stopped).
+      status: passing 2026-10-23
+      falsifying_mutation: Reading Signalled(N) as a stop fails it (applied 2026-10-23: red, (Some(9), None, Some(9)); reverted)
+    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed
+      file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
+      description: Higher layer, launcher-commands, Linux. The sandboxed SIGTERM test's scaffolding, but SIGKILL to the relaunched ah agent start (the one whose parent is an ah agent start) instead of a signal to the launch: the launch terminates the scope, settles the row ("high", "failed") and dies by SIGKILL (the recorder reports 128 + SIGKILL), nothing of the recorded tree is left running, and the daemon that ran before still runs.
+      status: passing 2026-10-23
+      allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
+      falsifying_mutation: Reading Signalled(N) as a stop fails it (applied 2026-10-23 with ah rebuilt: red, ("high", "stopped"); reverted)
+    - test_name: test_an_agent_whose_launch_died_before_its_prctl_kills_itself
+      file: crates/ah-cli/src/agent/launch_wait/tests.rs
+      description: Unit, ah-cli, Linux. A re-run of the test binary spawns sleep 60 through die_with_launch with an earlier pre_exec step that notes the child's pid and holds it (between fork and its prctl) until its launch is gone; the test SIGKILLs the re-run while it is blocked in spawn. The child then sets PR_SET_PDEATHSIG too late, finds its parent is no longer the launch and kills itself: it is gone (or a zombie) within 10 s.
+      status: passing 2026-10-23
+      falsifying_mutation: Dropping the getppid check in die_with_launch fails it (applied 2026-10-23: red, state S, command "sleep 60"; reverted)
+    - test_name: test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_its_re_run
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Unit, ah-cli, Linux and macOS. LaunchAdoption::after_registration with real PendingStopSignals and no row (the registration failed), handed to AgentStartArgs (hand_to): take_launch_stop_signals — what the sandbox relaunch and both branch-view re-runs call — takes the handling over (once), and a real SIGTERM to the process arrives in the taker's receiver while the process lives (the watcher no longer acts).
+      status: passing 2026-10-23
+      falsifying_mutation: Handing the handling to the run only with a row (as before: through AdoptedRowLocation) fails it (applied 2026-10-23: red, "the re-run site takes the handling over with no row"; reverted)
+    - test_name: test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Unit, ah-cli, Unix. With AH_TREE_SIGNAL_SENDER=4242 the launch reads the supervisor (tree_signal_sender is 4242), and after the production scrub_internal_env_vars the variable is gone.
+      status: passing 2026-10-23
+      falsifying_mutation: Removing it from INTERNAL_ENV_VARS fails it (applied 2026-10-23: red, Some("4242"); reverted)
+    - test_name: the_tree_signal_sender_never_reaches_an_acp_agent
+      file: crates/ah-core/src/agent_paths.rs
+      description: Unit, ah-core, Unix. ACP_AGENT_FORBIDDEN_ENV_KEYS — stripped by the ACP client's override filter and at the vendor spawn (ah_agents::agent_init, whose vendor-environment regression iterates the list) — holds ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV.
+      status: passing 2026-10-23
+      falsifying_mutation: Removing it from the list fails it (applied 2026-10-23: red; reverted)
+    - test_name: the_first_signal_received_while_forwarding_is_kept
+      file: crates/ah-proc-contain/src/forward_signals.rs
+      description: Unit, sandbox-core, Linux, through the real handler. With a counting shell as the command, a kernel SIGINT (not forwarded: the command had it) is recorded, a later kill(2) SIGTERM is forwarded but the first stays recorded, it is kept after the forwarding is dropped, and a new forwarding starts with none.
+      status: passing 2026-10-23
+      falsifying_mutation: Not recording the received signal in the handler fails it (applied 2026-10-23: red, None instead of Some(SIGINT); reverted)
+
+*** Implementation Details
+    - Domain: =SessionPriority= (crates/ah-domain-types/src/session_priority.rs) is declared urgent first; =Ord= is derived from the declaration index through =rank()=, so =Urgent > High > Normal > Low= and a descending sort is the inbox order. Serde, =FromStr=, clap =ValueEnum= and the SSZ tag all use the lower-case spelling / declaration index. =SessionEvent::PriorityChanged { from, to, by, ts }= is the domain event; the contract has =SessionEvent::PriorityChanged(SessionPriorityChangedEvent)= appended as the last SSZ union variant so existing indices are unchanged. Every exhaustive match over either enum (bridges in ah-core, ah-acp-bridge, ah-agents, ah-tui, ah-cli, ah-rest-mock-client, ah-rest-server and the e2e harnesses) handles it.
+    - Storage: migration =20261023000200_session_priority= (SQLite and PostgreSQL) adds =sessions.priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN (...))=; existing rows read as =normal=. =SessionRecord.priority= is typed; every session SELECT/INSERT/UPDATE carries the column; =SessionStore::update_priority= writes the column alone. The migration manifest and its pinned hash were appended (append-only policy).
+    - Lost-update guard: lifecycle writers hold copies of a session across awaits, so =DatabaseSessionStore::update_session= keeps the stored priority from the durable row and =merge_cached_session_with_persisted= takes the row's level; a change is written only through the new =SessionStore::set_session_priority= (DB override writes the column and the cached copy). The trait default (read-modify-write) serves the in-memory and mock stores.
+    - REST: =PATCH /api/v1/sessions/{id}= (=PUT= kept as an alias of the previously reserved route) takes =UpdateSessionRequest { priority }= with =deny_unknown_fields=; a body that fails to parse (unknown level, unknown field) is mapped from axum's 422 to 400; an empty body is 400; an unchanged level records nothing; a change records =priority_changed= through =add_session_event= (persisted + broadcast) with =by= = the authenticated user id or =user=. A session resolvable only from its recording (no row, not cached) answers 409; a store failure answers 500. =Session.priority= is always serialized (=serde(default)= on read). OpenAPI: the path is in the server's =ApiDoc=; =SessionPriority=, =SessionPriorityChangedEvent= and =UpdateSessionRequest= are in the contract schema and public-repo/api/openapi.json was regenerated.
+    - Creation and inheritance: =models::creation_priority= resolves request level, else the =parentSessionId= session's level, else normal, and is used by both stores' =create_session= and by every =create_task= path (including the row the handler UPSERTs over the store's). =POST /sessions/{id}/branch= copies the parent's level; SDK sub-sessions take the spawning session's (first parent / continues-from, else the task's first session); recorded asks take the task's; =short_lived_fork_record= copies the parent row's level; remote delegation forwards the session's level.
+    - CLI: =crate::session_priority::resolve_session_priority= reads =--priority=, then =AH_PRIORITY= (top-level =priority= in the env layer) and =[inbox] default-priority= from =Provenance::changes=, validating every layer and naming the layer of an invalid value. =[inbox] default-priority= is a plain string in =SchemaRoot= (=ah_config_types::inbox::InboxConfig=) so a misspelled level reaches the resolver instead of making its whole file fail schema validation. =ah task create= sends the resolved level on =CreateTaskRequest= (server route) and on its local =SessionRecord=; =ah agent start= sends it on the Direct API request; =ah session new= and the direct launchers resolve it once before the detach decision and write it back into the flag; detached launches record it on the registered session row (=DetachableWork.priority= → =LaunchRunDescriptor.priority=). =ah session priority <id> <level>= calls =RestClient::update_session_priority=; =ah session show= prints the level. =resolve_session_priority_with_source= also returns the layer that chose the level (the same exact phrases its errors use), for the not-stored warning.
+    - Where local launches are recorded (investigated 2026-10-15, after review): a recorded foreground launch (=ah <agent>= / =ah session new= without =--detach=, the default) minted its id in =run_with_recording= and had no session row; its recorder streams events to the daemon (=DaemonSessionClient= → the =task_manager_sock= reader in =ah_rest_server::executor=), and =list_sessions= / =require_tenant_session= reconstruct it from those events and its recording (=legacy_session_material_exists=, =append_legacy_recording_sessions=), so it appears in =ah session list= and the WebUI — but =PATCH= answered 409. A =--no-record= launch and a standalone =ah agent start= (no =AH_TASK_MANAGER_SOCKET=, no Direct API) contact no daemon and write no recording: measured with mock-agent, =ah session list= stays empty and =ah session show <acp id>= is 404. =ah agent start= with a socket runs inside a session its socket's owner (recorder, local task manager, daemon executor) created.
+    - Chosen: a recorded foreground launch now registers its session row before the recorder starts, through the same registrar the detached launcher uses (=crate::detach::register_launch_session=, factored out of =hand_off=; role =foreground-launch=, which =final_task_status_from_session_records= treats as a CLI run parent like =detached-launch=). The local daemon is started first only when the recorder will dial it (not for =--no-monitoring=, whose launch must not leave a daemon behind). When the recorder returns, =settle_launch_session= writes the row's terminal state (an operator's =stopped= is kept; the daemon also settles it on a clean recorder drain); no report or =session.finished= is published for a foreground run. The recorder's =--no-record= child is told its row exists through =AH_LAUNCH_SESSION_REGISTERED= (scrubbed from the agent's environment). Every path validates every layer first.
+    - Unrecorded launches (fixed 2026-10-15 after the second review: the =--no-record= check ignored =AH_TASK_MANAGER_SOCKET=/=AH_SESSION_ID=, so every agent a local task manager or the daemon's executor starts — =ah agent record --session-id <id> --task-manager-socket … -- ah <agent> --no-record …= (crates/ah-core/src/agent_executor.rs) — warned "is not stored" under a configured default or inherited =AH_PRIORITY= while its session was listed with the level). Both unrecorded launch commands — the launchers' =--no-record= path and the =ah agent start= dispatch (=settle_local_session_priority=, called from the dispatch so the launchers' in-process use of =AgentStartArgs::run= is not judged twice) — now act on one answer, =crate::session_priority::session_record_holder=: a Direct API base URL (the remote server), a detached child or =AH_LAUNCH_SESSION_REGISTERED= (the launcher), or a task-manager socket (=AH_TASK_MANAGER_SOCKET=, which the recorder exports with =AH_SESSION_ID= exactly when it reports to a task manager, or =ah agent start --task-manager-socket=); nothing else holds a record, and only then is =warning: session priority <level> (from <layer>) is not stored: …= printed. Under a task manager, =settle_unrecorded_launch_priority= reads the daemon database when the socket is the local daemon's (=task_manager_socket_path()=): a bare =ah agent record= writes no row (its session was listed at =normal=, reconstructed from its events), so the launch registers one with its level through =register_launch_session= (role =foreground-launch=) and settles it when the agent returns; an existing row (the daemon's executor's) is left alone. A local task manager's own socket is never treated as the daemon's, because =ah task create= writes its row only after the task's window is launched and a launch-side "register if absent" would race it. With a task manager, only an explicit =--priority= the record does not carry is reported (as not applied).
+    - Launch latency without a daemon (fixed 2026-10-15 after the second review): the foreground registration starts the daemon first (=ensure_local_daemon_started=), and when that fails its recorder's =DaemonSessionClient= used to run the same failing discovery again before its first event, so a launch whose daemon cannot start waited twice. =register_launch_session= now returns a =LaunchRegistration= that says how long the failed start took; the launcher puts it in =RecordArgs::daemon_unreachable_after= (=#[arg(skip)]=, in-process only) and the recorder opens its client with =DaemonSessionClient::defer_discovery_after_failure=, i.e. inside the backoff window its own failure would have opened (later sends retry once the window passes; =close= does not wait it out). With a daemon available nothing changes. Measured with mock-agent in a fixture whose daemon cannot bind its control socket (socket path over the limit), three foreground =ah session new= runs each, each binary in a fresh fixture of the same path length: before the fix 61.5 / 67.2 / 56.1 s (the launch's start attempt, ~24 s, then the recorder's, ~32 s), after 28.7 / 32.1 / 29.0 s, and base (the commit before M0, built from =git archive HEAD=) 28.8 / 31.3 / 29.5 s.
+    - Settling the row an unrecorded launch registers (fixed 2026-10-16 after the third review, which found no test of =AdoptedSessionRow::settle=; asserting the row's status found it never took effect): =ah agent start= with a task-manager socket =exec=s the agent and the launchers' =--no-record= path ends in =AgentStartArgs::run='s =process::exit=, so neither returned to the caller holding the =AdoptedSessionRow=; and that run scrubs =AH_HOME= / =AH_DAEMON_DB_PATH= from its own environment (=INTERNAL_ENV_VARS=), so a settle that reopened the database by environment updated another database. The row stayed =running= (the list showed the recording's =completed=, and the next daemon's startup sweep turned it =stopped=). Now the launch hands =AgentStartArgs::adopted_session_row= (=#[arg(skip)]=) an =AdoptedRowLocation= — the session id and the database file the row was written to (=RunSessions::database_path=) — and while it is set =ah agent start= spawns and waits for the agent instead of =exec=ing it and settles the row (=crate::session_priority::settle_adopted_session_row=) before =process::exit=, on the plain and the desktop spawn-wait paths; a run that returns is still settled by the dispatch through =AdoptedSessionRow::settle=.
+    - Reading the row before adopting it (2026-10-16): =RunSessions::run_priority= returns =Result<Option<_>>=, and =settle_unrecorded_launch_priority= classifies the lookup (=DaemonRow::{Stored, Absent, Unreadable}=); only =Absent= registers. A read error is logged and nothing is written, because =register_launch= is a full upsert and would overwrite a row that exists but could not be read.
+    - Local =ah task create= (2026-10-16): the local path writes the resolved level on the =SessionRecord= it creates after its task window is launched (crates/ah-cli/src/task.rs). A launch inside the window — =ah acp client= for an ACP agent, =ah claude --no-record= for Claude — reports to the local task manager's socket (=tm-<pid>-0.sock=), which is not the daemon's, so it registers nothing and, with no explicit =--priority=, prints nothing; both e2e tests above check this rather than reasoning from the socket's owner. The launcher-commands fixture now isolates its tmux server (=TMUX_TEST_SOCKET=), scrubs the developer's =CLAUDE_*= / =ANTHROPIC_*= variables, and stops its daemon by the PID file on drop (it called =ah daemon stop=, which does not exist, so each fixture's daemon was left to the suite wrapper's exit cleanup).
+    - Carried onto agents 9497ae0b10 (2026-10-17; the work was based on f4b4fc7c59). Migration renumbered from =20261014000001_session_priority= to =20261017000001_session_priority= (SQLite and PostgreSQL, up and down; comment-only change inside, checksums unchanged): agents had meanwhile added =20261014000001_workspace_feed= (the same version) and =20261015000001= … =20261016900001=, so the old number would have collided and sorted below migrations existing databases have already applied. Its two manifest lines were appended after agents' entries in each directory and the pinned manifest hash moved with them. Integration with what agents added: =SessionRecord= gained the account-affinity columns (RAR4), so =priority= is the last column of every session SELECT/INSERT/upsert after =history_exposed_repositories= and =SessionRecord::new= starts at =normal=; the REST =SessionEvent= gained =SessionWaitingForRateLimitReset=, =SessionRateLimitWaitCompleted= and =SessionAccountSwitched= (RAR5), so =PriorityChanged= is still appended after them, and every match over the domain enum's new =SessionAccount= variant also handles =PriorityChanged=; =CreateTaskRequest.execution_profile= (WA5) arrived with =ah_execution_profiles::normalize=, whose exhaustive split classifies =priority= as caller-owned input (=TaskLaunchInput.priority=, specs/Execution-Profiles.md) and whose corpus test now sets it; the hosted-placement refactor (=hosted_task_session=, =task_session_record=, the ACP =session/new= hosted path) takes the level resolved by =creation_priority=; the detached launcher's new launch facts read the workspace =register_launch_session= resolved (=LaunchRegistration::workspace=); the recorder's daemon client is wrapped in =DaemonEventForwarder= and still opened with =daemon_unreachable_after=; =ah agent start='s tests moved to =start_tests.rs=.
+    - Carried onto 9b36dfdcee (2026-10-18: origin/agents 01d0758ea2 plus the upstream fix 932d49c67c, recorded ACP metadata routed only to the daemon socket, and 9b36dfdcee). The five conflicts (start.rs, start_tests.rs, vm_provisioning.rs, common_agent_flags.rs and the launcher-commands Cargo.toml) were all additions side by side: =AgentStartArgs= keeps both the upstream =proxy_note= and M0's =adopted_session_row= (and every struct literal sets both), and the e2e manifest lists =launcher_acp_recorded_route= beside =launcher_task_priority= and =launcher_session_priority=.
+    - Merged with origin/agents 7758346af2 (2026-10-23). Migration renumbered again, from =20261017000001_session_priority= to =20261023000200_session_priority= (SQLite and PostgreSQL, up and down; only the down files' comment changed, checksums unchanged): agents had added =20261017000100= … =20261023000100=, which existing databases have applied, and the runner refuses a pending migration numbered below an applied one. Its manifest lines moved after agents' entries in each directory and the pinned manifest hash moved with them. Conflicts, all integrated side by side: sandbox-core's =forward_signals= moved to =ah_proc_contain::forward_signals= (M0's =termination_signal_received_while_forwarding= and the shared =walk::command_received_forwarded_signal= rule moved with it, =sandbox_core::process= still re-exports the function); =AgentStartArgs= keeps M0's =adopted_session_row= / =launch_stop_signals= beside agents' =remote_llm_proxy= / =passthrough_args=, and the launcher hands =passthrough_args= over before =adopted.hand_to=; =run_prepared_command_and_exit= waits through =LaunchWait= when the launch has an adopted row (it forwards the stop signals and makes the agent die with it itself) and otherwise runs the command as agents' Linux stand-in (=run_as_stand_in=); the =exec= path is skipped for an adopted row as well as for agents' remote LLM proxy and host-home projection; the AHR event-tag mapping moved to =ah_recorder::format::session_event_kind_tag=, which now maps =PriorityChanged= to session info; =task_session_record= takes both the level and agents' =repo_id=.
+    - Sub-session spawn stack (2026-10-17): on the new base the spawning session's priority lookup, held inline in =create_sub_session_admitted='s future, overflowed a test thread's stack (=handlers::sdk::tests::a_continuation_inherits_its_predecessors_workspace_only_after_its_turn= aborted; it passes on agents itself). The lookup is now its own =spawner_session_priority=, awaited boxed. On 9b36dfdcee (2026-10-18) the same test overflowed again with the lookup boxed (it passes on 9b36dfdcee itself), so =create_sub_session= now also awaits =create_sub_session_admitted= boxed, as the task-graph scheduler's call in operations.rs already did.
+    - A stopped spawn-and-wait launch (fixed 2026-10-18 after the 5th review, which found the previous note here false: with the daemon already up the row read ("high", "running") 60 s after the recorder exited, and in the test it reached stopped only through a daemon restart's startup sweep, mark_running_sessions_stopped in crates/ah-cli/src/daemon/runtime.rs, the restart being the cold-start race below; the test itself had not interrupted the agent mid-turn, since mock-agent's ACP path ignores relativeTime). =ah agent start= with an adopted row now spawns and waits for its agent through =LaunchWait= (crates/ah-cli/src/agent/launch_wait.rs), prepared before the spawn so no stop signal is lost while the agent starts, and keeps what a caller observes under =exec= (specified in specs/CLI/server.md, =ah agent start= → "Signals and exit status"; fixed again 2026-10-18 after the 6th review, which found =kill -INT= to the launch alone swallowed, the launch's code =128 + signal= instead of the agent's, and the recorder's =SIGTERM= delivered to =ah tui acp-client= twice). Its =SA_SIGINFO= actions (=signal_hook_registry::register_sigaction=, beside any =tokio::signal= ones) record each delivery's origin; the launch forwards a =SIGTERM= / =SIGHUP= / =SIGINT= once unless the agent received it too, by the rule every forwarding launcher follows, now shared from =ah_proc_contain::walk::command_received_forwarded_signal= (=sandbox-core='s =forward_signals= uses it too): not a terminal's Ctrl-C to the foreground group the agent shares, not the recorder supervisor's tree-wide stop (=SI_QUEUE= marked =TREE_SIGNAL=), but every =kill(2)=. On =SIGTERM= / =SIGHUP= it settles the row =stopped= when the agent exits or after 1 s (=StopGrace::settle=: the recorder's PTY supervisor retires its tree with a 2 s grace before =SIGKILL=), whichever is first (=AdoptedRunEnd::Stopped= → =settle_stopped_launch_session= → =RunSessions::stop_run=; an operator's =stopped= / =stopping= / =cancelled= is kept), and kills an agent still running after 10 s. A =SIGINT= ends the run as =stopped= only if the agent then exits unsuccessfully. The launch exits with the code the agent's own status gives (its code, or =128 + N= for a death by signal =N=), as under =exec=. A launch killed outright (=SIGKILL=) settles nothing: its row stays =running= until the next daemon's startup sweep reads it as =stopped=, which remains the backstop for that case. An agent that fails on its own is settled =failed= by the launch; the recorder reports the launch's non-zero code ("Process exited with non-zero status: N") and exits 1.
+    - Cold start under a recorder (fixed 2026-10-18 after the 5th review): the row registration of a recorder-wrapped unrecorded launch started the daemon with =ensure_local_daemon_started=, whose strict payload-version match read the daemon the recorder had just started (=daemon serve=, which records the plain package version) as a stale build and terminated it about 30 ms after it signalled readiness (=terminate_unreachable_daemon= in crates/ah-server/src/client.rs), then started a second one. =settle_unrecorded_launch_priority= now joins the recorder's daemon instead (=join_recording_daemon=): it runs the recorder's own discovery, =ah_tui::record::recording_daemon_ensure_options= (the same PID file, control socket and =daemon serve= command, no expected version), under the same per-PID-file spawn lock, so whichever of the two gets the lock first starts the daemon and the other joins it; the row is then written with =register_launch_session(..., false)=. The upstream route decision (=recorded_acp_requests_direct_route= / =daemon_task_manager_socket_candidates=, in =AgentStartArgs::run=, before =scrub_internal_env_vars=) runs after this registration (the dispatch calls =settle_local_session_priority= before =run=), so it sees the daemon the recorder serves.
+    - Review 7 (2026-10-23). (1) A Linux =--sandbox= launch never settled its adopted row, normal end included: =acquire_delegated_cgroup_root= relaunches the launch through =systemd-run --user --scope= into a delegated scope and =process::exit=s with the relaunch's status (=relaunch_in_delegated_scope=), and the relaunched =ah agent start= finds the row already written (=DaemonRow::Stored=) and adopts nothing — confirmed by a probe's process tree (=ah agent start= → =ah agent start= → sandbox) and its row ("high", "running") after the recorder exited 0; the review's lead (the launch attached to the sandbox cgroup, =sandbox.stop()=) was not it. Now =crate::sandbox::acquire_delegated_scope= returns how the relaunch ended (=DelegatedScope::Relaunched(DelegatedRelaunchEnd)=: =Exited(code)=, =Signalled(N)=, or =Stopped(N)= when this process received a stop signal and terminated the scope with it), and =AgentStartArgs::acquire_delegated_cgroup_root= settles the adopted row from it (=completed= / =failed= / =stopped=) before ending as the relaunch did (=DelegatedRelaunchEnd::exit=); =acquire_delegated_cgroup_root()= keeps its exiting behaviour for its other callers. (2) Stop signals are handled from before the row is registered: =settle_unrecorded_launch_priority= installs =launch_wait::PendingStopSignals= before =join_recording_daemon= / =register_launch_session=, and once the row exists =watch= starts a task that, on a stop signal, settles the row =stopped= and ends the launch by the signal (=stop_before_spawn=); with no row (registration failed) it just ends the launch by the signal. The launch takes the handling over (=AdoptedStopSignals::take=, carried in =AdoptedRowLocation=) in =LaunchWait::prepare= (which then checks for a signal already pending before it spawns), before the sandbox relaunch (whose loop also reads a signal queued there), before a branch-view re-run (whose termination hold acts from then on), and in =AdoptedSessionRow::settle=. (3) macOS: the command supervisor exports =AH_TREE_SIGNAL_SENDER= (its pid) to its command, and the launch reads a =kill(2)= from that pid (=si_pid=, filled in by the kernel) as =SignalOrigin::TreeWide=; every signal the supervisor sends its tree is a retirement of the whole tree, so this is sound (the alternative, treating the parent's =kill(2)= as tree-wide, would swallow =timeout ah agent start='s). (7) =LaunchWait= exec-equivalence: signals inherited ignored are not handled (=is_ignored=); a forwarded kernel hangup to a session-leading launch is followed by =SIGCONT= (Linux); the launch ends as the agent did (=WaitedAgent::exit= → =exit_like=: the agent's code, or =die_by= its signal — default action, unblocked, raised; core-dumping signals exited =128 + N= until review 8, below); the records travel over a =UnixDatagram= pair (whole datagrams; macOS has no =AF_UNIX= =SOCK_SEQPACKET=); the agent is spawned with =PR_SET_PDEATHSIG= =SIGKILL= and a =getppid= check (=die_with_launch=), documented as absent on macOS. Still not settled after review 7: a macOS =--sandbox= launch (=exec=s into Seatbelt) and a branch-view re-run (the branch-view re-run is settled since review 8, below). The e2e process lookups use POSIX =ps= (=ps_field=, =descendants_of=) instead of =/proc=; the sandbox tests are =cfg(target_os = "linux")=.
+
+    - Review 8 (2026-10-23). (1) Branch-view re-runs settled nothing: a default =ah agent start= whose provider made a ZFS/Btrfs clone (=settle_launch_workspace=) and a launch in an existing branch view (=--branch=, or an inherited branch: =enter_branch_view=) re-ran themselves in the view (=rerun_in_bound_view= → =branch_context::reexec_in_bound_view=) and exited like the re-run, which found the row and adopted nothing. Both now settle the row before exiting through one function shared with the Linux =--sandbox= relaunch, =launch_wait::RerunOutcome= (the re-run's wait status and the stop signal the launch received; =run_end=: =stopped= on a stop signal unless a =SIGINT= the run survived, else =completed= / =failed=, a re-run's own signal death =failed=; =settle=): =reexec_in_bound_view= returns it, and =DelegatedRelaunchEnd::outcome= converts the sandbox relaunch's end into it. The stop signal of a branch-view re-run cannot come from =TerminationHold::requested= alone: while the re-run runs, =sandbox-core='s forwarding handler replaces the hold's, so a forwarded =SIGTERM= was invisible to it (measured: the staged =SIGTERM= cell read =failed= without it). =sandbox-core= now records the first signal the launcher received while forwarding (=sandbox_core::process::termination_signal_received_while_forwarding=), and the launch reads that, else the hold's, before tearing down leftovers. The settle happens once the re-run returned a status, before the clone is removed; a re-run that never produced a status is an error the dispatch settles =failed=. The inner copy adopts nothing (row already written), so nothing is settled twice. The staged tests run the =enter_branch_view= shape without ZFS (=branch_exec.rs='s unprivileged namespace fixture); the fresh-clone shape needs the ZFS dataset and the fs-snapshots daemon. (2) Core-dumping signals are re-raised too: =die_by= first lowers the launch's own soft =RLIMIT_CORE= to 1 (=forgo_own_core_dump=, 0 when the hard limit is 0). 1, not 0: with a piped =core_pattern= (this host: systemd-coredump) the kernel ignores the limit and runs the handler at 0, which logs the launch as crashed and lets the parent see =WCOREDUMP= (measured: OWN_CORE_LIMIT 0 made the parent see 0x8b); exactly 1 is the kernel's marker for "do not pipe" (=umh_coredump_setup=), and no ELF core fits in 1 byte for a file pattern; on macOS any limit below the process's size suppresses the dump. The agent's own limit is not touched, so its core dump is as before (measured: the agent and a control both dumped). =branch_context::exit_like= and the sandbox relaunch's =DelegatedRelaunchEnd::exit= (which used =emulate_default_handler=) now end through =launch_wait::exit_like= too. (3) =AH_TREE_SIGNAL_SENDER= is in =INTERNAL_ENV_VARS= and =ACP_AGENT_FORBIDDEN_ENV_KEYS= (spelled out: =ah_proc_contain::walk= is Unix-only; tests pin the spelling); the launch reads it when it installs its handling, before the scrub. (4) The stop-signal handling is carried apart from the row: =settle_unrecorded_launch_priority= returns =LaunchAdoption= (the row if registered, and the handling installed before the registration, row or no row), =hand_to= sets =AgentStartArgs::adopted_session_row= and =AgentStartArgs::launch_stop_signals=, and the sandbox relaunch and both branch-view re-runs take it over through =take_launch_stop_signals=, so a failed registration's watcher no longer ends the launch by =die_by= before the relaunch stops its scope or the hold tears the view down. (6) The OpenAPI drift (=test_generated_openapi_output_validates_current_contract_types=, =verify_extras_request_carries_structured_with=) and =default_model_ids_have_one_source_of_truth= fail on base 9b36dfdcee too (run 2026-10-23 in a base worktree): the generated schema differs from public-repo/api/openapi.json by the same RAR6 additions (=llmPolicy=, =configuredAccounts=, =PreviewConfiguredAccount=) on base and here, and every M0 addition is in the committed file, so it was not regenerated.
+
+*** Key Source Files
+    - crates/ah-domain-types/src/session_priority.rs - =SessionPriority=, ordering, parsing; unit test
+    - crates/ah-domain-types/src/session_event.rs - =SessionEvent::PriorityChanged=
+    - crates/ah-rest-api-contract/src/types.rs - =SessionPriorityChangedEvent=, contract event variant, =Session.priority=, =CreateTaskRequest.priority=, =UpdateSessionRequest=
+    - crates/ah-local-db/migrations/20261023000200_session_priority.up.sql - the column (PostgreSQL copy under migrations/postgres/)
+    - crates/ah-local-db/src/models.rs - =SessionRecord.priority=, SQL, =update_priority=; DB unit test
+    - crates/ah-rest-server/src/models.rs - =creation_priority=, =set_session_priority=, update/merge guards
+    - crates/ah-rest-server/src/handlers/sessions.rs - =update_session= (PATCH), branch inheritance
+    - crates/ah-rest-server/src/handlers/tasks.rs - creation priority on every task path
+    - crates/ah-rest-server/src/handlers/sdk.rs - sub-session inheritance
+    - crates/ah-execution-profiles/src/normalize.rs - =priority= as caller-owned launch input (=TaskLaunchInput.priority=)
+    - crates/ah-rest-server/tests/session_priority_rest.rs - REST acceptance and rejection tests
+    - crates/ah-config-types/src/inbox.rs - =[inbox]= schema section
+    - crates/ah-cli/src/session_priority.rs - precedence resolver; unit test; =session_record_holder= / =settle_unrecorded_launch_priority= (returning =LaunchAdoption=), the one answer both unrecorded launch commands act on
+    - crates/ah-cli/src/session_cmd.rs - =ah session priority=, priority line in =ah session show=
+    - crates/ah-cli/src/task.rs - =--priority= on =ah task create=
+    - crates/ah-cli/src/agent_launchers.rs - resolution for =ah session new= and the direct launchers; foreground row registration and settlement in =run_with_recording= (handing a failed daemon start to the recorder); the =--no-record= path
+    - crates/ah-cli/src/detach.rs - =register_launch_session= (=LaunchRegistration=) / =settle_launch_session=, shared by the detached, foreground and recorder-wrapped launches
+    - crates/ah-cli/src/agent/start.rs - =settle_local_session_priority= for the =ah agent start= command; =adopted_session_row= (spawn-wait instead of =exec=, settle before =process::exit=)
+    - crates/ah-cli/src/agent/launch_wait.rs - =LaunchWait= / =wait_for_adopted_agent= / =WaitedAgent=: how a launch with an adopted row waits for its agent (stop-signal forwarding, exit status, settling the row =stopped=); =PendingStopSignals= / =AdoptedStopSignals= (stop signals before the spawn), =RerunOutcome= (how a re-run ended, for the row), =exit_like= / =die_by= / =forgo_own_core_dump=, =die_with_launch=; unit tests in launch_wait/tests.rs
+    - crates/ah-cli/src/sandbox.rs - =acquire_delegated_scope= / =DelegatedRelaunchEnd= (=outcome=): how the Linux sandbox relaunch ended, for the adopted row
+    - crates/ah-cli/src/branch_context.rs - =reexec_in_bound_view= returns the branch-view re-run's =RerunOutcome=; =exit_like= delegates to =launch_wait::exit_like=
+    - crates/ah-proc-contain/src/forward_signals.rs - =termination_signal_received_while_forwarding=: the stop a forwarding launcher was sent
+    - crates/ah-core/src/agent_paths.rs - =ACP_AGENT_FORBIDDEN_ENV_KEYS= (=AH_TREE_SIGNAL_SENDER=)
+    - crates/ah-cli/tests/branch_exec.rs - the recorder-wrapped branch-view re-run cells (staged, and ZFS)
+    - crates/ah-proc-contain/src/command_supervisor.rs - =AH_TREE_SIGNAL_SENDER= (macOS)
+    - crates/ah-proc-contain/src/walk.rs - =command_received_forwarded_signal=, the forwarding rule =LaunchWait= shares with crates/ah-proc-contain/src/forward_signals.rs
+    - tests/e2e-tests/launcher-commands/src/bin/signal_counting_agent.rs - the stand-in =claude= the signal tests count deliveries with
+    - crates/ah-tui/src/record.rs - =RecordArgs::daemon_unreachable_after=, handed to the recorder's daemon client
+    - crates/ah-server/src/recorder.rs - =DaemonSessionClient::defer_discovery_after_failure=
+    - crates/ah-server/tests/readiness_child_death.rs - deferral test
+    - crates/ah-cli/tests/daemon_reconnect.rs - events queued during the deferral reach a daemon that comes up later
+    - crates/ah-cli/src/run_sessions.rs - =run_priority= (read errors kept apart from an absent row), =database_path=
+    - crates/ah-cli/src/main.rs - =ah agent start= dispatch: hands the adopted row's location to the launch and settles a launch that returns
+    - tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs - =ah session new= (detached, foreground, =--no-record=, recorder-wrapped), =ah agent start= and local =ah task create= (mock-agent, and Claude Code behind the LLM API Proxy) e2e
+    - crates/ah-rest-client/src/client.rs - =update_session_priority=
+    - tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs - fork inheritance e2e
+    - tests/e2e-tests/launcher-commands/tests/launcher_task_priority.rs - CLI to REST e2e
+
+*** Outstanding Tasks
+    - [x] Re-verify e2e_cli_local_task_priority_is_stored_and_changeable once agents' local =ah task create= with an ACP agent completes again (passing 2026-10-18 on 9b36dfdcee, with the upstream fix 932d49c67c).
+    - [ ] mock-agent's ACP path ignores scenario step timing (=relativeTime= on =assistant= / =think= steps, =baseTimeDelta=) and emits only an =assistant= element's first step, although specs/Scenario-Format.md says agent events consume their time; tests that need a turn in progress block it on a real tool command instead, which holds the turn open for at most 10 s (mock-agent's wait for pending terminal commands), so they signal within 4 s of the tool starting and assert they did.
+    - [ ] =ah agent record= wrapping a command directly still produces a row-less session (listed at =normal=, =PATCH= answers 409) when the wrapped command is not an =ah= launch (=ah <agent>=, =ah session new=, =ah agent start=), or when its =--task-manager-socket= is not the local daemon's: the recorder itself takes no =--priority= and writes no row. Wrapping an =ah= launch with the daemon's socket is covered (the launch registers the row).
+    - [ ] =ah review= registers its run and reviewer sessions without a =--priority= flag; they start at normal and reviewers do not inherit a level set on the run afterwards (no flag exists to set one at creation).
+    - [ ] The build-script mirror of the configuration schema (crates/config-core/build.rs, specs/config.schema.expected.json) does not list =[inbox]=; it already omits most sections (=manager=, =milestones=, ...) and was left as is.
+    - [ ] A macOS =--sandbox= launch does not settle an adopted row (issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org).
+    - [ ] Run the ZFS cells a_recorded_launch_in_its_own_zfs_clone_settles_{completed,failed,stopped_on_sigterm} (crates/ah-cli/tests/branch_exec.rs) with the ah-fs-snapshots-daemon up; written 2026-10-23 but not run (this worktree's daemon is down and starting it needs sudo).
+
+*** Deviations
+    - e2e_cli_task_priority_reaches_rest_session: =ah task --agent=mock= is refused by =ah task create= (its agent list is the real agents; the hidden =mock= agent belongs to =ah agent start=). The test selects mock-agent through the repository's =default-agents= as an ACP stdio command instead, and invokes =ah task create= (=ah task= alone is a command group). The REST server it runs against is the real one with read-only dependencies, so it records the task's session and dispatches no agent: mock-agent is never launched by that path (an earlier note blamed an unbuilt loop-driver bundle; the reviewer built it and nothing changed). The test asserts on what the CLI sends and the server stores, which does not need the agent to run.
+    - e2e_fork_inherits_parent_priority_then_diverges: Agent Harbor has no REST route that drives an agent-native fork; "forked through the REST path" is =POST /api/v1/sessions/{id}/branch= on a real REST server whose session is the real Claude Code parent (behind the LLM API Proxy scenario mock) and its workspace. The same test also takes the agent's own process fork (=ForkMechanism::ClaudeResumeForkSession=) and records it in that server's ledger with =short_lived_fork_record=, as =e2e_agent_fork_session_identity= does, and reads both forks' levels over REST.
+    - The PATCH route also answers =PUT= (the path was registered as a reserved =PUT=); the contract and docs name =PATCH=.
+    - Review 7 (2026-10-23): the sandboxed SIGTERM e2e test uses signal-counting-agent (as =claude=) rather than mock-agent mid-turn: inside the sandbox an ACP terminal command fails at once ("session socket not provided and AH_CMDTRACE_SESSION_SOCKET missing", the command tracer the sandbox wraps it in has no session socket), so mock-agent's turn cannot be held open there. The macOS code of findings 3 and 7 (=siginfo_origin=, the supervisor's export, =forwarded_signal_reached_the_command= off Linux) could not be compiled or run on the Linux host (no macOS target); its rules are unit-tested through the shared functions (=killed_by=, =parse_tree_signal_sender=). Review 8's macOS behaviour (the =RLIMIT_CORE= suppression under XNU, the stop-signal takeover) was likewise not compiled or run on macOS; the shared code is Unix code exercised on Linux.
 
 *** Modules to Study & Entry Points
     - crates/ah-domain-types/src/session_event.rs - SessionEvent enum; add PriorityChanged beside the lifecycle events

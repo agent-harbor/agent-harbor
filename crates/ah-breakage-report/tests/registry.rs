@@ -197,5 +197,25 @@ fn test_bi1_registry_account_limits_entry_matches_the_model() {
             assert_eq!(surface.variants, ["v1"]);
         }
     }
-    assert_eq!(entry.surfaces.len(), UsageEndpoint::ALL.len());
+    // Milestone AL19: the agents' usage screens, with every variant the
+    // screen parsers declare, read through `agent_output`.
+    for surface in ah_account_limits::screens::ScreenSurface::ALL {
+        let registered = entry
+            .surface_for(
+                surface.id(),
+                surface.limit_provider().as_str(),
+                LimitSource::AgentOutput.as_str(),
+            )
+            .unwrap_or_else(|| panic!("{} is registered for agent_output", surface.id()));
+        assert_eq!(
+            registered.variants,
+            ah_account_limits::screens::surface_variant_ids(*surface).as_slice(),
+            "{}",
+            surface.id()
+        );
+    }
+    assert_eq!(
+        entry.surfaces.len(),
+        UsageEndpoint::ALL.len() + ah_account_limits::screens::ScreenSurface::ALL.len()
+    );
 }

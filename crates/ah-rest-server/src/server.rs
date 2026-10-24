@@ -1494,7 +1494,12 @@ impl Server {
                 "/sessions/:id/configuration",
                 get(handlers::workspaces::get_session_configuration),
             )
-            .route("/sessions/:id", put(handlers::sessions::update_session))
+            // `PATCH` is the contract (`specs/REST-Service/API.md`); `PUT` stays an
+            // alias of the same partial update for clients that sent it before.
+            .route(
+                "/sessions/:id",
+                patch(handlers::sessions::update_session).put(handlers::sessions::update_session),
+            )
             .route("/sessions/:id", delete(handlers::sessions::delete_session))
             // Configurable Sudo Broker (M6): list a session's pending sudo
             // approvals and resolve one with a Decision (+ optional transient
@@ -2527,6 +2532,9 @@ impl Server {
                 // Account limits dashboard: open server only, like the proxy's
                 // tables (`account_limits_routes`).
                 .merge(account_limits_routes())
+                // Breakage Ingestion BI5b: the device daemon's outbox (local
+                // routes; `breakage_reports_routes`).
+                .merge(breakage_reports_routes())
         } else {
             api_routes
         };
@@ -3877,6 +3885,29 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/refresh",
             post(handlers::account_limits::refresh_account_limits),
+        )
+}
+
+/// The device daemon's breakage-report outbox routes, relative to `/api/v1`
+/// (`specs/Breakage-Ingestion-API.md` § Architecture, milestone BI5b):
+/// `POST /breakage-reports/outbox` and `GET /breakage-reports/preview`.
+/// Local routes, admitted by
+/// `crate::data_auth::authorize_breakage_reports_route` (the GUI token or a
+/// validated REST credential, never a session capability token). Open server
+/// only: the hosted ingest service is a different program
+/// (`platform/crates/ah-breakage-ingest`).
+#[inline(never)]
+fn breakage_reports_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/breakage-reports/outbox",
+            post(handlers::breakage_reports::post_outbox_event).layer(DefaultBodyLimit::max(
+                handlers::breakage_reports::OUTBOX_BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/breakage-reports/preview",
+            get(handlers::breakage_reports::get_preview),
         )
 }
 

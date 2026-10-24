@@ -284,3 +284,37 @@ pub(crate) async fn set_script(
 pub(crate) async fn calls(State(state): State<AppState>) -> Json<BTreeMap<String, u64>> {
     Json(state.inference_calls())
 }
+
+/// `POST /v1/responses` and `POST /backend-api/codex/responses`: the OpenAI
+/// Responses API and Codex's ChatGPT backend route to it (milestone AL19,
+/// which counts that no collection reaches an inference endpoint). Counted
+/// like every inference call and answered with a minimal completed response.
+pub(crate) async fn openai_responses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let reply = reply_for(&state, &headers);
+    let body = serde_json::json!({
+        "id": "resp_fixture_0001",
+        "object": "response",
+        "status": "completed",
+        "model": "fixture-model",
+        "output": [],
+        "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    });
+    respond(&reply, body)
+}
+
+/// A Code Assist inference RPC (`/v1internal:generateContent`,
+/// `:streamGenerateContent`, `:countTokens`; milestone AL19): counted like
+/// every inference call and answered with a minimal candidate.
+pub(crate) fn code_assist_inference(state: &AppState, headers: &HeaderMap) -> Response {
+    let reply = reply_for(state, headers);
+    let body = serde_json::json!({
+        "response": {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "fixture reply"}]}}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2}
+        }
+    });
+    respond(&reply, body)
+}

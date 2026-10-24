@@ -26,6 +26,7 @@ pub mod extensions;
 pub mod fleetctl;
 pub mod history;
 pub mod inbound_email;
+pub mod inbox;
 pub mod llm_policy;
 pub mod llm_provider;
 pub mod llm_proxy;

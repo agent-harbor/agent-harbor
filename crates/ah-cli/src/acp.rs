@@ -827,6 +827,7 @@ mod tests {
                 events: "events".into(),
                 logs: "logs".into(),
             },
+            priority: Default::default(),
         }
     }
 
@@ -1818,6 +1819,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     })
 }
 

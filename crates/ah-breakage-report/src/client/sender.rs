@@ -204,6 +204,20 @@ impl Sender {
     /// window, wait a random 0-10 minutes, then [`Sender::drain`] under the
     /// gate's verdict at that moment.
     pub async fn run_cycle(&mut self, outbox: &Mutex<Outbox>, gate: &ConsentGate) -> DrainSummary {
+        self.run_cycle_with(outbox, &|| gate.clone()).await
+    }
+
+    /// [`Sender::run_cycle`] with the gate built by `gate_source` at the
+    /// moment of deciding, after both waits, rather than before them: the
+    /// daemon (BI5b) rebuilds the gate from the configuration layers and the
+    /// pinned keys each cycle, so an administrator's force-off, a kill switch
+    /// or `ah breakage-reports disable` that happened during the up to 70
+    /// minutes of waiting is honoured by this cycle.
+    pub async fn run_cycle_with(
+        &mut self,
+        outbox: &Mutex<Outbox>,
+        gate_source: &(dyn Fn() -> ConsentGate + Send + Sync),
+    ) -> DrainSummary {
         let now = self.timer.now_unix();
         let boundary = hour_start(now).saturating_add(WINDOW_SECONDS);
         self.timer.sleep(seconds_until(now, boundary)).await;
@@ -212,7 +226,7 @@ impl Sender {
         }
         let delay = self.rng.up_to(FLUSH_DELAY_MAX_SECONDS);
         self.timer.sleep(delay).await;
-        let decision = self.decide(gate);
+        let decision = self.decide(&gate_source());
         self.drain(outbox, &decision).await
     }
 

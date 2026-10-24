@@ -64,6 +64,10 @@ ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.
 ah-analytics = { workspace = true }
+# Breakage Ingestion BI5b: the daemon's outbox route validates events with the
+# shared validator and holds the client runtime's outbox
+# (`handlers::breakage_reports`).
+ah-breakage-report = { workspace = true, features = ["client"] }
 ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }

@@ -103,6 +103,11 @@ pub struct SchemaRoot {
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 
+    /// Inbox ordering (`[inbox]`): `default-priority`, the level of a session
+    /// created without one. See `specs/Inbox-Prioritization.md` §Configuration.
+    #[serde(default)]
+    pub inbox: Option<ah_config_types::inbox::InboxConfig>,
+
     /// Chat and session history: where its master key may be kept
     /// (`[history] key-storage`). See
     /// `specs/Encrypted-Chat-History-Database.md` § "Key storage".

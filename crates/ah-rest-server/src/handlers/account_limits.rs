@@ -66,8 +66,9 @@ use ah_rest_api_contract::{
     ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
     ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability, AccountCredentialFactor,
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
-    AccountLimitCollector, AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits,
-    AccountLimitsList, AccountLimitsQuery, AccountLimitsSort,
+    AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
+    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
+    AccountLimitsSort,
 };
 use axum::{
     Extension, Json,
@@ -390,6 +391,15 @@ fn collector_view(row: &CollectorStateRow) -> AccountLimitCollector {
         last_success_at_ms: row.last_success_at_ms,
         next_due_at_ms: row.next_due_at_ms,
         backoff_until_ms: row.backoff_until_ms,
+        refused_requests: row
+            .refused_requests
+            .iter()
+            .map(|refused| AccountLimitRefusedRequest {
+                host: refused.host.clone(),
+                path: refused.path.clone(),
+                count: refused.count,
+            })
+            .collect(),
     }
 }
 

@@ -441,7 +441,7 @@ fn major_units(amount_minor: f64, currency: &str) -> f64 {
 /// A scope spelling from a provider's display name: lowercase, with runs of
 /// anything but letters and digits as one `_` (`Opus` → `opus`,
 /// `Sonnet 4.5` → `sonnet_4_5`).
-fn scope_from_display_name(name: &str) -> String {
+pub(crate) fn scope_from_display_name(name: &str) -> String {
     let mut scope = String::new();
     for ch in name.trim().chars() {
         if ch.is_alphanumeric() {
@@ -666,7 +666,7 @@ fn chatgpt_rate_limit(
 
 /// A Codex limit id as Codex normalizes one (lowercase, `_` for `-`), which
 /// is how the `x-<limit_id>-*` headers name the same limit.
-fn codex_limit_id(raw: &str) -> String {
+pub(crate) fn codex_limit_id(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('-', "_")
 }
 

@@ -440,6 +440,14 @@ pub(crate) async fn chatgpt_usage(State(state): State<AppState>, headers: Header
 }
 
 /// The Code Assist RPC a `/v1internal:<method>` path names.
+/// The Code Assist inference RPCs, which the inference fixture counts
+/// (`crate::inference::code_assist_inference`; milestone AL19).
+const CODE_ASSIST_INFERENCE_METHODS: &[&str] = &[
+    "/v1internal:generateContent",
+    "/v1internal:streamGenerateContent",
+    "/v1internal:countTokens",
+];
+
 fn code_assist_method(uri: &axum::http::Uri) -> Option<UsageFixture> {
     match uri.path() {
         "/v1internal:retrieveUserQuota" => Some(UsageFixture::Gemini),
@@ -458,6 +466,9 @@ pub(crate) async fn code_assist_rpc(
 ) -> Response {
     match code_assist_method(&uri) {
         Some(fixture) => respond(&state, fixture, &headers, Some(&body)),
+        None if CODE_ASSIST_INFERENCE_METHODS.contains(&uri.path()) => {
+            crate::inference::code_assist_inference(&state, &headers)
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }

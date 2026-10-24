@@ -15,6 +15,12 @@ publish = false
 name = "launcher_commands_e2e"
 path = "src/lib.rs"
 
+# The stand-in agent `launcher_session_priority.rs` counts stop signals with
+# (`src/bin/signal_counting_agent.rs`).
+[[bin]]
+name = "signal-counting-agent"
+path = "src/bin/signal_counting_agent.rs"
+
 [[test]]
 name = "launcher_basic"
 path = "tests/launcher_basic.rs"
@@ -56,6 +62,16 @@ path = "tests/launcher_acp_recorded_route.rs"
 harness = true
 
 [[test]]
+name = "launcher_task_priority"
+path = "tests/launcher_task_priority.rs"
+harness = true
+
+[[test]]
+name = "launcher_session_priority"
+path = "tests/launcher_session_priority.rs"
+harness = true
+
+[[test]]
 name = "launcher_resume_carry"
 path = "tests/launcher_resume_carry.rs"
 harness = true
@@ -63,6 +79,8 @@ harness = true
 [dependencies]
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
+# `signal-counting-agent` installs its own `sigaction(2)` handlers.
+libc = { workspace = true }
 nix = { version = "0.29", features = ["signal"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
@@ -78,6 +96,13 @@ ah-agents = { workspace = true }
 # forker and writers.
 ah-core = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# `launcher_session_priority.rs` reads a launch's session row straight from the
+# daemon database, where a row nobody settled still reads `running`.
+ah-local-db = { workspace = true }
+# `launcher_task_priority.rs` runs the real REST server in the test process so
+# it can read the session's durable timeline after `ah` has talked to it.
+ah-rest-api-contract = { workspace = true }
+ah-rest-server = { workspace = true }
 anyhow = { workspace = true }
 assert_cmd = "2.0"
 ci-skip-tracker = { workspace = true }
@@ -89,4 +114,6 @@ libc = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+# The in-process REST server's own log, captured into the failing test's output.
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 which = { workspace = true }

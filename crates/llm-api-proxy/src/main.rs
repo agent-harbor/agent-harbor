@@ -830,6 +830,17 @@ enum Commands {
         )]
         account_limits_ingest: bool,
 
+        /// Collection mode for `AGENT` (`claude`, `codex` or `gemini`;
+        /// Account Limits Dashboard AL19): the MITM forwards only that agent's
+        /// allow-list of non-inference requests (its usage call) and answers
+        /// every other request, and every `CONNECT` to a host it does not
+        /// intercept, locally with `403`, never contacting the provider.
+        /// Refusals are counted by host and path template in
+        /// `<out-dir>/collection-refused.json`. Used by the account-limits
+        /// agent-screen collector; an agent without an allow-list is refused.
+        #[arg(long = "collection-mode", value_name = "AGENT")]
+        collection_mode: Option<String>,
+
         /// The session's first-response `ah agent monitor` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
@@ -872,6 +883,7 @@ enum Commands {
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
                 "account_limits_ingest", "monitor_bootstrap", "proxy_note",
+                "collection_mode",
             ]
         )]
         remote_proxy: Option<String>,
@@ -1200,6 +1212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             account_limits_device_id,
             account_limits_agent,
             account_limits_ingest,
+            collection_mode,
             monitor_bootstrap,
             proxy_note,
             remote_proxy,
@@ -1289,6 +1302,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 monitor_bootstrap,
                 proxy_note,
                 device_ca_dir,
+                collection_mode,
                 command,
             )
             .await?;
@@ -2386,6 +2400,7 @@ async fn run_raw_tls_mitm_launch(
     monitor_bootstrap_json: Option<String>,
     proxy_note_json: Option<String>,
     device_ca_dir: Option<PathBuf>,
+    collection_mode: Option<String>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -2418,6 +2433,29 @@ async fn run_raw_tls_mitm_launch(
             e.to_string(),
         ))
     })?;
+    // Collection mode (AL19) is decided before any side effect too: an agent
+    // with no allow-list is refused rather than launched with forwarding, and
+    // so is a host that cannot confine the agent's egress to the listener
+    // (`collection_mode::confine_agent_egress`).
+    let collection_guard = collection_mode
+        .as_deref()
+        .map(|agent| {
+            llm_api_proxy::collection_mode::require_egress_confinement()?;
+            llm_api_proxy::collection_mode::CollectionGuard::new(
+                agent,
+                Some(out_dir.join(llm_api_proxy::collection_mode::COLLECTION_REFUSED_FILE)),
+            )
+            .map(std::sync::Arc::new)
+        })
+        .transpose()
+        .map_err(|e| -> Box<dyn std::error::Error> {
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                e.to_string(),
+            ))
+        })?;
+
+    let collection_confined = collection_guard.is_some();
 
     // ---- THE PLAINTEXT-ARTIFACT WRITER, SECOND, AND BEFORE ANY SIDE EFFECT ----
     //
@@ -2893,6 +2931,7 @@ async fn run_raw_tls_mitm_launch(
             monitor_bootstrap: monitor_bootstrap.clone(),
             notification_injector,
             task_tracker: Some(mitm_connection_tracker.clone()),
+            collection_mode: collection_guard,
         },
         &ca_cert_pem,
         &ca_key_pem,
@@ -3083,6 +3122,14 @@ async fn run_raw_tls_mitm_launch(
         );
     }
     redirector.inject(&mut child);
+    // Collection mode (AL19): the agent's only TCP egress is the listener,
+    // whatever proxy variables or redirector it honours.
+    if collection_confined {
+        llm_api_proxy::collection_mode::confine_agent_egress(&mut child, mitm_addr.port())
+            .map_err(|e| -> Box<dyn std::error::Error> {
+                Box::new(std::io::Error::other(e.to_string()))
+            })?;
+    }
 
     // The launcher waits for this process in the agent's place, so a stop
     // addressed to it must reach the agent, and the agent must not outlive
@@ -3631,6 +3678,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await?;
     let actual_addr = proxy.local_addr()?;

@@ -80,6 +80,12 @@ impl Outbox {
         self.aggregator.unsent().len()
     }
 
+    /// How many aggregation keys the open hour holds (events counted but not
+    /// yet a report).
+    pub fn open_keys(&self) -> usize {
+        self.aggregator.open_keys()
+    }
+
     /// The aggregator's drop counters.
     pub fn stats(&self) -> AggregatorStats {
         self.aggregator.stats()

@@ -737,13 +737,23 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A user-set priority change (`specs/Inbox-Prioritization.md`) has its
+        // own domain event, so the TUI can re-sort without parsing a log line.
+        ah_rest_api_contract::SessionEvent::PriorityChanged(event) => {
+            SessionEvent::PriorityChanged {
+                from: event.from,
+                to: event.to,
+                by: String::from_utf8_lossy(&event.by).to_string(),
+                ts: datetime_ts,
+            }
+        }
     }
 }
 
 /// Decode timestamps from both the current millisecond contract and legacy
 /// second-based events. Treating milliseconds as seconds overflows chrono's
 /// range and silently replaces real event ordering with ingestion time.
-fn session_event_timestamp_to_datetime(timestamp: u64) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn session_event_timestamp_to_datetime(timestamp: u64) -> chrono::DateTime<chrono::Utc> {
     let parsed = i64::try_from(timestamp).ok().and_then(|timestamp| {
         if timestamp < 10_000_000_000 {
             chrono::DateTime::from_timestamp(timestamp, 0)
@@ -884,6 +894,7 @@ where
                 ah_rest_api_contract::builtin_channel::CLI,
             )),
             sub_session_launch: None,
+            priority: None,
         };
 
         // Make the API call

@@ -333,6 +333,7 @@ impl Proxy {
             monitor_bootstrap: Some(Arc::new(bootstrap)),
             notification_injector: None,
             task_tracker: None,
+            collection_mode: None,
         })
         .await
         .expect("bind the MITM");

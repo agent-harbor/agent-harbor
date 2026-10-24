@@ -2662,6 +2662,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAccountSwitched(_) => {
                             "SessionAccountSwitched".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::PriorityChanged(_) => {
+                            "PriorityChanged".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4178,6 +4181,16 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
         | ApiSessionEvent::SessionAccountSwitched(_) => None,
+        // Bridged 1:1 so in-process consumers (the TUI) see priority changes
+        // the same way the REST SSE stream does.
+        // The contract stamps this event in milliseconds; decode it with the
+        // shared helper that tells milliseconds from legacy seconds.
+        ApiSessionEvent::PriorityChanged(event) => Some(SessionEvent::PriorityChanged {
+            from: event.from,
+            to: event.to,
+            by: String::from_utf8_lossy(&event.by).to_string(),
+            ts: crate::rest_task_manager::session_event_timestamp_to_datetime(event.timestamp),
+        }),
     }
 }
 

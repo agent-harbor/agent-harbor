@@ -547,6 +547,16 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.reason)
                 );
             }
+            SessionEvent::PriorityChanged(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PRIORITY: {} -> {} (by {})",
+                    timestamp,
+                    e.from,
+                    e.to,
+                    String::from_utf8_lossy(&e.by)
+                );
+            }
         }
     }
 }
