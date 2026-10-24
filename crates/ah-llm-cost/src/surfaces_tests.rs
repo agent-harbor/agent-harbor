@@ -1,0 +1,409 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Unit tests of the surface catalog loader and matcher. Nothing is mocked:
+//! they read the shipped catalog, the spec's lifetime table and the evidence
+//! dossiers from the repository.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use super::*;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+const LIFETIME_TABLE_SPEC: &str = "specs/3rd-Party-Agents/Prompt-Caching.md";
+
+/// One row of the spec's lifetime table: (Surface, Lifetime, Cold / warm, Class).
+struct TableRow {
+    surface: String,
+    cold_warm: String,
+    class: String,
+}
+
+/// The rows of § "Cache Lifetime by Surface", read from the spec file.
+fn lifetime_table_rows() -> Vec<TableRow> {
+    let path = repo_root().join(LIFETIME_TABLE_SPEC);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let section = text
+        .split("\n## Cache Lifetime by Surface\n")
+        .nth(1)
+        .expect("the spec has a `Cache Lifetime by Surface` section");
+    let section = section.split("\n## ").next().unwrap_or(section);
+    let mut lines = section.lines().skip_while(|line| !line.starts_with("| Surface"));
+    let header = lines.next().expect("the section has the lifetime table");
+    assert!(
+        header.contains("| Class"),
+        "unexpected table header: {header}"
+    );
+    let separator = lines.next().expect("table separator");
+    assert!(
+        separator.starts_with("| ---"),
+        "unexpected separator: {separator}"
+    );
+    lines
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| {
+            let cells: Vec<String> = line
+                .trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|cell| cell.trim().to_string())
+                .collect();
+            assert_eq!(
+                cells.len(),
+                4,
+                "a lifetime-table row has four cells: {line}"
+            );
+            TableRow {
+                surface: cells[0].clone(),
+                cold_warm: cells[2].clone(),
+                class: cells[3].clone(),
+            }
+        })
+        .collect()
+}
+
+/// GitHub's heading anchor: lower-case, punctuation other than `-` and `_`
+/// dropped, spaces to `-`.
+fn heading_anchor(heading: &str) -> String {
+    heading
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
+fn timer_class_word(class: TimerClass) -> &'static str {
+    match class {
+        TimerClass::Exact => "exact",
+        TimerClass::Estimated => "estimated",
+        TimerClass::Learned => "learned",
+        TimerClass::Capacity => "capacity",
+        TimerClass::Neutral => "neutral",
+    }
+}
+
+/// The shipped catalog loads, every row has evidence that exists in the
+/// repository (file and heading), and its rows correspond one-to-one with the
+/// rows of the lifetime table in the spec, with the table's class, and with
+/// the table's cost column (neutral rows have none, local rows latency only).
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#surface-identification
+/// @spec specs/3rd-Party-Agents/Prompt-Caching.md#cache-lifetime-by-surface
+#[test]
+fn test_cache_surface_catalog_mirrors_lifetime_table() {
+    let catalog = SurfaceCatalog::builtin().expect("the shipped catalog loads");
+    let table = lifetime_table_rows();
+    assert!(
+        table.len() >= 30,
+        "the lifetime table parsed to only {} rows",
+        table.len()
+    );
+
+    // Evidence: every row has some, and each item resolves to a heading of a
+    // file in the repository.
+    for row in catalog.rows() {
+        assert!(!row.evidence.is_empty(), "{} has no evidence", row.id);
+        for item in &row.evidence {
+            let (path, anchor) = item
+                .split_once('#')
+                .unwrap_or_else(|| panic!("{}: evidence `{item}` has no #heading", row.id));
+            let file = repo_root().join(path);
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("{}: evidence {path}: {error}", row.id));
+            let anchors: Vec<String> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix('#'))
+                .map(|line| heading_anchor(line.trim_start_matches('#')))
+                .collect();
+            assert!(
+                anchors.iter().any(|candidate| candidate == anchor),
+                "{}: {path} has no heading #{anchor}",
+                row.id
+            );
+        }
+    }
+
+    // One-to-one with the table.
+    let by_surface: BTreeMap<&str, &SurfaceRow> =
+        catalog.rows().iter().map(|row| (row.surface.as_str(), row)).collect();
+    assert_eq!(
+        by_surface.len(),
+        catalog.rows().len(),
+        "two rows share a surface"
+    );
+    let mut table_surfaces = std::collections::BTreeSet::new();
+    for table_row in &table {
+        assert!(
+            table_surfaces.insert(table_row.surface.as_str()),
+            "the lifetime table lists `{}` twice",
+            table_row.surface
+        );
+        let row = by_surface.get(table_row.surface.as_str()).unwrap_or_else(|| {
+            panic!(
+                "the lifetime table row `{}` has no catalog row",
+                table_row.surface
+            )
+        });
+        let class_word: String =
+            table_row.class.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        assert_eq!(
+            class_word,
+            timer_class_word(row.timer_class),
+            "{}: the table's class is `{}`",
+            row.id,
+            table_row.class
+        );
+        let expected_cost = if table_row.cold_warm == "—" {
+            SurfaceCost::None
+        } else if table_row.cold_warm.starts_with("latency only") {
+            SurfaceCost::Latency
+        } else {
+            SurfaceCost::Tokens
+        };
+        assert_eq!(
+            row.cost, expected_cost,
+            "{}: the table's cold / warm cell is `{}`",
+            row.id, table_row.cold_warm
+        );
+    }
+    for row in catalog.rows() {
+        assert!(
+            table_surfaces.contains(row.surface.as_str()),
+            "catalog row {} (`{}`) is not in the lifetime table",
+            row.id,
+            row.surface
+        );
+    }
+    assert_eq!(table.len(), catalog.rows().len());
+}
+
+/// The shipped catalog as a TOML value, for the rejection cases to change
+/// one field of.
+fn builtin_value() -> toml::Value {
+    toml::from_str(BUILTIN_SURFACE_CATALOG).expect("the shipped catalog parses")
+}
+
+fn load(value: &toml::Value) -> Result<SurfaceCatalog, SurfaceCatalogError> {
+    SurfaceCatalog::from_toml_str(&toml::to_string(value).expect("serialise the catalog"))
+}
+
+/// The `[[surface]]` table with this id.
+fn row_mut<'a>(value: &'a mut toml::Value, id: &str) -> &'a mut toml::value::Table {
+    value
+        .get_mut("surface")
+        .and_then(toml::Value::as_array_mut)
+        .expect("surface array")
+        .iter_mut()
+        .filter_map(toml::Value::as_table_mut)
+        .find(|row| row.get("id").and_then(toml::Value::as_str) == Some(id))
+        .unwrap_or_else(|| panic!("no row {id}"))
+}
+
+/// The shipped catalog with one field changed per case: an unknown timer
+/// class, a row whose rule overlaps another row's, and a row without
+/// evidence are each refused with a message naming the row (both rows for an
+/// overlap). The unchanged catalog, through the same serialisation, loads.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#surface-identification
+#[test]
+fn test_cache_surface_catalog_rejects_invalid_rows() {
+    // Acceptance twin through the same TOML round trip.
+    let accepted = load(&builtin_value()).expect("the unchanged catalog loads");
+    assert_eq!(
+        accepted.rows().len(),
+        SurfaceCatalog::builtin().expect("builtin").rows().len()
+    );
+
+    // Unknown timer class.
+    let mut value = builtin_value();
+    row_mut(&mut value, "xai").insert("timer_class".into(), "guessed".into());
+    let error = load(&value).expect_err("an unknown timer class is refused").to_string();
+    assert!(error.contains("`xai`"), "{error}");
+    assert!(error.contains("unknown timer class `guessed`"), "{error}");
+
+    // Overlapping match rules: Mistral's rule claims xAI's host.
+    let mut value = builtin_value();
+    let mistral = row_mut(&mut value, "mistral");
+    let rule = mistral
+        .get_mut("match")
+        .and_then(toml::Value::as_array_mut)
+        .and_then(|rules| rules.first_mut())
+        .and_then(toml::Value::as_table_mut)
+        .expect("mistral's rule");
+    rule.insert("hosts".into(), toml::Value::Array(vec!["api.x.ai".into()]));
+    let error = load(&value).expect_err("overlapping rules are refused").to_string();
+    assert!(
+        error.contains("`xai`") && error.contains("`mistral`"),
+        "{error}"
+    );
+    assert!(error.contains("overlap"), "{error}");
+
+    // Missing evidence.
+    let mut value = builtin_value();
+    row_mut(&mut value, "groq").insert("evidence".into(), toml::Value::Array(Vec::new()));
+    let error = load(&value).expect_err("a row without evidence is refused").to_string();
+    assert!(error.contains("`groq`"), "{error}");
+    assert!(error.contains("no evidence"), "{error}");
+    // ... and an absent `evidence` key is the same as an empty one.
+    let mut value = builtin_value();
+    row_mut(&mut value, "groq").remove("evidence");
+    let error = load(&value).expect_err("a row without evidence is refused").to_string();
+    assert!(
+        error.contains("`groq`") && error.contains("no evidence"),
+        "{error}"
+    );
+}
+
+/// Rules over different dimensions are told apart where they must be, and
+/// overlap where a string matches both.
+#[test]
+fn globs_intersect_exactly_when_a_string_matches_both() {
+    let overlap = |a: &str, b: &str| Glob::new(a).overlaps(&Glob::new(b));
+    assert!(overlap("api.anthropic.com", "api.anthropic.com"));
+    assert!(overlap("claude-*", "*-opus-*"));
+    assert!(overlap("*", "anything"));
+    assert!(overlap(
+        "bedrock-runtime.*.amazonaws.com",
+        "*.amazonaws.com"
+    ));
+    assert!(!overlap("claude-*", "amazon.nova-*"));
+    assert!(!overlap("us.anthropic.claude-*", "us.amazon.nova-*"));
+    assert!(!overlap(
+        "*aiplatform.googleapis.com",
+        "*cloudcode-pa.googleapis.com"
+    ));
+    assert!(!overlap("gpt-5-*", "gpt-5.6*"));
+    assert!(!overlap("gpt-5", "gpt-5.5*"));
+    assert!(
+        Glob::new("bedrock-runtime.*.amazonaws.com")
+            .matches("bedrock-runtime.us-east-1.amazonaws.com")
+    );
+    assert!(!Glob::new("gpt-5").matches("gpt-5.1"));
+    assert!(Glob::new("a*b*c").matches("aXbYbc"));
+}
+
+/// A Claude Code session is told apart by auth mode and plan state; another
+/// agent on the same API is the Claude API row; an unknown host is no row.
+#[test]
+fn claude_sessions_are_identified_by_agent_auth_and_plan_state() {
+    let catalog = SurfaceCatalog::builtin().expect("catalog");
+    let key =
+        |agent: Option<AgentSoftware>, auth: Option<AuthMode>, plan_state: PlanState| SurfaceKey {
+            host: "api.anthropic.com".into(),
+            model: "claude-opus-5-5".into(),
+            agent,
+            auth,
+            plan_state,
+            ..SurfaceKey::default()
+        };
+    let id = |key: &SurfaceKey| catalog.identify(key).map(|found| found.row.id.0.clone());
+    let claude = Some(AgentSoftware::Claude);
+    assert_eq!(
+        id(&key(
+            claude,
+            Some(AuthMode::Subscription),
+            PlanState::WithinPlan
+        ))
+        .as_deref(),
+        Some("claude-code-subscription")
+    );
+    assert_eq!(
+        id(&key(
+            claude,
+            Some(AuthMode::Subscription),
+            PlanState::Unknown
+        ))
+        .as_deref(),
+        Some("claude-code-subscription")
+    );
+    assert_eq!(
+        id(&key(
+            claude,
+            Some(AuthMode::Subscription),
+            PlanState::UsageCredits
+        ))
+        .as_deref(),
+        Some("claude-code-short")
+    );
+    assert_eq!(
+        id(&key(claude, Some(AuthMode::ApiKey), PlanState::Unknown)).as_deref(),
+        Some("claude-code-short")
+    );
+    assert_eq!(
+        id(&key(
+            Some(AgentSoftware::Goose),
+            Some(AuthMode::ApiKey),
+            PlanState::Unknown
+        ))
+        .as_deref(),
+        Some("claude-api")
+    );
+    let mut elsewhere = key(claude, Some(AuthMode::ApiKey), PlanState::Unknown);
+    elsewhere.host = "llm.example.com".into();
+    assert_eq!(id(&elsewhere), None);
+}
+
+/// Version bounds are a match dimension: disjoint ranges of one agent load,
+/// touching ones overlap.
+#[test]
+fn agent_version_ranges_overlap_only_when_they_share_a_version() {
+    let catalog = |first_below: &str, second_min: &str| {
+        format!(
+            r#"schema_version = 1
+version = "t"
+[[surface]]
+id = "old"
+surface = "Old"
+mechanism = "explicit-breakpoints"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = ["x#y"]
+[[surface.match]]
+agents = ["claude"]
+below_agent_version = "{first_below}"
+[[surface]]
+id = "new"
+surface = "New"
+mechanism = "explicit-breakpoints"
+default_lifetime_secs = 3600
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = ["x#y"]
+[[surface.match]]
+agents = ["claude"]
+min_agent_version = "{second_min}"
+"#
+        )
+    };
+    let loaded = SurfaceCatalog::from_toml_str(&catalog("2.1.286", "2.1.286")).expect("disjoint");
+    let key = |version: &str| SurfaceKey {
+        agent: Some(AgentSoftware::Claude),
+        agent_version: Some(version.into()),
+        ..SurfaceKey::default()
+    };
+    let id = |version: &str| loaded.identify(&key(version)).map(|found| found.row.id.0.clone());
+    assert_eq!(id("2.1.285").as_deref(), Some("old"));
+    assert_eq!(id("2.1.286").as_deref(), Some("new"));
+    assert_eq!(id("v2.2 (Claude Code)").as_deref(), Some("new"));
+    let error = SurfaceCatalog::from_toml_str(&catalog("2.1.287", "2.1.286"))
+        .expect_err("overlapping versions are refused")
+        .to_string();
+    assert!(
+        error.contains("`old`") && error.contains("`new`"),
+        "{error}"
+    );
+}
