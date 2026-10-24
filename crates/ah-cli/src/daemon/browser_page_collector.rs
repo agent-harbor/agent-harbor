@@ -110,6 +110,14 @@ const PSEUDO_HOST: &str = "browser-page.local";
 /// (`EXIT_TEMPFAIL` in `crate::browser`).
 const EXIT_PROFILE_HELD: i32 = 75;
 
+/// The usage runtime's base-URL override (`prepare_browser_script` in
+/// `crate::browser`), which the runner never inherits.
+const USAGE_BASE_URL_ENV: &str = "AH_BROWSER_USAGE_BASE_URL";
+
+/// `ah browser run-script`'s backend selector (`execute_browser_script` in
+/// `crate::browser`), which the runner pins to the Electron host.
+const SCRIPT_BACKEND_ENV: &str = "AH_BROWSER_SCRIPT_BACKEND";
+
 /// The script `ah browser run-script` runs: the usage runtime's capture.
 pub const CAPTURE_SCRIPT: &str = "return await ahBrowserUsage.capture();\n";
 
@@ -210,6 +218,18 @@ impl AhBrowserRunner {
             // A run targets the instance it names, never one a caller's
             // shell attached.
             .env_remove("AH_BROWSER_INSTANCE")
+            // The provider's own origin, whatever the daemon's environment
+            // says: `ah browser run-script` honours this override in every
+            // build (it is how its tests reach fixture pages), and a stray
+            // value inherited by the daemon would load another site in the
+            // account's profile and record its numbers as the account's.
+            // Only an explicit `with_env` (the tests) sets it.
+            .env_remove(USAGE_BASE_URL_ENV)
+            // The Electron automation host, which runs the instance headless
+            // in the Agent Harbor profile. The other script backends launch a
+            // browser of their own, without the profile's session, and one of
+            // them opens a window when `PLAYWRIGHT_HEADLESS=false`.
+            .env(SCRIPT_BACKEND_ENV, "electron")
             .kill_on_drop(true);
         if let Some(root) = &self.profiles_root {
             command.env(agent_browser_profiles::ENV_BASE_DIR, root);
@@ -787,6 +807,47 @@ mod tests {
         assert_eq!(runner.profile_dir("missing-profile"), None);
         assert_eq!(runner.profile_dir("../browser-own-profile"), None);
         assert_eq!(runner.profile_dir("Default"), None, "not a profile name");
+    }
+
+    /// The runner's `ah` processes never inherit the daemon's usage base-URL
+    /// override (so a session-bearing page is only ever the provider's own
+    /// origin) and always use the Electron host; an explicit `with_env`
+    /// (the tests' fixture pages) still applies.
+    #[test]
+    fn the_runner_pins_the_backend_and_never_inherits_the_base_url() {
+        let envs = |runner: &AhBrowserRunner| -> Vec<(String, Option<String>)> {
+            let command = runner.command(&["browser", "run-script"]);
+            command
+                .as_std()
+                .get_envs()
+                .map(|(name, value)| {
+                    (
+                        name.to_string_lossy().into_owned(),
+                        value.map(|value| value.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+        let daemon = envs(&AhBrowserRunner::new("/nonexistent/ah"));
+        assert!(
+            daemon.contains(&(USAGE_BASE_URL_ENV.to_string(), None)),
+            "the override is removed: {daemon:?}"
+        );
+        assert!(
+            daemon.contains(&(SCRIPT_BACKEND_ENV.to_string(), Some("electron".to_string()))),
+            "{daemon:?}"
+        );
+        let fixture = envs(
+            &AhBrowserRunner::new("/nonexistent/ah")
+                .with_env(USAGE_BASE_URL_ENV, "http://127.0.0.1:9/browser-usage/"),
+        );
+        assert!(
+            fixture.contains(&(
+                USAGE_BASE_URL_ENV.to_string(),
+                Some("http://127.0.0.1:9/browser-usage/".to_string())
+            )),
+            "{fixture:?}"
+        );
     }
 
     #[test]
