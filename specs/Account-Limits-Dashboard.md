@@ -1150,6 +1150,29 @@ only). What differs from, or settles, the design above:
   (outside collection mode it is tunnelled), and the agent is given the
   listener as its `HTTPS_PROXY`, so a host the redirector does not know
   reaches the listener and is refused rather than dialled.
+- _Egress confinement._ The proxy variables and the redirector reach an
+  agent that honours them; neither binds one that does not (a client
+  library that ignores `HTTPS_PROXY`, a provider address the redirector was
+  not given, a static binary the preload never loads into). So in
+  collection mode the launcher confines the agent, and every process it
+  starts, with a Landlock ruleset (ABI 4, `LANDLOCK_ACCESS_NET_CONNECT_TCP`)
+  that allows a TCP connect to the listener's port only; any other connect
+  fails with `EACCES` and the listener is the agent's only TCP egress. A
+  host that cannot enforce it (macOS, a Linux kernel before 6.7) refuses
+  collection mode, and the collector then supports no account there:
+  agent-screen collection is Linux-only until macOS has an equivalent
+  confinement (a Seatbelt profile that allows outbound connections to the
+  listener only). Landlock governs TCP only; UDP is not confined, which
+  matters only for an agent that speaks HTTP/3, and none of the three does.
+- _Cleanup._ The run's process group is killed on every way out of a run,
+  the collector's own future being dropped included, so no process the
+  agent started outlives it; the throwaway home is removed with it, and one
+  a killed daemon left behind is removed by a later run once it is older
+  than 10 minutes.
+- _Pacing under concurrency._ The 15-minute spacing is judged again after
+  the run takes the device's run lock, so concurrent refreshes of one
+  account (a burst of manual refreshes, or one racing a tick) run the agent
+  once and the others are refused with `backoff`.
 - _Drift or hang._ A screen no variant knows is drift once the agent has
   drawn something after the command and stopped changing it; an agent that
   draws nothing after the command is hung and ends at the bound.
