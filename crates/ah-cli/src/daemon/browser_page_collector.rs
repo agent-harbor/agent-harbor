@@ -237,6 +237,25 @@ impl AhBrowserRunner {
     }
 }
 
+/// The directory of the Agent Harbor browser profile `profile` under the
+/// profile root `root`, only when it is a real directory directly inside the
+/// root: a valid profile name (one path component, `validate_profile_name`),
+/// not a symbolic link, and resolving to a child of the resolved root. A
+/// profile entry that points anywhere else (a link to a browser's own
+/// profile, a cookie store, another user's directory) is refused, so the
+/// collector only ever opens profiles Agent Harbor keeps itself.
+fn confined_profile_dir(root: &Path, profile: &str) -> Option<PathBuf> {
+    agent_browser_profiles::validate_profile_name(profile).ok()?;
+    let dir = root.join(profile);
+    // `symlink_metadata` does not follow a link: a link is not a directory.
+    if !std::fs::symlink_metadata(&dir).ok()?.is_dir() {
+        return None;
+    }
+    let resolved_root = root.canonicalize().ok()?;
+    let resolved = dir.canonicalize().ok()?;
+    (resolved.parent() == Some(resolved_root.as_path())).then_some(dir)
+}
+
 /// Wait for `child` within `bound`; kill its process group when it does not
 /// finish.
 async fn output_within(
@@ -281,11 +300,11 @@ fn kill_group(_pid: Option<u32>) {}
 #[async_trait]
 impl BrowserRunner for AhBrowserRunner {
     fn profile_dir(&self, profile: &str) -> Option<PathBuf> {
-        agent_browser_profiles::validate_profile_name(profile).ok()?;
-        match &self.profiles_root {
-            Some(root) => Some(root.join(profile)),
-            None => agent_browser_profiles::resolve_profile_dir(Some(profile)).ok(),
-        }
+        let root = match &self.profiles_root {
+            Some(root) => root.clone(),
+            None => agent_browser_profiles::resolve_base_dir().ok()?,
+        };
+        confined_profile_dir(&root, profile)
     }
 
     async fn capture(
@@ -724,6 +743,50 @@ mod tests {
         // Long after the last collection the helper does not hold one back.
         assert_eq!(pacing.wait(Some(now - 86_400_000), now), Duration::ZERO);
         assert_eq!(BrowserPacing::none().wait(Some(now), now), Duration::ZERO);
+    }
+
+    /// Only a real directory directly inside the Agent Harbor profile root is
+    /// a profile the collector opens: a profile entry that is a link to a
+    /// directory elsewhere (a browser's own profile, say) is refused even
+    /// when it looks like a profile, and so is a name that is not one path
+    /// component.
+    #[test]
+    fn a_profile_outside_the_profile_root_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("profiles");
+        std::fs::create_dir_all(root.join("work-a-profile")).expect("own profile");
+        // Looks like an Agent Browser Profile, but lives outside the root.
+        let elsewhere = dir.path().join("browser-own-profile");
+        std::fs::create_dir_all(&elsewhere).expect("outside dir");
+        std::fs::write(
+            elsewhere.join(agent_browser_profiles::METADATA_FILE_NAME),
+            b"{}",
+        )
+        .expect("metadata");
+        std::fs::write(elsewhere.join("Cookies"), b"invented").expect("cookies");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, root.join("work-b-profile")).expect("link");
+        std::fs::write(root.join("work-c-profile"), b"a file").expect("file");
+
+        let runner = AhBrowserRunner::new("/nonexistent/ah").with_profiles_root(&root);
+        assert_eq!(
+            runner.profile_dir("work-a-profile"),
+            Some(root.join("work-a-profile"))
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            runner.profile_dir("work-b-profile"),
+            None,
+            "a link out of the root"
+        );
+        assert_eq!(
+            runner.profile_dir("work-c-profile"),
+            None,
+            "not a directory"
+        );
+        assert_eq!(runner.profile_dir("missing-profile"), None);
+        assert_eq!(runner.profile_dir("../browser-own-profile"), None);
+        assert_eq!(runner.profile_dir("Default"), None, "not a profile name");
     }
 
     #[test]
