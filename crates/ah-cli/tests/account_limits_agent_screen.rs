@@ -1045,6 +1045,37 @@ impl Daemon {
     }
 }
 
+/// Two manual refreshes of one account at once (a POST storm) run the agent
+/// once: both pass the pacing check before either has run, and the second,
+/// queued behind the first on the device's run lock, is held back by the
+/// 15-minute pacing it then sees (AL19 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_agent_screen_concurrent_refreshes_run_the_agent_once() {
+    let world = World::new().await;
+    let daemon = Daemon::start(&world, world.collector(), screens_only(false)).await;
+    let (first, second, third) = tokio::join!(
+        daemon.scheduler.refresh_account("claude:work-a"),
+        daemon.scheduler.refresh_account("claude:work-a"),
+        daemon.scheduler.refresh_account("claude:work-a"),
+    );
+    let outcomes = [first, second, third];
+    let ran = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, ManualRefreshOutcome::Called { .. }))
+        .count();
+    assert_eq!(ran, 1, "{outcomes:?}");
+    for outcome in &outcomes {
+        match outcome {
+            ManualRefreshOutcome::Called { .. } => {}
+            ManualRefreshOutcome::Refused(RefreshRefusal::Backoff { until_ms }) => {
+                assert!(*until_ms >= daemon.clock_now() + 15 * MINUTE_MS);
+            }
+            other => panic!("expected the pacing refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(world.provider.usage_calls("anthropic"), 1, "one run");
+}
+
 /// The real Claude Code, Codex and Gemini CLI, where the development shell
 /// provides them, against the fixture provider. Opt-in
 /// (`AH_TEST_REAL_AGENT_SCREENS=1`): a real agent's startup calls are not

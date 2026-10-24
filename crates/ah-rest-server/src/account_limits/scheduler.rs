@@ -456,6 +456,9 @@ pub struct TickReport {
     pub skipped_fresh: usize,
     /// Due calls deferred by the per-host cap.
     pub deferred_by_host_cap: usize,
+    /// Due calls a collector's own pacing held back because another run of
+    /// it collected the account while they waited for the host.
+    pub spaced: usize,
 }
 
 /// Why a manual refresh made no call.
@@ -618,6 +621,10 @@ enum CallResult {
     SkippedFresh,
     /// The host cap deferred it.
     Deferred(i64),
+    /// The collector's own pacing held it back until the given time: another
+    /// run of it for the account (a manual refresh, or a tick) took the host
+    /// lock first and has just collected.
+    Spaced(i64),
 }
 
 /// The refresh scheduler (module docs).
@@ -735,6 +742,7 @@ impl AccountLimitsScheduler {
                 CallResult::Called(..) => report.calls += 1,
                 CallResult::SkippedFresh => report.skipped_fresh += 1,
                 CallResult::Deferred(_) => report.deferred_by_host_cap += 1,
+                CallResult::Spaced(_) => report.spaced += 1,
             }
         }
         if report.calls > 0 || report.deferred_by_host_cap > 0 {
@@ -1045,6 +1053,27 @@ impl AccountLimitsScheduler {
         let lock = self.host_lock(&host);
         let _in_flight = lock.lock().await;
         let now_ms = self.deps.clock.now_ms();
+        // A collector with its own pacing (the agent-screen collector: one run
+        // per account per 15 minutes) is judged again under the host lock.
+        // The standing was read before the lock, so concurrent refreshes of
+        // one account (a POST storm, or a manual refresh racing a tick) all
+        // passed it and queued here; only the first may run.
+        let mut state = state;
+        if let Some(spacing) = collector.min_spacing() {
+            state = match self.collector_state(account, collector).await {
+                Ok(fresh) => fresh,
+                // Unreadable: run nothing rather than risk a second run.
+                Err(_) => return CallResult::Spaced(now_ms.saturating_add(duration_ms(spacing))),
+            };
+            if let Some(until) = state
+                .as_ref()
+                .and_then(|row| row.last_attempt_at_ms)
+                .map(|last| last.saturating_add(duration_ms(spacing)))
+                .filter(|until| *until > now_ms)
+            {
+                return CallResult::Spaced(until);
+            }
+        }
         if let Err(retry_at_ms) =
             self.take_host_slots(&host, Self::slots_of(collector, reference), now_ms)
         {
@@ -1059,7 +1088,6 @@ impl AccountLimitsScheduler {
         let finished_ms = self.deps.clock.now_ms();
         // Whatever the outcome, what the run had refused locally (collection
         // mode) replaces the previous run's list.
-        let mut state = state;
         if let Some(refused) = collector.take_refused_requests(reference) {
             state.get_or_insert_with(|| empty_state(reference, collector)).refused_requests =
                 refused;
@@ -1444,6 +1472,9 @@ impl AccountLimitsScheduler {
                 CallResult::SkippedFresh => {}
                 CallResult::Deferred(retry_at_ms) => {
                     refusal = RefreshRefusal::HostCap { retry_at_ms };
+                }
+                CallResult::Spaced(until_ms) => {
+                    refusal = RefreshRefusal::Backoff { until_ms };
                 }
                 CallResult::Called(outcome, windows, can_fall_back) => {
                     if !can_fall_back {
