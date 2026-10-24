@@ -4324,6 +4324,24 @@ mod tests {
 
         Ok(())
     }
+
+    /// G2 (Q40): on macOS Claude Code's login lives in the Keychain, which
+    /// Agent Harbor never modifies, so custody of it is refused there, naming
+    /// why; elsewhere, and for the other agents, custody proceeds.
+    #[test]
+    fn claude_custody_is_refused_on_macos_only() {
+        let error = refuse_keychain_custody_on(true, AgentSoftware::Claude, "imported")
+            .expect_err("refused on macOS");
+        let message = error.to_string();
+        assert!(
+            message.contains("Keychain") && message.contains("nothing was imported"),
+            "{message}"
+        );
+        refuse_keychain_custody_on(false, AgentSoftware::Claude, "imported")
+            .expect("Linux takes custody");
+        refuse_keychain_custody_on(true, AgentSoftware::Codex, "added")
+            .expect("Codex keeps its login in a file on macOS too");
+    }
 }
 
 #[cfg(test)]
@@ -4503,6 +4521,32 @@ fn refuse_encrypted_on_proxy_store(
     Ok(())
 }
 
+/// Refuse custody of a Claude Code claude.ai login on macOS
+/// (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40). Claude Code on
+/// macOS keeps its login in the login Keychain (`Claude Code-credentials`),
+/// with `.credentials.json` only as a fallback, and Agent Harbor retires a
+/// copy by moving a file aside: it never modifies the Keychain. Taking
+/// custody there would leave Claude Code's own copy live, and the first
+/// refresh by either holder would revoke the other's.
+fn refuse_keychain_custody(agent: AgentSoftware, action: &str) -> Result<()> {
+    refuse_keychain_custody_on(cfg!(target_os = "macos"), agent, action)
+}
+
+/// [`refuse_keychain_custody`] for a host that is (`macos`) or is not macOS.
+fn refuse_keychain_custody_on(macos: bool, agent: AgentSoftware, action: &str) -> Result<()> {
+    if macos && agent == AgentSoftware::Claude {
+        anyhow::bail!(
+            "a Claude Code subscription login cannot be taken into custody on macOS: Claude Code \
+             keeps it in the login Keychain (`Claude Code-credentials`), which Agent Harbor never \
+             modifies, so Claude Code's own copy would stay live and the first refresh by either \
+             holder would revoke the other's. Take custody on a Linux proxy host, where the login \
+             is `~/.claude/.credentials.json`, or serve a setup token \
+             (`ah credentials mint claude`) or an API key (nothing was {action} as a held login)"
+        );
+    }
+    Ok(())
+}
+
 /// Take custody of `payload` as `account` on the proxy's store (`add` and
 /// `import`), confirming native copies first, and report it.
 async fn finish_with_custody(
@@ -4516,6 +4560,7 @@ async fn finish_with_custody(
 ) -> Result<()> {
     use crate::credentials::custody;
     use anyhow::Context as _;
+    refuse_keychain_custody(account.agent, action)?;
     // A held Codex or grok login also serves OpenCode sessions, which name
     // their account by name only: an account of another agent with this
     // name serving the same sessions would shadow it (or be shadowed), so

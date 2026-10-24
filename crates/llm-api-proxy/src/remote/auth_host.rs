@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The remote proxy's answers on the token endpoint hosts of the logins it
-//! refreshes (`auth.openai.com`, `auth.x.ai`, and `oauth2.googleapis.com`
-//! for agy's Google login; `specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
+//! refreshes (`auth.openai.com`, `auth.x.ai`, `authapi.ampcode.com`,
+//! `platform.claude.com` (decision Q40), and `oauth2.googleapis.com` for agy's
+//! Google login; `specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's
 //! agent sees, "The agent's own refresh never reaches the provider",
 //! decisions Q20, Q26 and Q32).
 //!
@@ -371,7 +372,13 @@ impl AuthHostHooks {
                     account = %credential.account_name(),
                     "answered a device agent's placeholder refresh; nothing was forwarded"
                 );
-                json_answer(200, refresh_answer(chrono::Utc::now()).to_string())
+                // The placeholder's own answer: Claude Code also stores the
+                // answer's `scope` as its login's scopes (Q40).
+                let answer = credential.placeholder().map_or_else(
+                    || refresh_answer(chrono::Utc::now()),
+                    |placeholder| placeholder.refresh_answer(chrono::Utc::now()),
+                );
+                json_answer(200, answer.to_string())
             }
             Err(error) => {
                 tracing::info!(

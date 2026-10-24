@@ -830,17 +830,43 @@ pub async fn prepare_agent_command(
         .placeholder
         .as_ref()
         .filter(|descriptor| !matches!(descriptor, PlaceholderDescriptor::Amp { .. }));
-    let config = match login_placeholder {
+    let mut config = match login_placeholder {
         Some(_) => held_placeholder::held_login_config(config),
         None => config,
     };
+    let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
+    // Claude Code's placeholder lives in a directory of its own (its
+    // secure-storage directory), which needs nothing from the prepared
+    // command but the session `HOME`: it is written before the launch is
+    // prepared and named in the launch, so the adapter sees the session's
+    // login (Q40).
+    let early_placeholder_home = match login_placeholder {
+        Some(descriptor) if agent_software == AgentSoftware::Claude => {
+            let mut session = std::process::Command::new(agent_software.cli_arg());
+            if config.uses_isolated_home() {
+                session.env("HOME", &config.home_dir);
+            }
+            let home = held_placeholder::write_placeholder_home(
+                &session,
+                agent_software,
+                descriptor,
+                &out_dir,
+                chrono::Utc::now(),
+            )?;
+            for (var, value) in &home.vars {
+                config = config.env(*var, value.to_string_lossy().into_owned());
+            }
+            Some(home)
+        }
+        _ => None,
+    };
     let mut prepared = agent.prepare_launch(config).await?;
     ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
-    let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
     // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT`, so it
     // needs no session-scoped directory (G5); the other agents read theirs
     // from one.
     let (placeholder_home, placeholder_env) = match login_placeholder {
+        Some(_) if early_placeholder_home.is_some() => (early_placeholder_home, Vec::new()),
         Some(descriptor) if agent_software == AgentSoftware::Opencode => (
             None,
             held_placeholder::opencode_placeholder_env(descriptor, chrono::Utc::now())?,
@@ -898,6 +924,9 @@ fn session_scoped_hosts(placeholder: Option<&PlaceholderDescriptor>) -> Vec<&'st
         .collect()
 }
 
+/// grok's extra root bundle variable (grok 1.0.52, `xai-grok-extra-ca`).
+pub(crate) const GROK_EXTRA_CA_BUNDLE_ENV: &str = "GROK_EXTRA_CA_BUNDLE";
+
 /// Build the relay command around the prepared agent command.
 // Off Unix the credential hand-off refuses the launch before the relay is
 // built, so everything after it is unreachable there.
@@ -948,7 +977,7 @@ fn wrap_in_relay(
         "--remote-proxy".into(),
         relay.url.clone().into(),
         "--remote-proxy-ca".into(),
-        ca_copy.into(),
+        ca_copy.clone().into(),
         "--remote-proxy-ca-sha256".into(),
         relay.ca_sha256.clone().into(),
         "--remote-proxy-credential-fifo".into(),
@@ -1000,12 +1029,20 @@ fn wrap_in_relay(
             None => relay_command.env_remove(key),
         };
     }
+    // G3: grok 1.0.52's own extra-CA loader (`xai-grok-extra-ca`) adds the
+    // roots of `GROK_EXTRA_CA_BUNDLE` (or `SSL_CERT_FILE`) to its HTTP
+    // client on every platform, independent of the platform verifier, so
+    // grok trusts the proxy's CA per process on macOS too. The variable is
+    // set to the CA, so a bundle the operator exported cannot take its place.
+    if agent == AgentSoftware::Grok {
+        relay_command.env(GROK_EXTRA_CA_BUNDLE_ENV, &ca_copy);
+    }
     // A held login: no credential variable at all (Codex would prefer an
     // API key over the placeholder login), and the agent reads its
     // configuration from the session-scoped directory holding it, or, for
     // OpenCode, its logins from the placeholder variables.
     if placeholder_home.is_some() || !placeholder_env.is_empty() {
-        for key in held_placeholder::held_login_environment_removals() {
+        for key in held_placeholder::held_login_environment_removals(agent) {
             relay_command.env_remove(key);
         }
     }

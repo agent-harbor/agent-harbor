@@ -176,6 +176,14 @@ XAI_API_KEY=xai-... ah credentials add grok metered-xai
   that server's entries of `secrets.json`. Amp's linked subscriptions (ChatGPT, SuperGrok,
   Claude, Cursor) live on Amp's servers and ride on the Amp account. See
   [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G6.
+- **Claude on the remote LLM proxy host** (decision Q40): `ah credentials import claude` (and
+  `add claude`) on the proxy's credential store takes Claude Code's claude.ai login
+  (`claudeAiOauth`, rotating) into custody and retires only that entry of Claude Code's
+  `.credentials.json` (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR`, `~/.claude`,
+  `~/.config/claude`), keeping its MCP logins, after the per-file confirmation. On a macOS proxy
+  host it is refused: Claude Code keeps the login in the login Keychain, which Agent Harbor never
+  modifies. API keys and setup tokens are imported as before, without custody. See
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G2.
 
 ### `ah credentials list`
 
@@ -710,8 +718,9 @@ push` syncs it by default
    ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
    decision Q32).
 
-   ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC or Amp OAuth
-   (WorkOS) login that the proxy host has taken into custody (`ah credentials add` or `import`
+   ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC, Amp OAuth
+   (WorkOS) or Claude Code claude.ai (`claudeAiOauth`, decision Q40) login
+   that the proxy host has taken into custody (`ah credentials add` or `import`
    on the proxy's credential store, or `pull` of a login another device
    handed over with `push`) carries
    a **holder record** in its `accounts.toml` entry
@@ -922,6 +931,13 @@ instructions to run `claude setup-token` rather than silently falling back to th
 credential. This is the one agent family where the "carry the native credential file forward and
 re-import fresher tokens" rule is replaced by strict isolation, because its token cannot be shared
 without harming the source.
+
+The remote LLM proxy is the one place where the interactive login is shared, and it is shared by
+having a **single holder** (decision Q40,
+[Remote-LLM-Proxy-Held-Logins.md § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)): the
+proxy host takes the login into custody, retires Claude Code's own copy (the `claudeAiOauth` entry
+of `.credentials.json`), and refreshes it alone; each device's Claude Code runs on a placeholder
+whose refresh the proxy answers. The isolation rule above still holds for local launches.
 
 ### Git Identity In An AH-Managed Home
 

@@ -61,6 +61,24 @@ backend:
   default `grok login` of grok 1.0.52, observed in its device-code request
   to a simulated issuer); a held login carries it, since that login was made
   by grok.
+- **Claude Code** (decision Q40, `.credentials.json` of the session-scoped
+  directory, which `CLAUDE_SECURESTORAGE_CONFIG_DIR` names): a
+  `claudeAiOauth` with an unsigned JWT-shaped `accessToken`,
+  `refreshToken` `ah-proxy-managed`, `expiresAt` one year ahead in
+  milliseconds, and the held login's `scopes`, `subscriptionType` and
+  `rateLimitTier` from the descriptor (`{"shape": "claude-ai-oauth",
+"scopes": […], "subscription_type": "max", "rate_limit_tier": "…"}`;
+  scopes are short `[A-Za-z0-9:._-]` names, the plan fields plain
+  identifiers). The variable moves only Claude Code's login store, so
+  nothing else is linked into the directory: its configuration, settings
+  and transcripts stay in the managed home. On macOS Claude Code first tries
+  the Keychain item `Claude Code-credentials-<hash of the directory>`, which
+  no other login uses, and then reads the file; a refresh it makes there
+  stores the (secret-free) placeholder answer in that item. Besides the
+  credential variables the launch removes `CLAUDE_CODE_CUSTOM_OAUTH_URL`,
+  `CLAUDE_CODE_OAUTH_CLIENT_ID`, `CLAUDE_CODE_OAUTH_SCOPES`,
+  `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`
+  and `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`.
 - **The placeholder is never imported.** The managed-home re-import and the
   host-credential import treat a login whose refresh token is
   `ah-proxy-managed` as placeholder material, as they already treat a
@@ -70,7 +88,10 @@ backend:
 refresh after a `401`, and a future version could refresh earlier. The
 remote proxy therefore intercepts the agents' token endpoint hosts,
 `auth.openai.com` and `auth.x.ai` (and `oauth2.googleapis.com` for agy's
-Google login, [Google OAuth logins](Remote-LLM-Proxy-Google-Logins.md)): they join the intercepted host set (so
+Google login, [Google OAuth logins](Remote-LLM-Proxy-Google-Logins.md),
+`authapi.ampcode.com` for Amp, and `platform.claude.com` for Claude Code,
+Q40; the last three are session-scoped: the relay forwards them only for a
+session whose placeholder needs them): they join the intercepted host set (so
 the device relay forwards them to the proxy instead of tunnelling them
 directly, and they join the CA's name constraints, Q26). On those hosts the
 proxy:
@@ -80,7 +101,9 @@ proxy:
   never forwarding it: it waits for a refresh of the session's held account
   that is in flight, then returns `200` `{"access_token": <new placeholder>,
 "refresh_token": "ah-proxy-managed", "token_type": "Bearer",
-"expires_in": <one year>}` (no `id_token`, which Codex keeps when absent).
+"expires_in": <one year>}` (no `id_token`, which Codex keeps when absent;
+  for a Claude login also `"scope"`, the held login's scopes, which Claude
+  Code stores as its login's scopes, Q40).
   When the held account needs a login it answers `502` with the code of
   [§ Failure behaviour of held logins](Remote-LLM-Proxy-Held-Logins.md#failure-behaviour-of-held-logins) instead, never `400 invalid_grant`, because Codex
   caches an `invalid_grant` as a permanent failure and grok clears its
@@ -173,6 +196,31 @@ real-binary checks in § Verification confirm what the design relies on:
   clears the stored login (`manager.rs`, "cleared credentials after permanent
   refresh failure").
 
+Claude Code (decision Q40) is a Bun-compiled binary with its JavaScript
+bundle embedded as text; what follows was read from Claude Code 2.1.300's
+bundle and checked with the real binary (Verification 7):
+
+- **Endpoint.** `TOKEN_URL` `https://platform.claude.com/v1/oauth/token`
+  (since at least 2.1.77), overridable only by `CLAUDE_CODE_CUSTOM_OAUTH_URL`
+  from a compiled-in list of Anthropic hosts, which the launch removes. The
+  grant is JSON `{grant_type, refresh_token, client_id, scope}` with client
+  id `9d1c250a-e61b-44d9-88ed-5944d1962f5e` (or
+  `CLAUDE_CODE_OAUTH_CLIENT_ID`, also removed) and the login's scopes.
+- **Answer.** `access_token`, `expires_in` (stored as `expiresAt = now +
+expires_in` in milliseconds), `scope` (stored as `scopes`), and
+  `refresh_token`, kept from the old login only when absent.
+- **Trigger.** `expiresAt` at most five minutes away (`now + 300000 >=
+expiresAt`), and after a `401` (it first re-reads its store in case
+  another process refreshed, then refreshes).
+- **Precedence.** `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` (in `--print`)
+  and `CLAUDE_CODE_OAUTH_TOKEN` (a setup token: inference scope only, no
+  plan, no refresh) win over the stored login.
+- **Store.** `.credentials.json` (`claudeAiOauth`, beside `mcpOAuth`) of
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else
+  `~/.claude`; on macOS the Keychain item `Claude Code-credentials` (suffixed
+  `-<8 hex of the SHA-256 of that directory>` when either variable is set)
+  with the file as its fallback (`keychain-with-plaintext-fallback`).
+
 ## Verification
 
 Numbered as in [Remote-LLM-Proxy-Held-Logins.md § Verification](Remote-LLM-Proxy-Held-Logins.md#verification), whose
@@ -214,6 +262,21 @@ simulated providers these tests share.
   which the relay tunnels directly; the test turns Codex analytics off in
   the device's Codex configuration so that it reaches no real host, and
   fails if the relay tunnels any connection of either agent directly.
+
+  Claude Code (Q40), observed on 2026-10-24 with Claude Code 2.1.300
+  (`AH_CLAUDE_BINARY`, else `claude` on `PATH`; older than 2.1 counts as
+  absent), the simulated Anthropic API forwarding `POST /v1/messages` to
+  `llm-api-proxy test-server --agent-type claude`, and the relay's
+  local-tunnel seam: on the held login Claude Code ran in subscription mode
+  (its `GET /api/oauth/profile` and `GET /v1/mcp_servers` carried the
+  proxy's access token); the forced `401` on `/v1/messages` was followed by
+  one `POST platform.claude.com/v1/oauth/token` with the placeholder,
+  answered by the proxy, and a served retry; with a placeholder inside its
+  five-minute window it refreshed once before its first request and stored
+  the one-year answer with the login's scopes. The provider's token
+  endpoint saw only the proxy's own grants, and no host was tunnelled
+  around the proxy. On an API key and on a setup token the device's Claude
+  Code ran in API-key mode with the placeholder key and never refreshed.
 
 ## Decisions
 

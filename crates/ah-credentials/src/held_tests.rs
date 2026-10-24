@@ -142,7 +142,7 @@ fn fresh() -> DateTime<Utc> {
 }
 
 #[test]
-fn shapes_cover_codex_chatgpt_and_grok_oidc_only() {
+fn shapes_cover_the_held_logins_only() {
     assert_eq!(
         HeldLoginShape::of(AgentSoftware::Codex, &codex_login(fresh(), OLD_REFRESH)),
         Some(HeldLoginShape::CodexChatgpt)
@@ -170,9 +170,17 @@ fn shapes_cover_codex_chatgpt_and_grok_oidc_only() {
         "https://auth.x.ai::b": { "key": "k", "refresh_token": "r" },
     });
     assert_eq!(HeldLoginShape::of(AgentSoftware::Grok, &two), None);
-    // Claude Code's OAuth login is not a shape holding is defined for.
+    // Claude Code's claude.ai login is held since G2 (Q40); without recorded
+    // scopes its refresh asks for Claude Code's default set.
     let claude = json!({ "claudeAiOauth": { "accessToken": "a", "refreshToken": "r" } });
-    assert_eq!(HeldLoginShape::of(AgentSoftware::Claude, &claude), None);
+    assert_eq!(
+        HeldLoginShape::of(AgentSoftware::Claude, &claude),
+        Some(HeldLoginShape::ClaudeAiOauth {
+            scope: crate::claude::CLAUDE_OAUTH_SCOPES.to_string(),
+        })
+    );
+    // Other agents' logins are not held.
+    assert_eq!(HeldLoginShape::of(AgentSoftware::Gemini, &claude), None);
 }
 
 #[test]
@@ -1196,4 +1204,139 @@ async fn amp_workos_login_is_refreshed_with_a_form_grant_and_rotates() {
     .await
     .expect_err("rejected");
     assert_eq!(failure.code(), NEEDS_LOGIN);
+}
+
+/// A Claude Code claude.ai login as `~/.claude/.credentials.json` holds it,
+/// with an MCP server login beside it.
+fn claude_login(expires_at: DateTime<Utc>, refresh: &str) -> Value {
+    json!({
+        "claudeAiOauth": {
+            "accessToken": "sk-ant-oat01-fake-access-generation-0",
+            "refreshToken": refresh,
+            "expiresAt": expires_at.timestamp_millis(),
+            "scopes": ["user:inference", "user:profile"],
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_20x",
+        },
+        "mcpOAuth": { "fake-server": { "accessToken": "fake-mcp-token" } },
+    })
+}
+
+/// G2 (Q40): Claude Code's login is a held shape, due when `expiresAt` is at
+/// most five minutes away, whose refresh is Claude Code's own JSON grant to
+/// `platform.claude.com/v1/oauth/token` (its client id and the login's
+/// scopes), and whose answer replaces both tokens, `expiresAt` (in
+/// milliseconds) and the scopes, keeping every other field. A setup token
+/// or an API key is not held. A rotated-away token is `invalid_grant`.
+#[tokio::test]
+async fn claude_login_is_refreshed_with_its_json_grant_and_rotates() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/oauth/token"))
+        .and(body_json(json!({
+            "grant_type": "refresh_token",
+            "refresh_token": OLD_REFRESH,
+            "client_id": crate::claude::CLAUDE_OAUTH_CLIENT_ID,
+            "scope": "user:inference user:profile",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token_type": "Bearer",
+            "access_token": NEW_ACCESS_MARKER,
+            "refresh_token": NEW_REFRESH,
+            "expires_in": 28_800,
+            "scope": "user:inference user:profile user:sessions:claude_code",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let login = claude_login(due(), OLD_REFRESH);
+    let shape = HeldLoginShape::of(AgentSoftware::Claude, &login).expect("claude shape");
+    assert_eq!(shape.name(), "claude-ai-oauth");
+    assert_eq!(shape.refresh_token(&login), Some(OLD_REFRESH));
+    assert!(shape.refresh_due(&login, Utc::now()));
+    assert!(!shape.refresh_due(&claude_login(fresh(), OLD_REFRESH), Utc::now()));
+    assert_eq!(
+        access_expires_at(AgentSoftware::Claude, &login).map(|at| at.timestamp()),
+        Some(due().timestamp())
+    );
+    for static_login in [
+        json!({ "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-fake-setup-token" }),
+        json!({ "ANTHROPIC_API_KEY": "sk-ant-api03-fake-key" }),
+        json!({ "claudeAiOauth": { "accessToken": "sk-ant-oat01-fake-no-refresh" } }),
+    ] {
+        assert_eq!(
+            HeldLoginShape::of(AgentSoftware::Claude, &static_login),
+            None,
+            "{static_login}"
+        );
+    }
+
+    let store = Store::new(AgentSoftware::Claude, &login).await;
+    let endpoints = RefreshEndpoints::new(None)
+        .expect("endpoints")
+        .with_override("platform.claude.com", &server.uri())
+        .expect("claude override")
+        .with_exchange_timeout(Duration::from_secs(2));
+    let before = Utc::now();
+    let report = refresh_held_login(
+        &store.config,
+        &store.account,
+        &endpoints,
+        &RefreshRequest::default(),
+    )
+    .await
+    .expect("refresh");
+    assert_eq!(report.outcome, RefreshOutcome::Committed);
+    let stored = store.stored().await;
+    let oauth = &stored["claudeAiOauth"];
+    assert_eq!(oauth["refreshToken"], NEW_REFRESH);
+    assert_eq!(oauth["accessToken"], NEW_ACCESS_MARKER);
+    let expires = oauth["expiresAt"].as_i64().expect("expiresAt in milliseconds");
+    assert!(
+        expires >= (before + chrono::Duration::seconds(28_800)).timestamp_millis()
+            && expires <= (Utc::now() + chrono::Duration::seconds(28_800)).timestamp_millis(),
+        "expiresAt counts from the answer"
+    );
+    assert_eq!(
+        oauth["scopes"],
+        json!([
+            "user:inference",
+            "user:profile",
+            "user:sessions:claude_code"
+        ])
+    );
+    assert_eq!(oauth["subscriptionType"], "max", "the plan is kept");
+    assert_eq!(
+        stored["mcpOAuth"], login["mcpOAuth"],
+        "other logins are kept"
+    );
+    assert!(!shape.refresh_due(&stored, Utc::now()));
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/oauth/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Refresh token not found or invalid",
+        })))
+        .mount(&server)
+        .await;
+    let endpoints = RefreshEndpoints::new(None)
+        .expect("endpoints")
+        .with_override("platform.claude.com", &server.uri())
+        .expect("claude override")
+        .with_exchange_timeout(Duration::from_secs(2));
+    let failure = refresh_held_login(
+        &store.config,
+        &store.account,
+        &endpoints,
+        &RefreshRequest {
+            expected_refresh_token_sha256: None,
+            force: true,
+        },
+    )
+    .await
+    .expect_err("rejected");
+    assert_eq!(failure.code(), NEEDS_LOGIN);
+    assert_eq!(failure.reason(), "invalid_grant");
 }

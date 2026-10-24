@@ -3,7 +3,10 @@
 
 // Test code may print progress (Logging Guidelines).
 #![allow(clippy::disallowed_methods)]
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
+// The Linux-only checks (agy, OpenCode, Amp, the stand-in launch) leave
+// some helpers unused on macOS.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 //! A device launches Codex and grok in remote mode with a login the proxy
 //! host holds (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees;
@@ -109,6 +112,16 @@ const AMP_KEY_ACCOUNT: &str = "amp-key";
 const AMP_KEY: &str = "sgamp_user_fake_proxy_host_key_for_tests";
 /// An Amp OAuth (WorkOS) login the proxy host holds (G6).
 const HELD_AMP: &str = "held-amp";
+/// Claude Code's claude.ai login the proxy host holds (G2, Q40).
+const HELD_CLAUDE: &str = "held-claude";
+/// An Anthropic API key account (static; no custody).
+const CLAUDE_KEY_ACCOUNT: &str = "claude-key";
+/// The Anthropic API key it stores (a fake test value the simulator accepts).
+const CLAUDE_KEY: &str = "sk-ant-api03-fake-proxy-host-key-for-tests";
+/// A minted setup token account (static; no custody).
+const CLAUDE_SETUP_ACCOUNT: &str = "claude-setup-token";
+/// The setup token it stores (a fake test value the simulator accepts).
+const CLAUDE_SETUP_TOKEN: &str = "sk-ant-oat01-fake-proxy-host-setup-token-for-tests";
 /// Keys the operator exported on the device; a held-login launch removes
 /// every one of them.
 const OPERATOR_KEYS: &[(&str, &str)] = &[
@@ -301,6 +314,24 @@ impl Proxy {
                 HELD_AMP,
                 sim.new_login(Style::Amp).amp_stored_login(),
             ),
+            // As `ah credentials import claude` stores Claude Code's
+            // claude.ai login on the proxy host (held below).
+            (
+                ah_credentials::AgentSoftware::Claude,
+                HELD_CLAUDE,
+                sim.new_login(Style::Claude).claude_credentials_json(),
+            ),
+            (
+                ah_credentials::AgentSoftware::Claude,
+                CLAUDE_KEY_ACCOUNT,
+                json!({ "ANTHROPIC_API_KEY": CLAUDE_KEY }),
+            ),
+            // As `ah credentials mint claude` stores a setup token.
+            (
+                ah_credentials::AgentSoftware::Claude,
+                CLAUDE_SETUP_ACCOUNT,
+                json!({ "CLAUDE_CODE_OAUTH_TOKEN": CLAUDE_SETUP_TOKEN }),
+            ),
         ] {
             let account = ah_credentials::Account::new(name.to_string(), agent);
             registry.add_account(account.clone()).await.expect("add account");
@@ -313,11 +344,14 @@ impl Proxy {
         }
         sim.add_gateway_key(ZEN_KEY);
         sim.add_amp_key(AMP_KEY);
+        sim.add_claude_key(CLAUDE_KEY);
+        sim.add_claude_key(CLAUDE_SETUP_TOKEN);
         let mut stored = ah_credentials::storage::load_registry(&config).await.expect("registry");
         for entry in &mut stored.accounts {
             entry.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
             if entry.agent == ah_credentials::AgentSoftware::Opencode
-                || entry.name == AMP_KEY_ACCOUNT
+                || [AMP_KEY_ACCOUNT, CLAUDE_KEY_ACCOUNT, CLAUDE_SETUP_ACCOUNT]
+                    .contains(&entry.name.as_str())
             {
                 entry.credential_kind = None;
             } else if entry.agent != ah_credentials::AgentSoftware::AntiGravity {
@@ -366,6 +400,7 @@ impl Proxy {
             .chain(sim.google_route_args())
             .chain(sim.gateway_route_args())
             .chain(sim.amp_route_args())
+            .chain(sim.claude_route_args())
             .chain([openai])
         {
             command.args(["--route", &route]);
@@ -606,6 +641,7 @@ async fn launch(
         "agy" => "AH_AGY_BINARY",
         "opencode" => "AH_OPENCODE_BINARY",
         "amp" => "AH_AMP_BINARY",
+        "claude" => "AH_CLAUDE_BINARY",
         _ => "AH_GROK_BINARY",
     };
     command
@@ -846,6 +882,7 @@ fn stand_in_agent(dir: &Path, agent: &str) -> (PathBuf, PathBuf) {
 /// credential variable the operator exported, and leaves no real refresh or
 /// access token anywhere on the device. The agent's request is presented
 /// upstream with the proxy-held access token.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_held_login_launch_writes_the_placeholder_and_scrubs_credentials() {
     let mut log = TestLog::new("e2e_held_login_launch_writes_the_placeholder");
@@ -987,6 +1024,17 @@ async fn e2e_held_login_launch_writes_the_placeholder_and_scrubs_credentials() {
                     && entry.get("principal_id").is_none()
                     && entry.get("email").is_none(),
                 "grok: one OIDC entry with a placeholder user id and no personal fields",
+            );
+        }
+        // G3: grok trusts the proxy's CA through its own extra-CA variable,
+        // which the launch points at the verified CA (on macOS as here).
+        if agent == "grok" {
+            let bundle = PathBuf::from(env["GROK_EXTRA_CA_BUNDLE"].as_str().unwrap_or_default());
+            log.check(
+                bundle.ends_with("verified-proxy-ca.pem")
+                    && std::fs::read_to_string(&bundle)
+                        .is_ok_and(|pem| pem.contains("BEGIN CERTIFICATE")),
+                format!("grok: GROK_EXTRA_CA_BUNDLE is the verified proxy CA ({bundle:?})"),
             );
         }
         // Every credential variable was removed rather than set.
@@ -1187,8 +1235,24 @@ fn launched_placeholder_login(device: &Device, before: &[PathBuf], log: &mut Tes
 ///
 /// The simulated token endpoint never sees the placeholder, and no token the
 /// provider issued reaches the device.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_codex_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider() {
+    real_codex_runs_on_a_held_login().await;
+}
+
+/// G3 on macOS: the same run of the real Codex CLI. The test's proxy CA is a
+/// fresh CA the macOS trust settings have never seen, so a completed turn
+/// shows that Codex trusts it per process (`CODEX_CA_CERTIFICATE`, which
+/// Codex adds to the native roots it reads with `rustls-native-certs`).
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_macos_real_codex_cli_runs_on_a_held_login_trusting_the_proxy_ca_per_process() {
+    real_codex_runs_on_a_held_login().await;
+}
+
+/// The body of [`e2e_real_codex_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`] (and of its macOS counterpart).
+async fn real_codex_runs_on_a_held_login() {
     let (codex, version) = match real_agent("AH_CODEX_BINARY", "codex") {
         Ok(found) => found,
         Err(reason) => {
@@ -1375,8 +1439,24 @@ async fn e2e_real_codex_cli_runs_on_a_held_login_and_its_refresh_never_reaches_t
 ///
 /// This settles Q27: grok needs a `user_id` in the entry (a placeholder
 /// value suffices) and no principal fields.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_grok_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider() {
+    real_grok_runs_on_a_held_login().await;
+}
+
+/// G3 on macOS: the same run of the real grok CLI. The CA is not in the
+/// macOS trust settings, so a completed turn shows that grok trusts it per
+/// process (its own `xai-grok-extra-ca` loader adds `GROK_EXTRA_CA_BUNDLE` /
+/// `SSL_CERT_FILE` to its HTTP client, whatever the platform verifier).
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_macos_real_grok_cli_runs_on_a_held_login_trusting_the_proxy_ca_per_process() {
+    real_grok_runs_on_a_held_login().await;
+}
+
+/// The body of [`e2e_real_grok_cli_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`] (and of its macOS counterpart).
+async fn real_grok_runs_on_a_held_login() {
     let (grok, version) = match real_agent("AH_GROK_BINARY", "grok") {
         Ok(found) => found,
         Err(reason) => {
@@ -1540,23 +1620,37 @@ impl CloudCodeBackend {
         // Two identical answers: agy 1.4.5 first asks for a conversation
         // title (a side request the scenario engine does not classify), which
         // consumes one; the turn itself gets the other.
-        let scenario = work.join("agy-scenario.yaml");
-        let answer =
-            format!("  - llmResponse:\n      - assistant:\n          - [0, '{AGY_ANSWER_TEXT}']\n");
+        Self::start_for(work, log, "agy", AGY_ANSWER_TEXT, 2).await
+    }
+
+    /// The test server for `agent_type`, answering its first `answers`
+    /// model turns with `text`.
+    async fn start_for(
+        work: &Path,
+        log: &mut TestLog,
+        agent_type: &str,
+        text: &str,
+        answers: usize,
+    ) -> Self {
+        let scenario = work.join(format!("{agent_type}-scenario.yaml"));
+        let answer = format!("  - llmResponse:\n      - assistant:\n          - [0, '{text}']\n");
         std::fs::write(
             &scenario,
-            format!("name: agy_remote_google_login\ntimeline:\n{answer}{answer}"),
+            format!(
+                "name: {agent_type}_remote_proxy\ntimeline:\n{}",
+                answer.repeat(answers)
+            ),
         )
         .expect("scenario");
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .expect("free port")
             .port();
-        let output = work.join("cloud-code-backend.log");
+        let output = work.join(format!("{agent_type}-backend.log"));
         let child = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
             .args(["test-server", "--host", "127.0.0.1", "--port"])
             .arg(port.to_string())
-            .args(["--agent-type", "agy", "--scenario-file"])
+            .args(["--agent-type", agent_type, "--scenario-file"])
             .arg(&scenario)
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&output).expect("backend log"))
@@ -1667,6 +1761,7 @@ fn launched_agy_placeholder(device: &Device, before: &[PathBuf], log: &mut TestL
 /// own refresh grant to `oauth2.googleapis.com`: the proxy answers it, the
 /// simulated Google endpoint never sees the placeholder, and agy completes
 /// its turn on the one-year answer.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches_google() {
     let (agy, version) = match real_agent("AH_AGY_BINARY", "agy") {
@@ -1980,6 +2075,7 @@ fn opencode_login_host(host: &str) -> bool {
 /// by the stored `expires`) runs: the proxy answers it, the simulated token
 /// endpoint never sees the placeholder, and no token the provider issued
 /// reaches the device.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_opencode_runs_on_a_held_chatgpt_login_and_its_refresh_never_reaches_the_provider()
 {
@@ -2086,6 +2182,7 @@ async fn e2e_real_opencode_runs_on_a_held_chatgpt_login_and_its_refresh_never_re
 /// account of the proxy host, runs with the placeholder `opencode` entry
 /// and completes its turn on the simulated gateway's `/zen/v1/responses`;
 /// the proxy presented the Zen key, which never reaches the device.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_opencode_runs_on_a_zen_key_account() {
     let Some((opencode, version)) = real_opencode() else {
@@ -2305,6 +2402,7 @@ async fn run_real_amp(account: &str, run: &str) {
 /// WebSocket leg nor the thread actor behind it (Amp's server-side agent
 /// loop) is simulated, so **no turn completes**: this verifies the
 /// credential path, not a turn (`specs/Remote-LLM-Proxy-Coverage.md` G6).
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_amp_api_key_account_credential_reaches_ampcode_up_to_the_gateway() {
     run_real_amp(AMP_KEY_ACCOUNT, "amp-key").await;
@@ -2316,7 +2414,565 @@ async fn e2e_real_amp_api_key_account_credential_reaches_ampcode_up_to_the_gatew
 /// outranks its saved accounts), and no token WorkOS issued reaches the
 /// device, up to the thread gateway WebSocket. As above, **no turn
 /// completes**: the thread actor is not simulated.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_amp_held_oauth_login_credential_reaches_ampcode_up_to_the_gateway() {
     run_real_amp(HELD_AMP, "amp-oauth").await;
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40)
+// ---------------------------------------------------------------------------
+
+/// The text the Anthropic test server answers Claude Code's turns with.
+const CLAUDE_ANSWER_TEXT: &str = "simulated claude answer through the remote proxy";
+
+/// The Claude Code variables of a hermetic run: no telemetry, error
+/// reporting, auto-update or other non-essential traffic (each would reach
+/// the internet), and the relay refuses every host the proxy does not
+/// intercept instead of tunnelling it (the relay still logs each target).
+const CLAUDE_HERMETIC_ENV: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1"),
+    // `ah` itself reads no OS keyring (on macOS its Claude importer would
+    // otherwise fall back to the login Keychain; `os_keyring`).
+    ("AH_DISABLE_KEYCHAIN_FALLBACK", "1"),
+];
+
+/// macOS: Claude Code reaches the Keychain only through the `security`
+/// tool, which it runs from `PATH` (`security find-generic-password … -s
+/// "Claude Code-credentials-<hash>"`, `add-generic-password -U …`; Claude
+/// Code 2.1.300's `keychain-with-plaintext-fallback` store). A run puts a
+/// stand-in first on `PATH` that answers every lookup "not found" (exit
+/// `44`, `errSecItemNotFound`, which Claude Code reads as an absent item and
+/// falls back to the file) and refuses everything else, recording only the
+/// verb it was called with (never its arguments, which can carry a
+/// secret). The operator's login Keychain is then never read or written,
+/// whatever Claude Code does (`specs/Remote-LLM-Proxy-Trust.md` § Tests: a
+/// test never touches the login Keychain). Returns the `PATH` to run with
+/// and the file the verbs are recorded in.
+#[cfg(target_os = "macos")]
+fn claude_keychain_stand_in(work: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = work.join("keychain-stand-in");
+    std::fs::create_dir_all(&bin).expect("stand-in dir");
+    let calls = work.join("keychain-stand-in.calls");
+    let script = bin.join("security");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\ncase \"$1\" in\n  find-generic-password|find-internet-password) exit 44 ;;\nesac\necho 'security: refused by the test stand-in' >&2\nexit 1\n",
+            calls.display()
+        ),
+    )
+    .expect("write stand-in");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin];
+    dirs.extend(std::env::split_paths(&path));
+    let joined = std::env::join_paths(dirs).expect("PATH");
+    (joined.to_string_lossy().into_owned(), calls)
+}
+
+/// The verbs Claude Code ran the [`claude_keychain_stand_in`] with: lookups
+/// only (a write would have gone to the operator's login Keychain without
+/// the stand-in). `expect_lookup`: Claude Code's held-login run reads its
+/// login through the Keychain first, so a run that made no lookup did not
+/// run with the stand-in at all, and the isolation would be unproven.
+#[cfg(target_os = "macos")]
+fn check_claude_keychain_calls(log: &mut TestLog, calls: &Path, expect_lookup: bool) {
+    let recorded = std::fs::read_to_string(calls).unwrap_or_default();
+    let verbs: Vec<&str> = recorded.lines().collect();
+    log.line(format!("keychain stand-in calls: {verbs:?}"));
+    log.check(
+        verbs.iter().all(|verb| verb.starts_with("find-")),
+        format!("Claude Code made no Keychain write: {verbs:?}"),
+    );
+    if expect_lookup {
+        log.check(
+            !verbs.is_empty(),
+            "Claude Code looked its login up through the stand-in (so it never reached the \
+             login Keychain)",
+        );
+    }
+}
+
+/// The real Claude Code (`AH_CLAUDE_BINARY`, else `claude` on `PATH`), 2.1
+/// or newer (the release line whose login G2 was designed from, which
+/// honours `CLAUDE_SECURESTORAGE_CONFIG_DIR`); `None` after skipping.
+fn real_claude() -> Option<(PathBuf, String)> {
+    let (claude, version) = match real_agent("AH_CLAUDE_BINARY", "claude") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real Claude Code is unavailable: {reason}"));
+            return None;
+        }
+    };
+    if major_minor(&version).is_none_or(|version| version < (2, 1)) {
+        missing_agent(&format!(
+            "Claude Code at {} is {version:?}; the held-login design was read from Claude Code \
+             2.1.300 (set AH_CLAUDE_BINARY to a Claude Code 2.1 or newer)",
+            claude.display()
+        ));
+        return None;
+    }
+    Some((claude, version))
+}
+
+/// The hosts that carry a Claude account's credential or its refresh: the
+/// relay must forward them to the proxy, never tunnel them.
+fn claude_login_host(host: &str) -> bool {
+    ["api.anthropic.com", "platform.claude.com"].contains(&host)
+}
+
+/// The placeholder `.credentials.json` a launch on `device` left in its
+/// session-scoped secure-storage directory (the one not in `before`).
+fn launched_claude_placeholder(device: &Device, before: &[PathBuf], log: &mut TestLog) -> Value {
+    let new: Vec<PathBuf> = placeholder_homes(device)
+        .into_iter()
+        .filter(|dir| !before.contains(dir))
+        .collect();
+    log.check(
+        new.len() == 1,
+        format!("the launch made one session-scoped secure-storage directory: {new:?}"),
+    );
+    std::fs::read(new[0].join(".credentials.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Claude's model requests (`POST /v1/messages`) the simulator received
+/// from index `from` on, as `(status, generation, authorization)`.
+fn claude_model_requests(
+    sim: &RotatingProviderSim,
+    from: usize,
+) -> Vec<(u16, Option<(usize, usize)>, String)> {
+    sim.inferences()
+        .into_iter()
+        .skip(from)
+        .filter(|record| {
+            record.style == Style::Claude
+                && record.method == "POST"
+                && record.path.starts_with("/v1/messages")
+        })
+        .map(|record| (record.status, record.generation, record.authorization))
+        .collect()
+}
+
+/// The checks every real-Claude run makes: it completed its turn through the
+/// proxy with the expected answer, reached no login host around the proxy,
+/// and the provider never saw the placeholder.
+fn check_claude_turn(
+    log: &mut TestLog,
+    sim: &RotatingProviderSim,
+    launched: &Launch,
+    run: &str,
+    from: usize,
+) {
+    log.check(
+        launched.status.success() && launched.stdout.contains(CLAUDE_ANSWER_TEXT),
+        format!(
+            "{run}: the real Claude Code completed its turn through the proxy ({})",
+            launched.status
+        ),
+    );
+    let requests = claude_model_requests(sim, from);
+    log.check(
+        requests.iter().any(|(status, _, _)| *status == 200),
+        format!("{run}: Claude Code's model requests reached the simulated API: {requests:?}"),
+    );
+    log.check(
+        requests.iter().all(|(_, _, authorization)| {
+            !authorization.contains(PLACEHOLDER)
+                && !authorization.contains("agent-harbor-llm-proxy-placeholder")
+        }),
+        format!("{run}: no request upstream carried the placeholder"),
+    );
+    let tunnelled = locally_tunnelled_hosts(launched);
+    log.line(format!("{run}: refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| claude_login_host(host)),
+        format!("{run}: no host that carries the login was tunnelled around the proxy"),
+    );
+}
+
+/// G2 (Q40): the real Claude Code, launched in remote mode with the
+/// claude.ai login the proxy host holds, runs in subscription mode from the
+/// placeholder `.credentials.json` in its session-scoped secure-storage
+/// directory (`CLAUDE_SECURESTORAGE_CONFIG_DIR`), and completes `claude -p`
+/// turns with the proxy-held access token.
+///
+/// 1. A forced upstream `401`: the proxy refreshes the held login (Q21) and
+///    passes the `401` on; Claude Code's recovery refreshes its own
+///    placeholder at `platform.claude.com`, which the proxy answers without
+///    forwarding, and its retry is served.
+/// 2. A placeholder inside Claude Code's five-minute refresh window: Claude
+///    Code refreshes it before its first request; the proxy answers with a
+///    one-year placeholder carrying the login's scopes, and Claude Code
+///    keeps its subscription login.
+///
+/// The simulated token endpoint never sees the placeholder, every grant it
+/// sees is the proxy's and rotates, and no token it issued reaches the
+/// device. The device's home is temporary: this host's own `~/.claude` and
+/// login Keychain are never read.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_claude_code_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider() {
+    real_claude_runs_on_a_held_login(true).await;
+}
+
+/// G2 and G3 on macOS: the real Claude Code on the held login, trusting the
+/// proxy's CA per process (`NODE_EXTRA_CA_CERTS`, which Bun honours; the CA
+/// is not in the macOS trust settings). Claude Code tries the Keychain item
+/// named for its session-scoped secure-storage directory first and reads the
+/// placeholder file; it reaches the Keychain only through a `security`
+/// stand-in ([`claude_keychain_stand_in`]) that answers "not found" and
+/// refuses writes, so the operator's login Keychain is never read or
+/// written, and the run checks that Claude Code attempted no write. The run
+/// uses the one-year placeholder and forces no refresh: a device-side
+/// refresh on macOS would store the placeholder answer in the Keychain,
+/// which the stand-in refuses, and how Claude Code then falls back is not
+/// what this check is about.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_macos_real_claude_code_runs_on_a_held_login_trusting_the_proxy_ca_per_process() {
+    real_claude_runs_on_a_held_login(false).await;
+}
+
+/// The body of [`e2e_real_claude_code_runs_on_a_held_login_and_its_refresh_never_reaches_the_provider`] (and of its macOS counterpart).
+async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
+    let Some((claude, version)) = real_claude() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_claude_code_runs_on_a_held_login");
+    log.line(format!("claude: {} ({version})", claude.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(2)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "claude", CLAUDE_ANSWER_TEXT, 8).await;
+    sim.set_anthropic_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+
+    if !device_refresh {
+        // The one-year placeholder alone: Claude Code never refreshes on the
+        // device, while the proxy refreshes the held login when it is due.
+        // On macOS Claude Code runs with the Keychain stand-in.
+        #[cfg(target_os = "macos")]
+        let (stand_in_path, stand_in_calls) = claude_keychain_stand_in(work.path());
+        #[allow(unused_mut)]
+        let mut env = CLAUDE_HERMETIC_ENV.to_vec();
+        #[cfg(target_os = "macos")]
+        env.push(("PATH", stand_in_path.as_str()));
+        sleep(Duration::from_secs(3)).await;
+        let launched = launch(
+            &device,
+            "claude",
+            HELD_CLAUDE,
+            &claude,
+            "claude-held",
+            &env,
+            &mut log,
+        )
+        .await;
+        #[cfg(target_os = "macos")]
+        check_claude_keychain_calls(&mut log, &stand_in_calls, true);
+        log_records(&mut log, &sim, &proxy);
+        check_claude_turn(&mut log, &sim, &launched, "claude-held", 0);
+        log.check(
+            sim.grants().iter().all(|grant| grant.outcome == "rotated"),
+            "the proxy's refreshes of the held login rotated without reuse",
+        );
+        log.check(
+            auth_host_requests(&proxy, "platform.claude.com", chrono::DateTime::UNIX_EPOCH)
+                .is_empty(),
+            "Claude Code did not refresh its one-year placeholder on the device",
+        );
+        let login = launched_claude_placeholder(&device, &[], &mut log);
+        log.check(
+            ah_credentials::held_placeholder::is_placeholder_login(
+                ah_credentials::AgentSoftware::Claude,
+                &login,
+            ),
+            format!("Claude Code ran with the placeholder login: {login}"),
+        );
+        assert_no_issued_token_on_device(
+            &mut log,
+            &sim,
+            &[
+                &device.relay_out,
+                &device.home,
+                &device.ah_home,
+                &device.state,
+            ],
+            &format!("{}\n{}", launched.stdout, launched.stderr),
+        );
+        return;
+    }
+
+    // --- 1. A forced 401 with the one-year placeholder.
+    sim.force_401(Style::Claude);
+    // The stored access token falls due, so the proxy also refreshes before
+    // the first request.
+    sleep(Duration::from_secs(3)).await;
+    let launched = launch(
+        &device,
+        "claude",
+        HELD_CLAUDE,
+        &claude,
+        "claude-401",
+        CLAUDE_HERMETIC_ENV,
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    check_claude_turn(&mut log, &sim, &launched, "claude-401", 0);
+    let requests = claude_model_requests(&sim, 0);
+    log.check(
+        requests.iter().any(|(status, _, _)| *status == 401),
+        "the forced 401 reached Claude Code",
+    );
+    log.check(
+        requests.last().is_some_and(|(status, generation, _)| {
+            *status == 200 && generation.is_some_and(|(used, newest)| used == newest)
+        }),
+        format!(
+            "Claude Code's final request carried the proxy's current access token: {requests:?}"
+        ),
+    );
+    let grants = sim.grants();
+    log.check(
+        grants.iter().filter(|grant| grant.outcome == "rotated").count() >= 2,
+        "the proxy refreshed the held login (when due and after the 401)",
+    );
+    log.check(
+        grants
+            .iter()
+            .all(|grant| grant.presented != PLACEHOLDER && grant.outcome == "rotated"),
+        "no grant carried the placeholder, and none was refused or reused",
+    );
+    let refreshes = auth_host_requests(&proxy, "platform.claude.com", chrono::DateTime::UNIX_EPOCH);
+    log.line(format!("platform.claude.com after the 401: {refreshes:?}"));
+    log.check(
+        !refreshes.is_empty()
+            && refreshes.iter().all(|(method, path, status)| {
+                method == "POST" && path == "/v1/oauth/token" && *status == 200
+            }),
+        format!(
+            "Claude Code recovered from the 401 with its own refresh grant, which the proxy \
+             answered: {refreshes:?}"
+        ),
+    );
+    log.check(
+        proxy.output().contains("answered a device agent's placeholder refresh"),
+        "the proxy log records the placeholder refresh it answered",
+    );
+    let login = launched_claude_placeholder(&device, &[], &mut log);
+    log.check(
+        ah_credentials::held_placeholder::is_placeholder_login(
+            ah_credentials::AgentSoftware::Claude,
+            &login,
+        ) && login["claudeAiOauth"]["subscriptionType"] == "max"
+            && login["claudeAiOauth"]["scopes"]
+                .as_array()
+                .is_some_and(|scopes| scopes.contains(&json!("user:inference"))),
+        format!("Claude Code kept its placeholder subscription login: {login}"),
+    );
+
+    // --- 2. A placeholder inside Claude Code's refresh window.
+    let second_work = work.path().join("second-backend");
+    std::fs::create_dir_all(&second_work).expect("second backend dir");
+    let backend =
+        CloudCodeBackend::start_for(&second_work, &mut log, "claude", CLAUDE_ANSWER_TEXT, 8).await;
+    sim.set_anthropic_backend(&backend.url());
+    let homes_before = placeholder_homes(&device);
+    let since = chrono::Utc::now();
+    let grants_before = sim.grants().len();
+    let inferences_before = sim.inferences().len();
+    let mut env = CLAUDE_HERMETIC_ENV.to_vec();
+    env.push(("_AH_TEST_HELD_PLACEHOLDER_LIFETIME_SECS", "120"));
+    let launched = launch(
+        &device,
+        "claude",
+        HELD_CLAUDE,
+        &claude,
+        "claude-near-expiry",
+        &env,
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    check_claude_turn(
+        &mut log,
+        &sim,
+        &launched,
+        "claude-near-expiry",
+        inferences_before,
+    );
+    let refreshes = auth_host_requests(&proxy, "platform.claude.com", since);
+    log.check(
+        !refreshes.is_empty()
+            && refreshes.iter().all(|(method, path, status)| {
+                method == "POST" && path == "/v1/oauth/token" && *status == 200
+            }),
+        format!(
+            "Claude Code refreshed its near-expiry placeholder through the proxy: {refreshes:?}"
+        ),
+    );
+    log.check(
+        sim.grants()
+            .iter()
+            .skip(grants_before)
+            .all(|grant| grant.presented != PLACEHOLDER),
+        "the placeholder grant never reached the simulated provider",
+    );
+    let login = launched_claude_placeholder(&device, &homes_before, &mut log);
+    let oauth = &login["claudeAiOauth"];
+    log.check(
+        oauth["refreshToken"] == PLACEHOLDER
+            && oauth["expiresAt"].as_i64().is_some_and(|expires| {
+                expires > (chrono::Utc::now() + chrono::Duration::days(300)).timestamp_millis()
+            })
+            && oauth["scopes"]
+                .as_array()
+                .is_some_and(|scopes| scopes.contains(&json!("user:inference"))),
+        format!(
+            "Claude Code stored the proxy's one-year placeholder answer with the login's scopes: \
+             {login}"
+        ),
+    );
+    let stored = proxy.stored_login(HELD_CLAUDE).await;
+    log.check(
+        stored["claudeAiOauth"]["refreshToken"].as_str() != Some(PLACEHOLDER),
+        "the proxy host's held login was never replaced by the placeholder",
+    );
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// Run the real Claude Code on the static `account` (an API key or a setup
+/// token whose value is `secret`) and check its turn: the device's
+/// Claude Code runs in API-key mode with the remote-mode placeholder key,
+/// the proxy presents the account's credential, nothing refreshes, and the
+/// credential never reaches the device.
+async fn run_real_claude_static(account: &str, run: &str, secret: &str) {
+    let Some((claude, version)) = real_claude() else {
+        return;
+    };
+    let mut log = TestLog::new(&format!("e2e_real_claude_{run}"));
+    log.line(format!("claude: {} ({version})", claude.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "claude", CLAUDE_ANSWER_TEXT, 8).await;
+    sim.set_anthropic_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let mut env = CLAUDE_HERMETIC_ENV.to_vec();
+    #[cfg(target_os = "macos")]
+    let (stand_in_path, stand_in_calls) = claude_keychain_stand_in(work.path());
+    #[cfg(target_os = "macos")]
+    env.push(("PATH", stand_in_path.as_str()));
+    // An exported key and setup token on the device are scrubbed (Q12).
+    env.push((
+        "ANTHROPIC_API_KEY",
+        "sk-ant-api03-fake-operator-exported-key",
+    ));
+    env.push((
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "sk-ant-oat01-fake-operator-exported",
+    ));
+    let launched = launch(&device, "claude", account, &claude, run, &env, &mut log).await;
+    // In API-key mode Claude Code may not consult the Keychain at all.
+    #[cfg(target_os = "macos")]
+    check_claude_keychain_calls(&mut log, &stand_in_calls, false);
+    log_records(&mut log, &sim, &proxy);
+    check_claude_turn(&mut log, &sim, &launched, run, 0);
+    log.check(
+        sim.grants().is_empty(),
+        "nothing refreshed: the account is static",
+    );
+    log.check(
+        placeholder_homes(&device).is_empty(),
+        "no placeholder login was written: the account is not held",
+    );
+    let requests = claude_model_requests(&sim, 0);
+    log.check(
+        requests
+            .iter()
+            .all(|(_, _, authorization)| !authorization.contains("fake-operator-exported")),
+        "the operator's exported credentials never reached the API",
+    );
+    let dirs: [&Path; 4] = [
+        &device.relay_out,
+        &device.home,
+        &device.ah_home,
+        &device.state,
+    ];
+    let mut found = Vec::new();
+    for file in files_under(&dirs) {
+        if std::fs::read(&file).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(secret))
+        {
+            found.push(file);
+        }
+    }
+    log.check(
+        found.is_empty() && !launched.stdout.contains(secret) && !launched.stderr.contains(secret),
+        format!("the proxy host's credential is nowhere on the device: {found:?}"),
+    );
+}
+
+/// G2: the real Claude Code on the proxy host's Anthropic API key: its
+/// requests carry the key upstream (`x-api-key`), never the placeholder.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_claude_code_runs_on_a_proxy_api_key_account() {
+    run_real_claude_static(CLAUDE_KEY_ACCOUNT, "claude-api-key", CLAUDE_KEY).await;
+}
+
+/// G3 on macOS: the same run, trusting the proxy's CA per process.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_macos_real_claude_code_runs_on_a_proxy_api_key_account() {
+    run_real_claude_static(CLAUDE_KEY_ACCOUNT, "claude-api-key", CLAUDE_KEY).await;
+}
+
+/// G2: the real Claude Code on a minted setup token the proxy host stores:
+/// its requests carry the token upstream as a bearer with the OAuth beta.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_claude_code_runs_on_a_proxy_setup_token_account() {
+    run_real_claude_static(
+        CLAUDE_SETUP_ACCOUNT,
+        "claude-setup-token",
+        CLAUDE_SETUP_TOKEN,
+    )
+    .await;
+}
+
+/// G3 on macOS: the same run, trusting the proxy's CA per process.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_macos_real_claude_code_runs_on_a_proxy_setup_token_account() {
+    run_real_claude_static(
+        CLAUDE_SETUP_ACCOUNT,
+        "claude-setup-token",
+        CLAUDE_SETUP_TOKEN,
+    )
+    .await;
 }

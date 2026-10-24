@@ -378,7 +378,8 @@ DESCRIPTION
 
   On the remote LLM proxy's credential store (a store whose `llm-proxy-store.json`, written
   by `llm-api-proxy serve-remote`, names this host's vault device), `add` and `import` of a
-  Codex ChatGPT login or a `grok login` OIDC login take the login into custody instead of
+  Codex ChatGPT login, a `grok login` OIDC login, an Amp OAuth login or Claude Code's
+  claude.ai login (`claudeAiOauth`; decision Q40) take the login into custody instead of
   sealing it: they retire the other local copies (a native file such as `~/.codex/auth.json`
   only after a per-file confirmation on the terminal; without a terminal nothing is stored
   and the command exits non-zero listing the files), write a holder record into the account
@@ -388,6 +389,11 @@ DESCRIPTION
   `--json`, the output adds `"held": true`. Never retire a Codex copy with `codex logout`:
   it revokes the login at the provider
   ([Remote-LLM-Proxy-Held-Login-Custody.md § How a login reaches the proxy host](../Remote-LLM-Proxy-Held-Login-Custody.md#how-a-login-reaches-the-proxy-host)).
+  For Claude Code the copy retired is the `claudeAiOauth` entry of its `.credentials.json`
+  (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`),
+  whose other logins (`mcpOAuth`) stay; on a macOS proxy host custody of it is refused, because
+  Claude Code keeps the login in the login Keychain, which Agent Harbor never modifies. A Claude
+  API key or setup token is stored as before.
 
   `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
   holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
@@ -437,7 +443,10 @@ DESCRIPTION
   `~/.local/share/amp/secrets.json`): `apiKey@<server>` and `oauth-refresh-token@<server>`.
   An API key is stored as `add amp` stores it. An OAuth login (`amp login`, WorkOS) rotates
   its refresh token, so, like OpenCode's ChatGPT login, it is imported only on the remote LLM
-  proxy's credential store, which takes it into custody with the WorkOS client id and API URL
+  proxy's credential store, and only for `https://ampcode.com/`: an OAuth login of another
+  server is refused everywhere before anything is fetched or retired, naming why (the proxy
+  serves `ampcode.com` alone, so custody would retire Amp's working copy for a login no session
+  could use). That store takes it into custody with the WorkOS client id and API URL
   the server's `GET <server>/api/auth/oauth-config` names (fetched trusting
   `NODE_EXTRA_CA_CERTS`, else `SSL_CERT_FILE`, as Amp does; over TLS only). The API URL
   receives the refresh token at every refresh, so it must be an `https` origin on the server's

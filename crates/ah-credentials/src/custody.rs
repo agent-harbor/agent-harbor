@@ -43,6 +43,12 @@ use crate::storage::{
 };
 use crate::types::{Account, AccountStatus, AgentSoftware, HolderRecord};
 
+/// Claude Code's login file in its secure-storage directory.
+pub const CLAUDE_CREDENTIALS_FILE: &str = ".credentials.json";
+/// The entry of Claude Code's `.credentials.json` that holds its claude.ai
+/// login; the file's other entries (`mcpOAuth`) are other logins.
+pub const CLAUDE_LOGIN_ENTRY: &str = "claudeAiOauth";
+
 /// Suffix of a copy Agent Harbor owns, after `.` and before the timestamp.
 pub const RETIRED_SUFFIX: &str = "retired-";
 /// Suffix of a native copy moved aside on the operator's confirmation.
@@ -130,9 +136,28 @@ pub fn refresh_token_sha256(agent: AgentSoftware, payload: &Value) -> Option<Str
 /// Amp keeps its logins in `secrets.json` (`$XDG_DATA_HOME/amp`,
 /// `~/.local/share/amp`; [`crate::amp_login::native_secret_files`]), one
 /// pair of entries per server.
+///
+/// Claude Code keeps its claude.ai login in `.credentials.json` of its
+/// secure-storage directory (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, else
+/// `$CLAUDE_CONFIG_DIR`, else `~/.claude`; `~/.config/claude` is read by
+/// `ah credentials import claude` too), under `claudeAiOauth`, beside other
+/// logins of its own (`mcpOAuth`). On macOS it keeps it in the login
+/// Keychain instead, which is not a file and is not listed here.
 pub fn native_login_files(agent: AgentSoftware, home: Option<&Path>) -> Vec<PathBuf> {
     if agent == AgentSoftware::Amp {
         return crate::amp_login::native_secret_files(home);
+    }
+    if agent == AgentSoftware::Claude {
+        let mut files: Vec<PathBuf> = ["CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]
+            .iter()
+            .filter_map(|variable| std::env::var_os(variable).filter(|value| !value.is_empty()))
+            .map(|dir| PathBuf::from(dir).join(CLAUDE_CREDENTIALS_FILE))
+            .collect();
+        if let Some(home) = home {
+            files.push(home.join(".claude").join(CLAUDE_CREDENTIALS_FILE));
+            files.push(home.join(".config/claude").join(CLAUDE_CREDENTIALS_FILE));
+        }
+        return files;
     }
     let (variable, dir) = match agent {
         AgentSoftware::Codex => ("CODEX_HOME", ".codex"),
@@ -194,6 +219,13 @@ pub fn find_copies(
 /// [`crate::amp_login::secret_entries_holding`]), `None` when it does not
 /// hold it.
 fn entries_holding(agent: AgentSoftware, payload: &Value, sha: &str) -> Option<Vec<String>> {
+    // Claude Code's `.credentials.json` also holds its MCP servers' logins
+    // (`mcpOAuth`): only the claude.ai login's entry is the copy (a file
+    // holding nothing else is retired whole by `retire_entries`).
+    if agent == AgentSoftware::Claude {
+        return (refresh_token_sha256(agent, payload).as_deref() == Some(sha))
+            .then(|| vec![CLAUDE_LOGIN_ENTRY.to_string()]);
+    }
     if refresh_token_sha256(agent, payload).as_deref() == Some(sha) {
         return Some(Vec::new());
     }
@@ -685,5 +717,69 @@ mod tests {
                 .map(|path| path.ends_with(".local/share/amp/secrets.json")),
             Some(true)
         );
+    }
+    /// G2 (Q40): Claude Code's `.credentials.json` also holds its MCP
+    /// servers' logins; only the held claude.ai login's entry is retired,
+    /// and a file holding nothing else is renamed whole.
+    #[test]
+    fn the_held_claude_login_is_retired_from_credentials_json_by_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".credentials.json");
+        let login = json!({
+            "accessToken": "sk-ant-oat01-fake-access",
+            "refreshToken": "sk-ant-ort01-fake-refresh",
+            "expiresAt": 1_900_000_000_000_i64,
+        });
+        std::fs::write(
+            &file,
+            json!({
+                "claudeAiOauth": login,
+                "mcpOAuth": { "fake-server": { "accessToken": "fake-mcp" } },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sha = sha256_hex("sk-ant-ort01-fake-refresh");
+        let copies = find_copies(
+            AgentSoftware::Claude,
+            &sha,
+            &[(file.clone(), CopyOwner::Native)],
+        );
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].entries, vec![CLAUDE_LOGIN_ENTRY.to_string()]);
+        assert!(
+            find_copies(
+                AgentSoftware::Claude,
+                &sha256_hex("other"),
+                &[(file.clone(), CopyOwner::Native)]
+            )
+            .is_empty()
+        );
+        retire_copy(&copies[0]).unwrap();
+        let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            json!({ "mcpOAuth": { "fake-server": { "accessToken": "fake-mcp" } } })
+        );
+
+        let only = dir.path().join("only").join(".credentials.json");
+        std::fs::create_dir_all(only.parent().unwrap()).unwrap();
+        std::fs::write(&only, json!({ "claudeAiOauth": login }).to_string()).unwrap();
+        let copies = find_copies(
+            AgentSoftware::Claude,
+            &sha,
+            &[(only.clone(), CopyOwner::Native)],
+        );
+        retire_copy(&copies[0]).unwrap();
+        assert!(
+            !only.exists(),
+            "a file holding only the login is renamed whole"
+        );
+
+        let files = native_login_files(AgentSoftware::Claude, Some(Path::new("/home/fake")));
+        assert!(files.contains(&PathBuf::from("/home/fake/.claude/.credentials.json")));
+        assert!(files.contains(&PathBuf::from(
+            "/home/fake/.config/claude/.credentials.json"
+        )));
     }
 }

@@ -47,12 +47,14 @@ token and a placeholder.
 
 ## Scope
 
-Holding is defined for two login shapes, whose refresh behaviour
+Holding is defined for the login shapes whose refresh behaviour
 was read from the agents themselves
 ([Remote-LLM-Proxy-Placeholder-Logins.md § Rationale](Remote-LLM-Proxy-Placeholder-Logins.md#rationale-how-the-agents-refresh)): Codex ChatGPT
-logins (`auth_mode` `chatgpt`) and Grok OIDC logins (an
-`https://auth.x.ai::<client-id>` entry). Every other rotating credential
-keeps the Q10 refusal.
+logins (`auth_mode` `chatgpt`), Grok OIDC logins (an
+`https://auth.x.ai::<client-id>` entry), Amp OAuth (WorkOS) logins
+([Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G6) and Claude Code's
+claude.ai login (`claudeAiOauth`, decision Q40). Every other rotating
+credential keeps the Q10 refusal.
 
 ## Holding a login
 
@@ -289,7 +291,7 @@ and 7 in [Remote-LLM-Proxy-Placeholder-Logins.md § Verification](Remote-LLM-Pro
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q39) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q41) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Subscription credentials.** Some subscription logins (OAuth refresh tokens)
   rotate on use. A proxy injecting them centrally must be their only user, or
@@ -306,9 +308,9 @@ Resolved open questions of this part. The index of every decision
   request. The refusal stays, unchanged, for every rotating credential the
   proxy host does not hold: an imported or pulled login that was never
   taken into custody, a login another device holds, a browser session, and
-  every rotating kind holding is not defined for (Claude Code's interactive
-  OAuth login, goose, Cline). Holding is defined for Codex ChatGPT logins
-  and `grok login` OIDC logins only.
+  every rotating kind holding is not defined for (goose, Cline). Holding
+  is defined for Codex ChatGPT logins and `grok login` OIDC logins, and since
+  then for Amp OAuth logins (G6) and Claude Code's claude.ai login (Q40).
 
 - **Who refreshes a held login, and how a crash is survived.**
 
@@ -373,3 +375,80 @@ login` OIDC account serves both `grok` and OpenCode's SuperGrok login: the
   ([Account selection](Remote-LLM-Proxy-Account-Selection.md)) then count
   load and limits per account across both agents, which is what the
   provider meters.
+
+- **Claude Code's claude.ai login** (`specs/Remote-LLM-Proxy-Coverage.md`
+  G2). Claude Code's interactive subscription login (`claudeAiOauth` in
+  `~/.claude/.credentials.json`; on macOS the login Keychain item
+  `Claude Code-credentials`) was refused as rotating: holding was not
+  defined for it, so only API keys and minted setup tokens were served.
+
+  _Research (Claude Code 2.1.300, the bundle's own code):_ the refresh is a
+  JSON `POST https://platform.claude.com/v1/oauth/token` (`TOKEN_URL` since
+  at least 2.1.77; `console.anthropic.com` before that) with
+  `grant_type=refresh_token`, the refresh token, client id
+  `9d1c250a-e61b-44d9-88ed-5944d1962f5e` and the login's scopes. The answer
+  carries `access_token`, `expires_in`, `scope` and a `refresh_token`
+  (Claude Code keeps the old one only if the answer omits it), and the
+  refreshed token is single-use: refreshing invalidates every other holder
+  of the previous value
+  ([Credentials-Management.md § Claude Code](Credentials-Management.md#claude-code-an-independent-setup-token-never-the-interactive-oauth-credential)).
+  Whether a reused token revokes the whole family is not documented, so
+  reuse is treated as for grok (`invalid_grant`, the login needs a new
+  login). Claude Code refreshes when `expiresAt` (milliseconds) is at most
+  five minutes away and after a `401` (it first re-reads its store in case
+  another process refreshed); `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`
+  and `ANTHROPIC_API_KEY` take precedence over the stored login. Its store is
+  `.credentials.json` of its secure-storage directory
+  (`CLAUDE_SECURESTORAGE_CONFIG_DIR`, else `CLAUDE_CONFIG_DIR`, else
+  `~/.claude`, honoured since at least 2.1.146) on Linux, and on macOS the
+  Keychain item `Claude Code-credentials` (with `-<first 8 hex of the
+directory's SHA-256>` appended when either variable is set), falling back
+  to that file.
+
+  _Resolved (Q40, 2026-10-24):_ Claude Code's claude.ai login is a **held
+  login** (`HeldLoginShape::ClaudeAiOauth`), with the machinery of Q17-Q27
+  unchanged:
+  1. **Custody** through `ah credentials add` / `import claude` on the
+     proxy's store. The copy retired is the `claudeAiOauth` entry of
+     Claude Code's `.credentials.json` (the file's other logins,
+     `mcpOAuth`, stay; a file holding nothing else is renamed). On **macOS**
+     custody is refused, naming why: the login is in the Keychain, which
+     Agent Harbor never modifies, so Claude Code's own copy would stay live.
+  2. **Refresh** on the proxy host with Claude Code's own grant (JSON,
+     its client id, the login's recorded scopes), due at `expiresAt` minus
+     five minutes; the answer is merged as Claude Code stores it
+     (`accessToken`, `refreshToken`, `expiresAt` in milliseconds, `scopes`
+     from `scope`; the plan fields stay).
+  3. **Placeholder** in Claude Code's own format: a `claudeAiOauth` with a
+     placeholder access token, refresh token `ah-proxy-managed`,
+     `expiresAt` a year ahead, the held login's scopes, `subscriptionType`
+     and `rateLimitTier` (descriptor `{"shape": "claude-ai-oauth", …}`), in
+     `.credentials.json` of a session-scoped directory named by
+     `CLAUDE_SECURESTORAGE_CONFIG_DIR`. That variable moves only the login
+     store, so Claude Code keeps its configuration, settings and transcripts
+     in the managed home, and on macOS it names a Keychain item no other
+     login uses, so Claude Code falls back to the file. Rejected:
+     `CLAUDE_CODE_OAUTH_TOKEN` (the setup-token path). Claude Code treats such
+     a token as inference-only with no plan and no refresh, so a `401` could
+     not be recovered and the plan-dependent defaults would be lost.
+  4. **The agent's own refresh never reaches the provider.**
+     `platform.claude.com` joins the auth hosts: the proxy answers the
+     placeholder refresh itself, with the held login's `scope` (Claude Code
+     stores the answer's scopes, and without `user:inference` it would leave
+     subscription mode). It refuses every other request there. The host is
+     **session-scoped** (it is also the Claude Console and the OAuth
+     authorization pages, which every other session reaches directly) and an
+     optional CA host: a CA from before G2 refuses a held Claude login with
+     `remote_proxy_ca_rotation_required` (Q26). The launch also removes
+     `CLAUDE_CODE_CUSTOM_OAUTH_URL`, `CLAUDE_CODE_OAUTH_CLIENT_ID`,
+     `CLAUDE_CODE_OAUTH_SCOPES`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN` and the
+     credential file-descriptor variables, each of which would move the
+     login or its refresh elsewhere.
+  5. **Selection and rollover** (Q33-Q38) apply unchanged: a held Claude
+     login is one more `claude` account. API keys and setup tokens are still
+     served without custody.
+
+  Rationale: the login rotates, so only a single holder can keep it alive
+  across a fleet (Q10). Running the device's Claude Code on its own
+  subscription login, rather than on a setup-token stand-in, keeps the
+  behaviour of a real subscription session, including the `401` recovery.

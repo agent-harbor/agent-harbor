@@ -1082,9 +1082,11 @@ async fn rotating_logins_not_held_here_are_still_refused() {
     add_login(
         &setup,
         ah_credentials::AgentSoftware::Claude,
-        "claude-oauth",
+        "claude-elsewhere",
+        // Holding is defined for Claude Code's login since G2 (Q40), so the
+        // refusal case is a login another device holds.
         serde_json::json!({ "claudeAiOauth": { "accessToken": "fake-claude-access", "refreshToken": "fake-claude-refresh" } }),
-        Some(THIS_DEVICE),
+        Some(OTHER_DEVICE),
     )
     .await;
     let proxy = setup.start(&mut log, "unheld").await;
@@ -1093,7 +1095,7 @@ async fn rotating_logins_not_held_here_are_still_refused() {
     for (agent, account) in [
         ("codex", "codex-unheld"),
         ("grok", "grok-elsewhere"),
-        ("claude", "claude-oauth"),
+        ("claude", "claude-elsewhere"),
     ] {
         let refused = device.open_session(&proxy, &ca_pem, agent, account).await;
         log.line(format!(

@@ -95,9 +95,35 @@ fn config_dir_of(agent: AgentSoftware) -> Option<(&'static str, &'static str)> {
     match agent {
         AgentSoftware::Codex => Some(("CODEX_HOME", ".codex")),
         AgentSoftware::Grok => Some(("GROK_HOME", ".grok")),
+        // Claude Code reads its login from `.credentials.json` of its
+        // secure-storage directory, which `CLAUDE_SECURESTORAGE_CONFIG_DIR`
+        // moves without moving the rest of its configuration (`~/.claude`,
+        // `.claude.json`, its session transcripts); Claude Code 2.1.146 and
+        // later honour it. On macOS the variable also names the Keychain item
+        // Claude Code tries first (`Claude Code-credentials-<hash of the
+        // directory>`), which no other login uses, so it falls back to the
+        // file (decision Q40).
+        AgentSoftware::Claude => Some((CLAUDE_SECURE_STORAGE_DIR_ENV, ".claude")),
         _ => None,
     }
 }
+
+// Claude Code's secure-storage directory variable.
+use ah_agents::claude::CLAUDE_SECURE_STORAGE_DIR_ENV;
+
+/// The variables a Claude Code held-login launch removes besides the
+/// credential variables: each would take Claude Code's login or its refresh
+/// elsewhere than the placeholder and `platform.claude.com` (another OAuth
+/// server, client, scope set, a refresh token or a token handed over on a
+/// file descriptor; Claude Code 2.1.300).
+const CLAUDE_HELD_LOGIN_REMOVALS: &[&str] = &[
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_OAUTH_CLIENT_ID",
+    "CLAUDE_CODE_OAUTH_SCOPES",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+];
 
 /// agy's login stack token file, relative to `HOME` (older releases read it;
 /// `specs/3rd-Party-Agents/AntiGravity.md` § Where `agy` keeps its login).
@@ -141,12 +167,19 @@ pub(crate) fn held_login_config(mut config: AgentLaunchConfig) -> AgentLaunchCon
     config.copy_credentials(false)
 }
 
-/// The variables a held-login launch removes from the agent's environment:
-/// every provider credential the operator may have exported, so nothing
-/// outranks the placeholder login (Codex reads `CODEX_API_KEY` before
-/// `auth.json`).
-pub(crate) fn held_login_environment_removals() -> &'static [&'static str] {
-    AGENT_CREDENTIAL_ENV_VARS
+/// The variables a held-login launch of `agent` removes from the agent's
+/// environment: every provider credential the operator may have exported, so
+/// nothing outranks the placeholder login (Codex reads `CODEX_API_KEY`
+/// before `auth.json`; Claude Code prefers `ANTHROPIC_API_KEY`,
+/// `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` to its login), and
+/// for Claude Code the variables that would move its login or its refresh
+/// ([`CLAUDE_HELD_LOGIN_REMOVALS`]).
+pub(crate) fn held_login_environment_removals(agent: AgentSoftware) -> Vec<&'static str> {
+    let mut removals = AGENT_CREDENTIAL_ENV_VARS.to_vec();
+    if agent == AgentSoftware::Claude {
+        removals.extend(CLAUDE_HELD_LOGIN_REMOVALS);
+    }
+    removals
 }
 
 /// The value of `name` in `command`'s environment as it will be spawned:
@@ -221,9 +254,14 @@ pub(crate) fn write_placeholder_home(
     let dir = root.join(format!("held-login-{}", uuid::Uuid::new_v4().simple()));
     create_private_dir(&dir)?;
 
+    // Claude Code's secure-storage directory holds nothing but its login, so
+    // nothing is linked into it; Codex's and grok's configuration
+    // directories hold their settings too.
     #[cfg(unix)]
-    if let Some(source) = prepared_config_dir(prepared, agent) {
-        link_entries(&source, &dir, |name| name.starts_with(login_file))?;
+    if agent != AgentSoftware::Claude {
+        if let Some(source) = prepared_config_dir(prepared, agent) {
+            link_entries(&source, &dir, |name| name.starts_with(login_file))?;
+        }
     }
     #[cfg(not(unix))]
     let _ = prepared;
@@ -703,7 +741,10 @@ mod tests {
             "XAI_API_KEY",
             "GROK_CODE_XAI_API_KEY",
         ] {
-            assert!(held_login_environment_removals().contains(&name), "{name}");
+            assert!(
+                held_login_environment_removals(AgentSoftware::Codex).contains(&name),
+                "{name}"
+            );
         }
     }
 

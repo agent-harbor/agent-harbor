@@ -92,6 +92,27 @@ fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Claude Code's secure-storage directory variable: where it keeps
+/// `.credentials.json` (and, on macOS, which Keychain item it tries first).
+pub const CLAUDE_SECURE_STORAGE_DIR_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
+
+/// Whether the launch itself names Claude Code's login store
+/// ([`CLAUDE_SECURE_STORAGE_DIR_ENV`] in `config.env_vars`) and that store
+/// holds a `claudeAiOauth` login: the remote LLM proxy's placeholder login
+/// (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40), written for the
+/// session before the launch is prepared.
+fn launch_names_a_login_store(config: &AgentLaunchConfig) -> bool {
+    config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(key, _)| key == CLAUDE_SECURE_STORAGE_DIR_ENV)
+        .filter(|(_, dir)| !dir.trim().is_empty())
+        .and_then(|(_, dir)| std::fs::read(Path::new(dir).join(".credentials.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|login| login.get("claudeAiOauth").is_some_and(serde_json::Value::is_object))
+}
+
 async fn home_has_native_claude_config(home: &Path) -> bool {
     let path = home.join(".claude.json");
     let Ok(content) = tokio::fs::read_to_string(&path).await else {
@@ -1191,6 +1212,7 @@ impl AgentExecutor for ClaudeAgent {
         if config.api_key.is_none()
             && !config.interactive
             && !has_auth_env_override
+            && !launch_names_a_login_store(&config)
             && !home_has_native_claude_config(&config.home_dir).await
             && self.retrieve_credentials(Some(&config.home_dir)).await?.is_none()
         {
@@ -5431,5 +5453,30 @@ mod tests {
         assert_eq!(deserialized_api_key, AuthMode::ApiKey);
         assert_eq!(deserialized_oauth, AuthMode::OAuthSubscription);
         assert_eq!(deserialized_bearer, AuthMode::BearerToken);
+    }
+    /// G2 (Q40): a launch that names Claude Code's secure-storage directory
+    /// holding a `claudeAiOauth` login (the remote proxy's placeholder)
+    /// counts as authenticated for the non-interactive preflight; an empty
+    /// value, a missing file or a file without that login does not.
+    #[test]
+    fn a_launch_named_login_store_counts_as_authentication() {
+        let home = tempfile::tempdir().expect("home");
+        let store = tempfile::tempdir().expect("store");
+        let dir = store.path().to_string_lossy().into_owned();
+        let mut config = headless_launch_config(home.path(), home.path());
+        assert!(!launch_names_a_login_store(&config));
+        config.env_vars.push((CLAUDE_SECURE_STORAGE_DIR_ENV.into(), dir.clone()));
+        assert!(!launch_names_a_login_store(&config), "no file yet");
+        let file = store.path().join(".credentials.json");
+        std::fs::write(&file, r#"{"mcpOAuth":{}}"#).expect("write");
+        assert!(!launch_names_a_login_store(&config), "no claude.ai login");
+        std::fs::write(
+            &file,
+            r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"ah-proxy-managed"}}"#,
+        )
+        .expect("write");
+        assert!(launch_names_a_login_store(&config));
+        config.env_vars.push((CLAUDE_SECURE_STORAGE_DIR_ENV.into(), "  ".into()));
+        assert!(!launch_names_a_login_store(&config), "the last value wins");
     }
 }

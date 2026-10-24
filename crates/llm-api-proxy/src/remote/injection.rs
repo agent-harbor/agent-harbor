@@ -2121,8 +2121,12 @@ mod tests {
                 "auth.x.ai",
                 "authapi.ampcode.com",
                 "oauth2.googleapis.com",
+                // Claude Code's claude.ai token host (G2, Q40): the held
+                // login is never presented there.
+                "platform.claude.com",
             ]
         );
+        assert!(!has_injection_rule("platform.claude.com"));
         // Amp accounts are storable (G6): Amp's API has the rule of an Amp
         // account's key or access token.
         assert!(AgentSoftware::Amp.supports_credentials());
