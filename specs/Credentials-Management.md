@@ -706,7 +706,7 @@ precedence above therefore changes in remote mode:
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
    (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
-   carries a refresh token, except the two kinds below. A Gemini CLI Google
+   carries a refresh token, except the kinds below. A Gemini CLI Google
    login is still refused, although its refresh token does not rotate.
 
    ✓ **agy's Google login.** An agy `consumer` login is served without
@@ -717,6 +717,20 @@ push` syncs it by default
    rewrites the key file, whatever kind the account records
    ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
    decision Q32).
+
+   ✓ **Cursor accounts.** A `cursor-cli` account is served without custody
+   whatever kind it records: a user API key (`CURSOR_API_KEY=… ah credentials
+   add cursor`, or `ah credentials login --provider cursor`) is exchanged for
+   an access token **on the proxy host**, kept in memory and exchanged again
+   when due; a Cursor login (`ah credentials import cursor`) has its stored
+   access token presented until it expires, and its refresh token is never
+   presented (`cursor-agent` never sends a refresh grant). The device's
+   `cursor-agent` runs with the placeholder key in an in-memory credential
+   store, and the proxy answers its exchange of the placeholder itself with a
+   placeholder token, so no Cursor credential reaches the device
+   ([Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md), decisions
+   Q45-Q47). The Cursor GUI is not routed: remote mode refuses a `cursor-gui`
+   launch.
 
    ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC, Amp OAuth
    (WorkOS) or Claude Code claude.ai (`claudeAiOauth`, decision Q40) login

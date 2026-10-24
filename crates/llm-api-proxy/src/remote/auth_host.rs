@@ -214,11 +214,14 @@ impl IssuerUpstream {
         overrides: &HashMap<String, String>,
         extra_root_ca_pem: Option<&[u8]>,
     ) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(ISSUER_FETCH_TIMEOUT);
+        // Tests set the outbound guard (`ah_credentials::outbound_guard`).
+        let mut builder = ah_credentials::outbound_guard::guard(
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(ISSUER_FETCH_TIMEOUT),
+        );
         if let Some(pem) = extra_root_ca_pem {
             for certificate in reqwest::Certificate::from_pem_bundle(pem)? {
                 builder = builder.add_root_certificate(certificate);

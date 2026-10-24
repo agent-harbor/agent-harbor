@@ -252,6 +252,14 @@ fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
         | AgentSoftware::CloudJules => {
             Some("a browser-automation agent has no local agent process to route")
         }
+        // Decision Q47: `cursor -n` hands the window to the running Cursor
+        // application, whose network stack, trust store and login are its own
+        // and outlive the launch, so nothing of the relay reaches them.
+        AgentSoftware::Cursor => Some(
+            "the Cursor GUI opens its window in the running Cursor application, whose network, \
+             trust and login are not the launch's to route (use `cursor-cli`, or list \
+             `cursor-gui` in `llm-proxy.direct-agents`)",
+        ),
         _ => None,
     }
 }
@@ -883,6 +891,15 @@ pub async fn prepare_agent_command(
         ),
         None => (None, Vec::new()),
     };
+    // cursor-agent runs its agent turn over HTTP/1.1 through the proxy
+    // (decision Q45): a configuration directory of the session's own.
+    let agent_env: Vec<(&'static str, std::ffi::OsString)> =
+        if agent_software == AgentSoftware::CursorCli {
+            let dir = cursor_session_config_dir(prepared.as_std(), &out_dir)?;
+            vec![(CURSOR_CONFIG_DIR_ENV, dir.into_os_string())]
+        } else {
+            Vec::new()
+        };
     #[cfg(target_os = "linux")]
     let dial = in_linux_namespace_sandbox.then(|| launch.linux_sandbox_route().dial).flatten();
     #[cfg(not(target_os = "linux"))]
@@ -900,6 +917,7 @@ pub async fn prepare_agent_command(
         PlaceholderLaunch {
             home: placeholder_home.as_ref(),
             env: &placeholder_env,
+            agent_env: &agent_env,
         },
     )
 }
@@ -910,6 +928,9 @@ pub async fn prepare_agent_command(
 struct PlaceholderLaunch<'a> {
     home: Option<&'a held_placeholder::PlaceholderHome>,
     env: &'a [(&'static str, String)],
+    /// Variables the agent needs in remote mode whatever its account
+    /// (cursor-agent's session-scoped configuration directory, Q45).
+    agent_env: &'a [(&'static str, std::ffi::OsString)],
 }
 
 /// The session-scoped hosts ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`])
@@ -990,6 +1011,144 @@ const CLAUDE_REMOTE_ROUTING_REMOVALS: &[&str] = &[
     "CLAUDE_BG_AUTH_SNAPSHOT_PATH",
 ];
 
+/// The variables every remote-mode `cursor-agent` launch removes besides the
+/// credential variables (decision Q45, read from cursor-agent 2026.10.14):
+/// each points it at another API or website origin than the one the relay
+/// routes to the proxy (`CURSOR_API_BASE_URL` for its sign-in and API-key
+/// exchange, `CURSOR_API_ENDPOINT` for its API client, `CURSOR_WEBSITE_URL`
+/// for its browser login).
+const CURSOR_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "CURSOR_API_BASE_URL",
+    "CURSOR_API_ENDPOINT",
+    "CURSOR_WEBSITE_URL",
+];
+
+/// cursor-agent's credential-store selector (`AGENT_CLI_CREDENTIAL_STORE`:
+/// `file`, `memory`, else the platform default, the macOS Keychain or
+/// `$XDG_CONFIG_HOME/cursor/auth.json`).
+const CURSOR_CREDENTIAL_STORE_ENV: &str = "AGENT_CLI_CREDENTIAL_STORE";
+/// The in-memory store: nothing is read from or written to the device.
+const CURSOR_MEMORY_CREDENTIAL_STORE: &str = "memory";
+
+/// cursor-agent's configuration directory override (`CURSOR_CONFIG_DIR`,
+/// else `$XDG_CONFIG_HOME/cursor`, else `~/.cursor`; cursor-agent
+/// 2026.10.14 `cursor-config/dist/paths.js`).
+const CURSOR_CONFIG_DIR_ENV: &str = "CURSOR_CONFIG_DIR";
+/// cursor-agent's configuration file in that directory.
+const CURSOR_CLI_CONFIG_FILE: &str = "cli-config.json";
+/// cursor-agent's file credential store (`$XDG_CONFIG_HOME/cursor/auth.json`).
+const CURSOR_AUTH_FILE: &str = "auth.json";
+
+/// The value `cmd` gives its child for `name`: its own setting (`None` when
+/// it removes the variable), else this process's.
+fn command_env(cmd: &std::process::Command, name: &str) -> Option<std::ffi::OsString> {
+    match cmd.get_envs().find(|(key, _)| *key == std::ffi::OsStr::new(name)) {
+        Some((_, value)) => value.map(std::ffi::OsStr::to_os_string),
+        None => std::env::var_os(name),
+    }
+    .filter(|value| !value.is_empty())
+}
+
+/// Decision Q45: the session-scoped configuration directory a remote-mode
+/// cursor-agent runs with, `<out_dir>/cursor-config` (mode `0700`).
+///
+/// cursor-agent's agent turn is an HTTP/2 bidirectional stream
+/// (`agent.v1.AgentService/Run`) unless `network.useHttp1ForAgent` is set,
+/// when it is a server stream plus unary appends on `api2.cursor.sh`
+/// (`RunSSE`, `BidiAppend`), which the proxy forwards request by request.
+/// Over HTTP/2 the request side never ends during the turn, which the proxy
+/// cannot forward, and Cursor's server may also name other agent hosts for
+/// it. Cursor documents the setting for proxies; this directory sets it
+/// without touching the configuration the agent normally reads: every entry
+/// of that directory (`CURSOR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cursor`,
+/// else `$HOME/.cursor`, as the launch's environment names them) is linked,
+/// and `cli-config.json` is a copy with the setting forced on and the fields
+/// cursor-agent requires filled in when missing (an invalid file is
+/// discarded by cursor-agent, which then runs with its HTTP/2 default).
+/// Changes the agent makes to its configuration during the session stay in
+/// the copy.
+fn cursor_session_config_dir(
+    prepared: &std::process::Command,
+    out_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let source = command_env(prepared, CURSOR_CONFIG_DIR_ENV)
+        .map(PathBuf::from)
+        .or_else(|| {
+            command_env(prepared, "XDG_CONFIG_HOME").map(|xdg| Path::new(&xdg).join("cursor"))
+        })
+        .or_else(|| {
+            command_env(prepared, "HOME")
+                .map(PathBuf::from)
+                .or_else(dirs::home_dir)
+                .map(|home| home.join(".cursor"))
+        });
+    let dir = out_dir.join("cursor-config");
+    if dir.symlink_metadata().is_ok() {
+        // A relaunch of the session: start afresh (links are removed, never
+        // followed).
+        std::fs::remove_dir_all(&dir)
+            .with_context(|| format!("remove the previous {}", dir.display()))?;
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restrict {}", dir.display()))?;
+    }
+    let mut config = serde_json::Map::new();
+    if let Some(source) = source.as_deref().filter(|source| source.is_dir()) {
+        for entry in std::fs::read_dir(source)
+            .with_context(|| format!("read cursor-agent's configuration {}", source.display()))?
+            .flatten()
+        {
+            let name = entry.file_name();
+            // cursor-agent's file credential store lives here on Linux; the
+            // session uses the in-memory one and gets no link to it.
+            if name == std::ffi::OsStr::new(CURSOR_AUTH_FILE) {
+                continue;
+            }
+            if name == std::ffi::OsStr::new(CURSOR_CLI_CONFIG_FILE) {
+                if let Some(object) = std::fs::read_to_string(entry.path())
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|value| value.as_object().cloned())
+                {
+                    config = object;
+                }
+                continue;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(entry.path(), dir.join(&name)).with_context(|| {
+                format!("link {} into {}", entry.path().display(), dir.display())
+            })?;
+        }
+    }
+    config.entry("version").or_insert_with(|| serde_json::json!(1));
+    config
+        .entry("editor")
+        .or_insert_with(|| serde_json::json!({ "vimMode": false }));
+    config
+        .entry("permissions")
+        .or_insert_with(|| serde_json::json!({ "allow": [], "deny": [] }));
+    let network = config.entry("network").or_insert_with(|| serde_json::json!({}));
+    if !network.is_object() {
+        *network = serde_json::json!({});
+    }
+    network["useHttp1ForAgent"] = serde_json::Value::Bool(true);
+    let path = dir.join(CURSOR_CLI_CONFIG_FILE);
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(config))
+        .context("serialise cursor-agent's configuration")?;
+    std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict {}", path.display()))?;
+    }
+    Ok(dir)
+}
+
 /// grok's extra root bundle variable (grok 1.0.52, `xai-grok-extra-ca`).
 pub(crate) const GROK_EXTRA_CA_BUNDLE_ENV: &str = "GROK_EXTRA_CA_BUNDLE";
 
@@ -1009,6 +1168,7 @@ fn wrap_in_relay(
     let PlaceholderLaunch {
         home: placeholder_home,
         env: placeholder_env,
+        agent_env,
     } = placeholder;
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
@@ -1120,6 +1280,9 @@ fn wrap_in_relay(
     for (var, value) in placeholder_env {
         relay_command.env(var, value);
     }
+    for (var, value) in agent_env {
+        relay_command.env(var, value);
+    }
     Ok(relay_command)
 }
 
@@ -1146,6 +1309,17 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
     // proxy or off the account it serves.
     if agent == AgentSoftware::Claude {
         overrides.extend(CLAUDE_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+    }
+    // cursor-agent (decision Q45): its endpoint variables would take it
+    // around the proxy, and its credential store is the in-memory one, so it
+    // neither reads the device's own Cursor login (file or macOS Keychain)
+    // nor writes the placeholder token the proxy answers its exchange with.
+    if agent == AgentSoftware::CursorCli {
+        overrides.extend(CURSOR_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+        overrides.push((
+            CURSOR_CREDENTIAL_STORE_ENV,
+            Some(CURSOR_MEMORY_CREDENTIAL_STORE),
+        ));
     }
     for role in launch_credential_roles(agent.cli_arg()) {
         for var in role.vars {
@@ -1217,6 +1391,19 @@ mod tests {
         for agent in [AgentSoftware::Acp, AgentSoftware::CloudCodex] {
             assert!(resolve_with(Some(&config), None, agent).is_err());
         }
+        // Decision Q47: the Cursor GUI is refused, naming why and what to
+        // use instead; the Cursor CLI is served.
+        let gui = resolve_with(Some(&config), None, AgentSoftware::Cursor)
+            .expect_err("the Cursor GUI is refused")
+            .to_string();
+        assert!(
+            gui.contains("running Cursor application") && gui.contains("direct-agents"),
+            "{gui}"
+        );
+        assert!(matches!(
+            resolve_with(Some(&config), None, AgentSoftware::CursorCli).expect("cursor-cli"),
+            Resolution::Remote(_)
+        ));
     }
 
     /// Decision Q31: a listed agent is not routed, so even the agents remote
@@ -1452,6 +1639,107 @@ mod tests {
             let last = codex.iter().rev().find(|(n, _)| *n == name).expect(name);
             assert_eq!(last.1, Some(PROXY_PLACEHOLDER_API_KEY));
         }
+        // Decision Q45: cursor-agent exchanges the placeholder key (the one
+        // the proxy answers), its token never reaches a credential store of
+        // the device, and its endpoint variables are removed.
+        let cursor = agent_environment_overrides(AgentSoftware::CursorCli);
+        let last = |name: &str| cursor.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        assert_eq!(
+            last("CURSOR_API_KEY"),
+            Some(Some(PROXY_PLACEHOLDER_API_KEY))
+        );
+        assert_eq!(
+            PROXY_PLACEHOLDER_API_KEY,
+            ah_credentials::cursor_login::PLACEHOLDER_API_KEY,
+            "the proxy answers the exchange of exactly the placeholder the launch sets"
+        );
+        assert_eq!(last("CURSOR_AUTH_TOKEN"), Some(None));
+        assert_eq!(last("AGENT_CLI_CREDENTIAL_STORE"), Some(Some("memory")));
+        for name in [
+            "CURSOR_API_BASE_URL",
+            "CURSOR_API_ENDPOINT",
+            "CURSOR_WEBSITE_URL",
+        ] {
+            assert_eq!(last(name), Some(None), "{name} is removed for cursor-agent");
+        }
+        assert!(
+            !codex.iter().any(|(name, _)| *name == "AGENT_CLI_CREDENTIAL_STORE"),
+            "only cursor-agent's launch selects its credential store"
+        );
+    }
+
+    /// Decision Q45: cursor-agent's session configuration directory forces
+    /// the HTTP/1.1 agent transport over the agent's own configuration,
+    /// keeps its other settings, links its other entries (never its file
+    /// credential store), leaves the original untouched, and starts afresh
+    /// on a relaunch.
+    #[cfg(unix)]
+    #[test]
+    fn cursor_session_config_dir_forces_http1_and_keeps_the_agent_configuration() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("home/.config/cursor");
+        std::fs::create_dir_all(&source).expect("source");
+        let original = serde_json::json!({
+            "version": 1,
+            "editor": { "vimMode": true },
+            "permissions": { "allow": ["Shell(ls)"], "deny": [] },
+            "approvalMode": "allowlist",
+            "network": { "useHttp1ForAgent": false },
+        });
+        std::fs::write(source.join("cli-config.json"), original.to_string()).expect("config");
+        std::fs::write(source.join("mcp-approvals.json"), "{}").expect("approvals");
+        std::fs::write(source.join("auth.json"), r#"{"accessToken":"fake"}"#).expect("auth");
+        let out = temp.path().join("relay-out");
+        let mut prepared = std::process::Command::new("cursor-agent");
+        prepared.env("XDG_CONFIG_HOME", temp.path().join("home/.config"));
+        prepared.env_remove("CURSOR_CONFIG_DIR");
+
+        for _ in 0..2 {
+            let dir = cursor_session_config_dir(&prepared, &out).expect("session dir");
+            assert_eq!(dir, out.join("cursor-config"));
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&dir).expect("dir").permissions().mode() & 0o777,
+                0o700
+            );
+            let config: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("cli-config.json")).expect("copy"),
+            )
+            .expect("json");
+            assert_eq!(config["network"]["useHttp1ForAgent"], true);
+            assert_eq!(config["editor"]["vimMode"], true);
+            assert_eq!(config["permissions"]["allow"][0], "Shell(ls)");
+            assert_eq!(config["approvalMode"], "allowlist");
+            assert_eq!(
+                std::fs::read_link(dir.join("mcp-approvals.json")).expect("link"),
+                source.join("mcp-approvals.json")
+            );
+            assert!(dir.join("auth.json").symlink_metadata().is_err());
+        }
+        let untouched: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(source.join("cli-config.json")).expect("original"),
+        )
+        .expect("json");
+        assert_eq!(untouched, original);
+
+        // No configuration at all: the fields cursor-agent requires.
+        let empty = temp.path().join("empty-relay-out");
+        let mut bare = std::process::Command::new("cursor-agent");
+        bare.env("CURSOR_CONFIG_DIR", temp.path().join("missing"));
+        let dir = cursor_session_config_dir(&bare, &empty).expect("session dir");
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("cli-config.json")).expect("config"),
+        )
+        .expect("json");
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "version": 1,
+                "editor": { "vimMode": false },
+                "permissions": { "allow": [], "deny": [] },
+                "network": { "useHttp1ForAgent": true },
+            })
+        );
     }
 
     #[cfg(target_os = "linux")]

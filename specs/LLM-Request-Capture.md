@@ -1158,8 +1158,12 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       device an access token for the proxy's API key, and `/auth/poll` hands
       over a login. Also refused: every key, token and secret method, plugin
       installs, background composers and automations.
-    - A `cursor-cli` API-key account therefore does not run through the
-      proxy (Coverage G7).
+    - For a session served a Cursor account, the device's
+      `/auth/exchange_user_api_key` of the remote-mode placeholder is
+      answered by the proxy itself with a placeholder token and never
+      forwarded; the proxy exchanges the account's key on its own host
+      (decision Q45,
+      [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md#api-key-accounts-decision-q45)).
 - `--credentials-config FILE` names an Agent Harbor configuration file whose
   `[credentials]` table (`storage-path`, `default-accounts`,
   `[credentials.selection]`, `[credentials.switching]`) locates the registry,

@@ -432,6 +432,14 @@ DESCRIPTION
   Console login (`opencode console login`) is not imported: it serves organisation
   configuration, not inference, and stays on the device.
 
+  `add cursor` with `CURSOR_API_KEY` set stores that Cursor user API key (`{"CURSOR_API_KEY":
+  …, "token_kind": "issued-token"}`, static and shareable, sealed like any static key) and runs
+  no login; the remote LLM proxy's placeholder is refused. Without it, `add cursor` acquires
+  the Cursor login as before. On the remote LLM proxy host a Cursor key is exchanged for its
+  access token by the proxy itself, and a Cursor login (`import cursor`) is served without
+  custody until its access token expires
+  ([Remote-LLM-Proxy-Cursor.md](../Remote-LLM-Proxy-Cursor.md), decisions Q45-Q46).
+
   `add amp` stores an Amp API key (`sgamp_user_…`, `sgamp_sa_…`): from `AMP_API_KEY`, else
   typed on a terminal without echo; another shape and the remote proxy's placeholder are
   refused. An API key is static and shareable, the recommended fleet credential: it is sealed
@@ -468,6 +476,7 @@ EXAMPLES
   ah credentials add codex "work-codex"
   XAI_API_KEY=xai-... ah credentials add grok "metered-xai"
   ah credentials add cursor --encrypted --passphrase "s3cr3t"
+  CURSOR_API_KEY=key_... ah credentials add cursor fleet-cursor
   ah credentials import claude work-claude
   ah credentials import grok work-grok
   ah credentials import opencode work

@@ -1394,6 +1394,55 @@ async fn amp_api_keys_are_added_and_imported_and_an_oauth_login_only_on_the_prox
     log.check(!ok, "the proxy's placeholder is refused");
 }
 
+/// G7 (Q45): `add cursor` with `CURSOR_API_KEY` stores the Cursor user API
+/// key as supplied (static, no holder record, no rotating kind), without
+/// running a login and without printing the key; the proxy's placeholder is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cursor_api_keys_are_added_from_the_environment() {
+    let mut log = TestLog::new("cursor_api_keys_are_added_from_the_environment");
+    let fleet = Fleet::new().await;
+    let device = fleet.device();
+    let (ok, stdout, stderr) = device.ah(
+        &mut log,
+        &["credentials", "add", "cursor", "fleet-cursor"],
+        &[("CURSOR_API_KEY", "key_fake_added_cursor_key_0001")],
+    );
+    log.check(ok, "add cursor stores the key from CURSOR_API_KEY");
+    log.check(
+        !stdout.contains("key_fake_added_cursor_key_0001")
+            && !stderr.contains("key_fake_added_cursor_key_0001"),
+        "the key is not printed",
+    );
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(device.key_file("fleet-cursor", "cursor-cli")).expect("key file"),
+    )
+    .expect("json");
+    log.check(
+        stored["CURSOR_API_KEY"] == "key_fake_added_cursor_key_0001",
+        "stored as a Cursor API key",
+    );
+    log.check(
+        ah_credentials::cursor_login::CursorCredential::of(AgentSoftware::CursorCli, &stored)
+            == Some(ah_credentials::cursor_login::CursorCredential::ApiKey(
+                "key_fake_added_cursor_key_0001".into(),
+            )),
+        "the remote proxy reads it as an API key, which it exchanges itself",
+    );
+    let entry = device.entry("fleet-cursor", AgentSoftware::CursorCli).await.expect("entry");
+    log.check(
+        entry.holder.is_none()
+            && entry.credential_kind != Some(ah_credentials::CredentialKind::RotatingToken),
+        "a static key: no holder record, no rotating kind",
+    );
+    let (ok, _, _) = device.ah(
+        &mut log,
+        &["credentials", "add", "cursor", "placeholder"],
+        &[("CURSOR_API_KEY", "ah-proxy-managed")],
+    );
+    log.check(!ok, "the proxy's placeholder is refused");
+}
+
 /// G2 (Q40): `import claude` on the proxy's store, confirmed on a terminal,
 /// takes Claude Code's claude.ai login (`claudeAiOauth` in
 /// `~/.claude/.credentials.json`) into custody, refreshes it once with

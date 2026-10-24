@@ -65,3 +65,12 @@ exactly what the verification exists to prevent.
 
 - **MCP**: Merged into the workspace-local `.cursor/mcp.json` file.
 - **Rules**: Written to the workspace `.cursor/rules/` directory.
+
+### Remote LLM proxy
+
+Remote LLM proxy mode refuses a `cursor-gui` launch (decision Q47,
+[Remote-LLM-Proxy-Cursor.md § The Cursor GUI](../Remote-LLM-Proxy-Cursor.md#the-cursor-gui-decision-q47)):
+`cursor -n` hands the window to the running Cursor application, whose network stack, trust
+store and login (its own `state.vscdb`, which it refreshes itself) are not the launch's to
+route. List `cursor-gui` in `llm-proxy.direct-agents` to launch it directly; the headless
+CLI (`ah cursor`) is served by the proxy.

@@ -2662,6 +2662,12 @@ async fn add_account(
     let proxy_device = proxy_store_device_for(config, agent_software);
     refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
 
+    // `add cursor` stores a user API key when `CURSOR_API_KEY` holds one.
+    let cursor_key = if matches!(agent, AgentKind::Cursor) {
+        cursor_api_key_from_env()?
+    } else {
+        None
+    };
     let acquisition = match agent {
         // OpenCode has no login flow Agent Harbor drives: its logins are made
         // with OpenCode's own `opencode auth login` and imported
@@ -2702,6 +2708,24 @@ async fn add_account(
                 config,
             )
             .await?
+        }
+        // A Cursor user API key from `CURSOR_API_KEY` is stored as supplied
+        // (static and shareable; the remote LLM proxy exchanges it itself,
+        // decision Q45). Without it, the Cursor login is acquired as before.
+        AgentKind::Cursor if cursor_key.is_some() => {
+            let key = cursor_key.unwrap_or_default();
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    serde_json::json!({
+                        ah_credentials::provider_login::CURSOR_API_KEY_ENV: key,
+                        "token_kind": "issued-token",
+                    }),
+                    encrypted,
+                    passphrase,
+                )
+                .await?
         }
         AgentKind::Cursor => {
             acquire(
@@ -2840,6 +2864,26 @@ async fn acquire_with_options<A: CredentialAcquirer>(
     // Cleanup stale temp dirs opportunistically
     let _ = cleanup_temp_dirs(config, 24 * 3600).await;
     Ok(stored)
+}
+
+/// The Cursor user API key `add cursor` stores, from `CURSOR_API_KEY`
+/// (`None` when unset or blank, so the login is acquired instead). The remote
+/// LLM proxy's placeholder is refused: the proxy host holds the real key
+/// (`specs/Remote-LLM-Proxy-Cursor.md`).
+fn cursor_api_key_from_env() -> anyhow::Result<Option<String>> {
+    use ah_credentials::cursor_login::PLACEHOLDER_API_KEY;
+    let key = std::env::var(ah_credentials::provider_login::CURSOR_API_KEY_ENV)
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    if key.as_deref() == Some(PLACEHOLDER_API_KEY) {
+        anyhow::bail!(
+            "{} holds the remote LLM proxy's placeholder (`{PLACEHOLDER_API_KEY}`), not a Cursor \
+             API key: the proxy host holds the real one",
+            ah_credentials::provider_login::CURSOR_API_KEY_ENV
+        );
+    }
+    Ok(key)
 }
 
 /// Convert CLI AgentKind to AgentSoftware

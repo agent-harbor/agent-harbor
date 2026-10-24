@@ -768,8 +768,19 @@ impl AgentExecutor for CursorAgent {
             cmd.arg("--trust");
         }
 
-        let cursor_endpoint =
-            std::env::var("CURSOR_API_ENDPOINT").ok().or_else(|| config.api_server.clone());
+        // Remote LLM proxy mode (`specs/Remote-LLM-Proxy-Cursor.md`, decision
+        // Q45): the launch carries the remote-mode placeholder as its API key,
+        // and cursor-agent must exchange exactly that at `api2.cursor.sh`,
+        // where the proxy answers it. Nothing of this process's environment
+        // may replace it: an exported `CURSOR_AUTH_TOKEN` would be passed on
+        // the command line (and is a real credential), and an endpoint
+        // override would take the agent around the proxy.
+        let remote_placeholder = config.api_key_is_placeholder && config.api_key.is_some();
+        let cursor_endpoint = if remote_placeholder {
+            None
+        } else {
+            std::env::var("CURSOR_API_ENDPOINT").ok().or_else(|| config.api_server.clone())
+        };
         let mut file_credentials_home: Option<PathBuf> = None;
         let can_use_file_credentials = !using_custom_home || config.copy_credentials;
         let should_project_keychain_credentials = if using_custom_home {
@@ -794,9 +805,13 @@ impl AgentExecutor for CursorAgent {
             } else {
                 false
             };
-        let auth_token = std::env::var("CURSOR_AUTH_TOKEN")
-            .ok()
-            .or_else(|| cursor_endpoint.as_ref().and(config.api_key.clone()));
+        let auth_token = if remote_placeholder {
+            None
+        } else {
+            std::env::var("CURSOR_AUTH_TOKEN")
+                .ok()
+                .or_else(|| cursor_endpoint.as_ref().and(config.api_key.clone()))
+        };
 
         // Add API key/auth token if specified. Cursor's native endpoint mode
         // expects an auth token; using --api-key still triggers hosted API-key
@@ -1842,6 +1857,64 @@ mod tests {
         assert_eq!(auth["accessToken"], "access-token");
         assert_eq!(auth["refreshToken"], "refresh-token");
         assert_eq!(auth["apiKey"], "api-key");
+    }
+
+    /// Decision Q45: a remote-mode launch (the placeholder API key) passes
+    /// exactly the placeholder to cursor-agent, never an exported
+    /// `CURSOR_AUTH_TOKEN` or an endpoint override from this process's
+    /// environment, so the agent exchanges the placeholder at
+    /// `api2.cursor.sh`, where the proxy answers it.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_remote_placeholder_ignores_exported_cursor_credentials() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let _endpoint_guard = EnvVarGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:18081");
+        let _auth_guard = EnvVarGuard::set("CURSOR_AUTH_TOKEN", "fake-exported-auth-token");
+        let _api_guard = EnvVarGuard::set("CURSOR_API_KEY", "fake-exported-api-key");
+        let _file_creds_guard = EnvVarGuard::remove("AH_CURSOR_FORCE_FILE_CREDENTIALS");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .interactive(false)
+            .prompt("Reply")
+            .placeholder_api_key(crate::llm_credentials::PROXY_PLACEHOLDER_API_KEY)
+            .copy_credentials(false);
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--api-key"
+                && pair[1] == crate::llm_credentials::PROXY_PLACEHOLDER_API_KEY),
+            "{args:?}"
+        );
+        for refused in [
+            "--auth-token",
+            "--endpoint",
+            "--agent-endpoint",
+            "--repo-endpoint",
+            "fake-exported-auth-token",
+            "fake-exported-api-key",
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg == refused),
+                "{refused} in {args:?}"
+            );
+        }
+        for (key, value) in cmd.as_std().get_envs() {
+            let value = value.map(|value| value.to_string_lossy().to_string());
+            assert!(
+                !matches!(
+                    key.to_string_lossy().as_ref(),
+                    "CURSOR_AUTH_TOKEN" | "CURSOR_API_ENDPOINT" | "CURSOR_API_KEY"
+                ) || value.is_none(),
+                "{key:?} set to {value:?}"
+            );
+        }
     }
 
     /// Verifies mock-endpoint launches use Cursor's native endpoint/auth flags.

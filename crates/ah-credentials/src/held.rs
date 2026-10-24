@@ -926,10 +926,14 @@ impl RefreshEndpoints {
     /// public web PKI and, when given, `extra_root_ca_pem` (PEM; for
     /// simulated providers).
     pub fn new(extra_root_ca_pem: Option<&[u8]>) -> crate::Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(PROVIDER_EXCHANGE_TIMEOUT);
+        // Tests set the outbound guard: a host they did not route to a
+        // simulator is refused before any credential leaves this host.
+        let mut builder = crate::outbound_guard::guard(
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(PROVIDER_EXCHANGE_TIMEOUT),
+        );
         if let Some(pem) = extra_root_ca_pem {
             for certificate in reqwest::Certificate::from_pem_bundle(pem)
                 .map_err(|_| crate::Error::Config("the extra root CA is not valid PEM".into()))?
@@ -1041,6 +1045,52 @@ impl RefreshEndpoints {
         let endpoint = self.resolve(url)?;
         let request = self.client.post(endpoint).timeout(self.exchange_timeout).form(form);
         self.answer_of(request).await
+    }
+
+    /// `POST` `body` as JSON to `url` (its host's override applied) with
+    /// `bearer` as `Authorization: Bearer`, and return the JSON answer of a
+    /// `2xx`. Used by [`crate::cursor_login`] for Cursor's API-key exchange,
+    /// whose request shape is `cursor-agent`'s own. A `401` or `403` is
+    /// [`ExchangeError::Permanent`] (the key was refused); any other failure
+    /// is transient, as for a grant.
+    pub(crate) async fn post_bearer_json(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &Value,
+    ) -> Result<Value, ExchangeError> {
+        let endpoint = self.resolve(url)?;
+        let response = self
+            .client
+            .post(endpoint)
+            .timeout(self.exchange_timeout)
+            .bearer_auth(bearer)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| {
+                let kind = error_kind(&error);
+                if before_delivery(&error) {
+                    ExchangeError::BeforeDelivery(format!("endpoint unreachable: {kind}"))
+                } else {
+                    ExchangeError::AfterSend(format!("request failed: {kind}"))
+                }
+            })?;
+        let status = response.status().as_u16();
+        let answer = response
+            .bytes()
+            .await
+            .map_err(|_| ExchangeError::AfterSend("answer was cut off".into()))?;
+        if matches!(status, 401 | 403) {
+            return Err(ExchangeError::Permanent(format!("http_{status}")));
+        }
+        if !(200..300).contains(&status) {
+            return Err(ExchangeError::AfterSend(format!(
+                "endpoint answered {status}"
+            )));
+        }
+        serde_json::from_slice(&answer)
+            .map_err(|_| ExchangeError::AfterSend("answer does not parse".into()))
     }
 
     /// Send `request` (a refresh grant) and classify the answer.

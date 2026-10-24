@@ -776,6 +776,18 @@ pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
         AgentSoftware::Claude => {
             is_placeholder(payload.get("claudeAiOauth").and_then(|oauth| oauth.get("refreshToken")))
         }
+        // cursor-agent's `auth.json` after the proxy answered its exchange
+        // (decision Q45; remote launches use the in-memory store, so this is
+        // defence in depth), or a stored account of the placeholder key.
+        AgentSoftware::CursorCli | AgentSoftware::Cursor => [
+            "refreshToken",
+            "apiKey",
+            "CURSOR_API_KEY",
+            "cursorAuth/refreshToken",
+            "cursorAuth/apiKey",
+        ]
+        .iter()
+        .any(|key| is_placeholder(payload.get(*key))),
         _ => false,
     }
 }
@@ -1130,6 +1142,27 @@ mod tests {
         assert!(!is_placeholder_login(
             AgentSoftware::Amp,
             &json!({ "apiKey@https://ampcode.com/": "sgamp_user_fakekey0001" })
+        ));
+    }
+
+    /// Decision Q45: cursor-agent's `auth.json` written from the proxy's
+    /// answer to a placeholder exchange, or an account of the placeholder
+    /// key, is placeholder material; a real Cursor login is not.
+    #[test]
+    fn cursor_placeholder_logins_are_recognised() {
+        let answered = json!({
+            "accessToken": placeholder_access_token(now()),
+            "refreshToken": PLACEHOLDER_REFRESH_TOKEN,
+            "apiKey": PLACEHOLDER_REFRESH_TOKEN,
+        });
+        assert!(is_placeholder_login(AgentSoftware::CursorCli, &answered));
+        assert!(is_placeholder_login(
+            AgentSoftware::CursorCli,
+            &json!({ "CURSOR_API_KEY": PLACEHOLDER_REFRESH_TOKEN })
+        ));
+        assert!(!is_placeholder_login(
+            AgentSoftware::CursorCli,
+            &json!({ "accessToken": "fake.cursor.token", "refreshToken": "fake-refresh" })
         ));
     }
     /// G2 (Q40): a held Claude login's descriptor carries its scopes and plan

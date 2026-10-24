@@ -71,6 +71,8 @@
 //!
 //! Every token here is a fake test value.
 
+#[path = "../../llm-api-proxy/tests/support/cursor_provider.rs"]
+mod cursor_provider;
 #[path = "../../llm-api-proxy/tests/support/rotating_provider.rs"]
 mod rotating_provider;
 #[path = "../../llm-api-proxy/tests/support/remote_proxy.rs"]
@@ -86,6 +88,7 @@ use ah_rest_server::ServerConfig;
 use ah_rest_server::config::{AcpConfig, DeploymentMode};
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
+use cursor_provider::CursorSim;
 use rotating_provider::{RotatingProviderSim, SIM_ANSWER_TEXT, Style};
 use serde_json::{Value, json};
 use support::TestLog;
@@ -122,6 +125,15 @@ const CLAUDE_KEY: &str = "sk-ant-api03-fake-proxy-host-key-for-tests";
 const CLAUDE_SETUP_ACCOUNT: &str = "claude-setup-token";
 /// The setup token it stores (a fake test value the simulator accepts).
 const CLAUDE_SETUP_TOKEN: &str = "sk-ant-oat01-fake-proxy-host-setup-token-for-tests";
+/// A Cursor user API key account (static; exchanged on the proxy host, Q45).
+const CURSOR_KEY_ACCOUNT: &str = "cursor-key";
+/// The Cursor API key it stores (a fake test value the simulated Cursor
+/// accepts).
+const CURSOR_KEY: &str = "key_fake_proxy_host_cursor_key_for_tests";
+/// A Cursor login account (served without custody, Q46).
+const CURSOR_LOGIN_ACCOUNT: &str = "cursor-login";
+/// The refresh token the Cursor login stores (never presented).
+const CURSOR_LOGIN_REFRESH: &str = "fake-cursor-login-refresh-token-for-tests";
 /// Keys the operator exported on the device; a held-login launch removes
 /// every one of them.
 const OPERATOR_KEYS: &[(&str, &str)] = &[
@@ -254,6 +266,19 @@ impl Proxy {
         work: &Path,
         log: &mut TestLog,
     ) -> Self {
+        Self::start_with(server, sim, None, work, log).await
+    }
+
+    /// [`Proxy::start`], with Cursor's API host routed to `cursor` and its
+    /// accounts ([`CURSOR_KEY_ACCOUNT`], [`CURSOR_LOGIN_ACCOUNT`] with
+    /// `cursor.1` as its access token) in the registry, when given.
+    async fn start_with(
+        server: &Server,
+        sim: &RotatingProviderSim,
+        cursor: Option<(&CursorSim, &str)>,
+        work: &Path,
+        log: &mut TestLog,
+    ) -> Self {
         let credentials_dir = work.join("proxy-host-credentials");
         let vault = credentials_dir.join("vault");
         std::fs::create_dir_all(&vault).expect("vault dir");
@@ -362,6 +387,55 @@ impl Proxy {
             .await
             .expect("save registry");
 
+        // Cursor (decisions Q45, Q46): an API key as `CURSOR_API_KEY=… ah
+        // credentials add cursor` stores it, and a login as `ah credentials
+        // import cursor` stores the GUI's, recorded as rotating.
+        let mut upstream_ca = sim.ca_path.clone();
+        if let Some((cursor, login_token)) = cursor {
+            // A fresh registry: the one above predates the holder records.
+            let registry = ah_credentials::AccountRegistry::new(config.clone());
+            registry.load().await.expect("load registry");
+            for (name, payload, kind) in [
+                (
+                    CURSOR_KEY_ACCOUNT,
+                    json!({ "CURSOR_API_KEY": CURSOR_KEY, "token_kind": "issued-token" }),
+                    None,
+                ),
+                (
+                    CURSOR_LOGIN_ACCOUNT,
+                    json!({
+                        "cursorAuth/accessToken": login_token,
+                        "cursorAuth/refreshToken": CURSOR_LOGIN_REFRESH,
+                    }),
+                    Some(ah_credentials::CredentialKind::RotatingToken),
+                ),
+            ] {
+                let mut account = ah_credentials::Account::new(
+                    name.to_string(),
+                    ah_credentials::AgentSoftware::CursorCli,
+                );
+                account.credential_kind = kind;
+                registry.add_account(account.clone()).await.expect("add account");
+                registry.save().await.expect("save registry");
+                ah_credentials::storage::write_account_credentials(
+                    &config, &account, &payload, None, None,
+                )
+                .await
+                .expect("write account credentials");
+            }
+            // One upstream CA file for both simulators.
+            upstream_ca = work.join("upstream-cas.pem");
+            std::fs::write(
+                &upstream_ca,
+                format!(
+                    "{}\n{}",
+                    std::fs::read_to_string(&sim.ca_path).expect("provider CA"),
+                    std::fs::read_to_string(&cursor.ca_path).expect("cursor CA")
+                ),
+            )
+            .expect("upstream CA bundle");
+        }
+
         let service_file = work.join("service-token");
         std::fs::write(&service_file, format!("{}\n", server.service_token)).expect("token file");
         {
@@ -377,6 +451,9 @@ impl Proxy {
             // The key stays in ca-key.pem (debug builds only): a test never
             // touches the login Keychain or the Secret Service (RLP-AREQ3).
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["--listen", "127.0.0.1:0"])
             .args(["--public-name", PUBLIC_NAME])
             .arg("--state-dir")
@@ -389,7 +466,7 @@ impl Proxy {
             .arg("--credentials-dir")
             .arg(&credentials_dir)
             .arg("--upstream-ca-cert")
-            .arg(&sim.ca_path);
+            .arg(&upstream_ca);
         // OpenCode's gateway, and `api.openai.com`, which an OpenCode request
         // the ChatGPT plugin does not rewrite would reach: both stay on the
         // simulator, never the internet.
@@ -402,6 +479,7 @@ impl Proxy {
             .chain(sim.amp_route_args())
             .chain(sim.claude_route_args())
             .chain([openai])
+            .chain(cursor.map(|(cursor, _)| cursor.route_args()).unwrap_or_default())
         {
             command.args(["--route", &route]);
         }
@@ -627,6 +705,8 @@ async fn launch(
             "XAI_",
             "OPENCODE_",
             "AMP_",
+            "CURSOR_",
+            "AGENT_CLI_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -642,6 +722,7 @@ async fn launch(
         "opencode" => "AH_OPENCODE_BINARY",
         "amp" => "AH_AMP_BINARY",
         "claude" => "AH_CLAUDE_BINARY",
+        "cursor-cli" => "AH_CURSOR_BINARY",
         _ => "AH_GROK_BINARY",
     };
     command
@@ -3063,4 +3144,188 @@ async fn e2e_macos_real_claude_code_runs_on_a_proxy_setup_token_account() {
         CLAUDE_SETUP_TOKEN,
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Cursor CLI (`specs/Remote-LLM-Proxy-Coverage.md` G7, decisions Q45-Q46)
+// ---------------------------------------------------------------------------
+
+/// The text the Cursor test server answers cursor-agent's turn with.
+const CURSOR_ANSWER_TEXT: &str = "simulated cursor answer through the remote proxy";
+
+/// The variables of a hermetic cursor-agent run: the relay refuses every
+/// host the proxy does not intercept (cursor-agent's metrics and repository
+/// hosts among them) instead of tunnelling it, and still logs each target.
+/// The operator's own Cursor credentials are exported, and must reach
+/// nothing.
+const CURSOR_HERMETIC_ENV: &[(&str, &str)] = &[
+    ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1"),
+    ("CURSOR_API_KEY", "key_fake_operator_exported_cursor_key"),
+    (
+        "CURSOR_AUTH_TOKEN",
+        "fake-operator-exported-cursor-auth-token",
+    ),
+];
+
+fn real_cursor() -> Option<(PathBuf, String)> {
+    match real_agent("AH_CURSOR_BINARY", "cursor-agent") {
+        Ok(found) => Some(found),
+        Err(reason) => {
+            missing_agent(&format!("the real cursor-agent is unavailable: {reason}"));
+            None
+        }
+    }
+}
+
+/// Run the real cursor-agent (through `ah agent start --agent cursor-cli`)
+/// on `account` and check what the simulated `api2.cursor.sh` saw and what
+/// the device holds.
+async fn run_real_cursor(account: &str, run: &str) {
+    let Some((cursor_agent, version)) = real_cursor() else {
+        return;
+    };
+    let mut log = TestLog::new(&format!("e2e_real_cursor_{run}"));
+    log.line(format!(
+        "cursor-agent: {} ({version})",
+        cursor_agent.display()
+    ));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let cursor = CursorSim::start(work.path(), Duration::from_secs(3600)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "cursor", CURSOR_ANSWER_TEXT, 4).await;
+    cursor.set_backend(&backend.url());
+    cursor.add_api_key(CURSOR_KEY);
+    let login_token = cursor_provider::unsigned_jwt(json!({
+        "sub": "sim-cursor-login",
+        "exp": chrono::Utc::now().timestamp() + 30 * 24 * 3600,
+    }));
+    cursor.add_login_token(&login_token);
+    let proxy = Proxy::start_with(
+        &server,
+        &sim,
+        Some((&cursor, &login_token)),
+        work.path(),
+        &mut log,
+    )
+    .await;
+    let device = Device::new(&server, &proxy);
+    let launched = launch(
+        &device,
+        "cursor-cli",
+        account,
+        &cursor_agent,
+        run,
+        CURSOR_HERMETIC_ENV,
+        &mut log,
+    )
+    .await;
+    let exchanges = cursor.exchanges();
+    let requests = cursor.requests();
+    log.line(format!(
+        "exchanges at Cursor: {:?}",
+        exchanges.iter().map(|record| record.status).collect::<Vec<_>>()
+    ));
+    log.line(format!(
+        "Cursor API requests: {:?}",
+        requests
+            .iter()
+            .map(|record| format!("{} {} {}", record.method, record.path, record.status))
+            .collect::<Vec<_>>()
+    ));
+    log.line(format!("proxy output:\n{}", proxy.output()));
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        launched.status.success(),
+        format!("cursor-agent completed its turn ({})", launched.status),
+    );
+    log.check(
+        launched.stdout.contains(CURSOR_ANSWER_TEXT),
+        "cursor-agent printed the simulated answer",
+    );
+    log.check(
+        requests
+            .iter()
+            .any(|record| record.path.starts_with("/agent.v1.AgentService/Run")),
+        "the agent run reached the simulated api2.cursor.sh",
+    );
+    log.check(
+        !requests.is_empty() && requests.iter().all(|record| record.status == 200),
+        "every request that reached Cursor was served",
+    );
+    let issued = cursor.issued_tokens();
+    if account == CURSOR_KEY_ACCOUNT {
+        log.check(
+            !exchanges.is_empty()
+                && exchanges
+                    .iter()
+                    .all(|record| record.bearer == CURSOR_KEY && record.status == 200),
+            "the proxy exchanged the proxy host's key; no device exchange reached Cursor",
+        );
+        log.check(
+            requests.iter().all(|record| issued.contains(&record.bearer)),
+            "every request carried the access token the proxy obtained",
+        );
+    } else {
+        log.check(exchanges.is_empty(), "a login needs no exchange at Cursor");
+        log.check(
+            requests.iter().all(|record| record.bearer == login_token),
+            "every request carried the login's stored access token",
+        );
+    }
+    log.check(
+        !requests.iter().any(|record| {
+            record.bearer.contains(PLACEHOLDER)
+                || ah_credentials::held_placeholder::is_placeholder_token(&record.bearer)
+                || record.bearer.contains("operator_exported")
+                || record.bearer.contains("operator-exported")
+        }),
+        "neither a placeholder nor the operator's exported credentials reached Cursor",
+    );
+    log.check(
+        !tunnelled.iter().any(|host| host == "api2.cursor.sh"),
+        "cursor-agent's API host was never tunnelled around the proxy",
+    );
+    let dirs: [&Path; 4] = [
+        &device.relay_out,
+        &device.home,
+        &device.ah_home,
+        &device.state,
+    ];
+    let output = format!("{}\n{}", launched.stdout, launched.stderr);
+    for (label, secret) in [
+        ("the Cursor API key", CURSOR_KEY),
+        ("the Cursor login's access token", login_token.as_str()),
+        ("the Cursor login's refresh token", CURSOR_LOGIN_REFRESH),
+    ] {
+        assert_absent_on_device(&mut log, label, secret, &dirs, &output);
+    }
+    for token in &issued {
+        assert_absent_on_device(&mut log, "an exchanged Cursor token", token, &dirs, &output);
+    }
+}
+
+/// G7 (decision Q45): the real cursor-agent, launched in remote mode on a
+/// Cursor API key account of the proxy host, runs with the placeholder API
+/// key in an in-memory credential store; its exchange of the placeholder is
+/// answered by the proxy, the proxy exchanges the real key itself, and the
+/// turn completes against the simulated `api2.cursor.sh` (forwarding to the
+/// `llm-api-proxy test-server`'s Cursor protocol) with every request carrying
+/// the token the proxy obtained, which never reaches the device.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_cursor_agent_runs_on_a_proxy_api_key_account() {
+    run_real_cursor(CURSOR_KEY_ACCOUNT, "cursor-key").await;
+}
+
+/// G7 (decision Q46): the real cursor-agent on a Cursor login of the proxy
+/// host: the same placeholder exchange, every request carrying the login's
+/// stored access token, no custody, and neither the token nor the login's
+/// refresh token on the device.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_cursor_agent_runs_on_a_proxy_login_account() {
+    run_real_cursor(CURSOR_LOGIN_ACCOUNT, "cursor-login").await;
 }

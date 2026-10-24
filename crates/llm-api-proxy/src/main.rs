@@ -1698,11 +1698,14 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     // (`llm_api_proxy::remote::auth_host`). Nothing a device sends to those
     // hosts is forwarded.
     let routes = args.routes;
-    let auth_routes: Vec<_> = routes
-        .iter()
-        .filter(|route| ah_credentials::held::HELD_LOGIN_AUTH_HOSTS.contains(&route.host.as_str()))
-        .cloned()
-        .collect();
+    // Every `--route` applies to the proxy's own calls for a credential too
+    // (the token endpoints of the logins it refreshes, an Amp login's WorkOS
+    // origin, Cursor's API host for its API-key exchange, decision Q45), not
+    // only to the hosts known today to receive one: a host the proxy calls
+    // itself that was left out here would get a simulated provider's test
+    // credential at the real provider. Every route names an intercepted host
+    // (`remote_routes` refuses others), and an override of a host the proxy
+    // never calls itself has no effect on it.
     let upstream_ca_pem = match &args.upstream_ca_cert {
         Some(path) => Some(
             std::fs::read(path)
@@ -1712,7 +1715,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     };
     let mut refresh_endpoints =
         ah_credentials::held::RefreshEndpoints::new(upstream_ca_pem.as_deref())?;
-    for route in &auth_routes {
+    for route in &routes {
         refresh_endpoints =
             refresh_endpoints.with_override(&route.host, &route.upstream_base_url)?;
     }

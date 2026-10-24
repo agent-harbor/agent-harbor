@@ -218,6 +218,7 @@ host satisfies the policy.
 | [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md) | How a login reaches the proxy host, retiring the other copies, sync of held logins; decisions Q18, Q19, Q22, Q25                                    |
 | [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md) | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                          |
 | [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)           | agy's Google login, served without custody; decision Q32                                                                                            |
+| [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md)                         | Cursor API keys exchanged on the proxy host, Cursor logins without custody, the device's placeholder exchange, the Cursor GUI; decisions Q45-Q47    |
 | [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)   | Proxy-side account selection, session affinity, runtime switching and wait-out, the portable repository LLM policy (RLP-AREQ6); decisions Q33-Q38   |
 
 Related: [LLM-Request-Capture.md](LLM-Request-Capture.md) (the `serve-remote`
@@ -314,6 +315,9 @@ in the file named.
 | Q42 | An injected credential is presented only for the requests on its host's allowlist; minting and account endpoints are refused  | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
 | Q43 | Claude Code's secure-storage directory is stable per placeholder shape, so macOS keeps one Keychain item, not one per session | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
 | Q44 | Remote Claude Code launches remove its routing variables; held-login launches disable `apiKeyHelper`                          | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q45 | A Cursor API key is exchanged on the proxy host; the device's exchange of the placeholder is answered by the proxy            | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
+| Q46 | A Cursor login is served without custody until its access token expires; its refresh token is never presented                 | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
+| Q47 | Remote mode refuses the Cursor GUI; `cursor-gui` sessions do not share `cursor-cli` accounts                                  | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
 
 ## Open Questions
 
@@ -325,6 +329,22 @@ file each row names.
 
 Implemented (the processes run on separate `127.0.0.1` ports rather than in
 separate network namespaces, decision Q16):
+
+- **No test reaches a real provider from the proxy.** `serve-remote` calls
+  providers itself (held-login and Google refreshes, issuer discovery,
+  Cursor's API-key exchange) besides forwarding devices' requests. Every
+  `--route HOST=URL` applies to all of those calls, and every test harness
+  that starts `serve-remote` sets `AH_TEST_PROXY_OUTBOUND_LOOPBACK_ONLY=1`
+  (`ah_credentials::outbound_guard`): each of the proxy's outbound clients
+  then resolves only `localhost` and refuses every other host name before a
+  connection is made, so a host a test did not route (or a route a client
+  ignored) fails the test instead of presenting a fake credential to the
+  real provider. The switch only refuses, so it is honoured in every build
+  (`a_guarded_client_reaches_only_loopback`;
+  `an_unrouted_exchange_is_refused_by_the_outbound_guard`,
+  `crates/llm-api-proxy/tests/remote_cursor.rs`). It was added after a
+  `serve-remote` that applied `--route` only to the token-endpoint hosts sent
+  a fake Cursor test key to the real `api2.cursor.sh` exchange.
 
 - A device with a valid token runs an agent against a simulated provider
   through a remote proxy. The provider sees the real credential, and the
@@ -401,6 +421,11 @@ separate network namespaces, decision Q16):
 - agy's Google login is served through the proxy and refreshed there; agy's
   own refresh never reaches Google (Q32,
   [Remote-LLM-Proxy-Google-Logins.md § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
+- A Cursor API key is exchanged on the proxy host and serves two devices;
+  each device's exchange of the placeholder is answered by the proxy and
+  never forwarded; a Cursor login is presented without custody; the real
+  `cursor-agent` completes a turn on both (Q45-Q46,
+  [Remote-LLM-Proxy-Cursor.md § Verification](Remote-LLM-Proxy-Cursor.md#verification)).
 - CA key custody and trust (RLP-AREQ2-4): a CA state directory with an OS
   store writes no key file, falls back to `ca-key.pem` only where the store
   does not exist and the platform allows it, moves a file key into the store

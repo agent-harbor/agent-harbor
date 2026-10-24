@@ -5222,13 +5222,23 @@ where
 }
 
 fn build_upstream_client(upstream_ca_cert_path: Option<&Path>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().use_rustls_tls();
+    // Tests set the outbound guard (`ah_credentials::outbound_guard`): a host
+    // they did not route to a simulator is refused, never reached.
+    let mut builder =
+        ah_credentials::outbound_guard::guard(reqwest::Client::builder().use_rustls_tls());
     if let Some(path) = upstream_ca_cert_path {
         let pem = std::fs::read(path)
             .with_context(|| format!("read upstream CA cert {}", path.display()))?;
-        let cert = reqwest::Certificate::from_pem(&pem)
+        // The file may hold several CAs (simulated providers with CAs of
+        // their own), as the refresh and issuer clients read it.
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
             .with_context(|| format!("parse upstream CA cert {}", path.display()))?;
-        builder = builder.add_root_certificate(cert);
+        if certs.is_empty() {
+            bail!("no certificate in upstream CA cert {}", path.display());
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     builder.build().context("build upstream HTTP client")
 }
@@ -10772,5 +10782,42 @@ mod credential_broker_seam_tests {
         let usage = ah_llm_cost::response_usage(&body).expect("usage survives");
         assert_eq!(usage["output_tokens"], 4242);
         assert_eq!(usage["cache_read_input_tokens"], 5000);
+    }
+}
+
+#[cfg(test)]
+mod upstream_ca_tests {
+    //! No mocks: real certificates generated with `rcgen`, read from a real
+    //! file.
+
+    use super::build_upstream_client;
+
+    fn ca_pem(name: &str) -> String {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).expect("params");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().expect("key");
+        params.self_signed(&key).expect("self-signed").pem()
+    }
+
+    /// `--upstream-ca-cert` holds several simulated providers' CAs, and a
+    /// file with no certificate is a start failure, not a client that
+    /// silently trusts only the public roots.
+    #[test]
+    fn upstream_ca_file_may_hold_several_cas_and_must_hold_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = dir.path().join("cas.pem");
+        std::fs::write(
+            &bundle,
+            format!("{}\n{}", ca_pem("first.test"), ca_pem("second.test")),
+        )
+        .expect("bundle");
+        assert!(build_upstream_client(Some(&bundle)).is_ok());
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "not a certificate\n").expect("empty");
+        let error = build_upstream_client(Some(&empty)).expect_err("no certificate").to_string();
+        assert!(
+            error.contains("no certificate") || error.contains("parse upstream CA cert"),
+            "{error}"
+        );
     }
 }

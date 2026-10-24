@@ -419,14 +419,19 @@ pub const AMP_INTERNAL_METHODS: &[&str] = &[
 /// and the dashboard reads it makes at start (identity, plan, usage, team
 /// hooks and commands, skills, plugin listings). Not allowed:
 /// `/auth/...` (`/auth/exchange_user_api_key` turns an API key into an
-/// access token for the device, `/auth/poll` hands over a login), every
-/// key, token and secret method (`CreateUserApiKey`, `MintAgentStoreToken`,
+/// access token, `/auth/poll` hands over a login), every key, token and
+/// secret method (`CreateUserApiKey`, `MintAgentStoreToken`,
 /// `GetGithubAccessTokenForRepos`, ...), plugin installs, background
-/// composers and automations. A `cursor-cli` API-key account therefore does
-/// not run through the proxy until its exchanged token has a placeholder
-/// design (`specs/Remote-LLM-Proxy-Coverage.md` G7).
+/// composers and automations. The API-key exchange of a session served a
+/// Cursor account is answered by the proxy itself with a placeholder token
+/// and never forwarded (decision Q45, `super::injection`).
 const CURSOR: &[Rule] = &[
     rule(POST, "/agent.v1.AgentService/Run"),
+    // The agent run over HTTP/1.1 (`network.useHttp1ForAgent`, which a
+    // remote-mode launch sets, decision Q45): a server stream plus the
+    // client's appends.
+    rule(POST, "/agent.v1.AgentService/RunSSE"),
+    rule(POST, "/aiserver.v1.BidiService/BidiAppend"),
     rule(POST, "/agent.v1.AgentService/NameAgent"),
     rule(POST, "/agent.v1.AgentService/GetUsableModels"),
     rule(POST, "/agent.v1.AgentService/GetDefaultModelForCli"),
@@ -849,10 +854,10 @@ const REFUSAL_HINTS: &[(&str, &str, &str, &str)] = &[(
     "api2.cursor.sh",
     "POST",
     "/auth/exchange_user_api_key",
-    "cursor-agent exchanges a Cursor API key for an access token here, which would hand the \
-     device a credential minted from the proxy host's key, so Cursor API-key accounts do not run \
-     through the remote LLM proxy yet (specs/Remote-LLM-Proxy-Coverage.md G7); launch \
-     cursor-agent without the remote proxy",
+    "the remote LLM proxy answers cursor-agent's API-key exchange itself, with a placeholder \
+     token, for a session served a Cursor account, and never forwards it \
+     (specs/Remote-LLM-Proxy-Cursor.md); launch cursor-agent with `--agent cursor-cli` so the \
+     session is served a Cursor account",
 )];
 
 /// The secret-free JSON body of a [`PATH_REFUSED`] refusal of `method` to
@@ -988,6 +993,12 @@ mod tests {
                 "/v1internal:streamGenerateContent",
             ),
             ("api2.cursor.sh", "POST", "/agent.v1.AgentService/Run"),
+            ("api2.cursor.sh", "POST", "/agent.v1.AgentService/RunSSE"),
+            (
+                "api2.cursor.sh",
+                "POST",
+                "/aiserver.v1.BidiService/BidiAppend",
+            ),
         ] {
             assert!(is_allowed(host, method, path), "{method} {host}{path}");
         }
@@ -1107,9 +1118,9 @@ mod tests {
             serde_json::from_str(&refusal_body("api.anthropic.com", "POST", "/v1/files"))
                 .expect("json");
         assert_eq!(body["error"], PATH_REFUSED);
-        assert!(!body["message"].as_str().expect("message").contains("G7"));
-        // Cursor's API-key exchange, refused on purpose, tells the operator
-        // why (Coverage G7).
+        assert!(!body["message"].as_str().expect("message").contains("cursor-agent"));
+        // Cursor's API-key exchange, refused for a session not served a Cursor
+        // account, tells the operator why (decision Q45).
         let body: serde_json::Value = serde_json::from_str(&refusal_body(
             "API2.cursor.sh",
             "post",
@@ -1119,7 +1130,8 @@ mod tests {
         assert_eq!(body["error"], PATH_REFUSED);
         let message = body["message"].as_str().expect("message");
         assert!(
-            message.contains("Cursor API-key accounts") && message.contains("G7"),
+            message.contains("API-key exchange itself")
+                && message.contains("Remote-LLM-Proxy-Cursor"),
             "{message}"
         );
     }
