@@ -305,7 +305,8 @@ impl NotingChild {
     /// Wait until the child has noted `count` signals: its traps have
     /// run, so a further delivery of the same signal is a separate one
     /// (a standard signal sent while another is still pending merges
-    /// with it and could not be counted).
+    /// with it and could not be counted). Only the Linux tests use it.
+    #[cfg(target_os = "linux")]
     async fn wait_noted(&self, count: usize) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while self.signals().len() < count {

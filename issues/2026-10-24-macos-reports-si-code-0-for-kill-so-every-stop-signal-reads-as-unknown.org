@@ -1,0 +1,68 @@
+#+TITLE: macOS reports si_code 0 for kill(2), so the launch reads every stop signal's origin as unknown
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor agents @ 543c23c03 plus the macOS build fix; macOS 26 (Darwin 25.5, aarch64-darwin)
+  :area: crates/ah-cli/src/agent/launch_wait.rs (siginfo_origin, macOS)
+  :END:
+
+* Observed
+
+  The macOS =siginfo_origin= in =crates/ah-cli/src/agent/launch_wait.rs=
+  reads a delivery as a =kill(2)= only when =si_code= equals Darwin's
+  =SI_USER= (=0x10001=, =DARWIN_SI_USER=), and as =SignalOrigin::Unknown=
+  from pid 0 otherwise. On this Darwin a =kill(2)= arrives with =si_code= 0,
+  while =si_pid= is filled in correctly. The comparison therefore never
+  matches: every stop signal the launch receives on macOS reads as
+  =Unknown=, and =killed_by= never runs.
+
+  So the tree-wide stop of the recorder's command supervisor, which the
+  launch is meant to recognise by its sender (=AH_TREE_SIGNAL_SENDER=), is
+  not recognised. A =SIGTERM= / =SIGHUP= with no origin is forwarded, and
+  the agent, which received the supervisor's signal itself, receives it a
+  second time.
+
+* Expected
+
+  =specs/CLI/server.md= § Signals and exit status: "macOS has no queued
+  signals, so there the supervisor names itself to its command in
+  =AH_TREE_SIGNAL_SENDER=, and a =kill(2)= whose sender (=si_pid=) is that
+  supervisor is read as tree-wide", and "Each stop signal reaches the agent
+  exactly once."
+
+* Evidence
+
+  - A C probe with an =SA_SIGINFO= handler for =SIGTERM=, built with the dev
+    shell's =cc= on macOS 26 (Darwin 25.5): the header's =SI_USER= is
+    =0x10001=; =kill(getpid(), SIGTERM)= delivered =si_code=0=, =si_pid==
+    the process's own pid; a forked child's =kill(getppid(), SIGTERM)=
+    delivered =si_code=0=, =si_pid== the child's pid.
+  - A unit test written for the macOS build fix, which installs
+    =StopSignalListener= and sends itself =SIGTERM=, received
+    =ReceivedSignal { signal: 15, origin: Unknown, sender: 0 }= where it
+    expected =origin: Sent, sender: <own pid>=. The test was not landed, so
+    that it would not encode either reading before the owner decides.
+  - Not measured: what =si_code= and =si_pid= a terminal-generated signal
+    (Ctrl-C, hangup) carries on Darwin. Whether =si_pid > 0= alone tells a
+    =kill(2)= from a kernel signal depends on it.
+
+* Suggested direction
+
+  Read a =kill(2)= on macOS by =si_pid > 0= (or by =si_code= being
+  =SI_USER= or 0 with a non-zero =si_pid=) rather than by =si_code= alone,
+  after measuring a terminal's signals on Darwin. Then add the unit test
+  above, a =SIGTERM= the listener sends itself reads as =Sent= from its own
+  pid, plus one in which the sender is =AH_TREE_SIGNAL_SENDER= and the
+  delivery reads as =TreeWide=.
+
+* Related
+
+  - [[file:2026-10-24-ah-cli-does-not-build-on-macos-because-launch-wait-uses-libc-si-user.org][the macOS build break of the same comparison]], whose fix made this observable.
+
+* Owner
+
+  The Inbox Prioritization plan
+  ([[file:../milestones/2026-10-14-Inbox-Prioritization.milestones.org][milestones/2026-10-14-Inbox-Prioritization.milestones.org]]),
+  milestone M0: commit 7f6b51a82 introduced the macOS origin reading.

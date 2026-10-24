@@ -2147,6 +2147,8 @@ fn command_line(pid: u32) -> String {
 
 /// Whether `pid` is an `ah agent start` process itself (not one, like the
 /// recorder's command supervisor, whose arguments name it).
+/// Only the Linux recorder tests above use it.
+#[cfg(target_os = "linux")]
 fn is_agent_start(pid: u32) -> bool {
     let line = command_line(pid);
     let words: Vec<&str> = line.split_whitespace().take(3).collect();
@@ -2160,6 +2162,8 @@ fn is_running(pid: u32) -> bool {
 }
 
 /// Every process below `ancestor`, as `ps -A` lists them now.
+/// Only the Linux recorder tests above use it.
+#[cfg(target_os = "linux")]
 fn descendants_of(ancestor: u32) -> Vec<u32> {
     let listed = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])

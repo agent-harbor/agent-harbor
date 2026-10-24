@@ -15719,6 +15719,10 @@ async fn host_home_auto_selection_skips_accounts_that_need_a_passphrase() {
 /// write the evidence the gate reads (`specs/Agent-Safety-Prompts.md`
 /// § "Who may write the evidence"). A change that admitted the second while
 /// admitting the first would look like a fix and be a fail-open.
+///
+/// Linux-only, as `build_sandbox_process_environment` is: the local sandbox
+/// launch it builds the environment for exists only there.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_exec_veto_switches_cross_into_the_sandbox_and_the_state_directory_does_not() {
     let parent = vec![

@@ -80,6 +80,9 @@
 #![cfg(unix)]
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
+// Layer 7 is a cgroup per case, read through `/proc`: Linux-only, like the
+// establishment that opens it (`establish_impl` refuses elsewhere).
+#[cfg(target_os = "linux")]
 pub mod bounded;
 pub mod exec_canary;
 /// Fixtures the fail-closed tests of two crates share: the stand-ins a host
@@ -100,6 +103,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
 pub use bounded::{BoundedCase, CaseReport, Containment};
 pub use exec_canary::{DEFAULT_CANARY_TIMEOUT, LiveVeto, VetoPreflight};
 pub use privilege::{PrivilegeFacts, check_unprivileged};
@@ -549,6 +553,7 @@ pub struct EstablishedSafetyHarness {
     /// Layer 6.
     sentinels: SentinelTrees,
     /// Layer 7.
+    #[cfg(target_os = "linux")]
     containment: Option<Containment>,
     case_timeout: Duration,
     evidence: SafetyEvidence,
@@ -1374,17 +1379,20 @@ impl EstablishedSafetyHarness {
 
     /// Layer 7: the containment this establishment proved, when it required
     /// one.
+    #[cfg(target_os = "linux")]
     pub fn containment(&self) -> Option<&Containment> {
         self.containment.as_ref()
     }
 
     /// Layer 7: open a bounded case. Every process the case starts must be
     /// [`BoundedCase::adopt`]ed into it.
+    #[cfg(target_os = "linux")]
     pub fn open_case(&self, name: &str) -> Result<BoundedCase, SafetyHarnessError> {
         self.open_case_with_limit(name, self.case_timeout)
     }
 
     /// [`Self::open_case`] with an explicit wall-clock limit.
+    #[cfg(target_os = "linux")]
     pub fn open_case_with_limit(
         &self,
         name: &str,
@@ -1411,6 +1419,7 @@ impl EstablishedSafetyHarness {
     /// The case's verdict is checked *before* `body`'s value is returned, so
     /// a case that overran its limit or left a process behind cannot be read
     /// as a passing case.
+    #[cfg(target_os = "linux")]
     pub fn run_case<R>(
         &self,
         name: &str,
