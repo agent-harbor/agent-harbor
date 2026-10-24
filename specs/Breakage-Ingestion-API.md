@@ -2466,11 +2466,10 @@ The daemon's outbox and `ah breakage-reports` (BI5b, on `agents` @
 - `ah-cli/src/breakage_reports_cmd.rs`: `Commands::BreakageReports`
   (`status`, `enable [--yes]`, `disable [--keep-log]`,
   `preview [--example]`, `log`; `--json` is the global flag).
-  `preview --example` prints the [Example](#example) as it is, with its
-  fixed `window_start`, which the service refuses as
-  `timestamp_out_of_range` from 2026-10-30. A fix that dates the sample the
-  hour it is printed in is written and tested but not landed (milestone
-  BI7; `issues/2026-10-24-the-workspace-does-not-build-on-macos-so-no-rust-commit-passes-its-hooks.org`).
+  `preview --example` prints the [Example](#example) dated the hour it is
+  printed in and validated against the system clock: the example's own
+  fixed `window_start` would be refused as `timestamp_out_of_range` 7 days
+  later. Every other member is the example's.
   `gate_from_config`
   builds the `ConsentGate` from `ConfigResult::effective` (every layer's
   section with its tier) and `Provenance::enforced`, the same way for the
@@ -2796,13 +2795,11 @@ and the review's changes to the module):
   and the seeded generator are justified in the file header. Passed, and
   51/51 for the crate. Negative control: with the pause not set, the test
   fails on the request count (`(2, 0, 2, None)` against `(2, 0, 3, None)`).
-- Not landed: `test_bi7_cli_preview_example_validates_now` and
+- `test_bi7_cli_preview_example_validates_now` and
   `test_bi7_example_report_is_dated_the_hour_it_is_printed_in` in
-  `crates/ah-cli/tests/breakage_reports_cli.rs`, with the `preview
---example` fix they cover, passed (4/4 for the file) on the review's
-  uncommitted tree with the macOS-only `SI_USER` build workaround applied,
-  and both failed with the fixed hour restored. They cannot be committed
-  from macOS while the workspace does not build there.
+  `crates/ah-cli/tests/breakage_reports_cli.rs` cover the `preview --example`
+  fix: passed (4/4 for the file) on a Linux host, and both failed with the
+  fixed hour restored.
 - `nix/nixos-modules/tests/ah-breakage-ingest-eval-test.nix`, evaluated
   with `nix eval` for `x86_64-linux` (no Linux builder was used, so the
   check derivation itself was not built): no findings, and the whole
