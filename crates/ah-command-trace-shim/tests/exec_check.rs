@@ -394,7 +394,7 @@ fn test_exec_check_denies_and_fails_closed() {
     assert!(ordinary.refusal_line().is_none(), "{}", ordinary.describe());
 
     // ── Fail closed: the server is gone ──────────────────────────────────
-    server.stop();
+    server.stop().expect("stop the exec-check server");
     drop(server);
     assert!(
         !socket.exists(),

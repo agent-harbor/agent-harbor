@@ -103,6 +103,13 @@ const KILL_BUDGET: Duration = Duration::from_secs(5);
 /// How often the watchdog looks at the clock.
 const WATCHDOG_TICK: Duration = Duration::from_millis(100);
 
+/// How long the watchdog thread gets to notice the case is finished and
+/// return. It polls `finished` every [`WATCHDOG_TICK`], so this is two
+/// orders of magnitude more than it needs; it exists so that the wait is
+/// bounded BY CONSTRUCTION rather than by an argument about the loop, which
+/// is the property this harness is required to have.
+const WATCHDOG_JOIN_BUDGET: Duration = Duration::from_secs(10);
+
 /// Layer 7's facility: the strongest boundary this machine offers, and the
 /// evidence of which one it is.
 pub enum Containment {
@@ -180,7 +187,16 @@ impl Containment {
     fn detect_cgroup() -> Result<Self, String> {
         let own = own_cgroup_path()?;
         let base = own.join("ah-safety-cases");
-        if !base.exists() {
+        if base.exists() {
+            // A previous harness in this same cgroup may have been killed
+            // outright -- `kill -9`, or nextest's own slow-timeout -- after
+            // it had opened a case. Nothing was alive to issue that case's
+            // `cgroup.kill`, and `PR_SET_PDEATHSIG` binds only the harness's
+            // DIRECT children, so a grandchild behind `sbx-helper` can still
+            // be running. Reap those here, before this establishment opens
+            // anything of its own.
+            reap_stale_cases(&base);
+        } else {
             std::fs::create_dir_all(&base)
                 .map_err(|e| format!("cannot create the cgroup {}: {e}", base.display()))?;
         }
@@ -437,6 +453,9 @@ pub struct CaseReport {
     pub survivors: Vec<u32>,
     /// Pids the case adopted into its cgroup.
     pub adopted: Vec<u32>,
+    /// Why the case's watchdog thread could not be stopped within its
+    /// budget, if it could not. `Some` is a layer-7 failure.
+    pub watchdog: Option<String>,
 }
 
 impl CaseReport {
@@ -456,6 +475,12 @@ impl CaseReport {
                 self.name,
                 self.survivors.len(),
                 self.survivors
+            ));
+        }
+        if let Some(reason) = &self.watchdog {
+            return Err(format!(
+                "case `{}` could not be shut down: {reason}",
+                self.name
             ));
         }
         Ok(())
@@ -561,16 +586,49 @@ impl BoundedCase {
     /// Reap the case: `SIGTERM` the tree, give it [`TERM_GRACE`], then kill
     /// whatever is left and wait out [`KILL_BUDGET`].
     pub fn finish(mut self) -> CaseReport {
-        let report = self.reap();
-        self.watchdog.take().map(std::thread::JoinHandle::join);
+        let mut report = self.reap();
+        report.watchdog = self.stop_watchdog();
         self.remove_boundary();
         report
+    }
+
+    /// Stop the watchdog thread within [`WATCHDOG_JOIN_BUDGET`], returning
+    /// the reason if it would not stop.
+    ///
+    /// `reap` sets `finished` before this is called, so the thread's next
+    /// tick returns. The budget is here because an unbounded `join` on a
+    /// harness teardown path is how this harness once parked 22 processes in
+    /// `futex_do_wait` for days: a wait that cannot time out cannot fail,
+    /// and a wait that cannot fail cannot be reported.
+    fn stop_watchdog(&mut self) -> Option<String> {
+        let watchdog = self.watchdog.take()?;
+        ah_proc_contain::join_within(
+            watchdog,
+            WATCHDOG_JOIN_BUDGET,
+            &format!("case `{}`'s layer-7 watchdog thread", self.name),
+        )
+        .err()
     }
 
     /// Remove the case's cgroup, once empty. A no-op on the subreaper tier.
     fn remove_boundary(&self) {
         if let CaseKind::Cgroup { path } = &self.state.kind {
-            let _ = std::fs::remove_dir(path);
+            // The kernel refuses `rmdir` on a cgroup that still holds a
+            // process, and it can lag a moment behind the kill, so this
+            // retries rather than giving up on the first `EBUSY` and
+            // leaving a directory for the next run's sweep to find.
+            // Checked rather than just attempted, because `finish` removes
+            // the cgroup and then drops the case, so this runs a second
+            // time against a path that is already gone -- and retrying
+            // `ENOENT` for the whole grace period would cost every case
+            // two seconds.
+            let deadline = Instant::now() + TERM_GRACE;
+            while path.exists() {
+                if std::fs::remove_dir(path).is_ok() || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(WATCHDOG_TICK);
+            }
         }
     }
 
@@ -604,6 +662,9 @@ impl BoundedCase {
             timed_out: self.state.expired.load(Ordering::SeqCst),
             survivors,
             adopted,
+            // Filled in by `finish`, which stops the watchdog after this
+            // report is built.
+            watchdog: None,
         }
     }
 }
@@ -615,10 +676,16 @@ impl Drop for BoundedCase {
         if !self.state.finished.load(Ordering::SeqCst) {
             let _ = self.reap();
         }
-        if let Some(watchdog) = self.watchdog.take() {
-            let _ = watchdog.join();
-        }
+        let stalled = self.stop_watchdog();
         self.remove_boundary();
+        if let Some(reason) = stalled {
+            // Fail closed: a watchdog that will not stop is a layer-7
+            // failure, and the only way a `Drop` can report one is to make
+            // the test fail. Suppressed while already unwinding, where a
+            // second panic would abort the process and lose the first
+            // failure's message.
+            assert!(std::thread::panicking(), "{reason}");
+        }
     }
 }
 
@@ -626,6 +693,79 @@ impl Drop for BoundedCase {
 ///
 /// cgroup v2 names the unified hierarchy with the `0::` line of
 /// `/proc/self/cgroup` (cgroups(7), "/proc/[pid]/cgroup").
+/// Kill and remove every case cgroup under `base` whose harness is gone.
+///
+/// A case cgroup is named `<case>-<harness pid>-<nonce>` by
+/// [`Containment::open`], so the harness that owns one can be named from its
+/// directory and asked about. Only a case whose harness is **dead** is swept:
+/// `base` lives in the test process's own cgroup, which two concurrent runs
+/// in one login scope share, and killing a live run's case would be this
+/// function causing the very failure it exists to clean up.
+///
+/// Best effort by construction, and deliberately so: it runs on the
+/// establishment path, and a cgroup that cannot be read or removed is a
+/// leftover to report, never a reason to refuse to establish. What it must
+/// not do is leave a process running, so the kill is issued before the
+/// directory is removed and the directory is removed only if it is empty.
+fn reap_stale_cases(base: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut reaped = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(owner) = harness_pid_of_case(&name) else {
+            continue;
+        };
+        if process_is_alive(owner) {
+            continue;
+        }
+        let _ = kill_cgroup_atomic(&path);
+        let _ = signal_cgroup_processes(&path, libc::SIGKILL);
+        // The kernel removes the processes, not the directory; it refuses
+        // `rmdir` until the cgroup is empty, which is exactly the check
+        // wanted here, so a failure to remove means something survived.
+        let deadline = Instant::now() + KILL_BUDGET;
+        loop {
+            if std::fs::remove_dir(&path).is_ok() {
+                reaped.push(name);
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(WATCHDOG_TICK);
+        }
+    }
+    reaped
+}
+
+/// The harness pid encoded in a case cgroup's directory name, which
+/// [`Containment::open`] writes as `<case>-<pid>-<nonce>`.
+///
+/// `None` for any name that does not have that shape, so a directory this
+/// harness did not create is never swept on a guess.
+fn harness_pid_of_case(name: &str) -> Option<u32> {
+    let mut fields = name.rsplitn(3, '-');
+    let _nonce = fields.next()?;
+    let pid = fields.next()?;
+    let _case = fields.next()?;
+    pid.parse().ok()
+}
+
+/// Whether `pid` is a live process.
+///
+/// Read from `/proc` rather than with `kill(pid, 0)`: the question asked is
+/// "is the harness that created this cgroup gone", and a `kill` probe cannot
+/// distinguish a live process this user may not signal from a dead one.
+fn process_is_alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).is_dir()
+}
+
 fn own_cgroup_path() -> Result<PathBuf, String> {
     let body = std::fs::read_to_string("/proc/self/cgroup")
         .map_err(|e| format!("read /proc/self/cgroup: {e}"))?;
@@ -677,6 +817,95 @@ mod tests {
                 "a layer-7 refusal must name the cause: {error}"
             ),
         }
+    }
+
+    /// A case cgroup's name says which harness owns it, and nothing else is
+    /// ever read as one. The sweep rests entirely on this, so it is pinned
+    /// separately from the sweep.
+    #[test]
+    fn a_case_cgroup_names_the_harness_that_opened_it() {
+        assert_eq!(
+            harness_pid_of_case("launch-abc-1117646-91db4e20"),
+            Some(1_117_646)
+        );
+        assert_eq!(harness_pid_of_case("adopt-7-ff00ff00"), Some(7));
+        // Not a case cgroup: too few fields, or a middle field that is not a
+        // pid. Each of these must be left alone rather than guessed at.
+        assert_eq!(harness_pid_of_case("ah-safety-cases"), None);
+        assert_eq!(harness_pid_of_case("launch-91db4e20"), None);
+        assert_eq!(harness_pid_of_case("launch-notapid-91db4e20"), None);
+        assert_eq!(harness_pid_of_case(""), None);
+        // This process is alive and PID 1 always is; PID 0 is not a process.
+        assert!(process_is_alive(std::process::id()));
+        assert!(process_is_alive(1));
+        assert!(!process_is_alive(0));
+    }
+
+    /// The sweep kills a case a dead harness left behind and leaves a live
+    /// harness's case alone --- the second half matters as much as the
+    /// first, because two concurrent runs in one login scope share the base
+    /// cgroup, so a careless sweep would kill the other run's case.
+    #[test]
+    fn a_case_a_dead_harness_left_behind_is_reaped_and_a_live_ones_is_not() {
+        let Ok(containment) = Containment::detect() else {
+            return;
+        };
+        let Some(base) = containment.base() else {
+            return;
+        };
+        // A pid that is certainly dead: taken by a child this test reaps.
+        let dead = {
+            // `/bin/sh`, not `/bin/true`: this dev environment is a Nix
+            // shell with no `/bin/true`, and the rest of this module already
+            // depends on `/bin/sh` being there.
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", ":"])
+                .spawn()
+                .expect("spawn a process to take a pid");
+            let pid = child.id();
+            child.wait().expect("reap it");
+            pid
+        };
+        assert!(
+            !process_is_alive(dead),
+            "pid {dead} was expected to be gone"
+        );
+        // The fixture gets its own base, one level deeper, because the
+        // whole package's tests run concurrently and every establishment
+        // sweeps the shared base -- a concurrent run would reap this test's
+        // stale cgroup before it could watch the sweep do it. The name is
+        // deliberately one a case name can never be (`harness_pid_of_case`
+        // needs three dash-separated fields), so the sweep walks past it.
+        let own = base.join("sweeptestbase");
+        if own.exists() {
+            let _ = std::fs::remove_dir(&own);
+        }
+        std::fs::create_dir(&own).expect("create this test's own base cgroup");
+        assert_eq!(harness_pid_of_case("sweeptestbase"), None);
+        let stale = own.join(format!("sweeptest-{dead}-00000000"));
+        let live = own.join(format!("sweeptest-{}-11111111", std::process::id()));
+        std::fs::create_dir(&stale).expect("create the stale case cgroup");
+        std::fs::create_dir(&live).expect("create the live case cgroup");
+
+        let reaped = reap_stale_cases(&own);
+
+        assert!(
+            !stale.exists(),
+            "the stale case cgroup {} survived the sweep",
+            stale.display()
+        );
+        assert!(
+            reaped.iter().any(|name| name.contains(&format!("-{dead}-"))),
+            "the sweep must report what it reaped, got {reaped:?}"
+        );
+        assert!(
+            live.exists(),
+            "the sweep removed a LIVE harness's case cgroup {}, which would break a \
+             concurrent run",
+            live.display()
+        );
+        std::fs::remove_dir(&live).expect("remove this test's own case cgroup");
+        std::fs::remove_dir(&own).expect("remove this test's own base cgroup");
     }
 
     /// A case contains what it adopts, the adoption is verified, and the
@@ -734,6 +963,79 @@ mod tests {
         let error = report.verdict().expect_err("an overrun must be a failure");
         assert!(error.contains("wall-clock limit"), "{error}");
         assert!(report.survivors.is_empty(), "{report:?}");
+        let _ = child.wait();
+    }
+
+    /// The **subreaper** tier contains, adopts and reaps too.
+    ///
+    /// `Containment::detect` prefers the cgroup tier, so on a machine with a
+    /// delegated cgroup v2 subtree — this host — the fallback tier is never
+    /// reached by `detect` and had no test at all. It is the tier the
+    /// ssh-reached guest runs on (`tests/in_vm.rs`, `just test-in-vm`), and
+    /// it is the one the bounded launch path composes with `open` + `adopt`,
+    /// so it is constructed here directly rather than left to a guest run to
+    /// discover.
+    #[test]
+    fn the_subreaper_tier_contains_adopts_and_reaps() {
+        let containment = Containment::Subreaper {
+            _subreaper: Arc::new(
+                ah_proc_contain::retirement::Subreaper::acquire()
+                    .expect("PR_SET_CHILD_SUBREAPER is available on Linux"),
+            ),
+        };
+        assert_eq!(containment.tier(), ContainmentTier::PartialContainment);
+        assert!(containment.describe().contains("subreaper containment"));
+        assert!(
+            containment.base().is_none(),
+            "the subreaper tier has no cgroup"
+        );
+        let case = containment.open("subreaper", Duration::from_secs(30)).expect("open");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "while :; do :; done"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a case process");
+        let pid = child.id();
+        case.adopt(pid).expect("adopt on the subreaper tier");
+        assert!(
+            case.members().expect("members").contains(&pid),
+            "the case does not hold the process it adopted"
+        );
+        case.verify_tree_is_contained(&[pid]).expect("contained");
+        let report = case.finish();
+        report.verdict().expect("the case was contained and reaped");
+        assert_eq!(report.adopted, vec![pid]);
+        assert!(report.survivors.is_empty(), "{report:?}");
+        let _ = child.wait();
+    }
+
+    /// A second case cannot be opened on the subreaper tier while the first
+    /// case's processes are still alive, because "every descendant is this
+    /// case's" would then be untrue. It is checked, not assumed.
+    #[test]
+    fn the_subreaper_tier_refuses_a_case_opened_over_a_live_one() {
+        let containment = Containment::Subreaper {
+            _subreaper: Arc::new(
+                ah_proc_contain::retirement::Subreaper::acquire()
+                    .expect("PR_SET_CHILD_SUBREAPER is available on Linux"),
+            ),
+        };
+        let first = containment.open("first", Duration::from_secs(30)).expect("open");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "while :; do :; done"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        first.adopt(child.id()).expect("adopt");
+        let error = containment
+            .open("second", Duration::from_secs(30))
+            .expect_err("a case was opened over another case's living tree");
+        assert!(error.contains("living descendants"), "{error}");
+        first.finish().verdict().expect("reaped");
         let _ = child.wait();
     }
 

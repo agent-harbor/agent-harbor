@@ -163,8 +163,14 @@ impl LiveVeto {
     /// Stop the policy server, so a later exec gets no verdict and the shim
     /// fails closed. The harness does not do this; a test that wants to
     /// measure the fail-closed path does.
-    pub fn stop(&mut self) {
-        self.server.stop();
+    ///
+    /// # Errors
+    ///
+    /// The server did not stop within
+    /// `ah_command_trace_server::test_utils::STOP_BUDGET`. The wait is
+    /// bounded, so this reports rather than hangs.
+    pub fn stop(&mut self) -> Result<(), String> {
+        self.server.stop()
     }
 
     /// Lines for the harness evidence.
