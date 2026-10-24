@@ -562,7 +562,11 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =f6bf2bf82de3b5000f66417134efc78b42dc2a15=.
+      reviewed platform commit =50a7ef9ec575a479daa810e0e5bb2d4e9c4ba937=.
+      (2026-10-24: the gitlink moves to =50a7ef9=, the admin breakage
+      triage pages and their view model (Breakage Ingestion API BI6) and an
+      issue record, on top of =f6bf2bf=; the lock, the three contract
+      oracles and this record move with it.)
       (2026-10-23: the gitlink moves to =bcb2def=, the breakage retention
       job, epoch key destruction, the regression rule and the service
       metrics (Breakage Ingestion API BI4) on top of =809e4d7=; the lock,
@@ -798,7 +802,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-FjbkRohr9skRejvzmmev/qkRf0u1D+5w6b1NuzDRU9U== with lastModified =1792792346=.
+      reviewed platform lock NAR =sha256-O9qJky/nBbHIiyaYgD7WjiM1csx1Xvzc6oq8Agp/7c0== with lastModified =1792809879=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
