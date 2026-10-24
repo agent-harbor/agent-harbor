@@ -642,17 +642,19 @@ cat "$LAUNCH_JSON"
 jq -e --arg id "$SESSION_ID" \
   '.sessionId == $id and .success == true and (.data | has("warning") | not)' \
   "$LAUNCH_JSON" >/dev/null || fail "desktop launch did not report success in the session"
+# The launch result's documented fields, the same on both substrates
+# (specs/CLI/desktop.md § "JSON results").
+jq -e '.data.launched == "python3" and .data.app_name == "python3"' "$LAUNCH_JSON" >/dev/null ||
+  fail "desktop launch did not report the launched application"
+FIXTURE_PID=$(jq -er '.data.pid | select(type == "number")' "$LAUNCH_JSON") ||
+  fail "desktop launch did not return the fixture pid"
 if cu_native; then
-  # Native-only: the native launcher's method and result shape.
-  jq -e '.data.launch_method == "swaymsg" and .data.app_name == "python3"' \
-    "$LAUNCH_JSON" >/dev/null || fail "desktop launch did not use the managed sway session"
-  FIXTURE_PID=$(jq -er '.data.pid | select(type == "number")' "$LAUNCH_JSON") ||
-    fail "desktop launch did not return the fixture pid"
+  # Native-only: the native launcher's method.
+  jq -e '.data.launch_method == "swaymsg"' "$LAUNCH_JSON" >/dev/null ||
+    fail "desktop launch did not use the managed sway session"
 else
-  jq -e '.data.app.name == "python3"' "$LAUNCH_JSON" >/dev/null ||
-    fail "desktop launch did not report the launched application"
-  FIXTURE_PID=$(jq -er '.data.app.pid | select(type == "number")' "$LAUNCH_JSON") ||
-    fail "desktop launch did not return the fixture pid"
+  jq -e '.data.launch_method == "guiassert" and .data.app.pid == .data.pid' "$LAUNCH_JSON" >/dev/null ||
+    fail "desktop launch did not report GuiAssert's launch"
 fi
 [[ "$FIXTURE_PID" =~ ^[0-9]+$ && "$FIXTURE_PID" -gt 1 ]] ||
   fail "desktop launch returned an invalid fixture pid"
@@ -729,11 +731,6 @@ if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
   jq -e --argjson x "${CLICK_AT[0]}" --argjson y "${CLICK_AT[1]}" \
     '.data.x == $x and .data.y == $y and .data.button == "left"' "$CLICK_JSON" >/dev/null ||
     fail "managed coordinate click did not report its point and button"
-  # The documented result fields, on both substrates (specs/CLI/desktop.md
-  # § "JSON results").
-  jq -e --argjson x "${CLICK_AT[0]}" --argjson y "${CLICK_AT[1]}" \
-    '.data.x == $x and .data.y == $y and .data.button == "left"' "$CLICK_JSON" >/dev/null ||
-    fail "managed coordinate click did not report its point and button"
   if cu_native; then
     # Native-only: the native pointer provider's name.
     jq -e '.data.provider == "wlrctl"' "$CLICK_JSON" >/dev/null ||
@@ -755,9 +752,6 @@ if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
   jq -e --argjson x "${SCROLL_AT[0]}" --argjson y "${SCROLL_AT[1]}" \
     '.data.x == $x and .data.y == $y and .data.direction == "down" and .data.amount == 120' \
     "$SCROLL_JSON" >/dev/null || fail "managed scroll did not report its point, direction and amount"
-  jq -e --argjson x "${SCROLL_AT[0]}" --argjson y "${SCROLL_AT[1]}" \
-    '.data.x == $x and .data.y == $y and .data.direction == "down" and .data.amount == 120' \
-    "$SCROLL_JSON" >/dev/null || fail "managed scroll did not report its point, direction and amount"
   if cu_native; then
     jq -e '.data.provider == "wlrctl"' "$SCROLL_JSON" >/dev/null ||
       fail "managed scroll did not report the protocol provider"
@@ -775,9 +769,6 @@ if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
   fi
   cat "$DRAG_JSON"
   jq -e '.success == true' "$DRAG_JSON" >/dev/null || fail "managed drag did not report success"
-  jq -e '(.data.from.x | type) == "number" and (.data.from.y | type) == "number" and
-    (.data.to.x | type) == "number" and (.data.to.y | type) == "number"' "$DRAG_JSON" >/dev/null ||
-    fail "managed drag did not report its endpoints"
   jq -e '(.data.from.x | type) == "number" and (.data.from.y | type) == "number" and
     (.data.to.x | type) == "number" and (.data.to.y | type) == "number"' "$DRAG_JSON" >/dev/null ||
     fail "managed drag did not report its endpoints"
@@ -804,8 +795,6 @@ if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
   fi
   cat "$ACTION_JSON"
   jq -e '.success == true' "$ACTION_JSON" >/dev/null || fail "managed semantic element click did not report success"
-  jq -e --arg p "$LOGIN_PATH" '.data.path == $p and .data.action == "click"' "$ACTION_JSON" >/dev/null ||
-    fail "managed semantic element click did not report its path and action"
   jq -e --arg p "$LOGIN_PATH" '.data.path == $p and .data.action == "click"' "$ACTION_JSON" >/dev/null ||
     fail "managed semantic element click did not report its path and action"
   if cu_native; then

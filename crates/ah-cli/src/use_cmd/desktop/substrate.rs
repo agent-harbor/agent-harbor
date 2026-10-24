@@ -612,6 +612,7 @@ pub(crate) async fn run_action(ga: &GuiAssert, args: &super::actions::DoActionAr
         args.json,
         session.session(),
         outcome,
+        serde_json::json!({ "path": args.path, "action": args.action }),
         &format!("performed {} on {}", args.action, args.path),
     )
 }
@@ -625,19 +626,26 @@ pub(crate) async fn run_focus(ga: &GuiAssert, args: &super::actions::FocusArgs) 
         args.json,
         session.session(),
         outcome,
+        serde_json::json!({ "path": args.path }),
         &format!("focused {}", args.path),
     )
 }
 
+/// Report an element verb: the fields the native verb reports (`fields`,
+/// see [`with_native_fields`]) and the element GuiAssert acted on.
 fn report_node(
     command: &str,
     json: bool,
     session: &str,
     outcome: Result<AccessibilityNode>,
+    fields: serde_json::Value,
     summary: &str,
 ) -> Result<()> {
     let outcome = match outcome {
-        Ok(node) => Ok((serde_json::json!({ "element": node }), summary.to_string())),
+        Ok(node) => Ok((
+            with_native_fields(fields, "element", to_value(&node)),
+            summary.to_string(),
+        )),
         Err(error) => match error.downcast::<GuiAssertError>() {
             Ok(typed) => Err(typed),
             Err(other) => return Err(other),
@@ -646,13 +654,39 @@ fn report_node(
     report(command, json, session, outcome)
 }
 
+/// The `data` of a GuiAssert-routed verb's `--json` result: the fields the
+/// native verb reports (`fields`, an object), so a caller reads the same
+/// keys whichever substrate answered (specs/CLI/desktop.md § "JSON
+/// results"), plus GuiAssert's own report under `key` (`input`, `element`,
+/// and so on). The native implementation details (`provider`,
+/// `injectionPoint`, `tree_confirmed`) are not imitated.
+pub(crate) fn with_native_fields(
+    fields: serde_json::Value,
+    key: &str,
+    report: serde_json::Value,
+) -> serde_json::Value {
+    let mut data = match fields {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    data.insert(key.to_string(), report);
+    serde_json::Value::Object(data)
+}
+
+/// The native `x` / `y` of a pointer verb.
+fn native_point(x: f64, y: f64) -> serde_json::Value {
+    serde_json::json!({ "x": x, "y": y })
+}
+
 fn input_outcome(
     outcome: Result<InputReport, GuiAssertError>,
+    fields: impl FnOnce(&InputReport) -> serde_json::Value,
     summary: impl FnOnce(&InputReport) -> String,
 ) -> Result<(serde_json::Value, String), GuiAssertError> {
     outcome.map(|input| {
         let text = summary(&input);
-        (serde_json::json!({ "input": input }), text)
+        let fields = fields(&input);
+        (with_native_fields(fields, "input", to_value(&input)), text)
     })
 }
 
@@ -675,7 +709,8 @@ pub(crate) async fn run_type(ga: &GuiAssert, args: &super::actions::TypeArgs) ->
                 &session,
                 outcome.map(|paced| {
                     (
-                        serde_json::json!({ "input": { "kind": "type", "length": paced.length },
+                        serde_json::json!({ "length": paced.length,
+                                            "input": { "kind": "type", "length": paced.length },
                                             "cadence": paced }),
                         format!(
                             "typed {} character(s) with human cadence ({} keystroke(s), {} \
@@ -692,9 +727,13 @@ pub(crate) async fn run_type(ga: &GuiAssert, args: &super::actions::TypeArgs) ->
         "desktop_type",
         args.json,
         &session,
-        input_outcome(outcome, |input| {
-            format!("typed {} character(s)", input.length.unwrap_or_default())
-        }),
+        // The native verb echoes the text; this one reports only its
+        // length (spec "Secrets are not echoed").
+        input_outcome(
+            outcome,
+            |input| serde_json::json!({ "length": input.length }),
+            |input| format!("typed {} character(s)", input.length.unwrap_or_default()),
+        ),
     )
 }
 
@@ -708,9 +747,11 @@ pub(crate) async fn run_key(ga: &GuiAssert, args: &super::actions::KeyArgs) -> R
         "desktop_key",
         args.json,
         &session,
-        input_outcome(outcome, |input| {
-            format!("pressed {}", input.keys.as_deref().unwrap_or_default())
-        }),
+        input_outcome(
+            outcome,
+            |_| serde_json::json!({ "key": args.key }),
+            |input| format!("pressed {}", input.keys.as_deref().unwrap_or_default()),
+        ),
     )
 }
 
@@ -768,15 +809,25 @@ pub(crate) async fn run_click(ga: &GuiAssert, args: &super::pointer::ClickArgs) 
         "desktop_click",
         args.json,
         &session,
-        input_outcome(outcome, |input| {
-            let at = input.at.unwrap_or_default();
-            format!(
-                "clicked {} at ({}, {})",
-                input.button.as_deref().unwrap_or("left"),
-                at[0],
-                at[1]
-            )
-        }),
+        input_outcome(
+            outcome,
+            |_| {
+                with_native_fields(
+                    native_point(args.x, args.y),
+                    "button",
+                    format!("{:?}", args.button).to_lowercase().into(),
+                )
+            },
+            |input| {
+                let at = input.at.unwrap_or_default();
+                format!(
+                    "clicked {} at ({}, {})",
+                    input.button.as_deref().unwrap_or("left"),
+                    at[0],
+                    at[1]
+                )
+            },
+        ),
     )
 }
 
@@ -845,12 +896,21 @@ pub(crate) async fn run_scroll(ga: &GuiAssert, args: &super::pointer::ScrollArgs
         "desktop_scroll",
         args.json,
         &session,
-        input_outcome(outcome, |_| {
-            format!(
-                "scrolled {:?} by {} at ({}, {})",
-                args.direction, args.amount, args.x, args.y
-            )
-        }),
+        input_outcome(
+            outcome,
+            |_| {
+                let mut fields = native_point(args.x, args.y);
+                fields["direction"] = format!("{:?}", args.direction).to_lowercase().into();
+                fields["amount"] = args.amount.into();
+                fields
+            },
+            |_| {
+                format!(
+                    "scrolled {:?} by {} at ({}, {})",
+                    args.direction, args.amount, args.x, args.y
+                )
+            },
+        ),
     )
 }
 
@@ -891,7 +951,16 @@ pub(crate) async fn run_drag(ga: &GuiAssert, args: &super::pointer::DragArgs) ->
         "desktop_drag",
         args.json,
         &session,
-        input_outcome(outcome, |_| format!("dragged {from:?} -> {to:?}")),
+        input_outcome(
+            outcome,
+            |_| {
+                serde_json::json!({
+                    "from": native_point(from.0, from.1),
+                    "to": native_point(to.0, to.1),
+                })
+            },
+            |_| format!("dragged {from:?} -> {to:?}"),
+        ),
     )
 }
 
@@ -998,6 +1067,7 @@ pub(crate) async fn run_launch(
         env: Vec::new(),
     };
     let outcome = blocking(move || ga.app_launch(&request)).await.map(|launched| {
+        let data = launch_data(&args.command, &args.args, &launched);
         let summary = match &launched.window {
             Some(window) => format!(
                 "launched {} (pid {}) with window \"{}\"",
@@ -1007,9 +1077,36 @@ pub(crate) async fn run_launch(
             ),
             None => format!("launched {} (pid {})", launched.app.name, launched.app.pid),
         };
-        (to_value(&launched), summary)
+        (data, summary)
     });
     report("desktop_launch", args.json, &session, outcome)
+}
+
+/// The `data` of `ah desktop launch --json` on this substrate: the fields
+/// the native verb reports (`launched`, `args`, `pid`, `launch_method`,
+/// `app_name`, `app_id`; specs/CLI/desktop.md § "JSON results"), with
+/// `launch_method` `guiassert`, and GuiAssert's own `app` and `window`.
+/// `app_id` is the window's application id, else the process's.
+pub(crate) fn launch_data(
+    command: &str,
+    args: &[String],
+    launched: &ah_desktop_guiassert::contract::AppLaunchData,
+) -> serde_json::Value {
+    let app_id = launched
+        .window
+        .as_ref()
+        .and_then(|w| w.app_id.clone())
+        .or_else(|| launched.app.app_id.clone());
+    serde_json::json!({
+        "launched": command,
+        "args": args,
+        "pid": launched.app.pid,
+        "launch_method": "guiassert",
+        "app_name": launched.app.name,
+        "app_id": app_id,
+        "app": launched.app,
+        "window": launched.window,
+    })
 }
 
 /// `ah desktop screenshot`, rendered as the native capture manifest.
@@ -1547,6 +1644,58 @@ mod tests {
     fn an_unknown_environment_value_is_an_error_not_native() {
         let err = resolve(None, Some("gosti".into())).unwrap_err();
         assert!(err.to_string().contains(SUBSTRATE_ENV), "{err}");
+    }
+
+    #[test]
+    fn launch_json_carries_the_native_fields() {
+        let launched: ah_desktop_guiassert::contract::AppLaunchData =
+            serde_json::from_value(serde_json::json!({
+                "app": {"pid": 4711, "name": "ledger-app", "bundleId": null, "appId": null,
+                        "frontmost": true, "hidden": false, "accessible": true},
+                "window": {"id": "w1", "pid": 4711, "app": "ledger-app",
+                           "appId": "org.invented.Ledger", "title": "Ledger", "document": null,
+                           "bounds": [0, 0, 640, 480], "display": "HEADLESS-1", "layer": 0,
+                           "onScreen": true, "focused": true, "minimized": false}
+            }))
+            .unwrap();
+        let args = vec!["--profile=demo".to_string()];
+        let data = launch_data("/opt/invented/ledger-app", &args, &launched);
+        assert_eq!(data["launched"], "/opt/invented/ledger-app");
+        assert_eq!(data["args"], serde_json::json!(["--profile=demo"]));
+        assert_eq!(data["pid"], 4711);
+        assert_eq!(data["launch_method"], "guiassert");
+        assert_eq!(data["app_name"], "ledger-app");
+        // The window's application id wins over the (absent) process one.
+        assert_eq!(data["app_id"], "org.invented.Ledger");
+        assert_eq!(data["app"]["pid"], 4711);
+        assert_eq!(data["window"]["id"], "w1");
+
+        let windowless = ah_desktop_guiassert::contract::AppLaunchData {
+            window: None,
+            ..launched
+        };
+        let data = launch_data("ledger-app", &[], &windowless);
+        assert_eq!(data["app_id"], serde_json::Value::Null);
+        assert_eq!(data["window"], serde_json::Value::Null);
+        assert_eq!(data["args"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn native_fields_sit_beside_the_guiassert_report() {
+        let data = with_native_fields(
+            serde_json::json!({"x": 1.0, "y": 2.0}),
+            "input",
+            serde_json::json!({"kind": "click"}),
+        );
+        assert_eq!(
+            data,
+            serde_json::json!({"x": 1.0, "y": 2.0, "input": {"kind": "click"}})
+        );
+        // Non-object fields degrade to the report alone, never a panic.
+        assert_eq!(
+            with_native_fields(serde_json::Value::Null, "element", 1.into()),
+            serde_json::json!({"element": 1})
+        );
     }
 
     #[test]

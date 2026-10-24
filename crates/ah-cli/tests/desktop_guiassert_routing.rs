@@ -1166,6 +1166,139 @@ fn e2e_ah_desktop_new_flag_is_refused_via_guiassert() {
 }
 
 // ---------------------------------------------------------------------------
+// JSON results (specs/CLI/desktop.md § "JSON results")
+// ---------------------------------------------------------------------------
+
+/// The `--json` result of each verb that has a native counterpart carries
+/// the fields the native verb reports, with the same names and values, so a
+/// caller that read them before GuiAssert became the Linux default keeps
+/// working: `launch` (`launched`, `args`, `pid`, `launch_method`, `app_name`,
+/// `app_id`), `type` (`length`; never the text), `key` (`key`), `click`
+/// (`x`, `y`, `button`), `scroll` (`x`, `y`, `direction`, `amount`), `drag`
+/// (`from` / `to` as `{x, y}`), `action` (`path`, `action`) and `focus`
+/// (`path`). GuiAssert's own report rides beside them (`app` / `window`,
+/// `input`, `element`), and the launched process is GuiAssert's (its pid is
+/// the one GuiAssert recorded the launch under).
+#[test]
+fn e2e_ah_desktop_json_results_carry_the_native_fields_via_guiassert() {
+    let test = "e2e_ah_desktop_json_results_carry_the_native_fields_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let data = |env: &mut Env, label: &str, args: &[&str]| -> Value {
+        let result = json(&env.ok(label, args));
+        assert_eq!(result["success"], true, "{label}: {result}");
+        result["data"].clone()
+    };
+
+    let launch = data(
+        &mut env,
+        "launch",
+        &[
+            "launch",
+            "--json",
+            "--timeout",
+            "2",
+            "--",
+            "/opt/invented/ledger-app",
+            "--profile=demo",
+        ],
+    );
+    assert_eq!(launch["launched"], "/opt/invented/ledger-app", "{launch}");
+    assert_eq!(
+        launch["args"],
+        serde_json::json!(["--profile=demo"]),
+        "{launch}"
+    );
+    assert_eq!(launch["launch_method"], "guiassert", "{launch}");
+    let pid = launch["pid"].as_i64().expect("a numeric pid");
+    assert_eq!(launch["app"]["pid"].as_i64(), Some(pid), "{launch}");
+    assert_eq!(launch["app_name"], launch["app"]["name"], "{launch}");
+    assert!(
+        launch["app_name"].as_str().is_some_and(|n| !n.is_empty()),
+        "{launch}"
+    );
+    assert_eq!(launch["app_id"], launch["window"]["appId"], "{launch}");
+    assert!(
+        env.state_dir().join(format!("fixture/launches/{pid}.json")).exists(),
+        "GuiAssert recorded the launch under the reported pid"
+    );
+
+    let typed = data(&mut env, "type", &["type", "--json", "Brindle"]);
+    assert_eq!(typed["length"], 7, "{typed}");
+    assert_eq!(typed["input"]["kind"], "type", "{typed}");
+    assert!(
+        !typed.to_string().contains("Brindle"),
+        "the text is not echoed: {typed}"
+    );
+
+    let key = data(&mut env, "key", &["key", "--json", "ctrl+a"]);
+    assert_eq!(key["key"], "ctrl+a", "{key}");
+    assert_eq!(key["input"]["kind"], "key", "{key}");
+
+    let click = data(
+        &mut env,
+        "click",
+        &["click", "--json", "--button", "right", "40", "60"],
+    );
+    assert_eq!(click["x"], 40.0, "{click}");
+    assert_eq!(click["y"], 60.0, "{click}");
+    assert_eq!(click["button"], "right", "{click}");
+    assert_eq!(click["input"]["at"], serde_json::json!([40, 60]), "{click}");
+
+    let scroll = data(
+        &mut env,
+        "scroll",
+        &[
+            "scroll",
+            "--json",
+            "--x",
+            "50",
+            "--y",
+            "70",
+            "--direction",
+            "down",
+            "--amount",
+            "30",
+        ],
+    );
+    assert_eq!(scroll["x"], 50.0, "{scroll}");
+    assert_eq!(scroll["y"], 70.0, "{scroll}");
+    assert_eq!(scroll["direction"], "down", "{scroll}");
+    assert_eq!(scroll["amount"], 30, "{scroll}");
+    assert_eq!(scroll["input"]["kind"], "scroll", "{scroll}");
+
+    let drag = data(
+        &mut env,
+        "drag",
+        &["drag", "--json", "--from", "10,20", "--to", "30,40"],
+    );
+    assert_eq!(
+        drag["from"],
+        serde_json::json!({"x": 10.0, "y": 20.0}),
+        "{drag}"
+    );
+    assert_eq!(
+        drag["to"],
+        serde_json::json!({"x": 30.0, "y": 40.0}),
+        "{drag}"
+    );
+    assert_eq!(drag["input"]["kind"], "drag", "{drag}");
+
+    let focus = data(&mut env, "focus", &["focus", "--json", NAME_FIELD]);
+    assert_eq!(focus["path"], NAME_FIELD, "{focus}");
+    assert_eq!(focus["element"]["path"], NAME_FIELD, "{focus}");
+    let action = data(
+        &mut env,
+        "action",
+        &["action", "--json", NAME_FIELD, "focus"],
+    );
+    assert_eq!(action["path"], NAME_FIELD, "{action}");
+    assert_eq!(action["action"], "focus", "{action}");
+    assert_eq!(action["element"]["path"], NAME_FIELD, "{action}");
+}
+
+// ---------------------------------------------------------------------------
 // Agent-owned sessions (`ah agent start --with-desktop`)
 // ---------------------------------------------------------------------------
 

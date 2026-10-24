@@ -460,11 +460,20 @@ item`, `combo-box` → `combo box`, `scroll-area` → `scroll pane`, `toolbar`
   and GuiAssert's own features follow as `guiassert.<feature>` for
   diagnosis. GuiAssert's `supported` and `available` are both `available`, so
   every entry that is not `available` carries a `reasonCode`.
+- **JSON results:** the `--json` result of `launch`, `type`, `key`,
+  `click`, `scroll`, `drag`, `action` and `focus` carries the `data` fields
+  the native verb reports, beside GuiAssert's own report (`app` / `window`,
+  `input`, `element`). The shared fields are listed in
+  [CLI/desktop.md § JSON results](../CLI/desktop.md#json-results). `launch`
+  reports `launch_method: "guiassert"`, and `type` reports the text's
+  `length` and never the text.
 - **Not imitated:** the native reader's `desktop frame` root of `tree`
-  without `--app` (the substrate reads `--focused`, per the `tree` row) and
-  implementation details of the native verbs' JSON (`click`'s `provider`,
-  `launch`'s `launch_method`). The native e2e tests that assert them are
-  restated when the Linux default flips (milestone GA5a).
+  without `--app` (the substrate reads `--focused`, per the `tree` row), the
+  native implementation details in the verbs' JSON (`provider`,
+  `injectionPoint`, the native `launch_method` values, `tree_confirmed`), and
+  the tree-derived fields of a native `list-apps` entry (`role`, `states`,
+  `childCount`; GuiAssert lists processes). The native e2e tests that assert
+  them run only on the native substrate (GA5a).
 
 ### Coordinates
 

@@ -286,7 +286,7 @@ launch() {
   shift
   env "${envs[@]}" "${AH_ENV[@]}" AH_DESKTOP_SESSION="$SESSION" \
     "$AH" desktop launch --json --timeout 30 -- "$@" >"$out" 2>"$out.err" || return 1
-  LAST_PID=$(jq -er '.data.app.pid' "$out") || return 1
+  LAST_PID=$(jq -er '.data.pid' "$out") || return 1
   printf '%s %s\n' "$LAST_PID" "$(proc_start "$LAST_PID")" >>"$RUN_DIR/pids-$SESSION"
 }
 
@@ -337,7 +337,7 @@ scenario_bootstrap() {
   fi
   FIXTURE_PID=$LAST_PID
   chk "desktop launch reports success and the pid" \
-    "$(jq --arg s "$SESSION" '.success == true and .sessionId == $s and (.data.app.pid | type == "number")' "$LAST_LAUNCH")"
+    "$(jq --arg s "$SESSION" '.success == true and .sessionId == $s and (.data.pid | type == "number")' "$LAST_LAUNCH")"
   expect "the tree carries the fixture contract (window, Username, Password, Login, Status: Ready)" \
     wait_tree 'any(.. | objects; .name? == "Agent Harbor Test Fixture") and
       any(.. | objects; .name? == "Username") and any(.. | objects; .name? == "Password") and

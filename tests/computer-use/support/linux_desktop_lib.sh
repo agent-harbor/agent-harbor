@@ -156,7 +156,7 @@ cu_ga_launch() {
     return 1
   }
   cat "$out"
-  CU_LAST_PID=$(jq -er '.data.app.pid | select(type == "number")' "$out") || return 1
+  CU_LAST_PID=$(jq -er '.data.pid | select(type == "number")' "$out") || return 1
   CU_LAUNCHED+=("$CU_LAST_PID:$(cu_proc_start "$CU_LAST_PID")")
 }
 

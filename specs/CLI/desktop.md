@@ -1,4 +1,4 @@
-<!-- cspell:words guiassert -->
+<!-- cspell:words guiassert frontmost -->
 
 # AH CLI: Desktop Automation and Accessibility
 
@@ -65,6 +65,38 @@ SESSION NEW OPTIONS (GuiAssert substrate only)
   --vnc                        Expose the display on a loopback VNC endpoint
                                (reported as `vnc` in the session record)
 ```
+
+#### JSON results
+
+With `--json`, the input and launch verbs print one result object:
+`sessionId`, `command`, `success`, `data`, and `error` (on failure). Both
+substrates put the following fields in `data`, with the same names and
+values, so a caller does not depend on which substrate answered:
+
+| Verb     | `data` fields on both substrates                                                           |
+| -------- | ------------------------------------------------------------------------------------------ |
+| `launch` | `launched` (the command), `args`, `pid`, `launch_method`, `app_name`, `app_id` (or `null`) |
+| `type`   | GuiAssert: `length` (the text is never echoed); native: `text`                             |
+| `key`    | `key` (as given)                                                                           |
+| `click`  | `x`, `y`, `button` (`left`, `right`, `middle`, `double`)                                   |
+| `scroll` | `x`, `y`, `direction`, `amount`                                                            |
+| `drag`   | `from` and `to`, each `{x, y}`                                                             |
+| `action` | `path`, `action`                                                                           |
+| `focus`  | `path`                                                                                     |
+
+`launch_method` names the launcher: `swaymsg` or `direct` (native), or
+`guiassert`. Each substrate also adds fields of its own. GuiAssert adds its
+report: `app` and `window` for `launch`, `input` for the input verbs, and
+`element` for `action` and `focus`. Native adds `provider`, `injectionPoint`
+and, for a launch whose application never appeared in the accessibility
+tree, `tree_confirmed: false` with a `warning`. A caller that needs one
+substrate's own fields must select that substrate.
+
+`list-apps --json` prints a list in which every entry has `name` and, when
+known, `appId`. The rest of an entry depends on the substrate. GuiAssert
+lists processes (`pid`, `bundleId`, `frontmost`, `hidden`, `accessible`).
+The native Linux reader lists accessibility-tree applications (`role`,
+`states`, `childCount`).
 
 ### ah desktop login-session
 
