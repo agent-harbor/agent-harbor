@@ -54,3 +54,12 @@
 
   - =specs/CLI/repo.md= § ah health fix-proxy-trust.
   - =specs/Remote-LLM-Proxy-Trust.md= § CA trust and key custody.
+
+* Owner
+
+  The Remote LLM Proxy trust work (RLP-AREQ4, =specs/Remote-LLM-Proxy.md=,
+  =specs/Remote-LLM-Proxy-Trust.md=): commit ad50997536 implemented the
+  command without graduating its row. Still failing at agents @ 67bec2c22,
+  where the row is at =crates/ah-cli/tests/cli_doc_flag_parity.rs= line 511.
+  This is a test failure on every platform, not a macOS build break: =ah=
+  builds regardless.

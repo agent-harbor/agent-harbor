@@ -390,6 +390,73 @@ async fn test_bi5b_cli_enable_disable_round_trip() {
     );
 }
 
+/// `preview --example` prints a sample the service accepts at the time it is
+/// printed (BI7 review: the spec example's fixed hour, 2026-10-23T14:00:00Z,
+/// is refused as `timestamp_out_of_range` from 7 days later). The bytes on
+/// stdout are validated by the contract's own validator against the system
+/// clock, which is what the service runs on arrival.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bi7_cli_preview_example_validates_now() {
+    use ah_breakage_report::{Clock as _, SystemClock, hour_start, parse_window_start};
+
+    let mut ns = Namespace::new("test_bi7_cli_preview_example_validates_now");
+    let before = hour_start(SystemClock.now_unix());
+    let plain = ns.ah(&["breakage-reports", "preview", "--example"]).await;
+    let json_output = ns.ah(&["--json", "breakage-reports", "preview", "--example"]).await;
+    let after = hour_start(SystemClock.now_unix());
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    assert!(json_output.status.success(), "{}", stderr(&json_output));
+
+    let bytes = plain.stdout.strip_suffix(b"\n").expect("one line").to_vec();
+    let validated = ah_breakage_report::validate_report(&bytes)
+        .unwrap_or_else(|rejection| panic!("the service would refuse the sample: {rejection}"));
+    assert_eq!(
+        validated.to_json_bytes().expect("serialize"),
+        bytes,
+        "canonical bytes"
+    );
+    let report: Value = serde_json::from_slice(&bytes).expect("JSON");
+    let window = parse_window_start(report["window_start"].as_str().expect("window_start"))
+        .expect("a whole hour");
+    // The two differ only across an hour boundary during the test.
+    assert!(
+        window == before || window == after,
+        "not the current hour: {report}"
+    );
+
+    let body = json(&json_output);
+    assert_eq!(body["example"], true);
+    let reports = body["reports"].as_array().expect("reports");
+    assert_eq!(reports.len(), 1);
+    ah_breakage_report::validate_report(reports[0].as_str().expect("a string").as_bytes())
+        .expect("the --json sample validates too");
+}
+
+/// At a fixed time 30 days after the spec example's hour, the sample is
+/// dated that hour and still validates; every other member is the spec's
+/// example (§ Report contract v1, Example).
+#[test]
+fn test_bi7_example_report_is_dated_the_hour_it_is_printed_in() {
+    use ah_cli::breakage_reports_cmd::example_report_at;
+
+    let spec_hour = hour("2026-10-23T14:00:00Z");
+    let later = spec_hour + 30 * 86_400 + 25 * 60;
+    let bytes = example_report_at(later).expect("valid 30 days later");
+    ah_breakage_report::validate_report_at(&bytes, later).expect("valid at that time");
+    let mut report: Value = serde_json::from_slice(&bytes).expect("JSON");
+    assert_eq!(report["window_start"], "2026-11-22T14:00:00Z");
+
+    let mut spec: Value =
+        serde_json::from_slice(&example_report_at(spec_hour + 600).expect("valid")).expect("JSON");
+    assert_eq!(spec["window_start"], "2026-10-23T14:00:00Z");
+    // Only the hour differs from the spec example.
+    report.as_object_mut().expect("object").remove("window_start");
+    spec.as_object_mut().expect("object").remove("window_start");
+    assert_eq!(report, spec);
+    assert_eq!(report["subsystem"], "account-limits");
+    assert_eq!(report["occurrences"], 10);
+}
+
 /// Every regular file below `dir`.
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();

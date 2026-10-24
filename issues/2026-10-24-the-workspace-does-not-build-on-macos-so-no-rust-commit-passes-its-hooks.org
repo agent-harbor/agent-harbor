@@ -66,8 +66,24 @@
 
 * Related
 
-  - The BI7 review's =ah breakage-reports preview --example= fix
-    (=crates/ah-cli/src/breakage_reports_cmd.rs=,
-    =crates/ah-cli/tests/breakage_reports_cli.rs=) is written and tested
-    but not landed because of this; see milestone BI7 in
-    =milestones/2026-10-23-Breakage-Ingestion-API.milestones.org=.
+  - The BI7 review's =ah breakage-reports preview --example= fix could not be
+    committed from macOS because of this; it landed from a Linux host as
+    0810d1d30 (see milestone BI7 in
+    =milestones/2026-10-23-Breakage-Ingestion-API.milestones.org=). That
+    commit also needed 7407a0bea, which cleared two clippy lints in
+    =crates/ah-cli/tests/sandbox_repository_boundary.rs= that failed the
+    hook on Linux too.
+
+* Owners
+
+  Each cause is filed with its owner:
+
+  - =libc::SI_USER= in =crates/ah-cli/src/agent/launch_wait.rs=: the Inbox
+    Prioritization plan, milestone M0 (7f6b51a82),
+    [[file:2026-10-24-ah-cli-does-not-build-on-macos-because-launch-wait-uses-libc-si-user.org][its issue]].
+  - =tests/safety-harness= (=bounded=) and the =start_tests.rs= case: the
+    Agent Safety Prompts plan (be3445dea, 9d9e27cca),
+    [[file:2026-10-24-the-safety-harness-and-an-agent-start-test-do-not-build-on-macos.org][its issue]].
+
+  This record tracks the effect on the hooks and closes when both are fixed
+  and a commit from a macOS host passes them.

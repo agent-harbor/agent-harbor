@@ -31,6 +31,7 @@ pub mod monitor_bootstrap;
 pub mod notification_injection;
 pub mod notification_socket;
 pub mod openai_responses_types;
+pub mod overload;
 pub mod pattern_backstop;
 pub mod proxy;
 /// RAR5: the wait-out policy, client hold limits, session binding and the
