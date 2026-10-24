@@ -1938,6 +1938,59 @@ mod tests {
         }
         assert_eq!(utc_midnight_of_date("2026-02-30"), None);
         assert_eq!(utc_midnight_of_date("2026-1-01"), None);
+        // AL14 review: month ends and leap years. The boundaries are UTC
+        // calendar arithmetic, so no local daylight-saving change moves them.
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Monthly, at("2027-02-28T23:59:59Z")),
+            Some(at("2027-03-01T00:00:00Z"))
+        );
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Daily, at("2028-02-28T12:00:00Z")),
+            Some(at("2028-02-29T00:00:00Z"))
+        );
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Monthly, at("2026-12-31T23:59:59.999Z")),
+            Some(at("2027-01-01T00:00:00Z"))
+        );
+        // The first instant of a month starts the next one, not this one.
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Monthly, at("2027-01-01T00:00:00Z")),
+            Some(at("2027-02-01T00:00:00Z"))
+        );
+        // A week that spans the turn of a year: 2026-12-31 is a Thursday.
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Weekly, at("2026-12-31T10:00:00Z")),
+            Some(at("2027-01-04T00:00:00Z"))
+        );
+        // 2026-03-29 and 2026-10-25 are European daylight-saving changes.
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Daily, at("2026-03-29T01:30:00Z")),
+            Some(at("2026-03-30T00:00:00Z"))
+        );
+        assert_eq!(
+            next_utc_boundary_ms(WindowKind::Daily, at("2026-10-25T01:30:00Z")),
+            Some(at("2026-10-26T00:00:00Z"))
+        );
+        // Copilot's reset dates: a leap day exists only in a leap year, and
+        // a January date after a December observation is read as given.
+        assert_eq!(
+            utc_midnight_of_date("2028-02-29"),
+            Some(at("2028-02-29T00:00:00Z"))
+        );
+        assert_eq!(utc_midnight_of_date("2027-02-29"), None);
+        assert_eq!(utc_midnight_of_date("2100-02-29"), None);
+        assert_eq!(
+            utc_midnight_of_date("2000-02-29"),
+            Some(at("2000-02-29T00:00:00Z"))
+        );
+        assert_eq!(
+            utc_midnight_of_date("2027-01-01"),
+            Some(at("2027-01-01T00:00:00Z"))
+        );
+        assert_eq!(utc_midnight_of_date("2027-13-01"), None);
+        assert_eq!(utc_midnight_of_date("2027-00-10"), None);
+        assert_eq!(utc_midnight_of_date("2027-01-00"), None);
+        assert_eq!(utc_midnight_of_date("+027-01-01"), None);
     }
 
     #[test]

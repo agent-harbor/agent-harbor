@@ -1552,12 +1552,16 @@ async fn seed_al12b_registry(home: &Path) {
 }
 
 /// The operator's leak count (`ah credentials status --json | grep -ciE
-/// 'bearer|sk-|ya29|eyJ'`): lines matching any of the shapes, case-blind.
+/// 'bearer|sk-|ya29|eyJ'`), plus `gho_`, the prefix of the GitHub OAuth token
+/// an OpenCode Copilot login stores (AL14): lines matching any of the
+/// shapes, case-blind.
 fn leak_count(text: &str) -> usize {
     text.lines()
         .filter(|line| {
             let line = line.to_ascii_lowercase();
-            ["bearer", "sk-", "ya29", "eyj"].iter().any(|shape| line.contains(shape))
+            ["bearer", "sk-", "ya29", "eyj", "gho_"]
+                .iter()
+                .any(|shape| line.contains(shape))
         })
         .count()
 }

@@ -1132,3 +1132,84 @@ async fn test_api_collectors_map_401_429_and_drift_copilot_and_openrouter() {
         assert_eq!(fixture.calls_of(key), 0, "no call under {key}");
     }
 }
+
+/// One HTTP/1.1 exchange on a loopback listener: it reads the request head,
+/// answers `response` and returns the head it read. Each server below serves
+/// one request; a second would wait forever, so the test bounds the wait.
+async fn one_shot_server(response: String) -> (String, tokio::task::JoinHandle<Option<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener =
+        tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind a loopback listener");
+    let url = format!("http://{}", listener.local_addr().expect("its address"));
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.ok()?;
+        let mut head = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&buffer[..read]);
+        }
+        stream.write_all(response.as_bytes()).await.ok()?;
+        stream.shutdown().await.ok()?;
+        Some(String::from_utf8_lossy(&head).into_owned())
+    });
+    (url, task)
+}
+
+/// AL14 review: a redirect from the provider's origin is never followed, so
+/// the GitHub token and the OpenRouter key are presented to that origin
+/// alone. Each collector's origin answers `302` to a second loopback
+/// listener; the collection is `Drift` (a 3xx is not a usage answer), the
+/// second listener never receives a request, and the error carries neither
+/// credential.
+#[tokio::test]
+async fn test_copilot_and_openrouter_collectors_follow_no_redirect() {
+    for which in ["copilot", "openrouter"] {
+        let (elsewhere, elsewhere_task) = one_shot_server(
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string(),
+        )
+        .await;
+        let (origin, origin_task) = one_shot_server(format!(
+            "HTTP/1.1 302 Found\r\nlocation: {elsewhere}/collect\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n"
+        ))
+        .await;
+        let (collected, secret) = if which == "copilot" {
+            let collector = GithubCopilotUserCollector::with_base_url(&origin);
+            (
+                collector.collect(&copilot_account(None), &ctx()).await,
+                COPILOT_TOKEN,
+            )
+        } else {
+            let collector = OpenRouterKeyCollector::with_base_url(&origin);
+            (
+                collector.collect(&openrouter_account(), &ctx()).await,
+                OPENROUTER_KEY,
+            )
+        };
+        let error = collected.expect_err("a redirect is not a usage answer");
+        assert!(
+            matches!(error, CollectError::Drift { .. }),
+            "{which}: {error:?}"
+        );
+        assert_no_al14_leak(&error);
+        let head = origin_task
+            .await
+            .expect("the origin task")
+            .expect("the origin served the request");
+        assert!(
+            head.contains(&format!("Bearer {secret}")),
+            "{which}: the origin itself got the credential"
+        );
+        let followed = tokio::time::timeout(Duration::from_millis(500), elsewhere_task).await;
+        assert!(
+            followed.is_err(),
+            "{which}: the redirect target was contacted: {followed:?}"
+        );
+    }
+}
