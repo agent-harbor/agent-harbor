@@ -11,6 +11,8 @@
 # - checks.ah-access-point-test: NixOS VM test for the access point service
 # - checks.ah-access-point-inbound-email-eval-test: evaluation test of the
 #   access point `[inbound-email]` options
+# - checks.ah-breakage-ingest-eval-test: evaluation test of the breakage
+#   ingestion service module (units, logins, front proxy, refusals)
 # - checks.ah-observability-test: NixOS VM test for observability services
 # - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
 
@@ -38,6 +40,7 @@
       ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix;
       ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
       ah-fleet-hub = import ./nixos-modules/ah-fleet-hub.nix;
+      ah-breakage-ingest = import ./nixos-modules/ah-breakage-ingest.nix;
     };
 
     darwinModules = {
@@ -92,6 +95,15 @@
               {
                 inherit pkgs system;
               };
+
+          # Evaluation test (no VM, a stub binary) of the breakage ingestion
+          # service module: the four units and their users, the per-process
+          # environments, the peer-authenticated logins, the front proxy's
+          # address-free ingest log and route set, the internal operator
+          # origin, and the evaluation-time refusals (BI7).
+          ah-breakage-ingest-eval-test = import ./nixos-modules/tests/ah-breakage-ingest-eval-test.nix {
+            inherit pkgs system;
+          };
 
           # Test the PostgreSQL service module
           ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
